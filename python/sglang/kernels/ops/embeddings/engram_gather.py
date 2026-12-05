@@ -7,6 +7,8 @@ output is bf16 computed as fp32(row) * 2**(exp - 127) then rounded once, which i
 the arithmetic of the torch lookup it replaces.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -86,7 +88,7 @@ def unpack_mxfp4_rows(packed: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _engram_gather_kernel(
+def _engram_gather(
     w_ptr,
     s_ptr,
     ids_ptr,
@@ -103,8 +105,9 @@ def _engram_gather_kernel(
     MXFP4: tl.constexpr,
     FP8_FROM_BYTES: tl.constexpr,
 ):
-    # ROWS rows per program, so the dependent loads of a row (id, payload,
-    # scales) overlap with those of the program's other rows.
+    # The body of both gather kernels below. ROWS rows per program, so the
+    # dependent loads of a row (id, payload, scales) overlap with those of the
+    # program's other rows.
     row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     valid = row < n
     idx = tl.load(ids_ptr + row, mask=valid, other=0).to(tl.int64)
@@ -132,6 +135,89 @@ def _engram_gather_kernel(
         out.to(tl.bfloat16),
         mask=valid[:, None],
     )
+
+
+# Two kernels with the same arguments, so the native fp8 launch binds exactly
+# what it did before the byte path existed: no extra argument or constexpr.
+@triton.jit
+def _engram_gather_kernel(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    dst_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    n,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    HAS_DST: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    _engram_gather(
+        w_ptr,
+        s_ptr,
+        ids_ptr,
+        dst_ptr,
+        out_ptr,
+        row_lo,
+        row_hi,
+        n,
+        DIM,
+        BLK,
+        ROWS,
+        E8M0_ZERO,
+        HAS_DST,
+        MXFP4,
+        False,
+    )
+
+
+@triton.jit
+def _engram_gather_bytes_kernel(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    dst_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    n,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    HAS_DST: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    # GPUs without FP8 types (before SM89): e4m3 rows are decoded from bytes.
+    _engram_gather(
+        w_ptr,
+        s_ptr,
+        ids_ptr,
+        dst_ptr,
+        out_ptr,
+        row_lo,
+        row_hi,
+        n,
+        DIM,
+        BLK,
+        ROWS,
+        E8M0_ZERO,
+        HAS_DST,
+        MXFP4,
+        True,
+    )
+
+
+@functools.cache
+def _gather_kernel() -> triton.JITFunction:
+    """The local gather's kernel, picked once: bytes before SM89."""
+    if fp8_loads_from_bytes():
+        return _engram_gather_bytes_kernel
+    return _engram_gather_kernel
 
 
 def _gather_rows_per_program() -> int:
@@ -178,7 +264,7 @@ def engram_gather(
         if sort_ids:
             ids, dst = torch.sort(ids)
         rows = _gather_rows_per_program()
-        _engram_gather_kernel[(triton.cdiv(n, rows),)](
+        _gather_kernel()[(triton.cdiv(n, rows),)](
             weight_ptr,
             scale_ptr,
             ids,
@@ -193,7 +279,6 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
-            FP8_FROM_BYTES=fp8_loads_from_bytes(),
         )
     return out
 

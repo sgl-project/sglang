@@ -5,6 +5,8 @@ pre-biased base pointers, so one kernel reads a row wherever it lives. Rows are
 dequantized as in ``embeddings.engram_gather``.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -14,7 +16,7 @@ from sglang.kernels.ops.quantization.fp8_bytes import fp8_loads_from_bytes
 
 
 @triton.jit
-def _engram_gather_peer_kernel(
+def _engram_gather_peer(
     ids_ptr,
     ids_stride,
     out_ptr,
@@ -30,6 +32,7 @@ def _engram_gather_peer_kernel(
     MXFP4: tl.constexpr,
     FP8_FROM_BYTES: tl.constexpr,
 ):
+    # The body of both peer gather kernels below.
     tok = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
     col_ok = cols < n_cols
@@ -63,6 +66,85 @@ def _engram_gather_peer_kernel(
     tl.store(dst, out.to(tl.bfloat16), mask=mask)
 
 
+# Two kernels with the same arguments, as in ``engram_gather``: the native fp8
+# launch binds exactly what it did before the byte path existed.
+@triton.jit
+def _engram_gather_peer_kernel(
+    ids_ptr,
+    ids_stride,
+    out_ptr,
+    w_bias_ptr,
+    s_bias_ptr,
+    starts_ptr,
+    n_cols,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    LOG2_WORLD: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    _engram_gather_peer(
+        ids_ptr,
+        ids_stride,
+        out_ptr,
+        w_bias_ptr,
+        s_bias_ptr,
+        starts_ptr,
+        n_cols,
+        DIM,
+        BLK,
+        ROWS,
+        LOG2_WORLD,
+        E8M0_ZERO,
+        MXFP4,
+        False,
+    )
+
+
+@triton.jit
+def _engram_gather_peer_bytes_kernel(
+    ids_ptr,
+    ids_stride,
+    out_ptr,
+    w_bias_ptr,
+    s_bias_ptr,
+    starts_ptr,
+    n_cols,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    LOG2_WORLD: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    # GPUs without FP8 types (before SM89): e4m3 rows are decoded from bytes.
+    _engram_gather_peer(
+        ids_ptr,
+        ids_stride,
+        out_ptr,
+        w_bias_ptr,
+        s_bias_ptr,
+        starts_ptr,
+        n_cols,
+        DIM,
+        BLK,
+        ROWS,
+        LOG2_WORLD,
+        E8M0_ZERO,
+        MXFP4,
+        True,
+    )
+
+
+@functools.cache
+def _peer_kernel() -> triton.JITFunction:
+    """The peer gather's kernel, picked once: bytes before SM89."""
+    if fp8_loads_from_bytes():
+        return _engram_gather_peer_bytes_kernel
+    return _engram_gather_peer_kernel
+
+
 def engram_gather_peer(
     ids: torch.Tensor,
     out: torch.Tensor,
@@ -91,7 +173,7 @@ def engram_gather_peer(
     t, c = ids.shape
     if t and c:
         rows = 8
-        _engram_gather_peer_kernel[(t, triton.cdiv(c, rows))](
+        _peer_kernel()[(t, triton.cdiv(c, rows))](
             ids,
             ids.stride(0),
             out,
@@ -105,7 +187,6 @@ def engram_gather_peer(
             LOG2_WORLD=world.bit_length() - 1,
             E8M0_ZERO=_E8M0_ZERO,
             MXFP4=mxfp4,
-            FP8_FROM_BYTES=fp8_loads_from_bytes(),
             num_warps=4,
         )
     return out
