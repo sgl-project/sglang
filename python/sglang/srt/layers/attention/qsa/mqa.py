@@ -839,12 +839,12 @@ def _use_cuda_decode(
     q: torch.Tensor, k_cache: torch.Tensor, num_query_heads: Optional[int]
 ) -> bool:
     return (
-        envs.SGLANG_ENABLE_QSA_INDEX_SCORE_DECODE_CUDA.get()
+        k_cache.dtype == torch.float8_e4m3fn
+        and q.dtype == torch.float8_e4m3fn
+        and envs.SGLANG_ENABLE_QSA_INDEX_SCORE_DECODE_CUDA.get()
         and q.is_cuda
         and q.shape[0] <= _CUDA_DECODE_MAX_ROWS
         and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3))
-        and q.dtype == torch.float8_e4m3fn
-        and k_cache.dtype == torch.float8_e4m3fn
         and q.shape[-1] == 128
         and k_cache.shape[1] == 16
         and (q.shape[1] if num_query_heads is None else num_query_heads) == 4

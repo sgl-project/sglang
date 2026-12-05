@@ -6,6 +6,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
 #include <sgl_kernel/ptx/barrier.cuh>
@@ -158,13 +159,9 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
     int carry = 0;
     for (int base = 0; base < p.groups; base += 32) {
       int v = base + lane < p.groups ? prefix[base + lane + 1] : 0;
-#pragma unroll
-      for (int o = 1; o < 32; o *= 2) {
-        const int up = __shfl_up_sync(kFull, v, o);
-        if (lane >= o) v += up;
-      }
+      v = device::warp::inclusive_sum(v, lane);
       if (base + lane < p.groups) prefix[base + lane + 1] = v + carry;
-      carry += __shfl_sync(kFull, v, 31);
+      carry += device::warp::broadcast(v, 31);
     }
     if (lane == 0) prefix[0] = 0;
   }
@@ -201,8 +198,8 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
         const int i = 4 * b + j;
         if (i >= n_tiles) break;
         const int s = i % kStages;
-        const int pid = __shfl_sync(kFull, cur, 8 * j + (lane & 7));
-        const bool ok = __shfl_sync(kFull, cur_ok, 8 * j + (lane & 7)) && lane < 8;
+        const int pid = device::warp::broadcast(cur, 8 * j + (lane & 7));
+        const bool ok = device::warp::broadcast(cur_ok, 8 * j + (lane & 7)) && lane < 8;
         const unsigned valid = __ballot_sync(kFull, ok);
         device::ptx::mbar_wait_parity(&sh.empty[s], ((i / kStages) & 1) ^ 1);
         if (lane == 0) device::ptx::mbar_arrive_expect_tx(&sh.full[s], __popc(valid) * kPageBytes);
@@ -242,8 +239,8 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
       for (int j = 0; j < 32 && i0 + j < n_tiles; ++j) {
         const int i = i0 + j;
         const int s = i % kStages;
-        const int pid = __shfl_sync(kFull, cur, j);
-        const bool ok = __shfl_sync(kFull, cur_ok, j);
+        const int pid = device::warp::broadcast(cur, j);
+        const bool ok = device::warp::broadcast(cur_ok, j);
         device::ptx::mbar_wait_parity(&sh.empty[s], ((i / kStages) & 1) ^ 1);
         if (ok) {
           const uint8_t* src = p.k + static_cast<int64_t>(pid) * kPageBytes + lane * 16;
