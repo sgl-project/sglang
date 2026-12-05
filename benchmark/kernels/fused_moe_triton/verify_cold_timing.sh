@@ -47,20 +47,4 @@ print(winner_file, winner)
 PY
     )
 done
-for mode in warm cold; do
-    SGLANG_MOE_CONFIG_DIR="$results/$mode" python "$bench/tuning_fused_moe_triton.py" \
-        --model "$model" --tp-size 1 --dtype "$dtype" --batch-size 1 --l2-state cold \
-        |& tee "$results/rescore-$mode.log"
-    python - "$results/$mode/configs/$version" "$results/rescore-$mode.log" "$results/$mode/" <<'PY'
-import ast, json, math, re, sys
-from pathlib import Path
-config_file, = Path(sys.argv[1]).glob('E=*.json')
-expected = json.loads(config_file.read_text())['1']
-log = Path(sys.argv[2]).read_text()
-assert f'Using MoE kernel config from {sys.argv[3]}' in log
-assert ast.literal_eval(re.search(r'Batch size: 1, config: (.+)', log)[1]) == expected
-latency = float(re.search(r'Kernel time:\s+([0-9.]+) us', log)[1])
-assert math.isfinite(latency) and latency > 0
-PY
-done
-echo "Results: $results"
+MODEL="$model" DTYPE="$dtype" bash "$bench/rescore_cold_timing.sh" "$results"

@@ -8,6 +8,39 @@ import torch
 from tuning_fused_moe_triton import _benchmark_cold, _resolve_l2_state
 
 
+def test_required_config_path(tmp_path, monkeypatch):
+    from sglang.srt.layers.moe.moe_runner.triton_utils import (
+        fused_moe_triton_config as loader,
+    )
+
+    runtime = SimpleNamespace(
+        deterministic=SimpleNamespace(enable_deterministic_inference=False)
+    )
+    monkeypatch.setattr(loader, "get_exec", lambda: runtime)
+    monkeypatch.setattr(loader, "get_device_name", lambda: "test_gpu")
+    monkeypatch.setenv("SGLANG_MOE_CONFIG_DIR", str(tmp_path))
+    filename = loader.get_config_file_name(40, 512, None)
+    version = "triton_" + loader.triton.__version__.replace(".", "_")
+    expected = tmp_path / "configs" / version / filename
+    expected.parent.mkdir(parents=True)
+    other = tmp_path / filename
+    for path in (other, expected):
+        path.write_text('{"1":{"BLOCK_SIZE_K":64}}')
+
+    resolve = loader.get_moe_configs.__wrapped__
+    assert resolve(40, 512, None, required_path=str(expected)) == {
+        1: {"BLOCK_SIZE_K": 64}
+    }
+    with pytest.raises(ValueError, match="Resolved MoE config"):
+        resolve(40, 512, None, required_path=str(other))
+    expected.unlink()
+    with pytest.raises(FileNotFoundError):
+        resolve(40, 512, None, required_path=str(expected))
+    runtime.deterministic.enable_deterministic_inference = True
+    with pytest.raises(ValueError, match="Deterministic inference"):
+        resolve(40, 512, None, required_path=str(expected))
+
+
 def test_auto_policy():
     weights = torch.empty((4, 4), dtype=torch.uint8)
     with patch("tuning_fused_moe_triton._is_hip", False), patch(

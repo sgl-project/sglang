@@ -247,6 +247,19 @@ that the selected JSON configuration is actually loaded. Different GPUs may
 select the same winner; identical winners or differences smaller than run-to-run
 variation do not establish a stable performance improvement.
 
+To repeat only the two cold rescoring runs, reuse the results directory and
+the same GPU, model, dtype and Triton version:
+
+```bash
+bash benchmark/kernels/fused_moe_triton/rescore_cold_timing.sh /path/to/results
+```
+
+Set `MODEL` and `DTYPE` as in the original run if non-default values were used.
+The worker resolves the filename using its device, Triton version and
+`SGLANG_MOE_CONFIG_DIR`. With `--require-config-file`, the resolved path must
+match the requested file and contain the exact batch entry; a mismatch fails
+before timing. Successful rescoring produces `rescore-*-verified.log` files.
+
 `--l2-state warm|cold|auto` selects the timing policy. Benchmarking defaults to
 warm and tuning defaults to auto. Cold timing is NVIDIA-only: every invocation
 in the CUDA graph follows a reduction over at least 256 MiB, and external

@@ -342,6 +342,7 @@ class BenchmarkWorker:
         l2_state: str = "warm",
         l2_auto_threshold: float = 1.5,
         is_dsv4: bool = False,
+        required_config: str | None = None,
     ) -> Tuple[Dict[str, int], float]:
         torch.get_device_module().manual_seed_all(0)
         dtype_str = get_config_dtype_str(
@@ -362,8 +363,13 @@ class BenchmarkWorker:
             block_n,
             block_k,
             per_channel_quant,
+            required_path=required_config,
         )
-        if op_config is None:
+        if required_config is not None:
+            if num_tokens not in op_config:
+                raise ValueError(f"Required config has no batch size {num_tokens}")
+            config = op_config[num_tokens]
+        elif op_config is None:
             config = get_default_config(
                 num_tokens,
                 num_experts,
@@ -468,6 +474,8 @@ class BenchmarkWorker:
 
 
 def main(args: argparse.Namespace):
+    if args.tune and args.require_config_file:
+        raise ValueError("--require-config-file cannot be used with --tune")
     if not math.isfinite(args.l2_auto_threshold) or args.l2_auto_threshold <= 0:
         raise ValueError("--l2-auto-threshold must be finite and positive")
     l2_state = args.l2_state or ("auto" if args.tune else "warm")
@@ -613,6 +621,7 @@ def main(args: argparse.Namespace):
                     l2_state,
                     args.l2_auto_threshold,
                     model_config["architecture"] == "DeepseekV4ForCausalLM",
+                    args.require_config_file,
                 )
                 for batch_size in batch_sizes
             ],
@@ -649,6 +658,10 @@ if __name__ == "__main__":
         help="Tune or benchmark an explicit set of token counts in parallel.",
     )
     parser.add_argument("--tune", action="store_true")
+    parser.add_argument(
+        "--require-config-file",
+        help="Require the worker to resolve this exact config file and batch entry.",
+    )
     parser.add_argument("--l2-state", choices=["warm", "cold", "auto"])
     parser.add_argument("--l2-auto-threshold", type=float, default=1.5)
     parser.add_argument(

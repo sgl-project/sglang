@@ -61,6 +61,8 @@ def get_moe_configs(
     block_k: Optional[int] = 0,
     per_channel_quant: bool = False,
     down_moe: bool = False,
+    *,
+    required_path: Optional[str] = None,
 ) -> Optional[Dict[int, Any]]:
     """
     Return optimized configurations for the fused MoE kernel.
@@ -71,6 +73,8 @@ def get_moe_configs(
     be picked and the associated configuration chosen to invoke the kernel.
     """
     if get_exec().deterministic.enable_deterministic_inference:
+        if required_path is not None:
+            raise ValueError("Deterministic inference disables tuned MoE configs")
         logger.warning(
             "Deterministic inference is enabled, using default MoE kernel config."
         )
@@ -101,7 +105,13 @@ def get_moe_configs(
         version_dir,
         json_file_name,
     )
-    if os.path.exists(config_file_path):
+    if required_path is not None and os.path.realpath(config_file_path) != os.path.realpath(
+        required_path
+    ):
+        raise ValueError(
+            f"Resolved MoE config {config_file_path}, expected {required_path}"
+        )
+    if required_path is not None or os.path.exists(config_file_path):
         with open(config_file_path) as f:
             # Please note that although we find the config files, performance might still be suboptimal.
             # This is because the tuning environment might differ from your current environment.
