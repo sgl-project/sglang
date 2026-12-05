@@ -19,10 +19,10 @@ import threading  # noqa: E402
 
 from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
-    AckTarget,
     CommonKVManager,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
@@ -42,7 +42,7 @@ from sglang.test.scheduler_test_utils import (  # noqa: E402
     idle_sampling_params_pool,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _FakeReq(FakeReq):
@@ -61,6 +61,7 @@ class _FakeReq(FakeReq):
         self.to_finish = None
         self._finished = False
         self.discard_output_reason = None
+        self.pp_linker_verdict_pending = False
         self.return_logprob = False
         self.output_ids = []
         self.weight_version_events = []
@@ -74,6 +75,7 @@ class _FakeReq(FakeReq):
 
 def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched = Scheduler.__new__(Scheduler)
+    sched.enable_unified_cache_external_linker = False
     empty_request_lists(sched)
     sched.enable_continuous_input_polling = False
     sched.result_queue = deque()

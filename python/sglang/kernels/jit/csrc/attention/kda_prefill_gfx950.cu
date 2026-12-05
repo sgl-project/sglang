@@ -2,9 +2,9 @@
 // KDA (Kimi Delta Attention) chunked prefill for gfx950 (MI350X / MI355X).
 //
 // Inputs are bf16 q, k, v, raw gates and raw beta of shape [1, T, H, 128] with cu_seqlens; the gate (A_log,
-// dt_bias, lower bound -5), the beta sigmoid and the q / k L2 norms are applied here.  Each sequence's fp32
-// [128, 128] state per head is read from its slot of the state pool and overwritten with the final state;
-// optionally the state after one chunk is copied to track_state.
+// dt_bias, lower bound -5), the beta sigmoid and the q / k L2 norms are applied here.  Each sequence's
+// [128, 128] state per head is read from its slot of the fp32 or bf16 state pool, carried in fp32, and
+// overwritten with the final state; optionally the fp32 state after one chunk is copied to track_state.
 //
 // Two phases.  kda_intra_kernel computes the intra-chunk terms of every (64-token chunk, head) into a workspace
 // block (normalized q and k, decayed keys, the UT transform of the chunk's delta rule, intra-chunk attention).  A
@@ -32,12 +32,20 @@
 //    8. pipelined fused kernel (fused)
 //    9. kernel entry points
 //   10. host: path selection and launch
-//   11. torch binding
+//   11. JIT binding
+
+#include <sgl_kernel/ffi.h>
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
 
 #include <hip/hip_runtime.h>
 
 #include <stddef.h>
 #include <stdint.h>
+
+namespace sglang {
 
 // =====================================================================================================================
 // 1. Common helpers
@@ -53,15 +61,15 @@ typedef float f32x2 __attribute__((ext_vector_type(2)));
 #define DEVM __device__ __forceinline__  // member functions (staging policies)
 
 // two fp32 -> packed bf16 pair (round to nearest even), one packed-convert instruction on gfx950
-typedef __bf16 bf16x2_t __attribute__((ext_vector_type(2)));
+typedef __bf16 bf16x2_vec __attribute__((ext_vector_type(2)));
 DEVI uint32_t pk_bf16(float lo, float hi) {
   f32x2 f;
   f[0] = lo;
   f[1] = hi;
-  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_t));
+  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_vec));
 }
 DEVI uint32_t pk2(f32x2 f) {
-  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_t));
+  return __builtin_bit_cast(uint32_t, __builtin_convertvector(f, bf16x2_vec));
 }
 DEVI float bf_lo(uint32_t u) {
   return __uint_as_float(u << 16);
@@ -142,6 +150,25 @@ DEVI u32x4 acc_pair_to_bf16(f32x4 lo, f32x4 hi) {
   r[2] = pk_bf16(hi[0], hi[1]);
   r[3] = pk_bf16(hi[2], hi[3]);
   return r;
+}
+// four consecutive state-pool elements: fp32, or bf16 bits rounded to nearest even on store
+DEVI f32x4 ld_state4(const float* p) {
+  return *(const f32x4*)p;
+}
+DEVI f32x4 ld_state4(const uint16_t* p) {
+  const u32x2 r = *(const u32x2*)p;
+  f32x4 s;
+  s[0] = bf_lo(r[0]);
+  s[1] = bf_hi(r[0]);
+  s[2] = bf_lo(r[1]);
+  s[3] = bf_hi(r[1]);
+  return s;
+}
+DEVI void st_state4(float* p, f32x4 s) {
+  *(f32x4*)p = s;
+}
+DEVI void st_state4(uint16_t* p, f32x4 s) {
+  *(u32x2*)p = pack4(s[0], s[1], s[2], s[3]);
 }
 DEVI f32x4 zero4() {
   f32x4 z;
@@ -1268,16 +1295,16 @@ DEVI RecurSeq recur_seq(int p, const int* __restrict__ cu, int N) {
 // 5. Whole-head and value-half walks (vs1, vs2)
 // =====================================================================================================================
 
-template <int VS, int PFD>
+template <int VS, int PFD, class ST>
 DEVI void kda_recur_body_t(
     char* smem,
     const char* __restrict__ gbuf,
     const uint16_t* __restrict__ v,
-    const float* h0,
+    const ST* h0,
     const int* __restrict__ cu,
     const int* __restrict__ slots,
     uint16_t* __restrict__ o,
-    float* ht,
+    ST* ht,
     float* __restrict__ track_state,
     const long long* __restrict__ track_chunk_idx,
     char* __restrict__ trash,
@@ -1315,10 +1342,10 @@ DEVI void kda_recur_body_t(
   const int len = (int)sq.len;
   const int nch = sq.nch;
   f32x4 S[8];
-  const float* h0p = h0 + ((size_t)slots[n] * H + h) * (KD * KD);
+  const ST* h0p = h0 + ((size_t)slots[n] * H + h) * (KD * KD);
 #pragma unroll
   for (int mt = 0; mt < 8; ++mt)
-    S[mt] = *(const f32x4*)(h0p + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
+    S[mt] = ld_state4(h0p + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
   const long long track_c = track_chunk_idx ? track_chunk_idx[n] : -1;
   if (nch > 0) {
     const size_t bstride = (size_t)H * GB_BYTES;
@@ -1396,10 +1423,10 @@ DEVI void kda_recur_body_t(
 #undef CH_FETCH
 #undef CH_L
   }
-  float* htp = ht + ((size_t)slots[n] * H + h) * (KD * KD);
+  ST* htp = ht + ((size_t)slots[n] * H + h) * (KD * KD);
 #pragma unroll
   for (int mt = 0; mt < 8; ++mt)
-    *(f32x4*)(htp + (16 * sw + lr) * KD + 16 * mt + 4 * lg) = S[mt];
+    st_state4(htp + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
 }
 
 // =====================================================================================================================
@@ -1417,16 +1444,16 @@ DEVI void recur_wg_map(int bid, int N, int H, int& ph, int& pt) {
     ph = full / VS + (bid - full) / VS;
   }
 }
-template <int VS>
+template <int VS, class ST>
 DEVI void kda_recur_body_ws(
     char* smem,
     const char* __restrict__ gbuf,
     const uint16_t* __restrict__ v,
-    const float* h0,
+    const ST* h0,
     const int* __restrict__ cu,
     const int* __restrict__ slots,
     uint16_t* __restrict__ o,
-    float* ht,
+    ST* ht,
     char* __restrict__ trash,
     int T,
     int H,
@@ -1458,10 +1485,10 @@ DEVI void kda_recur_body_ws(
   if (wu < NM) {
     const int sw = wu + NM * pt;
     f32x4 S[8];
-    const float* h0p = h0 + ((size_t)slots[n] * H + h) * (KD * KD);
+    const ST* h0p = h0 + ((size_t)slots[n] * H + h) * (KD * KD);
 #pragma unroll
     for (int mt = 0; mt < 8; ++mt)
-      S[mt] = *(const f32x4*)(h0p + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
+      S[mt] = ld_state4(h0p + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
     if (nch > 0) {
       StageNone st;
       SYNC();
@@ -1471,10 +1498,10 @@ DEVI void kda_recur_body_ws(
         SYNC();
       }
     }
-    float* htp = ht + ((size_t)slots[n] * H + h) * (KD * KD);
+    ST* htp = ht + ((size_t)slots[n] * H + h) * (KD * KD);
 #pragma unroll
     for (int mt = 0; mt < 8; ++mt)
-      *(f32x4*)(htp + (16 * sw + lr) * KD + 16 * mt + 4 * lg) = S[mt];
+      st_state4(htp + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
   } else if (nch > 0) {
     const int lt = tid - 64 * NM;
 #define CH_FETCH_L(Pd, VPd, BPd, c) \
@@ -1682,16 +1709,16 @@ DEVI void grp_load(
 // the end state B_g from a zero state and the transition M_g = prod_c (diag(decay_c) - W_c^T Kg_c) (the same
 // step from the identity with zero values).  kda_recur_grp_scan chains E_{g+1} = E_g M_g + B_g, then pass 1
 // walks groups 1..G-1 from E_g.  gst holds E, B and M as three [G, H, 128, 128] fp32 arrays.
-template <int VS>
+template <int VS, class ST>
 DEVI void kda_recur_body_grp(
     char* smem,
     const char* __restrict__ gbuf,
     const uint16_t* __restrict__ v,
-    const float* h0,
+    const ST* h0,
     const int* __restrict__ cu,
     const int* __restrict__ slots,
     uint16_t* __restrict__ o,
-    float* ht,
+    ST* ht,
     float* __restrict__ track_state,
     const long long* __restrict__ track_chunk_idx,
     float* __restrict__ gst,
@@ -1729,12 +1756,16 @@ DEVI void kda_recur_body_grp(
   if (wu < NM) {
     const int sw = wu + NM * pt;
     f32x4 S[8];
-    const float* src =
-        pass ? gst + ((size_t)grp * H + h) * hs : (mode == 0 ? h0 + ((size_t)slots[0] * H + h) * hs : nullptr);
-    if (src) {
+    if (pass) {
+      const float* src = gst + ((size_t)grp * H + h) * hs;
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt)
-        S[mt] = *(const f32x4*)(src + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
+        S[mt] = ld_state4(src + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
+    } else if (mode == 0) {
+      const ST* src = h0 + ((size_t)slots[0] * H + h) * hs;
+#pragma unroll
+      for (int mt = 0; mt < 8; ++mt)
+        S[mt] = ld_state4(src + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
     } else {
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt)
@@ -1763,12 +1794,18 @@ DEVI void kda_recur_body_grp(
           grp_walk<VS, false, false>(S, smem, o, trash, nullptr, -1, bos, len, nch, H, h, sw, wu, lane, lg, lr);
       }
     }
-    float* dst = pass ? (grp == G - 1 ? ht + ((size_t)slots[0] * H + h) * hs : nullptr)
-                      : gst + (size_t)mode * gs + ((size_t)(mode ? grp : 1) * H + h) * hs;
-    if (dst) {
+    if (pass) {
+      if (grp == G - 1) {
+        ST* dst = ht + ((size_t)slots[0] * H + h) * hs;
+#pragma unroll
+        for (int mt = 0; mt < 8; ++mt)
+          st_state4(dst + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
+      }
+    } else {
+      float* dst = gst + (size_t)mode * gs + ((size_t)(mode ? grp : 1) * H + h) * hs;
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt)
-        *(f32x4*)(dst + (16 * sw + lr) * KD + 16 * mt + 4 * lg) = S[mt];
+        st_state4(dst + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
     }
   } else if constexpr (VS > 1) {
     if (nch > 0) {
@@ -2272,6 +2309,7 @@ struct FusedPF2 {
     fused_load_qk(r, t0n, Ln, q, k, H, h, w, lg, lr);
   }
 };
+template <class ST>
 DEVI void kda_fused_body_pipe(
     char* smem,
     const uint16_t* __restrict__ q,
@@ -2281,11 +2319,11 @@ DEVI void kda_fused_body_pipe(
     const uint16_t* __restrict__ beta,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
-    const float* h0,
+    const ST* h0,
     const int* __restrict__ cu,
     const int* __restrict__ slots,
     uint16_t* __restrict__ o,
-    float* ht,
+    ST* ht,
     char* __restrict__ trash,
     int T,
     int H,
@@ -2330,11 +2368,11 @@ DEVI void kda_fused_body_pipe(
     f32x4 S0[8], S1[8];
     {
       const int l0 = opq_lane(opq_pre(smem, wu));
-      const float* h0p = h0 + ((size_t)slots[n] * H + h) * (KD * KD);
+      const ST* h0p = h0 + ((size_t)slots[n] * H + h) * (KD * KD);
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt) {
-        S0[mt] = *(const f32x4*)(h0p + (16 * sw0 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4));
-        S1[mt] = *(const f32x4*)(h0p + (16 * sw1 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4));
+        S0[mt] = ld_state4(h0p + (16 * sw0 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4));
+        S1[mt] = ld_state4(h0p + (16 * sw1 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4));
       }
     }
     if (nch > 0) {
@@ -2386,11 +2424,11 @@ DEVI void kda_fused_body_pipe(
     }
     {
       const int l0 = opq_lane(opq_pre(smem, wu));
-      float* htp = ht + ((size_t)slots[n] * H + h) * (KD * KD);
+      ST* htp = ht + ((size_t)slots[n] * H + h) * (KD * KD);
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt) {
-        *(f32x4*)(htp + (16 * sw0 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4)) = S0[mt];
-        *(f32x4*)(htp + (16 * sw1 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4)) = S1[mt];
+        st_state4(htp + (16 * sw0 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4), S0[mt]);
+        st_state4(htp + (16 * sw1 + (l0 & 15)) * KD + 16 * mt + 4 * (l0 >> 4), S1[mt]);
       }
     }
   }
@@ -2422,15 +2460,15 @@ extern "C" __global__ void __launch_bounds__(256, 3) kda_intra_kernel(
 
 // one (sequence, head) chain per workgroup (VS = 1) or per value half (VS = 2).  The value-half build has
 // a two-wave register budget so that its MFMAs keep the state in VGPRs.
-#define KDA_RECUR_KERNEL(NAME, BOUND, VS, SMEM)                                                                      \
+#define KDA_RECUR_KERNEL(NAME, BOUND, VS, SMEM, ST)                                                                  \
   extern "C" __global__ void BOUND NAME(                                                                             \
       const char* __restrict__ gbuf,                                                                                 \
       const uint16_t* __restrict__ v,                                                                                \
-      const float* h0,                                                                                               \
+      const ST* h0,                                                                                                  \
       const int* __restrict__ cu,                                                                                    \
       const int* __restrict__ slots,                                                                                 \
       uint16_t* __restrict__ o,                                                                                      \
-      float* ht,                                                                                                     \
+      ST* ht,                                                                                                        \
       float* __restrict__ track_state,                                                                               \
       const long long* __restrict__ track_chunk_idx,                                                                 \
       char* __restrict__ trash,                                                                                      \
@@ -2440,21 +2478,23 @@ extern "C" __global__ void __launch_bounds__(256, 3) kda_intra_kernel(
     __shared__ __attribute__((aligned(16))) char smem[SMEM];                                                         \
     kda_recur_body_t<VS, 1>(smem, gbuf, v, h0, cu, slots, o, ht, track_state, track_chunk_idx, trash, T, H, N, BID); \
   }
-KDA_RECUR_KERNEL(kda_recur_kernel_vs2, __launch_bounds__(256, 2), 2, SMEM_B2)
-KDA_RECUR_KERNEL(kda_recur_kernel_vs1, __launch_bounds__(512), 1, SMEM_B1)
+KDA_RECUR_KERNEL(kda_recur_kernel_vs2, __launch_bounds__(256, 2), 2, SMEM_B2, float)
+KDA_RECUR_KERNEL(kda_recur_kernel_vs1, __launch_bounds__(512), 1, SMEM_B1, float)
+KDA_RECUR_KERNEL(kda_recur_kernel_vs2_bf16, __launch_bounds__(256, 2), 2, SMEM_B2, uint16_t)
+KDA_RECUR_KERNEL(kda_recur_kernel_vs1_bf16, __launch_bounds__(512), 1, SMEM_B1, uint16_t)
 
 // warp-specialized value-part workgroups: NM math waves + NM loader waves (NM = 8 / VS).
 // ws2: value halves, 512 threads (two waves per SIMD, so at most 256 registers each, VGPR-form
 // MFMAs); ws4: value quarters (4 N H <= #CU), 256 threads, two-wave budget.
-#define KDA_RECUR_WS_KERNEL(NAME, BOUND, VS, SMEM)                                      \
+#define KDA_RECUR_WS_KERNEL(NAME, BOUND, VS, SMEM, ST)                                  \
   extern "C" __global__ void BOUND NAME(                                                \
       const char* __restrict__ gbuf,                                                    \
       const uint16_t* __restrict__ v,                                                   \
-      const float* h0,                                                                  \
+      const ST* h0,                                                                     \
       const int* __restrict__ cu,                                                       \
       const int* __restrict__ slots,                                                    \
       uint16_t* __restrict__ o,                                                         \
-      float* ht,                                                                        \
+      ST* ht,                                                                           \
       char* __restrict__ trash,                                                         \
       int T,                                                                            \
       int H,                                                                            \
@@ -2462,19 +2502,21 @@ KDA_RECUR_KERNEL(kda_recur_kernel_vs1, __launch_bounds__(512), 1, SMEM_B1)
     __shared__ __attribute__((aligned(16))) char smem[SMEM];                            \
     kda_recur_body_ws<VS>(smem, gbuf, v, h0, cu, slots, o, ht, trash, T, H, N, BID, N); \
   }
-KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws2, __launch_bounds__(512), 2, SMEM_B2)
-KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws4, __launch_bounds__(256, 2), 4, SMEM_B4)
+KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws2, __launch_bounds__(512), 2, SMEM_B2, float)
+KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws4, __launch_bounds__(256, 2), 4, SMEM_B4, float)
+KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws2_bf16, __launch_bounds__(512), 2, SMEM_B2, uint16_t)
+KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws4_bf16, __launch_bounds__(256, 2), 4, SMEM_B4, uint16_t)
 
 // sequence-group passes of one long sequence (kda_recur_body_grp), same workgroup shapes as ws2 / ws4 / vs1
-#define KDA_RECUR_GRP_KERNEL(NAME, BOUND, VS, SMEM)                                                          \
+#define KDA_RECUR_GRP_KERNEL(NAME, BOUND, VS, SMEM, ST)                                                      \
   extern "C" __global__ void BOUND NAME(                                                                     \
       const char* __restrict__ gbuf,                                                                         \
       const uint16_t* __restrict__ v,                                                                        \
-      const float* h0,                                                                                       \
+      const ST* h0,                                                                                          \
       const int* __restrict__ cu,                                                                            \
       const int* __restrict__ slots,                                                                         \
       uint16_t* __restrict__ o,                                                                              \
-      float* ht,                                                                                             \
+      ST* ht,                                                                                                \
       float* __restrict__ track_state,                                                                       \
       const long long* __restrict__ track_chunk_idx,                                                         \
       float* __restrict__ gst,                                                                               \
@@ -2487,9 +2529,12 @@ KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws4, __launch_bounds__(256, 2), 4, SMEM_B4)
     kda_recur_body_grp<VS>(                                                                                  \
         smem, gbuf, v, h0, cu, slots, o, ht, track_state, track_chunk_idx, gst, trash, H, G, gc, pass, BID); \
   }
-KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws2, __launch_bounds__(512), 2, SMEM_B2)
-KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws4, __launch_bounds__(256, 2), 4, SMEM_B4)
-KDA_RECUR_GRP_KERNEL(kda_recur_grp_vs1, __launch_bounds__(512), 1, SMEM_B1)
+KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws2, __launch_bounds__(512), 2, SMEM_B2, float)
+KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws4, __launch_bounds__(256, 2), 4, SMEM_B4, float)
+KDA_RECUR_GRP_KERNEL(kda_recur_grp_vs1, __launch_bounds__(512), 1, SMEM_B1, float)
+KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws2_bf16, __launch_bounds__(512), 2, SMEM_B2, uint16_t)
+KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws4_bf16, __launch_bounds__(256, 2), 4, SMEM_B4, uint16_t)
+KDA_RECUR_GRP_KERNEL(kda_recur_grp_vs1_bf16, __launch_bounds__(512), 1, SMEM_B1, uint16_t)
 
 // entry states of the sequence groups, E_{g+1} = E_g M_g + B_g for g = 1..G-2 in fp32: one 512-thread
 // workgroup per (head, 16 value rows), wave w computes the key columns 16 w .. 16 w + 15
@@ -2542,27 +2587,56 @@ extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(float* __re
 // pipelined fused kernel: one 512-thread workgroup per (sequence, head) keeps the
 // chunk's block in LDS (one workgroup per CU); waves 0-3 run the intra phase of chunk c + 1 while waves 4-7 run
 // the recurrence step of chunk c (two 16-column state tiles each)
-extern "C" __global__ void __launch_bounds__(512) kda_fusedp_kernel(
-    const uint16_t* __restrict__ q,
-    const uint16_t* __restrict__ k,
-    const uint16_t* __restrict__ v,
-    const uint16_t* __restrict__ g,
-    const uint16_t* __restrict__ beta,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    const float* h0,
-    const int* __restrict__ cu,
-    const int* __restrict__ slots,
-    uint16_t* __restrict__ o,
-    float* ht,
-    char* __restrict__ trash,
-    int T,
-    int H,
-    int N,
-    float scale) {
-  __shared__ __attribute__((aligned(16))) char smem[SMEM_FP];
-  kda_fused_body_pipe(smem, q, k, v, g, beta, A_log, dt_bias, h0, cu, slots, o, ht, trash, T, H, N, scale, BID);
-}
+#define KDA_FUSEDP_KERNEL(NAME, ST)                                                                                \
+  extern "C" __global__ void __launch_bounds__(512) NAME(                                                          \
+      const uint16_t* __restrict__ q,                                                                              \
+      const uint16_t* __restrict__ k,                                                                              \
+      const uint16_t* __restrict__ v,                                                                              \
+      const uint16_t* __restrict__ g,                                                                              \
+      const uint16_t* __restrict__ beta,                                                                           \
+      const float* __restrict__ A_log,                                                                             \
+      const float* __restrict__ dt_bias,                                                                           \
+      const ST* h0,                                                                                                \
+      const int* __restrict__ cu,                                                                                  \
+      const int* __restrict__ slots,                                                                               \
+      uint16_t* __restrict__ o,                                                                                    \
+      ST* ht,                                                                                                      \
+      char* __restrict__ trash,                                                                                    \
+      int T,                                                                                                       \
+      int H,                                                                                                       \
+      int N,                                                                                                       \
+      float scale) {                                                                                               \
+    __shared__ __attribute__((aligned(16))) char smem[SMEM_FP];                                                    \
+    kda_fused_body_pipe(smem, q, k, v, g, beta, A_log, dt_bias, h0, cu, slots, o, ht, trash, T, H, N, scale, BID); \
+  }
+KDA_FUSEDP_KERNEL(kda_fusedp_kernel, float)
+KDA_FUSEDP_KERNEL(kda_fusedp_kernel_bf16, uint16_t)
+
+// the recurrence entry points for one state-pool element type
+template <class ST>
+struct KdaRecurKernels;
+template <>
+struct KdaRecurKernels<float> {
+  static constexpr auto fused = kda_fusedp_kernel;
+  static constexpr auto vs1 = kda_recur_kernel_vs1;
+  static constexpr auto vs2 = kda_recur_kernel_vs2;
+  static constexpr auto ws2 = kda_recur_kernel_ws2;
+  static constexpr auto ws4 = kda_recur_kernel_ws4;
+  static constexpr auto grp_vs1 = kda_recur_grp_vs1;
+  static constexpr auto grp_ws2 = kda_recur_grp_ws2;
+  static constexpr auto grp_ws4 = kda_recur_grp_ws4;
+};
+template <>
+struct KdaRecurKernels<uint16_t> {
+  static constexpr auto fused = kda_fusedp_kernel_bf16;
+  static constexpr auto vs1 = kda_recur_kernel_vs1_bf16;
+  static constexpr auto vs2 = kda_recur_kernel_vs2_bf16;
+  static constexpr auto ws2 = kda_recur_kernel_ws2_bf16;
+  static constexpr auto ws4 = kda_recur_kernel_ws4_bf16;
+  static constexpr auto grp_vs1 = kda_recur_grp_vs1_bf16;
+  static constexpr auto grp_ws2 = kda_recur_grp_ws2_bf16;
+  static constexpr auto grp_ws4 = kda_recur_grp_ws4_bf16;
+};
 
 // =====================================================================================================================
 // 10. Host: path selection and launch
@@ -2611,6 +2685,7 @@ kda_recur_path(int64_t T, int64_t H, int64_t N, int64_t max_seqlen, bool trackin
 }
 
 // state[slots[n]] holds the initial state of sequence n and receives its final state
+template <class ST>
 static void kda_fwd_launch(
     const uint16_t* q,
     const uint16_t* k,
@@ -2619,7 +2694,7 @@ static void kda_fwd_launch(
     const uint16_t* beta,
     const float* A_log,
     const float* dt_bias,
-    float* state,
+    ST* state,
     const int* cu,
     const int* slots,
     uint16_t* o,
@@ -2635,6 +2710,7 @@ static void kda_fwd_launch(
     int ncu,
     hipStream_t stream) {
   if (N <= 0 || H <= 0) return;
+  using K = KdaRecurKernels<ST>;
   // path_seqs > 0: N is a padded bound (a captured batch), pick the path for path_seqs real sequences
   const KdaPath path = path_seqs > 0 ? kda_recur_path(T, H, path_seqs, max_seqlen, track_state != nullptr, false, ncu)
                                      : kda_recur_path(T, H, N, max_seqlen, track_state != nullptr, true, ncu);
@@ -2643,7 +2719,7 @@ static void kda_fwd_launch(
   char* trash = gbuf + (size_t)nwork * GB_BYTES;
   if (path == KDA_FUSED) {
     hipLaunchKernelGGL(
-        kda_fusedp_kernel,
+        K::fused,
         dim3(N * H),
         dim3(512),
         0,
@@ -2718,11 +2794,11 @@ static void kda_fwd_launch(
       pass)
         const int vs = kda_grp_vs(items, H, ncu);
         if (vs == 4)
-          KDA_LAUNCH_GRP(kda_recur_grp_ws4, 4);
+          KDA_LAUNCH_GRP(K::grp_ws4, 4);
         else if (vs == 2)
-          KDA_LAUNCH_GRP(kda_recur_grp_ws2, 2);
+          KDA_LAUNCH_GRP(K::grp_ws2, 2);
         else
-          KDA_LAUNCH_GRP(kda_recur_grp_vs1, 1);
+          KDA_LAUNCH_GRP(K::grp_vs1, 1);
 #undef KDA_LAUNCH_GRP
       }
       break;
@@ -2730,46 +2806,16 @@ static void kda_fwd_launch(
     case KDA_WS4:
       // 2 math + 2 loader waves per workgroup, the four parts of a head on one XCD
       hipLaunchKernelGGL(
-          kda_recur_kernel_ws4,
-          dim3(N * H * 4),
-          dim3(256),
-          0,
-          stream,
-          gbuf,
-          v,
-          state,
-          cu,
-          slots,
-          o,
-          state,
-          trash,
-          T,
-          H,
-          N);
+          K::ws4, dim3(N * H * 4), dim3(256), 0, stream, gbuf, v, state, cu, slots, o, state, trash, T, H, N);
       break;
     case KDA_WS2:
       // 4 math + 4 loader waves per workgroup
       hipLaunchKernelGGL(
-          kda_recur_kernel_ws2,
-          dim3(N * H * 2),
-          dim3(512),
-          0,
-          stream,
-          gbuf,
-          v,
-          state,
-          cu,
-          slots,
-          o,
-          state,
-          trash,
-          T,
-          H,
-          N);
+          K::ws2, dim3(N * H * 2), dim3(512), 0, stream, gbuf, v, state, cu, slots, o, state, trash, T, H, N);
       break;
     case KDA_VS2:
       hipLaunchKernelGGL(
-          kda_recur_kernel_vs2,
+          K::vs2,
           dim3(N * H * 2),
           dim3(256),
           0,
@@ -2790,7 +2836,7 @@ static void kda_fwd_launch(
       break;
     default:
       hipLaunchKernelGGL(
-          kda_recur_kernel_vs1,
+          K::vs1,
           dim3(N * H),
           dim3(512),
           0,
@@ -2813,110 +2859,94 @@ static void kda_fwd_launch(
 }
 
 // =====================================================================================================================
-// 11. Torch binding
+// 11. JIT binding
 // =====================================================================================================================
 
-#include <ATen/hip/HIPContext.h>
-#include <torch/extension.h>
-
 // ssm_states[cache_indices[n]] holds the initial state of sequence n and is overwritten with its final state
-torch::Tensor kda_prefill_gfx950(
-    torch::Tensor q,
-    torch::Tensor k,
-    torch::Tensor v,
-    torch::Tensor g,
-    torch::Tensor beta,
-    torch::Tensor A_log,
-    torch::Tensor dt_bias,
-    torch::Tensor ssm_states,
-    torch::Tensor cache_indices,
-    torch::Tensor cu_seqlens,
+void kda_prefill_gfx950(
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView k,
+    tvm::ffi::TensorView v,
+    tvm::ffi::TensorView g,
+    tvm::ffi::TensorView beta,
+    tvm::ffi::TensorView A_log,
+    tvm::ffi::TensorView dt_bias,
+    tvm::ffi::TensorView ssm_states,
+    tvm::ffi::TensorView cache_indices,
+    tvm::ffi::TensorView cu_seqlens,
     int64_t max_seqlen,
-    torch::Tensor track_state,
-    torch::Tensor track_chunk_idx,
+    tvm::ffi::TensorView track_state,
+    tvm::ffi::TensorView track_chunk_idx,
     double scale,
-    int64_t path_seqs) {
-  TORCH_CHECK(q.is_cuda(), "q must be on a GPU");
-  TORCH_CHECK(q.scalar_type() == at::ScalarType::BFloat16, "q must be bf16");
-  TORCH_CHECK(
-      k.sizes() == q.sizes() && v.sizes() == q.sizes() && g.sizes() == q.sizes(),
-      "q, k, v, and g must have the same shape");
-  TORCH_CHECK(q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128, "q must have shape [1, T, H, 128]");
-  TORCH_CHECK(
-      beta.dim() == 3 && beta.size(0) == 1 && beta.size(1) == q.size(1) && beta.size(2) == q.size(2),
-      "beta must have shape [1, T, H]");
-  TORCH_CHECK(ssm_states.scalar_type() == at::ScalarType::Float, "ssm_states must be fp32");
-  TORCH_CHECK(
-      ssm_states.dim() == 4 && ssm_states.size(1) == q.size(2) && ssm_states.size(2) == 128 &&
-          ssm_states.size(3) == 128,
-      "ssm_states must have shape [S, H, 128, 128]");
-  TORCH_CHECK(
-      cache_indices.scalar_type() == at::ScalarType::Int && cache_indices.dim() == 1,
-      "cache_indices must be int32 and one-dimensional");
-  TORCH_CHECK(
-      cu_seqlens.scalar_type() == at::ScalarType::Int && cu_seqlens.dim() == 1,
-      "cu_seqlens must be int32 and one-dimensional");
-  TORCH_CHECK(
-      A_log.scalar_type() == at::ScalarType::Float && A_log.numel() == q.size(2), "A_log must be fp32 with H elements");
-  TORCH_CHECK(
-      dt_bias.scalar_type() == at::ScalarType::Float && dt_bias.numel() == q.size(2) * 128,
-      "dt_bias must be fp32 with H*128 elements");
-  TORCH_CHECK(
-      q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && g.is_contiguous() && beta.is_contiguous() &&
-          A_log.is_contiguous() && dt_bias.is_contiguous() && ssm_states.is_contiguous() &&
-          cache_indices.is_contiguous() && cu_seqlens.is_contiguous(),
-      "all inputs must be contiguous");
+    int64_t path_seqs,
+    tvm::ffi::TensorView output) {
+  using namespace host;
+  auto device = SymbolicDevice{};
+  auto tokens = SymbolicSize{"tokens"};
+  auto heads = SymbolicSize{"heads"};
+  auto slots = SymbolicSize{"slots"};
+  auto seqs = SymbolicSize{"sequences"};
+  TensorMatcher({1, tokens, heads, 128})
+      .with_dtype<bf16_t>()
+      .with_device<kDLGPU>(device)
+      .verify(q)
+      .verify(k)
+      .verify(v)
+      .verify(g)
+      .verify(output);
+  TensorMatcher({1, tokens, heads}).with_dtype<bf16_t>().with_device(device).verify(beta);
+  TensorMatcher({slots, heads, 128, 128}).with_dtype<float, bf16_t>().with_device(device).verify(ssm_states);
+  TensorMatcher({seqs}).with_dtype<int32_t>().with_device(device).verify(cache_indices);
 
-  const int64_t T = q.size(1);
-  const int64_t H = q.size(2);
-  const int64_t N = cache_indices.numel();
-  TORCH_CHECK(cu_seqlens.numel() == N + 1, "cu_seqlens must contain N+1 offsets");
+  const auto T = tokens.unwrap();
+  const auto H = heads.unwrap();
+  const auto N = seqs.unwrap();
+  TensorMatcher({N + 1}).with_dtype<int32_t>().with_device(device).verify(cu_seqlens);
+  CHECK_HOST(is_type<float>(A_log.dtype()) && A_log.numel() == H && A_log.IsContiguous())
+      << "A_log must be contiguous fp32 with H elements";
+  CHECK_HOST(is_type<float>(dt_bias.dtype()) && dt_bias.numel() == H * 128 && dt_bias.IsContiguous())
+      << "dt_bias must be contiguous fp32 with H*128 elements";
   const bool tracking = track_state.numel() != 0;
-  TORCH_CHECK(tracking == (track_chunk_idx.numel() != 0), "track_state and track_chunk_idx must be passed together");
+  CHECK_HOST(tracking == (track_chunk_idx.numel() != 0)) << "tracking tensors must be passed together";
   if (tracking) {
-    TORCH_CHECK(
-        track_state.scalar_type() == at::ScalarType::Float &&
-            track_state.sizes() == at::IntArrayRef({N, H, 128, 128}) && track_state.is_contiguous(),
-        "track_state must be contiguous fp32 [N, H, 128, 128]");
-    TORCH_CHECK(
-        track_chunk_idx.scalar_type() == at::ScalarType::Long && track_chunk_idx.numel() == N &&
-            track_chunk_idx.is_contiguous(),
-        "track_chunk_idx must be contiguous int64 [N]");
+    TensorMatcher({N, heads, 128, 128}).with_dtype<float>().with_device(device).verify(track_state);
+    TensorMatcher({N}).with_dtype<int64_t>().with_device(device).verify(track_chunk_idx);
   }
 
-  auto output = torch::empty_like(q);
-  const int ncu = at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+  const int ncu = host::runtime::get_sm_count(device.unwrap().device_id);
   const int64_t gbuf_bytes = (T / KC + N) * H * GB_BYTES;
-  auto workspace =
-      torch::empty({gbuf_bytes + 4096 + kda_grp_state_bytes(T, H, N, ncu)}, q.options().dtype(at::ScalarType::Byte));
-  const hipStream_t stream = at::hip::getCurrentHIPStream();
+  auto workspace = ffi::alloc_workspace_tensor(gbuf_bytes + 4096 + kda_grp_state_bytes(T, H, N, ncu), q.device());
+  const hipStream_t stream = LaunchKernel::resolve_device(q.device());
 
-  kda_fwd_launch(
-      reinterpret_cast<const uint16_t*>(q.data_ptr()),
-      reinterpret_cast<const uint16_t*>(k.data_ptr()),
-      reinterpret_cast<const uint16_t*>(v.data_ptr()),
-      reinterpret_cast<const uint16_t*>(g.data_ptr()),
-      reinterpret_cast<const uint16_t*>(beta.data_ptr()),
-      A_log.data_ptr<float>(),
-      dt_bias.data_ptr<float>(),
-      ssm_states.data_ptr<float>(),
-      cu_seqlens.data_ptr<int>(),
-      cache_indices.data_ptr<int>(),
-      reinterpret_cast<uint16_t*>(output.data_ptr()),
-      tracking ? track_state.data_ptr<float>() : nullptr,
-      tracking ? reinterpret_cast<const long long*>(track_chunk_idx.data_ptr<int64_t>()) : nullptr,
-      reinterpret_cast<char*>(workspace.data_ptr()),
-      (int)T,
-      (int)H,
-      (int)N,
-      (int)max_seqlen,
-      (int)path_seqs,
-      (float)scale,
-      ncu,
-      stream);
-  return output;
+  const auto launch = [&](auto* state) {
+    kda_fwd_launch(
+        reinterpret_cast<const uint16_t*>(q.data_ptr()),
+        reinterpret_cast<const uint16_t*>(k.data_ptr()),
+        reinterpret_cast<const uint16_t*>(v.data_ptr()),
+        reinterpret_cast<const uint16_t*>(g.data_ptr()),
+        reinterpret_cast<const uint16_t*>(beta.data_ptr()),
+        static_cast<float*>(A_log.data_ptr()),
+        static_cast<float*>(dt_bias.data_ptr()),
+        state,
+        static_cast<int*>(cu_seqlens.data_ptr()),
+        static_cast<int*>(cache_indices.data_ptr()),
+        reinterpret_cast<uint16_t*>(output.data_ptr()),
+        tracking ? static_cast<float*>(track_state.data_ptr()) : nullptr,
+        tracking ? reinterpret_cast<const long long*>(track_chunk_idx.data_ptr()) : nullptr,
+        reinterpret_cast<char*>(workspace.data_ptr()),
+        (int)T,
+        (int)H,
+        (int)N,
+        (int)max_seqlen,
+        (int)path_seqs,
+        (float)scale,
+        ncu,
+        stream);
+  };
+  if (is_type<bf16_t>(ssm_states.dtype()))
+    launch(reinterpret_cast<uint16_t*>(ssm_states.data_ptr()));
+  else
+    launch(static_cast<float*>(ssm_states.data_ptr()));
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("kda_prefill_gfx950", &kda_prefill_gfx950, "gfx950 KDA prefill forward");
-}
+}  // namespace sglang
