@@ -2996,13 +2996,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
 
         w13_weight_scale_2 = layer.w13_weight_scale_2
-        if layer.moe_runner_config.is_gated and (
-            self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe
+        if (
+            layer.moe_runner_config.is_gated
+            and (
+                self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe
+            )
+            and w13_weight_scale_2.dim() == 2
+            and w13_weight_scale_2.shape[1] >= 2
         ):
             # These runners take one GEMM1 scale (g1_alphas) for w1 and w3.
             # Fold before the CuTe DSL interleave, while the halves are contiguous.
             # The checkpoint's two columns stay as loaded; the alphas carry the
-            # folded scale.
+            # folded scale. A 1-D or single-column scale is already shared
+            # (_compute_gemm1_alphas).
             w13_weight_scale_2 = _share_w13_scale(
                 layer,
                 w13_weight_scale_2[:, 0],

@@ -618,6 +618,50 @@ class TestShareW13Scale(CustomTestCase):
                     layer.quant_method.process_weights_after_loading(layer)
                 self._check_halves(layer, expected, up_first, folds)
 
+    def test_shared_scale_forms_skip_the_fold(self):
+        """A 1-D or single-column w13 global scale is already shared, so
+        CUTLASS and CuTe DSL take it as is: no fold, block scales unchanged,
+        and no read of a missing column 1."""
+
+        class _Stop(Exception):
+            pass
+
+        runners = MoeRunnerBackend
+        shared = torch.tensor(self.W1_SCALE)
+        for runner in (runners.FLASHINFER_CUTLASS, runners.FLASHINFER_CUTEDSL):
+            for form_name, form in (
+                ("1d", shared),
+                ("single_column", shared.unsqueeze(1)),
+            ):
+                with (
+                    self.subTest(runner=runner.value, form=form_name),
+                    get_flags().moe.override(
+                        runner_backend=runner, a2a_backend=MoeA2ABackend.NONE
+                    ),
+                ):
+                    layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+                    layer.inference_moe_w13_interleaved = False
+                    layer.dispatcher = SimpleNamespace(
+                        set_quant_config=mock.Mock(side_effect=_Stop)
+                    )
+                    self._load(layer, interleaved=False, load_globals=False)
+                    layer.w13_weight_scale_2 = torch.nn.Parameter(
+                        form.clone(), requires_grad=False
+                    )
+                    blocks = layer.w13_weight_scale.data.clone()
+                    with self.assertRaises(_Stop):
+                        layer.quant_method.process_weights_after_loading(layer)
+                    self.assertFalse(layer._w13_scales_folded)
+                    torch.testing.assert_close(
+                        layer.w13_weight_scale.data.float(),
+                        blocks.float(),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(
+                        layer.g1_alphas, shared * 0.5, rtol=0, atol=0
+                    )
+
     def test_refit_without_global_scales_keeps_each_half(self):
         """A tensor refit re-runs weight prep after loading fresh block scales;
         the global scales it leaves out are still the checkpoint's own, so each
