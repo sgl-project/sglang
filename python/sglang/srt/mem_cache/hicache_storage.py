@@ -1069,7 +1069,6 @@ class HiCacheFile(HiCacheStorage):
 
             self.metadata_ttl = float(ttl_raw) if ttl_raw is not None else 5.0
             self.metadata_cache = MetadataCache(self.metadata_ttl)
-            self._scan_existing_files_to_metadata_cache()
         else:
             self.metadata_cache = None
 
@@ -1099,6 +1098,8 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+        if self.metadata_cache is not None:
+            self._scan_existing_files_to_metadata_cache()
 
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
         if self._unified_chunk_spans is not None:

@@ -147,17 +147,23 @@ class HiCacheFileLRUTestBase(CustomTestCase):
 
 class TestShardedEviction(HiCacheFileLRUTestBase):
     def test_kv_sharded_store_refuses_eviction_before_scanning_files(self):
-        config = replace(
-            _make_config(extra_config={"max_size": 1}),
-            kv_sharded_store=True,
-            unified_suffixes=["ukv1-test_L0-1_H0"],
-        )
-        with (
-            mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
-            self.assertRaisesRegex(ValueError, "eviction"),
-        ):
-            HiCacheFile(config, file_path=self.tmpdir)
-        scan.assert_not_called()
+        for limit in ("max_size", "min_free_space"):
+            config = replace(
+                _make_config(extra_config={limit: 1, "enable_metadata_cache": True}),
+                kv_sharded_store=True,
+                unified_suffixes=["ukv1-test_L0-1_H0"],
+            )
+            with self.subTest(limit=limit):
+                with (
+                    mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
+                    mock.patch(
+                        "os.scandir", side_effect=PermissionError("cannot list cache")
+                    ) as metadata_scan,
+                    self.assertRaisesRegex(ValueError, "eviction"),
+                ):
+                    HiCacheFile(config, file_path=self.tmpdir)
+                scan.assert_not_called()
+                metadata_scan.assert_not_called()
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
