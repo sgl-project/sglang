@@ -496,7 +496,7 @@ class OPTForCausalLM(nn.Module):
         return self.model.end_layer
 
     def get_input_embeddings(self) -> nn.Embedding:
-        return self.model.embed_tokens
+        return self.model.decoder.embed_tokens
 
     def get_weights_by_name(
         self, name: str, truncate_size: int = 100, tp_size: int = 1
@@ -512,7 +512,7 @@ class OPTForCausalLM(nn.Module):
                     "word embedding is tied for this model, return embed_tokens.weight as lm_head.weight."
                 )
                 return (
-                    self.model.embed_tokens.weight.cpu()
+                    self.model.decoder.embed_tokens.weight.cpu()
                     .to(torch.float32)
                     .numpy()
                     .tolist()[:truncate_size]
@@ -572,18 +572,30 @@ class OPTForCausalLM(nn.Module):
             return None
 
     def get_embed_and_head(self):
-        return self.model.embed_tokens.weight, self.lm_head.weight
+        return self.model.decoder.embed_tokens.weight, self.lm_head.weight
 
     def set_embed_and_head(self, embed, head):
-        del self.model.embed_tokens.weight
-        del self.lm_head.weight
-        self.model.embed_tokens.weight = embed
-        self.lm_head.weight = head
+        embed_tokens = self.model.decoder.embed_tokens
+        del embed_tokens.weight
+        embed_tokens.weight = embed
+        if self.lm_head is embed_tokens:
+            # Tied word embeddings: `lm_head` is the embedding module, so its
+            # weight was just replaced and cannot be deleted a second time. It
+            # can only take a head with the embedding's shape.
+            if head is not None and head.shape != embed.shape:
+                raise ValueError(
+                    "OPT ties lm_head to the embedding, so it cannot take a head of "
+                    f"shape {tuple(head.shape)} different from the embedding's "
+                    f"{tuple(embed.shape)}."
+                )
+        else:
+            del self.lm_head.weight
+            self.lm_head.weight = head
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
     def get_embed(self):
-        return self.model.embed_tokens.weight
+        return self.model.decoder.embed_tokens.weight
 
     def set_embed(self, embed):
         # NOTE: If draft hidden size != target hidden size, the embed weight cannot be shared for EAGLE3
@@ -592,8 +604,8 @@ class OPTForCausalLM(nn.Module):
             and self.config.target_hidden_size != self.config.hidden_size
         ):
             return
-        del self.model.embed_tokens.weight
-        self.model.embed_tokens.weight = embed
+        del self.model.decoder.embed_tokens.weight
+        self.model.decoder.embed_tokens.weight = embed
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
