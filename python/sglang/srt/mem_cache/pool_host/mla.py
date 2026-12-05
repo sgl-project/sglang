@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+from sglang.srt.mem_cache.pool_host.jit_kernels import mla_host_jit_rows
 from sglang.srt.mem_cache.pool_host.npu_host_memory import reserve_mla_split_host_memory
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
@@ -301,9 +302,14 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
         # write-back kernel has a ROCm path, so enable them on HIP too. This
         # keeps the ROCm write-back path consistent with CUDA.
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
+        self._jit_rows = mla_host_jit_rows(
+            kv_cache_dim=self.kv_cache_dim,
+            itemsize=self.dtype.itemsize,
             page_size=self.page_size,
-            element_size=self.kv_cache_dim * self.dtype.itemsize,
+        )
+        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
+            page_size=self._jit_rows.page_size,
+            element_size=self._jit_rows.row_bytes,
         )
 
         if self.layout == "page_unified":
@@ -624,7 +630,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.can_use_write_back_jit = (
             _is_cuda or _is_hip
         ) and can_use_write_back_jit_kernel(
-            element_size=self.kv_cache_dim * self.dtype.itemsize,
+            element_size=self._jit_rows.write_back_row_bytes[0],
         )
         if not self.can_use_write_back_jit:
             return

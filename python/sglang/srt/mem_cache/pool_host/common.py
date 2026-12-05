@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import resource
+import threading
 import time
 import weakref
 from collections import defaultdict
@@ -734,3 +735,125 @@ def device_uses_allocator(device: Union[str, torch.device]) -> bool:
     else:
         key = str(device).partition(":")[0]
     return ALLOC_MEMORY_FUNCS[key] is alloc_with_host_register
+
+
+_hicache_jit_prewarm: Optional[threading.Thread] = None
+
+
+def start_hicache_jit_prewarm(
+    server_args, device: Optional[int], model_config=None
+) -> None:
+    """Build the HiCache JIT kernels in a side thread. Call before weight load.
+
+    With `model_config`, it builds the kernels the host pools will load; without
+    it, or when they cannot be derived yet, only the TMA kernel. A failure only
+    logs a warning: the host pools then build or skip the kernel on first use,
+    as without the prewarm.
+    """
+    global _hicache_jit_prewarm
+    if (
+        _hicache_jit_prewarm is not None
+        or not server_args.enable_hierarchical_cache
+        or not envs.SGLANG_HICACHE_JIT_PREWARM.get()
+        or not torch.cuda.is_available()
+        or torch.version.hip
+    ):
+        return
+
+    keys = _hicache_prewarm_keys(model_config)
+
+    def run() -> None:
+        try:
+            tic = time.perf_counter()
+            if device is not None:
+                # The CUDA current device is per thread.
+                torch.cuda.set_device(device)
+            from sglang.kernels.ops.kvcache.hicache import (
+                prewarm_hicache_jit_kernels,
+            )
+
+            prewarm_hicache_jit_kernels(keys)
+            logger.info(
+                "HiCache JIT kernel prewarm done in %.2f s: %s.",
+                time.perf_counter() - tic,
+                keys or "TMA only",
+            )
+        except Exception:
+            logger.warning(
+                "HiCache JIT kernel prewarm failed; the host pools build it on "
+                "first use.",
+                exc_info=True,
+            )
+
+    _hicache_jit_prewarm = threading.Thread(
+        target=run, name="hicache-jit-prewarm", daemon=True
+    )
+    _hicache_jit_prewarm.start()
+
+
+def _hicache_prewarm_keys(model_config) -> Optional[tuple]:
+    """The JIT kernels of the target host pools, or None to build only TMA."""
+    if model_config is None:
+        return None
+    try:
+        from sglang.srt.mem_cache.pool_host.jit_kernels import (
+            hicache_prewarm_jit_kernels,
+            prewarm_kv_dtype,
+        )
+        from sglang.srt.runtime_context import (
+            get_exec,
+            get_memory,
+            get_model,
+            get_parallel,
+            get_schedule,
+        )
+
+        kv_dtype = prewarm_kv_dtype(get_model().kv_cache_dtype, model_config)
+        if kv_dtype is None:
+            return None
+        try:
+            kv_head_num = model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+            )
+        except Exception:
+            kv_head_num = None  # parallel groups not built yet: MLA needs none
+        head_group_num = 1
+        if kv_head_num is not None and get_memory().hicache_mem_layout == (
+            "page_unified"
+        ):
+            from sglang.srt.mem_cache.hicache_key_scheme import (
+                resolve_head_group_num,
+            )
+
+            head_group_num = resolve_head_group_num(kv_head_num)
+        return hicache_prewarm_jit_kernels(
+            model_config,
+            kv_dtype=kv_dtype,
+            page_size=get_schedule().page_size,
+            layout=get_memory().hicache_mem_layout,
+            kv_head_num=kv_head_num,
+            head_group_num=head_group_num,
+            use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
+        )
+    except Exception:
+        logger.warning(
+            "HiCache JIT prewarm could not derive the host pool kernels; "
+            "building only the TMA kernel.",
+            exc_info=True,
+        )
+        return None
+
+
+def wait_hicache_jit_prewarm() -> None:
+    """Join the prewarm thread. Call on the main thread before the host pools exist.
+
+    The JIT module cache (cache_once) is not thread-safe, so the pools must
+    not load a kernel while the prewarm thread can still write it.
+    """
+    global _hicache_jit_prewarm
+    thread, _hicache_jit_prewarm = _hicache_jit_prewarm, None
+    if thread is None:
+        return
+    tic = time.perf_counter()
+    thread.join()
+    logger.info("HiCache JIT kernel prewarm wait: %.2f s.", time.perf_counter() - tic)
