@@ -53,9 +53,6 @@ class EncoderHealthServicer(health_pb2_grpc.HealthServicer):
     Implements grpc.health.v1.Health for Kubernetes probes.
     """
 
-    OVERALL_SERVER = ""
-    ENCODER_SERVICE = "sglang.grpc.encoder.SglangEncoder"
-
     def __init__(self):
         self._serving = False
 
@@ -87,11 +84,9 @@ class SGLangEncoderServer(SGLangEncoderServicer):
         self,
         encoder: MMEncoder,
         send_sockets: List[zmq.Socket],
-        server_args: ServerArgs,
     ):
         self.encoder = encoder
         self.send_sockets = send_sockets
-        self.server_args = server_args
 
     async def _dispatch_encode(self, request_dict: dict):
         for socket in self.send_sockets:
@@ -164,14 +159,22 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                     await self.encoder.release_request(request.req_id)
                 return encoder_pb2.EncodeResponse()
             elif get_disagg().encoder_transfer_backend == "zmq_to_tokenizer":
-                embedding_port = (
-                    request.embedding_port[0] if request.embedding_port else 0
-                )
-                await self.encoder.send(
+                if not request.embedding_port:
+                    await self.encoder.release_request(request.req_id)
+                    context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                    context.set_details("embedding_port is required")
+                    return encoder_pb2.EncodeResponse()
+                sent = await self.encoder.send(
                     req_id=request.req_id,
                     prefill_host=request.prefill_host,
-                    embedding_port=embedding_port,
+                    embedding_port=request.embedding_port[0],
                 )
+                if not sent:
+                    context.set_code(grpc.StatusCode.INTERNAL)
+                    context.set_details(
+                        f"no staged embedding for req_id={request.req_id}"
+                    )
+                    return encoder_pb2.EncodeResponse()
                 await self.encoder.release_request(request.req_id)
                 return encoder_pb2.EncodeResponse()
 
@@ -197,7 +200,7 @@ class SGLangEncoderServer(SGLangEncoderServicer):
         self, request: encoder_pb2.SendRequest, context
     ) -> encoder_pb2.SendResponse:
         try:
-            await self.encoder.send(
+            sent = await self.encoder.send(
                 req_id=request.req_id,
                 prefill_host=request.prefill_host,
                 embedding_port=request.embedding_port,
@@ -206,6 +209,10 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                     request.buffer_address if request.buffer_address else None
                 ),
             )
+            if not sent:
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(f"no staged embedding for req_id={request.req_id}")
+                return encoder_pb2.SendResponse()
             await self.encoder.release_request(request.req_id)
             return encoder_pb2.SendResponse()
 
@@ -287,7 +294,6 @@ async def serve_grpc_encoder(server_args: ServerArgs):
     encoder_servicer = SGLangEncoderServer(
         encoder=encoder,
         send_sockets=send_sockets,
-        server_args=server_args,
     )
     add_SGLangEncoderServicer_to_server(encoder_servicer, server)
 
