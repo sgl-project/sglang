@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -12,6 +13,11 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import (
+    filter_kv_indices_for_cp_rank,
+    filter_kv_indices_for_shard_rank,
+)
+from sglang.srt.disaggregation.warmup import warmup
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -27,6 +33,92 @@ def _plan(*, src, dst, page_size, dcp_size, dcp_rank, **kwargs):
         dcp_rank=dcp_rank,
         **kwargs,
     )
+
+
+class TestMooncakeWarmupDcpCoverage(CustomTestCase):
+    def test_warmup_prompt_reaches_each_decode_rank(self):
+        module = "sglang.srt.disaggregation.warmup"
+        cases = ((1, 1, 4, 4), (2, 2, 4, 8), (256, 4, 1, 1024))
+        for page_size, cp_size, dcp_size, expected_tokens in cases:
+            with self.subTest(page_size=page_size, cp_size=cp_size, dcp_size=dcp_size):
+                prefill = {
+                    "page_size": page_size,
+                    "attn_cp_size": cp_size,
+                    "disaggregation_bootstrap_port": 8998,
+                }
+                with (
+                    patch(
+                        f"{module}._worker_info",
+                        side_effect=[prefill, {"dcp_size": dcp_size}],
+                    ),
+                    patch(f"{module}._generate") as generate,
+                ):
+                    asyncio.run(
+                        warmup("http://127.0.0.1:30000", "http://127.0.0.1:30001", 2)
+                    )
+                (prefill_call, decode_call) = generate.await_args_list
+                tokens = len(prefill_call.args[3]["input_ids"])
+                self.assertEqual(tokens, len(decode_call.args[3]["input_ids"]))
+
+                src = np.arange(tokens // page_size, dtype=np.int32)
+                virtual_page_size = page_size * dcp_size
+                dst = np.arange(
+                    (tokens + virtual_page_size - 1) // virtual_page_size,
+                    dtype=np.int32,
+                )
+                for cp_rank in range(cp_size):
+                    manager = SimpleNamespace(
+                        attn_cp_rank=cp_rank, attn_cp_size=cp_size
+                    )
+                    pages, positions = filter_kv_indices_for_cp_rank(
+                        manager, src, slice(0, src.size)
+                    )
+                    for dcp_rank in range(dcp_size):
+                        plan = _plan(
+                            src=pages,
+                            dst=dst,
+                            page_size=page_size,
+                            dcp_size=dcp_size,
+                            dcp_rank=dcp_rank,
+                            src_page_offset=positions.start,
+                        )
+                        self.assertTrue(
+                            plan.target_src_token_indices.size,
+                            f"prefill CP rank {cp_rank} did not write to decode DCP rank {dcp_rank}",
+                        )
+                self.assertEqual(tokens, expected_tokens)
+
+    def test_warmup_prompt_reaches_each_plain_tp_mla_shard(self):
+        module = "sglang.srt.disaggregation.warmup"
+        prefill = {
+            "page_size": 64,
+            "attn_cp_size": 1,
+            "attn_dp_size": 1,
+            "tp_size": 4,
+            "attention_backend": "trtllm_mla",
+            "enable_kv_cache_sharding": True,
+            "disaggregation_bootstrap_port": 8998,
+        }
+        with (
+            patch(f"{module}._worker_info", side_effect=[prefill, {"dcp_size": 1}]),
+            patch(f"{module}._generate") as generate,
+        ):
+            asyncio.run(warmup("http://127.0.0.1:30000", "http://127.0.0.1:30001", 2))
+        tokens = len(generate.await_args_list[0].args[3]["input_ids"])
+        self.assertEqual(tokens, 256)
+        pages = np.arange(tokens // 64, dtype=np.int32)
+        for shard_rank in range(4):
+            owned, _ = filter_kv_indices_for_shard_rank(
+                kv_indices=pages,
+                index_slice=slice(0, pages.size),
+                shard_rank=shard_rank,
+                shard_size=4,
+            )
+            self.assertEqual(
+                owned.size,
+                1,
+                f"prefill shard {shard_rank} has no page to write",
+            )
 
 
 class TestDcpCollapsedDraftPlan(CustomTestCase):
