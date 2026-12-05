@@ -23,8 +23,14 @@ from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import (
+    BeginWeightUpdateReqInput,
+    BeginWeightUpdateReqOutput,
+    EndWeightUpdateReqInput,
+    EndWeightUpdateReqOutput,
     FlushCacheReqInput,
     UpdateWeightFromDiskReqOutput,
+    UpdateWeightsFromTensorReqInput,
+    UpdateWeightsFromTensorReqOutput,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -197,7 +203,12 @@ class SchedulerPPMixin:
     _pp_capacity_digest: Optional[bytes] = None
     _pp_reqs_awaiting_verdict: Tuple[
         Union[
-            ReleaseMemoryOccupationReqInput, RpcReqInput, UpdateWeightFromDiskReqInput
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightFromDiskReqInput,
+            UpdateWeightsFromTensorReqInput,
+            BeginWeightUpdateReqInput,
+            EndWeightUpdateReqInput,
         ],
         ...,
     ] = ()
@@ -1011,19 +1022,60 @@ class SchedulerPPMixin:
             )
         return p2p_work
 
+    def _pp_dispatch_weight_update(self: Scheduler, recv_req) -> None:
+        # A raw request can be relayed while a pause still holds its dispatch.
+        # The preceding stage's verdict, rather than a later mutation of that
+        # already-copied request, decides whether this stage may open weights.
+        earlier = None
+        if not self.pp_group.is_first_rank:
+            earlier = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+        if (
+            earlier is not None
+            and not isinstance(recv_req, EndWeightUpdateReqInput)
+            and not getattr(earlier[1], "weights_loaded", earlier[1].success)
+        ):
+            output = earlier[1]
+        else:
+            # End still closes a local session after an earlier stage failed.
+            output = self._request_dispatcher(recv_req)
+        self._pp_pass_verdict(output, recv_req, earlier=earlier)
+
     def _pp_pass_verdict(
         self: Scheduler,
         output: Union[
             ReleaseMemoryOccupationReqOutput,
             RpcReqOutput,
             UpdateWeightFromDiskReqOutput,
+            UpdateWeightsFromTensorReqOutput,
+            BeginWeightUpdateReqOutput,
+            EndWeightUpdateReqOutput,
         ],
         recv_req: Union[
-            ReleaseMemoryOccupationReqInput, RpcReqInput, UpdateWeightFromDiskReqInput
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightFromDiskReqInput,
+            UpdateWeightsFromTensorReqInput,
+            BeginWeightUpdateReqInput,
+            EndWeightUpdateReqInput,
         ],
+        *,
+        earlier=None,
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
-        if isinstance(output, UpdateWeightFromDiskReqOutput) and not output.success:
+        is_weight_update = isinstance(
+            output,
+            (
+                UpdateWeightFromDiskReqOutput,
+                UpdateWeightsFromTensorReqOutput,
+                BeginWeightUpdateReqOutput,
+                EndWeightUpdateReqOutput,
+            ),
+        )
+        if (
+            is_weight_update
+            and not output.success
+            and (earlier is None or output is not earlier[1])
+        ):
             output = msgspec.structs.replace(
                 output, message=f"PP stage {get_parallel().pp_rank}: {output.message}"
             )
@@ -1032,7 +1084,7 @@ class SchedulerPPMixin:
             # when this stage's cache flush was refused.
             first_stage_ok = (
                 output.weights_loaded
-                if isinstance(output, UpdateWeightFromDiskReqOutput)
+                if hasattr(output, "weights_loaded")
                 else output.success
             )
             if first_stage_ok:
@@ -1042,19 +1094,32 @@ class SchedulerPPMixin:
                 # publish success. Do not stall their pipeline on a later stage.
                 self.send_control_output(output, recv_req)
         else:
-            first_stage_ok, earlier = self._pp_recv_pyobj_from_prev_stage(
-                tag=_VERDICT_TAG
+            first_stage_ok, previous = (
+                earlier
+                if earlier is not None
+                else self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             )
-            if isinstance(output, UpdateWeightFromDiskReqOutput):
-                errors = [r.message for r in (earlier, output) if not r.success]
+            if is_weight_update:
+                errors = list(
+                    dict.fromkeys(
+                        r.message for r in (previous, output) if not r.success
+                    )
+                )
                 output = msgspec.structs.replace(
                     output,
-                    success=earlier.success and output.success,
-                    weights_loaded=earlier.weights_loaded and output.weights_loaded,
+                    success=previous.success and output.success,
                     message=" | ".join(errors) if errors else output.message,
+                    **(
+                        {
+                            "weights_loaded": previous.weights_loaded
+                            and output.weights_loaded
+                        }
+                        if hasattr(output, "weights_loaded")
+                        else {}
+                    ),
                 )
-            elif not earlier.success:
-                output = earlier
+            elif not previous.success:
+                output = previous
         if not self.pp_group.is_last_rank:
             self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
                 [first_stage_ok, output],

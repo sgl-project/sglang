@@ -3,6 +3,7 @@ weights with the MoE choices its layers were built with, so a draft built with
 its own MoE runner prepares reloaded weights for that runner."""
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -49,6 +50,23 @@ def _moe_view():
 
 
 class TestWeightUpdateScope(CustomTestCase):
+    def test_deferred_graph_recapture_reenters_the_owning_model_scope(self):
+        """Moving recapture past load agreement must retain the target/draft
+        MoE view used by the original in-loader recapture."""
+        for is_draft, expected in ((False, _TARGET_VIEW), (True, _DRAFT_VIEW)):
+            with self.subTest(is_draft=is_draft):
+                _, updater = self._updater(is_draft)
+                seen = []
+                updater = replace(
+                    updater,
+                    device="cuda",
+                    recapture_cuda_graph=lambda: seen.append(_moe_view()),
+                )
+                updater.recapture_cuda_graph_if_requested(False)
+                self.assertEqual(seen, [])
+                updater.recapture_cuda_graph_if_requested(True)
+                self.assertEqual(seen, [expected])
+
     def setUp(self):
         override = get_context().override_server_args(
             moe_runner_backend="triton",

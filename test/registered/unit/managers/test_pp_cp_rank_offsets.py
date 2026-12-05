@@ -11,20 +11,100 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import (  # noqa: E402
+    BeginWeightUpdateReqInput,
+    BeginWeightUpdateReqOutput,
+    EndWeightUpdateReqInput,
+    EndWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
+    UpdateWeightsFromTensorReqInput,
+    UpdateWeightsFromTensorReqOutput,
 )
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     SchedulerPPMixin,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestReleaseVerdictRing(CustomTestCase):
+    def test_a_previously_relayed_update_waits_for_its_predecessor_before_loading(self):
+        """A request copied while a retract pause held dispatch has no later
+        mutation of stage zero's request. Its verdict must gate local mutation."""
+        routes = (
+            (
+                UpdateWeightFromDiskReqInput(model_path="checkpoint"),
+                UpdateWeightFromDiskReqOutput,
+            ),
+            (
+                UpdateWeightsFromTensorReqInput(serialized_named_tensors=[b"", b""]),
+                UpdateWeightsFromTensorReqOutput,
+            ),
+            (BeginWeightUpdateReqInput(), BeginWeightUpdateReqOutput),
+            (EndWeightUpdateReqInput(), EndWeightUpdateReqOutput),
+        )
+        for request, reply_type in routes:
+            for earlier_loaded in (False, True):
+                with self.subTest(
+                    route=type(request).__name__, earlier_loaded=earlier_loaded
+                ):
+                    events = []
+                    is_load = hasattr(reply_type, "weights_loaded")
+                    earlier = reply_type(
+                        success=False,
+                        message="earlier refusal",
+                        **({"weights_loaded": earlier_loaded} if is_load else {}),
+                    )
+                    local = reply_type(
+                        success=True,
+                        message="ok",
+                        **({"weights_loaded": True} if is_load else {}),
+                    )
+                    scheduler = Scheduler.__new__(Scheduler)
+                    scheduler.scheduler_stage_metrics = None
+                    scheduler.session_controller = SimpleNamespace(
+                        maybe_reap=lambda now: None
+                    )
+                    scheduler.flush_wrapper = SimpleNamespace(
+                        check_pending=lambda: None
+                    )
+                    scheduler.external_corpus_manager = None
+                    scheduler.enable_unified_cache_external_linker = False
+                    scheduler.rust_server = None
+                    scheduler.send_control_output = Mock()
+                    scheduler.pp_group = SimpleNamespace(
+                        is_first_rank=False, is_last_rank=False
+                    )
+                    scheduler.weight_updater = SimpleNamespace(
+                        defer_control_request=lambda req: False
+                    )
+                    scheduler._pp_verdict_send_work = []
+                    scheduler._pp_send_pyobj_to_next_stage = Mock(return_value=[])
+                    scheduler._pp_recv_pyobj_from_prev_stage = lambda **kwargs: (
+                        events.append("verdict") or (True, earlier)
+                    )
+                    scheduler._request_dispatcher = lambda req: (
+                        events.append("mutate") or local
+                    )
+                    with (
+                        get_context().override_server_args(),
+                        get_parallel().override(pp_size=2, pp_rank=1),
+                    ):
+                        scheduler.process_input_requests([request])
+                    should_mutate = isinstance(request, EndWeightUpdateReqInput) or (
+                        is_load and earlier_loaded
+                    )
+                    self.assertEqual(
+                        events, ["verdict", "mutate"] if should_mutate else ["verdict"]
+                    )
+                    (sent,), _ = scheduler._pp_send_pyobj_to_next_stage.call_args
+                    self.assertFalse(sent[1].success)
+                    self.assertIn("earlier refusal", sent[1].message)
+
     REQUEST = ReleaseMemoryOccupationReqInput()
     RELEASED = ReleaseMemoryOccupationReqOutput(success=True, message="Success")
     REFUSED = ReleaseMemoryOccupationReqOutput(success=False, message="busy")

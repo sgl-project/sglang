@@ -12,7 +12,7 @@ import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import DefaultModelLoader
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -26,13 +26,16 @@ class TestDefaultModelLoader(CustomTestCase):
         must honor the supplied stage group."""
 
         class Group:
-            def __init__(self, size):
+            def __init__(self, size, blocked=False):
                 self.width = size
+                self.blocked = blocked
 
             def rank(self):
                 return 0
 
             def size(self):
+                if self.blocked:
+                    raise RuntimeError("Other DP shard is still in MLP sync")
                 return self.width
 
         class World:
@@ -60,9 +63,33 @@ class TestDefaultModelLoader(CustomTestCase):
             def close(self):
                 pass
 
-        for width in (1, 2):
+        for width, dp, cp, pp, local in (
+            (1, 1, 1, 2, False),
+            (2, 1, 1, 2, False),
+            (4, 2, 1, 2, True),
+            (4, 2, 1, 1, True),
+            (8, 2, 2, 2, True),
+            (4, 2, 2, 2, True),
+            (4, 2, 1, 2, False),
+        ):
+            stage = Group(width, blocked=local and dp > 1)
+            shard_tp = width // (dp * cp)
             with (
-                self.subTest(stage_tp=width),
+                self.subTest(stage_tp=width, dp=dp, cp=cp, pp=pp, local=local),
+                get_parallel().override(
+                    pp_size=pp,
+                    tp_size=width,
+                    num_dp_ranks=dp,
+                    attn_dp_enabled=dp > 1,
+                    enable_dp_attention_local_control_broadcast=local,
+                    attn_tp_group=SimpleNamespace(
+                        world_size=shard_tp, device_group=Group(shard_tp)
+                    ),
+                    attn_cp_group=SimpleNamespace(
+                        world_size=cp, device_group=Group(cp)
+                    ),
+                    tp_group=SimpleNamespace(world_size=width, device_group=stage),
+                ),
                 get_context().override_server_args(
                     weight_loader_disable_mmap=False,
                     weight_loader_prefetch_checkpoints=False,
@@ -77,9 +104,7 @@ class TestDefaultModelLoader(CustomTestCase):
                 loader = DefaultModelLoader(
                     LoadConfig(
                         load_format="fastsafetensors",
-                        load_group=SimpleNamespace(
-                            world_size=width, device_group=Group(width)
-                        ),
+                        load_group=weight_utils.get_pp_stage_load_group(),
                     )
                 )
                 source = DefaultModelLoader.Source("checkpoint", None)

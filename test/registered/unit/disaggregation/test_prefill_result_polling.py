@@ -153,6 +153,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.ready_at = ready_at
         self.ready_batches = deque()
         self.request_receiver = SimpleNamespace(recv_requests=self.recv_requests)
+        self.weight_updater = SimpleNamespace(
+            take_held_control_requests=lambda received: received
+        )
         self._incoming_requests = []
         self.pause_at = pause_at
         self.resume_at = resume_at

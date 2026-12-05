@@ -307,7 +307,13 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         gather.start()
         self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1, pp_size=1)
+        override = get_parallel().override(
+            tp_rank=0,
+            tp_size=1,
+            pp_size=1,
+            attn_dp_enabled=False,
+            tp_group=SimpleNamespace(cpu_group=None, device_group=None),
+        )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
         self.recorded = []
@@ -379,6 +385,66 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
     _routes = ("disk", "distributed", "tensor", "ipc")
+
+    def test_direct_pipeline_versioned_requests_reject_before_mutating(self):
+        """Rust transports bypass the Python frontend's PP version guard."""
+        for operation in (
+            "update_weights_from_disk",
+            "update_weights_from_tensor",
+            "begin_weight_update",
+        ):
+            with self.subTest(operation=operation):
+                runner = _runner()
+                manager = self._manager(runner, session=False)
+                with get_parallel().override(pp_size=2):
+                    result = getattr(manager, operation)(_request())
+                self.assertFalse(result.success)
+                self.assertIn("pipeline parallelism", result.message)
+                getattr(runner.weight_updater, operation).assert_not_called()
+                self.assertIsNone(manager._session)
+
+    def test_disk_load_agreement_precedes_graph_recapture(self):
+        """A healthy rank must not enter graph warmup while its peer reports
+        a recoverable disk-loader refusal through a different collective."""
+        for peer_loaded in (False, True):
+            with self.subTest(peer_loaded=peer_loaded):
+                events = []
+                runner = _runner()
+
+                def load(*args, recapture_cuda_graph=False, **kwargs):
+                    events.append("load")
+                    if recapture_cuda_graph:
+                        raise RuntimeError("graph warmup entered before load agreement")
+                    return True, "ok"
+
+                runner.weight_updater.update_weights_from_disk.side_effect = load
+
+                def capture(requested):
+                    if requested:
+                        self.assertIn("agree", events)
+                        events.append("capture")
+
+                runner.weight_updater.recapture_cuda_graph_if_requested.side_effect = (
+                    capture
+                )
+
+                def agree(value):
+                    events.append("agree")
+                    return [value, None if peer_loaded else "peer checkpoint missing"]
+
+                manager = self._manager(runner, session=False)
+                with (
+                    get_parallel().override(tp_size=2),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                        side_effect=agree,
+                    ),
+                ):
+                    result = manager.update_weights_from_disk(
+                        _request(recapture_cuda_graph=True, flush_cache=False)
+                    )
+                self.assertEqual(result.success, peer_loaded)
+                self.assertEqual("capture" in events, peer_loaded)
 
     def test_rejected_receive_keeps_controls_behind_it_and_work_moving(self):
         """A pending drain must let the late shard finish batch sync, while

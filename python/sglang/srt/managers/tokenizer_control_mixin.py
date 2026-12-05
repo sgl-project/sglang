@@ -540,12 +540,28 @@ class TokenizerControlMixin:
 
     def _native_weight_update_error(self: TokenizerManager, obj) -> Optional[str]:
         if get_parallel().pp_size > 1 and not (
-            isinstance(obj, UpdateWeightFromDiskReqInput) and obj.weight_version is None
+            isinstance(
+                obj,
+                (
+                    UpdateWeightFromDiskReqInput,
+                    UpdateWeightsFromTensorReqInput,
+                    BeginWeightUpdateReqInput,
+                    EndWeightUpdateReqInput,
+                ),
+            )
+            and getattr(obj, "weight_version", None) is None
         ):
             return (
-                "With pipeline parallelism, only unversioned disk weight updates "
-                "on an idle engine are supported."
+                "With pipeline parallelism, only unversioned disk or tensor "
+                "weight updates and their sessions on an idle engine are supported."
             )
+        if (
+            isinstance(obj, UpdateWeightFromDiskReqInput)
+            and obj.recapture_cuda_graph
+            and is_control_broadcast_local()
+            and get_parallel().num_dp_ranks > 1
+        ):
+            return "Graph recapture requires global control broadcast across attention-DP shards."
         if (
             getattr(obj, "weight_version", None) is None
             or get_parallel().num_dp_ranks == 1
@@ -597,6 +613,10 @@ class TokenizerControlMixin:
             weights_loaded,
         ) = await self._wait_for_model_update_from_disk(request)
         await self._commit_native_weight_version(obj, weights_loaded, deferred=deferred)
+        if weights_loaded:
+            # No await between publishing the path and version. /model_info
+            # reads them in one event-loop turn, without the update lock.
+            self._update_model_path_info(obj.model_path, obj.load_format)
         return success, message, num_paused_requests
 
     async def _weight_update_session_replies(

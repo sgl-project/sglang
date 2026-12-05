@@ -12,6 +12,8 @@ from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
+    EndWeightUpdateReqInput,
+    EndWeightUpdateReqOutput,
     FlushCacheReqOutput,
     ProfileReq,
     ProfileReqOutput,
@@ -21,6 +23,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
+    UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqOutput,
 )
 from sglang.srt.managers.scheduler_components.weight_updater import (
@@ -94,6 +97,50 @@ class TestStartProfilePlatformDefaults(CustomTestCase):
 
 
 class TestGlobalNativeWeightVersion(CustomTestCase):
+    def test_local_dp_recapture_rejects_before_abort_or_dispatch(self):
+        """One shard cannot enter full-TP graph warmup while another is in
+        batch sync. Reject the unsupported control scope before side effects."""
+
+        async def scenario():
+            manager, residents, state, tasks, _ = self._manager("disk")
+            manager.abort_request = MagicMock()
+            result = await manager.update_weights_from_disk(
+                UpdateWeightFromDiskReqInput(
+                    model_path="checkpoint",
+                    recapture_cuda_graph=True,
+                    abort_all_requests=True,
+                )
+            )
+            self.assertFalse(result[0])
+            self.assertIn("global control broadcast", result[1])
+            self.assertEqual(tasks, [])
+            self.assertTrue(all(s.weights == s.version == "v1" for s in residents))
+            manager.abort_request.assert_not_called()
+            native = state.native_updates[0]
+            result = native.update_weights_from_disk(
+                UpdateWeightFromDiskReqInput(
+                    model_path="checkpoint", recapture_cuda_graph=True
+                )
+            )
+            self.assertFalse(result.success)
+            self.assertFalse(result.weights_loaded)
+            self.assertTrue(all(s.weights == s.version == "v1" for s in residents))
+
+        with (
+            get_context().override_server_args(tp_size=2, attn_dp_size=2),
+            get_parallel().override(
+                tp_size=2,
+                pp_size=1,
+                num_dp_ranks=2,
+                attn_dp_enabled=True,
+                enable_dp_attention_local_control_broadcast=True,
+                tp_group=SimpleNamespace(cpu_group=None),
+                attn_tp_group=SimpleNamespace(world_size=1),
+                attn_cp_group=SimpleNamespace(world_size=1),
+            ),
+        ):
+            asyncio.run(scenario())
+
     def test_legacy_disk_reply_keeps_its_paused_request_count(self):
         """The IPC schema is array encoded: inserting load metadata before an
         existing field would reinterpret the old paused-request count as a bool."""
@@ -278,6 +325,11 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
             manager, residents, state, tasks, started = self._manager(
                 route, paused=paused, commit_gate=gate
             )
+            if route == "disk":
+                manager.model_path = manager.served_model_name = "old"
+                manager._update_model_path_info = (
+                    TokenizerManager._update_model_path_info.__get__(manager)
+                )
             if paused:
                 await manager.model_update_lock.acquire_writer()
             update = asyncio.create_task(
@@ -296,6 +348,11 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                 self.assertTrue(
                     started.is_set(), "successful global load skipped version commit"
                 )
+                if route == "disk":
+                    self.assertEqual(
+                        (manager.model_path, manager.config_value("weight_version")),
+                        ("old", "v1"),
+                    )
                 admitted = asyncio.Event()
 
                 async def resume_or_generate():
@@ -317,6 +374,11 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                 self.assertTrue(all(s.version == "v2" for s in residents))
                 self.assertEqual(manager.config_value("weight_version"), "v2")
                 self.assertEqual(state.commits, 1)
+                if route == "disk":
+                    self.assertEqual(
+                        (manager.model_path, manager.config_value("weight_version")),
+                        ("checkpoint", "v2"),
+                    )
             finally:
                 gate.set()
                 if not started.is_set() and not update.done():
@@ -350,6 +412,53 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                     ),
                 ):
                     asyncio.run(scenario(route, paused))
+
+    def test_pipeline_unversioned_tensor_session_remains_available(self):
+        """The SDK's per-engine-rank tensor payload layout also supports PP."""
+
+        async def scenario():
+            manager = TokenizerControlMixin()
+            manager.auto_create_handle_loop = lambda: None
+            manager.is_pause_cond = asyncio.Condition()
+            manager.is_pause = False
+            manager.model_update_lock = RWLock()
+            manager.mm_processor = None
+            manager.begin_weight_update_communicator = AsyncMock(
+                return_value=[BeginWeightUpdateReqOutput(success=True, message="ok")]
+            )
+            manager.update_weights_from_tensor_communicator = AsyncMock(
+                return_value=[
+                    UpdateWeightsFromTensorReqOutput(
+                        success=True, message="ok", weights_loaded=True
+                    )
+                ]
+            )
+            manager.end_weight_update_communicator = AsyncMock(
+                return_value=[EndWeightUpdateReqOutput(success=True, message="ok")]
+            )
+            self.assertTrue(
+                (await manager.begin_weight_update(BeginWeightUpdateReqInput()))[0]
+            )
+            self.assertTrue(
+                (
+                    await manager.update_weights_from_tensor(
+                        UpdateWeightsFromTensorReqInput(
+                            serialized_named_tensors=[b""] * 4
+                        )
+                    )
+                )[0]
+            )
+            self.assertTrue(
+                (await manager.end_weight_update(EndWeightUpdateReqInput()))[0]
+            )
+
+        with (
+            get_context().override_server_args(weight_version="v1"),
+            get_parallel().override(
+                pp_size=2, tp_size=2, attn_tp_size=2, moe_tp_size=2, dp_size=1
+            ),
+        ):
+            asyncio.run(scenario())
 
     def test_single_replica_keeps_its_local_commit_without_an_extra_fanout(self):
         """Deferral must not lose the native version or add a round trip on
@@ -516,7 +625,7 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
 
         for route in self._requests:
             for version in (None, "v2"):
-                if route == "disk" and version is None:
+                if route in ("disk", "tensor") and version is None:
                     # The existing Engine API is supported through PP verdicts.
                     continue
                 with (

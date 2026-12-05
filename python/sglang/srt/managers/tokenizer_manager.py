@@ -3313,8 +3313,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._dispatch_to_scheduler(obj)
         if expected_workers == 1:
             result = await self.model_update_result
-            if result.weights_loaded:
-                self._update_model_path_info(obj.model_path, obj.load_format)
             return (
                 result.success,
                 result.message,
@@ -3326,8 +3324,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             all_success = all([r.success for r in result])
             weights_loaded = all(r.weights_loaded for r in result)
-            if weights_loaded:
-                self._update_model_path_info(obj.model_path, obj.load_format)
             all_message = [r.message for r in result]
             all_message = " | ".join(all_message)
             all_paused_requests = [r.num_paused_requests for r in result]

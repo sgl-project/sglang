@@ -314,6 +314,9 @@ def _loop_worker(rank, path, level, drift_round):
                 may_launch=lambda: True,
             )
             self.request_receiver = NS(recv_requests=self._recv_requests)
+            self.weight_updater = NS(
+                take_held_control_requests=lambda received: received
+            )
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
             self.invariant_checker = NS(run=lambda *args: None)

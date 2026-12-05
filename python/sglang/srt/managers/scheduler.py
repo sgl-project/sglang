@@ -231,7 +231,6 @@ from sglang.srt.managers.io_struct import (
     UpdateCacheLinkerReqInput,
     UpdateCacheLinkerReqOutput,
     UpdateWeightFromDiskReqInput,
-    UpdateWeightFromDiskReqOutput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
@@ -2582,6 +2581,17 @@ class Scheduler(
 
         if self.weight_updater.defer_control_request(recv_req):
             return
+        if get_parallel().pp_size > 1 and isinstance(
+            recv_req,
+            (
+                UpdateWeightFromDiskReqInput,
+                UpdateWeightsFromTensorReqInput,
+                BeginWeightUpdateReqInput,
+                EndWeightUpdateReqInput,
+            ),
+        ):
+            self._pp_dispatch_weight_update(recv_req)
+            return
         output = self._request_dispatcher(recv_req)
         if output is None:
             output = self._rust_control_ack(recv_req)
@@ -2591,7 +2601,6 @@ class Scheduler(
                 (
                     ReleaseMemoryOccupationReqOutput,
                     RpcReqOutput,
-                    UpdateWeightFromDiskReqOutput,
                 ),
             ):
                 # Answered by the first stage once every stage has run it.

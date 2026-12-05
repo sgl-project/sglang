@@ -75,7 +75,11 @@ from sglang.srt.model_loader.ci_weight_validation import (
 )
 from sglang.srt.model_loader.utils import _is_moe_model
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_spec,
+    is_control_broadcast_local,
+)
 from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
@@ -1385,11 +1389,19 @@ def safetensors_weights_iterator(
 
 
 def get_pp_stage_load_group() -> LoadGroup:
-    """Select a group for stage-local loads, not all-rank cold startup.
+    """Select only ranks handling this online load, not all-rank cold startup.
 
     Call before draft contexts override the target's parallel topology.
     """
     parallel = get_parallel()
+    if is_control_broadcast_local():
+        # CP copies may load the same checkpoint independently. Using one
+        # existing shard-local axis avoids waiting on a DP peer in MLP sync.
+        return (
+            parallel.attn_tp_group
+            if parallel.attn_tp_group.world_size > 1
+            else parallel.attn_cp_group
+        )
     return parallel.tp_group if parallel.pp_size > 1 else _DEFAULT_LOAD_GROUP
 
 
