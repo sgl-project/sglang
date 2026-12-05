@@ -10,7 +10,7 @@ import inspect
 import math
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import Enum
@@ -54,6 +54,9 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_t
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_utils,
 )
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    in_warmup_forward,
+)
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     cache_dit_overrides_key,
@@ -90,6 +93,9 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     world_group_is_initialized,
+)
+from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+    overlap_stage_outputs,
 )
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
 from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
@@ -213,11 +219,47 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
 )
 
 
+def _model_quality_fusions(
+    transformer: nn.Module,
+) -> Sequence[tuple[str, QualityGatedFusion]]:
+    """Skip ordinary families only when none of the model's modules has a marker."""
+    markers = {fusion.marker_attr for _, fusion in _QUALITY_FUSION_HANDLERS}
+    classes = set()
+    for module in transformer.modules():
+        cls = type(module)
+        if cls not in classes:
+            # A custom lookup can synthesize a marker outside these namespaces.
+            if (
+                cls.__getattribute__ is not object.__getattribute__
+                or cls.__getattr__ is not nn.Module.__getattr__
+                or any(not markers.isdisjoint(vars(base)) for base in cls.__mro__)
+            ):
+                return _QUALITY_FUSION_HANDLERS
+            classes.add(cls)
+        if any(
+            not markers.isdisjoint(namespace)
+            for namespace in (
+                vars(module),
+                module._parameters,
+                module._buffers,
+                module._modules,
+            )
+        ):
+            return _QUALITY_FUSION_HANDLERS
+
+    # Specialized handlers may invalidate cached state even without a local site.
+    return [
+        (tier, fusion)
+        for tier, fusion in _QUALITY_FUSION_HANDLERS
+        if type(fusion) is not QualityGatedFusion
+    ]
+
+
 def toggle_quality_fusions(transformers: list[nn.Module | None], quality: str) -> None:
     """Mount the fusions ``quality`` allows on each transformer, unmount the rest."""
     mounted_fusions: set[str] = set()
     for transformer in filter(None, transformers):
-        for tier, fusion in _QUALITY_FUSION_HANDLERS:
+        for tier, fusion in _model_quality_fusions(transformer):
             if quality_allows(quality, tier):
                 if fusion.mount(transformer):
                     mounted_fusions.add(fusion.name)
@@ -2450,7 +2492,8 @@ class DenoisingStage(PipelineStage):
                 predictions = predict_batched_fn(*cfg_policy.branches)
             if predictions is None:
                 # perform cfg branches one-by-one locally
-                predictions = [predict_fn(branch) for branch in cfg_policy.branches]
+                with overlap_stage_outputs():
+                    predictions = [predict_fn(branch) for branch in cfg_policy.branches]
 
         return cfg_policy.combine(
             predictions,
@@ -2670,19 +2713,6 @@ class DenoisingStage(PipelineStage):
             model_output = current_model(**call_kwargs)
         return _ensure_tensor_model_output(model_output)
 
-    @staticmethod
-    def _bcg_is_warmup() -> bool:
-        """True when the current forward is a warmup request."""
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context,
-        )
-
-        try:
-            forward_batch = get_forward_context().forward_batch
-        except Exception:
-            return False
-        return bool(getattr(forward_batch, "is_warmup", False))
-
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
         """Run the DiT through the BCG runner.
 
@@ -2692,7 +2722,7 @@ class DenoisingStage(PipelineStage):
         captured. Serving just replays (or runs eager for an uncaptured
         signature, never capturing).
         """
-        if self._bcg_is_warmup():
+        if in_warmup_forward():
             for bucket in self._bcg_text_buckets():
                 runner.capture(
                     **self._bcg_pad_prompt_kwargs(
