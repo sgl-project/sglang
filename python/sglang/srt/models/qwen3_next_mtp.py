@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3NextForCausalLMMTP(Qwen3NextForCausalLM):
+    prefill_graph_body_input_embeds = True
     own_quant_config = staticmethod(npu_draft_quant_config)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
