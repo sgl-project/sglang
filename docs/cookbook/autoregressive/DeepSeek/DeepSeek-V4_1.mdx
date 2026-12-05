@@ -25,7 +25,7 @@ DeepSeek-V4.1 Flash support has **not shipped in an SGLang release yet**, so a s
 
 For how to launch the image, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker).
 
-**NVIDIA GPUs** — the H200 / B200 / B300 / GB300 cells use `lmsysorg/sglang:latest`. The RTX PRO 6000 cell uses `lmsysorg/sglang:nightly-dev-20261119-6b374a55`, the first nightly that includes [#45261](https://github.com/sgl-project/sglang/pull/45261), which SM120 needs to start this model. The command panel picks the image automatically.
+**NVIDIA GPUs** — the H200 / B200 / B300 / GB300 cells use `lmsysorg/sglang:latest`. The RTX PRO 6000 cell uses `lmsysorg/sglang:nightly-dev-20261119-6b374a55`, the first nightly that includes [#45261](https://github.com/sgl-project/sglang/pull/45261), which SM120 needs to start this model. The command panel picks the image automatically. The RTX PRO 6000 **NVFP4** cell has no Docker command until a published image includes its SM120 changes; install SGLang from source for it.
 
 ```bash Command
 docker pull lmsysorg/sglang:latest
@@ -133,6 +133,18 @@ The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 a
 - **Measured** on 8x RTX PRO 6000 Blackwell Server Edition with this cell: sgl-eval GSM8K 96.59% (1,319 questions, thinking off, temperature 0); needle retrieval 9/9 at 20K, 60K and 120K prompt tokens; 2,592 and 4,271 output tokens/s at 32 and 128 concurrent requests (random 1K in / 1K out); single-request decode of 512 tokens at 160 to 303 tokens/s for 20K to 120K prompt tokens.
 
 `--tp 8 --ep-size 8` with no other flags also starts on this image, at the default 1M context, but it decodes a single request at about 34 tokens/s, against 160 to 303 with this cell. `--tp 8` alone does not load: the MXFP4 MoE runner needs the per-partition intermediate size to be a multiple of 128, and at TP8 without EP it is 288.
+
+#### NVIDIA NVFP4 checkpoint, single-request latency
+
+The **NVFP4** quantization option serves `nvidia/DeepSeek-V4.1-Flash-1017-NVFP4` (NVFP4 routed experts, MXFP4 DSpark draft experts) on the same eight cards. It needs an image that includes the SM120 changes behind its switches (any build after they landed); the image above predates them.
+
+- **MoE runner.** `--moe-runner-backend flashinfer_cutlass`: the automatic choice for NVFP4 experts resolves to TRT-LLM, which has no SM120 kernels.
+- **All-reduce.** `SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_PCIE=1` runs small all-reduces as PCIe peer-to-peer pushes instead of the NCCL ring: a 60 KB all-reduce over 8 GPUs takes 5.1 us instead of 23.4.
+- **Dense FP8 linears.** `SGLANG_ENABLE_SM120_FP8_BLOCK_GEMV=1` runs them on a bf16-activation GEMV at up to 8 rows: 23-78% faster per layer, without rounding the activations to FP8.
+- **KV cache.** `SGLANG_DSV4_KV_LAYOUT=v41` keeps the model's native V4.1 records, with the ratio-1/2 compressed caches in FP4 (lossless for those latents): 19.3M KV tokens instead of 10.0M, and slightly higher DSpark acceptance at long context.
+- **DSpark draft.** `SGLANG_DSPARK_OPT_MARKOV_W2_BF16=0` keeps the markov head in fp32; its bf16 copy flips near-tie draft tokens.
+
+Measured on 8x RTX PRO 6000 Blackwell Server Edition with this cell, one request at a time on real prompts: 348 output tokens/s on ShareGPT, 360 at 8K in / 1K out and 241 at 120K in / 2K out (LongBench-v2), with DSpark accept lengths of 4.3, 3.6 and 4.1. sgl-eval GSM8K 96.74% (1,319 questions, thinking off, temperature 0).
 
 ## 3. Advanced Usage
 
