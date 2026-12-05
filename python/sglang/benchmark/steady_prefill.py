@@ -590,7 +590,7 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
         if profiler_done or dp_rank not in target_ranks or not _is_dp_leader():
             return run_batch(self, batch, *b_args, **b_kwargs)
 
-        # Once `profile_steps` full overlap iterations have completed (including
+        # Once `profile_steps` benchmark extends have completed (including
         # pop_and_process & launch_batch_sample_if_needed between run_batch calls),
         # stop the profiler at the boundary before the next batch launches.
         if profiler_active and captured >= profile_steps:
@@ -603,18 +603,17 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
             and all(req.rid.startswith("bench-") for req in batch.reqs)
         )
         if not is_bench_extend:
+            # A non-benchmark batch closes the window: stop cleanly so the done
+            # marker still exists, then run it un-profiled.
+            if profiler_active:
+                _stop_profiler_cleanly(dp_rank)
             return run_batch(self, batch, *b_args, **b_kwargs)
 
+        # Any benchmark extend qualifies. The engine may split one request's
+        # suffix into several extends (KV budget / chunk scheduling), and the
+        # old full-chunk requirement then never fired; the trace records the
+        # real per-batch size instead.
         tokens = int(batch.extend_num_tokens or 0)
-        full = abs(tokens - target_chunk) < 128
-        if not full and not profiler_active:
-            return run_batch(self, batch, *b_args, **b_kwargs)
-        if not full and profiler_active:
-            _stop_profiler_cleanly(dp_rank)
-            raise RuntimeError(
-                f"Prefill profile lost full chunk ({tokens} vs {target_chunk}) after {captured}/{profile_steps} steps"
-            )
-
         launches += 1
         if launches <= profile_skip:
             return run_batch(self, batch, *b_args, **b_kwargs)
@@ -630,6 +629,12 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
             profiler = build_npu_profiler(output, dp_rank=dp_rank)
             profiler.start()
             profiler_active = True
+            if abs(tokens - target_chunk) >= 128:
+                print(
+                    f"steady-prefill: profiling a {tokens}-token extend "
+                    f"(target chunk {target_chunk}); the trace reflects the split",
+                    flush=True,
+                )
 
         res = run_batch(self, batch, *b_args, **b_kwargs)
         captured += 1
@@ -661,7 +666,9 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
 
         if len(seen) >= target and len(finished) >= target:
             rank = get_parallel().attn_dp_rank
-            if profiler_active and captured >= profile_steps:
+            if profiler_active:
+                # The workload ended before the next batch boundary: close the
+                # window so the done marker exists (captured steps are recorded).
                 _stop_profiler_cleanly(rank)
             if _is_dp_leader():
                 path = folder / f"rank-{rank}.json"
@@ -704,7 +711,11 @@ def summarize(
             else list(raw_trace)
         )
         # Drop any trailing partial drain chunk when full steady chunks precede it.
-        if target_chunk > 0:
+        if target_chunk > 0 and any(
+            int(row[3]) >= target_chunk - 128 for row in trace
+        ):
+            # An engine that splits a suffix into sub-chunk extends has no full
+            # chunk at all; trimming those rows would leave nothing to measure.
             while len(trace) > 2 and int(trace[-1][3]) < target_chunk - 128:
                 trace.pop()
         if not trace:

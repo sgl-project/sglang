@@ -540,12 +540,18 @@ def build_offline_throughput_argv(
     if disable_overlap_schedule:
         common_server_argv.append("--disable-overlap-schedule")
     common_server_argv.append("--disable-decode-cuda-graph")
+    # yoco_clip controls the bounded-replay pair: >0 turns on both the encoder
+    # (request-window) and decoder halves, 0 leaves the full prefill layout.
     common_server_argv.append(
         "--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay"
     )
-    common_server_argv.append(
-        "--enable-ecoder-swa-bounded-replay"
-    )
+    # V4.1 prefill attention (A5 FlashMLA sparse prefill) reads the per-request
+    # SWA window that only encoder SWA bounded replay builds; the server rejects
+    # the flag under context parallelism. It also replaces the paged SWA pool
+    # (sized from the request cap) with per-request rings, keeping the KV budget
+    # at long context. No --no- form: the field defaults to off.
+    if yoco_clip > 0 and has_engram and cp_size == 1:
+        common_server_argv.append("--enable-encoder-swa-bounded-replay")
     effective_engram_offload = False
     if engram_config:
         common_server_argv += ["--engram-config", engram_config]
