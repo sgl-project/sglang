@@ -2795,6 +2795,11 @@ class LowRatioCompressAscendBackendMixin:
                 ),
                 softmax_scale=layer.scaling,
                 live_rows=self._dsv41_live_rows_for(fm, forward_batch, t),
+                gate_masks_dead_rows=(
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+                    and forward_batch.forward_mode.is_decode()
+                    and forward_batch.moe_num_token_non_padded() is not None
+                ),
                 n_wv_group=int(getattr(layer, "_v41f_n_wv_group", 8)),
                 enable_q_norm=bool(getattr(layer, "_v41f_enable_q_norm", False)),
                 rms_norm_eps=float(getattr(layer, "_v41f_rms_norm_eps", 0.0)),
