@@ -376,10 +376,26 @@ class TestStartupWeightLoadManager(CustomTestCase):
         )
 
     def test_flashinfer_warmup_uses_real_weights(self):
+        from sglang.srt.layers.cp.cp_decode_attn_tp import CpDecodeAttnTpContext
         from sglang.srt.model_executor.model_runner import ModelRunner
         from sglang.srt.model_executor.runner import base_runner
 
-        model = _TiedWeightModel()
+        class TinyDecodeModel(_TiedWeightModel):
+            def __init__(self):
+                super().__init__()
+                self.decode_tp = CpDecodeAttnTpContext.__new__(CpDecodeAttnTpContext)
+                self.decode_tp.decode_tp_rank = 1
+                self.decode_tp.decode_tp_size = 2
+                self.decode_tp._slice_cache = {}
+
+            def forward(self, x):
+                self.decode_tp._activate(self, "weight", dim=1)
+                try:
+                    return torch.nn.functional.linear(x, self.weight)
+                finally:
+                    self.decode_tp._restore(self, "weight")
+
+        model = TinyDecodeModel()
         manager = self._manager(_RecordingLoader(model, []))
         manager.prepare()
         manager.start_prefetch()
@@ -391,9 +407,13 @@ class TestStartupWeightLoadManager(CustomTestCase):
         runner = Mock(model_runner=mr)
         runner._autotune_buffers.return_value = object(), 1
         warmed_weights = []
-        runner._flashinfer_autotune.side_effect = lambda **_: warmed_weights.append(
-            model.weight.detach().clone()
-        )
+        token = torch.ones(1, 1)
+
+        def autotune(**_):
+            warmed_weights.append(model.weight.detach().clone())
+            model(token)
+
+        runner._flashinfer_autotune.side_effect = autotune
 
         with (
             patch.object(base_runner, "attach_flashinfer_managed_autotune_cache"),
@@ -412,10 +432,11 @@ class TestStartupWeightLoadManager(CustomTestCase):
             ) as barrier,
         ):
             base_runner.BaseRunner._warmup(runner)
+            mr.finalize_startup_weight_load()
+            torch.testing.assert_close(model(token), torch.full((1, 2), 3.0))
             torch.testing.assert_close(
                 warmed_weights[0], torch.full_like(model.weight, 3)
             )
-            mr.finalize_startup_weight_load()
 
         barrier.assert_called_once()
         self.assertEqual(manager.state, StartupWeightLoadState.READY)
