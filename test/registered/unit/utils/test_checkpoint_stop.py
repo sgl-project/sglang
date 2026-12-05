@@ -57,6 +57,10 @@ class TestCheckpointStop(CustomTestCase):
             envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir),
             envs.SGLANG_CHECKPOINT_STOP_PRELOAD.override(preload),
             envs.SGLANG_CHECKPOINT_STOP_PENDING.override(True),
+            # On a GPU host the test process has already opened the driver through its imports.
+            unittest.mock.patch.object(
+                _checkpoint_stop, "_open_gpu_devices", return_value=[]
+            ),
         ):
             _checkpoint_stop.stop_before_driver_imports()
             # Processes started after the stop point must not stop again.
