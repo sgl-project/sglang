@@ -574,6 +574,15 @@ pub struct CacheInitParams {
     pub mamba_cache_chunk_size: Option<usize>,
     /// Per-root-path cap on cached Mamba states; None means unlimited.
     pub mamba_max_states_per_path: Option<usize>,
+    /// Bounded peel: max tokens cut from one large device leaf per eviction
+    /// step (0 disables peeling entirely).
+    pub peel_xmax: usize,
+    /// Bounded peel: min head length kept after a cut; when the remaining
+    /// head would be shorter, the leaf is whole-evicted instead.
+    pub peel_ymin: usize,
+    /// Bounded peel: leaves shorter than this are never peeled, so small
+    /// segments drop whole instead of costing tiny load-backs.
+    pub peel_lmin: usize,
     /// Host-only mamba checkpoints never occupy a GPU slot. A host value then
     /// still counts as a device-prefix match so Full KV indices stay reachable.
     pub mamba_host_only_checkpoint: bool,
@@ -604,7 +613,40 @@ impl Default for CacheInitParams {
             mamba_max_states_per_path: None,
             mamba_host_only_checkpoint: false,
             joint_lru: false,
+            peel_xmax: 0,
+            peel_ymin: 0,
+            peel_lmin: 0,
         }
+    }
+}
+
+/// Parse one bounded-peel environment knob's value. Empty (or whitespace)
+/// means unset; a present value must be a valid nonnegative integer so a
+/// typo fails loudly instead of silently disabling peeling mid-experiment.
+pub(crate) fn parse_peel_env_value(name: &str, value: &str) -> Result<usize, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed
+        .parse()
+        .map_err(|_| format!("{name}={value:?} is not a nonnegative integer"))
+}
+
+/// Parse the bounded-peel master switch's value. Empty (or whitespace) means
+/// unset; otherwise accept 1/0, true/false, on/off and yes/no
+/// case-insensitively, and reject anything else loudly.
+pub(crate) fn parse_peel_env_switch(name: &str, value: &str) -> Result<Option<bool>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(Some(true)),
+        "0" | "false" | "off" | "no" => Ok(Some(false)),
+        _ => Err(format!(
+            "{name}={value:?} is not a boolean (expected 1/0, true/false, on/off or yes/no)"
+        )),
     }
 }
 
@@ -691,6 +733,14 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) namespaced_event_hashes: HashMap<NodeId, Vec<HashDigest>>,
     /// Hit count at which a node earns a host write-through backup.
     pub(crate) write_through_threshold: i64,
+    /// Bounded peel: cut at most this many tokens from one large device leaf
+    /// per eviction step (0 disables peeling entirely).
+    pub(crate) peel_xmax: usize,
+    /// Bounded peel: min head length kept after a cut; a shorter head falls
+    /// back to whole-leaf eviction.
+    pub(crate) peel_ymin: usize,
+    /// Bounded peel: leaves shorter than this are never peeled.
+    pub(crate) peel_lmin: usize,
     /// The per-path Mamba cap also counts host copies and frees the host
     /// copies of the states it caps (decided at HiCache init).
     pub(crate) mamba_path_cap_counts_host: bool,
@@ -1080,6 +1130,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             kv_event_queue: Vec::new(),
             namespaced_event_hashes: HashMap::new(),
             write_through_threshold: params.write_through_threshold,
+            peel_xmax: params.peel_xmax,
+            peel_ymin: params.peel_ymin,
+            peel_lmin: params.peel_lmin,
             mamba_path_cap_counts_host: false,
             component_uuid_counters: COMPONENT_UUID_INITIAL_VALUES,
             empty_device_indices: params.empty_device_indices,
@@ -3130,6 +3183,91 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(device_len)
     }
 
+    /// Bounded peel: split a large, quiet device leaf so the whole-leaf
+    /// eviction paths below only release its suffix. After a successful call
+    /// `node_id` names the tail fragment (the last `cut` atoms) under a fresh
+    /// head that keeps the original priority and link position. Nodes with
+    /// in-flight state (write-through acks, load-back pins, buffer-only host
+    /// staging, write-back-queued nodes or parents of write-back-queued
+    /// children) and page-unaligned or too-small leaves fall back to the
+    /// existing whole-leaf path, which cannot break cache integrity.
+    fn peel_split_(&mut self, node_id: NodeIdx_) -> bool {
+        if self.peel_xmax == 0 {
+            return false;
+        }
+        // Buffer-only host mode keys its staging off a single node id; the
+        // insert path patches that up via UpdatePendingBackupOnNodeSplit,
+        // which the eviction path does not consume.
+        if self.is_host_memory_buffer_only {
+            return false;
+        }
+        let (len, has_pending, strict_leaf) = {
+            let node = self.arena.node(node_id);
+            (
+                node.key.atom_len(),
+                node.write_through_pending_id.is_some()
+                    || node.is_load_back_pending()
+                    || node.write_back_queued,
+                self.is_evictable_device_leaf_(node),
+            )
+        };
+        // A leaf that only becomes evictable once its write-back-queued
+        // children finish keeps per-child queue state that a mid-flight
+        // split must not race; a write-back-queued node itself anchors
+        // in-flight ack accounting its fresh head would escape. Peel
+        // strict, quiet D-leaves only.
+        if has_pending
+            || !strict_leaf
+            || !len.is_multiple_of(self.page_size)
+            || len < self.peel_lmin
+        {
+            return false;
+        }
+        let page = self.page_size;
+        let cut = (self.peel_xmax.min(len) / page) * page;
+        let keep = len - cut;
+        // split_node_ requires a nonzero page-multiple head; peel_ymin is the
+        // caller's floor for the kept head, and anything shorter whole-evicts.
+        if cut == 0 || keep < self.peel_ymin.max(page) {
+            return false;
+        }
+        // The pre-split parent is what an ongoing walk's cursor names as the
+        // next re-admittable D-leaf. After the split, the node that the tail's
+        // demote promotes back to D-leaf is the fresh head, so transfer any
+        // walk cursor pointing at the old parent to the head. Without this,
+        // each peeled victim strands its head out of the walk's heap snapshot
+        // (the head is fresh, never seeded into the heap, and the re-admit
+        // check on the old parent never fires because the head still holds a
+        // device value): the walk then ends with the heap dry while the
+        // evictable set still holds the heads, and the caller's allocator
+        // OOMs.
+        let old_parent = self.arena.node(node_id).try_parent();
+        let (head, action) = self.split_node_(node_id, keep);
+        debug_assert!(
+            action.is_none(),
+            "peel gate excludes nodes needing a post-split backup patch-up"
+        );
+        let component_count = self.components.len();
+        for i in 0..component_count {
+            let component_type = self.components[i].component_type();
+            let state = self.component_state_mut(component_type);
+            if state.is_evict_device_ongoing && state.evict_device_cursor == old_parent {
+                state.evict_device_cursor = Some(head);
+            }
+        }
+        // The joint eviction walk keeps the same kind of cursor as
+        // last_full_parent: it names the pre-split parent of the FULL victim
+        // for re-admission once this tail is evicted. After the split the node
+        // that becomes the D-leaf there is the fresh head, so transfer it the
+        // same way or the joint heap dries up with the head still resident.
+        if let Some(walk) = self.joint_walk.as_mut()
+            && walk.last_full_parent == old_parent
+        {
+            walk.last_full_parent = Some(head);
+        }
+        true
+    }
+
     /// Evict one device leaf (demote if backuped, delete if write-through);
     /// for a write-back node with Full KV or component state missing from
     /// host, return the BackupKV for the cache to execute and then demote,
@@ -3161,6 +3299,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
         assert!(self.tracked_unbacked_tokens.is_none());
         self.tracked_unbacked_tokens = Some(0);
+        // Bounded peel first: shrink the victim to its suffix so the paths
+        // below free only `cut` tokens and keep the head cached.
+        self.peel_split_(node_id);
         let backuped = self.arena.node(node_id).backuped();
         if is_write_back && (!backuped || self.needs_incremental_component_backup_(node_id)) {
             let backup = self
