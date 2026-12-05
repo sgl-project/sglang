@@ -1833,6 +1833,14 @@ class Envs:
     SGLANG_MINICPM_FUSE_TOPK = EnvBool(False)
     SGLANG_MINICPM_DENSE_AS_SPARSE = EnvBool(False)
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
+    # ZenMargin attention (--attention-backend zenmargin): fixed per-layer, per-head
+    # quantisation scales, written in calibration mode and read when serving.
+    SGLANG_ZENMARGIN_CALIB = EnvStr(None)
+    SGLANG_ZENMARGIN_CALIBRATE = EnvStr(None)
+    # Calibrated scales are multiplied by this; values beyond saturate their block scale.
+    SGLANG_ZENMARGIN_HEADROOM = EnvFloat(2.0)
+    # Margin window in logits: a stage gets its second limb when its cheap score is within this of the maximum.
+    SGLANG_ZENMARGIN_DELTA = EnvFloat(1.0)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend

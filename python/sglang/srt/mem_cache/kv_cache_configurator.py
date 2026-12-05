@@ -3147,15 +3147,29 @@ class KVCacheConfigurator:
             pool_cls = PageInterleaveMHATokenToKVPool
             pool_kwargs["shard_spec"] = self.kv_shard_spec
             pool_kwargs["shard_group"] = self.kv_shard_group
+        from sglang.srt.layers.attention.zenmargin_backend import (
+            ZENMARGIN_BYTES_PER_TOKEN_HEAD,
+            uses_zenmargin_pool,
+        )
+
+        pool_dtype = self.kv_cache_dtype
+        pool_head_dim = self.model_config.head_dim
+        pool_v_head_dim = self.model_config.v_head_dim
+        if uses_zenmargin_pool(self.server_args):
+            # ZenMargin keeps its two 4-bit limb records in the pool's bytes: the K half of a page holds
+            # the limb-1 records of its 64 tokens, the V half the limb-2 records (see zenmargin_backend.py).
+            assert pool_cls is MHATokenToKVPool, pool_cls
+            pool_dtype = torch.uint8
+            pool_head_dim = pool_v_head_dim = ZENMARGIN_BYTES_PER_TOKEN_HEAD // 2
         token_to_kv_pool = pool_cls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
-            dtype=self.kv_cache_dtype,
+            dtype=pool_dtype,
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),
-            head_dim=self.model_config.head_dim,
-            v_head_dim=self.model_config.v_head_dim,
+            head_dim=pool_head_dim,
+            v_head_dim=pool_v_head_dim,
             layer_num=self.layer_info.num_effective_layers,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,

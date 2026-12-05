@@ -1462,6 +1462,16 @@ def _mla_backend_page_constraints(view: Any) -> dict:
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
+    if (
+        view.attention_backend == "zenmargin"
+        or view.decode_attention_backend == "zenmargin"
+        or view.prefill_attention_backend == "zenmargin"
+    ):
+        if page_size != 64:
+            logger.warning(
+                f"ZenMargin attention stores one 64-token stage per page, changing page_size from {page_size} to 64."
+            )
+            page_size = 64
     if page_size != view.page_size:
         return {"page_size": page_size}
     return {}

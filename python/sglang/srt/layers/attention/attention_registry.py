@@ -419,6 +419,19 @@ def create_hpc_ops_backend(runner):
     return HPCOpsAttnBackend(runner)
 
 
+@register_attention_backend("zenmargin")
+def create_zenmargin_backend(runner):
+    if runner.use_mla_backend:
+        raise ValueError("zenmargin backend can only be used with non-MLA models.")
+    if runner.model_config.is_encoder_decoder:
+        raise ValueError("Cross attention is not supported in the zenmargin backend.")
+    if get_spec().speculative_algorithm is not None:
+        raise ValueError("zenmargin backend does not support speculative decoding yet.")
+    from sglang.srt.layers.attention.zenmargin_backend import ZenMarginAttnBackend
+
+    return ZenMarginAttnBackend(runner)
+
+
 @register_attention_backend("intel_amx")
 def create_intel_amx_backend(runner):
     from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
