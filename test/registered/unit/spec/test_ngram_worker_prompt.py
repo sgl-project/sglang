@@ -13,7 +13,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
+from sglang.srt.speculative.cpp_ngram.ngram_corpus import (
+    NgramCorpus,
+    ngram_namespace_mask_from_req,
+)
 from sglang.srt.speculative.ngram_worker import (
     NGRAM_EXTEND_PROMPT_WINDOW,
     NGRAMWorker,
@@ -86,6 +89,61 @@ class TestNgramWorkerPrompt(CustomTestCase):
                     self.assertEqual(req.origin_input_ids, padded)
                     self.assertEqual(list(req.origin_input_ids_unpadded), [1, 2, 3])
 
+    def test_cache_salt_isolates_drafts(self):
+        worker = object.__new__(NGRAMWorker)
+        worker.max_trie_depth = 12
+        worker.draft_token_num = 8
+        worker.ngram_corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=10,
+            draft_token_num=8,
+            capacity=1000,
+        )
+        secret = [7101, 7102, 7103, 7104]
+        req_a = Req(
+            "req-A",
+            "",
+            array("q", [1, 2, 3, 4]),
+            SamplingParams(),
+            cache_salt="tenant-A",
+        )
+        req_a.output_ids = array("q", [5001, 5002] + secret)
+        req_a.inflight_steps = 1
+        worker.prev_token_ids = []
+        worker.prev_accept_lens = [0]
+        batch_a = SimpleNamespace(reqs=[req_a], spec_info=None)
+        worker._update_ngram_corpus(batch_a)
+        worker.ngram_corpus.synchronize()
+
+        req_b = Req(
+            "req-B",
+            "",
+            array("q", [9, 8, 7, 6]),
+            SamplingParams(),
+            cache_salt="tenant-B",
+        )
+        req_b.output_ids = array("q", [5001, 5002])
+        req_b.inflight_steps = 1
+        drafts_b, _ = worker._prepare_draft_tokens(
+            SimpleNamespace(reqs=[req_b], spec_info=None)
+        )
+        self.assertFalse(any(tok in secret for tok in drafts_b.tolist()))
+
+        req_a2 = Req(
+            "req-A2",
+            "",
+            array("q", [1, 2, 3, 4]),
+            SamplingParams(),
+            cache_salt="tenant-A",
+        )
+        req_a2.output_ids = array("q", [5001, 5002])
+        req_a2.inflight_steps = 1
+        drafts_a, _ = worker._prepare_draft_tokens(
+            SimpleNamespace(reqs=[req_a2], spec_info=None)
+        )
+        self.assertTrue(any(tok in secret for tok in drafts_a.tolist()))
+
     def test_extend_inserts_unpadded_tail_after_last_chunk(self):
         worker = object.__new__(NGRAMWorker)
         worker.max_trie_depth = 12
@@ -135,6 +193,44 @@ class TestNgramWorkerPrompt(CustomTestCase):
         )
         self.assertNotIn(
             12, worker.ngram_corpus.batch_get(["req-outside"], [[10, 11]], [2])[0]
+        )
+
+    def test_prompt_tail_insert_respects_cache_salt(self):
+        worker = object.__new__(NGRAMWorker)
+        worker.max_trie_depth = 12
+        worker.draft_token_num = 4
+        worker.ngram_corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=4,
+            capacity=50000,
+        )
+        req = Req(
+            "salted",
+            "",
+            array("q", [41, 42, 43, 44]),
+            SamplingParams(),
+            cache_salt="tenant-A",
+        )
+        req.output_ids = array("q", [45, 46])
+        worker.insert_prompt_tails(SimpleNamespace(reqs=[req], chunked_req=None))
+        worker.ngram_corpus.synchronize()
+
+        unsalted = Req("plain", "", array("q", [1, 2]), SamplingParams())
+        masks = [ngram_namespace_mask_from_req(unsalted)]
+        self.assertNotIn(
+            46,
+            worker.ngram_corpus.batch_get(
+                ["plain"], [[44, 45]], [2], namespace_masks=masks
+            )[0],
+        )
+        masks = [ngram_namespace_mask_from_req(req)]
+        self.assertIn(
+            46,
+            worker.ngram_corpus.batch_get(
+                ["salted"], [[44, 45]], [2], namespace_masks=masks
+            )[0],
         )
 
 
