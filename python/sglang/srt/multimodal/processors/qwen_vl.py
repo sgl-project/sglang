@@ -53,6 +53,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart_resize
+from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
@@ -745,8 +746,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         processor, entries, image_kwargs, processor_device
                     )
                 return self._maybe_offload_features(features), grid
-            except torch.cuda.OutOfMemoryError:
+            except RuntimeError as e:
+                if not is_cuda_out_of_memory(e):
+                    raise
                 logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
+            # Outside the except block, once the failed attempt's tensors are freed.
+            torch.cuda.empty_cache()
             return self._run_image_processor_on_cpu(processor, entries, image_kwargs)
 
         feature_parts, grid_parts = [], []
@@ -762,10 +767,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         if isinstance(f, torch.Tensor):
                             f = f.cpu()
                     done = True
-                except torch.cuda.OutOfMemoryError:
+                except RuntimeError as e:
+                    if not is_cuda_out_of_memory(e):
+                        raise
                     logger.warning(
                         "Qwen-VL image preprocessing OOM on a chunk; retrying on CPU"
                     )
+                if not done:
+                    torch.cuda.empty_cache()
             if not done:
                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
             feature_parts.append(f)
