@@ -46,11 +46,16 @@ def main(args):
         for i in tqdm.tqdm(range(len(lines))):
             image_file = arguments[i]["image_file"]
             question = arguments[i]["question"]
-            ret = image_qa.run(image_file=image_file, question=question, temperature=0)
+            ret = image_qa.run(
+                image_file=image_file, question=question, temperature=args.temperature
+            )
             states[i] = ret
     else:
         states = image_qa.run_batch(
-            arguments, temperature=0, num_threads=args.parallel, progress_bar=True
+            arguments,
+            temperature=args.temperature,
+            num_threads=args.parallel,
+            progress_bar=True,
         )
     latency = time.perf_counter() - tic
 
