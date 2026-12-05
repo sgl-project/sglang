@@ -241,6 +241,20 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         )
         self.assertEqual((cache.hits, cache.misses), (1, 0))
 
+    def test_can_resolve_sees_inflight_misses_without_recording_lookups(self):
+        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
+        cache.put("kept", b"value")
+        cache.lookup_or_claim_many(["computing"])
+        before = cache.stats()
+
+        self.assertTrue(cache.can_resolve("kept", lambda value: True))
+        self.assertFalse(cache.can_resolve("kept", lambda value: False))
+        self.assertTrue(cache.can_resolve("computing", lambda value: True))
+        self.assertFalse(cache.can_resolve("absent", lambda value: True))
+        self.assertEqual(cache.stats(), before)
+        cache.clear()
+        self.assertFalse(cache.can_resolve("computing", lambda value: True))
+
     def test_claimed_miss_rejects_an_incompatible_racing_entry(self):
         cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
         cache.put("key", b"metadata-only")
