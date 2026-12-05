@@ -2672,6 +2672,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         moe = next(
             (m for m in self.model.modules() if isinstance(m, MiniMaxM3MoE)), None
         )
+        if get_moe_a2a_backend().is_megamoe():
+            # MegaMoE runs the experts in a DeepGEMM kernel: FlashInfer has no
+            # tactic to tune there, and the routed path rejects these weights.
+            moe = None
         if moe is not None:
             hidden_states = torch.randn(
                 (num_tokens, moe.gate.weight.shape[1]),
