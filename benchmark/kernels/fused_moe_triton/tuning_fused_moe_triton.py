@@ -214,11 +214,10 @@ def benchmark_config(
     run()
     device_module.synchronize()
 
-    # Capture 10 invocations with a device graph
+    # Capture one invocation so every timed call starts with cold L2.
     graph = graph_cls()
     with device_module.graph(graph):
-        for _ in range(10):
-            run()
+        run()
     device_module.synchronize()
 
     # Warmup
@@ -226,15 +225,15 @@ def benchmark_config(
         graph.replay()
     device_module.synchronize()
 
-    # Flush L2 cache with 256 MB data
+    # A read-only flush avoids dirty L2 lines spilling into the timed call.
     cache_flush = torch.empty(int(256e6 // 4), dtype=torch.int, device=get_device())
-    cache_flush.zero_()
 
     start_events = [device_module.Event(enable_timing=True) for _ in range(num_iters)]
     end_events = [device_module.Event(enable_timing=True) for _ in range(num_iters)]
 
     for i in range(num_iters):
         prepare(i)
+        cache_flush.sum()
         start_events[i].record()
         graph.replay()
         end_events[i].record()
@@ -243,7 +242,7 @@ def benchmark_config(
     latencies: List[float] = []
     for i in range(num_iters):
         latencies.append(start_events[i].elapsed_time(end_events[i]))
-    avg = sum(latencies) / (num_iters * 10) * 1000  # us
+    avg = sum(latencies) / num_iters * 1000  # us
     graph.reset()
     return avg
 
@@ -373,7 +372,6 @@ class BenchmarkWorker:
                         use_int4_w4a16,
                         per_channel_quant,
                         block_shape,
-                        num_iters=10,
                         activation=activation,
                         is_gated=is_gated,
                     )
