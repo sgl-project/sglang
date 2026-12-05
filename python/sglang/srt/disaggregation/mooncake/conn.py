@@ -32,7 +32,6 @@ from sglang.srt.disaggregation.common.legacy import (
     ABORT_TAG,
 )
 from sglang.srt.disaggregation.common.messages import (
-    LEGACY_WIRE,
     AbortAck,
     AbortNotification,
     ChunkReady,
@@ -48,9 +47,9 @@ from sglang.srt.disaggregation.common.messages import (
     WireStagingReq,
     WireStagingRsp,
     WireTransfer,
-    WireVersion,
     WireWatermark,
 )
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     STAGING_WATERMARK_WAIT_S,
@@ -287,8 +286,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         # Prefill only: decode peers by mooncake session id.
         self._peers: Dict[str, PeerBuffers] = {}
-        # Prefill only: the session id each decode rank (host, port) registered,
-        # which hv1 messages name it by.
+        # Prefill only: the session id each decode rank (host, port) registered
+        # in hv1, whose messages name the rank by that address.
         self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -3799,7 +3798,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         it; a decode rank's address stands in for its legacy session key."""
         body = inbound.body
         if isinstance(body, WireRegister):
-            return mooncake_tv1.parse_register(inbound)
+            info = mooncake_tv1.parse_register(inbound)
+            self._peer_sessions[(body.host, body.port)] = info.mooncake_session_id
+            return info
         if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
             session_id = self._peer_sessions.get((body.host, body.port))
             if session_id is None:
@@ -3904,9 +3905,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         layout_mismatch = self._publish_peer_registration(
             mooncake_session_id, decode_kv_args
-        )
-        self._peer_sessions[(decode_kv_args.endpoint, decode_kv_args.dst_port)] = (
-            mooncake_session_id
         )
         if layout_mismatch is not None:
             logger.error(

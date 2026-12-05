@@ -15,12 +15,8 @@ from typing import Dict, List, Optional, Sequence, Tuple, Type
 import msgspec
 import numpy as np
 
-from sglang.srt.disaggregation.common.messages import (
-    Inbound,
-    WireError,
-    WireVersion,
-)
-from sglang.srt.disaggregation.common.negotiation import SupportedVersions
+from sglang.srt.disaggregation.common.messages import Inbound, WireError
+from sglang.srt.disaggregation.common.negotiation import SupportedVersions, WireVersion
 
 # ======== hv1 header ========
 
@@ -111,9 +107,6 @@ class WireCodec:
             for version in self._accepted.values()
             if version.transport_ver == transport_ver
         }
-
-    def accepts(self, version: WireVersion) -> bool:
-        return version in self._accepted
 
     def encode(
         self,

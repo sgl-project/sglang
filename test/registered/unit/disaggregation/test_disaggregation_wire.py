@@ -16,11 +16,8 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.header import TransportId, WireCodec
-from sglang.srt.disaggregation.common.messages import (
-    LEGACY_WIRE,
-    StagingReq,
-    WireVersion,
-)
+from sglang.srt.disaggregation.common.messages import StagingReq
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -2563,6 +2560,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
         manager.local_ip = "10.0.0.2"
         manager.rank_port = 7000
         manager.get_session_id = lambda: "10.0.0.2:16000"
+        manager._peer_sessions = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.MOONCAKE,
             versions=MooncakeKVManager.supported_versions,

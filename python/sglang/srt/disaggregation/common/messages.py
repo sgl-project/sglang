@@ -24,20 +24,12 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 
+from sglang.srt.disaggregation.common.negotiation import WireVersion
+
 logger = logging.getLogger(__name__)
 
 # 0-based index into the message's ZMQ frames[1:].
 BlobRef = int
-
-
-class WireVersion(NamedTuple):
-    """A (Header Ver, Transport Ver) pair; (0, 0) is a backend's legacy format."""
-
-    header_ver: int
-    transport_ver: int
-
-
-LEGACY_WIRE = WireVersion(header_ver=0, transport_ver=0)
 
 
 class WireError(ValueError):

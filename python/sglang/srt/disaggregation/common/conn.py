@@ -51,7 +51,6 @@ from sglang.srt.disaggregation.common.header import (
 )
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
-    LEGACY_WIRE,
     AbortAck,
     AbortNotification,
     AckTarget,
@@ -66,12 +65,13 @@ from sglang.srt.disaggregation.common.messages import (
     WireError,
     WireStagingReq,
     WireStagingRsp,
-    WireVersion,
     WireWatermark,
 )
 from sglang.srt.disaggregation.common.negotiation import (
     LEGACY_VERSIONS,
+    LEGACY_WIRE,
     SupportedVersions,
+    WireVersion,
     cap_versions,
     decode_route_versions,
     encode_route_versions,
