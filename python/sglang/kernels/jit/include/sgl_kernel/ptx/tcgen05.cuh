@@ -233,14 +233,14 @@ struct TCGen05Common {
     return desc;
   }
 
-  /// kind::f8f6f4 (unscaled) instruction descriptor.
+  /// kind::f8f6f4 and kind::f16 (unscaled) instruction descriptor.
   union InstrDesc {
     struct {
       uint32_t : 4;           // [ 0, 4) dense, no saturate
       uint32_t c_format : 2;  // [ 4, 6) 1: f32
       uint32_t : 1;           // [ 6, 7)
-      uint32_t a_format : 3;  // [ 7,10) 0: e4m3
-      uint32_t b_format : 3;  // [10,13) 0: e4m3
+      uint32_t a_format : 3;  // [ 7,10) f8f6f4 0: e4m3; f16 0: f16, 1: bf16
+      uint32_t b_format : 3;  // [10,13) f8f6f4 0: e4m3; f16 0: f16, 1: bf16
       uint32_t : 4;           // [13,17) no negate, both K-major
       uint32_t n_dim : 6;     // [17,23) N >> 3
       uint32_t : 1;           // [23,24)
@@ -257,6 +257,19 @@ struct TCGen05Common {
     static_assert((M == 64 || M == 128 || M == 256) && N % 8 == 0 && N >= 8 && N <= 256);
     InstrDesc desc{};
     desc.c_format = 1;
+    desc.n_dim = N >> 3;
+    desc.m_dim = M >> 4;
+    return desc;
+  }
+
+  /// f16 or bf16 operands (kind::f16), f32 accumulate, both K-major.
+  template <uint32_t M, uint32_t N, bool kBf16>
+  SGL_DEVICE static InstrDesc make_instr_desc_f16() {
+    static_assert(N <= 256 && (M == 64 ? N % 8 == 0 && N >= 8 : (M == 128 || M == 256) && N % 16 == 0 && N >= 16));
+    InstrDesc desc{};
+    desc.c_format = 1;
+    desc.a_format = kBf16;
+    desc.b_format = kBf16;
     desc.n_dim = N >> 3;
     desc.m_dim = M >> 4;
     return desc;
@@ -373,6 +386,23 @@ struct TCGen05 : TCGen05Common {
         "n"(kCtaGroup)
         : "memory");
   }
+
+  // ---- unscaled MMA (kind::f16) -------------------------------------------
+
+  /// D [+]= A x B with A and B from smem; `idesc` from make_instr_desc_f16.
+  SGL_DEVICE static void
+  mma_f16_ss(uint32_t taddr_d, uint64_t adesc, uint64_t bdesc, uint32_t idesc, uint32_t accumulate) {
+    asm volatile(
+        "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::%5.kind::f16 [%0], %1, %2, %3, p;\n\t}" ::"r"(taddr_d),
+        "l"(adesc),
+        "l"(bdesc),
+        "r"(idesc),
+        "r"(accumulate),
+        "n"(kCtaGroup)
+        : "memory");
+  }
+
   // ---- unscaled MMA (kind::f8f6f4) ----------------------------------------
 
   /// D [+]= A x B with A and B from smem; `idesc` is an InstrDesc.
