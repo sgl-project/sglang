@@ -847,7 +847,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
-        return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+        if pre_quant is not None:
+            return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+        return self.experts(hidden_states, topk_output)
 
     def _gate_shared_output_out_of_place(
         self,
