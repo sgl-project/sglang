@@ -24,6 +24,11 @@ from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
 )
+from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+    LightDecoder,
+    maybe_load_light_decoder,
+    requested_light_decoder,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
@@ -410,6 +415,12 @@ class DecodingStage(PipelineStage):
         trajectory latents for visualization purposes.
 
         """
+        light = self._requested_light_decoder(batch, server_args)
+        if light is not None:
+            return self._finish_decode(
+                batch, server_args, *self._decode_light(batch, server_args, light)
+            )
+
         # load vae if not already loaded (used for memory constrained devices)
         self.load_model()
 
@@ -477,6 +488,56 @@ class DecodingStage(PipelineStage):
                 else:
                     trajectory_decoded = None
 
+        return self._finish_decode(
+            batch, server_args, frames, output_file_paths, trajectory_decoded
+        )
+
+    @property
+    def supports_light_decoder(self) -> bool:
+        """Whether this stage honors vae_decoder="light"; model-specific
+        stages that branch on it themselves override this."""
+        cls = type(self)
+        return (
+            cls.forward is DecodingStage.forward
+            and cls.decode is DecodingStage.decode
+            and cls.decode_raw is DecodingStage.decode_raw
+        )
+
+    def _requested_light_decoder(
+        self, batch: Req, server_args: ServerArgs
+    ) -> LightDecoder | None:
+        # a no-op once loaded; covers a VAE that is still lazily unloaded
+        maybe_load_light_decoder(server_args, self.component_name)
+        light = requested_light_decoder(batch, server_args, self.component_name)
+        if light is not None and not self.supports_light_decoder:
+            raise ValueError(
+                f'{type(self).__name__} does not support vae_decoder="light"'
+            )
+        return light
+
+    @torch.no_grad()
+    def _decode_light(self, batch: Req, server_args: ServerArgs, light: LightDecoder):
+        """Decode with the light decoder; the VAE is neither made resident nor run."""
+        latents = server_args.pipeline_config.prepare_decoding_latents(
+            batch, server_args=server_args, vae=self.vae
+        )
+        frames = light.decode(latents)
+        trajectory_decoded = None
+        if batch.return_trajectory_decoded:
+            B, T, C, F, H, W = batch.trajectory_latents.shape
+            decoded = light.decode(batch.trajectory_latents.view(B * T, C, F, H, W))
+            decoded = decoded.view(B, T, *decoded.shape[1:])
+            trajectory_decoded = [decoded[:, i] for i in range(T)]
+        return frames, None, trajectory_decoded
+
+    def _finish_decode(
+        self,
+        batch: Req,
+        server_args: ServerArgs,
+        frames,
+        output_file_paths,
+        trajectory_decoded,
+    ) -> Req | OutputBatch:
         if self.separate_postprocess:
             batch.output = frames if output_file_paths is None else None
             batch.extra["decoded_output_paths"] = output_file_paths
