@@ -383,6 +383,9 @@ def _setup(monkeypatch, page_size, committed, query_lens, mapping, device="cpu")
         .to(device)
     )
     backend = object.__new__(flash.FlashAttentionBackend)
+    backend.device_capability = (
+        torch.cuda.get_device_capability(query.device) if query.is_cuda else (0, 0)
+    )
     backend.fa_impl_ver = 4
     backend.device_capability = torch.cuda.get_device_capability()
     backend.flash_attn_with_kvcache = fa4.flash_attn_with_kvcache
