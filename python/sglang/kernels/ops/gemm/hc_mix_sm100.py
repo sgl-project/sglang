@@ -80,17 +80,25 @@ def _jit_hc_mix_sm100_module(k_chunks: int) -> Module:
     )
 
 
+def _can_reuse_out(
+    out: Optional[torch.Tensor], shape: tuple[int, int], ref: torch.Tensor
+) -> bool:
+    return (
+        out is not None
+        and out.shape == shape
+        and out.dtype == ref.dtype
+        and out.device == ref.device
+        and out.is_contiguous()
+        and (not out.is_inference() or torch.is_inference_mode_enabled())
+    )
+
+
 def pack_hc_down_inject_weight(
     w_down: torch.Tensor,
     w_inject: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Pack ``[w_down (R, K); w_inject (HC, K); zero-pad]`` into ``[384, K]`` bf16.
-
-    When ``out`` is provided with matching shape, dtype, device, and contiguous
-    layout, refreshes it in place so its ``data_ptr()`` stays stable for
-    captured CUDA graphs.
-    """
+    """Pack ``[w_down (R, K); w_inject (HC, K); zero-pad]`` into ``[384, K]`` bf16."""
     if w_down.ndim != 2:
         raise ValueError(f"w_down must be 2D, got shape {tuple(w_down.shape)}")
     lowrank, k = w_down.shape
@@ -105,40 +113,20 @@ def pack_hc_down_inject_weight(
         raise ValueError(
             f"lowrank ({lowrank}) + hc_count ({hc}) exceeds {_DOWN_PAD_ROWS}"
         )
-    can_reuse_out = (
-        out is not None
-        and out.shape == (_DOWN_PAD_ROWS, k)
-        and out.dtype == w_down.dtype
-        and out.device == w_down.device
-        and out.is_contiguous()
-        and (not out.is_inference() or torch.is_inference_mode_enabled())
-    )
-    if can_reuse_out:
-        packed = out
-    else:
-        packed = torch.empty(
-            (_DOWN_PAD_ROWS, k), dtype=w_down.dtype, device=w_down.device
-        )
+    shape = (_DOWN_PAD_ROWS, k)
+    packed = out if _can_reuse_out(out, shape, w_down) else w_down.new_empty(shape)
     packed[:lowrank].copy_(w_down.detach())
     if w_inject is not None:
         packed[lowrank : lowrank + hc].copy_(w_inject.detach())
-    tail = lowrank + hc
-    if tail < _DOWN_PAD_ROWS:
-        packed[tail:].zero_()
+    if lowrank + hc < _DOWN_PAD_ROWS:
+        packed[lowrank + hc :].zero_()
     return packed
 
 
 def pack_hc_up_interleaved_weight(
-    w_up: torch.Tensor,
-    hc_count: int = 4,
-    out: Optional[torch.Tensor] = None,
+    w_up: torch.Tensor, hc_count: int = 4, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
-    """Interleave ``[HC * H, R]`` into ``[H, HC, R]`` -> ``[HC * H, R]`` contiguous.
-
-    When ``out`` is provided with matching shape, dtype, device, and contiguous
-    layout, refreshes it in place so its ``data_ptr()`` stays stable for
-    captured CUDA graphs.
-    """
+    """Interleave ``[HC * H, R]`` into ``[H, HC, R]`` -> ``[HC * H, R]`` contiguous."""
     if w_up.ndim != 2:
         raise ValueError(f"w_up must be 2D, got shape {tuple(w_up.shape)}")
     k, lowrank = w_up.shape
@@ -148,15 +136,7 @@ def pack_hc_up_interleaved_weight(
         )
     hidden_size = k // hc_count
     interleaved = w_up.detach().reshape(hc_count, hidden_size, lowrank).transpose(0, 1)
-    can_reuse_out = (
-        out is not None
-        and out.shape == (k, lowrank)
-        and out.dtype == w_up.dtype
-        and out.device == w_up.device
-        and out.is_contiguous()
-        and (not out.is_inference() or torch.is_inference_mode_enabled())
-    )
-    if can_reuse_out:
+    if _can_reuse_out(out, (k, lowrank), w_up):
         out.view(hidden_size, hc_count, lowrank).copy_(interleaved)
         return out
     return interleaved.contiguous().view(k, lowrank)
@@ -170,37 +150,37 @@ def hc_mix_sm100_weights_supported(
     hidden_size: int,
 ) -> bool:
     """Whether Blackwell tcgen05 fused HC mix supports these weights and arch."""
-    if not _is_sm100_or_sm103() or is_batch_invariant_mode_enabled():
+    if (
+        not _is_sm100_or_sm103()
+        or is_batch_invariant_mode_enabled()
+        or hc_count != 4
+        or hidden_size <= 0
+        or hidden_size % 512 != 0
+        or not (w_down.is_cuda and w_up.is_cuda)
+        or w_down.device != w_up.device
+        or w_down.dtype != torch.bfloat16
+        or w_up.dtype != torch.bfloat16
+        or w_down.ndim != 2
+        or w_up.ndim != 2
+    ):
         return False
-    if hc_count != 4 or hidden_size <= 0 or hidden_size % 512 != 0:
-        return False
-    if not (w_down.is_cuda and w_up.is_cuda) or w_down.device != w_up.device:
-        return False
-    if w_down.dtype != torch.bfloat16 or w_up.dtype != torch.bfloat16:
-        return False
-    if w_down.ndim != 2 or w_up.ndim != 2:
-        return False
-    lowrank = w_down.shape[0]
+    lowrank, k = w_down.shape[0], hc_count * hidden_size
     if (
         lowrank <= 0
         or lowrank % 64 != 0
         or lowrank > _MAX_LOWRANK
         or lowrank + hc_count > _DOWN_PAD_ROWS
+        or w_down.shape != (lowrank, k)
+        or w_up.shape != (k, lowrank)
     ):
         return False
-    k = hc_count * hidden_size
-    if w_down.shape != (lowrank, k) or w_up.shape != (k, lowrank):
-        return False
-    if w_inject is not None:
-        if (
-            not w_inject.is_cuda
-            or w_inject.device != w_down.device
-            or w_inject.dtype != torch.bfloat16
-            or w_inject.ndim != 2
-            or w_inject.shape != (hc_count, k)
-        ):
-            return False
-    return True
+    return w_inject is None or (
+        w_inject.is_cuda
+        and w_inject.device == w_down.device
+        and w_inject.dtype == torch.bfloat16
+        and w_inject.ndim == 2
+        and w_inject.shape == (hc_count, k)
+    )
 
 
 def hc_mix_sm100_supported(
@@ -212,23 +192,16 @@ def hc_mix_sm100_supported(
     w_inject: Optional[torch.Tensor] = None,
 ) -> bool:
     """Whether Blackwell tcgen05 fused HC mix supports this call."""
-    if not hc_mix_sm100_weights_supported(
-        w_down, w_up, w_inject, hc_count, hidden_size
-    ):
-        return False
-    if (
-        not x_normed.is_cuda
-        or x_normed.device != w_down.device
-        or x_normed.dtype != torch.bfloat16
-        or x_normed.ndim != 2
-        or not x_normed.is_contiguous()
-    ):
-        return False
-    if x_normed.shape[1] != hc_count * hidden_size:
-        return False
-    if x_normed.data_ptr() % 16 != 0:
-        return False
-    return True
+    return (
+        hc_mix_sm100_weights_supported(w_down, w_up, w_inject, hc_count, hidden_size)
+        and x_normed.is_cuda
+        and x_normed.device == w_down.device
+        and x_normed.dtype == torch.bfloat16
+        and x_normed.ndim == 2
+        and x_normed.is_contiguous()
+        and x_normed.shape[1] == hc_count * hidden_size
+        and x_normed.data_ptr() % 16 == 0
+    )
 
 
 def hc_mix_sm100(
@@ -241,53 +214,39 @@ def hc_mix_sm100(
     hidden_size: int = 2560,
     compute_inject_logits: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Run Blackwell tcgen05 PDL-chained ``hc_down_silu`` + ``hc_up_gate_mix``.
-
-    Returns ``(mixed_out [M, H], inject_logits [M, HC] fp32 or None)``.
-    """
+    """Run Blackwell tcgen05 PDL-chained ``hc_down_silu`` + ``hc_up_gate_mix``."""
     if lowrank <= 0 or lowrank % 64 != 0 or lowrank > _MAX_LOWRANK:
         raise ValueError(
-            f"lowrank must be a positive multiple of 64 <= {_MAX_LOWRANK}, "
-            f"got {lowrank}"
+            f"lowrank must be a positive multiple of 64 <= {_MAX_LOWRANK}, got {lowrank}"
         )
     m, k = x_normed.shape
-    device = x_normed.device
-    out = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    dev = x_normed.device
+    out = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=dev)
     if m == 0:
-        inject = (
-            torch.empty((0, hc_count), dtype=torch.float32, device=device)
+        return out, (
+            torch.empty((0, hc_count), dtype=torch.float32, device=dev)
             if compute_inject_logits
             else None
         )
-        return out, inject
-
-    if hc_count != 4:
-        raise ValueError(f"hc_mix_sm100 requires hc_count=4, got {hc_count}")
-    if hidden_size <= 0 or hidden_size % 512 != 0:
+    if hc_count != 4 or hidden_size <= 0 or hidden_size % 512 != 0:
         raise ValueError(
-            "hc_mix_sm100 requires positive hidden_size divisible by 512, "
-            f"got {hidden_size}"
+            f"hc_mix_sm100 requires hc_count=4 and hidden_size % 512 == 0, got {hc_count}, {hidden_size}"
         )
-    k_chunks = lowrank // 64
-    module = _jit_hc_mix_sm100_module(k_chunks)
-
-    lowrank_buf = torch.empty((m, lowrank), dtype=torch.bfloat16, device=device)
-    inject_buf = (
-        torch.empty((m, hc_count), dtype=torch.float32, device=device)
-        if compute_inject_logits
-        else torch.empty((0,), dtype=torch.float32, device=device)
+    mod = _jit_hc_mix_sm100_module(lowrank // 64)
+    lowrank_buf = torch.empty((m, lowrank), dtype=torch.bfloat16, device=dev)
+    inject_buf = torch.empty(
+        (m, hc_count) if compute_inject_logits else (0,),
+        dtype=torch.float32,
+        device=dev,
     )
-
     sm_count = current_arch().num_sms
-    k_tiles = k // 64
-    split_k = _select_down_split_k(m, k_tiles, sm_count)
-    partials = (
-        torch.empty((split_k * m * _DOWN_PAD_ROWS,), dtype=torch.float32, device=device)
-        if split_k > 1
-        else torch.empty((0,), dtype=torch.float32, device=device)
+    split_k = _select_down_split_k(m, k // 64, sm_count)
+    partials = torch.empty(
+        (split_k * m * _DOWN_PAD_ROWS if split_k > 1 else 0,),
+        dtype=torch.float32,
+        device=dev,
     )
-
-    module.hc_down_silu(
+    mod.hc_down_silu(
         x_normed,
         w_down_packed,
         lowrank_buf,
@@ -297,14 +256,7 @@ def hc_mix_sm100(
         hc_count,
         split_k,
     )
-
-    module.hc_up_gate_mix(
-        lowrank_buf,
-        w_up_interleaved,
-        x_normed,
-        out,
-        sm_count,
-    )
+    mod.hc_up_gate_mix(lowrank_buf, w_up_interleaved, x_normed, out, sm_count)
     return out, (inject_buf if compute_inject_logits else None)
 
 

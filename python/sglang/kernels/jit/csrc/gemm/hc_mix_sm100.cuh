@@ -1,22 +1,6 @@
 // SM100/SM103 (Blackwell) tcgen05 + TMA + TMEM + PDL fused HyperConnection kernels.
-//
-// Two tcgen05 GEMM kernels form a zero-HBM-materialization, zero-spill,
-// PDL-overlapped chain covering BOTH decode and 16k prefill:
-//   1. hc_down_silu_sm100:
-//        X[M, K] @ W_down_inject[384, K]^T -> lowrank[M, R] (silu(x / HC))
-//                                           + inject_logits[M, HC] (fp32)
-//      - Decode / mid-M (M <= 4096): parallel Split-K (1 N-tile/CTA, 2 CTAs/SM)
-//        + fast PDL-chained parallel reduction+SiLU kernel (1 CTA/token row).
-//      - Large prefill (M > 4096): SPLIT_K=1 with all 3 N-tiles in one CTA
-//        (BM=64 or BM=128) so X[M, 10240] is read once from HBM.
-//   2. hc_up_gate_mix_sm100 (persistent grid, TMA W/T/X, double-buffered):
-//        T[M, R] @ W_up_interleaved[HC*H, R]^T -> sigmoid(bf16(acc)) * X[M, HC, H]
-//                                              -> mean over HC -> out[M, H]
-//      - Decode / small-M (M <= 192 or H % 64 != 0): W_up pinned in SMEM,
-//        ordered (n_tile outer, m_tile inner), 2-stage TMA T + TMA 3D X.
-//      - Mid-M / prefill (M > 192, H % 64 == 0): transposed 128x256 tcgen05.mma
-//        with T pinned in SMEM, 2-stage W ring, dedicated TMA-X warp (4x
-//        SWIZZLE_128B TMA 3D), and 8 bank-conflict-free epilogue warps.
+// 1. hc_down_silu_sm100: X[M,K] @ W_down_inject[384,K]^T -> silu(lowrank/HC) + fp32 inject_logits.
+// 2. hc_up_gate_mix_sm100: T[M,R] @ W_up_interleaved^T -> mean(sigmoid(acc) * X) -> out[M,H].
 
 #pragma once
 
@@ -54,9 +38,7 @@ SGL_DEVICE float fast_sigmoid(float x) {
   return __fmaf_rn(0.5f, t, 0.5f);
 }
 
-// ============================================================================
 // Kernel 1A: hc_down_silu_prefill_sm100 (SPLIT_K = 1, 3 N-tiles in 1 CTA)
-// ============================================================================
 
 template <uint32_t kNumNTiles, uint32_t kCtaM, uint32_t kStages>
 struct HcDownPrefillSmem {
@@ -179,11 +161,7 @@ __global__ __launch_bounds__(192, 1) void hc_down_silu_prefill_sm100_kernel(
           for (uint32_t ks = 0; ks < 4; ++ks) {
             const uint32_t accum = (step > 0 || ks > 0) ? 1u : 0u;
             tcgen05::mma_f16_ss(
-                taddr,
-                w_desc.advance_bytes(ks * 32u).bits,
-                x_desc.advance_bytes(ks * 32u).bits,
-                idesc.bits,
-                accum);
+                taddr, w_desc.advance_bytes(ks * 32u).bits, x_desc.advance_bytes(ks * 32u).bits, idesc.bits, accum);
           }
         }
         tcgen05::commit(&smem.bar_stage_empty[s]);
@@ -254,9 +232,7 @@ __global__ __launch_bounds__(192, 1) void hc_down_silu_prefill_sm100_kernel(
   }
 }
 
-// ============================================================================
 // Kernel 1B: hc_down_splitk_decode_sm100 + parallel reduce+SiLU (M <= 4096)
-// ============================================================================
 
 template <uint32_t kCtaM, uint32_t kStages>
 struct HcDownDecodeSmem {
@@ -367,11 +343,7 @@ __global__ __launch_bounds__(192, 2) void hc_down_splitk_decode_sm100_kernel(
         for (uint32_t ks = 0; ks < 4; ++ks) {
           const uint32_t accum = (step > 0 || ks > 0) ? 1u : 0u;
           tcgen05::mma_f16_ss(
-              tmem_base,
-              w_desc.advance_bytes(ks * 32u).bits,
-              x_desc.advance_bytes(ks * 32u).bits,
-              idesc.bits,
-              accum);
+              tmem_base, w_desc.advance_bytes(ks * 32u).bits, x_desc.advance_bytes(ks * 32u).bits, idesc.bits, accum);
         }
         tcgen05::commit(&smem.bar_stage_empty[s]);
       }
@@ -458,13 +430,7 @@ __global__ __launch_bounds__(384) void hc_down_splitk_reduce_silu_kernel(
   PDLTriggerSecondary<kUsePDL>();
 }
 
-// ============================================================================
-// Kernel 2A: hc_up_gate_mix_sm100 (M <= 192 or H % 64 != 0)
-//   - Persistent grid (up to max_ctas) ordered (n_tile outer, m_tile inner)
-//   - W_up pinned in SMEM (reloaded only when n_tile transitions)
-//   - 2-stage double-buffered TMA T + TMA 3D X + 2-stage TMEM + 2-stage out_tile
-//   - Register-only ILP-4 epilogue (STACK:0) with hardware MUFU.TANH
-// ============================================================================
+// Kernel 2A: hc_up_gate_mix_sm100 (M <= 192 or H % 64 != 0, W_up pinned in SMEM)
 
 template <uint32_t kCtaM, uint32_t kKChunks>
 struct HcUpPersistentSmem {
@@ -472,10 +438,10 @@ struct HcUpPersistentSmem {
   static constexpr uint32_t kTileK = 64;
   static constexpr uint32_t kColsPerCta = 32;
   static constexpr uint32_t kStages = 2;
-  alignas(128) bf16_t w[kKChunks][kTileN * kTileK];         // up to 80 KiB (kKChunks=5, pinned)
-  alignas(128) bf16_t t[kStages][kKChunks][kCtaM * kTileK]; // up to 80 KiB (2-stage)
-  alignas(128) bf16_t x[kStages][kCtaM][4][kColsPerCta];    // 32 KiB (2-stage TMA 3D)
-  alignas(128) bf16_t out[kStages][kCtaM][kColsPerCta];     //  8 KiB (2-stage)
+  alignas(128) bf16_t w[kKChunks][kTileN * kTileK];          // up to 80 KiB (kKChunks=5, pinned)
+  alignas(128) bf16_t t[kStages][kKChunks][kCtaM * kTileK];  // up to 80 KiB (2-stage)
+  alignas(128) bf16_t x[kStages][kCtaM][4][kColsPerCta];     // 32 KiB (2-stage TMA 3D)
+  alignas(128) bf16_t out[kStages][kCtaM][kColsPerCta];      //  8 KiB (2-stage)
   uint64_t bar_w_full;
   uint64_t bar_w_empty;
   uint64_t bar_t_full[kStages];
@@ -650,11 +616,7 @@ __global__ __launch_bounds__(192, 1) void hc_up_gate_mix_sm100_kernel(
           for (uint32_t ks = 0; ks < 4; ++ks) {
             const uint32_t accum = (kc > 0 || ks > 0) ? 1u : 0u;
             tcgen05::mma_f16_ss(
-                taddr,
-                w_desc[kc].advance_bytes(ks * 32u).bits,
-                t_desc.advance_bytes(ks * 32u).bits,
-                idesc.bits,
-                accum);
+                taddr, w_desc[kc].advance_bytes(ks * 32u).bits, t_desc.advance_bytes(ks * 32u).bits, idesc.bits, accum);
           }
         }
         tcgen05::commit(&smem.bar_t_empty[s]);
@@ -772,30 +734,19 @@ __global__ __launch_bounds__(192, 1) void hc_up_gate_mix_sm100_kernel(
   }
 }
 
-// ============================================================================
-// Kernel 2B: hc_up_gate_mix_prefill_sm100 (M > 192, H % 64 == 0)
-//   - Transposed tcgen05.mma 128x256x16: A = T[128, R] (up to 80 KiB SMEM,
-//     pinned per m_tile), B = W_up[256, R] (2-stage 64 KiB ring) -> 2-stage
-//     512-col TMEM.
-//   - Dedicated TMA-X warp (warp 10) streams X via 4x SWIZZLE_128B TMA 3D
-//     loads (64 KiB, full 128B cachelines, exact L2_128B, zero bank conflicts)
-//     concurrently with warp 8 (TMA T/W) and warp 9 (UMMA).
-//   - 8 epilogue warps (256 threads): zero warp shuffles, zero bank conflicts,
-//     register-local 4-branch gate-mix into SWIZZLE_128B smem.out (16 KiB)
-//     followed by 100% coalesced 128B-line STG.128 (up to 224 KiB SMEM total).
-// ============================================================================
+// Kernel 2B: hc_up_gate_mix_prefill_sm100 (M > 192, H % 64 == 0, T pinned in SMEM)
 
 template <uint32_t kKChunks>
 struct HcUpPrefillSmem {
   static constexpr uint32_t kCtaM = 128;
-  static constexpr uint32_t kTileN = 256;    // 64 H-cols x 4 HC branches
+  static constexpr uint32_t kTileN = 256;  // 64 H-cols x 4 HC branches
   static constexpr uint32_t kTileK = 64;
   static constexpr uint32_t kColsPerCta = 64;
   static constexpr uint32_t kStagesW = 2;
-  alignas(128) bf16_t t[kKChunks][kCtaM * kTileK];        // up to 80 KiB (kKChunks=5, pinned)
-  alignas(128) bf16_t w[kStagesW][kTileN * kTileK];       // 64 KiB (2-stage K-chunk ring)
-  alignas(128) bf16_t x[4][kCtaM][kColsPerCta];           // 64 KiB (4x 128B-swizzled TMA 3D)
-  alignas(128) bf16_t out[kCtaM][kColsPerCta];            // 16 KiB (128B-swizzled coalesced out)
+  alignas(128) bf16_t t[kKChunks][kCtaM * kTileK];   // up to 80 KiB (kKChunks=5, pinned)
+  alignas(128) bf16_t w[kStagesW][kTileN * kTileK];  // 64 KiB (2-stage K-chunk ring)
+  alignas(128) bf16_t x[4][kCtaM][kColsPerCta];      // 64 KiB (4x 128B-swizzled TMA 3D)
+  alignas(128) bf16_t out[kCtaM][kColsPerCta];       // 16 KiB (128B-swizzled coalesced out)
   uint64_t bar_t_full;
   uint64_t bar_t_empty;
   uint64_t bar_w_full[kStagesW];
@@ -975,11 +926,7 @@ __global__ __launch_bounds__(352, 1) void hc_up_gate_mix_prefill_sm100_kernel(
           for (uint32_t sub = 0; sub < 4; ++sub) {
             const uint32_t accum = (kc > 0 || sub > 0) ? 1u : 0u;
             tcgen05::mma_f16_ss(
-                taddr,
-                t_desc.advance_bytes(sub * 32u).bits,
-                w_desc.advance_bytes(sub * 32u).bits,
-                idesc.bits,
-                accum);
+                taddr, t_desc.advance_bytes(sub * 32u).bits, w_desc.advance_bytes(sub * 32u).bits, idesc.bits, accum);
           }
           tcgen05::commit(&smem.bar_w_empty[ws]);
         }
@@ -1018,9 +965,9 @@ __global__ __launch_bounds__(352, 1) void hc_up_gate_mix_prefill_sm100_kernel(
   } else {
     // 8 Epilogue warps (256 threads): bank-conflict-free SWIZZLE_128B SMEM loads
     // of X, register-only 4-branch gate-mix, SWIZZLE_128B smem.out + 128B-line STG.128.
-    using Vec8 = AlignedVector<bf16x2_t, 4>;  // 8 bf16 = 16 bytes
-    const uint32_t half_n = warp_id >> 2;  // 0 or 1
-    const uint32_t q = warp_id & 3u;       // 0..3
+    using Vec8 = AlignedVector<bf16x2_t, 4>;              // 8 bf16 = 16 bytes
+    const uint32_t half_n = warp_id >> 2;                 // 0 or 1
+    const uint32_t q = warp_id & 3u;                      // 0..3
     const uint32_t m_local = q * kWarpThreads + lane_id;  // 0..127
     const uint32_t m_sw = m_local & 7u;
     const uint32_t tmem_lane = (q * kWarpThreads) << 16;
@@ -1120,12 +1067,8 @@ __global__ __launch_bounds__(352, 1) void hc_up_gate_mix_prefill_sm100_kernel(
   }
 }
 
-// ============================================================================
-// Host Launchers
-// ============================================================================
-
-inline CUtensorMap make_bf16_2d_tmap(
-    const void* ptr, uint32_t cols, uint32_t rows, uint32_t tile_rows) {
+// Host launchers
+inline CUtensorMap make_bf16_2d_tmap(const void* ptr, uint32_t cols, uint32_t rows, uint32_t tile_rows) {
   return host::tma::make_map(
       ptr,
       CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
@@ -1133,6 +1076,25 @@ inline CUtensorMap make_bf16_2d_tmap(
       {static_cast<cuuint64_t>(cols * sizeof(bf16_t))},
       {64u, tile_rows},
       {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+}
+
+inline CUtensorMap make_bf16_3d_x_tmap(
+    const void* ptr,
+    uint32_t h,
+    uint32_t k,
+    uint32_t m,
+    uint32_t tile_h,
+    uint32_t tile_hc,
+    uint32_t tile_m,
+    CUtensorMapSwizzle swizzle,
+    CUtensorMapL2promotion l2) {
+  return host::tma::make_map(
+      ptr,
+      CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+      {static_cast<cuuint64_t>(h), 4ull, static_cast<cuuint64_t>(m)},
+      {static_cast<cuuint64_t>(h * sizeof(bf16_t)), static_cast<cuuint64_t>(k * sizeof(bf16_t))},
+      {tile_h, tile_hc, tile_m},
+      {.swizzle = swizzle, .l2_promotion = l2});
 }
 
 template <uint32_t kCtaM, bool kUsePDL>
@@ -1152,20 +1114,17 @@ inline void launch_hc_down_prefill(
   constexpr std::size_t kSmemBytes = sizeof(HcDownPrefillSmem<3, kCtaM, 3>);
   static_assert(kSmemBytes <= kMaxDynamicSmemBytes);
   host::runtime::set_max_dynamic_smem_per_device<kKernel>(device, kSmemBytes);
-
   const CUtensorMap tmap_w = make_bf16_2d_tmap(w_ptr, K, npad, 128u);
   const CUtensorMap tmap_x = make_bf16_2d_tmap(x_ptr, K, M, kCtaM);
-
-  const uint32_t grid_m = host::div_ceil(M, kCtaM);
-  host::LaunchKernel(dim3(grid_m, 1, 1), dim3(192, 1, 1), device, kSmemBytes)
+  host::LaunchKernel(dim3(host::div_ceil(M, kCtaM), 1, 1), dim3(192, 1, 1), device, kSmemBytes)
       .config({.use_pdl = kUsePDL})(
           kKernel, tmap_w, tmap_x, lowrank_out, inject_out, M, K / 64u, lowrank, hc_count, inv_hc);
 }
 
 template <bool kUsePDL>
 struct HcDownSiluSm100Kernel {
-  static void run(
-      const tvm::ffi::TensorView x_normed,
+  static void
+  run(const tvm::ffi::TensorView x_normed,
       const tvm::ffi::TensorView w_down_padded,
       const tvm::ffi::TensorView lowrank_out,
       const tvm::ffi::TensorView inject_out,
@@ -1174,32 +1133,20 @@ struct HcDownSiluSm100Kernel {
       int64_t hc_count,
       int64_t split_k) {
     using namespace host;
-    auto M = SymbolicSize{"M"};
-    auto K = SymbolicSize{"K"};
-    auto Npad = SymbolicSize{"Npad"};
-    auto R = SymbolicSize{"R"};
+    auto M = SymbolicSize{"M"}, K = SymbolicSize{"K"}, Npad = SymbolicSize{"Npad"}, R = SymbolicSize{"R"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-
     TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x_normed);
     TensorMatcher({Npad, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(w_down_padded);
     TensorMatcher({M, R}).with_dtype<bf16_t>().with_device(device).verify(lowrank_out);
 
-    const int64_t m_i64 = M.unwrap();
-    const int64_t k_i64 = K.unwrap();
-    const int64_t npad_i64 = Npad.unwrap();
-    const int64_t r_i64 = R.unwrap();
-    CHECK_HOST(m_i64 >= 0) << "M must be non-negative, got " << m_i64;
-    CHECK_HOST(k_i64 > 0 && k_i64 % 64 == 0) << "K must be positive and divisible by 64, got " << k_i64;
-    CHECK_HOST(r_i64 > 0 && r_i64 == lowrank) << "R=" << r_i64 << " must be positive and equal lowrank=" << lowrank;
-    CHECK_HOST(hc_count > 0) << "hc_count must be positive, got " << hc_count;
-    CHECK_HOST(npad_i64 == 384) << "w_down_padded must have 384 rows, got " << npad_i64;
-
-    const uint32_t m_val = static_cast<uint32_t>(m_i64);
-    const uint32_t k_val = static_cast<uint32_t>(k_i64);
-    const uint32_t npad_val = static_cast<uint32_t>(npad_i64);
-    const uint32_t r_val = static_cast<uint32_t>(r_i64);
-    const uint32_t k_tiles_total = k_val / 64u;
+    const int64_t m_i64 = M.unwrap(), k_i64 = K.unwrap(), npad_i64 = Npad.unwrap(), r_i64 = R.unwrap();
+    CHECK_HOST(
+        m_i64 >= 0 && k_i64 > 0 && k_i64 % 64 == 0 && r_i64 > 0 && r_i64 == lowrank && hc_count > 0 && npad_i64 == 384)
+        << "invalid hc_down_silu dims: M=" << m_i64 << " K=" << k_i64 << " R=" << r_i64 << " Npad=" << npad_i64;
+    const uint32_t m_val = static_cast<uint32_t>(m_i64), k_val = static_cast<uint32_t>(k_i64);
+    const uint32_t npad_val = static_cast<uint32_t>(npad_i64), r_val = static_cast<uint32_t>(r_i64);
+    const uint32_t k_tiles_total = k_val / 64u, hc_u32 = static_cast<uint32_t>(hc_count);
     CHECK_HOST(
         split_k >= 1 && split_k <= static_cast<int64_t>(k_tiles_total) &&
         k_tiles_total % static_cast<uint32_t>(split_k) == 0u)
@@ -1214,27 +1161,32 @@ struct HcDownSiluSm100Kernel {
       auto P = SymbolicSize{"P"};
       TensorMatcher({P}).with_dtype<fp32_t>().with_device(device).verify(partials);
     }
-
-    const uint32_t total_out_cols = r_val + (inject_ptr != nullptr ? static_cast<uint32_t>(hc_count) : 0u);
-    CHECK_HOST(total_out_cols <= npad_val)
-        << "lowrank (" << r_val << ") + inject cols exceeds w_down_padded rows (" << npad_val << ")";
-
+    const uint32_t total_out_cols = r_val + (inject_ptr != nullptr ? hc_u32 : 0u);
+    CHECK_HOST(total_out_cols <= npad_val) << "lowrank + inject exceeds Npad=" << npad_val;
     if (m_val == 0u) return;
 
     const float inv_hc = 1.0f / static_cast<float>(hc_count);
     auto* out_ptr = static_cast<bf16_t*>(lowrank_out.data_ptr());
     const DLDevice dev = device.unwrap();
-
     if (split_k == 1) {
-      if (m_val > 9472u) {
-        launch_hc_down_prefill<128, kUsePDL>(
-            w_down_padded.data_ptr(), x_normed.data_ptr(), out_ptr, inject_ptr, m_val, k_val, npad_val, r_val,
-            static_cast<uint32_t>(hc_count), inv_hc, dev);
-      } else {
-        launch_hc_down_prefill<64, kUsePDL>(
-            w_down_padded.data_ptr(), x_normed.data_ptr(), out_ptr, inject_ptr, m_val, k_val, npad_val, r_val,
-            static_cast<uint32_t>(hc_count), inv_hc, dev);
-      }
+      auto dispatch = [&](auto tag) {
+        launch_hc_down_prefill<decltype(tag)::value, kUsePDL>(
+            w_down_padded.data_ptr(),
+            x_normed.data_ptr(),
+            out_ptr,
+            inject_ptr,
+            m_val,
+            k_val,
+            npad_val,
+            r_val,
+            hc_u32,
+            inv_hc,
+            dev);
+      };
+      if (m_val > 9472u)
+        dispatch(std::integral_constant<uint32_t, 128>{});
+      else
+        dispatch(std::integral_constant<uint32_t, 64>{});
       return;
     }
 
@@ -1244,33 +1196,24 @@ struct HcDownSiluSm100Kernel {
     static_assert(kSplitSmem <= kMaxDynamicSmemBytes);
     host::runtime::set_max_dynamic_smem_per_device<kSplitKernel>(dev, kSplitSmem);
 
-    const uint32_t row_stride = 384u;
-    const int64_t needed_partials = static_cast<int64_t>(split_k) * m_val * row_stride;
-    CHECK_HOST(partials.numel() >= needed_partials)
-        << "partials numel " << partials.numel() << " < required " << needed_partials;
-
+    const uint32_t row_stride = 384u, sk_u32 = static_cast<uint32_t>(split_k);
+    CHECK_HOST(partials.numel() >= static_cast<int64_t>(split_k) * m_val * row_stride) << "partials too small";
     const CUtensorMap tmap_w = make_bf16_2d_tmap(w_down_padded.data_ptr(), k_val, npad_val, 128u);
     const CUtensorMap tmap_x = make_bf16_2d_tmap(x_normed.data_ptr(), k_val, m_val, kCtaM);
-
     auto* partials_ptr = static_cast<float*>(partials.data_ptr());
-    const uint32_t grid_m = host::div_ceil(m_val, kCtaM);
-    const uint32_t k_tiles_per_split = k_tiles_total / static_cast<uint32_t>(split_k);
-
-    host::LaunchKernel(dim3(grid_m, 3u, static_cast<uint32_t>(split_k)), dim3(192, 1, 1), dev, kSplitSmem)
+    host::LaunchKernel(dim3(host::div_ceil(m_val, kCtaM), 3u, sk_u32), dim3(192, 1, 1), dev, kSplitSmem)
         .config({.use_pdl = kUsePDL})(
-            kSplitKernel, tmap_w, tmap_x, partials_ptr, m_val, k_tiles_per_split, total_out_cols, row_stride);
-
-    constexpr auto kRedKernel = hc_down_splitk_reduce_silu_kernel<kUsePDL>;
+            kSplitKernel, tmap_w, tmap_x, partials_ptr, m_val, k_tiles_total / sk_u32, total_out_cols, row_stride);
     host::LaunchKernel(dim3(m_val, 1, 1), dim3(384, 1, 1), dev)
         .config({.use_pdl = kUsePDL})(
-            kRedKernel,
+            hc_down_splitk_reduce_silu_kernel<kUsePDL>,
             partials_ptr,
             out_ptr,
             inject_ptr,
             m_val,
-            static_cast<uint32_t>(split_k),
+            sk_u32,
             r_val,
-            static_cast<uint32_t>(hc_count),
+            hc_u32,
             row_stride,
             inv_hc);
   }
@@ -1278,116 +1221,84 @@ struct HcDownSiluSm100Kernel {
 
 template <uint32_t kKChunks, bool kUsePDL>
 struct HcUpGateMixSm100Kernel {
-  static_assert(kKChunks >= 1u && kKChunks <= 5u, "kKChunks must be in [1, 5] (lowrank <= 320)");
+  static_assert(kKChunks >= 1u && kKChunks <= 5u, "kKChunks must be in [1, 5]");
   static_assert(sizeof(HcUpPersistentSmem<64, kKChunks>) <= kMaxDynamicSmemBytes);
   static_assert(sizeof(HcUpPrefillSmem<kKChunks>) <= kMaxDynamicSmemBytes);
 
-  static void run(
-      const tvm::ffi::TensorView lowrank_in,
+  static void
+  run(const tvm::ffi::TensorView lowrank_in,
       const tvm::ffi::TensorView w_up_interleaved,
       const tvm::ffi::TensorView x_normed,
       const tvm::ffi::TensorView out,
       int64_t max_ctas) {
     using namespace host;
-    auto M = SymbolicSize{"M"};
-    auto R = SymbolicSize{"R"};
-    auto H = SymbolicSize{"H"};
-    auto K = SymbolicSize{"K"};
+    auto M = SymbolicSize{"M"}, R = SymbolicSize{"R"}, H = SymbolicSize{"H"}, K = SymbolicSize{"K"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-
     TensorMatcher({M, R}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(lowrank_in);
     TensorMatcher({K, R}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(w_up_interleaved);
     TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x_normed);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
 
-    const int64_t m_i64 = M.unwrap();
-    const int64_t r_i64 = R.unwrap();
-    const int64_t h_i64 = H.unwrap();
-    const int64_t k_i64 = K.unwrap();
-    CHECK_HOST(m_i64 >= 0) << "M must be non-negative, got " << m_i64;
-    CHECK_HOST(r_i64 == static_cast<int64_t>(kKChunks * 64u))
-        << "lowrank must equal " << kKChunks * 64u << ", got " << r_i64;
-    CHECK_HOST(h_i64 > 0 && h_i64 % 32 == 0) << "H must be positive and divisible by 32, got " << h_i64;
-    CHECK_HOST(k_i64 == 4 * h_i64) << "HC=4 required: K=" << k_i64 << " vs 4*H=" << 4 * h_i64;
-    CHECK_HOST(max_ctas >= 1) << "max_ctas must be >= 1, got " << max_ctas;
-
-    const uint32_t m_val = static_cast<uint32_t>(m_i64);
-    const uint32_t r_val = static_cast<uint32_t>(r_i64);
-    const uint32_t h_val = static_cast<uint32_t>(h_i64);
-    const uint32_t k_val = static_cast<uint32_t>(k_i64);
-
+    const int64_t m_i64 = M.unwrap(), r_i64 = R.unwrap(), h_i64 = H.unwrap(), k_i64 = K.unwrap();
+    CHECK_HOST(
+        m_i64 >= 0 && r_i64 == static_cast<int64_t>(kKChunks * 64u) && h_i64 > 0 && h_i64 % 32 == 0 &&
+        k_i64 == 4 * h_i64 && max_ctas >= 1)
+        << "invalid hc_up_gate_mix dims: M=" << m_i64 << " R=" << r_i64 << " H=" << h_i64 << " K=" << k_i64;
+    const uint32_t m_val = static_cast<uint32_t>(m_i64), r_val = static_cast<uint32_t>(r_i64);
+    const uint32_t h_val = static_cast<uint32_t>(h_i64), k_val = static_cast<uint32_t>(k_i64);
     if (m_val == 0u) return;
 
     const DLDevice dev = device.unwrap();
-    constexpr uint32_t kCtaM = 64;
+    auto* out_ptr = static_cast<bf16_t*>(out.data_ptr());
+    const uint32_t max_ctas_u32 = static_cast<uint32_t>(max_ctas);
     if (m_val > 192u && (h_val % 64u == 0u)) {
       constexpr uint32_t kPrefillM = 128;
       constexpr auto kPrefillKernel = hc_up_gate_mix_prefill_sm100_kernel<kKChunks, kUsePDL>;
       constexpr std::size_t kPrefillSmem = sizeof(HcUpPrefillSmem<kKChunks>);
       host::runtime::set_max_dynamic_smem_per_device<kPrefillKernel>(dev, kPrefillSmem);
-
       const CUtensorMap tmap_t = make_bf16_2d_tmap(lowrank_in.data_ptr(), r_val, m_val, kPrefillM);
       const CUtensorMap tmap_w = make_bf16_2d_tmap(w_up_interleaved.data_ptr(), r_val, k_val, 128u);
-      const CUtensorMap tmap_x = host::tma::make_map(
+      const CUtensorMap tmap_x = make_bf16_3d_x_tmap(
           x_normed.data_ptr(),
-          CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-          {static_cast<cuuint64_t>(h_val), 4ull, static_cast<cuuint64_t>(m_val)},
-          {static_cast<cuuint64_t>(h_val * sizeof(bf16_t)), static_cast<cuuint64_t>(k_val * sizeof(bf16_t))},
-          {64u, 1u, kPrefillM},
-          {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B, .l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B});
-
+          h_val,
+          k_val,
+          m_val,
+          64u,
+          1u,
+          kPrefillM,
+          CU_TENSOR_MAP_SWIZZLE_128B,
+          CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
       const uint32_t num_n_tiles = h_val / 64u;
-      const uint32_t num_m_tiles = host::div_ceil(m_val, kPrefillM);
-      const uint32_t total_tiles = num_n_tiles * num_m_tiles;
-      const uint32_t num_ctas =
-          (total_tiles < static_cast<uint32_t>(max_ctas)) ? total_tiles : static_cast<uint32_t>(max_ctas);
-
-      host::LaunchKernel(dim3(num_ctas, 1, 1), dim3(352, 1, 1), dev, kPrefillSmem)
+      const uint32_t total_tiles = num_n_tiles * host::div_ceil(m_val, kPrefillM);
+      host::LaunchKernel(
+          dim3(total_tiles < max_ctas_u32 ? total_tiles : max_ctas_u32, 1, 1), dim3(352, 1, 1), dev, kPrefillSmem)
           .config({.use_pdl = kUsePDL})(
-              kPrefillKernel,
-              tmap_t,
-              tmap_w,
-              tmap_x,
-              static_cast<bf16_t*>(out.data_ptr()),
-              m_val,
-              h_val,
-              num_n_tiles,
-              total_tiles);
+              kPrefillKernel, tmap_t, tmap_w, tmap_x, out_ptr, m_val, h_val, num_n_tiles, total_tiles);
       return;
     }
 
+    constexpr uint32_t kCtaM = 64;
     constexpr auto kKernel = hc_up_gate_mix_sm100_kernel<kCtaM, kKChunks, kUsePDL>;
     constexpr std::size_t kSmemBytes = sizeof(HcUpPersistentSmem<kCtaM, kKChunks>);
     host::runtime::set_max_dynamic_smem_per_device<kKernel>(dev, kSmemBytes);
-
     const CUtensorMap tmap_w = make_bf16_2d_tmap(w_up_interleaved.data_ptr(), r_val, k_val, 128u);
     const CUtensorMap tmap_t = make_bf16_2d_tmap(lowrank_in.data_ptr(), r_val, m_val, kCtaM);
-    // View X[M, 4*H] as 3D [M, 4, H] (innermost first: H, 4, M) with exact 64B L2 promotion.
-    const CUtensorMap tmap_x = host::tma::make_map(
+    const CUtensorMap tmap_x = make_bf16_3d_x_tmap(
         x_normed.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {static_cast<cuuint64_t>(h_val), 4ull, static_cast<cuuint64_t>(m_val)},
-        {static_cast<cuuint64_t>(h_val * sizeof(bf16_t)), static_cast<cuuint64_t>(k_val * sizeof(bf16_t))},
-        {32u, 4u, kCtaM},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE, .l2_promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_64B});
-
-    const uint32_t num_n_tiles = h_val / 32u;
+        h_val,
+        k_val,
+        m_val,
+        32u,
+        4u,
+        kCtaM,
+        CU_TENSOR_MAP_SWIZZLE_NONE,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_64B);
     const uint32_t num_m_tiles = host::div_ceil(m_val, kCtaM);
-    const uint32_t total_tiles = num_n_tiles * num_m_tiles;
-    const uint32_t num_ctas = (total_tiles < static_cast<uint32_t>(max_ctas)) ? total_tiles : static_cast<uint32_t>(max_ctas);
-
-    host::LaunchKernel(dim3(num_ctas, 1, 1), dim3(192, 1, 1), dev, kSmemBytes)
-        .config({.use_pdl = kUsePDL})(
-            kKernel,
-            tmap_w,
-            tmap_t,
-            tmap_x,
-            static_cast<bf16_t*>(out.data_ptr()),
-            m_val,
-            h_val,
-            num_m_tiles,
-            total_tiles);
+    const uint32_t total_tiles = (h_val / 32u) * num_m_tiles;
+    host::LaunchKernel(
+        dim3(total_tiles < max_ctas_u32 ? total_tiles : max_ctas_u32, 1, 1), dim3(192, 1, 1), dev, kSmemBytes)
+        .config({.use_pdl = kUsePDL})(kKernel, tmap_w, tmap_t, tmap_x, out_ptr, m_val, h_val, num_m_tiles, total_tiles);
   }
 };
 
