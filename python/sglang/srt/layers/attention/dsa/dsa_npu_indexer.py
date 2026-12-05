@@ -93,11 +93,8 @@ def _quantize_npu_mxfp4_indexer(x, hadamard):
     )
 
 
-def _score_npu_mxfp4_indexer(
-    query, key, weights, key_scale, seq_lens_q, seq_lens_k, block_table, topk, hadamard
-):
-    _, score, make_metadata = load_npu_mxfp4_indexer_ops()
-    query, query_scale = _quantize_npu_mxfp4_indexer(query, hadamard)
+def _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk):
+    _, _, make_metadata = load_npu_mxfp4_indexer_ops()
     # DSA v1 stores the cumulative ends; the DSL consumes a leading zero too.
     ends_q = seq_lens_q.to(device=query.device, dtype=torch.int32)
     cu_q = torch.cat((ends_q.new_zeros(1), ends_q))
@@ -117,6 +114,27 @@ def _score_npu_mxfp4_indexer(
         layout_q="TND",
         layout_k="PA_BBND",
     )
+    return cu_q, used_k, metadata
+
+
+def _score_npu_mxfp4_indexer(
+    query,
+    key,
+    weights,
+    key_scale,
+    seq_lens_q,
+    seq_lens_k,
+    block_table,
+    topk,
+    hadamard,
+    *,
+    plan=None,
+):
+    _, score, _ = load_npu_mxfp4_indexer_ops()
+    query, query_scale = _quantize_npu_mxfp4_indexer(query, hadamard)
+    if plan is None:
+        plan = _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk)
+    cu_q, used_k, metadata = plan
     # This DSL uses mode 1 for packed FP4, as in the V4.1 A5 path.
     indices, *_ = score(
         q=query,
@@ -805,6 +823,22 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
             if use_mxfp4:
+                metadata = attn_backend.forward_metadata
+                layout = (shard is not None, bs, query.shape[:2], self.index_topk)
+                cached = metadata.mxfp4_indexer_plan
+                # Graph warmup and capture can traverse the same metadata object.
+                # Rebuild on the first layer of each traversal so replay records
+                # the planner and reads the current sequence lengths.
+                if cached is None or layer_id <= cached[0] or layout != cached[1]:
+                    plan = _plan_npu_mxfp4_indexer(
+                        query,
+                        actual_seq_lengths_q,
+                        actual_seq_lengths_kv,
+                        self.index_topk,
+                    )
+                else:
+                    plan = cached[2]
+                metadata.mxfp4_indexer_plan = (layer_id, layout, plan)
                 topk_indices = _score_npu_mxfp4_indexer(
                     query,
                     past_key_states,
@@ -815,6 +849,7 @@ class DSANPUIndexerMixin:
                     block_table,
                     self.index_topk,
                     pool.indexer_hadamard_128,
+                    plan=plan,
                 )
             elif use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(
