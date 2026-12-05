@@ -7197,9 +7197,12 @@ class Scheduler(
         """Close the pause window and count busy time again from now."""
         self.pause_state.resume()
         self.metrics_reporter.prefill_busy_clock.resume()
+        self.metrics_reporter.set_paused_requests(0)
 
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")
+        # Keep the pause-entry snapshot through repeated pauses until resume.
+        already_paused = self.pause_state.paused
         self.pause_state.pause()
 
         if recv_req.mode == "in_place":
@@ -7211,12 +7214,31 @@ class Scheduler(
             # the standard code paths. This avoids duplicating batch
             # manipulation logic and the accounting bugs that come with it.
             self._start_pause_window()
+            if (
+                not already_paused
+                and self.metrics_reporter.current_scheduler_metrics_enabled
+            ):
+                # These owner lists contain the live requests that have started
+                # generation, not requests that were only waiting to start.
+                self.metrics_reporter.set_paused_requests(
+                    sum(
+                        not req.finished()
+                        for reqs in (
+                            self.running_reqs,
+                            self.prefill_launched_reqs,
+                            self.chunked_reqs,
+                        )
+                        for req in reqs
+                    )
+                )
             return
 
         if get_parallel().pp_size > 1:
             # The PP loops hold this pause until no micro-batch is in flight.
             self._start_pause_window()
-            self._pp_retract_microbatches()
+            num_paused = self._pp_retract_microbatches()
+            if not already_paused:
+                self.metrics_reporter.set_paused_requests(num_paused)
             self._publish_paused_state()
             return
 
@@ -7233,14 +7255,16 @@ class Scheduler(
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
         self._start_pause_window()
-        self._retract_batches([(self.running_batch, self.last_batch)])
+        num_paused = self._retract_batches([(self.running_batch, self.last_batch)])
+        if not already_paused:
+            self.metrics_reporter.set_paused_requests(num_paused)
         self.last_batch = None
         self.cur_batch_for_debug = None
         self._publish_paused_state()
 
     def _retract_batches(
         self, batches: List[Tuple[ScheduleBatch, Optional[ScheduleBatch]]]
-    ) -> None:
+    ) -> int:
         """Retract every request that holds KV, once for the whole pause; `batches`
         holds one `(running_batch, last_batch)` pair per PP micro-batch, none in
         flight. PD prefill keeps the chunked request and a prefill already handed
@@ -7322,6 +7346,8 @@ class Scheduler(
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
                 self._add_request_to_queue(req)
+
+        return len(retract_reqs) - len(reqs_to_abort)
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler

@@ -736,13 +736,14 @@ class SchedulerPPMixin:
         what it releases is only reused at the next schedule, behind this wait."""
         self._apply_war_barrier()
 
-    def _pp_retract_microbatches(self: Scheduler) -> None:
+    def _pp_retract_microbatches(self: Scheduler) -> int:
         """Retract the requests of every micro-batch, none of them in flight."""
-        self._retract_batches(list(zip(self.running_mbs, self.last_mbs)))
+        num_paused = self._retract_batches(list(zip(self.running_mbs, self.last_mbs)))
         for mb_id in range(self.pp_loop_size):
             self.last_mbs[mb_id] = None
         self.last_batch = None
         self.cur_batch_for_debug = None
+        return num_paused
 
     def init_pp_loop_state(self: Scheduler):
         self.pp_loop_size: int = (

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from weakref import WeakKeyDictionary
 
 import torch
+from prometheus_client import CollectorRegistry, Gauge
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -39,6 +40,9 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
     SchedulerKvEventsPublisher,
 )
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -55,6 +59,10 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.metrics_collector import (
+    SchedulerMetricsCollector,
+    SchedulerStats,
+)
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -373,6 +381,43 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         original_last_batch.filter_batch.assert_not_called()
         scheduler.running_batch.merge_batch.assert_not_called()
 
+    def _observe_paused_gauge(self, scheduler):
+        registry = CollectorRegistry()
+        collector = SchedulerMetricsCollector.__new__(SchedulerMetricsCollector)
+        collector.labels = {"test_rank": "0"}
+        collector.num_paused_reqs = Gauge(
+            "sglang:num_paused_reqs",
+            "Paused requests",
+            ("test_rank",),
+            registry=registry,
+        )
+        reporter = scheduler.metrics_reporter
+        reporter.current_scheduler_metrics_enabled = True
+        reporter.stats = SchedulerStats()
+        reporter.metrics_collector = collector
+        reporter.set_paused_requests = lambda count: (
+            SchedulerMetricsReporter.set_paused_requests(reporter, count)
+        )
+        return lambda: registry.get_sample_value(
+            "sglang:num_paused_reqs", collector.labels
+        )
+
+    def test_in_place_paused_gauge_excludes_waiting_and_finished(self):
+        scheduler = self._new_scheduler()
+        running = self._make_req("running")
+        prefill = self._make_req("prefill")
+        move([running, self._make_req("done", finished=True)], scheduler.running_reqs)
+        move([prefill], scheduler.prefill_launched_reqs)
+        move([self._make_req("waiting")], scheduler.waiting_queue)
+        gauge = self._observe_paused_gauge(scheduler)
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="in_place"))
+        self.assertEqual(gauge(), 2)
+        self.assertEqual(scheduler.metrics_reporter.stats.num_paused_reqs, 2)
+        scheduler.continue_generation(ContinueGenerationReqInput())
+        self.assertEqual(gauge(), 0)
+        self.assertEqual(scheduler.metrics_reporter.stats.num_paused_reqs, 0)
+
     def test_cache_flush_while_paused_is_published_before_resume(self):
         """A cache flush during a retract pause (the weight-update window) must be
         published by the paused loop, not held until continue_generation."""
@@ -455,8 +500,12 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         )
         move([run_req_a, run_req_b, last_req], scheduler.running_reqs)
         requeue_log = self._spy_requeue(scheduler)
+        gauge = self._observe_paused_gauge(scheduler)
 
         scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        self.assertEqual(gauge(), 3)
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        self.assertEqual(gauge(), 3)
 
         self.assertEqual(
             [entry["req"] for entry in requeue_log], [run_req_a, run_req_b, last_req]
@@ -1117,8 +1166,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
             side_effect=lambda req, *_, **__: setattr(req.kv, "req_pool_idx", None),
         ):
-            scheduler._pp_retract_microbatches()
+            num_paused = scheduler._pp_retract_microbatches()
 
+        self.assertEqual(num_paused, 2)
         self.assertEqual([entry["req"] for entry in requeue_log], [running, chunked])
         self.assertEqual(chunked.retraction_count, 1)
         self.assertIsNone(scheduler.chunked_req)

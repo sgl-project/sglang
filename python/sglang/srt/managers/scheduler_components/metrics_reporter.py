@@ -238,7 +238,6 @@ class SchedulerMetricsReporter:
     metrics_collector_context: SchedulerMetricsCollectorContext
     metrics_collector: Optional[SchedulerMetricsCollector]
     num_retracted_reqs: int = 0
-    num_paused_reqs: int = 0
     # Runs whether or not metrics are enabled.
     prefill_busy_clock: PrefillBusyClock = dataclasses.field(
         default_factory=PrefillBusyClock
@@ -887,8 +886,7 @@ class SchedulerMetricsReporter:
 
             # Retract
             self.stats.num_retracted_reqs = self.num_retracted_reqs
-            self.stats.num_paused_reqs = self.num_paused_reqs
-            self.num_retracted_reqs = self.num_paused_reqs = 0
+            self.num_retracted_reqs = 0
 
             # PD disaggregation
             if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -1104,8 +1102,7 @@ class SchedulerMetricsReporter:
 
             # Retract
             self.stats.num_retracted_reqs = self.num_retracted_reqs
-            self.stats.num_paused_reqs = self.num_paused_reqs
-            self.num_retracted_reqs = self.num_paused_reqs = 0
+            self.num_retracted_reqs = 0
 
             # Streaming session metrics
             self.stats.num_streaming_sessions = (
@@ -1540,6 +1537,12 @@ class SchedulerMetricsReporter:
             if target is None
             else self.stats.prealloc_window_token_usage[target.name]
         )
+
+    def set_paused_requests(self, count: int) -> None:
+        if self.current_scheduler_metrics_enabled:
+            self.stats.num_paused_reqs = count
+            # No regular stats update runs inside a pause window.
+            self.metrics_collector.log_paused_requests(count)
 
     def _maybe_log_idle_metrics(self):
         """Reset forward timing and publish idle metrics when needed."""

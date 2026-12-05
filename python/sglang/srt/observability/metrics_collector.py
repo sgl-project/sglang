@@ -1742,6 +1742,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 num_write_bytes_per_gpu
             )
 
+    def log_paused_requests(self, count: int) -> None:
+        self._log_gauge(self.num_paused_reqs, count)
+
     def log_stats(self, stats: SchedulerStats) -> None:
         # Basics
         self._log_gauge_queue_count(self.num_running_reqs, stats.num_running_reqs)
@@ -1789,7 +1792,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         # Retract
         self._log_gauge(self.num_retracted_reqs, stats.num_retracted_reqs)
-        self._log_gauge(self.num_paused_reqs, stats.num_paused_reqs)
+        self.log_paused_requests(stats.num_paused_reqs)
 
         # PD disaggregation
         self._log_gauge_queue_count(
