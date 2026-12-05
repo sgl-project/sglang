@@ -1,20 +1,18 @@
 name: PR Test (NPU)
+# Two blocks over the same tests:
+#   key path: runs with run-ci. Its suites keep only per-commit
+#             (nightly=False) registrations, and the coverage recommendation
+#             narrows each suite to the affected files.
+#   extra:    additionally needs run-ci-npu-extra. It runs the nightly=True
+#             registrations in the same suites plus extra-b-8/16, extra-c and
+#             diffusion, again narrowed by the coverage recommendation.
 
 on:
-  schedule:
-    - cron: '0 12 * * *'  # Run daily at 12:00 UTC
   pull_request:
     branches:
       - main
       - 'npu/**'
       - 'npu-*'
-  workflow_dispatch:
-    inputs:
-      coverage_mode:
-        description: 'Run in coverage collection mode (uses coverage runners, enables coverage instrumentation, runs setup-covstub)'
-        required: false
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       ref:
@@ -102,7 +100,19 @@ jobs:
               - ".github/workflows/pr-test-npu.yml"
 
   # ==================== PR Gate ==================== #
+  # Key-path block: every CI-approved PR runs it; the coverage recommendation
+  # narrows the suites to the affected key-path tests.
   pr-gate:
+    needs: check-changes
+    if: ${{ inputs.coverage_mode != true && needs.check-changes.outputs.changes_exist == 'true' }}
+    uses: ./.github/workflows/pr-gate.yml
+    secrets: inherit
+
+  # Extra block: long/non-critical tests, opt-in with run-ci-npu-extra on top
+  # of run-ci. It keeps the default cooldown so a rate-limited actor cannot
+  # bypass the key-path gate by only requesting the extra block.
+  pr-gate-extra:
+    name: pr-gate-extra
     needs: check-changes
     if: ${{ inputs.coverage_mode != true && needs.check-changes.outputs.changes_exist == 'true' }}
     uses: ./.github/workflows/pr-gate.yml
@@ -250,94 +260,6 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
-  # Collect coverage for CPU-registered tests under unit/npu alongside the
-  # NPU baseline. This scoped set is small enough to run in one job.
-  base-a-test-cpu-cov:
-    needs: [set-image-config]
-    if: ${{ inputs.coverage_mode == true }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    env:
-      SGLANG_IS_IN_CI: true
-      HF_HOME: ${{ github.workspace }}/.hf-cache
-    steps:
-      - name: Free disk space
-        run: |
-          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
-          if [ "${avail_gb}" -lt 40 ]; then
-            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          fi
-          df -h
-
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - uses: ./.github/actions/download-rust-ext
-        id: rust_ext
-
-      - name: Install protoc + Rust toolchain
-        if: ${{ steps.rust_ext.outputs.hit != 'true' }}
-        timeout-minutes: 10
-        run: bash scripts/ci/utils/install_rust_protoc.sh
-
-      - name: Rust cache (rust/ workspace)
-        if: ${{ steps.rust_ext.outputs.hit != 'true' }}
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-          shared-key: "sglang-grpc-cpu"
-
-      - name: Install dependencies
-        timeout-minutes: 30
-        env:
-          UV_SYSTEM_PYTHON: "1"
-        run: |
-          uv pip install -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow
-          pip install coverage==7.8.*
-
-      - name: Restore HF hub cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.hf-cache
-          key: hf-cpu-npu-cov-${{ github.run_id }}
-          restore-keys: hf-cpu-npu-cov-
-
-      - name: Run test with coverage
-        timeout-minutes: 120
-        run: |
-          export PRECISE_TEST_CACHE_ROOT=/tmp/precise-test
-          cd test
-          python3 ../scripts/ci/npu/precise-test/list_tests.py \
-            --hw cpu --suite base-a-test-cpu \
-            -o /tmp/base_a_cpu_tests.txt
-          grep '/test/registered/unit/npu/' /tmp/base_a_cpu_tests.txt \
-            > /tmp/selected_tests.txt || test "$?" -eq 1
-          echo "Selected test files:"
-          cat /tmp/selected_tests.txt
-          if [ -s /tmp/selected_tests.txt ]; then
-            bash ../scripts/ci/npu/precise-test/run_tests_with_coverage.sh $(cat /tmp/selected_tests.txt)
-          fi
-
-      - name: Upload coverage outputs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-outputs-base-a-test-cpu
-          path: /tmp/precise-test/
-          retention-days: 1
-          overwrite: true
-          if-no-files-found: warn
-
   # The router the PD disaggregation tests in extra-b-test-4-npu-a3 launch.
   sgl-router-build-aarch64:
     needs: [check-changes, pr-gate]
@@ -352,13 +274,18 @@ jobs:
       artifact_name: sgl-router-aarch64-npu
     secrets: inherit
 
+  # B runs in parallel with the CPU pre-flight (extra-a) instead of after it.
+  # Its in-job health check only fails on completed failures (a completed lint
+  # failure, or a sibling job that already failed), so an in-progress extra-a
+  # or lint check does not block it. A late extra-a failure costs NPU runner
+  # time but still fails the run in pr-test-npu-finish.
   extra-b-test-1-npu-a3:
-    needs: [check-changes, pr-gate, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_1_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_1_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -369,16 +296,17 @@ jobs:
       timeout_per_file: '3600'
       partitions: '{"size":2,"arr":[0, 1]}'
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_1_npu_a3 }}
+      run_extra_tests: ${{ inputs.coverage_mode == true || needs.pr-gate-extra.outputs.opted-in == 'true' }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
     secrets: inherit
 
   extra-b-test-2-npu-a3:
-    needs: [check-changes, pr-gate, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_2_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_2_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -389,16 +317,17 @@ jobs:
       timeout_per_file: '3600'
       partitions: '{"size":2,"arr":[0, 1]}'
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_2_npu_a3 }}
+      run_extra_tests: ${{ inputs.coverage_mode == true || needs.pr-gate-extra.outputs.opted-in == 'true' }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
     secrets: inherit
 
   extra-b-test-4-npu-a3:
-    needs: [check-changes, pr-gate, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage, sgl-router-build-aarch64]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage, sgl-router-build-aarch64]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_4_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_4_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -409,18 +338,19 @@ jobs:
       timeout_per_file: '3600'
       partitions: '{"size":2,"arr":[0, 1]}'
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_4_npu_a3 }}
+      run_extra_tests: ${{ inputs.coverage_mode == true || needs.pr-gate-extra.outputs.opted-in == 'true' }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
       sgl_router: true
     secrets: inherit
 
   extra-b-test-8-npu-a3:
-    needs: [check-changes, pr-gate, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_8_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_8_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -429,17 +359,18 @@ jobs:
       image: ${{ needs.set-image-config.outputs.CANN_image_a3 }}
       run_timeout_minutes: '60'
       timeout_per_file: '3600'
+      run_extra_tests: true
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_8_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
     secrets: inherit
 
   extra-b-test-16-npu-a3:
-    needs: [check-changes, pr-gate, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_16_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_16_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -448,6 +379,7 @@ jobs:
       image: ${{ needs.set-image-config.outputs.CANN_image_a3 }}
       run_timeout_minutes: '120'
       timeout_per_file: '3600'
+      run_extra_tests: true
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_16_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
     secrets: inherit
@@ -457,6 +389,7 @@ jobs:
       [
         check-changes,
         pr-gate,
+        pr-gate-extra,
         set-image-config,
         extra-a-test-npu,
         extra-a-test-npu-cov,
@@ -465,8 +398,9 @@ jobs:
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.multimodal_gen == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_multimodal_gen_test_1_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      (inputs.coverage_mode == true ||
+      needs.recommend-tests-from-coverage.outputs.extra_should_run_multimodal_gen_test_1_npu_a3 != 'false') }}
     runs-on: linux-aarch64-a3-800t-2
     strategy:
       fail-fast: false
@@ -516,7 +450,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
-          ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_multimodal_gen_test_1_npu_a3 }}
+          ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_1_npu_a3 }}
         run: |
           set -o pipefail
           mkdir -p "$SGLANG_DIFFUSION_ARTIFACT_DIR"
@@ -602,6 +536,7 @@ jobs:
       [
         check-changes,
         pr-gate,
+        pr-gate-extra,
         set-image-config,
         extra-a-test-npu,
         extra-a-test-npu-cov,
@@ -610,8 +545,9 @@ jobs:
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.multimodal_gen == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_multimodal_gen_test_4_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      (inputs.coverage_mode == true ||
+      needs.recommend-tests-from-coverage.outputs.extra_should_run_multimodal_gen_test_4_npu_a3 != 'false') }}
     runs-on: linux-aarch64-a3-800t-4
     strategy:
       fail-fast: false
@@ -656,7 +592,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
-          ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_multimodal_gen_test_4_npu_a3 }}
+          ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_4_npu_a3 }}
         run: |
           set -o pipefail
           mkdir -p "$SGLANG_DIFFUSION_ARTIFACT_DIR"
@@ -739,12 +675,12 @@ jobs:
 
   extra-c-acc-test-2-npu-a3:
     name: extra-c-acc-test-2-npu-a3
-    needs: [ check-changes, pr-gate, set-image-config, extra-b-test-1-npu-a3, extra-b-test-2-npu-a3, extra-b-test-4-npu-a3, extra-b-test-8-npu-a3, extra-b-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_acc_test_2_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_acc_test_2_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -754,18 +690,19 @@ jobs:
       image: ${{ needs.set-image-config.outputs.CANN_image_a3 }}
       install_sglang_deps: true
       device_type_for_deps: 'a3'
-      partitions: '{"size":2,"arr":[0,1]}'
+      partitions: '{"size":1,"arr":[0]}'
+      collect_nightly_tests: true
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_c_acc_test_2_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
 
   extra-c-acc-test-16-npu-a3:
     name: extra-c-acc-test-16-npu-a3
-    needs: [ check-changes, pr-gate, set-image-config, extra-b-test-1-npu-a3, extra-b-test-2-npu-a3, extra-b-test-4-npu-a3, extra-b-test-8-npu-a3, extra-b-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_acc_test_16_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_acc_test_16_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -776,17 +713,18 @@ jobs:
       install_sglang_deps: true
       device_type_for_deps: 'a3'
       partitions: '{"size":2,"arr":[0,1]}'
+      collect_nightly_tests: true
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_c_acc_test_16_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
 
   extra-c-perf-test-2-npu-a3:
     name: extra-c-perf-test-2-npu-a3
-    needs: [ check-changes, pr-gate, set-image-config, extra-c-acc-test-2-npu-a3, extra-c-acc-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_perf_test_2_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_perf_test_2_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -796,17 +734,18 @@ jobs:
       image: ${{ needs.set-image-config.outputs.CANN_image_a3 }}
       install_sglang_deps: true
       device_type_for_deps: 'a3'
+      collect_nightly_tests: true
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_c_perf_test_2_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
 
   extra-c-perf-test-16-npu-a3:
     name: extra-c-perf-test-16-npu-a3
-    needs: [ check-changes, pr-gate, set-image-config, extra-c-acc-test-2-npu-a3, extra-c-acc-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_perf_test_16_npu_a3 != 'false'
-      && needs.pr-gate.outputs.opted-in != 'false' }}
+      needs.pr-gate-extra.outputs.opted-in != 'false' &&
+      needs.recommend-tests-from-coverage.outputs.should_run_extra_c_perf_test_16_npu_a3 != 'false' }}
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
@@ -817,6 +756,7 @@ jobs:
       install_sglang_deps: true
       device_type_for_deps: 'a3'
       test_timeout_minutes: '180'
+      collect_nightly_tests: true
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_c_perf_test_16_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
 
@@ -825,7 +765,7 @@ jobs:
   # Recommends PR-affected test cases from the pre-built coverage baseline.
   recommend-tests-from-coverage:
     name: Recommend tests from coverage
-    needs: [check-changes, pr-gate]
+    needs: [check-changes, pr-gate, pr-gate-extra]
     runs-on: ubuntu-latest
     continue-on-error: true
     if: >-
@@ -836,28 +776,35 @@ jobs:
       && needs.pr-gate.outputs.opted-in != 'false' }}
     outputs:
       coverage_paths: ${{ steps.export-recs.outputs.coverage_paths }}
-      should_run_extra_b_test_1_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_1_npu_a3 }}
+      # only_tests_<suite> is the union of both blocks' recommended files; the
+      # per-commit pass and the --nightly pass each filter their own registry
+      # pool, so one list narrows both. should_run_<suite> folds the extra gate
+      # in: run when the key path has tests, or the extra block is enabled and
+      # has tests.
       only_tests_extra_b_test_1_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_b_test_1_npu_a3 }}
-      should_run_extra_b_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_2_npu_a3 }}
+      should_run_extra_b_test_1_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_1_npu_a3 }}
       only_tests_extra_b_test_2_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_b_test_2_npu_a3 }}
-      should_run_extra_b_test_4_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_4_npu_a3 }}
+      should_run_extra_b_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_2_npu_a3 }}
       only_tests_extra_b_test_4_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_b_test_4_npu_a3 }}
-      should_run_extra_b_test_8_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_8_npu_a3 }}
+      should_run_extra_b_test_4_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_4_npu_a3 }}
       only_tests_extra_b_test_8_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_b_test_8_npu_a3 }}
-      should_run_extra_b_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_16_npu_a3 }}
+      should_run_extra_b_test_8_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_8_npu_a3 }}
       only_tests_extra_b_test_16_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_b_test_16_npu_a3 }}
-      should_run_extra_c_acc_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_acc_test_2_npu_a3 }}
+      should_run_extra_b_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_16_npu_a3 }}
       only_tests_extra_c_acc_test_2_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_c_acc_test_2_npu_a3 }}
-      should_run_extra_c_acc_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_acc_test_16_npu_a3 }}
+      should_run_extra_c_acc_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_acc_test_2_npu_a3 }}
       only_tests_extra_c_acc_test_16_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_c_acc_test_16_npu_a3 }}
-      should_run_extra_c_perf_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_perf_test_2_npu_a3 }}
+      should_run_extra_c_acc_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_acc_test_16_npu_a3 }}
       only_tests_extra_c_perf_test_2_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_c_perf_test_2_npu_a3 }}
-      should_run_extra_c_perf_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_perf_test_16_npu_a3 }}
+      should_run_extra_c_perf_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_perf_test_2_npu_a3 }}
       only_tests_extra_c_perf_test_16_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_c_perf_test_16_npu_a3 }}
-      should_run_multimodal_gen_test_1_npu_a3: ${{ steps.bucket-tests.outputs.should_run_multimodal_gen_test_1_npu_a3 }}
-      only_tests_multimodal_gen_test_1_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_multimodal_gen_test_1_npu_a3 }}
-      should_run_multimodal_gen_test_4_npu_a3: ${{ steps.bucket-tests.outputs.should_run_multimodal_gen_test_4_npu_a3 }}
-      only_tests_multimodal_gen_test_4_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_multimodal_gen_test_4_npu_a3 }}
+      should_run_extra_c_perf_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_perf_test_16_npu_a3 }}
+      # Diffusion jobs keep their own gate: the safety gate can force a full
+      # run while precision mode is on.
+      extra_should_run_multimodal_gen_test_1_npu_a3: ${{ steps.bucket-tests.outputs.extra_should_run_multimodal_gen_test_1_npu_a3 }}
+      extra_only_tests_multimodal_gen_test_1_npu_a3: ${{ steps.bucket-tests.outputs.extra_only_tests_multimodal_gen_test_1_npu_a3 }}
+      extra_should_run_multimodal_gen_test_4_npu_a3: ${{ steps.bucket-tests.outputs.extra_should_run_multimodal_gen_test_4_npu_a3 }}
+      extra_only_tests_multimodal_gen_test_4_npu_a3: ${{ steps.bucket-tests.outputs.extra_only_tests_multimodal_gen_test_4_npu_a3 }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -936,11 +883,19 @@ jobs:
             rm -f pr_changed_files.txt
           fi
 
-      # Bucket the recommended tests per suite. Downstream jobs consume two
-      # outputs per suite: should_run_<suite> ('false' -> skip the job, e.g.
-      # empty bucket in precision mode) and only_tests_<suite> (non-empty only
-      # in precision mode, gated inside the script). On failure outputs stay
-      # empty -> callers run full suites.
+      # Bucket the recommended tests for both blocks in one invocation. The
+      # script parses test/registered once and splits it into the per-commit
+      # (key path) and nightly=True (extra block) pools. extra-a is listed as an
+      # always-full suite: it is not bucketed, but its recommended/changed tests
+      # are reported as run by that job instead of "not run by this workflow".
+      # Downstream jobs consume:
+      #   only_tests_<suite>  union of both blocks' recommended files; each
+      #                       pass filters its own registry pool against it
+      #   should_run_<suite>  key-path run gate
+      #   extra_should_run_<suite>  extra-block run gate
+      # ('false' -> skip that pass, e.g. an empty bucket in precision mode).
+      # On failure outputs stay empty -> callers run the full block, which is
+      # bounded by the block's own registrations.
       - name: Bucket recommended tests per suite
         id: bucket-tests
         continue-on-error: true
@@ -955,6 +910,9 @@ jobs:
             --recommended recommended_pytest_paths.txt \
             --changed-files pr_changed_files.txt \
             --suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3,extra-b-test-8-npu-a3,extra-b-test-16-npu-a3,extra-c-acc-test-2-npu-a3,extra-c-acc-test-16-npu-a3,extra-c-perf-test-2-npu-a3,extra-c-perf-test-16-npu-a3" \
+            --key-path-suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3" \
+            --always-full-suites "extra-a-test-npu" \
+            --extra-enabled "${{ needs.pr-gate-extra.outputs.opted-in == 'true' }}" \
             --diffusion-suites "multimodal-gen-test-1-npu-a3:1-npu,multimodal-gen-test-4-npu-a3:2-npu" \
             --case-map "$PWD/test_case_map.json" \
             --precision-mode "${PRECISION_MODE}" \
@@ -1029,7 +987,6 @@ jobs:
     needs:
       [
         extra-a-test-npu-cov,
-        base-a-test-cpu-cov,
         extra-b-test-1-npu-a3,
         extra-b-test-2-npu-a3,
         extra-b-test-4-npu-a3,
@@ -1061,12 +1018,6 @@ jobs:
           name: coverage-outputs-extra-a-test-npu
           path: /tmp/extra-a-coverage
 
-      - name: Collect base-a CPU coverage artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: coverage-outputs-base-a-test-cpu
-          path: /tmp/base-a-cpu-coverage
-
       - name: Merge extra-a coverage and earlier attempts into shared run dir
         shell: bash
         run: |
@@ -1076,7 +1027,6 @@ jobs:
           CACHE_ROOT="/root/.cache/tests/precise-test"
           mkdir -p "${CACHE_ROOT}"
           cp -a /tmp/extra-a-coverage/. "${CACHE_ROOT}/"
-          cp -a /tmp/base-a-cpu-coverage/. "${CACHE_ROOT}/"
           echo "Merged extra-a coverage into ${CACHE_ROOT}:"
           find "${CACHE_ROOT}" -maxdepth 3 -type d | head -20 || true
 
@@ -1433,11 +1383,11 @@ jobs:
     needs:
       [
         pr-gate,
+        pr-gate-extra,
         check-changes,
 
         extra-a-test-npu,
         extra-a-test-npu-cov,
-        base-a-test-cpu-cov,
         extra-b-test-1-npu-a3,
         extra-b-test-2-npu-a3,
         extra-b-test-4-npu-a3,
@@ -1455,7 +1405,7 @@ jobs:
 
         setup-covstub,
       ]
-    if: always() && needs.pr-gate.outputs.opted-in != 'false'
+    if: always() && (needs.pr-gate.outputs.opted-in != 'false' || needs.pr-gate-extra.outputs.opted-in != 'false')
     runs-on: ubuntu-latest
     steps:
       - name: Check all dependent job statuses
