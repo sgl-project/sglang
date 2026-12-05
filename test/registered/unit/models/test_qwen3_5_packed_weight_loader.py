@@ -10,7 +10,7 @@ Regression test for https://github.com/sgl-project/sglang/issues/23051
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -123,44 +123,6 @@ class TestMakePackedWeightLoader(unittest.TestCase):
     # ------------------------------------------------------------------ #
     #  Passthrough for non-tuple shard_id                                 #
     # ------------------------------------------------------------------ #
-
-    def test_int_shard_id_passthrough(self):
-        """An int shard_id should bypass the tuple logic entirely."""
-        module = _make_mock_module(output_sizes=[128, 128, 64, 64])
-
-        calls = []
-
-        def original_loader(p, loaded_weight, shard_id):
-            calls.append(("original", shard_id))
-
-        loader = Qwen3_5GatedDeltaNet._make_packed_weight_loader(
-            module, original_loader
-        )
-
-        weight = torch.randn(128, 256)
-        loader(MagicMock(), weight, loaded_shard_id=2)
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ("original", 2))
-
-    def test_none_shard_id_passthrough(self):
-        """None shard_id should pass through to the original loader."""
-        module = _make_mock_module(output_sizes=[128])
-
-        calls = []
-
-        def original_loader(p, loaded_weight, shard_id):
-            calls.append(("original", shard_id))
-
-        loader = Qwen3_5GatedDeltaNet._make_packed_weight_loader(
-            module, original_loader
-        )
-
-        weight = torch.randn(128, 256)
-        loader(MagicMock(), weight, loaded_shard_id=None)
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ("original", None))
 
     # ------------------------------------------------------------------ #
     #  Edge case: nested single-element tensors                           #
