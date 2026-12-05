@@ -8,6 +8,7 @@ import torch
 from sglang.multimodal_gen.configs.sample.magi2 import MAGI2_REFINER_FPS
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
@@ -276,7 +277,13 @@ class Magi2DenoisingStage(DenoisingStage):
         _reject_unsupported_overrides(batch)
         if self.refiner_only and not batch.extra["magi2_enable_refiner"]:
             return batch
-        with self._offload_for_torch_compile_warmup(batch):
+        # The request's quality tier reaches the DiT through the forward context.
+        with (
+            self._offload_for_torch_compile_warmup(batch),
+            set_forward_context(
+                current_timestep=0, attn_metadata=None, forward_batch=batch
+            ),
+        ):
             return self._denoise(batch, server_args)
 
     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:

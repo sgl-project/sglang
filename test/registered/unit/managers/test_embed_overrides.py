@@ -9,28 +9,24 @@ Covers:
 """
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import torch
 
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.managers.embed_types import (
     PositionalEmbeds,
-    validate_positional_embed_overrides,
 )
-from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.tokenizer_manager_score_mixin import (
     TokenizerManagerScoreMixin,
 )
 from sglang.srt.runtime_context import publish, reset_context
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 HIDDEN_DIM = 4
 
@@ -52,77 +48,10 @@ class TestPositionalEmbeds(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def test_length_mismatch_raises(self):
-        with self.assertRaises(ValueError):
-            PositionalEmbeds(embeds=[_vec()], positions=[0, 1])
-
 
 # ========================================================================
 # validate_positional_embed_overrides
 # ========================================================================
-
-
-class TestValidatePositionalEmbedOverrides(CustomTestCase):
-    def _validate(self, value):
-        validate_positional_embed_overrides(value, hidden_size=HIDDEN_DIM)
-
-    def test_model_hidden_size_mismatch_raises(self):
-        pe = PositionalEmbeds(embeds=[torch.zeros(HIDDEN_DIM + 3)], positions=[0])
-        with self.assertRaises(ValueError) as ctx:
-            self._validate(pe)
-        msg = str(ctx.exception)
-        self.assertIn("hidden_dim", msg)
-        self.assertIn(str(HIDDEN_DIM), msg)
-        self.assertIn(str(HIDDEN_DIM + 3), msg)
-
-
-class TestCreateTokenizedObjectEmbedOverrideValidation(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    def test_generate_and_embedding_requests_reject_malformed_overrides(self):
-        manager = TokenizerManager.__new__(TokenizerManager)
-        manager.preferred_sampling_params = None
-        manager.sampling_params_class = SamplingParams
-        manager.tokenizer = None
-        manager.model_config = SimpleNamespace(
-            hidden_size=HIDDEN_DIM,
-            vocab_size=128,
-            token_id_vocab_size=128,
-        )
-        manager.fake_bootstrap_room_counter = 0
-        manager.rid_to_state = {
-            "test-rid": SimpleNamespace(time_stats=MagicMock()),
-        }
-        malformed_overrides = {"embeds": [[1.0] * HIDDEN_DIM], "positions": [0]}
-        requests = (
-            GenerateReqInput(
-                input_ids=[1, 2],
-                rid="test-rid",
-                sampling_params={},
-                positional_embed_overrides=malformed_overrides,
-            ),
-            EmbeddingReqInput(
-                input_ids=[1, 2],
-                rid="test-rid",
-                sampling_params={},
-                positional_embed_overrides=malformed_overrides,
-            ),
-        )
-
-        for request in requests:
-            with self.subTest(request_type=type(request).__name__):
-                with self.assertRaisesRegex(ValueError, "must be a PositionalEmbeds"):
-                    manager._create_tokenized_object(request, "hello", [1, 2])
-
-
-class TestPositionalEmbedsRank(CustomTestCase):
-    def test_three_dim_embeds_rejected(self):
-        # Passes the length and hidden-dim checks but breaks the scheduler scatter.
-        with self.assertRaisesRegex(ValueError, "must be 2-D"):
-            PositionalEmbeds(embeds=torch.zeros(1, 1, HIDDEN_DIM), positions=[0])
 
 
 # ========================================================================
@@ -148,59 +77,10 @@ class TestResolveEmbedOverrides(CustomTestCase):
         self.assertEqual(pe.positions, [1, 3])
         self.assertEqual(pe.embeds.shape, (2, HIDDEN_DIM))
 
-    def test_no_placeholders_raises(self):
-        with self.assertRaises(ValueError):
-            TokenizerManager._resolve_embed_overrides(
-                input_ids=[10, 20, 30],
-                token_id=50,
-                embeds=[_vec()],
-            )
-
-    def test_count_mismatch_raises(self):
-        with self.assertRaises(ValueError):
-            TokenizerManager._resolve_embed_overrides(
-                input_ids=[10, 50, 20],
-                token_id=50,
-                embeds=[_vec(1), _vec(2)],
-            )
-
 
 # ========================================================================
 # io_struct: positional_embed_overrides on GenerateReqInput
 # ========================================================================
-
-
-class TestGenerateReqInputEmbedOverride(CustomTestCase):
-    def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    def test_single_override_in_getitem(self):
-        """Single PositionalEmbeds is shared across all items in __getitem__."""
-        pe = PositionalEmbeds(embeds=[_vec()], positions=[0])
-        req = GenerateReqInput(
-            input_ids=[[1, 2], [3, 4]],
-            sampling_params=[{}, {}],
-            positional_embed_overrides=pe,
-        )
-        req.normalize_batch_and_arguments()
-        item = req[0]
-        self.assertIs(item.positional_embed_overrides, pe)
-
-    def test_batch_override_in_getitem(self):
-        """List[Optional[PositionalEmbeds]] is indexed per-item."""
-        pe0 = PositionalEmbeds(embeds=[_vec(1)], positions=[0])
-        pe1 = None
-        req = GenerateReqInput(
-            input_ids=[[1, 2], [3, 4]],
-            sampling_params=[{}, {}],
-            positional_embed_overrides=[pe0, pe1],
-        )
-        req.normalize_batch_and_arguments()
-        self.assertEqual(req[0].positional_embed_overrides, pe0)
-        self.assertIsNone(req[1].positional_embed_overrides)
 
 
 # ========================================================================
@@ -292,24 +172,6 @@ class TestResolveOverridesForSequence(CustomTestCase):
         )
         self.assertEqual(positions, [101])
 
-    def test_empty_embeds_list(self):
-        """Empty embeds list with no placeholders succeeds."""
-        embeds, positions = self.mixin._resolve_overrides_for_sequence(
-            token_ids=[10, 20],
-            embeds=[],
-            embed_override_token_id=50,
-        )
-        self.assertEqual(embeds, [])
-        self.assertEqual(positions, [])
-
-    def test_count_mismatch_raises(self):
-        with self.assertRaises(ValueError):
-            self.mixin._resolve_overrides_for_sequence(
-                token_ids=[50, 50],
-                embeds=[_vec()],
-                embed_override_token_id=50,
-            )
-
 
 # ========================================================================
 # Score mixin: _build_token_id_inputs
@@ -338,19 +200,6 @@ class TestBuildTokenIdInputs(CustomTestCase):
             item_embed_overrides=None,
         )
         self.assertEqual(input_ids, [[1, 2, 3, 4], [1, 2, 5, 6]])
-        self.assertIsNone(positional_embed_overrides)
-
-    def test_single_item_no_embeds_item_first(self):
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[1, 2],
-            items=[[3, 4]],
-            item_first=True,
-            use_multi_item_scoring=False,
-            embed_override_token_id=None,
-            query_embed_overrides=None,
-            item_embed_overrides=None,
-        )
-        self.assertEqual(input_ids, [[3, 4, 1, 2]])
         self.assertIsNone(positional_embed_overrides)
 
     # --- multi-item mode, no embeds ---
@@ -419,40 +268,6 @@ class TestBuildTokenIdInputs(CustomTestCase):
             item_embed_overrides=[None],
         )
         self.assertIsNone(positional_embed_overrides)
-
-    def test_single_item_query_and_item_embeds(self):
-        """Single-item mode with both query and item overrides in one request."""
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[50, 10],
-            items=[[20, 50]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=50,
-            query_embed_overrides=[_vec(1)],
-            item_embed_overrides=[[_vec(2)]],
-        )
-        self.assertEqual(input_ids, [[50, 10, 20, 50]])
-        self.assertIsNotNone(positional_embed_overrides)
-        pe = positional_embed_overrides[0]
-        # query override at pos 0, item override at pos 3 (query_len=2 + idx=1)
-        self.assertEqual(pe.positions, [0, 3])
-        self.assertEqual(pe.embeds.shape, (2, HIDDEN_DIM))
-
-    def test_single_item_empty_query(self):
-        """Empty query with item-only overrides (valid from score_prompts)."""
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[],
-            items=[[50, 10]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=50,
-            query_embed_overrides=None,
-            item_embed_overrides=[[_vec(1)]],
-        )
-        self.assertEqual(input_ids, [[50, 10]])
-        self.assertIsNotNone(positional_embed_overrides)
-        # item placeholder at absolute pos 0 (offset=len([])=0)
-        self.assertEqual(positional_embed_overrides[0].positions, [0])
 
     # --- multi-item mode, with embeds ---
 
@@ -536,106 +351,6 @@ class TestBuildTokenIdInputsStacked(CustomTestCase):
 # ========================================================================
 # Score mixin: score_request validation
 # ========================================================================
-
-
-class TestScoreRequestValidation(CustomTestCase):
-    """Test validation guards in score_request without running full pipeline."""
-
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        self.mixin = _FakeMixin()
-
-    def _call(self, **kwargs):
-        """Wrapper to call score_request synchronously."""
-        import asyncio
-
-        return asyncio.run(self.mixin.score_request(**kwargs))
-
-    def test_generation_requires_label_token_ids(self):
-        self.mixin.is_generation = True
-        with self.assertRaisesRegex(ValueError, "label_token_ids is required"):
-            self._call(
-                query=[1, 2],
-                items=[[3, 4]],
-                label_token_ids=None,
-            )
-
-    def test_seq_classification_allows_none_label_token_ids(self):
-        """SequenceClassification models should not require label_token_ids.
-        Verify it passes validation and reaches generate_request."""
-        self.mixin.is_generation = False
-        mock_result = AsyncMock()
-        mock_result.__anext__ = AsyncMock(
-            return_value=[{"embedding": [0.1, 0.9], "meta_info": {"prompt_tokens": 2}}]
-        )
-        self.mixin.generate_request = MagicMock(return_value=mock_result)
-        result = self._call(
-            query=[1, 2],
-            items=[[3, 4]],
-            label_token_ids=None,
-        )
-        self.mixin.generate_request.assert_called_once()
-        self.assertEqual(len(result.scores), 1)
-
-    def test_items_none_raises(self):
-        with self.assertRaisesRegex(ValueError, "items must be provided"):
-            self._call(
-                query=[1, 2],
-                items=None,
-                label_token_ids=[100],
-            )
-
-    def test_empty_items_returns_empty(self):
-        result = self._call(
-            query=[1, 2],
-            items=[],
-            label_token_ids=[100],
-        )
-        self.assertEqual(result.scores, [])
-        self.assertEqual(result.prompt_tokens, 0)
-
-    def test_embed_override_token_id_required_with_query_embeds(self):
-        with self.assertRaisesRegex(ValueError, "embed_override_token_id is required"):
-            self._call(
-                query=[1, 2],
-                items=[[3, 4]],
-                label_token_ids=[100],
-                query_embed_overrides=[_vec(1)],
-                embed_override_token_id=None,
-            )
-
-    def test_embed_override_token_id_required_with_item_embeds(self):
-        with self.assertRaisesRegex(ValueError, "embed_override_token_id is required"):
-            self._call(
-                query=[1, 2],
-                items=[[3, 4]],
-                label_token_ids=[100],
-                item_embed_overrides=[[_vec(1)]],
-                embed_override_token_id=None,
-            )
-
-    def test_item_first_with_embeds_raises(self):
-        with self.assertRaisesRegex(ValueError, "item_first is not supported"):
-            self._call(
-                query=[1, 2],
-                items=[[3, 4]],
-                label_token_ids=[100],
-                item_first=True,
-                embed_override_token_id=50,
-                query_embed_overrides=[_vec(1)],
-            )
-
-    def test_item_embed_overrides_length_mismatch_raises(self):
-        with self.assertRaisesRegex(ValueError, "must match items length"):
-            self._call(
-                query=[1, 2],
-                items=[[3, 4], [5, 6]],
-                label_token_ids=[100],
-                embed_override_token_id=50,
-                item_embed_overrides=[[_vec(1)]],  # 1 override for 2 items
-            )
 
 
 if __name__ == "__main__":

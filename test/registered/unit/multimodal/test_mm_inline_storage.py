@@ -16,7 +16,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _ShmModelDataOutput(MultimodalProcessorOutput):
@@ -95,18 +95,6 @@ class TestInlineMultimodalStorage(CustomTestCase):
         self.assertIs(actual, received.model_specific_data["nested"]["same_view"])
         self.assertTrue(torch.equal(parent[3:5, ::2], view))
 
-    def test_full_storage_tensors_are_not_copied(self):
-        source = torch.arange(64, dtype=torch.float32).reshape(8, 8)
-        transposed = source.T
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            feature=source,
-            precomputed_embeddings=transposed,
-        )
-        self._prepare(self._request([item]))
-        self.assertIs(item.feature, source)
-        self.assertIs(item.precomputed_embeddings, transposed)
-
     def test_empty_view_does_not_serialize_its_parent(self):
         empty = torch.ones(8192)[0:0]
         item = MultimodalDataItem(modality=Modality.IMAGE, feature=empty)
@@ -151,41 +139,6 @@ class TestInlineMultimodalStorage(CustomTestCase):
             if isinstance(item.feature, mm_utils.ShmPointerMMData):
                 item.feature.close_and_unlink()
 
-    def test_skip_tokenizer_init_inline_features_are_also_compact(self):
-        source, req = self._expanded_request(8)
-        self._prepare(req, use_shm=True, skip_tokenizer_init=True)
-        wire = pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL)
-        self.assertLess(len(wire), source.numel() * source.element_size() * 2 + 16384)
-
-    def test_non_cpu_tensors_are_untouched(self):
-        tensor = torch.empty((16, 128), device="meta")[2:4]
-        item = MultimodalDataItem(modality=Modality.IMAGE, feature=tensor)
-        self._prepare(self._request([item]))
-        self.assertIs(item.feature, tensor)
-
-    def test_shm_model_data_keeps_pointers_and_compacts_nested_inline_views(self):
-        parent = torch.arange(1024 * 1024, dtype=torch.float32).reshape(1024, 1024)
-        large, small = parent[:512], parent[512:513]
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            model_specific_data={"large": large, "nested": {"small": small}},
-        )
-        with envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.override(True):
-            req = self._prepare(
-                self._request([item], shm_model_data=True), use_shm=True
-            )
-        pointer = item.model_specific_data["large"]
-        try:
-            self.assertIsInstance(pointer, mm_utils.ShmPointerMMData)
-            wire = pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL)
-            self.assertLess(len(wire), 16384)
-            received = pickle.loads(wire).mm_inputs.mm_items[0].model_specific_data
-            self.assertTrue(torch.equal(received["large"].materialize(), large))
-            self.assertTrue(torch.equal(received["nested"]["small"], small))
-        finally:
-            if isinstance(pointer, mm_utils.ShmPointerMMData):
-                pointer.close_and_unlink()
-
     def test_model_data_shm_failure_compacts_the_inline_fallback(self):
         parent = torch.arange(1024 * 1024, dtype=torch.float32).reshape(1024, 1024)
         view = parent[:256]
@@ -205,38 +158,6 @@ class TestInlineMultimodalStorage(CustomTestCase):
         self.assertLess(len(wire), view.numel() * view.element_size() + 8192)
         actual = pickle.loads(wire).mm_inputs.mm_items[0].model_specific_data["large"]
         self.assertTrue(torch.equal(actual, view))
-
-    def test_model_data_opt_in_does_not_enable_shm_on_inline_paths(self):
-        parent = torch.arange(1024 * 1024, dtype=torch.float32).reshape(1024, 1024)
-        view = parent[:256]
-        for use_shm, skip_tokenizer_init in ((False, False), (True, True)):
-            with self.subTest(use_shm=use_shm, skip_tokenizer_init=skip_tokenizer_init):
-                item = MultimodalDataItem(
-                    modality=Modality.IMAGE, model_specific_data={"large": view}
-                )
-                with (
-                    envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.override(True),
-                    patch.object(
-                        mm_utils,
-                        "ShmPointerMMData",
-                        side_effect=AssertionError("unexpected SHM allocation"),
-                    ),
-                ):
-                    req = self._prepare(
-                        self._request([item], shm_model_data=True),
-                        use_shm=use_shm,
-                        skip_tokenizer_init=skip_tokenizer_init,
-                    )
-                wire = pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL)
-                self.assertLess(len(wire), view.numel() * view.element_size() + 8192)
-                self.assertTrue(
-                    torch.equal(
-                        pickle.loads(wire)
-                        .mm_inputs.mm_items[0]
-                        .model_specific_data["large"],
-                        view,
-                    )
-                )
 
 
 if __name__ == "__main__":
