@@ -5430,27 +5430,32 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
     def test_hicache_storage_allowlist(self):
         self.assertTrue(kv_shard_storage_backend_supported("file"))
+        self.assertTrue(kv_shard_storage_backend_supported("mooncake"))
         with (
             patch(
                 "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
-                {"file"},
+                {"file", "mooncake"},
             ),
             envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
         ):
             register_kv_shard_storage_backend("dynamic")
-            for backend in (None, "file", "dynamic"):
+            for backend, key_scheme in (
+                (None, "rank-suffix"),
+                ("file", "unified"),
+                ("mooncake", "unified"),
+                ("dynamic", "rank-suffix"),
+            ):
                 with self.subTest(backend=backend):
                     args = self._rounding_args(
                         raw_mem_fraction=0.8, resolved_mem_fraction=0.8
                     )
                     args.enable_hierarchical_cache = True
                     args.hicache_storage_backend = backend
-                    if backend == "file":
-                        args.hicache_host_memory_mode = "cache"
-                        args.hicache_storage_key_scheme = "unified"
+                    args.hicache_host_memory_mode = "cache"
+                    args.hicache_storage_key_scheme = key_scheme
                     handle_kv_cache_sharding(args, 80 * 1024)
 
-        for backend in ("dynamic", "fast_file", "mooncake"):
+        for backend in ("dynamic", "fast_file"):
             with self.subTest(backend=backend):
                 args = self._args(
                     enable_hierarchical_cache=True, hicache_storage_backend=backend
@@ -5458,28 +5463,38 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, backend):
                     handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_requires_unified_keys(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="rank-suffix",
-        )
-        with self.assertRaisesRegex(ValueError, "requires .*key-scheme unified"):
-            handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_requires_unified_keys_and_cache_mode(self):
+        for backend in ("file", "mooncake"):
+            for host_mode, key_scheme, error in (
+                ("cache", "rank-suffix", "requires .*key-scheme unified"),
+                ("buffer_only", "unified", "requires .*host-memory-mode cache"),
+            ):
+                with self.subTest(
+                    backend=backend, host_mode=host_mode, key_scheme=key_scheme
+                ):
+                    args = self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_host_memory_mode=host_mode,
+                        hicache_storage_backend=backend,
+                        hicache_storage_key_scheme=key_scheme,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_rejects_dsa(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="unified",
-        )
-        args._model_config.hf_config = SimpleNamespace(
-            architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
-        )
-        with self.assertRaisesRegex(ValueError, "for DSA models"):
-            handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_rejects_dsa(self):
+        for backend in ("file", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    enable_hierarchical_cache=True,
+                    hicache_host_memory_mode="cache",
+                    hicache_storage_backend=backend,
+                    hicache_storage_key_scheme="unified",
+                )
+                args._model_config.hf_config = SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+                with self.assertRaisesRegex(ValueError, "for DSA models"):
+                    handle_kv_cache_sharding(args)
 
     def test_incompatible_cache_tree_modes_are_rejected(self):
         cases = (
