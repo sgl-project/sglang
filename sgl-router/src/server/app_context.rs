@@ -91,6 +91,7 @@ pub struct AppContext {
     /// `/internal/kv_snapshot` a 404. See [`KvEventIndex::snapshot_source`].
     pub kv_index: Option<Arc<KvEventIndex>>,
     readiness: AtomicU8,
+    pub orchestration: Option<Arc<crate::orchestration::Runtime>>,
 }
 
 impl AppContext {
@@ -134,6 +135,14 @@ impl AppContext {
         policies.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
+        let orchestration = config.server.orchestration.clone().map(|cfg| {
+            crate::orchestration::start(
+                cfg,
+                registry.clone(),
+                ModelId(config.model.id.clone()),
+                config.server.worker_auth.clone(),
+            )
+        });
         Self {
             preprocessor: Preprocessor::new(&config.model, tokenizers, Arc::clone(&metrics)),
             config,
@@ -155,6 +164,7 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
+            orchestration,
         }
     }
 
@@ -272,6 +282,7 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
+            orchestration: None,
         }
     }
 }
