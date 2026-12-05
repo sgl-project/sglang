@@ -504,6 +504,72 @@ class TestDirectIO(FastFileTestBase):
 
 
 class TestParallelReads(FastFileTestBase):
+    def test_parallel_read_drains_workers_when_starting_a_worker_fails(self):
+        backend = self.make_backend(read_workers=2, parallel_prefix_lookup=True)
+        keys = ["first", "second"]
+        values = [_t(4096, fill=1), _t(4096, fill=2)]
+        targets = [_t(4096, fill=0), _t(4096, fill=0)]
+        self.assertTrue(backend.batch_set(keys, values))
+        reading_first = threading.Event()
+        release_first = threading.Event()
+        start_failed = threading.Event()
+        caller_done = threading.Event()
+        errors = []
+        read_workers_started = 0
+        start_thread = threading.Thread.start
+        get = backend.get
+
+        def read(key, target):
+            if key == keys[0]:
+                reading_first.set()
+                self.assertTrue(release_first.wait(timeout=5))
+            return get(key, target)
+
+        def start(thread):
+            nonlocal read_workers_started
+            if thread.name.startswith("HiCacheFastFileRead-"):
+                if read_workers_started == 0:
+                    read_workers_started += 1
+                    return start_thread(thread)
+                self.assertTrue(reading_first.wait(timeout=5))
+                start_failed.set()
+                raise RuntimeError("injected failure to start a read worker")
+            return start_thread(thread)
+
+        def batch():
+            try:
+                backend.batch_get(keys, targets)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                caller_done.set()
+
+        caller = threading.Thread(target=batch)
+        with (
+            mock.patch.object(backend, "get", side_effect=read),
+            mock.patch.object(threading.Thread, "start", new=start),
+        ):
+            caller.start()
+            try:
+                self.assertTrue(start_failed.wait(timeout=5))
+                self.assertFalse(caller_done.wait(timeout=0.1))
+            finally:
+                release_first.set()
+                caller.join(timeout=5)
+
+        self.assertFalse(caller.is_alive())
+        self.assertEqual(
+            [str(error) for error in errors],
+            ["injected failure to start a read worker"],
+        )
+        self.assertTrue(torch.equal(targets[0], values[0]))
+        self.assertTrue(torch.equal(targets[1], _t(4096, fill=0)))
+        self.assertIsNone(backend._read_executor)
+        self.assertEqual(backend.batch_exists(keys), 2)
+        result = backend.batch_get(keys, targets)
+        for actual, expected in zip(result, values):
+            self.assertTrue(torch.equal(actual, expected))
+
     def test_batch_get_runs_concurrently_and_preserves_order(self):
         serial = self.make_backend()
         self.assertIsNone(serial._read_executor)

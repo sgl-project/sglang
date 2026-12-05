@@ -367,9 +367,17 @@ class HiCacheFastFile(HiCacheFile):
         return completed
 
     def _parallel_map(self, fn: Callable, *iterables) -> list:
-        if self._read_executor is None:
+        executor = self._read_executor
+        if executor is None:
             return [fn(*args) for args in zip(*iterables)]
-        futures = [self._read_executor.submit(fn, *args) for args in zip(*iterables)]
+        try:
+            futures = [executor.submit(fn, *args) for args in zip(*iterables)]
+        except Exception:
+            # submit() can enqueue work before a worker thread fails to start.
+            # Stop the pool so even that task cannot outlive its caller's buffers.
+            executor.shutdown(wait=True, cancel_futures=True)
+            self._read_executor = None
+            raise
         results = [None] * len(futures)
         first_error = None
         for index, future in enumerate(futures):
