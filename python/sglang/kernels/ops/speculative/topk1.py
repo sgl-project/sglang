@@ -4,6 +4,9 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.sampling.murmur_hash import fmix32, murmur3_mix
+from sglang.kernels.ops.sampling.textseal_selector import _log_uniform_from_hash
+
 _DRAFT_TOPK1_BLOCK = 8192
 
 
@@ -30,6 +33,47 @@ def _draft_topk1_partial_argmax_kernel(
     # Keep NaNs on valid lanes from selecting the masked tail.
     vals = tl.where(vals == vals, vals, -1e30)
 
+    max_val = tl.max(vals, axis=0)
+    local_index = tl.argmax(vals, axis=0)
+    out_offset = row * num_splits + split
+    tl.store(partial_vals + out_offset, max_val)
+    tl.store(partial_indices + out_offset, split * BLOCK + local_index)
+
+
+@triton.jit
+def _draft_topk1_wm_partial_argmax_kernel(
+    logits,
+    wm_prefix,
+    wm_active,
+    temperatures,
+    partial_vals,
+    partial_indices,
+    logits_row_stride,
+    vocab_size: tl.constexpr,
+    num_splits: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    offsets = split * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < vocab_size
+    vals = tl.load(
+        logits + row * logits_row_stride + offsets,
+        mask=mask,
+        other=-float("inf"),
+    ).to(tl.float32)
+    vals = tl.where(vals == vals, vals, -1e30)
+    if tl.load(wm_active + row) != 0:
+        temp = tl.load(temperatures + row).to(tl.float32)
+        inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
+        pref = tl.load(wm_prefix + row).to(tl.uint32)
+        hashed = fmix32(murmur3_mix(pref, offsets.to(tl.uint32)) ^ 16)
+        is_cand = mask & (vals > -float("inf"))
+        vals = tl.where(
+            is_cand,
+            vals * inv_t - tl.log(-_log_uniform_from_hash(hashed)),
+            -float("inf"),
+        )
     max_val = tl.max(vals, axis=0)
     local_index = tl.argmax(vals, axis=0)
     out_offset = row * num_splits + split
@@ -133,6 +177,64 @@ def draft_topk1_postprocess(
     # Dummy operand for the disabled draft-token slot: the pointer must be
     # valid even though the kernel never dereferences it (gated off by
     # WRITE_DRAFT_TOKEN).
+    _draft_topk1_finalize_kernel[(bs,)](
+        partial_vals,
+        partial_indices,
+        topk_p,
+        topk_index,
+        positions,
+        draft_tokens if write_draft_token else topk_index,
+        draft_tokens.stride(0) if write_draft_token else 0,
+        draft_token_column,
+        num_splits,
+        WRITE_DRAFT_TOKEN=write_draft_token,
+        BLOCK=triton.next_power_of_2(num_splits),
+        num_warps=1,
+    )
+    return topk_p, topk_index
+
+
+def draft_topk1_watermark_postprocess(
+    next_token_logits: torch.Tensor,
+    positions: torch.Tensor | None,
+    draft_tokens: torch.Tensor | None,
+    draft_token_column: int,
+    wm_prefix: torch.Tensor,
+    wm_active: torch.Tensor,
+    temperatures: torch.Tensor,
+):
+    bs, vocab_size = next_token_logits.shape
+    topk_p = torch.empty((bs, 1), dtype=torch.float32, device=next_token_logits.device)
+    topk_index = torch.empty(
+        (bs, 1), dtype=torch.int64, device=next_token_logits.device
+    )
+    if bs == 0:
+        return topk_p, topk_index
+
+    if positions is None:
+        positions = torch.zeros(bs, dtype=torch.long, device=next_token_logits.device)
+    write_draft_token = draft_tokens is not None
+    block = _DRAFT_TOPK1_BLOCK
+    num_splits = triton.cdiv(vocab_size, block)
+    partial_vals = torch.empty(
+        (bs, num_splits), dtype=torch.float32, device=next_token_logits.device
+    )
+    partial_indices = torch.empty(
+        (bs, num_splits), dtype=torch.int32, device=next_token_logits.device
+    )
+    _draft_topk1_wm_partial_argmax_kernel[(bs, num_splits)](
+        next_token_logits,
+        wm_prefix,
+        wm_active,
+        temperatures.reshape(-1),
+        partial_vals,
+        partial_indices,
+        next_token_logits.stride(0),
+        vocab_size,
+        num_splits,
+        BLOCK=block,
+        num_warps=8,
+    )
     _draft_topk1_finalize_kernel[(bs,)](
         partial_vals,
         partial_indices,

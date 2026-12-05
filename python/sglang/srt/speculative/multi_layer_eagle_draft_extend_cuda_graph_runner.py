@@ -373,7 +373,18 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         """Compute top-k on the last accepted token's logits and attach it to
         ``ret``. Overridable so distributed (vocab-sharded) builds can plug in
         an all-reduce-aware sampler."""
-        probs = torch.softmax(self._select_step_logits(ret, bs), dim=-1)
+        logits = self._select_step_logits(ret, bs)
+        wm_coupler = getattr(self.eagle_worker, "_wm_coupler", None)
+        if wm_coupler is not None and self.topk == 1:
+            ret.topk_p, ret.topk_index = wm_coupler.select_topk1(
+                logits,
+                positions=None,
+                draft_tokens=None,
+                draft_token_column=0,
+                step=self.step,
+            )
+            return
+        probs = torch.softmax(logits, dim=-1)
         ret.topk_p, ret.topk_index = fast_topk(probs, self.topk, dim=-1)
 
     def _sample_draft_proposal(self, ret, bs: int):
