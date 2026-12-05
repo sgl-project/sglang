@@ -547,7 +547,8 @@ class TestWriteIds(CustomTestCase):
                 )
                 fb = _FakeForwardBatch(out_cache_loc=virt)
                 fb.out_cache_loc_virtual = virt
-                cap.on_forward_end(fb, False, None, no_copy_to_cpu=False)
+                cap.no_copy_to_cpu = False
+                cap.on_forward_end(fb, False, None)
                 req_pool = SimpleNamespace(req_to_token=virt[None, :])
                 self.assertTrue(
                     torch.equal(cap.get_topk(0, len(virt) + 1, req_pool), expected)
@@ -637,9 +638,8 @@ class TestWriteIds(CustomTestCase):
                         cap.host_cache = SimpleNamespace(
                             buffer=torch.zeros(capacity, 2, 2, dtype=torch.int32)
                         )
-                        result = cap.on_forward_end(
-                            fb, False, None, no_copy_to_cpu=overlap
-                        )
+                        cap.no_copy_to_cpu = overlap
+                        result = cap.on_forward_end(fb, False, None)
                         if overlap:
                             fb.out_cache_loc.zero_()
                             if translating:
