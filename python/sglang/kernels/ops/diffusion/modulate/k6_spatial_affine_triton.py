@@ -32,19 +32,26 @@ def _spatial_affine_kernel(
 
 
 def spatial_affine_(x: torch.Tensor, field: torch.Tensor, *, add: bool) -> None:
-    if (
-        x.ndim != 5
-        or x.shape[0] != 1
-        or x.dtype != torch.bfloat16
-        or not x.is_contiguous()
-        or not x.is_cuda
-        or x.numel() == 0
-        or x.shape != field.shape
-        or x.device != field.device
-        or field.dtype != torch.bfloat16
-        or not field.is_contiguous(memory_format=torch.channels_last_3d)
-        or field.is_contiguous()
-    ):
+    # The tiled kernel uses plain addresses. Delegate tensor views and aliases
+    # with additional ATen semantics to the original in-place operation.
+    eligible = (
+        not torch.compiler.is_compiling()
+        and x.ndim == 5
+        and x.shape[0] == 1
+        and x.dtype == field.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.device == field.device
+        and x.shape == field.shape
+        and x.numel() > 0
+        and x.is_contiguous()
+        and field.is_contiguous(memory_format=torch.channels_last_3d)
+        and not field.is_contiguous()
+        and not x.is_neg()
+        and not field.is_neg()
+        and not (torch.is_grad_enabled() and (x.requires_grad or field.requires_grad))
+    )
+    # Both views are dense, have the same dtype/shape and may start at nonzero offsets.
+    if not eligible or abs(x.data_ptr() - field.data_ptr()) < x.nbytes:
         if add:
             x.add_(field)
         else:

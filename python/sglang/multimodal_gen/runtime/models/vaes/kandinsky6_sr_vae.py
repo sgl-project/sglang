@@ -280,22 +280,7 @@ class _SpatialNorm3D(nn.Module):
         else:
             zq = _chunked_interpolate_nearest(zq, (frames, height, width))
         norm_f = self.norm_layer(f)
-        from sglang.kernels.arch import current_arch
-
-        if (
-            norm_f.is_cuda
-            and not torch.compiler.is_compiling()
-            and not torch.is_grad_enabled()
-            and norm_f.dtype == torch.bfloat16
-            and norm_f.shape[0] == 1
-            and norm_f.is_contiguous()
-            and norm_f.numel() > 0
-            and current_arch().is_sm(10, 0)
-            and (
-                not torch.distributed.is_initialized()
-                or torch.distributed.get_world_size() == 1
-            )
-        ):
+        if _can_tile_spatial_modulation(norm_f):
             from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
                 spatial_affine_,
             )
@@ -389,6 +374,25 @@ class _PXSUpsample(nn.Module):
         x = _chunked_interpolate_nearest(x, (frames, height * 2, width * 2))
         x.add_(self.spatial_conv(x))
         return self.linear(x)
+
+
+def _can_tile_spatial_modulation(residual: torch.Tensor) -> bool:
+    if (
+        not residual.is_cuda
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or residual.dtype != torch.bfloat16
+        or residual.shape[0] != 1
+        or not residual.is_contiguous()
+        or residual.numel() == 0
+    ):
+        return False
+    from sglang.kernels.arch import current_arch
+
+    return current_arch().is_sm(10, 0) and (
+        not torch.distributed.is_initialized()
+        or torch.distributed.get_world_size() == 1
+    )
 
 
 def _level_module(**children: nn.Module) -> nn.Module:
