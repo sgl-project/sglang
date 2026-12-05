@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1 ViT: the DeepGEMM fused path against the plain-torch path."""
+"""DeepSeek-V4.1 ViT: the fused kernel paths against the plain-torch path."""
 
 import unittest
 from contextlib import ExitStack
@@ -79,6 +79,20 @@ class TestDeepseekV41ViTFused(CustomTestCase):
         self.assertTrue(fused.use_fused_linears)
         cosine = torch.nn.functional.cosine_similarity(actual, expected, dim=-1)
         self.assertGreater(cosine.min().item(), 0.999)
+        torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
+
+    def test_cuda_kernel_tower_matches_torch_tower(self):
+        """The CUDA norms add each sublayer's output into the residual stream, and
+        each block's last norm is the next block's norm1."""
+        fast, plain, actual, expected = self._compare(
+            fast_flags={"_use_fused_linears": False},
+            plain_flags={"_use_fused_linears": False, "_use_cuda_kernels": False},
+        )
+        self.assertTrue(fast.use_cuda_kernels)
+        self.assertFalse(plain.use_cuda_kernels)
+        cosine = torch.nn.functional.cosine_similarity(actual, expected, dim=-1)
+        self.assertGreater(cosine.min().item(), 0.9999)
+        # SiluAndMul rounds once; the torch MLP also rounds silu(gate).
         torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
 
 
