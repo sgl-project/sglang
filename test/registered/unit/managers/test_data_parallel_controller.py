@@ -572,6 +572,40 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                     )
 
 
+class TestInitInfoReply(CustomTestCase):
+    @staticmethod
+    def _reply(*scheduler_infos):
+        controller = DataParallelController.__new__(DataParallelController)
+        controller._scheduler_init_info_lock = threading.Lock()
+        controller._scheduler_init_infos = []
+        controller._record_scheduler_init_infos(list(scheduler_infos))
+        return controller.get_init_info()
+
+    def test_min_positive_swa_window_aggregates_strictest_across_ranks(self):
+        info = {"max_total_num_tokens": 64, "max_req_len": 38, "max_req_input_len": 32}
+        self.assertIsNone(self._reply(info, info)["min_positive_swa_window"])
+        self.assertIsNone(
+            self._reply({**info, "min_positive_swa_window": -1}, info)[
+                "min_positive_swa_window"
+            ]
+        )
+        self.assertEqual(
+            self._reply(
+                {**info, "min_positive_swa_window": None},
+                {**info, "min_positive_swa_window": 63},
+                {**info, "min_positive_swa_window": 31},
+            )["min_positive_swa_window"],
+            31,
+        )
+        self.assertEqual(
+            self._reply(
+                {**info, "min_positive_swa_window": -1},
+                {**info, "min_positive_swa_window": 32},
+            )["min_positive_swa_window"],
+            32,
+        )
+
+
 class TestDPBudgetUpdateBudget(CustomTestCase):
     def test_partial_update_only_affects_reported_rank(self):
         budget = DPBudget(num_dp_ranks=3)
