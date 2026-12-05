@@ -85,6 +85,7 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
 )
 from sglang.srt.mem_cache.kv.memory.arena import KVArena
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.invariants import expect, expect_host, resolve_level
 
 logger = logging.getLogger(__name__)
@@ -737,7 +738,8 @@ class Band:
         memory and without blocking: a pageable copy first synchronizes the
         stream, which after a forward wait parks the host until that forward
         ends."""
-        pinned = torch.device(self.device).type == "cuda"
+        device = torch.device(self.device)
+        pinned = device.type != "cpu" and is_pin_memory_available(device)
         return torch.tensor(host_ids, dtype=torch.int64, pin_memory=pinned).to(
             self.device, non_blocking=True
         )
