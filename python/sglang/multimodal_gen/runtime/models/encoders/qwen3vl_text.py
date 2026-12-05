@@ -21,6 +21,9 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding as SrtVocabParallelEmbedding,
+)
 from sglang.srt.model_executor.prefill_only import prefill_only
 from sglang.srt.models.qwen3_vl import Qwen3LLMModel
 from sglang.srt.runtime_context import get_parallel
@@ -91,6 +94,21 @@ class Qwen3VLTextModel(Qwen3LLMModel):
     def drop_final_norm(self) -> None:
         """Return the last layer's residual stream instead of normalizing it."""
         self.norm = _ResidualReadout()
+
+    def keep_whole_embedding(self) -> None:
+        """Hold the whole vocabulary table on every rank, before weights load.
+
+        Layerwise offload keeps an unsharded table in host memory and gathers
+        there; a sharded one stays on the device, since its all-reduce needs a
+        device tensor.
+        """
+        table = self.embed_tokens
+        self.embed_tokens = SrtVocabParallelEmbedding(
+            table.org_vocab_size,
+            table.embedding_dim,
+            params_dtype=table.weight.dtype,
+            enable_tp=False,
+        )
 
     def _attention(self, q, k, v, seq_lens, scale):
         # A padded batch: every sequence has the same length.

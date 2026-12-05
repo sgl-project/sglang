@@ -78,6 +78,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+    LAYERWISE_OFFLOAD,
+)
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
     TextEncoder,
@@ -86,6 +89,9 @@ from sglang.multimodal_gen.runtime.models.encoders.base import (
 )
 from sglang.multimodal_gen.runtime.models.encoders.gemma_4_unified import (
     NATIVE_LAYERWISE_ADAPTERS,
+)
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    Qwen3VLTextModel,
 )
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -748,6 +754,15 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             ):
                 init_params["map_text_layers"] = True
             model = initialize_model(model_cls, init_params, param_dtype, model_device)
+            if (
+                quant_config is None
+                and encoder_tp_group.world_size > 1
+                and server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+            ):
+                # only an unsharded vocab table can stay in host memory
+                for module in model.modules():
+                    if isinstance(module, Qwen3VLTextModel):
+                        module.keep_whole_embedding()
             if component_starts_on_cpu and isinstance(model_config, Qwen3TextConfig):
                 _build_rope_caches_on(model, local_torch_device)
 
