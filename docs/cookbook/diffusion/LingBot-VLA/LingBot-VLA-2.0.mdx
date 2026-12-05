@@ -42,6 +42,8 @@ Pass `--revision <tag-or-commit>` to pin a specific Hugging Face policy snapshot
 
 <Deployment config={config} />
 
+<a id="1-model-introduction" />
+
 ## 2. Model capabilities
 
 [LingBot-VLA-2.0](https://github.com/Robbyant/lingbot-vla-v2) pairs a Qwen3-VL-4B vision-language backbone with a 36-layer sparse mixture-of-experts (MoE) flow-matching action expert (32 routed experts, top-4 routing, plus a shared expert) to predict a 50-step continuous action chunk from a language instruction, RGB camera frames, and robot proprioceptive state.
@@ -127,6 +129,8 @@ The server applies built-in `bounds_99_woclip` statistics (1st and 99th percenti
 </Accordion>
 
 References: [LingBot-VLA-2.0 repo](https://github.com/Robbyant/lingbot-vla-v2), [Action Models](/cookbook/browse/by-modality#action), [Robotics & Physical AI](/cookbook/browse/by-use-case#robotics), [Action generation API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension), and [runnable example](https://github.com/sgl-project/sglang/blob/main/examples/runtime/multimodal/LingBot-VLA-2.0.md).
+
+<a id="3-request-actions" />
 
 ## 3. API usage
 
@@ -275,34 +279,45 @@ Stop any server holding the same GPU, then run `DiffGenerator` directly:
 
 ```python Example
 import numpy as np
-from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
 
-generator = DiffGenerator.from_pretrained(
-    model_path="robbyant/lingbot-vla-v2-6b-robotwin", num_gpus=1, dit_precision="fp32"
-)
-try:
-    frame = np.zeros((256, 256, 3), dtype=np.uint8)
-    actions = generator.generate_action({
-        "images": {c: frame for c in ("cam_high", "cam_left_wrist", "cam_right_wrist")},
-        "state": np.zeros(14, dtype=np.float32),
-        "prompt": "Stack the two blocks.",
-        "seed": 42,
-        "num_inference_steps": 10,
-    })["actions"]
-    print(actions.shape)
-finally:
-    generator.shutdown()
+def main():
+    from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
+
+    generator = DiffGenerator.from_pretrained(
+        model_path="robbyant/lingbot-vla-v2-6b-robotwin", num_gpus=1, dit_precision="fp32"
+    )
+    try:
+        frame = np.zeros((256, 256, 3), dtype=np.uint8)
+        actions = generator.generate_action({
+            "images": {c: frame for c in ("cam_high", "cam_left_wrist", "cam_right_wrist")},
+            "state": np.zeros(14, dtype=np.float32),
+            "prompt": "Stack the two blocks.",
+            "seed": 42,
+            "num_inference_steps": 10,
+            "output_format": "numpy",
+        })["actions"]
+        print(actions.shape)
+    finally:
+        generator.shutdown()
+
+if __name__ == "__main__":
+    main()
 ```
 
   </Accordion>
 </AccordionGroup>
 
+<a id="4-benchmark-action-latency" />
+
 ## 4. Benchmarks
 
-All numbers below were measured on 1x NVIDIA H200 (141 GB) using the uncompressed OpenPI WebSocket benchmark (`bench_openpi_serving.py`, `--seed 42`, 3x `256x256` uint8 RGB cameras, 10 steps, `--warmup 10 --requests 50` at concurrency 1 and `--warmup 5 --requests 25` per client at concurrency 4). Start the target server configuration and run:
+Latency and throughput below were measured on 1x NVIDIA H200 (141 GB) using the uncompressed OpenPI WebSocket client (`bench_openpi_serving.py`, `--seed 42`, 3x `256x256` uint8 RGB cameras, 10 steps). Allocated VRAM (`torch.cuda.max_memory_allocated` and server memory logs), sampled total GPU memory (`nvidia-smi`), and saved action array deltas were collected in separate probes alongside those runs. Start the target server configuration and run:
 
 ```bash Command
-python3 -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.0.0.1:30000 --seed 42 --deadline-ms 250
+# Single-client latency (50 measured requests after 10 warmup rounds)
+python3 -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.0.0.1:30000 --seed 42 --deadline-ms 250 --concurrency 1 --warmup 10 --requests 50
+# Multi-client throughput at concurrency 4 (25 requests per client after 5 warmup rounds)
+python3 -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.0.0.1:30000 --seed 42 --deadline-ms 250 --concurrency 4 --warmup 5 --requests 25
 ```
 
 ### Single-client latency, precision, and CUDA graph impact (1x H200)
@@ -313,7 +328,7 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, width: "26%"}}>Configuration</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, width: "16%"}}>RT P50 / P99</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, width: "12%"}}>Req/s</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, width: "19%"}}>Peak VRAM (alloc / proc)</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, width: "19%"}}>Peak VRAM (alloc / sampled GPU)</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, width: "27%"}}>Quality vs baseline</th>
     </tr>
   </thead>
@@ -384,7 +399,7 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.
   </tbody>
 </table>
 
-Keep action CUDA graphs enabled whenever running the default 10 denoising steps: graph capture takes ~1.6 to 2.2 s on the first request and speeds up steady-state inference by 1.60x to 3.83x with bit-exact `0.0` action delta across all four combinations. Keep `--dit-precision fp32` for RoboTwin evaluation (adding `--allow-cudnn-tf32 false` carries zero H200 latency penalty), and choose BF16 when you want ~1.65x lower latency and half the VRAM footprint after validating task success.
+Keep action CUDA graphs enabled whenever running the default 10 denoising steps: cold first-request end-to-end latency (including graph capture and initial runtime warmup) takes ~1.6 to 2.2 s, and steady-state inference speeds up by 1.60x to 3.83x with bit-exact `0.0` action delta across all four combinations. Keep `--dit-precision fp32` for RoboTwin evaluation (adding `--allow-cudnn-tf32 false` measured 265.1 ms vs 265.9 ms on H200 RoboTwin, within run noise), and choose BF16 when you want ~1.63x to 1.66x lower latency and half the VRAM footprint after validating task success.
 
 ### Multi-client dynamic batching at concurrency 4 (1x H200)
 
@@ -430,7 +445,9 @@ Keep action CUDA graphs enabled whenever running the default 10 denoising steps:
   </tbody>
 </table>
 
-Always pair `--batching-max-size 4` with a small coalescing window such as `--batching-delay-ms 5`. With the default `0 ms` delay, 4 concurrent clients repeatedly split into `1 + 3`, causing batch size 3 to miss the `(2, 4)` CUDA graph buckets and fall back to eager execution, which regressed Base throughput (`7.82` to `6.05 req/s` in BF16 and `5.00` to `4.63 req/s` in FP32). Adding `--batching-delay-ms 5` coalesces 100% of steady-state concurrency-2 and concurrency-4 rounds into graphed batches of 2 and 4 (`+0.62 to 0.63 GiB` allocated VRAM at batch 4 and ~2 to 5 ms added to an idle single client), boosting 4-client throughput by 1.62x to 2.49x.
+For synchronized 2-client and 4-client workloads, pairing `--batching-max-size 4` with `--batching-delay-ms 5` coalesced 100% of steady-state rounds into the captured `(2, 4)` CUDA graph buckets (`+0.62 to 0.63 GiB` allocated VRAM at batch 4), lifting 4-client throughput by 1.62x to 2.49x over batch size 1 and 1.34x to 3.04x over `--batching-max-size 4` at `0 ms` delay (where 4 synchronized clients repeatedly split into `1 + 3`, sending batch size 3 into eager execution). For 3 synchronized clients, keep `0 ms` delay: on Base BF16 H200, `0 ms` delay split 3 clients into graphed `1 + 2` batches (`10.61 req/s`), whereas a `5 ms` delay coalesced an eager batch of 3 (`5.60 req/s`).
+
+<a id="5-validate-actions" />
 
 ## 5. Validation and limitations
 
@@ -456,7 +473,7 @@ Always pair `--batching-max-size 4` with a small coalescing window such as `--ba
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Dynamic batching</td>
-      <td style={{padding: "9px 12px"}}>Supported via <code>--batching-max-size 4 --batching-delay-ms 5</code> for concurrent clients sharing the same step count.</td>
+      <td style={{padding: "9px 12px"}}>Supported via <code>--batching-max-size 4</code> (zero delay for lowest idle latency or 3 synchronized clients, or paired with <code>--batching-delay-ms 5</code> for 2 or 4 synchronized clients sharing the same step count).</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Quantization, offload, <code>torch.compile</code></td>
@@ -506,4 +523,4 @@ The upstream client executes 100 episodes per task and requires working NVIDIA V
 
 ### Validation boundaries
 
-On 2026-12-05, end-to-end serving, transport parity, startup and HTTP 400 negative probes, peak allocated and process VRAM, single-client CUDA graph vs eager speedups, strict FP32 (`--allow-cudnn-tf32 false`), and concurrency-4 coalesced batching (`--batching-max-size 4 --batching-delay-ms 5`) were verified on 1x NVIDIA H200 (141 GB) against both official Hugging Face checkpoints (`robbyant/lingbot-vla-v2-6b-robotwin` and `robbyant/lingbot-vla-v2-6b`). Serving on B200 and H100, custom local directory recipes, and closed-loop 100-episode RoboTwin Vulkan simulation runs remain unverified here.
+On 2026-12-05, end-to-end serving, transport parity, startup and HTTP 400 negative probes, allocated and sampled GPU memory, single-client CUDA graph vs eager speedups, and concurrency-4 dynamic batching (`--batching-max-size 4` with `0 ms` and `5 ms` delay) were verified on 1x NVIDIA H200 (141 GB) against both official Hugging Face checkpoints (`robbyant/lingbot-vla-v2-6b-robotwin` and `robbyant/lingbot-vla-v2-6b`), alongside RoboTwin-only strict FP32 (`--allow-cudnn-tf32 false`) and offline `DiffGenerator` execution, plus Base BF16 concurrency-3 batching. Base strict FP32, serving on B200 and H100, custom local directory recipes, and closed-loop 100-episode RoboTwin Vulkan simulation runs remain unverified here.

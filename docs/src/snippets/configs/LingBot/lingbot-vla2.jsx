@@ -33,24 +33,29 @@ export const config = {
       id: "dit_precision",
       title: "Precision",
       scope: "serve",
-      default: "fp32",
+      default: "auto",
       description:
-        "FP32 matches official RoboTwin task evaluation (~23.7 GiB allocated). Omitting the flag uses the BF16 runtime default (~12.0 GiB allocated, ~1.65x faster on H200).",
+        "Checkpoint default uses FP32 for RoboTwin task evaluation (~23.7 GiB allocated) and the BF16 runtime default for Base (~12.0 GiB allocated, ~1.63x to 1.66x faster on H200).",
       learnMore: "#4-benchmarks",
       options: [
         {
+          id: "auto",
+          label: "Checkpoint default",
+          recommended: true,
+          description:
+            "Selects FP32 (--dit-precision fp32) for RoboTwin evaluation and omits --dit-precision (BF16 runtime default) for Base.",
+        },
+        {
           id: "fp32",
           label: "FP32",
-          recommendedWhen: (s) => s.weights === "robotwin",
           description:
-            "Recommended for RoboTwin task evaluation. Emits --dit-precision fp32.",
+            "Explicit FP32 weights (--dit-precision fp32). Recommended for RoboTwin task evaluation.",
         },
         {
           id: "bf16",
           label: "BF16 (runtime default)",
-          recommendedWhen: (s) => s.weights === "base",
           description:
-            "Runtime default omitting --dit-precision. Halves GPU memory and speeds up H200 inference ~1.65x, with measurable action shift relative to FP32.",
+            "Explicit BF16 runtime default omitting --dit-precision. Halves GPU memory and speeds up H200 inference ~1.63x to 1.66x, with measurable action shift relative to FP32.",
         },
         {
           id: "fp32_strict",
@@ -61,9 +66,9 @@ export const config = {
             s.batching !== "single" ||
             s.cuda_graph !== "on",
           softReason:
-            "Verified on H200 for single-client graphed RoboTwin. Other combinations run with strict IEEE FP32 convolutions unverified here.",
+            "Verified on H200 for single-client graphed RoboTwin. Base strict FP32 and other combinations are unverified here.",
           description:
-            "Adds --allow-cudnn-tf32 false for strict FP32 Conv3d vision patch embedding with flat H200 latency.",
+            "Adds --allow-cudnn-tf32 false for strict FP32 Conv3d vision patch embedding (265.1 ms vs 265.9 ms on H200 RoboTwin).",
         },
       ],
     },
@@ -73,7 +78,7 @@ export const config = {
       scope: "serve",
       default: "single",
       description:
-        "Keep batch size 1 for a single robot. For 2 to 4 concurrent clients, pair --batching-max-size 4 with --batching-delay-ms 5 so requests coalesce into the batch-2 and batch-4 CUDA graphs.",
+        "Keep batch size 1 for a single robot. For concurrent clients, --batching-max-size 4 alone avoids idle wait (staying graphed at 3 clients via 1 + 2), while adding --batching-delay-ms 5 coalesces 2 or 4 synchronized clients into graphed batch-2 and batch-4 buckets.",
       learnMore: "#4-benchmarks",
       options: [
         {
@@ -85,9 +90,15 @@ export const config = {
         },
         {
           id: "multi4",
+          label: "Multi-client (batch 4, 0 ms delay)",
+          description:
+            "Emits --batching-max-size 4 with zero wait. Avoids single-client wait and runs faster than a 5 ms delay for 3 synchronized clients (forms graphed 1 + 2 batches on H200).",
+        },
+        {
+          id: "multi4_delay5",
           label: "Multi-client (batch 4, 5 ms delay)",
           description:
-            "Emits --batching-max-size 4 --batching-delay-ms 5 to coalesce concurrent clients into graphed batches of 2 and 4.",
+            "Emits --batching-max-size 4 --batching-delay-ms 5 to coalesce 2 or 4 synchronized clients into graphed batch-2 and batch-4 buckets. Avoid for 3 synchronized clients (coalesces an eager batch of 3).",
         },
       ],
     },
@@ -167,13 +178,22 @@ export const config = {
         {
           id: "generate",
           label: "Smoke action (POST JSON)",
-          verifiedWhen: (s) =>
-            s.hw === "h200" &&
-            s.source === "hub" &&
-            s.batching === "single" &&
-            s.cuda_graph === "on" &&
-            ((s.weights === "robotwin" && s.dit_precision === "fp32") ||
-              (s.weights === "base" && s.dit_precision === "bf16")),
+          verifiedWhen: (s) => {
+            const eff =
+              s.dit_precision === "auto"
+                ? s.weights === "base"
+                  ? "bf16"
+                  : "fp32"
+                : s.dit_precision
+            return (
+              s.hw === "h200" &&
+              s.source === "hub" &&
+              s.batching === "single" &&
+              s.cuda_graph === "on" &&
+              ((s.weights === "robotwin" && eff === "fp32") ||
+                (s.weights === "base" && eff === "bf16"))
+            )
+          },
           description:
             "Synthetic 1x1 RGB JSON smoke test verifying the HTTP contract. Use the MessagePack or WebSocket clients in Section 3 for 256x256 robot frames.",
         },
@@ -210,11 +230,6 @@ export const config = {
           tp_size: 1,
           ulysses_degree: 1,
           ring_degree: 1,
-          weights: "robotwin",
-          dit_precision: "fp32",
-          batching: "single",
-          cuda_graph: "on",
-          source: "hub",
           default: true,
         },
       ],
@@ -229,7 +244,7 @@ export const config = {
         tp_size: 1,
         ulysses_degree: 1,
         ring_degree: 1,
-        dit_precision: s.weights === "base" ? "bf16" : "fp32",
+        dit_precision: "auto",
         batching: "single",
         cuda_graph: "on",
         source: "hub",
@@ -272,13 +287,21 @@ export const config = {
           : "robbyant/lingbot-vla-v2-6b-robotwin"
       const modelArg =
         s.source === "local" ? "'{{LOCAL_MODEL_PATH}}'" : hubModel
+      const effectivePrecision =
+        s.dit_precision === "auto"
+          ? s.weights === "base"
+            ? "bf16"
+            : "fp32"
+          : s.dit_precision
       const flags = [`--model-path ${modelArg}`]
-      if (s.dit_precision === "fp32") {
+      if (effectivePrecision === "fp32") {
         flags.push("--dit-precision fp32")
-      } else if (s.dit_precision === "fp32_strict") {
+      } else if (effectivePrecision === "fp32_strict") {
         flags.push("--dit-precision fp32", "--allow-cudnn-tf32 false")
       }
       if (s.batching === "multi4") {
+        flags.push("--batching-max-size 4")
+      } else if (s.batching === "multi4_delay5") {
         flags.push("--batching-max-size 4", "--batching-delay-ms 5")
       }
       if (s.cuda_graph === "off") {
@@ -286,13 +309,15 @@ export const config = {
       }
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}")
 
+      const isMulti =
+        s.batching === "multi4" || s.batching === "multi4_delay5"
       const serveVerified =
         errors.length === 0 &&
         s.hw === "h200" &&
         s.source === "hub" &&
-        ((s.dit_precision === "bf16" || s.dit_precision === "fp32")
-          ? !(s.batching === "multi4" && s.cuda_graph === "off")
-          : s.dit_precision === "fp32_strict" &&
+        ((effectivePrecision === "bf16" || effectivePrecision === "fp32")
+          ? !(isMulti && s.cuda_graph === "off")
+          : effectivePrecision === "fp32_strict" &&
             s.weights === "robotwin" &&
             s.batching === "single" &&
             s.cuda_graph === "on")
@@ -303,8 +328,8 @@ export const config = {
           (s.request_type === "generate" &&
             s.batching === "single" &&
             s.cuda_graph === "on" &&
-            ((s.weights === "robotwin" && s.dit_precision === "fp32") ||
-              (s.weights === "base" && s.dit_precision === "bf16"))))
+            ((s.weights === "robotwin" && effectivePrecision === "fp32") ||
+              (s.weights === "base" && effectivePrecision === "bf16"))))
 
       const warnings = []
       if (s.hw !== "h200") {
@@ -312,12 +337,12 @@ export const config = {
           "End-to-end serving and latency benchmarks were measured on 1x NVIDIA H200. Other NVIDIA GPUs are unverified here.",
         )
       }
-      if (s.weights === "robotwin" && s.dit_precision === "bf16") {
+      if (s.weights === "robotwin" && effectivePrecision === "bf16") {
         warnings.push(
           "BF16 shifts RoboTwin actions relative to FP32 (MAE 0.0143, max 0.410 on H200). Use FP32 for RoboTwin task evaluation.",
         )
       }
-      if (s.batching === "multi4") {
+      if (isMulti) {
         warnings.push(
           "Grouped batching changes floating-point accumulation across batch sizes (validate action quality on your workload before enabling).",
         )
@@ -332,15 +357,21 @@ export const config = {
           topology,
           resolvedSettings: {
             dit_precision:
-              s.dit_precision === "fp32"
-                ? "FP32"
-                : s.dit_precision === "fp32_strict"
-                  ? "FP32 strict (no TF32)"
-                  : "BF16 (default)",
+              s.dit_precision === "auto"
+                ? effectivePrecision === "fp32"
+                  ? "FP32 (checkpoint default)"
+                  : "BF16 (checkpoint default)"
+                : effectivePrecision === "fp32"
+                  ? "FP32"
+                  : effectivePrecision === "fp32_strict"
+                    ? "FP32 strict (no TF32)"
+                    : "BF16 (runtime default)",
             batching:
-              s.batching === "multi4"
+              s.batching === "multi4_delay5"
                 ? "Batch 4, 5 ms delay"
-                : "Single client (1)",
+                : s.batching === "multi4"
+                  ? "Batch 4, 0 ms delay"
+                  : "Single client (1)",
             cuda_graph: s.cuda_graph === "off" ? "Eager" : "Enabled (10 steps)",
             source: s.source === "local" ? "Local directory" : "Hugging Face",
           },
