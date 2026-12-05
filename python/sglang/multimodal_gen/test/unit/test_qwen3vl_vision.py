@@ -17,8 +17,6 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionRotaryEmbedding,
     Qwen3VLVisionTransformer,
-    _vision_cu_seqlens,
-    _vision_position_ids,
 )
 from sglang.srt.models.qwen3_vl import (
     Qwen3VLMoeVisionPatchMerger,
@@ -47,26 +45,6 @@ def test_vision_rope_device_transfer(dim, dtype, recompute_on_device_change):
     torch.testing.assert_close(transferred(64), expected, atol=0, rtol=0)
     transferred.cpu()
     torch.testing.assert_close(transferred(64), expected_cpu, atol=0, rtol=0)
-
-
-def test_native_vision_layout_matches_qwen3_merge_order():
-    grid_thw = torch.tensor([[1, 4, 6], [2, 2, 4]])
-
-    position_ids = _vision_position_ids(grid_thw, spatial_merge_size=2)
-    cu_seqlens = _vision_cu_seqlens(grid_thw)
-
-    assert position_ids.shape == (40, 2)
-    assert position_ids[:8].tolist() == [
-        [0, 0],
-        [0, 1],
-        [1, 0],
-        [1, 1],
-        [0, 2],
-        [0, 3],
-        [1, 2],
-        [1, 3],
-    ]
-    assert cu_seqlens.tolist() == [0, 24, 32, 40]
 
 
 def test_native_vision_keeps_checkpoint_parameter_names():

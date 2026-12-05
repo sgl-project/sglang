@@ -21,12 +21,13 @@ from sglang.srt.runtime_context import get_parallel
 logger = init_logger(__name__)
 
 
-def packed_attention_metadata(cu_seqlens: torch.Tensor) -> VisionAttentionMetadata:
-    """Metadata shared by every layer; segment bounds are read to the host once."""
-    bounds = cu_seqlens.tolist()
+def packed_attention_metadata(
+    bounds: list[int], device: torch.device
+) -> VisionAttentionMetadata:
+    """Metadata shared by every layer, from the host segment bounds (cu_seqlens)."""
     return prepare_vision_attention_metadata(
-        cu_seqlens,
-        device=cu_seqlens.device,
+        torch.tensor(bounds, dtype=torch.int32),
+        device=device,
         max_seqlen=max(stop - start for start, stop in zip(bounds[:-1], bounds[1:])),
         actual_seq_lengths_cpu=bounds[1:],
     )

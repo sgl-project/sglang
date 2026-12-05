@@ -71,9 +71,9 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
 from sglang.srt.models.utils import (
-    RotaryPosMixin,
     WeightsMapper,
     compute_cu_seqlens_from_grid_numpy,
+    vision_position_ids,
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
@@ -357,7 +357,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         return x
 
 
-class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
+class Qwen3VLMoeVisionModel(nn.Module):
     def __init__(
         self,
         vision_config: Qwen3VLVisionConfig,
@@ -492,12 +492,9 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
     def rot_pos_emb(
         self, grid_thw: list[list[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        pos_ids = []
-        for t, h, w in grid_thw:
-            base = self.rot_pos_ids(h, w, self.spatial_merge_size)
-            pos_ids.append(base if t == 1 else base.repeat(t, 1))
-
-        pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
+        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size).to(
+            self.device, non_blocking=True
+        )
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
         # Use pre-computed cos_sin_cache from RotaryEmbedding
