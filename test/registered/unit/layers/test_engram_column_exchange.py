@@ -250,7 +250,7 @@ class TestEngramColumnExchange(unittest.TestCase):
             (self.parallel, "nnodes", 2),
             (self.parallel, "attn_dp_size", 4),
             (self.parallel, "attn_cp_size", 2),
-            (self.disagg, "disaggregation_mode", "null"),
+            (self.disagg, "disaggregation_mode", "decode"),
             (self.disagg, "enable_pd_role_switch", True),
             (self.spec, "speculative_algorithm", "DSPARK"),
             (self.execution.overlap, "enable_single_batch_overlap", True),
@@ -258,6 +258,8 @@ class TestEngramColumnExchange(unittest.TestCase):
         for target, field, value in cases:
             with self.subTest(field=field), patch.object(target, field, value):
                 self.assertIsNone(phase(self.config, cols))
+        with patch.object(self.disagg, "disaggregation_mode", "null"):
+            self.assertEqual(phase(self.config, cols), "prefill")
         with engram.envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(False):
             self.assertIsNone(phase(self.config, cols))
         with patch.object(npu_utils, "is_npu_arch35", return_value=False):

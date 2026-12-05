@@ -1338,7 +1338,8 @@ def _engram_column_exchange_phase(
         return "decode"
     if (
         prefill
-        and disagg.disaggregation_mode == "prefill"
+        # Unified eager prefill uses the same TP-wide per-batch guards.
+        and disagg.disaggregation_mode in ("prefill", "null")
         and get_spec().speculative_algorithm is None
         and execution.graph.cuda_graph_config.prefill.backend == Backend.DISABLED
     ):
