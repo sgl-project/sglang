@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -497,6 +497,233 @@ def selector_walk_triton(
         num_warps=1,
     )
     return tokens, q_rows
+
+
+def lazy_selector_applies(
+    candidate_ids: torch.Tensor,
+    predecessor_codebook: torch.Tensor,
+    successor_codebook: torch.Tensor,
+) -> bool:
+    """Whether ``lazy_selector_walk_triton`` covers these selector tensors."""
+    if (
+        candidate_ids.dim() != 3
+        or not candidate_ids.is_cuda
+        or not predecessor_codebook.is_cuda
+        or not successor_codebook.is_cuda
+        or predecessor_codebook.dim() != 2
+        or successor_codebook.dim() != 2
+        or predecessor_codebook.stride(1) != 1
+        or successor_codebook.stride(1) != 1
+    ):
+        return False
+    _, slots, top_k = candidate_ids.shape
+    state_rank = int(predecessor_codebook.shape[1])
+    if (
+        slots <= 0
+        or top_k <= 0
+        or state_rank <= 0
+        or int(successor_codebook.shape[1]) != state_rank
+    ):
+        return False
+    block_k = triton.next_power_of_2(int(top_k))
+    block_r = triton.next_power_of_2(state_rank)
+    # Keep per-CTA register tile [BLOCK_K, BLOCK_R] <= 16384 FP32 elements.
+    return block_k <= 128 and block_r <= 1024 and (block_k * block_r) <= 16384
+
+
+@triton.jit
+def _lazy_selector_walk_kernel(
+    H_PROJ_ptr,
+    PRED_CB_ptr,
+    SUCC_CB_ptr,
+    CAND_IDS_ptr,
+    UNARY_ptr,
+    ANCHOR_ptr,
+    UNIFORMS_ptr,
+    TEMPS_ptr,
+    GREEDY_ptr,
+    TOKENS_OUT_ptr,
+    Q_OUT_ptr,
+    WALKED_SCORES_ptr,
+    pred_stride_v,
+    succ_stride_v,
+    SLOTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_R: tl.constexpr,
+    WRITE_WALKED_SCORES: tl.constexpr,
+):
+    """Single-launch lazy on-path DFlash2 candidate selector walk.
+
+    Grid: ``(B,)``. One CTA per request walks slots ``0..SLOTS-1`` in registers,
+    gathering only the single realized predecessor row per slot instead of all
+    ``K`` predecessors and avoiding the ``[B, SLOTS, K, K]`` score lattice.
+    """
+    b = tl.program_id(0).to(tl.int64)
+    k_offs = tl.arange(0, BLOCK_K)
+    r_offs = tl.arange(0, BLOCK_R)
+    k_mask = k_offs < TOP_K
+    r_mask = r_offs < R
+
+    temp = tl.load(TEMPS_ptr + b).to(tl.float32)
+    greedy = tl.load(GREEDY_ptr + b) != 0
+    prev_tok = tl.load(ANCHOR_ptr + b).to(tl.int64)
+
+    for slot in tl.static_range(SLOTS):
+        slot_base = b * SLOTS + slot
+        cand_base = slot_base * TOP_K
+
+        if EVEN_R:
+            h = tl.load(H_PROJ_ptr + slot_base * R + r_offs).to(tl.float32)
+            pred = tl.load(PRED_CB_ptr + prev_tok * pred_stride_v + r_offs).to(
+                tl.float32
+            )
+        else:
+            h = tl.load(H_PROJ_ptr + slot_base * R + r_offs, mask=r_mask, other=0.0).to(
+                tl.float32
+            )
+            pred = tl.load(
+                PRED_CB_ptr + prev_tok * pred_stride_v + r_offs,
+                mask=r_mask,
+                other=0.0,
+            ).to(tl.float32)
+        q_vec = pred * h
+
+        if EVEN_K:
+            cand_ids = tl.load(CAND_IDS_ptr + cand_base + k_offs).to(tl.int64)
+            unary = tl.load(UNARY_ptr + cand_base + k_offs).to(tl.float32)
+        else:
+            cand_ids = tl.load(
+                CAND_IDS_ptr + cand_base + k_offs, mask=k_mask, other=0
+            ).to(tl.int64)
+            unary = tl.load(
+                UNARY_ptr + cand_base + k_offs,
+                mask=k_mask,
+                other=-float("inf"),
+            ).to(tl.float32)
+
+        if EVEN_K and EVEN_R:
+            keys = tl.load(
+                SUCC_CB_ptr + cand_ids[:, None] * succ_stride_v + r_offs[None, :]
+            ).to(tl.float32)
+        else:
+            kr_mask = k_mask[:, None] & r_mask[None, :]
+            keys = tl.load(
+                SUCC_CB_ptr + cand_ids[:, None] * succ_stride_v + r_offs[None, :],
+                mask=kr_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+        scores = unary + tl.sum(keys * q_vec[None, :], axis=1)
+        if not EVEN_K:
+            scores = tl.where(k_mask, scores, -float("inf"))
+
+        if WRITE_WALKED_SCORES:
+            if EVEN_K:
+                tl.store(WALKED_SCORES_ptr + cand_base + k_offs, scores)
+            else:
+                tl.store(WALKED_SCORES_ptr + cand_base + k_offs, scores, mask=k_mask)
+
+        if greedy:
+            # Match torch.argmax / _selector_walk_kernel: first NaN if any, else first max.
+            is_nan = (scores != scores) & k_mask
+            best = tl.max(tl.where(is_nan, -float("inf"), scores), axis=0)
+            has_nan = tl.max(is_nan.to(tl.int32), axis=0) > 0
+            hit = tl.where(has_nan, is_nan, (scores == best) & k_mask)
+            idx = tl.min(tl.where(hit, k_offs, TOP_K), axis=0)
+            probs = tl.where(k_offs == idx, 1.0, 0.0)
+        else:
+            scaled = scores / temp
+            row_max = tl.max(scaled, axis=0)
+            exps = tl.where(k_mask, tl.exp(scaled - row_max), 0.0)
+            probs = exps / tl.sum(exps, axis=0)
+            u = tl.load(UNIFORMS_ptr + slot_base).to(tl.float32)
+            idx = tl.sum(
+                tl.where(k_mask & (u >= tl.cumsum(probs, axis=0)), 1, 0), axis=0
+            )
+            idx = tl.minimum(idx, TOP_K - 1)
+
+        if EVEN_K:
+            tl.store(Q_OUT_ptr + cand_base + k_offs, probs)
+        else:
+            tl.store(Q_OUT_ptr + cand_base + k_offs, probs, mask=k_mask)
+        prev_tok = tl.load(CAND_IDS_ptr + cand_base + idx).to(tl.int64)
+        tl.store(TOKENS_OUT_ptr + slot_base, prev_tok)
+
+
+def lazy_selector_walk_triton(
+    *,
+    h_proj: torch.Tensor,
+    predecessor_codebook: torch.Tensor,
+    successor_codebook: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    uniforms: torch.Tensor,
+    temperatures: torch.Tensor,
+    greedy_mask: torch.Tensor,
+    return_walked_scores: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Single-launch lazy on-path DFlash2 candidate selector walk.
+
+    Deterministic (no autotuner variance across TP ranks), zero host syncs,
+    CUDA-graph safe, and optionally returns ``walked_scores [B, slots, K]`` for
+    ``OnlineAcceptanceEstimator``.
+    """
+    batch, slots, top_k = (
+        int(candidate_ids.shape[0]),
+        int(candidate_ids.shape[1]),
+        int(candidate_ids.shape[2]),
+    )
+    state_rank = int(predecessor_codebook.shape[1])
+    device = candidate_ids.device
+
+    tokens_out = torch.empty((batch, slots), dtype=torch.int64, device=device)
+    q_out = torch.empty((batch, slots, top_k), dtype=torch.float32, device=device)
+    walked_scores_out: Optional[torch.Tensor] = (
+        torch.empty((batch, slots, top_k), dtype=torch.float32, device=device)
+        if return_walked_scores
+        else None
+    )
+    if batch == 0 or slots == 0:
+        return tokens_out, q_out, walked_scores_out
+
+    block_k = triton.next_power_of_2(top_k)
+    block_r = triton.next_power_of_2(state_rank)
+    num_warps = 4 if (block_k * block_r) >= 2048 else 2
+
+    # Pass q_out as dummy pointer when WRITE_WALKED_SCORES=False (never dereferenced).
+    walked_ptr = walked_scores_out if walked_scores_out is not None else q_out
+
+    _lazy_selector_walk_kernel[(batch,)](
+        h_proj.contiguous(),
+        predecessor_codebook,
+        successor_codebook,
+        candidate_ids.contiguous(),
+        unary_logits.contiguous(),
+        anchor_token_ids.contiguous(),
+        uniforms.contiguous(),
+        temperatures.contiguous(),
+        greedy_mask.contiguous(),
+        tokens_out,
+        q_out,
+        walked_ptr,
+        predecessor_codebook.stride(0),
+        successor_codebook.stride(0),
+        SLOTS=slots,
+        TOP_K=top_k,
+        R=state_rank,
+        BLOCK_K=block_k,
+        BLOCK_R=block_r,
+        EVEN_K=(block_k == top_k),
+        EVEN_R=(block_r == state_rank),
+        WRITE_WALKED_SCORES=return_walked_scores,
+        num_warps=num_warps,
+    )
+    return tokens_out, q_out, walked_scores_out
 
 
 @triton.jit
