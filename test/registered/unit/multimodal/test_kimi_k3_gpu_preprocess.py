@@ -11,7 +11,11 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
     composite_transparent_bg,
     to_chw_uint8,
 )
-from sglang.srt.multimodal.processors.kimi_k25 import normalization_lut
+from sglang.srt.multimodal.processors.kimi_k3 import _host_preprocess_frames
+from sglang.srt.multimodal.processors.kimi_k25 import (
+    navit_resize_config,
+    normalization_lut,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -132,6 +136,35 @@ def test_staged_pixels_resize_like_the_checkpoint(mode):
     # resize_rgb reproduces Image.resize on the staged RGB or RGBA pixels.
     resized = np.asarray(Image.fromarray(staged).resize(size, Image.Resampling.BICUBIC))
     assert np.array_equal(resized, _checkpoint_resize(image, size))
+
+
+@pytest.mark.parametrize("patch_limit", [16, 16384])
+def test_video_frames_match_checkpoint_image_preprocessing(patch_limit):
+    """Each video frame goes through the checkpoint's image path, resized or not."""
+    rng = np.random.default_rng(patch_limit)
+    frames = rng.integers(0, 256, (4, 61, 47, 3), dtype=np.uint8)
+    config = navit_resize_config(47, 61, 14, 2, patch_limit, 512, None)
+    mean, std = (
+        (0.48145466, 0.4578275, 0.40821073),
+        (0.26862954, 0.26130258, 0.27577711),
+    )
+    size = (config["new_width"], config["new_height"])
+    expected = []
+    for frame in frames:
+        pixels = np.asarray(
+            Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC)
+        )
+        pixels = np.pad(
+            pixels, ((0, config["pad_height"]), (0, config["pad_width"]), (0, 0))
+        )
+        x = _checkpoint_normalize(pixels, mean, std)
+        h, w = x.shape[:2]
+        patches = x.reshape(h // 14, 14, w // 14, 14, 3).transpose(0, 2, 4, 1, 3)
+        expected.append(patches.reshape(-1, 3, 14, 14))
+    ours = _host_preprocess_frames(
+        frames, config, lut=normalization_lut(mean, std), patch_size=14
+    )
+    assert np.array_equal(ours.numpy(), np.concatenate(expected))
 
 
 if __name__ == "__main__":

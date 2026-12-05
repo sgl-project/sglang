@@ -12,6 +12,7 @@ import asyncio
 import functools
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -68,6 +69,12 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+
+# Pillow releases the GIL while resizing; one worker per frame of a temporal chunk.
+_FRAME_RESIZE_POOL = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="sglang-k3-frame-resize"
+)
+_LUT_CHANNELS = torch.arange(3).view(1, 3, 1, 1)
 
 
 def _encode_k3_special_tokens(tokenizer, text: str) -> list[int]:
@@ -216,34 +223,43 @@ def _k3_video_prompt_ids(
     return output + _encode_k3_special_tokens(tokenizer, "<|media_end|>")
 
 
+def _resize_frame_into(
+    canvas: np.ndarray, frame: np.ndarray, size: tuple[int, int]
+) -> None:
+    resized = Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC)
+    canvas[: size[1], : size[0]] = np.asarray(resized)
+
+
 def _host_preprocess_frames(
-    frames: np.ndarray, resize_config: dict, *, lut: np.ndarray, patch_size: int
+    frames: np.ndarray, resize_config: dict, *, lut: torch.Tensor, patch_size: int
 ) -> torch.Tensor:
     """Preprocess NHWC uint8 RGB frames as the checkpoint does images, on the host."""
-    size = (resize_config["new_width"], resize_config["new_height"])
-    resized = np.stack(
-        [
-            np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC))
-            for frame in frames
-        ]
+    count = len(frames)
+    height, width = resize_config["new_height"], resize_config["new_width"]
+    canvas_height = height + resize_config["pad_height"]
+    canvas_width = width + resize_config["pad_width"]
+    # torch zero-fills (and faults in) the canvas on its intra-op threads.
+    padded = torch.zeros((count, canvas_height, canvas_width, 3), dtype=torch.uint8)
+    canvas = padded.numpy()
+    if frames.shape[1:3] == (height, width):
+        canvas[:, :height, :width] = frames
+    else:
+        resize = functools.partial(_resize_frame_into, size=(width, height))
+        list(_FRAME_RESIZE_POOL.map(resize, canvas, frames))
+    patches = (
+        padded.view(
+            count,
+            canvas_height // patch_size,
+            patch_size,
+            canvas_width // patch_size,
+            patch_size,
+            3,
+        )
+        .permute(0, 1, 3, 5, 2, 4)
+        .reshape(-1, 3, patch_size, patch_size)
     )
-    padded = np.pad(
-        resized,
-        (
-            (0, 0),
-            (0, resize_config["pad_height"]),
-            (0, resize_config["pad_width"]),
-            (0, 0),
-        ),
-    )
-    values = lut[np.arange(3), padded]
-    frames, height, width, _ = values.shape
-    patches = values.reshape(
-        frames, height // patch_size, patch_size, width // patch_size, patch_size, 3
-    ).transpose(0, 1, 3, 5, 2, 4)
-    return torch.from_numpy(
-        np.ascontiguousarray(patches).reshape(-1, 3, patch_size, patch_size)
-    )
+    # Normalize after patchifying so the gather writes the output layout directly.
+    return lut[_LUT_CHANNELS, patches.long()]
 
 
 def _preprocess_k3_video(
@@ -253,7 +269,7 @@ def _preprocess_k3_video(
     indices, resize_config = _plan_k3_video(
         len(video), video.avg_fps, width, height, media_proc_cfg, config
     )
-    lut = normalization_lut(config.image_mean, config.image_std).numpy()
+    lut = normalization_lut(config.image_mean, config.image_std)
     _, grid_h, grid_w = _grid_thw_from_resize_config(resize_config, config.patch_size)
     chunk_size = media_proc_cfg["temporal_merge_kernel_size"]
     timestamps, chunks = [], []
