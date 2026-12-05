@@ -163,6 +163,12 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             return state.failure_status_code if state is not None else None
 
+    def has_recorded_failure_for(self, room: int, endpoint: Endpoint) -> bool:
+        """Whether `endpoint` is registered on a failed room that replay can recover."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and state.failed and endpoint in state.endpoints
+
     def mark_failed_notified(self, room: int, endpoint: Endpoint) -> None:
         with self.lock:
             state = self.rooms.get(room)

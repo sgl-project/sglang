@@ -522,6 +522,21 @@ class TestAllocationIntegration(CustomTestCase):
             receiver.failure_exception()
         self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_bootstrap_registration_conflict_replies_directly_when_peer_limit_full(
+        self,
+    ):
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
+        self.prefill._bootstrap_notify_queues = {("busy", 9): deque()}
+        first = self.receiver(room=209)
+        self.flush()
+        other_decode = self.manager("decode2", 4)
+        self.prefill._handle_bootstrap_message(
+            [b"BOOTSTRAP", b"209", b"decode2", b"4", b"1"]
+        )
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.Bootstrapping)
+        self.assertEqual(other_decode.request_status.get(209), KVPoll.Failed)
+
     def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
         self,
     ):

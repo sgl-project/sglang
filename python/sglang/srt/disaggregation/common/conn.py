@@ -1260,7 +1260,11 @@ class CommonKVManager(BaseKVManager):
             notification = self.deferred_bootstrap.register(
                 room, endpoint, fan_in=fan_in
             )
-            if notification is not None and notification[1]:
+            if (
+                notification is not None
+                and notification[1]
+                and self.deferred_bootstrap.has_recorded_failure_for(room, endpoint)
+            ):
                 status_code = self.deferred_bootstrap.failure_status_code_for(room)
                 self._enqueue_bootstrap_notification(
                     room, notification, status_code=status_code
