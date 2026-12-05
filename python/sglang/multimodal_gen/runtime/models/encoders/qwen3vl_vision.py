@@ -11,9 +11,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
-    PackedSequenceMetadata,
-    QwenVLVisionAttention,
+    packed_attention_metadata,
+    qwen_vl_vision_attention,
 )
+from sglang.srt.layers.attention.vision import VisionAttentionMetadata
 from sglang.srt.layers.linear import LinearParallelGroup
 from sglang.srt.models.qwen3_vl import (
     Qwen3_VisionMLP,
@@ -74,12 +75,12 @@ class Qwen3VLVisionBlock(nn.Module):
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=1e-6)
-        self.attn = QwenVLVisionAttention(
+        self.attn = qwen_vl_vision_attention(
             config,
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
             quant_config=quant_config,
-            parallel_group=parallel_group,
+            replicated=parallel_group == "replicated",
         )
         self.mlp = Qwen3_VisionMLP(
             config.hidden_size,
@@ -95,14 +96,16 @@ class Qwen3VLVisionBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        metadata: PackedSequenceMetadata,
+        metadata: VisionAttentionMetadata,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
+        attention = self.attn(
             self.norm1(hidden_states),
-            metadata=metadata,
+            cu_seqlens=metadata.cu_seqlens,
             position_embeddings=position_embeddings,
+            forward_metadata=metadata,
         )
+        hidden_states = hidden_states + attention.squeeze(0)
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
@@ -299,7 +302,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         rotary = rotary.flatten(1)
         rotary = torch.cat((rotary, rotary), dim=-1)
         position_embeddings = (rotary.cos(), rotary.sin())
-        metadata = PackedSequenceMetadata.from_cu_seqlens(_vision_cu_seqlens(grid_thw))
+        metadata = packed_attention_metadata(_vision_cu_seqlens(grid_thw))
 
         deepstack_features = []
         for layer_idx, block in enumerate(self.blocks):

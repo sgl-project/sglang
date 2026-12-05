@@ -10,9 +10,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
-    PackedSequenceMetadata,
-    QwenVLVisionAttention,
+    packed_attention_metadata,
+    qwen_vl_vision_attention,
 )
+from sglang.srt.layers.attention.vision import VisionAttentionMetadata
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.models.qwen2_5_vl import (
     Qwen2_5_VisionPatchEmbed as Qwen2_5VLVisionPatchEmbed,
@@ -66,7 +67,7 @@ class Qwen2_5VLVisionBlock(nn.Module):
             cast_x_before_out_mul=True,
             force_native=True,
         )
-        self.attn = QwenVLVisionAttention(
+        self.attn = qwen_vl_vision_attention(
             config,
             prefix=f"visual.blocks.{layer_idx}.attn",
             model_name="Qwen2.5-VL",
@@ -84,14 +85,16 @@ class Qwen2_5VLVisionBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        metadata: PackedSequenceMetadata,
+        metadata: VisionAttentionMetadata,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
+        attention = self.attn(
             self.norm1(hidden_states),
-            metadata=metadata,
+            cu_seqlens=metadata.cu_seqlens,
             position_embeddings=position_embeddings,
+            forward_metadata=metadata,
         )
+        hidden_states = hidden_states + attention.squeeze(0)
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
@@ -258,8 +261,8 @@ class Qwen2_5VLVisionTransformer(nn.Module):
         ).cumsum(dim=0, dtype=torch.int32)
         cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
 
-        full_metadata = PackedSequenceMetadata.from_cu_seqlens(cu_seqlens)
-        window_metadata = PackedSequenceMetadata.from_cu_seqlens(cu_window_seqlens)
+        full_metadata = packed_attention_metadata(cu_seqlens)
+        window_metadata = packed_attention_metadata(cu_window_seqlens)
 
         for layer_idx, block in enumerate(self.blocks):
             metadata = (
