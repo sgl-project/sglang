@@ -117,6 +117,7 @@ from sglang.srt.managers.io_struct import (
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
+    EncoderPartMovedReq,
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
@@ -1042,6 +1043,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 encode_urls=self.encoder_urls,
+                on_encoder_unreachable=self.encoder_bootstrap_server.evict,
             )
 
     def init_metric_collector_watchdog(self):
@@ -5017,13 +5019,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if dispatch_ready is not None:
                 dispatch_ready.set()
 
-    def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
-        if error.rid in self.rid_to_state:
-            self._dispatch_to_scheduler(error)
+    def _forward_encoder_dispatch_notice(
+        self, notice: Union[EncoderDispatchErrorReq, EncoderPartMovedReq]
+    ) -> None:
+        if notice.rid in self.rid_to_state:
+            self._dispatch_to_scheduler(notice)
 
-    def _schedule_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
+    def _schedule_encoder_dispatch_notice(
+        self, notice: Union[EncoderDispatchErrorReq, EncoderPartMovedReq]
+    ) -> None:
         self.event_loop.call_soon_threadsafe(
-            self._forward_encoder_dispatch_error, error
+            self._forward_encoder_dispatch_notice, notice
         )
 
     def _should_dispatch_to_encoder(
@@ -5078,7 +5084,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     dispatch_ready = self.mm_receiver.send_encode_request(
                         obj,
                         time_stats_json=time_stats_json,
-                        on_dispatch_error=self._schedule_encoder_dispatch_error,
+                        on_dispatch_error=self._schedule_encoder_dispatch_notice,
+                        # Mooncake ranks pull from the encoder they were told about.
+                        on_part_moved=(
+                            self._schedule_encoder_dispatch_notice
+                            if get_disagg().encoder_transfer_backend
+                            == "zmq_to_scheduler"
+                            else None
+                        ),
                     )
                     if dispatch_ready is not None:
                         self.encoder_dispatch_ready[obj.rid] = dispatch_ready
