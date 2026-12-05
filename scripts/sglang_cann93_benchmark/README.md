@@ -60,7 +60,9 @@ bash run_sweep.sh single \
     --tracing_path ./traces
 ```
 
-## 3. 请求条数、预热窗口、防抖动与带栈/不带栈采集
+## 3. CPU 绑核、请求条数、预热窗口、防抖动与 Profiling
+
+单机 NPU 跑分时，设置 `P8_CPU_LAYOUT` 会默认选择 `--affinity local12`。按本机 NPU 的逻辑顺序填写每个 worker 的 12 个连续 CPU 编号，用分号分隔。各组必须互斥，且在启动进程的 CPU 掩码内。worker 启动日志中的 `steady-prefill: NPU ... PID ... CPUs ...` 会打印实际继承的掩码。用 `--affinity default` 可以关闭这项配置。
 
 - **Profiling 调用栈控制（100% 对齐 `sglang.benchmark` 行为）**：
   - **完全不带任何调用栈（去掉 Python 栈 + 去掉 PyTorch `aten::*` 栈，仅保留 NPU Stream + CANN）**：传 `--profile --profile-activities GPU`（或 `NPU`，简写 `--profile-npu-only`；叠加 `--profiler-level level0` 或 `--profile-lite` 则连 CANN 层也最精简）。

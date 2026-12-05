@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import glob
+import json
 import logging
 import math
 import multiprocessing
@@ -30,6 +31,41 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def configure_subprocess(server_args: ServerArgs, gpu_id: int):
+    cpus = benchmark_worker_cpu_set(gpu_id)
+    if cpus is None:
+        with _configure_numa_subprocess(server_args, gpu_id):
+            yield
+        return
+
+    # A child inherits the spawning thread's mask at exec, including threads
+    # started by native libraries before Python calls the worker entry point.
+    previous = os.sched_getaffinity(0)
+    if not cpus <= previous:
+        raise ValueError(
+            f"Device {gpu_id} requests unavailable CPUs: {sorted(cpus - previous)}"
+        )
+    os.sched_setaffinity(0, cpus)
+    try:
+        if os.sched_getaffinity(0) != cpus:
+            raise RuntimeError(
+                f"Could not apply the exact CPU mask for device {gpu_id}"
+            )
+        with _configure_numa_subprocess(server_args, gpu_id):
+            yield
+    finally:
+        os.sched_setaffinity(0, previous)
+
+
+def benchmark_worker_cpu_set(gpu_id: int) -> set[int] | None:
+    """Return the mask prepared by the offline benchmark for this device."""
+    raw_layout = os.environ.get("SGLANG_BENCH_WORKER_CPU_SETS")
+    if raw_layout is None:
+        return None
+    return set(json.loads(raw_layout)[str(gpu_id)])
+
+
+@contextmanager
+def _configure_numa_subprocess(server_args: ServerArgs, gpu_id: int):
     if envs.SGLANG_NUMA_BIND_V2.get():
         numa_node = get_numa_node_if_available(server_args, gpu_id)
         if numa_node is not None:
