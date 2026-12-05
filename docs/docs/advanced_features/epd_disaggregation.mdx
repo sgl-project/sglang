@@ -19,6 +19,18 @@ When launching a language-only model, you must additionally specify the encoder 
 
 We support multiple encoder transfer backends, including zmq_to_scheduler, zmq_to_tokenizer, and mooncake. The default is `auto`, which selects a backend based on the model and the TP size. The backend can be selected using `--encoder-transfer-backend`.
 
+### Multiple encoders
+
+A language-only server balances its media across every encoder in `--encoder-urls` (and every encoder that registered through `--encoder-register-urls`). Each image weighs its pixel count, read from the image header, which is proportional to the ViT patches it becomes; media whose size the header does not give (remote URLs, video, audio) counts as one 1024x1024 image. A request's images are cut into one contiguous run per encoder so that the encoders' in-flight pixels end as level as possible: an idle pair of encoders splits a request, a busy encoder gets nothing until it drains. The loads are the language-only server's own dispatches, so with several prefill servers each one balances only its own share.
+
+An encoder started with `--dp-size N` runs one worker per GPU and sends each request to the worker with the fewest in-flight pixels.
+
+When an encoder stops accepting connections, the language-only server drops it at once and sends the parts it held to the least loaded remaining encoder; requests in flight complete. The health check (`SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL`, 10 s) adds the encoder back once its `/health` answers. If no encoder is reachable, image requests fail with 503, which a router reads as a declined request rather than a broken prefill, so text requests keep flowing. Parts are moved for `zmq_to_scheduler` and `zmq_to_tokenizer`; `mooncake` and gRPC encoders fail the request instead.
+
+`--enable-prefix-mm-cache` on an encoder caches embeddings per image, so an image is not encoded again when it comes back in another request or beside other images. `SGLANG_VLM_CACHE_SIZE_MB` sets its size.
+
+The encoder preprocesses images where colocated serving does: on the GPU for models with a fast Hugging Face image processor, so EPD and colocated serving produce the same embeddings. Set `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=0` on the encoder to preprocess on the CPU.
+
 ### External encoder selection
 
 By default the language worker chooses the encoder. An external router, such as
@@ -120,7 +132,6 @@ python -m sglang.launch_server \
 `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0` works around an inductor static Triton launcher issue on torch 2.14+xpu that crashes the encoder on its first image. Drop it once your torch build includes the fix (likely pytorch/pytorch#199511).
 </Note>
 
-The encoder preprocesses images on CPU by default, while a colocated server runs the image processor on the device, so the two produce slightly different image embeddings. Set `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` on the encoder to preprocess on the device and get the same embeddings as colocated serving.
 
 ### Global multimodal embedding cache with Mooncake
 
@@ -236,6 +247,29 @@ sgl-router \
   --worker-urls http://$PREFILL_HOST:30002 http://$DECODE_HOST:30003 \
   --port 8000
 
+```
+
+#### DeepSeek-V4.1
+
+The encoder loads only the vision tower (two of the checkpoint's 48 shards) and fits on one GPU. The language-only server builds no tower, so images cannot fall back to local encoding.
+
+```bash Command
+# encoder
+python -m sglang.launch_server \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+  --trust-remote-code \
+  --encoder-only \
+  --port 30000
+
+# language-only server
+python -m sglang.launch_server \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+  --trust-remote-code \
+  --tp 2 --ep-size 2 \
+  --engram-config '{"placement": "cpu"}' \
+  --language-only \
+  --encoder-urls http://127.0.0.1:30000 \
+  --port 30002
 ```
 
 #### gRPC Encoder (EPD)
