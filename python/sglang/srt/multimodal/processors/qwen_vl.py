@@ -56,6 +56,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
@@ -760,7 +761,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                             processor, chunk, image_kwargs, processor_device
                         )
                         if isinstance(f, torch.Tensor):
-                            f = f.cpu()
+                            f = copy_to_host(f)
                     done = True
                 except torch.cuda.OutOfMemoryError:
                     logger.warning(
@@ -788,7 +789,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             and not self.precompute_hash_before_cpu_transfer
         ):
-            return features.cpu()
+            return copy_to_host(features)
         return features
 
     def prepare_artifact_batch(
