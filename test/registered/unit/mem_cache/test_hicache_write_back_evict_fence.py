@@ -74,6 +74,7 @@ def _cache(
 
     cache = object.__new__(UnifiedRadixCache)
     cache.cache_controller = _controller(write_policy, forward_start_event)
+    cache.token_to_kv_pool_allocator = SimpleNamespace(frees_act_at_once=False)
     cache.evicts_by_joint_lru = False
     cache.slot_id = MagicMock(return_value=ComponentType.MAMBA)
     cache._window_sub_pools_by_slot = MagicMock(return_value={})
