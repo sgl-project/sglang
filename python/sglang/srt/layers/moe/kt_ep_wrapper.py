@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -177,6 +178,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # KT wrapper will be initialized in create_weights
         self.wrapper: Optional[KTMoEWrapper] = None
+
+        # GPU-initiated hand-off (XPU): steps of at most this many tokens use kt-kernel's
+        # mailbox; the mailbox is created on the first such step.
+        self.gi_max_tokens = envs.SGLANG_KT_GPU_INITIATED_MAX_TOKENS.get()
+        self.gi_max_polls = envs.SGLANG_KT_GPU_INITIATED_MAX_POLLS.get()
+        self.gi_mailbox: Optional[int] = None
 
     def create_weights(
         self,
@@ -368,6 +375,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 topk_output=dispatch_output.topk_output.to_standard()
             )
 
+        if self._use_gpu_initiated(dispatch_output):
+            # Plain queue work: records into full and breakable graphs alike.
+            return StandardCombineInput(
+                hidden_states=self._forward_gpu_initiated(layer, dispatch_output)
+            )
+
         if is_in_breakable_cuda_graph() and not self.host_callbacks_capturable:
             assert (
                 dispatch_output.hidden_states_scale is None
@@ -440,6 +453,72 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         if self.tp_rank == 0:
             cpu_output = self.sync(x)
             output = output + cpu_output
+        return output
+
+    def _use_gpu_initiated(self, dispatch_output: "StandardDispatchOutput") -> bool:
+        x = dispatch_output.hidden_states
+        return (
+            self.gi_max_tokens > 0
+            and self.tp_rank == 0
+            and self.wrapper is not None
+            and x.device.type == "xpu"
+            and x.dtype == torch.bfloat16
+            and dispatch_output.hidden_states_scale is None
+            and dispatch_output.hidden_states_pre_quant is None
+            and x.numel() // x.shape[-1] <= self.gi_max_tokens
+        )
+
+    def _forward_gpu_initiated(
+        self, layer: torch.nn.Module, dispatch_output: "StandardDispatchOutput"
+    ) -> torch.Tensor:
+        # GPU kernels hand the CPU experts over and collect their output through a mailbox
+        # in host memory, served by a kt-kernel CPU thread. There is no host callback, event
+        # or copy command, so the step is plain queue work and records into a full graph.
+        from kt_kernel import kt_xpu_mailbox
+
+        x = dispatch_output.hidden_states.contiguous()
+        topk_output = dispatch_output.topk_output
+        topk_ids = topk_output.topk_ids.contiguous()
+        topk_weights = topk_output.topk_weights.to(torch.float32).contiguous()
+        num_tokens = x.numel() // x.shape[-1]
+        queue = _current_stream_handle(x.device)
+        if self.gi_mailbox is None:
+            self.gi_mailbox = kt_xpu_mailbox.create(
+                queue, self.gi_max_tokens, x.shape[-1], topk_ids.shape[-1]
+            )
+            kt_xpu_mailbox.register_layer(
+                self.gi_mailbox,
+                self.kt_config.layer_idx,
+                *self.wrapper.moe.forward_entry(),
+            )
+
+        # The dispatch kernel copies the ids before mask_cpu_expert_ids rewrites them in
+        # place: both run in order on the same queue.
+        assert topk_ids.dtype in (torch.int32, torch.int64)
+        kt_xpu_mailbox.dispatch(
+            queue,
+            self.gi_mailbox,
+            self.kt_config.layer_idx,
+            x.data_ptr(),
+            topk_ids.data_ptr(),
+            8 * topk_ids.element_size(),
+            topk_weights.data_ptr(),
+            num_tokens,
+        )
+
+        masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
+        masked_dispatch_output = dispatch_output._replace(
+            hidden_states=x,
+            topk_output=topk_output._replace(topk_ids=masked_topk_ids),
+        )
+        output = self.gpu_method.apply(layer, masked_dispatch_output).hidden_states
+        if output.dtype != torch.bfloat16 or not output.is_contiguous():
+            output = output.to(torch.bfloat16).contiguous()
+
+        # Waits (bounded) for the CPU experts and adds their output in place.
+        kt_xpu_mailbox.combine(
+            queue, self.gi_mailbox, output.data_ptr(), num_tokens, self.gi_max_polls
+        )
         return output
 
     def __getattr__(self, name: str):

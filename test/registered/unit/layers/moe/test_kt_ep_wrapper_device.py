@@ -2,8 +2,11 @@
 
 On XPU the stream handed to kt-kernel is the stream's sycl::queue, and inside a breakable graph
 the hybrid MoE step runs as an eager break, because XPU graphs cannot record its host callbacks.
+With SGLANG_KT_GPU_INITIATED_MAX_TOKENS set, small XPU steps hand the CPU experts over through
+kt-kernel's mailbox instead, which records into any graph.
 """
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -30,6 +33,9 @@ def _method(host_callbacks_capturable: bool):
     method.host_callbacks_capturable = host_callbacks_capturable
     method.tp_rank = 0
     method.moe_runner_config = SimpleNamespace(activation="silu")
+    method.gi_max_tokens = 0
+    method.gi_max_polls = 1000
+    method.gi_mailbox = None
     return method
 
 
@@ -119,6 +125,142 @@ class TestKTBreakableGraph(CustomTestCase):
         self._apply(method, in_breakable_graph=False)
         method._run_eager_into.assert_not_called()
         method._forward_hybrid.assert_called_once()
+
+
+def _fake_tensor(device: str, dtype: torch.dtype, tokens: int, hidden: int = 8):
+    # Stands in for an XPU tensor on CPU-only runners: _use_gpu_initiated reads only these.
+    return SimpleNamespace(
+        device=torch.device(device),
+        dtype=dtype,
+        shape=(tokens, hidden),
+        numel=lambda: tokens * hidden,
+    )
+
+
+def _mask_cpu_expert_ids(topk_ids, num_gpu_experts):
+    # mask_cpu_expert_ids without torch.compile, so the test does not compile on CPU runners.
+    topk_ids[topk_ids >= num_gpu_experts] = -1
+    return topk_ids
+
+
+class _FakeMailbox:
+    """Records kt_xpu_mailbox calls; dispatch snapshots the ids it was handed."""
+
+    def __init__(self):
+        self.calls = []
+        self.dispatched_ids = None
+
+    def create(self, queue, max_tokens, hidden, top_k):
+        self.calls.append(("create", queue, max_tokens, hidden, top_k))
+        return 7
+
+    def register_layer(self, box, layer_id, fn, obj):
+        self.calls.append(("register_layer", box, layer_id, fn, obj))
+
+    def dispatch(self, queue, box, layer_id, x, ids, ids_bits, weights, n):
+        self.calls.append(("dispatch", queue, box, layer_id, ids_bits, n))
+        self.dispatched_ids = self._ids.clone()
+
+    def combine(self, queue, box, y, n, max_polls):
+        self.calls.append(("combine", queue, box, y, n, max_polls))
+
+
+class TestKTGpuInitiated(CustomTestCase):
+    def _gi_method(self, max_tokens=4, tp_rank=0):
+        method = _method(host_callbacks_capturable=False)
+        method.gi_max_tokens = max_tokens
+        method.tp_rank = tp_rank
+        method.wrapper = MagicMock()
+        return method
+
+    def _dispatch(self, x):
+        return SimpleNamespace(
+            hidden_states=x, hidden_states_scale=None, hidden_states_pre_quant=None
+        )
+
+    def test_taken_only_for_small_bf16_xpu_steps_on_rank_0(self):
+        method = self._gi_method(max_tokens=4)
+        use = lambda m, x: m._use_gpu_initiated(self._dispatch(x))  # noqa: E731
+        self.assertTrue(use(method, _fake_tensor("xpu", torch.bfloat16, 4)))
+        self.assertFalse(use(method, _fake_tensor("xpu", torch.bfloat16, 5)))
+        self.assertFalse(use(method, _fake_tensor("xpu", torch.float16, 1)))
+        self.assertFalse(use(method, _fake_tensor("cuda", torch.bfloat16, 1)))
+        self.assertFalse(
+            use(self._gi_method(max_tokens=0), _fake_tensor("xpu", torch.bfloat16, 1))
+        )
+        self.assertFalse(
+            use(self._gi_method(tp_rank=1), _fake_tensor("xpu", torch.bfloat16, 1))
+        )
+        method.wrapper = None
+        self.assertFalse(use(method, _fake_tensor("xpu", torch.bfloat16, 1)))
+
+    def test_apply_keeps_the_mailbox_step_inside_a_breakable_graph(self):
+        method = _method(host_callbacks_capturable=False)
+        method._use_gpu_initiated = lambda d: True
+        method._forward_gpu_initiated = MagicMock(
+            side_effect=lambda layer, d: torch.zeros_like(d.hidden_states)
+        )
+        method._run_eager_into = MagicMock()
+        method._forward_hybrid = MagicMock()
+        with patch.object(
+            kt_ep_wrapper, "is_in_breakable_cuda_graph", return_value=True
+        ):
+            method.apply(layer=None, dispatch_output=_dispatch_output())
+        method._forward_gpu_initiated.assert_called_once()
+        method._run_eager_into.assert_not_called()
+        method._forward_hybrid.assert_not_called()
+
+    def test_forward_hands_the_cpu_experts_unmasked_ids(self):
+        method = self._gi_method(max_tokens=4)
+        method.num_gpu_experts = 2
+        method.kt_config = SimpleNamespace(layer_idx=3)
+        method.wrapper.moe.forward_entry.return_value = (0xF00, 0xB0B)
+        gpu_ids = []
+
+        def gpu_apply(layer, d):
+            gpu_ids.append(d.topk_output.topk_ids.clone())
+            return SimpleNamespace(hidden_states=torch.ones_like(d.hidden_states))
+
+        method.gpu_method = SimpleNamespace(apply=gpu_apply)
+        box = _FakeMailbox()
+        fake_kt = SimpleNamespace(kt_xpu_mailbox=box)
+        for _ in range(2):
+            dispatch = _dispatch_output(tokens=3, hidden=8, top_k=2)
+            dispatch = dispatch._replace(
+                hidden_states=dispatch.hidden_states.bfloat16()
+            )
+            ids = torch.tensor([[0, 3], [1, 2], [3, 0]])
+            dispatch = dispatch._replace(
+                topk_output=dispatch.topk_output._replace(topk_ids=ids)
+            )
+            box._ids = ids
+            with (
+                patch.dict(sys.modules, {"kt_kernel": fake_kt}),
+                patch.object(
+                    kt_ep_wrapper, "_current_stream_handle", return_value=0x5EED
+                ),
+                patch.object(
+                    kt_ep_wrapper, "mask_cpu_expert_ids", _mask_cpu_expert_ids
+                ),
+            ):
+                out = method._forward_gpu_initiated(None, dispatch)
+            self.assertTrue(
+                torch.equal(box.dispatched_ids, torch.tensor([[0, 3], [1, 2], [3, 0]]))
+            )
+            self.assertTrue(
+                torch.equal(gpu_ids[-1], torch.tensor([[0, -1], [1, -1], [-1, 0]]))
+            )
+            self.assertEqual(out.dtype, torch.bfloat16)
+        names = [c[0] for c in box.calls]
+        self.assertEqual(
+            names,
+            ["create", "register_layer", "dispatch", "combine", "dispatch", "combine"],
+        )
+        self.assertEqual(box.calls[0], ("create", 0x5EED, 4, 8, 2))
+        self.assertEqual(box.calls[1], ("register_layer", 7, 3, 0xF00, 0xB0B))
+        self.assertEqual(box.calls[2], ("dispatch", 0x5EED, 7, 3, 64, 3))
+        self.assertEqual(box.calls[5][4:], (3, 1000))
+        self.assertEqual(box.calls[5][3], out.data_ptr())
 
 
 if __name__ == "__main__":
