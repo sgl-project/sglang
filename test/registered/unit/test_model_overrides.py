@@ -132,6 +132,7 @@ class TestV4BoundaryReduction(CustomTestCase):
             speculative_draft_model_revision=None,
             json_model_override_args="{}",
             boundary_reduction="auto",
+            _allow_legacy_dspine=False,
         )
         for fixed_rs in (False, True):
             v4_default = "rs+rsv" if fixed_rs else "rsv"
