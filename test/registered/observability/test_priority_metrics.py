@@ -1,12 +1,17 @@
 import unittest
+from types import SimpleNamespace
 from typing import Dict, List
 from unittest.mock import Mock
 
 import requests
+from prometheus_client import CollectorRegistry, Gauge
 from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.samples import Sample
 
-from sglang.srt.observability.metrics_collector import QueueCount
+from sglang.srt.observability.metrics_collector import (
+    QueueCount,
+    SchedulerMetricsCollector,
+)
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -98,6 +103,29 @@ class TestQueueCount(CustomTestCase):
         # 0 maps to "0", None maps to "UNKNOWN"
         self.assertEqual(qc.by_priority, {"LOW": 2, "HIGH": 2, "0": 1, "UNKNOWN": 1})
 
+    def test_queue_gauge_bounds_and_clears_priority_series(self):
+        registry = CollectorRegistry()
+        gauge = Gauge("queue_size", "Test queue", ["priority"], registry=registry)
+        collector = SchedulerMetricsCollector.__new__(SchedulerMetricsCollector)
+        collector.labels = {"priority": ""}
+        collector._known_priorities = set()
+        priorities = [None, *range(-40, 128)]
+        reqs = [SimpleNamespace(priority=p) for p in priorities]
+        buckets = {str(p) for p in range(31)} | {"LOW", "HIGH", "UNKNOWN"}
+
+        for batch in (reqs, []):
+            counts = QueueCount.from_reqs(batch, enable_priority_scheduling=True)
+            collector._log_gauge_queue_count(gauge, counts)
+            samples = {
+                s.labels["priority"]: s.value for s in gauge.collect()[0].samples
+            }
+            self.assertEqual(samples.pop(""), len(batch))
+            self.assertEqual(set(samples), buckets)
+            self.assertEqual(collector._known_priorities, buckets)
+            self.assertEqual(sum(samples.values()), len(batch))
+            self.assertEqual(samples["HIGH"], 97 if batch else 0)
+        self.assertEqual([r.priority for r in reqs], priorities)
+
 
 class TestPriorityMetrics(CustomTestCase):
     """Test that priority-based metrics are correctly emitted when
@@ -161,7 +189,7 @@ class TestPriorityMetrics(CustomTestCase):
         """Send requests with different priorities and verify that
         histogram metrics (TTFT, ITL, e2e latency) contain the priority label."""
 
-        for priority in [1, 5]:
+        for priority in [1, 5, 4100]:
             response = requests.post(
                 f"{DEFAULT_URL_FOR_TEST}/generate",
                 json={
@@ -195,8 +223,8 @@ class TestPriorityMetrics(CustomTestCase):
                 f"{count_name}: expected per-priority samples, "
                 f"got priority labels: {priority_values}",
             )
-            # Verify that both priority="1" and priority="5" have count > 0
-            for expected_priority in ["1", "5"]:
+            self.assertNotIn("4100", priority_values)
+            for expected_priority in ["1", "5", "HIGH"]:
                 matching = [
                     s for s in samples if s.labels.get("priority") == expected_priority
                 ]
