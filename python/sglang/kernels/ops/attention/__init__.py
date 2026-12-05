@@ -575,6 +575,10 @@ for _mod, _fn in [
         "minimax_sparse.prefill.union_tile_fp8_sm90",
         "flash_prefill_union_tile_fp8_sm90",
     ),
+    (
+        "minimax_sparse.decode.grouped_verify_fp8_sm90",
+        "grouped_verify_sparse_decode_fp8_sm90",
+    ),
 ]:
     register_kernel(
         KernelSpec(

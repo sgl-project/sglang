@@ -2,7 +2,8 @@
 
 The kernels serve one configuration, MiniMax-M3.1 at TP8 on H200 with float8_e4m3fn
 KV and index-K caches (what ``--kv-cache-dtype auto`` gives the FP8 checkpoint on
-Hopper): ``union_tile_fp8_sm90`` (prefill). ``resolve_sm90_sparse_attn`` admits a backend only when every property of
+Hopper): ``union_tile_fp8_sm90`` (prefill) and ``grouped_verify_fp8_sm90`` (DSpark
+verify). ``resolve_sm90_sparse_attn`` admits a backend only when every property of
 that configuration holds; anything else, bf16 caches included, keeps the generic
 Triton path unchanged. KV scales other than 1 fall back per call (the kernels read
 stored values as is).
@@ -15,6 +16,10 @@ from typing import Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.minimax_sparse.decode.grouped_verify_fp8_sm90 import (
+    grouped_verify_fp8_buffer_numels,
+    grouped_verify_fp8_score_cols,
+)
 from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 import (
     MAX_CONTEXT_TOKENS as FP8_MAX_CONTEXT_TOKENS,
 )
@@ -29,11 +34,15 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 imp
     union_tile_fp8_precompile,
 )
 
+NUM_DRAFT = 8
+
 
 class Sm90SparseAttnGate(msgspec.Struct, frozen=True):
     prefill: bool
+    verify: bool
     # Name of the first failed condition, "" when the path is enabled.
     prefill_reason: str
+    verify_reason: str
 
 
 def _first_failure(conditions: list[tuple[str, bool]]) -> str:
@@ -43,6 +52,7 @@ def _first_failure(conditions: list[tuple[str, bool]]) -> str:
 def resolve_sm90_sparse_attn(
     *,
     enable_prefill: bool,
+    enable_verify: bool,
     is_hip: bool,
     device_capability: Tuple[Optional[int], Optional[int]],
     model_dtype: torch.dtype,
@@ -64,6 +74,12 @@ def resolve_sm90_sparse_attn(
     all_sparse_layers_disable_value: bool,
     hisparse: bool,
     use_msa: bool,
+    msa_decode: bool,
+    dense_sparse_decode: bool,
+    indexer_cp: bool,
+    linear_verify: bool,
+    num_draft_tokens: Optional[int],
+    two_batch_overlap: bool,
 ) -> Sm90SparseAttnGate:
     common = [
         # gfx90a also reports capability (9, 0)
@@ -88,12 +104,89 @@ def resolve_sm90_sparse_attn(
         ("enabled", enable_prefill),
         ("no_msa_prefill", not use_msa),
     ]
+    verify = common + [
+        ("enabled", enable_verify),
+        ("no_msa_decode", not msa_decode),
+        ("no_dense_sparse_decode", not dense_sparse_decode),
+        ("no_indexer_cp", not indexer_cp),
+        ("linear_verify", linear_verify),
+        ("num_draft_8", num_draft_tokens == NUM_DRAFT),
+        # one scratch workspace is shared by every layer call on the stream
+        ("no_two_batch_overlap", not two_batch_overlap),
+    ]
     prefill_reason = _first_failure(prefill)
-    return Sm90SparseAttnGate(prefill=not prefill_reason, prefill_reason=prefill_reason)
+    verify_reason = _first_failure(verify)
+    return Sm90SparseAttnGate(
+        prefill=not prefill_reason,
+        verify=not verify_reason,
+        prefill_reason=prefill_reason,
+        verify_reason=verify_reason,
+    )
 
 
 def _num_sms(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+class Sm90VerifyWorkspace:
+    """Scratch of the grouped verify kernel, shared by every sparse layer.
+
+    ``reserve`` sizes it before CUDA-graph capture; captured graphs keep pointers
+    into the buffers, so a larger reservation allocates new ones and keeps the old
+    ones alive. Eager calls beyond the reservation get per-call buffers.
+    """
+
+    # grouped_verify_fp8_buffer_numels order
+    _DTYPES = (
+        torch.float32,
+        torch.int32,
+        torch.bfloat16,
+        torch.float32,
+        torch.int32,
+        torch.int32,
+        torch.int64,
+    )
+
+    def __init__(self, row_width: int, device: torch.device):
+        self._device = torch.device(device)
+        self._max_cols = grouped_verify_fp8_score_cols(row_width, row_width)
+        self._num_sms = _num_sms(self._device)
+        self._rows = 0
+        self._buffers: Optional[tuple[torch.Tensor, ...]] = None
+        self._retired: list[tuple[torch.Tensor, ...]] = []
+
+    def reserve(self, num_rows: int) -> None:
+        if num_rows <= self._rows:
+            return
+        if self._buffers is not None:
+            self._retired.append(self._buffers)
+        self._buffers = self._allocate(num_rows)
+        self._rows = num_rows
+
+    def buffers(self, num_rows: int) -> tuple[torch.Tensor, ...]:
+        if self._buffers is not None and num_rows <= self._rows:
+            return self._buffers
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"MiniMax SM90 verify workspace holds {self._rows} rows but a "
+                f"captured batch needs {num_rows}; init_cuda_graph_state must reserve it"
+            )
+        return self._allocate(num_rows)
+
+    def _numels(self, num_rows: int) -> tuple[int, ...]:
+        # the layout is not monotone in the rows (union vs item attention):
+        # cover every batch up to num_rows
+        sizes = [
+            grouped_verify_fp8_buffer_numels(r, self._max_cols, self._num_sms)
+            for r in range(NUM_DRAFT, num_rows + NUM_DRAFT, NUM_DRAFT)
+        ]
+        return tuple(max(col) for col in zip(*sizes))
+
+    def _allocate(self, num_rows: int) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            torch.empty(max(n, 1), dtype=dtype, device=self._device)
+            for n, dtype in zip(self._numels(num_rows), self._DTYPES)
+        )
 
 
 class Sm90Fp8PrefillWorkspace:
