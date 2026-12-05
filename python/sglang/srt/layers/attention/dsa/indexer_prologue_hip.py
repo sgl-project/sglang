@@ -98,15 +98,16 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
-        if self.fused_index_prep and self.index_layer is None:
-            self.index_layer = dsa_prologue_hip.index_layer(indexer)
-            self.fused_index_prep = self.index_layer is not None
         if self.fused_index_prep:
-            fused = dsa_prologue_hip.index_qk_prep(
-                self.index_layer, forward_batch, layer_id, query, gate, key
-            )
-            if fused is not None:
-                return fused
+            if self.index_layer is None:
+                self.index_layer = dsa_prologue_hip.index_layer(indexer)
+                self.fused_index_prep = self.index_layer is not None
+            if self.index_layer is not None:
+                fused = dsa_prologue_hip.index_qk_prep(
+                    self.index_layer, forward_batch, layer_id, query, gate, key
+                )
+                if fused is not None:
+                    return fused
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)
