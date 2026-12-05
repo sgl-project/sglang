@@ -31,9 +31,6 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
-from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-    parse_ib_device_config,
-)
 from sglang.srt.environ import REMOVED_ENVS, envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
@@ -812,6 +809,10 @@ def validate_ib_devices(device_str: Optional[str]) -> Optional[str]:
             "No IB devices specified for Mooncake backend, falling back to auto discovery."
         )
         return None
+
+    from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+        parse_ib_device_config,
+    )
 
     def _normalize_device_group(raw_value: str, context: str) -> str:
         if not isinstance(raw_value, str):

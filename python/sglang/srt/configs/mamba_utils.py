@@ -20,7 +20,6 @@ from typing import List, Optional
 import numpy as np
 import torch
 
-from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
@@ -203,6 +202,8 @@ class Mamba2StateShape:
         conv_kernel: int,
         conv_shard_groups: Optional[List[int]] = None,
     ) -> "Mamba2StateShape":
+        from sglang.srt.distributed.utils import divide
+
         # The q/k projections are sharded by `num_k_heads // tp` heads (the
         # ORIGINAL n_groups, before the conv head-shard extension below), so the
         # runtime `H` the packed kernels see equals divide(n_groups, tp). Only
@@ -268,6 +269,8 @@ class Mamba2StateShape:
           shared Mamba2 attention backend, memory pool, and
           ``selective_state_update`` kernel drive it unchanged.
         """
+        from sglang.srt.distributed.utils import divide
+
         assert intermediate_size % tp_world_size == 0, (
             f"Mamba-1 intermediate_size ({intermediate_size}) must be divisible "
             f"by tp_world_size ({tp_world_size})"
@@ -331,6 +334,8 @@ class KimiLinearStateShape:
         conv_kernel_size: int = 4,
         num_spec: int = 0,
     ) -> "KimiLinearStateShape":
+        from sglang.srt.distributed.utils import divide
+
         if num_k_heads is None:
             num_k_heads = num_heads
         if head_k_dim is None:

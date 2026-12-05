@@ -98,7 +98,7 @@ class TestSplitBackendsReachTheDecisions(CustomTestCase):
         # This is why a base-only read is not merely imprecise: the unset field
         # reads as "supported".
         with mock.patch(
-            "sglang.srt.utils.triton_utils.current_platform",
+            "sglang.srt.platforms.current_platform",
             SimpleNamespace(capabilities=PlatformCapabilities(supports_triton=True)),
         ):
             self.assertTrue(support_triton(None))
