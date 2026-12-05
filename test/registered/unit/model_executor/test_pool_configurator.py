@@ -500,6 +500,34 @@ class TestHybridSWAConfigurator(CustomTestCase):
             int(config.full_max_total_num_tokens * 0.5),
         )
 
+    def test_explicit_swa_ratio_overrides_request_cap(self):
+        available = 1_000_000
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            swa_full_tokens_ratio=0.5,
+            disable_radix_cache=True,
+            chunked_prefill_size=16,
+            sliding_window_size=8,
+            max_running_requests=2,
+        )
+        _publish_config(self, _swa_full_tokens_ratio_explicitly_set=True)
+
+        with mock_cpu_env():
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            config = cfg.calculate_pool_sizes(available, page_size=1)
+
+        self.assertEqual(
+            config.swa_max_total_num_tokens, config.full_max_total_num_tokens // 2
+        )
+        self.assertLessEqual(_actual_memory_used(mr, config), available)
+
     def test_swa_request_cap_accounts_for_spec_topk_page_rounding(self):
         available = 1_000_000
         mr = _make_model_runner(
