@@ -1,6 +1,6 @@
 """CPU unit tests for AMD fp8 weight-scale handling (no GPU required).
 
-Two independent regression surfaces, guarded cheaply without a nightly run:
+Independent regression surfaces, guarded cheaply without a nightly run:
 
 - ``_is_block_scale_fp8``: distinguishes block-scale fp8 (weight_scale [N, K/128],
   compatible with fused gfx95 group-quant kernels) from per-channel fp8
@@ -8,6 +8,9 @@ Two independent regression surfaces, guarded cheaply without a nightly run:
 - ``Fp8LinearMethod.process_weights_after_loading`` on the e4m3fnuz aiter
   per-token path: a static activation input_scale must be doubled alongside
   weight_scale (see TestFnuzAiterPerTokenInputScale).
+- LoRA on the gfx95 fused fp8 paths: an adapter on ``kv_b_proj`` or
+  ``fused_qkv_a_proj_with_mqa`` keeps bf16 activations (see
+  TestKvBLoraKeepsVOutputBf16 and TestQkvALoraTakesBf16Input).
 """
 
 import unittest
@@ -17,16 +20,26 @@ from unittest import mock
 import torch
 
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=15, suite="base-a-test-1-gpu-small-amd")
+register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
-def _make_proj(weight_dtype, weight_scale_shape=None):
+def _make_proj(
+    weight_dtype,
+    weight_scale_shape=None,
+    scale_name="weight_scale",
+    weight_block_size=None,
+):
     """Create a fake projection module with the given weight/scale configuration."""
     proj = SimpleNamespace()
     proj.weight = torch.empty(64, 512, dtype=weight_dtype)
     if weight_scale_shape is not None:
-        proj.weight_scale = torch.empty(*weight_scale_shape, dtype=torch.float32)
+        scale = torch.empty(*weight_scale_shape, dtype=torch.float32)
+        setattr(proj, scale_name, scale)
+    if weight_block_size is not None:
+        proj.quant_method = SimpleNamespace(weight_block_size=weight_block_size)
     return proj
 
 
@@ -98,6 +111,78 @@ class TestIsBlockScaleFp8(unittest.TestCase):
         """No weight attribute — should return False gracefully."""
         proj = SimpleNamespace()
         self.assertFalse(self.fn(proj))
+
+    def test_per_channel_fp8_weight_scale_inv_returns_false(self):
+        """Per-channel under the _inv name: weight_scale_inv [N, 1]: False."""
+        proj = _make_proj(
+            torch.float8_e4m3fn,
+            weight_scale_shape=(64, 1),
+            scale_name="weight_scale_inv",
+        )
+        self.assertFalse(self.fn(proj))
+
+    def test_non_fp8_weight_with_weight_scale_inv_returns_false(self):
+        """bf16 weight is not fp8 regardless of the scale name: False."""
+        proj = _make_proj(
+            torch.bfloat16,
+            weight_scale_shape=(64, 4),
+            scale_name="weight_scale_inv",
+        )
+        self.assertFalse(self.fn(proj))
+
+    def test_non_128_block_k_returns_false(self):
+        """A weight_scale block_k other than the fused group size is rejected
+        (K/64 here); only Fp8LinearMethod's weight_scale_inv has a block size."""
+        proj = _make_proj(torch.float8_e4m3fn, weight_scale_shape=(64, 8))
+        self.assertFalse(self.fn(proj))
+
+
+class TestDetectGfx95QuantFormat(CustomTestCase):
+    """`_detect_gfx95_quant_format` must find the scale under either name.
+
+    It runs its own "has a scale been materialized yet?" probe before consulting
+    `_is_block_scale_fp8`, so checking only `weight_scale` reported
+    "fp8_pending" forever on a native DeepSeek/GLM fp8 checkpoint and left the
+    layer permanently on the bf16 path.
+    """
+
+    def setUp(self):
+        import sglang.srt.models.deepseek_v2 as dsv2
+
+        self.dsv2 = dsv2
+        if not dsv2._is_gfx95_supported:
+            self.skipTest("requires gfx95x")
+        self.fn = dsv2.DeepseekV2DecoderLayer._detect_gfx95_quant_format
+
+    def _fake_layer(self, proj):
+        return SimpleNamespace(
+            self_attn=SimpleNamespace(fused_qkv_a_proj_with_mqa=proj)
+        )
+
+    def test_native_block_fp8_weight_scale_inv_detected_as_fp8(self):
+        proj = _make_proj(
+            torch.float8_e4m3fn,
+            weight_scale_shape=(64, 4),
+            scale_name="weight_scale_inv",
+            weight_block_size=[128, 128],
+        )
+        self.assertEqual(self.fn(self._fake_layer(proj)), "fp8")
+
+    def test_per_channel_weight_scale_inv_detected_as_bf16(self):
+        proj = _make_proj(
+            torch.float8_e4m3fn,
+            weight_scale_shape=(64, 1),
+            scale_name="weight_scale_inv",
+        )
+        self.assertEqual(self.fn(self._fake_layer(proj)), "")
+
+    def test_no_scale_yet_is_pending(self):
+        proj = _make_proj(torch.float8_e4m3fn)
+        self.assertEqual(self.fn(self._fake_layer(proj)), "fp8_pending")
+
+    def test_mxfp4_uint8_weight_detected_as_mxfp4(self):
+        proj = _make_proj(torch.uint8, weight_scale_shape=(64, 4))
+        self.assertEqual(self.fn(self._fake_layer(proj)), "mxfp4")
 
 
 def _process_with_fnuz_aiter_per_token(activation_scheme, input_scale_value):
@@ -173,6 +258,105 @@ class TestFnuzAiterPerTokenInputScale(unittest.TestCase):
             activation_scheme="dynamic", input_scale_value=None
         )
         self.assertIsNone(layer.input_scale)
+
+
+def _absorb_v(*, kv_b_lora, bmm_into_buffer):
+    """``rocm_absorb_v_bmm`` with a block-FP8 ``o_proj`` on the gfx95 fused path,
+    the fused quant modelled on CPU; returns (output, bf16 reference)."""
+    from sglang.srt.models.deepseek_common.attention_forward_methods import (
+        forward_mla_rocm,
+    )
+
+    torch.manual_seed(0)
+    rows, heads, rank, v_dim = 3, 4, 8, 128
+    attn_output = torch.randn(rows, heads, rank, dtype=torch.bfloat16)
+    attn = SimpleNamespace(
+        num_local_heads=heads,
+        w_kc=torch.empty(heads, 1, rank, dtype=torch.bfloat16),
+        w_vc=torch.randn(heads, rank, v_dim, dtype=torch.bfloat16),
+        w_scale=1.0,
+        o_proj=_make_proj(
+            torch.float8_e4m3fn,
+            weight_scale_shape=(64, 4),
+            scale_name="weight_scale_inv",
+            weight_block_size=[128, 128],
+        ),
+        kv_b_proj=SimpleNamespace(set_lora=kv_b_lora),
+    )
+
+    def fused_quant(x, group_size, dtype_quant, transpose_scale):
+        flat = x.flatten(1, 2)
+        return flat, torch.ones(flat.shape[0], flat.shape[1] // group_size)
+
+    with (
+        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True),
+        mock.patch.object(forward_mla_rocm, "_use_aiter_bpreshuffle_gfx95", False),
+        mock.patch.object(
+            forward_mla_rocm, "fused_flatten_fp8_group_quant", fused_quant, create=True
+        ),
+        mock.patch.object(
+            forward_mla_rocm, "emit_transposed_bpreshuffle_scale", return_value=False
+        ),
+        mock.patch.object(
+            forward_mla_rocm,
+            "is_in_tc_piecewise_cuda_graph",
+            return_value=not bmm_into_buffer,
+        ),
+        mock.patch.object(
+            forward_mla_rocm,
+            "get_exec",
+            return_value=SimpleNamespace(
+                kernel=SimpleNamespace(enable_amd_monokernel=False)
+            ),
+        ),
+    ):
+        got = forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+    want = torch.bmm(attn_output.transpose(0, 1), attn.w_vc).transpose(0, 1)
+    return got, want.flatten(1, 2)
+
+
+class TestKvBLoraKeepsVOutputBf16(CustomTestCase):
+    """The kv_b_proj LoRA correction adds into the absorbed V output with
+    ``.view()``; a fused (fp8, scale) tuple there raises AttributeError, so with
+    an adapter the output stays bf16 and o_proj quantizes it afterwards."""
+
+    def test_v_output_with_and_without_adapter(self):
+        for bmm_into_buffer in (True, False):
+            for kv_b_lora in (False, True):
+                with self.subTest(bmm_into_buffer=bmm_into_buffer, kv_b_lora=kv_b_lora):
+                    got, want = _absorb_v(
+                        kv_b_lora=kv_b_lora, bmm_into_buffer=bmm_into_buffer
+                    )
+                    self.assertEqual(isinstance(got, tuple), not kv_b_lora)
+                    torch.testing.assert_close(got[0] if not kv_b_lora else got, want)
+
+
+class TestQkvALoraTakesBf16Input(CustomTestCase):
+    """The QKV-A LoRA kernels assert on tensor methods of their input
+    (``x.is_contiguous()``), so the norm in front of a LoRA-wrapped
+    fused_qkv_a_proj_with_mqa must emit bf16, not a (quantized, scale) tuple. The
+    format is detected in __init__, before LoRA wraps the projection."""
+
+    def test_wrapped_projection_resolves_to_bf16(self):
+        from sglang.srt.lora.layers import ReplicatedLinearWithLoRA
+        from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+        for fmt in ("fp8", "mxfp4"):
+            for adapter_loaded in (False, True):
+                wrapper = ReplicatedLinearWithLoRA.__new__(ReplicatedLinearWithLoRA)
+                torch.nn.Module.__init__(wrapper)
+                wrapper.set_lora = False
+                if adapter_loaded:
+                    wrapper.set_lora_info(torch.zeros(1, 4, 8), torch.zeros(1, 8, 4))
+                layer = SimpleNamespace(
+                    _gfx95_quant_format=fmt,
+                    self_attn=SimpleNamespace(fused_qkv_a_proj_with_mqa=wrapper),
+                )
+                with self.subTest(fmt=fmt, adapter_loaded=adapter_loaded):
+                    self.assertEqual(
+                        DeepseekV2DecoderLayer._resolve_gfx95_quant_format(layer),
+                        "" if adapter_loaded else fmt,
+                    )
 
 
 if __name__ == "__main__":
