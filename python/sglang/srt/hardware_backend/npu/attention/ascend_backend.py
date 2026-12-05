@@ -26,10 +26,16 @@ from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend impor
     AscendTorchNativeAttnBackend,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
+    build_dcp_kv_lens_and_block_tables,
     build_mla_dcp_mtp_mask,
 )
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
+)
+from sglang.srt.hardware_backend.npu.attention.gqa_dcp import (
+    GQADCPMetadata,
+    forward_gqa_dcp,
+    prepare_gqa_dcp_metadata,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
@@ -61,7 +67,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
-from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
+from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -153,6 +159,7 @@ class ForwardMetadata:
     dcp_seq_lens: Optional[torch.Tensor] = None
     dcp_block_tables: Optional[torch.Tensor] = None
     dcp_origin_out_cache_loc: Optional[torch.Tensor] = None
+    gqa_dcp: Optional[GQADCPMetadata] = None
     # DCP target-verify inputs, expanded to one row per speculative query.
     dcp_spec_seq_lens_cpu_int: Optional[torch.Tensor] = None
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
@@ -404,6 +411,7 @@ class AscendAttnBackend(AttentionBackend):
         dense_mla = self.use_mla and not self.use_dsa
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
+        self.gqa_dcp_target = not self.use_mla and self.dcp_size > 1
         self.use_decode_indexer_request_shard = parallel.attn_tp_size > 1
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
@@ -478,6 +486,14 @@ class AscendAttnBackend(AttentionBackend):
                 self.sparse_kv_manager,
             )
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        if self.gqa_dcp_target and (
+            not self.use_fia
+            or self.model_dtype != torch.bfloat16
+            or self.kv_cache_dtype != torch.bfloat16
+        ):
+            raise ValueError(
+                "Ascend GQA DCP requires ASCEND_USE_FIA=1 and BF16 model and KV."
+            )
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -608,33 +624,17 @@ class AscendAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
         is_spec: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build rank-local paged KV metadata for NPU DSA DCP."""
+        """Build rank-local paged KV metadata for Ascend DCP."""
         parallel = get_parallel()
-        if is_spec:
-            local_kv_lens = get_dcp_chain_spec_lens(
-                kv_lens_cpu,
-                self.speculative_num_draft_tokens,
-                parallel.attn_dcp_size,
-                parallel.attn_dcp_rank,
-                interleave_size=self.page_size,
-            )
-        else:
-            local_kv_lens = get_dcp_lens(
-                kv_lens_cpu,
-                parallel.attn_dcp_size,
-                parallel.attn_dcp_rank,
-                interleave_size=self.page_size,
-            ).int()
-        page_stride = self.page_size * parallel.attn_dcp_size
-        max_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
-        block_tables = (
-            self.req_to_token[req_pool_indices, :max_len:page_stride] // page_stride
-        ).to(torch.int32)
-        if is_spec:
-            block_tables = block_tables.repeat_interleave(
-                self.speculative_num_draft_tokens, dim=0
-            )
-        return local_kv_lens, block_tables
+        return build_dcp_kv_lens_and_block_tables(
+            kv_lens_cpu,
+            req_pool_indices,
+            self.req_to_token,
+            page_size=self.page_size,
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
+            num_draft_tokens=self.speculative_num_draft_tokens if is_spec else None,
+        )
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
@@ -677,6 +677,13 @@ class AscendAttnBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         self.forward_metadata = self._create_forward_metadata()
+        if self.gqa_dcp_target:
+            self.graph_mode = False
+            if not forward_batch.forward_mode.is_idle():
+                self.forward_metadata.gqa_dcp = prepare_gqa_dcp_metadata(
+                    self, forward_batch
+                )
+            return
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
@@ -1063,6 +1070,11 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if self.gqa_dcp_target:
+            raise ValueError(
+                "Ascend GQA DCP requires eager execution. Set both "
+                "--cuda-graph-backend-prefill and --cuda-graph-backend-decode to disabled."
+            )
         total_context_len = self.max_kv_len + self.page_size - 1
         if self.speculative_num_draft_tokens is not None:
             total_context_len += self.speculative_num_draft_tokens
@@ -2429,6 +2441,8 @@ class AscendAttnBackend(AttentionBackend):
         q_descale: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if self.gqa_dcp_target:
+            return forward_gqa_dcp(self, q, k, v, layer, forward_batch, save_kv_cache)
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.
@@ -4344,6 +4358,10 @@ class AscendAttnBackend(AttentionBackend):
         slopes: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if self.gqa_dcp_target:
+            if forward_batch.forward_mode.is_idle():
+                return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
+            return forward_gqa_dcp(self, q, k, v, layer, forward_batch, save_kv_cache)
         return_softmax_lse = kwargs.pop("return_softmax_lse", False)
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
