@@ -74,11 +74,14 @@ Each row links to the **tutorial** (deployment steps) and **best practices** (be
 | DeepSeek-R1 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_r1) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1) | MoE, MLA, PD, speculative |
 | DeepSeek-V3.2 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2) | MoE, MLA, DeepEP |
 | DeepSeek-V4-Flash | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash) | MoE, MLA |
+| DeepSeek-V4.1-Flash | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash) | — | MoE, MLA |
+| DeepSeek-V4-Pro | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro) | MoE, MLA |
 | GLM-5.1 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1) | MoE, large scale |
 | GLM-5.2 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2) | MoE |
-| GLM-5.3 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3) | — | MoE |
+| GLM-5.3 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_3) | MoE |
 | GLM-5.3-Flash | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash) | — | MoE |
 | Kimi-K2.6 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k2_6) | MoE, multimodal |
+| Kimi-K3 | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k3) | MoE |
 | MiniMax-M2.5 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5) | MoE |
 | MiMo-V2-Flash | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_flash) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_flash) | MoE |
 | MiMo-V2.5-Pro | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro) | MoE |
@@ -87,6 +90,8 @@ Each row links to the **tutorial** (deployment steps) and **best practices** (be
 | Qwen3-32B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b) | dense |
 | Qwen3-30B-A3B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b) | MoE |
 | Qwen3-235B-A22B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b) | MoE, large scale |
+| Qwen3.5-35B-A3B | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) | MoE |
+| Qwen3.5-122B | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b) | dense |
 | Qwen3.5-397B-A17B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b) | MoE |
 | Qwen3.6-27B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b) | dense |
 | Qwen3.6-35B-A3B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b) | MoE |
@@ -117,8 +122,14 @@ Each row links to the **tutorial** (deployment steps) and **best practices** (be
 ### Minimal serve skeleton (replace flags from Best Practices)
 
 ```bash Command
+# ============================================================
 # Skeleton only — copy Optimal Configuration from Best Practices.
-# Placeholders must come from the model page for your image.
+# Before running, replace the following placeholders:
+#   <nic>: network interface name for HCCL/GLOO
+#   <dies-or-cards-per-page>: TP size from the model Best Practices page
+#   <bf16-or-modelslim>: quantization value from that same page
+#   <short-list-from-page>: --cuda-graph-bs-decode list from that page
+# ============================================================
 export HCCL_SOCKET_IFNAME=<nic>
 export GLOO_SOCKET_IFNAME=<nic>
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
