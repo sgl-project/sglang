@@ -37,6 +37,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocation import assign_req_to_token_pool_func
+from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.memory_pool import (
@@ -1131,17 +1132,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         return max(1, bs)
 
     def _running_batch_limit(self, bs: int) -> int:
-        """Largest verify batch the scheduler can form: its running limit (per
-        DP worker already), or under pipeline parallelism the micro-batch cap,
-        which the scheduler defaults to the running limit split over the stages."""
-        running = int(self.model_runner.max_running_requests or bs)
+        """Largest verify batch the scheduler can form: within its running limit
+        (per DP worker already), its admission cap, and what the KV pool holds."""
+        runner = self.model_runner
+        running = int(runner.max_running_requests or bs)
+        # Admission stops at the micro-batch (Scheduler.get_num_allocatable_reqs),
+        # which defaults to the running limit split over the PP stages.
         parallel = get_parallel()
-        if parallel.pp_size > 1:
-            running = min(
-                running,
-                parallel.pp_max_micro_batch_size or max(running // parallel.pp_size, 1),
-            )
-        return running
+        running = min(
+            running,
+            parallel.pp_max_micro_batch_size or max(running // parallel.pp_size, 1),
+        )
+        # Each request of a verify round holds its decode reserve in the KV pool
+        # (the scheduler retracts the rest first). Known once the pool is sized.
+        pool = getattr(runner, "token_to_kv_pool", None)
+        kv_tokens = getattr(runner, "max_total_num_tokens", None)
+        if kv_tokens and not getattr(pool, "post_capture_active", False):
+            running = min(running, kv_tokens // get_alloc_reserve_per_decode())
+        return max(1, running)
 
     def _measure_sampling_peak(
         self,
@@ -1261,13 +1269,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         vocab_size: int,
         shared_output,
         free_before: Tuple[int, int],
-        warm: bool,
+        warm_only: bool = False,
     ) -> Tuple[int, int]:
         """Rehearse one verify round's non-greedy sampling at batch `bs`, on the
         shared logits buffer or, with none, on a matrix of its own as serving
         would make. Returns the peak bytes of the sampling temporaries and the
-        bytes of the logits matrix the round had to allocate. `warm` runs one
-        unborrowed pass first (the first round's: later ones reuse what it left)."""
+        bytes of the logits matrix the round had to allocate. `warm_only` runs
+        the pass unborrowed and measures nothing."""
 
         def oom() -> torch.OutOfMemoryError:
             return self._sampling_rehearsal_oom(
@@ -1312,15 +1320,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             _get_or_create_chain_verify_buffers(
                 bs=bs, draft_token_num=block_size, device=target_logits.device
             )
-            # One unborrowed pass, so any workspace a kernel caches for the process
-            # lifetime lands outside graph storage and off the measured peak.
-            if warm:
+            if warm_only:
                 with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
                     self._measure_sampling_peak(
                         candidates=candidates,
                         target_logits=target_logits,
                         sampling_info=sampling_info,
                     )
+                return 0, 0
         except torch.OutOfMemoryError as e:
             raise oom() from e
 
@@ -1396,6 +1403,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             if eager_bs:
                 rounds.append((eager_bs, None))
 
+        # One unborrowed pass first, so any workspace a kernel caches for the
+        # process lifetime lands outside graph storage and off the measured
+        # peaks. At the graph batch: a larger eager round's temporaries are the
+        # graph pool's to lend in serving, so that round is only measured, with
+        # the configured borrowing.
+        self._rehearse_verify_sampling(
+            bs=bs,
+            block_size=block_size,
+            vocab_size=vocab_size,
+            shared_output=shared_output,
+            free_before=free_before,
+            warm_only=True,
+        )
         measured = [
             self._rehearse_verify_sampling(
                 bs=round_bs,
@@ -1403,9 +1423,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 vocab_size=vocab_size,
                 shared_output=round_output,
                 free_before=free_before,
-                warm=index == 0,
             )
-            for index, (round_bs, round_output) in enumerate(rounds)
+            for round_bs, round_output in rounds
         ]
         peak_bytes = max(peak for peak, _ in measured)
         result = SamplingPrewarmResult(
