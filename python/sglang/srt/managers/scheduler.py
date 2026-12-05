@@ -3663,7 +3663,11 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-            SessionController.adjust_mm_offsets(recv_req, req, image_inputs)
+            prefix_len = (
+                len(req.origin_input_ids) - len(recv_req.input_ids)
+                if recv_req.session_params is not None
+                else 0
+            )
 
             # The following steps are already fast, execute locally on each rank.
             # Expand a single image token into multiple dummy tokens for receiving image embeddings.
@@ -3673,8 +3677,13 @@ class Scheduler(
                 and self.pad_input_ids_func
             ):
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
-                    req.origin_input_ids, image_inputs, self.pad_input_ids_func
+                    req.origin_input_ids,
+                    image_inputs,
+                    self.pad_input_ids_func,
+                    prefix_len=prefix_len,
                 )
+            if prefix_len:
+                SessionController.adjust_mm_offsets(prefix_len, image_inputs)
             req.extend_image_inputs(
                 image_inputs,
                 cache_page_size=(
