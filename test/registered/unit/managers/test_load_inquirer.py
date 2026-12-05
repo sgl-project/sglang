@@ -11,6 +11,7 @@ from sglang.srt.managers.scheduler_components.load_inquirer import (
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.observability.metrics_collector import SchedulerStats
@@ -227,6 +228,87 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 )
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
+
+    def test_num_resident_tokens_sums_running_waiting_and_chunked_requests(self):
+        inquirer = replace(
+            self.make_inquirer(),
+            pool_stats_observer=SimpleNamespace(
+                get_pool_stats=lambda: SimpleNamespace(
+                    get_kv_token_stats=lambda: (200, 0.2)
+                )
+            ),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            get_running_batch=lambda: SimpleNamespace(
+                reqs=[FakeReq(seqlen=4096), FakeReq(seqlen=8192)]
+            ),
+            get_stats=SchedulerStats,
+            get_request_lists=lambda: {},
+            get_total_prefill_uncached_tokens=lambda: 0,
+            get_total_prefill_busy_us=lambda: 0,
+            get_decode_moment_totals=lambda: (0,),
+        )
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with (
+            patch(
+                f"{module}.get_lora", return_value=SimpleNamespace(enable_lora=False)
+            ),
+            patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
+        ):
+            loads = inquirer.get_loads()
+
+        # running (4096 + 8192) + waiting (100) + chunked (50)
+        self.assertEqual(loads.num_resident_tokens, 12438)
+        self.assertEqual(loads.to_dict({"core"})["num_resident_tokens"], 12438)
+
+    def test_decode_loads_num_resident_tokens_includes_pd_queues(self):
+        loads = self.decode_loads()
+        # waiting (100) + prealloc (30 + 70) + chunked (50)
+        self.assertEqual(loads.num_resident_tokens, 250)
+
+    def test_prefill_loads_num_resident_tokens_includes_room_waiters_and_sending(self):
+        bootstrap = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        move([FakeReq(seqlen=1000)], bootstrap)
+        room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS, req_of=lambda item: item[0]
+        )
+        move([(FakeReq(seqlen=2000),)], room_waiters)
+        sending = IndexedReqList(ListKind.PD_SENDING)
+        move([FakeReq(seqlen=4000)], sending)
+
+        inquirer = replace(
+            self.make_inquirer(disaggregation_mode=DisaggregationMode.PREFILL),
+            pool_stats_observer=SimpleNamespace(
+                get_pool_stats=lambda: SimpleNamespace(
+                    get_kv_token_stats=lambda: (4000, 0.4)
+                )
+            ),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            get_running_batch=lambda: SimpleNamespace(reqs=[FakeReq(seqlen=500)]),
+            get_stats=SchedulerStats,
+            get_request_lists=lambda: {
+                ListKind.WAITING: [],
+                ListKind.PD_BOOTSTRAP: bootstrap,
+                ListKind.PD_ROOM_WAITERS: room_waiters,
+                ListKind.PD_SENDING: sending,
+            },
+            get_total_prefill_uncached_tokens=lambda: 0,
+            get_total_prefill_busy_us=lambda: 0,
+            get_decode_moment_totals=lambda: (0,),
+        )
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with (
+            patch(
+                f"{module}.get_lora", return_value=SimpleNamespace(enable_lora=False)
+            ),
+            patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
+        ):
+            loads = inquirer.get_loads()
+
+        # running (500) + waiting (100) + bootstrap (1000) + room_waiters (2000)
+        # + sending (4000) + chunked (50)
+        self.assertEqual(loads.num_resident_tokens, 7650)
+        # PD_ROOM_WAITERS and PD_SENDING do not inflate num_waiting_reqs.
+        self.assertEqual(loads.num_waiting_reqs, 2)
 
 
 if __name__ == "__main__":

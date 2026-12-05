@@ -221,6 +221,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # outside disaggregated decode).
     num_active_tokens: int = 0
     num_prealloc_ready_tokens: int = 0
+    # Context tokens (prompt plus committed output) summed over every request
+    # the rank holds (running, waiting, PD queues, and chunked prefill).
+    num_resident_tokens: int = 0
     max_total_num_tokens: int = 0
     max_running_requests: int = 0
     token_usage: float = 0.0
