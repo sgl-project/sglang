@@ -385,9 +385,11 @@ class Qwen3VLTextModel(Qwen3LLMModel):
 
         Layerwise offload keeps an unsharded table in host memory and gathers
         there; a sharded one stays on the device, since its all-reduce needs a
-        device tensor.
+        device tensor. A quantized table keeps the checkpoint's layout.
         """
         table = self.embed_tokens
+        if not isinstance(table, SrtVocabParallelEmbedding):
+            return
         self.embed_tokens = SrtVocabParallelEmbedding(
             table.org_vocab_size,
             table.embedding_dim,

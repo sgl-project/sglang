@@ -275,6 +275,7 @@ def test_quantized_embedding_keeps_the_checkpoint_format():
             quant_config=_PerProjection(embedding=True),
             prefix="model.language_model",
         )
+    model.keep_whole_embedding()
     assert isinstance(model.embed_tokens, VocabParallelEmbedding)
     assert tuple(model.embed_tokens.weight.shape) == (512, 128)
 
