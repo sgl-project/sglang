@@ -20,24 +20,35 @@ const createEngine = new Function("config", `
   return { speculative, helpers };
 `);
 
-const { config } = await import(
-  "data:text/javascript," + encodeURIComponent(readSnippet("configs/Qwen/qwen4.jsx"))
-);
-
-test("Selecting DFlash2 on the verified DGX Spark FP8 DFlash2 recipe is a no-op", () => {
-  const sel = { hw: "dgx-spark", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" };
+const assertInheritedPreset = async (path, sel, preset, requiredFlag) => {
+  const { config } = await import("data:text/javascript," + encodeURIComponent(readSnippet(path)));
   const cell = config.cells.find(({ match }) =>
     Object.entries(sel).every(([key, value]) => match[key] === value));
-  assert.ok(cell?.verified, "Expected the verified DGX Spark FP8 DFlash2 recipe");
+  assert.ok(cell?.verified, "Expected a verified recipe for this selection");
+  if (requiredFlag) assert.ok(cell.flags.includes(requiredFlag));
 
   const { speculative, helpers } = createEngine(config);
   const fc = config.playgroundFeatures.speculative;
   const derived = speculative.deriveFromBase(cell, fc, helpers);
-  assert.equal(derived, "dflash2");
+  assert.equal(derived, preset);
 
   const expected = { flags: [...cell.flags], env: [...cell.env] };
   const result = speculative.apply({
-    flags: cell.flags, env: cell.env, value: "dflash2", fc, sel, h: helpers, derived,
+    flags: cell.flags, env: cell.env, value: preset, fc, sel, h: helpers, derived,
   });
   assert.deepEqual(result, expected);
+};
+
+test("Reselecting Qwen4 DFlash2 on DGX Spark FP8 is a no-op", () => {
+  const sel = { hw: "dgx-spark", variant: "35b-a3b", quant: "fp8", strategy: "dflash2" };
+  return assertInheritedPreset("configs/Qwen/qwen4.jsx", sel, "dflash2");
+});
+
+test("Reselecting DeepSeek DSpark on DGX Spark preserves the draft MoE backend", () => {
+  const sel = {
+    hw: "dgx-spark", variant: "flash-official", quant: "nvfp4", strategy: "balanced", nodes: "multi-2",
+  };
+  return assertInheritedPreset(
+    "configs/deepseek-ai/deepseek-v4.jsx", sel, "dspark", "--speculative-moe-runner-backend b12x",
+  );
 });
