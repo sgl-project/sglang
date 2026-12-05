@@ -330,6 +330,13 @@ class Engine(EngineScoreMixin, EngineBase):
                 "Unset SGLANG_RUST_SERVER to use sgl.Engine."
             )
 
+        if getattr(server_args, "encoder_only", False):
+            raise ValueError(
+                "encoder_only=True is not supported with the offline Engine "
+                "API; launch the dedicated encoder disaggregation server "
+                "instead (`python -m sglang.launch_server --encoder-only`)."
+            )
+
         # Pre-initialize tokenizer_manager so the atexit handler in
         # shutdown() won't hit AttributeError.
         self.tokenizer_manager = None
