@@ -1,6 +1,9 @@
 import unittest
+from argparse import Namespace
 from dataclasses import dataclass, field
+from unittest.mock import patch
 
+from sglang.benchmark import steady_state_serving
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     find_steady_state_window,
@@ -99,6 +102,14 @@ class TestSteadyStateMetrics(unittest.TestCase):
 
         self.assertEqual((window.start, window.end), (3.0, 7.0))
         self.assertEqual(window.concurrency_threshold, 2)
+
+    def test_rust_client_is_rejected_before_starting_the_benchmark(self):
+        with patch.object(steady_state_serving.serving, "run_benchmark") as run:
+            with self.assertRaisesRegex(ValueError, "--rust-client"):
+                steady_state_serving.run_steady_state_benchmark(
+                    Namespace(rust_client=True), concurrency_ratio=0.8
+                )
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
