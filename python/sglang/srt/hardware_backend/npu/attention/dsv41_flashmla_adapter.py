@@ -239,6 +239,7 @@ def dsv41_flashmla_mega_decode(
     sinks: Optional[torch.Tensor],
     softmax_scale: float,
     live_rows: Optional[torch.Tensor],
+    gate_masks_dead_rows: bool = False,
     head_dim_v: int = 512,
     n_wv_group: int = 8,
     enable_q_norm: bool = False,
@@ -284,16 +285,17 @@ def dsv41_flashmla_mega_decode(
             None if extra_topk_length is None else extra_topk_length.reshape(-1)
         ),
     )
-    dead = topk_length.reshape(-1) == 0
-    if extra_topk_length is not None:
-        dead = dead & (extra_topk_length.reshape(-1) == 0)
-    if live_rows is not None:
-        dead = dead | ~live_rows.reshape(-1)
-    # Device-only mask kept unconditional: no host sync under graph capture.
-    # The fused kernel already zeroes out_fp8 for empty rows, but the scale
-    # factor must be zeroed too or the projection reads a stale scale.
-    # aclnn masked_fill has no fp8 kernel, so zero the fp8 payload through an
-    # int8 view of the same storage (bit pattern 0 is +0.0 either way).
-    out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
-    out_sf.masked_fill_(dead[:, None, None], 0)
+    if not gate_masks_dead_rows:
+        dead = topk_length.reshape(-1) == 0
+        if extra_topk_length is not None:
+            dead = dead & (extra_topk_length.reshape(-1) == 0)
+        if live_rows is not None:
+            dead = dead | ~live_rows.reshape(-1)
+        # Device-only mask: no host sync under graph capture. The fused kernel
+        # already zeroes out_fp8 for empty rows, but the scale factor must be
+        # zeroed too or the projection reads a stale scale. aclnn masked_fill
+        # has no fp8 kernel, so zero the fp8 payload through an int8 view of
+        # the same storage (bit pattern 0 is +0.0 either way).
+        out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
+        out_sf.masked_fill_(dead[:, None, None], 0)
     return out_fp8, out_sf
