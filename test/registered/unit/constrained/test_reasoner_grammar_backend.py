@@ -29,6 +29,14 @@ from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
 from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
+from sglang.srt.parser.answer_frame import (
+    HARMONY_CHANNEL,
+    HARMONY_END,
+    HARMONY_MESSAGE,
+    HARMONY_RETURN,
+    HARMONY_START,
+    GptOssAnswerFrame,
+)
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_MODEL_END_SAMPLING,
@@ -38,7 +46,7 @@ from sglang.srt.parser.inkling_tokenizer import (
     INKLING_SPECIAL_TOKEN_IDS,
     MESSAGE_MODEL,
 )
-from sglang.srt.parser.reasoning_parser import InklingDetector
+from sglang.srt.parser.reasoning_parser import GptOssDetector, InklingDetector
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
 from sglang.srt.parser.reasoning_parser import Qwen3Detector
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
@@ -632,6 +640,101 @@ class TestReasonerGrammarBackend(CustomTestCase):
             tokenizer.encode("yes")
             + [ids[END_MESSAGE], ids[CONTENT_MODEL_END_SAMPLING]],
             backend.vocab_size,
+        )
+        self.assertTrue(grammar.is_terminated())
+
+    def _make_gpt_oss_xgrammar_backend(self):
+        # ASCII plus the harmony control IDs keeps these checks independent of model files.
+        frame = GptOssAnswerFrame()
+        vocab = [""] * (max(frame.framing_token_ids()) + 1)
+        for token_id in range(128):
+            vocab[token_id] = chr(token_id)
+        names = {
+            HARMONY_RETURN: "<|return|>",
+            HARMONY_CHANNEL: "<|channel|>",
+            HARMONY_START: "<|start|>",
+            HARMONY_END: "<|end|>",
+            HARMONY_MESSAGE: "<|message|>",
+        }
+        for token_id, name in names.items():
+            vocab[token_id] = name
+        info = TokenizerInfo(vocab, stop_token_ids=[HARMONY_RETURN])
+        by_name = {name: token_id for token_id, name in names.items()}
+        tokenizer = SimpleNamespace(
+            encode=lambda text, add_special_tokens=False: (
+                [by_name[text]] if text in by_name else list(text.encode())
+            ),
+            init_xgrammar=lambda: (info, None),
+        )
+        return XGrammarGrammarBackend(tokenizer, len(vocab)), tokenizer
+
+    def test_gpt_oss_output_constraints_wait_for_the_final_channel(self):
+        """Bug regression: harmony writes <|start|>assistant<|channel|>final<|message|>
+        after the analysis <|end|>; a constraint applied from <|end|> forced the
+        payload in place of that header and garbled json_object output."""
+        backend, tokenizer = self._make_gpt_oss_xgrammar_backend()
+        keys = {
+            ("json", '{"type": "object"}'): '{"a": 1}',
+            ("regex", "Answer: [0-9]+"): "Answer: 42",
+            ("ebnf", 'root ::= "yes" | "no"'): "yes",
+        }
+        analysis = (
+            [HARMONY_CHANNEL]
+            + tokenizer.encode("analysis")
+            + [HARMONY_MESSAGE]
+            + tokenizer.encode("think")
+            + [HARMONY_END, HARMONY_START]
+            + tokenizer.encode("assistant")
+        )
+        for (key, payload), prefix in itertools.product(keys.items(), ([], analysis)):
+            with self.subTest(key=key, analysis=bool(prefix)):
+                reasoner = ReasonerGrammarBackend(
+                    backend, SimpleNamespace(detector=GptOssDetector()), tokenizer
+                )
+                grammar = reasoner._init_value_dispatch(key, reasoning=True)
+                self._accept_allowed_tokens(grammar, prefix, backend.vocab_size)
+                mask = self._vocab_mask(grammar, backend.vocab_size)
+                self.assertEqual(
+                    _allowed_token_ids(mask, [ord(payload[0]), HARMONY_CHANNEL]),
+                    [HARMONY_CHANNEL],
+                )
+                self._accept_allowed_tokens(
+                    grammar,
+                    [HARMONY_CHANNEL]
+                    + tokenizer.encode("final")
+                    + [HARMONY_MESSAGE]
+                    + tokenizer.encode(payload)
+                    + [HARMONY_RETURN],
+                    backend.vocab_size,
+                )
+                self.assertTrue(grammar.is_terminated())
+
+    def test_gpt_oss_continuation_constraint_starts_inside_the_final_message(self):
+        """A prompt ending in an open final-channel message constrains the payload
+        directly; a prompt ending at <|start|>assistant frames the whole turn."""
+        frame = GptOssAnswerFrame()
+        assistant, final = 173781, 17196
+        turn_open = [HARMONY_START, assistant]
+        final_open = turn_open + [HARMONY_CHANNEL, final, HARMONY_MESSAGE]
+        self.assertFalse(frame.ends_in_open_answer_block(turn_open))
+        self.assertTrue(frame.ends_in_open_answer_block(final_open))
+        self.assertTrue(frame.ends_in_open_answer_block(final_open + [ord("{")]))
+        self.assertFalse(
+            frame.ends_in_open_answer_block(final_open + [ord("x"), HARMONY_END])
+        )
+
+        backend, tokenizer = self._make_gpt_oss_xgrammar_backend()
+        reasoner = ReasonerGrammarBackend(
+            backend, SimpleNamespace(detector=GptOssDetector()), tokenizer
+        )
+        key = ("regex", "yes")
+        block_key = reasoner.get_request_grammar_key(
+            key, input_ids=final_open, thinking_budget=None
+        )
+        self.assertNotEqual(block_key, key)
+        grammar = reasoner._init_value_dispatch(block_key, reasoning=True)
+        self._accept_allowed_tokens(
+            grammar, tokenizer.encode("yes") + [HARMONY_RETURN], backend.vocab_size
         )
         self.assertTrue(grammar.is_terminated())
 
