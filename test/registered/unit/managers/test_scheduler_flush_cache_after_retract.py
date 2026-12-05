@@ -110,6 +110,21 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.req_to_token_pool.clear.assert_called_once()
         scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
 
+    def test_plugin_write_finishes_before_flush_reuses_pools(self):
+        # Clearing any pool while the plugin writes can alias the next request.
+        scheduler = self._new_scheduler()
+        pending = [True]
+        scheduler.draft_worker = MagicMock()
+        scheduler.draft_worker.before_kv_release.side_effect = lambda: pending.clear()
+
+        def release_pool():
+            self.assertFalse(pending, "plugin still writes into freed KV")
+
+        scheduler.tree_cache.reset.side_effect = release_pool
+        scheduler.req_to_token_pool.clear.side_effect = release_pool
+        scheduler.token_to_kv_pool_allocator.clear.side_effect = release_pool
+        self.assertTrue(scheduler.flush_cache(empty_cache=False))
+
     def test_paused_flush_refuses_waiting_req_holding_kv(self):
         """A PD-decode request whose KV has arrived waits holding its request
         row; a paused flush would free KV it still owns."""

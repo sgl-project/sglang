@@ -71,6 +71,38 @@ class TestRelease(CustomTestCase):
         self.assertEqual(list(queue), [other])
         self.assertIsNone(req.owner_list)
 
+    def test_plugin_write_finishes_before_release_or_retract_reuses_kv(self):
+        # A deferred plugin write after release corrupts the next owner's KV.
+        for verb in ("release", "retract"):
+            with self.subTest(verb=verb):
+                slot = {"value": "old request", "pending": True}
+                req = _req(FINISH_LENGTH(length=0), [])
+                req.resumable_by_reprefill = True
+                retirer = release_only_retirer(MagicMock())
+
+                def finish_write():
+                    slot.update(value="plugin write", pending=False)
+
+                def reuse_slot(*args, **kwargs):
+                    self.assertFalse(slot["pending"])
+                    self.assertEqual(slot["value"], "plugin write")
+                    slot["value"] = "next request"
+
+                retirer.before_kv_release = finish_write
+                with (
+                    patch.object(request_retirer, "release_kv_cache", reuse_slot),
+                    patch.object(
+                        request_retirer,
+                        "get_disagg",
+                        return_value=SimpleNamespace(disaggregation_mode="null"),
+                    ),
+                ):
+                    if verb == "release":
+                        retirer.release(req, checkpoint=False)
+                    else:
+                        retirer.retract(req, offload_kv=False)
+                self.assertEqual(slot["value"], "next request")
+
 
 class TestPenaltyIndexExit(CustomTestCase):
     def _penalized(self, finished_reason):

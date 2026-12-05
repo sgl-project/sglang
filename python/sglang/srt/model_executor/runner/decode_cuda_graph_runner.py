@@ -46,14 +46,19 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_tensor_graph_variants,
     megakernel_verify_variants,
 )
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+    GraphKey,
+    GraphMetadataPhase,
+    GraphMetadataPhaseAdapter,
+    GraphMetadataView,
+    GraphReplayPreparation,
+)
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
 )
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.graph_variants import (
-    DSV41_EARLY_VERIFY_VARIANTS,
     AttentionGraphVariants,
-    Dsv41CandidateGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
@@ -96,11 +101,6 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     freeze_gc,
     get_batch_sizes_to_capture,
 )
-from sglang.srt.model_executor.runner.early_verify_metadata import (
-    STAGED_SLOTS,
-    EarlyVerifyMetadata,
-    VerifyInputSources,
-)
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     capture_with_flashinfer_replay,
     flashinfer_tactics_cache_for_persistence,
@@ -122,16 +122,11 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
     _set_capture_attention_variant,
     capture_logits_variant,
     capture_lora_variant,
-    get_capture_attention_variant,
     get_capture_logits_variant,
     model_capture_mode,
 )
 from sglang.srt.model_executor.runner_utils.deepep_adapter import (
     DeepEPCudaGraphRunnerAdapter,
-)
-from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
-    fork_in_graph_metadata_prep,
-    join_in_graph_metadata_prep,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
@@ -151,16 +146,6 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
-
-
-@contextlib.contextmanager
-def _attention_variant_during_prep(attention_variant):
-    before = get_capture_attention_variant()
-    _set_capture_attention_variant(attention_variant)
-    try:
-        yield
-    finally:
-        _set_capture_attention_variant(before)
 
 
 def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
@@ -275,6 +260,9 @@ def _should_record_nolora_graph(model_runner, explicitly_requested=False) -> boo
     )
 
 
+_KEEP_TAIL_METADATA = object()
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -302,18 +290,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _draft_metadata_glue = False
-    _target_metadata_glue = False
     _padded_glue = False
-    _metadata_prep_fork: Optional[tuple] = None
     # Set in __init__: a speculative verify's checkpoint ids for its replay prep.
     _verify_checkpoint_ids: Optional[torch.Tensor] = None
-    _metadata_prep_fork_resolved = False
-    _early_verify_metadata = None
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    _dspark_graph_owners = None
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
 
@@ -327,6 +312,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         record_nolora_graph: bool = False,
     ):
         super().__init__(model_runner)
+        self._dspark_graph_owners = getattr(model_runner, "dspark_graph_owners", None)
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
         self.record_nolora_graph = _should_record_nolora_graph(
@@ -339,11 +325,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # tensors the plan-time load already copied into this runner's buffers.
         self._prefilled_inputs: Optional[tuple] = None
         self.num_prefilled_input_skips = 0
-        # SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK: (stream, event) the draft graph's
-        # in-graph metadata prep is forked onto; resolved at the first capture.
-        self._metadata_prep_fork: Optional[tuple] = None
-        self._metadata_prep_fork_resolved = False
-
         # --- core state ------------------------------------------------
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
@@ -602,11 +583,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and _model_skips_dp_pad_rows(self.model_runner)
             else None
         )
-        # The early verify metadata writes these slots beside the draft graph, which
-        # must not share their storage through the process-wide pool.
-        self.buffers.share_buffers(
-            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
-        )
+        # Graph owners reserve private inputs before process-wide buffer sharing.
+        self.buffers.share_buffers(exclude=self._private_graph_input_slots())
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -668,39 +646,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._draft_metadata_glue = (
             self._metadata_glue is None and self._glues_draft_metadata()
         )
-        # Likewise the DSpark target verify runner's static prep, behind its own switch.
-        self._target_metadata_glue = (
-            not self._draft_metadata_glue
-            and self._metadata_glue is None
-            and self._glues_target_verify_metadata()
-        )
         self._draft_glue_logged = 0
         self._skips_prefilled_inputs = self._resolve_skips_prefilled_inputs()
-        if self._draft_metadata_glue or self._target_metadata_glue:
+        if self._draft_metadata_glue:
             # The backend declared its prep capturable: in CI a failed capture fails.
             self._metadata_glue = MetadataGlueGraph(
                 self.device, strict=envs.SGLANG_IS_IN_CI.get()
             )
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
-        self._padded_glue = (
-            self._draft_metadata_glue or self._target_metadata_glue
-        ) and not self.ragged_verify_mode
-        # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
-        # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
-        self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
-            EarlyVerifyMetadata(device=self.device, log_every=10000)
-            if self._wants_early_verify_metadata()
-            and self._target_metadata_glue
-            and self.model_runner.lora_manager is None
-            else None
-        )
-        if self._early_verify_metadata is not None:
-            self.attn_backend.enable_early_verify_metadata()
-            logger.info(
-                "Target verify metadata staged on a side stream beside the draft graph "
-                "for variants %s.",
-                sorted(DSV41_EARLY_VERIFY_VARIANTS),
-            )
+        self._padded_glue = self._draft_metadata_glue and not self.ragged_verify_mode
 
         # --- capture --------------------------------------------------
         try:
@@ -715,49 +669,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
 
-    def _forks_draft_metadata_prep(self) -> bool:
-        from sglang.srt.layers.attention.deepseek_v4_backend import (
-            DeepseekV4AttnBackend,
-        )
-        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-            is_unified_kv_triton,
-        )
-
-        return (
-            envs.SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK.get()
-            # The unified-KV store location is not a join point.
-            and not is_unified_kv_triton()
-            and self.model_runner.spec_algorithm.is_dspark()
-            and self.model_runner.is_draft_worker
-            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
-            # Its KV store-location reads are where the forked prep joins.
-            and isinstance(self.attn_backend, DeepseekV4AttnBackend)
-            and self.device_module is torch.cuda
-            and not get_exec().graph.debug_cuda_graph
-            and not self.enable_torch_compile
-            and not get_parallel().attn_dp_enabled
-            and not self.enable_two_batch_overlap
-            and self.model_runner.lora_manager is None
-        )
-
     def _run_in_graph_metadata_prep(self, attn_backend, forward_batch) -> None:
-        def prep():
-            attn_backend.init_forward_metadata_in_graph(forward_batch)
-            self._record_in_graph_metadata_prep_done()
-
-        if not self._metadata_prep_fork_resolved:
-            self._metadata_prep_fork_resolved = True
-            if self._forks_draft_metadata_prep():
-                self._metadata_prep_fork = (torch.cuda.Stream(), torch.cuda.Event())
-                logger.info(
-                    "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK: draft in-graph "
-                    "metadata prep forked onto a side stream."
-                )
-        if self._metadata_prep_fork is None:
-            prep()
-            return
-        stream, done = self._metadata_prep_fork
-        fork_in_graph_metadata_prep(stream=stream, done=done, prep=prep)
+        attn_backend.init_forward_metadata_in_graph(forward_batch)
+        self._record_in_graph_metadata_prep_done()
 
     def _record_in_graph_metadata_prep_done(self):
         if not self.backend.supports_shared_read_events:
@@ -1007,7 +921,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
         )
         if ragged_layout is not None:
-            return self._can_run_ragged_verify_graph(forward_batch, ragged_layout)
+            return self._can_run_ragged_verify_graph(forward_batch, ragged_layout) and (
+                self._dspark_graph_owners is None
+                or self._dspark_can_run_graph(forward_batch)
+            )
         if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
             return False
 
@@ -1085,6 +1002,98 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and is_encoder_lens_supported
             and is_tbo_supported
             and is_ngram_supported
+            and (
+                self._dspark_graph_owners is None
+                or self._dspark_can_run_graph(forward_batch)
+            )
+        )
+
+    def _dspark_graph_key(self, shape_key):
+        role = "draft" if self.model_runner.is_draft_worker else "target"
+        return GraphKey(id(self), role, shape_key)
+
+    def _private_graph_input_slots(self):
+        slots = frozenset()
+        owners = self._dspark_graph_owners
+        if owners is not None:
+            role = "draft" if self.model_runner.is_draft_worker else "target"
+            slots = slots | owners.private_input_slots(role)
+        return slots
+
+    def _dspark_can_run_graph(self, forward_batch):
+        owners = self._dspark_graph_owners
+        if owners is None:
+            return True
+        layout = forward_batch.ragged_verify_layout if self.ragged_verify_mode else None
+        if layout is not None:
+            size = layout.graph_num_tokens
+            bs = self._ragged_capture_slots(size)
+        else:
+            bs = (
+                self._max_dp_batch_size(forward_batch)
+                if self.require_mlp_tp_gather
+                else forward_batch.batch_size
+            )
+            if not self.disable_padding:
+                bs = self._pad_to_bucket(bs, self.capture_bs)
+            size = bs
+        key = self._with_logits_variant(
+            self._make_graph_key(
+                size,
+                self._resolve_lora_variant(forward_batch),
+                self._resolve_attention_variant(forward_batch, bs),
+            ),
+            self._resolve_logits_variant(
+                forward_batch,
+                padded=self._replay_pads_rows(
+                    raw_bs=forward_batch.batch_size, bs=bs, is_ragged=layout is not None
+                ),
+            ),
+        )
+        return owners.can_replay(self._dspark_graph_key(key))
+
+    def _graph_metadata_phase(self, key, backend, forward_batch, view=None):
+        def install_metadata(snapshot, *, tail_metadata=_KEEP_TAIL_METADATA):
+            backend.forward_metadata = snapshot
+            if tail_metadata is not _KEEP_TAIL_METADATA:
+                backend.tail_forward_metadata = tail_metadata
+
+        return GraphMetadataPhase(key, backend, forward_batch, install_metadata, view)
+
+    def _graph_metadata_view(
+        self,
+        forward_batch,
+        *,
+        raw_bs,
+        bs,
+        num_tokens,
+        attention_variant,
+        in_capture=False,
+    ):
+        def build_view():
+            if in_capture:
+                return forward_batch
+            return build_replay_fb_view(
+                forward_batch=forward_batch,
+                buffers=self.buffers,
+                bs=bs,
+                raw_bs=raw_bs,
+                num_tokens=num_tokens,
+                global_num_tokens_cpu=self._global_num_tokens_for_graph(num_tokens),
+                seq_len_fill_value=self.seq_len_fill_value,
+                capture_forward_mode=self.capture_forward_mode,
+                is_encoder_decoder=self.is_encoder_decoder,
+            )
+
+        return GraphMetadataView(
+            self.buffer_registry,
+            self.buffers,
+            self.captured_req_width,
+            raw_bs,
+            bs,
+            attention_variant,
+            build_view,
+            self._record_in_graph_metadata_prep_done,
         )
 
     def _can_run_beam_graph(self, forward_batch: ForwardBatch) -> bool:
@@ -1515,6 +1524,35 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
+        shape_key = self._with_logits_variant(
+            self._make_graph_key(
+                self._capture_graph_size(bs=bs, num_tokens=num_tokens),
+                variant_label,
+                attention_variant,
+            ),
+            get_capture_logits_variant(),
+        )
+        owners = self._dspark_graph_owners
+        key = self._dspark_graph_key(shape_key)
+        view = (
+            self._graph_metadata_view(
+                forward_batch,
+                raw_bs=bs,
+                bs=bs,
+                num_tokens=num_tokens,
+                attention_variant=attention_variant,
+                in_capture=True,
+            )
+            if owners is not None
+            else None
+        )
+        phase = self._graph_metadata_phase(key, attn_backend, forward_batch, view)
+        owner = owners.select(key) if owners is not None else None
+        metadata = owner.metadata if owner is not None else GraphMetadataPhaseAdapter()
+        if owners is not None:
+            if not hasattr(self, "_dspark_metadata_phases"):
+                self._dspark_metadata_phases = {}
+            self._dspark_metadata_phases[shape_key] = phase
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1527,7 +1565,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
-            attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+            metadata.capture(
+                phase,
+                lambda: attn_backend.init_forward_metadata_out_graph(
+                    forward_batch, in_capture=True
+                ),
+            )
 
             def run_once():
                 if self.uocr_graph_io is not None:
@@ -1543,7 +1586,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         capture_hook(self, forward_batch)
                     # Backends may gather live pool mappings into their static
                     # metadata here; these nodes run before any model KV reads.
-                    self._run_in_graph_metadata_prep(attn_backend, forward_batch)
+                    metadata.record(
+                        phase,
+                        lambda: self._run_in_graph_metadata_prep(
+                            attn_backend, forward_batch
+                        ),
+                    )
 
                     forward_batch.dp_local_start_pos = (
                         forward_batch.dp_local_num_tokens
@@ -1593,13 +1641,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         forward_batch,
                         **kwargs,
                     )
-                    if join_in_graph_metadata_prep():
-                        raise RuntimeError(
-                            "The draft forward never joined its forked metadata prep; "
-                            "unset SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK."
-                        )
                     for capture_hook in self.model_runner.capture_tail_hooks:
                         capture_hook(self, out, forward_batch, num_tokens)
+                    if owner is not None and owner.tail is not None:
+                        owner.tail(self, out, forward_batch, num_tokens)
                     return out
 
             self.deepep_adapter.capture(is_extend_in_batch=False)
@@ -1610,19 +1655,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
             with canary_ctx:
-                shape_key = self._with_logits_variant(
-                    self._make_graph_key(
-                        self._capture_graph_size(bs=bs, num_tokens=num_tokens),
-                        variant_label,
-                        attention_variant,
-                    ),
-                    get_capture_logits_variant(),
-                )
                 # Adaptive runners may own a different backend than model_runner.
-                post_warmup_hook = getattr(
+                stock_post_warmup = getattr(
                     attn_backend,
                     "on_after_cuda_graph_warmup",
-                    None,
+                    lambda: None,
+                )
+                post_warmup_hook = lambda: metadata.post_warmup(
+                    phase, stock_post_warmup
                 )
                 maybe_flashinfer_autotune_speculative_draft(
                     self,
@@ -1642,6 +1682,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
+                if owners is not None:
+                    output = self.backend.captured_output(shape_key)
+                    owners.captured(key, getattr(output, "hidden_states", None))
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
@@ -1785,9 +1828,32 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
-        early_staged = self._take_early_verify_metadata(
-            forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
+        replay_key = self._with_logits_variant(
+            self._make_graph_key(
+                graph_size_key,
+                self._resolve_lora_variant(forward_batch),
+                attention_variant,
+            ),
+            self._resolve_logits_variant(
+                forward_batch,
+                padded=self._replay_pads_rows(
+                    raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
+                ),
+            ),
         )
+
+        preparation = None
+        skip_slots = frozenset()
+        if self._dspark_graph_owners is not None:
+            preparation = self._prepare_graph_metadata_replay(
+                replay_key,
+                forward_batch,
+                raw_bs=raw_bs,
+                bs=bs,
+                num_tokens=padded_num_tokens,
+                attention_variant=attention_variant,
+            )
+            skip_slots = preparation.skip_slots
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1795,9 +1861,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raw_num_tokens=raw_num_token,
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+            skip_slots=skip_slots,
         )
-        if self._restage_skip and not early_staged:
+        if self._restage_skip and (preparation is None or not preparation.early_staged):
             self._staged_inputs = self._staged_signature(forward_batch)
         if self._skips_prefilled_inputs:
             self._prefilled_inputs = (forward_batch.input_ids, forward_batch.positions)
@@ -1833,16 +1899,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # Idle replay uses the same mask mode as capture.
             forward_batch.spec_info.custom_mask = self._capture_custom_mask
 
-        self._init_replay_attn_metadata(
-            forward_batch,
-            raw_bs=raw_bs,
-            bs=bs,
-            num_tokens=padded_num_tokens,
-            glue_key=glue_key,
-            early_staged=early_staged,
-            attention_variant=attention_variant,
-        )
-        if self._draft_metadata_glue or self._target_metadata_glue:
+        if preparation is not None and preparation.prepare_metadata is not None:
+            preparation.prepare_metadata()
+        elif preparation is None or not preparation.metadata_ready:
+            self._init_replay_attn_metadata(
+                forward_batch,
+                raw_bs=raw_bs,
+                bs=bs,
+                num_tokens=padded_num_tokens,
+                glue_key=glue_key,
+                attention_variant=attention_variant,
+            )
+        if self._draft_metadata_glue:
             self._maybe_log_draft_glue()
 
         self.raw_bs = raw_bs
@@ -1854,20 +1922,41 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.model_runner.hisparse_coordinator is not None:
             self.model_runner.hisparse_coordinator.num_real_reqs.fill_(raw_bs)
 
-        variant_label = self._resolve_lora_variant(forward_batch)
-        if self._early_verify_metadata is not None:
-            self._early_verify_metadata.count_variant(
-                attention_variant, taken=early_staged
-            )
-        self._replay_graph_key = self._with_logits_variant(
-            self._make_graph_key(graph_size_key, variant_label, attention_variant),
-            self._resolve_logits_variant(
-                forward_batch,
-                padded=self._replay_pads_rows(
-                    raw_bs=raw_bs, bs=bs, is_ragged=is_ragged
-                ),
-            ),
+        self._replay_graph_key = replay_key
+
+    def _prepare_graph_metadata_replay(
+        self,
+        shape_key,
+        forward_batch,
+        *,
+        raw_bs,
+        bs,
+        num_tokens,
+        attention_variant,
+    ):
+        def stock():
+            return GraphReplayPreparation()
+
+        owners = self._dspark_graph_owners
+        view = self._graph_metadata_view(
+            forward_batch,
+            raw_bs=raw_bs,
+            bs=bs,
+            num_tokens=num_tokens,
+            attention_variant=attention_variant,
         )
+        captured = self._dspark_metadata_phases[shape_key]
+        phase = self._graph_metadata_phase(
+            captured.key, captured.backend, forward_batch, view
+        )
+        owner = owners.validate_replay(
+            captured.key,
+            getattr(self.backend.captured_output(shape_key), "hidden_states", None),
+        )
+        result = owner.metadata.replay_prepare(phase, stock)
+        if not isinstance(result, GraphReplayPreparation):
+            raise TypeError("DSpark metadata replay must return GraphReplayPreparation")
+        return result
 
     def _staged_signature(self, forward_batch: ForwardBatch) -> Optional[tuple]:
         input_ids, positions = forward_batch.input_ids, forward_batch.positions
@@ -1917,7 +2006,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         bs: int,
         num_tokens: int,
         glue_key: tuple,
-        early_staged: bool,
         attention_variant,
     ) -> None:
         """The attention backend's out-of-graph metadata prep for this replay."""
@@ -1932,10 +2020,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and not self.enable_two_batch_overlap
             and self.model_runner.lora_manager is None
         )
-        if early_staged:
-            # The side stream already replayed the glue graph for this step's inputs.
-            self._metadata_glue.reinstall(glue_key)
-        elif (
+        if (
             glue_route
             and self._skip_glued_replay_view
             and isinstance(self._metadata_glue, MetadataGlueGraph)
@@ -1993,13 +2078,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             fb_view.mamba_track_indices = self._verify_checkpoint_ids[:bs]
         if glue_key is not None:
             self._glue_draft_inputs(fb_view, num_tokens)
-            with self._prep_attention_variant(attention_variant):
-                self._metadata_glue.run(attn_backend, fb_view, glue_key)
+            self._metadata_glue.run(attn_backend, fb_view, glue_key)
         else:
             if self._metadata_glue is not None:
                 self._metadata_glue.note_not_routed()
-            with self._prep_attention_variant(attention_variant):
-                attn_backend.init_forward_metadata_out_graph(fb_view)
+            attn_backend.init_forward_metadata_out_graph(fb_view)
 
     def _stage_verify_checkpoint_ids(self, forward_batch: ForwardBatch, bs: int):
         """Copy the batch's checkpoint ids into their static buffer, padded rows
@@ -2017,102 +2100,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 
-    def _wants_early_verify_metadata(self) -> bool:
-        """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
-        are shared."""
-        return (
-            envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
-            and not self.model_runner.is_draft_worker
-            and self.model_runner.spec_algorithm.is_dspark()
-            and not self.ragged_verify_mode
-            and torch.device(self.model_runner.device).type == "cuda"
-            and not get_parallel().attn_dp_enabled
-            and not self.require_gathered_buffer
-            and not self.enable_two_batch_overlap
-        )
-
     def _glue_key(self, bs: int, actual_mode: str, attention_variant) -> tuple:
         # actual_forward_mode belongs in the key even though the captured graph always
         # targets capture_forward_mode: DSV4's replay prep substitutes seq_lens /
         # seq_lens_cpu / seq_lens_sum / req_pool_indices / out_cache_loc when the
         # runtime mode is IDLE, so IDLE and active DECODE are different python branches
-        # and must not share a captured graph. Under the early metadata the variant
-        # picks the prep's branch too; every early variant installs the same metadata,
-        # so they share one glue graph.
-        key = (bs, str(self.capture_forward_mode), actual_mode)
-        if self._early_verify_metadata is None:
-            return key
-        if attention_variant in DSV41_EARLY_VERIFY_VARIANTS:
-            return key + ("early",)
-        return key + (attention_variant,)
-
-    def _prep_attention_variant(self, attention_variant):
-        """The variant set while this replay's prep runs in python, so the backend
-        builds the metadata the variant's graph reads (early metadata only)."""
-        if self._early_verify_metadata is None:
-            return contextlib.nullcontext()
-        return _attention_variant_during_prep(attention_variant)
-
-    def _early_variant_for(self, max_seq_len: Optional[int]) -> Optional[str]:
-        variants = self.attention_graph_variants
-        if not isinstance(variants, Dsv41CandidateGraphVariants):
-            return None
-        return variants.select_for_max_seq_len(max_seq_len)
-
-    def stage_verify_metadata_early(
-        self,
-        *,
-        seq_lens: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        out_cache_loc: Optional[torch.Tensor],
-        positions: torch.Tensor,
-        max_seq_len: Optional[int],
-        after: torch.cuda.Event,
-    ) -> bool:
-        """After the draft launch, stage the verify inputs and glue replay on a side
-        stream waiting on ``after``; False when this batch cannot be staged."""
-        early = self._early_verify_metadata
-        if early is None:
-            return False
-        bs = seq_lens.shape[0]
-        num_tokens = bs * self.captured_req_width
-        variant = self._early_variant_for(max_seq_len)
-        key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
-        if (
-            bs not in self.capture_bs
-            or variant not in DSV41_EARLY_VERIFY_VARIANTS
-            or positions.shape[0] != num_tokens
-            or out_cache_loc is None
-            or out_cache_loc.shape[0] != num_tokens
-            or not self._metadata_glue.is_captured(key)
-        ):
-            early.discard()
-            return False
-        early.stage(
-            glue=self._metadata_glue,
-            key=key,
-            registry=self.buffer_registry,
-            sources=VerifyInputSources(
-                positions=positions,
-                out_cache_loc=out_cache_loc,
-                req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens,
-            ),
-            after=after,
-        )
-        return True
-
-    def _take_early_verify_metadata(
-        self, forward_batch: ForwardBatch, *, raw_bs: int, bs: int, is_ragged: bool, key
-    ) -> bool:
-        early = self._early_verify_metadata
-        if early is None:
-            return False
-        if is_ragged or raw_bs != bs or not self._metadata_glue.is_captured(key):
-            early.discard()
-            return False
-        return early.take(key=key, forward_batch=forward_batch)
+        # and must not share a captured graph.
+        return (bs, str(self.capture_forward_mode), actual_mode)
 
     def _copy_replay_inputs(self, forward_batch: ForwardBatch) -> None:
         prefilled = self._prefilled_inputs
@@ -2122,8 +2116,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             staged, self._staged_inputs = self._staged_inputs, None
         if self._restage_is_redundant(staged, forward_batch):
             return
-        # The plan-time load (or the early stage it took) filled these from the very
-        # same tensors.
+        # The plan-time load filled these from the very same tensors.
         if (
             prefilled is None
             and self._batched_small_copy
@@ -2161,23 +2154,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and self.model_runner.spec_algorithm.is_dspark()
         )
 
-    def _glues_target_verify_metadata(self) -> bool:
-        """Whether this DSpark target verify runner's metadata prep runs through the
-        glue graph: switched on, and its backend declares the prep host-free."""
-        if (
-            not envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
-            or self.model_runner.is_draft_worker
-            or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
-            or not self.model_runner.spec_algorithm.is_dspark()
-        ):
-            return False
-        why = self.attn_backend.glue_target_verify_metadata()
-        if why:
-            logger.info("Target verify metadata glue graph off: %s.", why)
-            return False
-        logger.info("Target verify metadata prep through the glue graph, one per key.")
-        return True
-
     def _maybe_log_draft_glue(self) -> None:
         glue = self._metadata_glue
         steps = glue.replays + glue.eager
@@ -2185,7 +2161,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._draft_glue_logged = steps
             logger.debug(
                 "%s glue: %d graph replays, %d eager (since warm-up)",
-                "target verify" if self._target_metadata_glue else "draft",
+                "draft",
                 glue.replays,
                 glue.eager,
             )
@@ -2194,9 +2170,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """The draft glue graph reads its inputs by address: out_cache_loc from the
         registry slot fill_from just wrote, not the step's own (fresh) tensor. A
         padded replay reads the whole padded slot (fill_from zeroed its tail)."""
-        if (
-            self._draft_metadata_glue or self._target_metadata_glue
-        ) and fb_view.out_cache_loc is not None:
+        if self._draft_metadata_glue and fb_view.out_cache_loc is not None:
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:num_tokens]
 
     def execute(
@@ -2234,7 +2208,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
+            owners = self._dspark_graph_owners
+            if owners is not None:
+                key = self._dspark_graph_key(self._replay_graph_key)
+                hidden = getattr(
+                    self.backend.captured_output(self._replay_graph_key),
+                    "hidden_states",
+                    None,
+                )
+                owners.validate_replay(key, hidden)
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if owners is not None:
+                owners.replay(key, hidden)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

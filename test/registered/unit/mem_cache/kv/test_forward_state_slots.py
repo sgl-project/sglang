@@ -250,7 +250,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     bs=bs,
                     num_tokens=bs * _DRAFT_TOKENS,
                     glue_key=None,
-                    early_staged=False,
                     attention_variant=None,
                 )
                 f.reuse_rows()
