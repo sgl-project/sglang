@@ -3527,7 +3527,11 @@ def sm80_block32_fp8_linear(
             "it takes no pre-quantized input."
         )
     output = fp8_block32_linear(
-        input.reshape(-1, input.shape[-1]), weight, weight_scale
+        input.reshape(-1, input.shape[-1]),
+        weight,
+        weight_scale,
+        # Checked once at load (Fp8LinearMethod), since the check syncs.
+        packed=getattr(weight_scale, "packed_decode", False),
     )
     if bias is not None:
         output += bias

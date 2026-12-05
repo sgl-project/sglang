@@ -28,11 +28,37 @@ from sglang.kernels.ops.quantization.fp8_act_quant import (
     fake_quant,
     quantize_activation,
 )
-from sglang.kernels.ops.quantization.fp8_bytes import load_fp8_block32
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    load_fp8_block32,
+    load_fp8_block32_bf16,
+)
 
 GEMV_M = 2  # from M = 3 on the tensor cores win
 SMALL_M = 16
 SPLIT_M = 48
+# Decode-size launch settings per weight shape (N, K) and row tile BM:
+# (BN, num_warps, num_stages); others get (64, 4, Triton's default). These are the
+# DeepSeek-V4.1 TP4 shapes, from a sweep at M = 6 and 24 on A100, restricted to settings
+# that keep every output's summation order, hence bit-identical results.
+_TUNED = {
+    (1792, 5120): {16: (64, 8, 3), 32: (64, 4, 2)},  # wqkv_a
+    (8192, 1280): {16: (64, 8, 1), 32: (64, 4, 2)},  # wq_b
+    (2048, 4096): {16: (32, 4, 3), 32: (64, 4, 2)},  # wo_a: 2 groups x o_lora 1024
+    (5120, 2048): {16: (64, 8, 3)},  # wo_b
+    (1152, 5120): {16: (64, 8, 3), 32: (16, 4, 3)},  # shared expert gate_up
+    (5120, 576): {16: (32, 4, 3)},  # shared expert down
+}
+# The same for the packed decode: (BN, num_warps, num_stages, quantize first).
+# "Quantize first" runs quantize_activation once instead of quantizing in every
+# program (same values); for BM = 32 that is always done.
+_TUNED_PACKED = {
+    (1792, 5120): {16: (32, 4, 3, True), 32: (16, 4, 4)},
+    (8192, 1280): {16: (32, 4, 3, True), 32: (64, 4, 2)},
+    (2048, 4096): {16: (32, 4, 3, False), 32: (64, 4, 2)},
+    (5120, 2048): {16: (32, 4, 3, True), 32: (64, 8, 3)},
+    (1152, 5120): {16: (64, 8, 3, False), 32: (16, 4, 3)},
+    (5120, 576): {16: (32, 4, 4, True), 32: (64, 4, 4)},
+}
 # Prefill settings per weight shape (N, K): the row count from which the decode-once
 # path is faster, then (BM, BN, BK, num_warps, num_stages) for M >= 2048 and below.
 # Any tile setting gives the same bits (the K order is fixed by the MMA operand
@@ -46,6 +72,12 @@ _PREFILL_TILES = {
     (5120, 576): (1024, (64, 128, 64, 4, 2), (64, 128, 64, 8, 2)),
 }
 _DEFAULT_PREFILL = (512, (64, 128, 64, 4, 2), (64, 64, 64, 4, 2))
+
+
+def packed_decode_fits(scale: torch.Tensor) -> bool:
+    """Whether the packed BF16 weight decode applies: every scale at most 2**7.
+    Syncs, so call it once at load time."""
+    return bool((scale <= 2.0**7).all())
 
 
 @triton.jit
@@ -65,6 +97,7 @@ def _gemm_kernel(
     BK: tl.constexpr,
     QUANT: tl.constexpr,
     SPLIT: tl.constexpr,
+    PACKED: tl.constexpr,
 ):
     # The weight is [groups * n_size, k_size]; group g reads a[:, g] and writes
     # columns g * n_size onward.
@@ -85,8 +118,15 @@ def _gemm_kernel(
         )
         if QUANT:
             a = fake_quant(a, BM, BK)
-        w = load_fp8_block32(w_ptr, s_ptr, n_all, n_ok, tile * BK, k_size, BN, BK)
-        acc += tl.dot(a.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)))
+        if PACKED:
+            w = load_fp8_block32_bf16(
+                w_ptr, s_ptr, n_all, n_ok, tile * BK, k_size, BN, BK
+            )
+        else:
+            w = load_fp8_block32(
+                w_ptr, s_ptr, n_all, n_ok, tile * BK, k_size, BN, BK
+            ).to(tl.bfloat16)
+        acc += tl.dot(a.to(tl.bfloat16), tl.trans(w))
     out = c_ptr + m[:, None] * (groups * n_size) + n_all[None, :]
     mask = m_ok[:, None] & n_ok[None, :]
     if SPLIT == 1:
@@ -271,6 +311,7 @@ def fp8_block32_linear(
     *,
     groups: int = 1,
     quant: bool = True,
+    packed: bool = False,
     decode_once: bool | None = None,
 ) -> torch.Tensor:
     """``x`` [M, K] (or [M, G, K]) times the e4m3 ``weight`` [G * N, K] -> [M, G * N] BF16.
@@ -278,6 +319,7 @@ def fp8_block32_linear(
     scale: float32 [cdiv(G * N, 32), K // 32], powers of two (UE8M0 values).
     groups: G weights side by side, group g reading ``x[:, g]`` (DeepSeek-V4 wo_a).
     quant: quantize the activation per 32 values first (FP8 activation quant).
+    packed: the packed BF16 weight decode (same values; needs packed_decode_fits).
     decode_once: force the prefill path on or off (from 64 rows); None picks it by
         the row count.
     """
@@ -337,8 +379,19 @@ def fp8_block32_linear(
         return _prefill_linear(grouped, weight_u8, scale_bits, groups, quant)
 
     bm, bn = (16 if rows <= SMALL_M else 32), 64
-    if quant and rows > SMALL_M:
-        # Large M: quantize once instead of once per N tile.
+    warps, stages, first = 4, None, rows > SMALL_M
+    if rows <= SPLIT_M:
+        if packed:
+            tuned = _TUNED_PACKED.get((total, k_size), {}).get(bm)
+            if tuned:
+                bn, warps, stages = tuned[:3]
+                first = first or tuned[3:] == (True,)
+        else:
+            bn, warps, stages = _TUNED.get((total, k_size), {}).get(
+                bm, (bn, warps, stages)
+            )
+    if quant and first:
+        # Large M (or a tuned shape): quantize once instead of once per N tile.
         grouped, quant = quantize_activation(grouped[:, 0]).unsqueeze(1), False
     # A long K is one serial loop per program: split it while there are programs to spare.
     split = 4 if rows <= SPLIT_M and k_size >= 4096 else 1
@@ -362,6 +415,8 @@ def fp8_block32_linear(
         BK=bk,
         QUANT=quant,
         SPLIT=split,
-        num_warps=4,
+        PACKED=packed,
+        num_warps=warps,
+        **({} if stages is None else {"num_stages": stages}),
     )
     return out if split == 1 else _reduce_partials(out)

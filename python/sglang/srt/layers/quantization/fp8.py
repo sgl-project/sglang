@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.gemm.fp8_block32_sm80 import packed_decode_fits
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -878,6 +879,8 @@ class Fp8LinearMethod(LinearMethodBase):
                 raise ValueError(
                     "--fp8-gemm-backend triton_sm80 needs power-of-two weight scales"
                 )
+            # Checked once here: the check syncs, and the linear runs in CUDA graphs.
+            layer.weight_scale_inv.packed_decode = packed_decode_fits(weight_scale)
         if use_deepgemm_runner and self.weight_block_size == [32, 32]:
             from sglang.srt.layers import deep_gemm_wrapper
 

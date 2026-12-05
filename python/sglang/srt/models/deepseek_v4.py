@@ -3182,12 +3182,14 @@ class MQALayer(MqaAttentionBase):
             elif self.wo_a_sm80_block32:
                 # Like the BF16 einsum below, without quantizing the activation.
                 T, G, _ = o.shape
+                scale = self.wo_a.weight_scale_inv
                 o = fp8_block32_linear(
                     o,
                     self.wo_a.weight,
-                    self.wo_a.weight_scale_inv,
+                    scale,
                     groups=G,
                     quant=False,
+                    packed=getattr(scale, "packed_decode", False),
                 ).view(T, G, self.o_lora_rank)
             else:
                 wo_a_weight = getattr(self.wo_a, "weight", None)

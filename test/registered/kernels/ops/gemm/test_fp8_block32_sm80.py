@@ -1,6 +1,6 @@
 """The [32, 32] UE8M0 block-FP8 linear for SM80 (``fp8_block32_sm80``).
 
-The weight decode is checked bit for bit against torch; the
+The weight decode (both decoders) is checked bit for bit against torch; the
 activation quant has its own test (test_fp8_act_quant.py). The full linear is
 checked against a torch reference that dequantizes and then multiplies in
 float32: tensor-core and torch sums are ordered differently, so that comparison
@@ -23,7 +23,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.gemm import fp8_block32_sm80 as k
-from sglang.kernels.ops.quantization.fp8_bytes import load_fp8_block32
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    load_fp8_block32,
+    load_fp8_block32_bf16,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -79,18 +82,27 @@ def bits(t: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _decode_probe(w_ptr, s_ptr, out_ptr, rows, width):
+def _decode_probe(w_ptr, s_ptr, out_ptr, packed_ptr, rows, width, PACKED: tl.constexpr):
     row = tl.program_id(0) * 16 + tl.arange(0, 16)
     for tile in range(0, width // 128):
         col = tile * 128 + tl.arange(0, 128)
         ptrs = out_ptr + row[:, None] * width + col[None, :]
         v = load_fp8_block32(w_ptr, s_ptr, row, row < rows, tile * 128, width, 16, 128)
         tl.store(ptrs, v, mask=(row < rows)[:, None])
+        if PACKED:
+            p = load_fp8_block32_bf16(
+                w_ptr, s_ptr, row, row < rows, tile * 128, width, 16, 128
+            )
+            tl.store(
+                packed_ptr + row[:, None] * width + col[None, :],
+                p,
+                mask=(row < rows)[:, None],
+            )
 
 
 @unittest.skipUnless(_HAS_CUDA, "needs a CUDA GPU, SM80 or newer")
 class TestDecode(CustomTestCase):
-    def _run(self, scale_codes):
+    def _run(self, scale_codes, packed):
         # Every e4m3 code but the two NaNs, both signs and subnormals included, under
         # each scale code: 2 x 32 scale blocks of 32 x 32.
         codes = torch.arange(256, device=D)
@@ -98,19 +110,35 @@ class TestDecode(CustomTestCase):
         codes = codes.repeat(64 * 1024 // len(codes) + 1)[: 64 * 1024].view(64, 1024)
         s = scales(scale_codes.view(2, 32))
         out = torch.empty(64, 1024, dtype=torch.float32, device=D)
-        _decode_probe[(4,)](codes, s.view(torch.int32), out, 64, 1024)
+        out_bf16 = torch.empty(64, 1024, dtype=torch.bfloat16, device=D)
+        _decode_probe[(4,)](
+            codes, s.view(torch.int32), out, out_bf16, 64, 1024, PACKED=packed
+        )
         want = ref_weight(codes, s)
         self.assertTrue(torch.equal(out.view(torch.int32), want.view(torch.int32)))
+        if packed:
+            self.assertTrue(torch.equal(bits(out_bf16), bits(want.bfloat16())))
 
     def test_float32_decode_every_code_and_scale(self):
         # Code 0 (2**-127, a subnormal float32) through 246, where the folded scale's
         # exponent field (code + 8) is still finite.
         for first in (0, 64, 128, 183):
-            self._run(torch.arange(first, first + 64, device=D))
+            self._run(torch.arange(first, first + 64, device=D), packed=False)
+
+    def test_packed_bf16_decode_every_code_and_scale(self):
+        # The packed decode takes codes up to 134 (2**7).
+        for first in (0, 71):
+            self._run(torch.arange(first, first + 64, device=D), packed=True)
+
+    def test_packed_decode_fits(self):
+        self.assertTrue(k.packed_decode_fits(scales(torch.tensor([0, 127, 134]))))
+        self.assertFalse(k.packed_decode_fits(scales(torch.tensor([127, 135]))))
 
 
 def _linear(x, w, s, groups, quant, **kw):
-    return k.fp8_block32_linear(x, w, s, groups=groups, quant=quant, **kw)
+    return k.fp8_block32_linear(
+        x, w, s, groups=groups, quant=quant, packed=k.packed_decode_fits(s), **kw
+    )
 
 
 @unittest.skipUnless(_HAS_CUDA, "needs a CUDA GPU, SM80 or newer")
@@ -136,15 +164,17 @@ class TestLinear(CustomTestCase):
                         x.float().view(m, groups, k_size),
                         w_ref.view(groups, n // groups, k_size),
                     ).flatten(1)
-                got = k.fp8_block32_linear(
-                    x.view(m, groups, k_size) if groups > 1 else x,
-                    w,
-                    s,
-                    groups=groups,
-                    quant=quant,
-                )
-                self.assertEqual(got.shape, (m, n))
-                self._close(got, want)
+                for packed in (False, True):
+                    got = k.fp8_block32_linear(
+                        x.view(m, groups, k_size) if groups > 1 else x,
+                        w,
+                        s,
+                        groups=groups,
+                        quant=quant,
+                        packed=packed,
+                    )
+                    self.assertEqual(got.shape, (m, n))
+                    self._close(got, want)
 
     def test_other_shapes(self):
         gen = torch.Generator(device=D).manual_seed(1)
@@ -154,6 +184,20 @@ class TestLinear(CustomTestCase):
                 x = torch.randn(m, k_size, device=D, generator=gen).bfloat16()
                 want = ref_fake_quant(x).float() @ ref_weight(w.view(torch.uint8), s).T
                 self._close(_linear(x, w, s, 1, True), want)
+
+    def test_packed_decode_gives_the_same_bits(self):
+        gen = torch.Generator(device=D).manual_seed(2)
+        for n, k_size, groups, quant in SHAPES.values():
+            w, s = random_weight(n, k_size, gen)
+            for m in (3, 16, 17, 48):
+                x = torch.randn(m, groups, k_size, device=D, generator=gen).bfloat16()
+                a, b = (
+                    k.fp8_block32_linear(
+                        x, w, s, groups=groups, quant=quant, packed=packed
+                    )
+                    for packed in (False, True)
+                )
+                self.assertTrue(torch.equal(bits(a), bits(b)))
 
     def test_decode_once_gives_the_same_bits(self):
         gen = torch.Generator(device=D).manual_seed(3)

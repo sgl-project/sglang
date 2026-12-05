@@ -88,3 +88,61 @@ def load_fp8_block32(
     scale = ((code_s + 8) << 23).to(tl.float32, bitcast=True)
     value = tl.reshape(e4m3_scaled_from_byte(code), (ROWS, COLS // 32, 32))
     return tl.reshape(value * scale[:, :, None], (ROWS, COLS))
+
+
+# Four e4m3 bytes -> four BF16 values, in order. prmt puts byte i in the low byte of a
+# half and its sign, replicated, in the high byte; << 4 and the mask leave the seven
+# exponent/mantissa bits at BF16 bits [10:4] and the sign at bit 15. That is exactly
+# value * 2**-120 for every non-NaN code, subnormals included (e4m3 and BF16 mantissas
+# line up, the exponent biases differ by 120). One fma.rn.bf16x2 per pair by
+# 2**(c - 7), the ue8m0 scale times 2**120, is then the correctly rounded
+# value * 2**(c - 127): the same BF16 as load_fp8_block32(...).to(bf16). Needs
+# c <= 134, so that 2**(c - 7) is a BF16. Adding -0 keeps a zero code's sign.
+_FP8_BF16_ASM = tl.constexpr("""
+{
+.reg .b32 q, z;
+mov.b32 z, 0x80008000;
+prmt.b32 q, $2, 0, 0x9180;
+shl.b32 q, q, 4;
+and.b32 q, q, 0x87F087F0;
+fma.rn.bf16x2 $0, q, $3, z;
+prmt.b32 q, $2, 0, 0xB3A2;
+shl.b32 q, q, 4;
+and.b32 q, q, 0x87F087F0;
+fma.rn.bf16x2 $1, q, $5, z;
+}
+""")
+
+
+@triton.jit
+def load_fp8_block32_bf16(
+    w_ptr,
+    s_ptr,
+    row,
+    row_ok,
+    first_k,
+    width,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    """``load_fp8_block32(...).to(tl.bfloat16)`` with a packed decode: the same
+    values in fewer instructions. Every scale must be at most 2**7 (code 134)."""
+    code = tl.load(
+        w_ptr + row[:, None] * width + (first_k + tl.arange(0, COLS))[None, :],
+        mask=row_ok[:, None],
+        other=0,
+    )
+    code_s = block32_scale_codes(s_ptr, row, row_ok, first_k, width, COLS)
+    # BF16 bits of 2**(c - 7) (exponent field c + 120) in both halves of a word.
+    pair = ((code_s + 120) << 7) * 0x10001
+    mult = tl.reshape(
+        tl.broadcast_to(pair[:, :, None], (ROWS, COLS // 32, 32)), (ROWS, COLS)
+    )
+    return tl.inline_asm_elementwise(
+        _FP8_BF16_ASM,
+        "=r,=r,r,r,r,r,r",
+        [code, mult],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=4,
+    )
