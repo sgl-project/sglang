@@ -6,7 +6,8 @@ store are left out). Each takes the communicator and its launch configuration ex
 ``cluster_size`` CTAs, one 16-byte vector per thread, so ``hidden_size / 8 / cluster_size`` must be whole warps, at
 most 1024 threads.
 
-- MiniMax M3: :func:`all_reduce_residual_norm`, :func:`moe_finalize_all_reduce_residual_norm` (1-shot or 2-shot)
+- MiniMax M3: :func:`all_reduce_residual_norm`, :func:`moe_finalize_all_reduce_residual_norm` (1-shot or 2-shot),
+  and their ``_mxfp8`` forms
 - Qwen4 decode: :func:`moe_finalize_shared_gate_all_reduce`
 - DeepSeek V4: :func:`all_reduce_mhc_post_combine_norm`, :func:`moe_finalize_all_reduce_mhc_post`,
   :func:`moe_finalize_all_reduce_mhc_post_combine_norm`, :func:`moe_finalize_all_reduce_mhc_post_combine_norm_quant`
@@ -138,6 +139,112 @@ def moe_finalize_all_reduce_residual_norm(
         float(eps),
     )
     return out, residual_out
+
+
+def mxfp8_empty(
+    num_tokens: int, hidden_size: int, device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The MXFP8 outputs of the ``_mxfp8`` ops: ``[T, hidden]`` fp8 e4m3 codes and the 128x4-swizzled ue8m0 scales
+    (FlashInfer ``mxfp8_quantize(is_sf_swizzled_layout=True)``), rows padded to a multiple of 128."""
+    padded_rows = (num_tokens + 127) // 128 * 128
+    return (
+        torch.empty(num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(
+            padded_rows * (hidden_size // 32), dtype=torch.uint8, device=device
+        ),
+    )
+
+
+def all_reduce_residual_norm_mxfp8(
+    comm: Communicator,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    residual_out: Optional[torch.Tensor] = None,
+    scales: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`all_reduce_residual_norm` with ``out`` written only as MXFP8 (:func:`mxfp8_empty`).
+
+    :returns: ``(quantized, scales, residual_out)``; ``residual_out`` defaults to ``residual`` (updated in place).
+    ``scales``: the buffer to write, every byte of it (padding rows zeroed); allocated if None.
+    """
+    quantized, new_scales = mxfp8_empty(*partial.shape, partial.device)
+    scales = new_scales if scales is None else scales
+    residual_out = residual if residual_out is None else residual_out
+    if partial.shape[0] == 0:
+        return quantized, scales, residual_out
+    _module(
+        "residual_rms_norm",
+        "all_reduce_residual_norm_mxfp8",
+        comm.world_size,
+        partial.shape[1],
+        cluster_size,
+        two_shot,
+    ).run(
+        comm,
+        quantized,
+        scales,
+        partial,
+        residual,
+        residual_out,
+        norm_weight,
+        float(eps),
+    )
+    return quantized, scales, residual_out
+
+
+def moe_finalize_all_reduce_residual_norm_mxfp8(
+    comm: Communicator,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    residual_out: Optional[torch.Tensor] = None,
+    scales: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`moe_finalize_all_reduce_residual_norm` with ``out`` written only as MXFP8 (:func:`mxfp8_empty`).
+
+    :returns: ``(quantized, scales, residual_out)``; ``residual_out`` defaults to ``residual`` (updated in place).
+    ``scales``: the buffer to write, every byte of it (padding rows zeroed); allocated if None.
+    """
+    quantized, new_scales = mxfp8_empty(*residual.shape, residual.device)
+    scales = new_scales if scales is None else scales
+    residual_out = residual if residual_out is None else residual_out
+    if expert_weights.shape[0] == 0:
+        return quantized, scales, residual_out
+    _module(
+        "residual_rms_norm",
+        "moe_finalize_all_reduce_residual_norm_mxfp8",
+        comm.world_size,
+        residual.shape[1],
+        cluster_size,
+        two_shot,
+        expert_weights.shape[1],
+        expert_weights.dtype,
+    ).run(
+        comm,
+        quantized,
+        scales,
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        residual,
+        residual_out,
+        norm_weight,
+        float(eps),
+    )
+    return quantized, scales, residual_out
 
 
 # Qwen4 decode
