@@ -243,23 +243,60 @@ class TestSharedStorageRead(CustomTestCase):
         )
         return list(cc.prefetch_buffer.queue)
 
-    def test_waiter_deadline_keeps_owner_and_other_waiter(self):
+    def test_waiter_deadline_before_owner_ack(self):
+        self._check_waiter_deadline_accounting(poll_first=True)
+
+    def test_owner_ack_before_waiter_deadline_poll(self):
+        self._check_waiter_deadline_accounting(poll_first=False)
+
+    def _check_waiter_deadline_accounting(self, *, poll_first):
+        """A successful owner ACK must retain a waiter's prior deadline verdict,
+        even when admission has not polled it yet; live waiters remain cache hits.
+        """
+        cache = self.cache
+        cache.enable_storage_metrics = True
+        cache.storage_metrics_collector = Mock()
         expired = self.add("expired")
         waiting = self.add("waiting")
         self.assertEqual(self.drain(), [self.owner])
-        self.assertFalse(self.cache.check_prefetch_progress(waiting.handle))
-        self.cache._mark_prefetch_deadline_expired(expired)
-        expired.mark_terminate()
-        self.assertTrue(self.cache.check_prefetch_progress(expired.handle))
-        self.assertEqual(set(self.cache.ongoing_prefetch), {_REQ, waiting.handle})
-        self.owner.completed_tokens = 8
-        self.cache._handle_prefetch_result(self.owner)
-        self.assertTrue(self.cache.check_prefetch_progress(waiting.handle))
-        self.assertEqual(self.cache.ongoing_prefetch, {})
-        self.assertEqual(self.cache._shared_storage_reads, {})
-        self.assertEqual(self.cache.cache_controller.prefetch_tokens_occupied, 0)
-        self.assertEqual(self.cache.dec_host_lock_ref.call_count, 3)
-        self.cache.tree_core.insert_host.assert_called_once()
+        with patch("time.perf_counter", return_value=100.0):
+            self.assertFalse(cache.check_prefetch_progress(expired.handle))
+        with patch("time.perf_counter", return_value=200.0):
+            self.assertFalse(cache.check_prefetch_progress(waiting.handle))
+            cache._vote_prefetch_deadlines()
+        self.assertTrue(expired.deadline_expired)
+        self.assertFalse(waiting.deadline_expired)
+        self.assertFalse(self.owner.deadline_expired)
+        if poll_first:
+            self.assertTrue(cache.check_prefetch_progress(expired.handle))
+            self.assertEqual(set(cache.ongoing_prefetch), {_REQ, waiting.handle})
+
+        cache.cache_controller.ack_prefetch_queue.put(
+            SimpleNamespace(
+                operation=self.owner,
+                completed_tokens=8,
+                pool_hits=None,
+                completed_req=True,
+            )
+        )
+        cache._drain_storage_control_queues_impl(0, 1, 0, 0, {}, log_metrics=True)
+        self.assertTrue(cache.check_prefetch_progress(expired.handle))
+        self.assertTrue(cache.check_prefetch_progress(waiting.handle))
+        self.assertEqual(cache.ongoing_prefetch, {})
+        self.assertEqual(cache._shared_storage_reads, {})
+        self.assertEqual(cache._retry_storage_reads, {})
+        # The owner settles its published hit when admission consumes it.
+        self.assertEqual(cache._storage_prefetch_hit_remaining_by_reqid, {_REQ: 8})
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
+        self.assertEqual(cache.dec_host_lock_ref.call_count, 3)
+        cache.tree_core.insert_host.assert_called_once()
+        unfulfilled = (
+            cache.storage_metrics_collector.log_storage_prefetch_unfulfilled_tokens
+        )
+        self.assertCountEqual(
+            [call.args for call in unfulfilled.call_args_list],
+            [(8, "deadline"), (8, "already_cached")],
+        )
 
     def test_cancelled_owner_promotes_live_waiter(self):
         cancelled = self.add("cancelled")

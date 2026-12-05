@@ -3908,7 +3908,14 @@ class UnifiedRadixCache(BasePrefixCache):
             if published:
                 # The regular admission match can now use the shared L2 prefix.
                 self.ongoing_prefetch[waiter] = waiting._replace(read_span=None)
-                self._finish_storage_prefetch(waiter, 0, reason="already_cached")
+                # Keep the rank-agreed deadline even if admission has not
+                # polled this waiter before the owner's successful ACK.
+                reason = (
+                    "deadline"
+                    if waiting.operation.deadline_expired
+                    else "already_cached"
+                )
+                self._finish_storage_prefetch(waiter, 0, reason=reason)
                 self.revoke_pending_prefetch(waiter)
             else:
                 # The owner stopped short or was cancelled. These requests
