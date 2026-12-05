@@ -2033,6 +2033,16 @@ class Envs:
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
+    # Comma-separated uniform verify widths for training-free adaptive DFLASH
+    # verification pruning (D-cut), e.g. "4,6,8" or "2,4,6,8" (capped at
+    # speculative_num_draft_tokens). Empty disables adaptive verify widths.
+    SGLANG_DFLASH_ADAPTIVE_VERIFY_WIDTHS = EnvStr("")
+    # Optional hard verify token budget cap (bs * K_batch <= max_tokens) for
+    # DFLASH adaptive verify widths; 0 uses the roofline throughput optimum.
+    SGLANG_DFLASH_ADAPTIVE_VERIFY_MAX_TOKENS = EnvInt(0)
+    # Minimum decode batch size at which DFLASH adaptive verify widths may
+    # prune below block_size (keeps full width at low concurrency).
+    SGLANG_DFLASH_ADAPTIVE_VERIFY_MIN_BS = EnvInt(2)
     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
