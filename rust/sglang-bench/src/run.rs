@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::args::{Args, Protocol};
 use crate::dataset::DatasetRow;
-use crate::request::{GrpcClient, RequestOutput, RequestTemplate};
+use crate::request::{GrpcClient, GrpcHeaders, RequestOutput, RequestTemplate};
 use crate::{dataset, hf, metrics, request};
 
 /// aiohttp's benchmark session allows 6 hours for one request; a long
@@ -64,7 +64,7 @@ async fn run(args: Args, worker_threads: usize) -> Result<serde_json::Value> {
     // gRPC speaks to the server through one multiplexed HTTP/2 channel; the
     // HTTP backends keep using `http`.
     let grpc = if args.protocol == Protocol::Grpc {
-        Some(connect_grpc(&base_url)?)
+        Some(connect_grpc(&base_url, &headers)?)
     } else {
         None
     };
@@ -513,12 +513,18 @@ fn build_headers(args: &Args) -> Result<HeaderMap> {
 /// Open the api.v1 channel. One connection carries every request stream,
 /// multiplexed by HTTP/2; it connects on first use so a server that is still
 /// starting is handled by the readiness poll rather than here.
-fn connect_grpc(base_url: &str) -> Result<GrpcClient> {
+fn connect_grpc(base_url: &str, headers: &HeaderMap) -> Result<GrpcClient> {
     let channel = tonic::transport::Endpoint::from_shared(base_url.to_owned())
         .with_context(|| format!("{base_url} is not a valid gRPC endpoint"))?
         .connect_timeout(Duration::from_secs(5))
         .connect_lazy();
-    Ok(GrpcClient::new(channel).max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE))
+    Ok(
+        api::sglang_service_client::SglangServiceClient::with_interceptor(
+            channel,
+            GrpcHeaders(headers.clone()),
+        )
+        .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE),
+    )
 }
 
 /// What the server says about itself, in the shape both transports share.
@@ -700,10 +706,30 @@ mod tests {
             "X-Route: a",
             "--header",
             "X-Other: b",
+            "--header",
+            "Authorization: Bearer benchmark-test-key",
         ]);
         let headers = build_headers(&args).unwrap();
         assert_eq!(headers["x-route"], "a");
         assert_eq!(headers["x-other"], "b");
+        assert_eq!(headers["authorization"], "Bearer benchmark-test-key");
+
+        let mut request = tonic::Request::new(());
+        request
+            .metadata_mut()
+            .insert("x-existing", "kept".parse().unwrap());
+        request.set_timeout(Duration::from_secs(5));
+        let timeout = request.metadata().get("grpc-timeout").unwrap().clone();
+        let request =
+            tonic::service::Interceptor::call(&mut GrpcHeaders(headers), request).unwrap();
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            "Bearer benchmark-test-key"
+        );
+        assert_eq!(request.metadata().get("x-route").unwrap(), "a");
+        assert_eq!(request.metadata().get("x-other").unwrap(), "b");
+        assert_eq!(request.metadata().get("x-existing").unwrap(), "kept");
+        assert_eq!(request.metadata().get("grpc-timeout"), Some(&timeout));
     }
 
     /// A malformed `--header` is rejected rather than dropped, since a header
