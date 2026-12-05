@@ -1137,12 +1137,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         runner = self.model_runner
         running = int(runner.max_running_requests or bs)
         # Admission stops at the micro-batch (Scheduler.get_num_allocatable_reqs),
-        # which defaults to the running limit split over the PP stages.
-        parallel = get_parallel()
-        running = min(
-            running,
-            parallel.pp_max_micro_batch_size or max(running // parallel.pp_size, 1),
-        )
+        # which defaults to the running limit split over the PP stages. A PD
+        # decode server admits prebuilt batches up to the running limit instead.
+        if get_disagg().disaggregation_mode != "decode":
+            parallel = get_parallel()
+            running = min(
+                running,
+                parallel.pp_max_micro_batch_size or max(running // parallel.pp_size, 1),
+            )
         # Each request of a verify round holds its decode reserve in the KV pool
         # (the scheduler retracts the rest first). Known once the pool is sized.
         pool = getattr(runner, "token_to_kv_pool", None)

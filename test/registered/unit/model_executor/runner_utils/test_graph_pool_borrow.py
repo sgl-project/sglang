@@ -1194,6 +1194,21 @@ class TestGraphPoolBorrow(CustomTestCase):
                 self.assertEqual(result.sampling_input_bytes, eager_bs * 4 * 32 * 4)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_dflash_prewarm_ignores_the_admission_cap_on_a_decode_server(self):
+        """A PD decode server admits prebuilt batches up to the running limit
+        (_get_new_prebuilt_batch), not the micro-batch: a cap that would stop
+        the rehearsal at the graph batch does not apply there."""
+        self.disagg.disaggregation_mode = "decode"
+        worker, buffer = self._past_the_graph_worker()
+
+        with get_parallel().override(pp_size=1, pp_max_micro_batch_size=2):
+            seen, result = self._rehearse_logits(worker)
+
+        self.assertEqual(self._on_buffer(seen, buffer), [True, False])
+        self.assertEqual(tuple(seen[1][0].shape), (16, 32))
+        self.assertEqual(result.sampling_input_bytes, 4 * 4 * 32 * 4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_dflash_prewarm_stops_at_what_the_kv_pool_holds(self):
         """Each request of a verify round holds its decode reserve in the KV
         pool, and the scheduler retracts the rest first: a batch the sized pool
