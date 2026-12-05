@@ -981,10 +981,9 @@ class Engine(EngineScoreMixin, EngineBase):
                         scheduler_inits.append((reader, scheduler_args))
                         scheduler_pipe_readers.append(reader)
 
-            for reader, scheduler_args in scheduler_inits:
-                # A rank that died before reading is reported by the ready wait.
-                with contextlib.suppress(BrokenPipeError):
-                    reader.send((scheduler_args, ()))
+            _send_scheduler_args(
+                scheduler_inits=scheduler_inits, scheduler_procs=scheduler_procs
+            )
 
         local_scheduler_procs = list(scheduler_procs)
         if use_dp_controller:
@@ -2035,6 +2034,24 @@ def _scheduler_died_error(rank: int, proc) -> RuntimeError:
         f"If exit code is -9 (SIGKILL), a common cause is the OS OOM killer. "
         f"Run `dmesg -T | grep -i oom` to check."
     )
+
+
+def _send_scheduler_args(scheduler_inits: List, scheduler_procs: List) -> None:
+    try:
+        for reader, scheduler_args in scheduler_inits:
+            # A rank that died before reading is reported by the ready wait.
+            with contextlib.suppress(BrokenPipeError):
+                reader.send((scheduler_args, ()))
+    except BaseException:
+        # Ranks still in recv() wait for as long as anything holds their reader,
+        # such as a caller that keeps the traceback.
+        for reader, _ in scheduler_inits:
+            reader.close()
+        for proc in scheduler_procs:
+            proc.kill()
+        for proc in scheduler_procs:
+            proc.join()
+        raise
 
 
 def _wait_for_scheduler_ready(
