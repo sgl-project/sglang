@@ -1049,6 +1049,54 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(2048):
                 validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
 
+            # --max-total-tokens 2048 caps the automatic pool to 1024 reqs/worker
+            # (512 rows/rank on TP4/DP2).
+            declare_resolution(
+                auto_pool,
+                "test_qwen3_kv_limited_pool",
+                max_total_tokens=2048,
+            )
+            with cap.override(512):
+                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+            with (
+                cap.override(511),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 512"
+                ),
+            ):
+                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+
+            # MiniMax-M3.1 NVFP4 + flashinfer_trtllm_routed bypasses MegaMoE on
+            # ordinary decode, but still calls it for speculative verify.
+            minimax_decode = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                moe_runner_backend="flashinfer_trtllm_routed",
+                tp_size=4,
+                attn_dp_size=1,
+                ep_size=4,
+                disaggregation_mode="decode",
+            )
+            with cap.override(256):
+                validate_mega_moe_token_budget(
+                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                )
+            declare_resolution(
+                minimax_decode,
+                "test_minimax_spec_verify",
+                speculative_algorithm="EAGLE",
+                speculative_num_draft_tokens=4,
+            )
+            with (
+                cap.override(256),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank"
+                ),
+            ):
+                validate_mega_moe_token_budget(
+                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                )
+
             # TP4/EP4 decode with attn_dp_size=1 also slices sparse FFN over TP
             # unless --disable-attn-tp-gather leaves batches unpadded.
             tp4_decode = ServerArgs(

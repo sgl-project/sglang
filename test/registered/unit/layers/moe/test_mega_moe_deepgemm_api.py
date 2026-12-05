@@ -123,6 +123,29 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             ):
                 self.assertFalse(mega_moe.should_use_mega_moe(moe, local))
 
+            # With attn_dp_size == 1 (e.g. TP4/EP4), use local FFN input rows
+            # even when get_dp_global_num_tokens() publishes the pre-slice count.
+            with (
+                get_context().override_server_args(
+                    tp_size=4,
+                    attn_dp_size=1,
+                    ep_size=4,
+                    _model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(architectures=[])
+                    ),
+                ),
+                cap.override(256),
+                patch.object(mega_moe, "get_dp_global_num_tokens", return_value=[512]),
+            ):
+                self.assertTrue(
+                    mega_moe.should_use_mega_moe(localized_moe, torch.empty((128, 1)))
+                )
+                self.assertFalse(
+                    mega_moe.should_use_mega_moe(moe, torch.empty((257, 1)))
+                )
+                with self.assertRaisesRegex(AssertionError, "257 tokens per rank"):
+                    mega_moe.should_use_mega_moe(localized_moe, torch.empty((257, 1)))
+
     def test_selector_singleton_dp_counts_stay_rank_consistent(self):
         from sglang.srt.layers.dp_attention import (
             DpPaddingMode,
