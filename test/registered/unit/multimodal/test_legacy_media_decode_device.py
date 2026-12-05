@@ -42,8 +42,10 @@ class _FakeCuda:
     def __init__(self):
         self._current = _ThreadDevice()
         self.used = []
+        self.set_calls = []
 
     def set_device(self, device):
+        self.set_calls.append(int(device))
         self._current.index = int(device)
 
     def current_device(self):
@@ -85,18 +87,21 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        server_args = ServerArgs(
+        self.server_args = ServerArgs(
             model_path="dummy", base_gpu_id=1, mm_process_config={}
         )
-        publish(server_args, role="tokenizer")
-        self.processor = _StubProcessor(
-            None,
-            server_args,
-            PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-            None,
-            skip_mm_pool=True,
+        publish(self.server_args, role="tokenizer")
+        self.processor = self._make_processor(image_processor=object())
+
+    def _make_processor(self, **hf_attrs):
+        hf_processor = PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer())
+        for name, value in hf_attrs.items():
+            setattr(hf_processor, name, value)
+        processor = _StubProcessor(
+            None, self.server_args, hf_processor, None, skip_mm_pool=True
         )
-        self.addCleanup(self.processor.shutdown)
+        self.addCleanup(processor.shutdown)
+        return processor
 
     def _load(self, data, modality):
         return self.processor.io_executor.submit(
@@ -143,6 +148,13 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
             video.get_frames_at([0])
 
         self.assertEqual(set(self.cuda.used), {1})
+
+    def test_processor_without_visual_media_opens_no_context(self):
+        """set_device opens a CUDA context, about 0.5 GiB on the serving GPU,
+        which an audio-only processor never needed."""
+        processor = self._make_processor()
+        processor.io_executor.submit(lambda: None).result()
+        self.assertEqual(self.cuda.set_calls, [])
 
 
 if __name__ == "__main__":

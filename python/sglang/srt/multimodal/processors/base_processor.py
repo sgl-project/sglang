@@ -3,7 +3,6 @@ import concurrent
 import concurrent.futures
 import concurrent.futures.process
 import dataclasses
-import functools
 import multiprocessing as mp
 import os
 import re
@@ -417,10 +416,23 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         super().shutdown()
 
     def _worker_thread_initializer(self):
-        # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
         if not is_cuda_alike():
             return None
-        return functools.partial(torch.cuda.set_device, self.server_args.base_gpu_id)
+        return self._bind_worker_thread_to_base_gpu
+
+    def _bind_worker_thread_to_base_gpu(self):
+        # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
+        # set_device opens a CUDA context, so bind only a processor that can
+        # decode images or video on the GPU.
+        processor = self._processor
+        visual = hasattr(processor, "image_processor") or hasattr(
+            processor, "video_processor"
+        )
+        gpu_decode = self.gpu_image_decode or (
+            self.gpu_video_decode and self.video_preprocessing_device != "cpu"
+        )
+        if visual and gpu_decode:
+            torch.cuda.set_device(self.server_args.base_gpu_id)
 
     def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
         start_method = (
