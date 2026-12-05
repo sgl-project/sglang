@@ -27,6 +27,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
     _preprocess_image,
     _resize_with_pad_image_tensor,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.vla import cuda_graph
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
     VLADenoiseGraphRunner,
@@ -795,7 +796,10 @@ def test_prepare_denoise_layout_matches_per_step_construction():
     assert torch.equal(full_attention_positions, expected_positions)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pi0.5 compacts CUDA K/V")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform.is_cuda(),
+    reason="Pi0.5 prefix compaction requires an NVIDIA CUDA GPU",
+)
 def test_compacted_prefix_visibility_separates_action_graph_signatures():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     nn.Module.__init__(model)
