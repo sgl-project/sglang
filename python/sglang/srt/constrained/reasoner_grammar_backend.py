@@ -22,7 +22,7 @@ import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from sglang.srt.environ import envs
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import ErgoReasoningDetector, ReasoningParser
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 
@@ -397,7 +397,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         return self.apply_vocab_mask_fn
 
     def copy(self):
-        new_obj = ReasonerGrammarObject(
+        new_obj = type(self)(
             grammar=self.grammar.copy() if self.grammar is not None else None,
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,
@@ -446,6 +446,140 @@ class ReasonerGrammarObject(BaseGrammarObject):
             self._finished = finished
 
 
+class ErgoReasonerGrammarObject(ReasonerGrammarObject):
+    def __init__(self, *args, think_open_id: Optional[int] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.think_open_id = think_open_id
+        self._block_start = self._grammar_tokens = 0
+        self._reopen_stack: List[Tuple[int, int, int]] = []
+        self._grammar_steps: List[bool] = []
+
+    def maybe_init_reasoning(self, reasoning: bool):
+        super().maybe_init_reasoning(reasoning)
+        self._block_start = self._grammar_tokens = 0
+        self._reopen_stack.clear()
+        self._grammar_steps.clear()
+
+    def _block_is_empty(self) -> bool:
+        return (
+            self._is_thinking()
+            and self._matched_think_end_tokens == 0
+            and self.tokens_in_think == self._block_start + len(self._opening)
+        )
+
+    def _grammar_allows_reopen(self, token: int) -> bool:
+        g, b = self.grammar, BaseGrammarObject
+        c = type(g)
+        if g.is_terminated():
+            return False
+        if self.tokens_in_think >= 0 and (
+            not self._grammar_tokens or c.try_accept_tokens is b.try_accept_tokens
+        ):
+            return True
+        if c.try_accept_tokens is b.try_accept_tokens or c.rollback is b.rollback:
+            return False
+        prev = g.current_token
+        if not g.try_accept_tokens([token]):
+            return False
+        g.rollback(1)
+        g.current_token = prev
+        return True
+
+    def transfer_state(self, token: int) -> None:
+        if (
+            self._is_generation()
+            and token == self.think_open_id
+            and not self.is_terminated()
+        ):
+            s = (self.tokens_in_think, self.tokens_after_end, self._block_start)
+            self._reopen_stack.append(s)
+            self.tokens_in_think = self._block_start = max(0, self.tokens_in_think)
+            self.tokens_after_end = -1
+            self._matched_think_end_tokens = self._matched_tool_start_tokens = 0
+            return
+        super().transfer_state(token)
+
+    def rollback_state(self):
+        if self._is_thinking() and self._reopen_stack and self._block_is_empty():
+            t_in, t_after, b_start = self._reopen_stack.pop()
+            self.tokens_in_think, self.tokens_after_end = t_in, t_after
+            self._block_start = b_start
+            self._matched_think_end_tokens = self._matched_tool_start_tokens = 0
+            return
+        super().rollback_state()
+
+    def accept_token(self, token: int):
+        if self.grammar is not None and not self.reasoning_in_grammar:
+            if (
+                self._is_generation()
+                and token == self.think_open_id
+                and self._grammar_allows_reopen(token)
+            ):
+                self.current_token = token
+                self._grammar_steps.append(False)
+                self.transfer_state(token)
+                return
+            active = self._grammar_active()
+            super().accept_token(token)
+            self._grammar_steps.append(active)
+            self._grammar_tokens += int(active)
+            return
+        super().accept_token(token)
+
+    def rollback(self, k):
+        if self.grammar is not None and not self.reasoning_in_grammar:
+            n = min(k, len(self._grammar_steps))
+            steps = sum(self._grammar_steps.pop() for _ in range(n))
+            self._grammar_tokens -= steps
+            if self._is_generation() and k > self.tokens_after_end:
+                steps += self._tool_start_prefix_len
+            if steps > 0:
+                self.grammar.rollback(steps)
+            for _ in range(k):
+                self.rollback_state()
+            return
+        super().rollback(k)
+
+    def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
+        super().fill_vocab_mask(vocab_mask, idx)
+        if self._is_generation() and (open_id := self.think_open_id) is not None:
+            exhausted = (
+                self.enable_token_filter
+                and self.max_think_tokens >= 0
+                and max(0, self.tokens_in_think) >= self.max_think_tokens
+            )
+            if exhausted:
+                self._do_token_filter(
+                    vocab_mask, [open_id], idx, False, self.grammar is None
+                )
+            elif (
+                self.grammar is not None
+                and not self.reasoning_in_grammar
+                and not self._grammar_tokens
+                and self.tokens_in_think >= 0
+                and not self.grammar.is_terminated()
+            ):
+                self._do_token_filter(vocab_mask, [open_id], idx, True, False)
+            return
+        if not self.enable_token_filter:
+            return
+        if self._block_is_empty() and self._can_think_more():
+            reset = self.grammar is None and self.think_excluded_token_ids is None
+            self._do_token_filter(
+                vocab_mask, list(self.think_end_ids), idx, False, reset
+            )
+
+    def copy(self):
+        n = super().copy()
+        n.think_open_id, n._block_start = self.think_open_id, self._block_start
+        n._reopen_stack, n._grammar_tokens = (
+            list(self._reopen_stack),
+            self._grammar_tokens,
+        )
+        n._grammar_steps = list(self._grammar_steps)
+        return n
+
+
 class ReasonerGrammarBackend(BaseGrammarBackend):
     def __init__(
         self,
@@ -492,6 +626,12 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
+        is_ergo = isinstance(detector, ErgoReasoningDetector)
+        self._grammar_object_cls = (
+            ErgoReasonerGrammarObject if is_ergo else ReasonerGrammarObject
+        )
+        proto = getattr(tokenizer, "control_protocol", None) if is_ergo else None
+        self._think_open_id = getattr(proto, "reasoning_open_id", None)
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
             self.grammar_backend.reserve_framing_tokens(
@@ -521,11 +661,16 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
     ) -> Optional[List[int]]:
         excluded_ids = []
-        if (not self.enable_strict_thinking) or (
-            not reasoning_parser.detector.think_excluded_tokens
-        ):
+        if not self.enable_strict_thinking:
             return None
-        for token in reasoning_parser.detector.think_excluded_tokens:
+        detector = reasoning_parser.detector
+        get_excluded_ids = getattr(detector, "get_think_excluded_token_ids", None)
+        if get_excluded_ids is not None:
+            # A detector framing by token ids names them; no text encodes to them.
+            return get_excluded_ids(tokenizer) or None
+        if not detector.think_excluded_tokens:
+            return None
+        for token in detector.think_excluded_tokens:
             new_ids = tokenizer.encode(token, add_special_tokens=False)
             if not new_ids:
                 raise ValueError(
@@ -548,7 +693,9 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 move_vocab_mask_fn=self.grammar_backend.move_vocab_mask,
                 apply_vocab_mask_fn=self.grammar_backend.apply_vocab_mask,
             )
-        obj = ReasonerGrammarObject(
+        if self._grammar_object_cls is ErgoReasonerGrammarObject:
+            mask_fns["think_open_id"] = self._think_open_id
+        obj = self._grammar_object_cls(
             grammar=grammar,
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,

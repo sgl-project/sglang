@@ -807,6 +807,9 @@ class AnthropicServing:
             )
 
         chat_request = ChatCompletionRequest(**request_data)
+        adapter = getattr(self.openai_serving_chat, "encoding_adapter", None)
+        if fn := getattr(adapter, "joined_assistant_indices", None):
+            chat_request._joined_assistant_indices = fn(openai_messages)
 
         if anthropic_request.thinking is not None:
             if anthropic_request.thinking.budget_tokens is not None:

@@ -615,8 +615,8 @@ sgl-eval run gsm8k \\
         match: { hw: "gb300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl(nvCoreEnv),
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb300", quant: "mxfp4", strategy: "balanced" },
@@ -700,8 +700,8 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: nvCoreEnv,
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: [cap(2048), ...nvCoreEnv],
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
         match: { hw: "b300", quant: "mxfp4", strategy: "balanced" },
@@ -750,8 +750,8 @@ sgl-eval run gsm8k \\
         match: { hw: "gb200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "unverified",
-        env: mnnvl(nvCoreEnv),
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb200", quant: "mxfp4", strategy: "balanced" },
@@ -803,8 +803,8 @@ sgl-eval run gsm8k \\
         match: { hw: "b200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: nvCoreEnv,
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: [cap(2048), ...nvCoreEnv],
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
         match: { hw: "b200", quant: "mxfp4", strategy: "balanced" },
