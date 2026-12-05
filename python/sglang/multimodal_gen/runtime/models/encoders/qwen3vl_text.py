@@ -55,6 +55,9 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig as SrtQuantizationConfig,
 )
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding as SrtVocabParallelEmbedding,
+)
 from sglang.srt.model_executor.prefill_only import (
     eager_graphs,
     prefill_only,
@@ -376,6 +379,21 @@ class Qwen3VLTextModel(Qwen3LLMModel):
     def drop_final_norm(self) -> None:
         """Return the last layer's residual stream instead of normalizing it."""
         self.norm = _ResidualReadout()
+
+    def keep_whole_embedding(self) -> None:
+        """Hold the whole vocabulary table on every rank, before weights load.
+
+        Layerwise offload keeps an unsharded table in host memory and gathers
+        there; a sharded one stays on the device, since its all-reduce needs a
+        device tensor.
+        """
+        table = self.embed_tokens
+        self.embed_tokens = SrtVocabParallelEmbedding(
+            table.org_vocab_size,
+            table.embedding_dim,
+            params_dtype=table.weight.dtype,
+            enable_tp=False,
+        )
 
     def _attention(self, q, k, v, seq_lens, scale):
         if q.dtype == torch.float32:
