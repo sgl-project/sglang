@@ -49,7 +49,7 @@ def _extend(kernel, states, indices, num_seqs):
     gate = torch.zeros((1, num_seqs, 1))
     with patch(
         "sglang.kernels.ops.attention.fla.l2norm.gdn_prefill_qkv_prepare_fwd",
-        side_effect=lambda q, k, v: (q, k, v),
+        side_effect=lambda q, k, v, qk_planes=False: (q, k, v),
     ):
         kernel.extend(
             qkv,

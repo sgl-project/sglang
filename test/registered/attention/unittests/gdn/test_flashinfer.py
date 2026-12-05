@@ -352,7 +352,7 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
         extend_lens=(64, 65, 129),
     )
 
-    def test_prefill_tracked_state_checkpoints(self):
+    def _tracked_checkpoint_fixture(self):
         fixture = build_gdn_attention_fixture(
             self,
             self.CHECKPOINT_CASE,
@@ -374,7 +374,11 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
             dtype=torch.int64,
             device="cuda",
         )
+        return fixture
 
+    def test_prefill_tracked_state_checkpoints(self):
+        fixture = self._tracked_checkpoint_fixture()
+        batch = fixture.forward_batch
         cache = fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0)
         initial_conv = cache.conv[0].clone()
         initial_ssm = cache.temporal.clone()
@@ -396,24 +400,106 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
             flashinfer_tracked, triton_tracked, atol=3e-2, rtol=3e-2
         )
 
+    def test_prefill_fusion_is_bit_identical_through_forward_extend(self):
+        import flashinfer.gdn_prefill
+
+        fixture = self._tracked_checkpoint_fixture()
+        linear_backend = fixture.backend.linear_attn_backend
+        cache = fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0)
+        initial = cache.conv[0].clone(), cache.temporal.clone()
+        # Three sequences of four heads fit FlashInfer's context-parallel bound;
+        # a zero bound forces sparse checkpoints.
+        linear_backend._max_context_parallel_prefill_seqs = 0
+        results = []
+        # Sparse checkpoints run the native kernel; keep the dense run there too.
+        with patch.object(
+            flashinfer.gdn_prefill, "should_use_cp_host", return_value=False
+        ):
+            for prefill_fusion in (False, True):
+                cache.conv[0].copy_(initial[0])
+                cache.temporal.copy_(initial[1])
+                linear_backend._flashinfer_prefill_fusion = prefill_fusion
+                output = run_gdn_fixture_eager(fixture)
+                results.append((output, cache.conv[0].clone(), cache.temporal.clone()))
+
+        # Only packed checkpoints 1 and 3, the tracked ones, are stored.
+        rows = linear_backend.forward_metadata.state_checkpoint_indices
+        self.assertEqual(rows.tolist(), [-1, 0, -1, 1])
+        for dense, sparse in zip(*results):
+            torch.testing.assert_close(sparse, dense, rtol=0, atol=0)
+
+    def test_sparse_prefill_checkpoints_match_dense_checkpoints(self):
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            FlashInferGDNKernel,
+        )
+
+        torch.manual_seed(0)
+        # Two sequences of 48 v heads: FlashInfer's policy keeps both calls native.
+        lens, every, num_qk_heads, num_v_heads = (1000, 300), 64, 16, 48
+        tokens = sum(lens)
+
+        def unit_rows(num_heads):
+            x = torch.randn(1, tokens, num_heads, self.HEAD_DIM, device="cuda")
+            return torch.nn.functional.normalize(x, dim=-1).bfloat16()
+
+        q, k = unit_rows(num_qk_heads), unit_rows(num_qk_heads)
+        v = torch.randn(1, tokens, num_v_heads, self.HEAD_DIM, device="cuda") * 0.5
+        v = v.bfloat16()
+        g = -torch.rand(1, tokens, num_v_heads, device="cuda") * 0.1
+        beta = torch.rand(1, tokens, num_v_heads, device="cuda")
+        pool = torch.randn(4, num_v_heads, self.HEAD_DIM, self.HEAD_DIM, device="cuda")
+        pool = (pool * 0.1).bfloat16()
+        counts = [n // every for n in lens]
+        cu_starts = torch.tensor([0, counts[0], sum(counts)], device="cuda")
+        tracked = [counts[0] - 3, counts[0] + 1]
+        rows = torch.full((sum(counts),), -1, dtype=torch.int32, device="cuda")
+        rows[tracked] = torch.arange(len(tracked), dtype=torch.int32, device="cuda")
+        kernel = FlashInferGDNKernel()
+        results = []
+        for indices, num_checkpoints in ((None, sum(counts)), (rows, len(tracked))):
+            states = pool.clone()
+            out, _, h = kernel.extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=states,
+                cache_indices=torch.tensor([2, 3], dtype=torch.int32, device="cuda"),
+                query_start_loc=torch.tensor(
+                    [0, lens[0], tokens], dtype=torch.int32, device="cuda"
+                ),
+                state_checkpoint_cu_starts=cu_starts,
+                num_state_checkpoints=num_checkpoints,
+                state_checkpoint_every_n_tokens=every,
+                state_checkpoint_indices=indices,
+            )
+            results.append(
+                (out, states, h[0] if indices is not None else h[0][tracked])
+            )
+        for dense, sparse in zip(*results):
+            torch.testing.assert_close(sparse, dense, rtol=0, atol=0)
+
     def test_prewarm_leaves_no_prefill_variant_to_compile_while_serving(self):
         # Qwen3.5-like heads: FlashInfer runs one sequence on its
         # context-parallel kernel and three on its native kernel, on SM90 and
-        # on SM100.
-        assert_prewarm_leaves_nothing_to_compile(
-            self,
-            [
-                prewarm_case("one_sequence", 16, 32, (0,), (192,), [129]),
-                prewarm_case(
-                    "three_sequences",
-                    16,
-                    32,
-                    (0, 64, 128),
-                    (64, 65, 129),
-                    [64, 129, 257],
-                ),
-            ],
-        )
+        # on SM100; with the fusion, the three store sparse checkpoints.
+        cases = [
+            prewarm_case("one_sequence", 16, 32, (0,), (192,), [129]),
+            prewarm_case(
+                "three_sequences",
+                16,
+                32,
+                (0, 64, 128),
+                (64, 65, 129),
+                [64, 129, 257],
+            ),
+        ]
+        for prefill_fusion in (False, True):
+            with self.subTest(prefill_fusion=prefill_fusion):
+                assert_prewarm_leaves_nothing_to_compile(
+                    self, cases, prefill_fusion=prefill_fusion
+                )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "the prewarm runs on a CUDA stream")
