@@ -111,14 +111,20 @@ def _create_linear_attention_backend(runner, fallback):
     from sglang.srt.platforms import current_platform
 
     factory = fallback
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+            get_linear_attention_backend,
+        )
+
+        factory = get_linear_attention_backend(fallback)
     if current_platform.is_out_of_tree():
-        backend_class_name = f"{fallback.__module__}.{fallback.__qualname__}"
+        backend_class_name = f"{factory.__module__}.{factory.__qualname__}"
         factory = OOT_LINEAR_ATTENTION_BACKENDS.get(
             current_platform.get_dispatch_key_name(), {}
-        ).get(backend_class_name, fallback)
+        ).get(backend_class_name, factory)
     backend = factory(runner)
     if factory is not fallback:
-        logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
+        logger.info("Using linear attention backend: %s", type(backend).__name__)
     return backend
 
 

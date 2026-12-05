@@ -20,6 +20,7 @@ def _view(**fields):
         attention_backend="intel_xpu",
         prefill_attention_backend=None,
         decode_attention_backend=None,
+        speculative_draft_attention_backend=None,
         page_size=None,
         uses_mamba_radix_cache=False,
         mamba_radix_cache_strategy="auto",
