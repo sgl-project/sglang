@@ -1191,6 +1191,7 @@ def commit_mamba_states_after_verify(
         )
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
+        is_tree = (get_spec().speculative_eagle_topk or 1) > 1
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
             # The ring rows the forward resolved, never the live request table.
@@ -1206,6 +1207,9 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            # a draft tree: the fold follows the accepted path through the ring
+            accept_index=accept_index if is_tree else None,
+            draft_token_num=draft_token_num,
         )
         return
 
