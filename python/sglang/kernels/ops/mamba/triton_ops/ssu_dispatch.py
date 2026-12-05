@@ -335,7 +335,9 @@ def selective_state_update(
     """Dispatch selective-state-update to the configured backend.
 
     This function provides a unified interface regardless of the underlying
-    backend. Ascend tensors use the public sgl-kernel-npu operator.
+    backend. Backend-specific argument adaptation is handled inside each
+    :class:`MambaSSUBackend` subclass.
+    On Ascend, the backend calls the public sgl-kernel-npu operator.
 
     Args:
         state: SSM state tensor (batch, nheads, dim, dstate)
@@ -357,13 +359,12 @@ def selective_state_update(
         intermediate_state_indices: (batch,) tensor of indices for intermediate_states_buffer operations.
             If provided, uses these indices instead of state_batch_indices for the buffer.
     """
-    backend = _mamba_ssu_backend
-    assert backend is not None, (
+    assert _mamba_ssu_backend is not None, (
         "Mamba selective_state_update backend not initialized. "
         "Call initialize_mamba_selective_state_update_backend() first."
     )
 
-    backend(
+    _mamba_ssu_backend(
         state,
         x,
         dt,
