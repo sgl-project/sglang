@@ -440,21 +440,21 @@ def _normalize_qwen4_request(
 ) -> None:
     """Resolve the request's thinking inputs into Qwen4's two template kwargs.
 
-    An effort given as a template kwarg is final. Otherwise a thinking toggle
-    outranks the request's effort tier, and the server's default template kwargs
-    only fill what the request left unset.
+    The template toggle takes precedence over thinking.type. A template effort
+    wins over the request's effort tier and must agree with the chosen toggle.
+    Without a template effort, an explicit toggle outranks the request's
+    effort tier. Server defaults fill in the remaining settings.
     """
     kwargs = dict(request.chat_template_kwargs or {})
+    if request._enable_thinking_from_effort:
+        kwargs.pop("enable_thinking", None)
     enable, effort = _qwen4_thinking_kwargs(kwargs)
     if effort is None:
         if request.reasoning_effort is not None:
             effort = _qwen4_reasoning_effort(request.reasoning_effort)
-        thinking_type = (
-            request.thinking.get("type") if isinstance(request.thinking, dict) else None
-        )
         if enable is False:
             effort = "off"
-        elif effort == "off" and thinking_type is not None:
+        elif enable is True and effort == "off":
             effort = None
     if effort is None:
         default_enable, default_effort = _qwen4_thinking_kwargs(default_template_kwargs)
@@ -472,6 +472,7 @@ def _normalize_qwen4_request(
             kwargs["thinking"] = kwargs["enable_thinking"]
     request.chat_template_kwargs = kwargs
     request.reasoning_effort = None
+    request._enable_thinking_from_effort = False
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -1346,7 +1347,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.return_output_ids_in_sglext = True
 
         reasoning_effort = None
-        if not uses_hunyuan_reasoning_effort(
+        if not self.uses_qwen4_thinking_kwargs and not uses_hunyuan_reasoning_effort(
             self.reasoning_parser, self.template_manager.reasoning_config
         ):
             reasoning_effort = (

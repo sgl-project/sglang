@@ -526,6 +526,95 @@ class InputMessageConstructionTestCase(CustomTestCase):
             pass
 
 
+class Qwen4ThinkingTestCase(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        tokenizer_manager = MockTokenizerManager()
+        tokenizer_manager.server_args.reasoning_parser = "qwen4"
+        template_manager = MockTemplateManager()
+        template_manager.chat_template_name = None
+        self.serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+        self.tokenizer = tokenizer_manager.tokenizer
+        self.tokenizer.apply_chat_template.return_value = "rendered"
+
+    def _request(self, effort=None, template=None):
+        body = {"model": "x", "input": "hi", "store": False}
+        if effort is not None:
+            body["reasoning"] = {"effort": effort}
+        if template is not None:
+            body["chat_template_kwargs"] = template
+        return ResponsesRequest.model_validate(body)
+
+    def test_resolves_request_effort_and_template_overrides(self):
+        """Effort-derived toggles must not conflict with an explicit override."""
+        # (reasoning.effort, request kwargs, server kwargs, result)
+        cases = (
+            (None, {}, {}, None),
+            (None, {}, {"enable_thinking": False}, "off"),
+            (None, {}, {"reasoning_effort": "low"}, "low"),
+            ("none", {}, {"reasoning_effort": "high"}, "off"),
+            ("high", {}, {"enable_thinking": False}, "high"),
+            (
+                "low",
+                {"reasoning_effort": "off"},
+                {"reasoning_effort": "high"},
+                "off",
+            ),
+            (
+                "none",
+                {"reasoning_effort": "high"},
+                {"enable_thinking": False},
+                "high",
+            ),
+            ("none", {"enable_thinking": True}, {}, "high"),
+            ("high", {"enable_thinking": False}, {}, "off"),
+        )
+        for effort, template, defaults, expected in cases:
+            with self.subTest(effort=effort, template=template, defaults=defaults):
+                self.serving.default_chat_template_kwargs = defaults
+                request = self._request(effort, template)
+                _, _, _, processed = asyncio.run(
+                    self.serving._make_request(request, None, self.tokenizer)
+                )
+
+                rendered = self.tokenizer.apply_chat_template.call_args.kwargs
+                for kwargs in (rendered, request.chat_template_kwargs):
+                    self.assertEqual(kwargs.get("reasoning_effort"), expected)
+                    self.assertIs(
+                        kwargs.get("enable_thinking"),
+                        None if expected is None else expected != "off",
+                    )
+                self.assertIs(processed.require_reasoning, expected != "off")
+
+    def test_explicit_toggle_conflicts_with_template_effort(self):
+        """Conflicts must survive translation to the temporary Chat request."""
+        cases = (
+            (None, {"enable_thinking": False, "reasoning_effort": "high"}),
+            (None, {"enable_thinking": True, "reasoning_effort": "off"}),
+            ("none", {"enable_thinking": False, "reasoning_effort": "high"}),
+        )
+        self.serving.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        for effort, template in cases:
+            with self.subTest(effort=effort, template=template):
+                request = self._request(effort, template)
+                with self.assertRaisesRegex(
+                    ValueError, "Conflicting thinking settings for Qwen4"
+                ):
+                    asyncio.run(
+                        self.serving._make_request(request, None, self.tokenizer)
+                    )
+
+    def test_explicit_thinking_conflict_returns_bad_request(self):
+        request = self._request(
+            template={"enable_thinking": True, "reasoning_effort": "off"}
+        )
+        response = asyncio.run(self.serving.create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Conflicting thinking settings for Qwen4", response.body)
+
+
 class ChatToolForwardingTestCase(CustomTestCase):
     def test_make_request_passes_function_tools_to_chat_processing(self):
         serving = make_serving()
