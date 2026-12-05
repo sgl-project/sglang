@@ -229,6 +229,12 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
     configure_media_url_security(*media_url_policy)
 
 
+def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
+    # Every served vision tower casts pixel values to its patch-embed dtype,
+    # the model dtype, before any arithmetic, so casting earlier is bit-identical.
+    return model_dtype if model_dtype in (torch.bfloat16, torch.float16) else None
+
+
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     causal_media_prefix_models = ()
     causal_media_prefix_modalities = (Modality.IMAGE,)
@@ -253,12 +259,19 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # Set only where the vision tower casts pixel values to the model dtype
+    # before any arithmetic; the processor then sends them in that dtype.
+    pixel_values_in_model_dtype = False
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
     ):
         self.server_args = server_args
         self.transport_mode = transport_mode
+        if self.pixel_values_in_model_dtype:
+            self._pixel_values_dtype = _pixel_values_transport_dtype(
+                kwargs.get("model_dtype")
+            )
         self._feature_transport = MultimodalFeatureTransport(
             get_mm().mm_feature_transport,
             base_gpu_id=server_args.base_gpu_id,
@@ -1566,6 +1579,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         images: Optional[List[Any]],
     ) -> List[MultimodalDataItem]:
         """Bind model configuration before optional model-specific reshaping."""
+        for item in mm_items:
+            if item.modality in (Modality.IMAGE, Modality.VIDEO):
+                item.feature = self._cast_pixel_values(item.feature)
         self._bind_cache_namespaces(mm_items)
         return mm_items
 

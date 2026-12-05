@@ -1,4 +1,4 @@
-"""Unit tests for Qwen-VL image preprocessing: GPU chunking and transport dtype."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -16,11 +16,12 @@ from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import qwen_vl
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
     _chunk_by_byte_budget,
-    _pixel_values_transport_dtype,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -109,6 +110,7 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
         proc.precompute_hash_before_cpu_transfer = False
         proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos", "input_features"]
+        proc.processor_fingerprint = "test"
         return proc
 
     @staticmethod
@@ -119,14 +121,6 @@ class TestPixelValuesTransportDtype(CustomTestCase):
             0, 256, (64, 1536), generator=torch.Generator().manual_seed(0)
         )
         return (u8.to(torch.float32) / 255.0 - 0.5) / 0.5
-
-    def _run_finalize_hook(self, proc, items):
-        with patch.object(
-            BaseMultimodalProcessor,
-            "_postprocess_mm_items_before_transport",
-            lambda self, mm_items, *, images: mm_items,
-        ):
-            return proc._postprocess_mm_items_before_transport(items, images=None)
 
     def test_early_cast_matches_the_vision_tower_cast(self):
         """Pixels cast before transport must reach the vision tower with the
@@ -155,7 +149,9 @@ class TestPixelValuesTransportDtype(CustomTestCase):
                 MultimodalDataItem(modality=modality, feature=pixels)
                 for modality in (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
             ]
-            image, video, audio = self._run_finalize_hook(proc, items)
+            image, video, audio = proc._postprocess_mm_items_before_transport(
+                items, images=None
+            )
             for sent in (
                 artifact_pixels,
                 output["pixel_values"],
@@ -179,8 +175,9 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         pixels = self._pixels()
         for model_dtype in (torch.float32, None):
             proc = self._make(model_dtype)
-            (item,) = self._run_finalize_hook(
-                proc, [MultimodalDataItem(modality=Modality.IMAGE, feature=pixels)]
+            (item,) = proc._postprocess_mm_items_before_transport(
+                [MultimodalDataItem(modality=Modality.IMAGE, feature=pixels)],
+                images=None,
             )
             self.assertIs(item.feature, pixels)
 

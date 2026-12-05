@@ -199,15 +199,9 @@ async def preprocess_video(
     )
 
 
-def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
-    # Every served vision tower casts pixel values to its patch-embed dtype,
-    # the model dtype, before any arithmetic, so casting earlier is bit-identical.
-    return model_dtype if model_dtype in (torch.bfloat16, torch.float16) else None
-
-
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
-    _pixel_values_dtype: Optional[torch.dtype] = None
+    pixel_values_in_model_dtype = True
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
@@ -261,10 +255,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             hf_config = hf_config.thinker_config
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
-
-        self._pixel_values_dtype = _pixel_values_transport_dtype(
-            kwargs.get("model_dtype")
-        )
 
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
@@ -693,33 +683,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
         image_grid_thw = self._get_processor_output_value(result, "image_grid_thw")
         return features, image_grid_thw
-
-    def _cast_pixel_values(self, value):
-        if (
-            self._pixel_values_dtype is not None
-            and isinstance(value, torch.Tensor)
-            and value.dtype == torch.float32
-        ):
-            return value.to(self._pixel_values_dtype)
-        return value
-
-    def _move_processor_output_to_cpu(self, result):
-        # Cast while still on the GPU so the host copy moves half the bytes.
-        for key in ("pixel_values", "pixel_values_videos"):
-            if key in result:
-                result[key] = self._cast_pixel_values(result[key])
-        super()._move_processor_output_to_cpu(result)
-
-    def _postprocess_mm_items_before_transport(
-        self,
-        mm_items: List[MultimodalDataItem],
-        *,
-        images: Optional[List[Any]],
-    ) -> List[MultimodalDataItem]:
-        for item in mm_items:
-            if item.modality in (Modality.IMAGE, Modality.VIDEO):
-                item.feature = self._cast_pixel_values(item.feature)
-        return super()._postprocess_mm_items_before_transport(mm_items, images=images)
 
     def _preprocess_cost_params(self, processor, image_kwargs):
         ip = processor.image_processor

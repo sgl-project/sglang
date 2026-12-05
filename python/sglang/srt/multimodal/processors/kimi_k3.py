@@ -220,7 +220,10 @@ def _k3_video_prompt_ids(
 
 
 def _preprocess_k3_video(
-    video: VideoDecoderWrapper, media_proc_cfg: dict, config: KimiK3PreprocessConfig
+    video: VideoDecoderWrapper,
+    media_proc_cfg: dict,
+    config: KimiK3PreprocessConfig,
+    pixel_values_dtype: Optional[torch.dtype],
 ) -> tuple[tuple[int, int], list[str], int, list]:
     height, width = video.frame_shape
     indices, resize_config = _plan_k3_video(
@@ -242,6 +245,8 @@ def _preprocess_k3_video(
             config.patch_size,
             to_chw=lambda frame: frame,
         )
+        if pixel_values_dtype is not None:
+            pixel_values = pixel_values.to(pixel_values_dtype)
         _, grid_h, grid_w = grids[0].tolist()
         timestamps.append(_format_k3_timestamp(chunk[0], video.avg_fps))
         chunks.append((pixel_values, (len(chunk), grid_h, grid_w)))
@@ -498,6 +503,7 @@ class KimiK3ImageProcessor(
     SGLangBaseProcessor,
 ):
     models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
+    pixel_values_in_model_dtype = True
     causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
     artifact_modality = Modality.IMAGE
     # Preserve alpha for checkpoint-configured compositing after resize.
@@ -645,6 +651,7 @@ class KimiK3ImageProcessor(
         deferred: Optional[KimiK3DeferredPreprocessing] = None,
     ) -> KimiK3ImagePreprocessArtifact:
         """Freeze one image's prompt-independent preprocessing result."""
+        feature = self._cast_pixel_values(feature)
         # Use the same feature-hash contract as MultimodalDataItem.
         feature_hash = resolve_multimodal_item_hash(
             feature=feature, namespace=artifact_key
@@ -891,6 +898,7 @@ class KimiK3ImageProcessor(
                 video,
                 self.media_proc_cfg,
                 self._processor.preprocess_config,
+                self._pixel_values_dtype,
             )
             for video in base_output.videos
         ]
@@ -971,7 +979,8 @@ class KimiK3ImageProcessor(
 
     def _prepare_image_features(self, images, *, processor=None):
         processor = processor or self._processor
-        return processor.prepare_image_features(unwrap_kimi_images(images))
+        features, *rest = processor.prepare_image_features(unwrap_kimi_images(images))
+        return [self._cast_pixel_values(feature) for feature in features], *rest
 
     async def process_mm_data_async(
         self,
