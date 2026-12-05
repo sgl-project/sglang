@@ -126,13 +126,15 @@ def preprocess_image(
 
     # upload compact pixels; the lookup table preserves the CPU FP32 rounding
     pixels = torch.from_numpy(np.array(image)).to(device, non_blocking=True)
-    resize_rgb = get_kernel("mm.lanczos_resize")
+    resize_rgb = get_kernel("mm.resize_rgb")
     if crop == (0, 0, height, width):
         crop = None
     pixels = resize_rgb(
         pixels,
         height,
         width,
+        filter="lanczos",
+        reference="pillow",
         crop=crop,
         mean=(0.5, 0.5, 0.5),
         std=(0.5, 0.5, 0.5),
