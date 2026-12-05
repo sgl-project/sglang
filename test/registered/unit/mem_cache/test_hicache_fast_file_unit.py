@@ -661,6 +661,53 @@ class TestCapEviction(FastFileTestBase):
                 self.assertEqual(getsize(path), 80)
                 torch.testing.assert_close(b.get("same", _t(80)), _t(80, fill=2))
 
+    def test_delayed_read_stat_does_not_restore_evicted_charge(self):
+        backend = self.make_backend(max_size="128", evict_high_watermark=1.0)
+        self.assertTrue(backend.set("keeper", _t(64)))
+        suffix = backend._get_suffixed_key("retry")
+        path = backend._page_path(suffix)
+        # This page appeared after the evictor indexed the namespace.
+        with open(path, "wb") as f:
+            f.write(bytes([1]) * 32)
+        sampled = threading.Event()
+        resume = threading.Event()
+        getsize = os.path.getsize
+
+        def pause_first_stat(name):
+            size = getsize(name)
+            if name == path and threading.current_thread().name.startswith(
+                "delayed-read"
+            ):
+                sampled.set()
+                if not resume.wait(timeout=5):
+                    raise TimeoutError("reader did not receive the eviction result")
+            return size
+
+        with (
+            mock.patch("os.path.getsize", side_effect=pause_first_stat),
+            ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="delayed-read"
+            ) as executor,
+        ):
+            read = executor.submit(backend.get, "retry", _t(32))
+            try:
+                self.assertTrue(sampled.wait(timeout=5))
+                self.assertTrue(backend.set("retry", _t(64, fill=2)))
+                self.assertTrue(backend.exists("retry"))
+                self.assertIsNotNone(backend.get("keeper", _t(64)))
+                self.assertTrue(backend.set("new", _t(64, fill=3)))
+                self.assertFalse(os.path.exists(path))
+            finally:
+                resume.set()
+            self.assertTrue(torch.equal(read.result(timeout=5), _t(32, fill=1)))
+
+        snapshot = backend._evictor.snapshot()
+        self.assertEqual(snapshot["entries"], 2)
+        self.assertEqual(snapshot["total_bytes"], 128)
+        self.assertEqual(snapshot["pending_writes"], 0)
+        self.assertTrue(backend.exists("keeper"))
+        self.assertTrue(backend.exists("new"))
+
     def test_external_delete_drops_stale_accounting_on_read(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100)))
