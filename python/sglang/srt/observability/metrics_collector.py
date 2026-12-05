@@ -1122,6 +1122,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["mode"],
         )
+        self.realtime_spec_verify_calls_total = Counter(
+            name="sglang:realtime_spec_verify_calls_total",
+            documentation="Number of request rows processed by speculative verification.",
+            labelnames=labels.keys(),
+        )
         self.prefill_effective_tokens_total = Counter(
             name="sglang:prefill_effective_tokens_total",
             documentation=(
@@ -1672,6 +1677,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                     mode=mode,
                     **dp_cooperation_info.to_labels(),
                 ).inc(delta)
+
+    def increment_realtime_spec_verify_calls(self, num_calls: int) -> None:
+        if num_calls:
+            self.realtime_spec_verify_calls_total.labels(**self.labels).inc(num_calls)
 
     def increment_effective_prefill_tokens(
         self,
