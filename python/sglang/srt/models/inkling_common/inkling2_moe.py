@@ -70,6 +70,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
 from sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120 import (
     mxfp8_weight_scales,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -843,7 +844,12 @@ class Inkling2Experts(nn.Module):
                 metadata=(counts, offsets, dst2src),
                 tokens=tokens,
             )
-        elif self._humming and n >= self.humming_min_rows * self.num_global_experts:
+        elif (
+            self._humming
+            and n >= self.humming_min_rows * self.num_global_experts
+            # Marlin and Humming round differently: batch invariance keeps Marlin.
+            and not is_batch_invariant_mode_enabled()
+        ):
             w13, w2 = self._humming["w13"], self._humming["w2"]
             # The expected local rows pick Humming's kernel, never the device counts.
             valid_m = n * num_local // self.num_global_experts

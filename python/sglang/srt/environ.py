@@ -2536,7 +2536,7 @@ class Envs:
     # On Hopper, NVFP4 expert forwards with at least this many expected rows per
     # expert (tokens x top-k / global experts) run Humming's WGMMA GEMM instead of
     # Marlin's; 0 keeps Marlin. Measured faster on the whole expert layer at 32 rows
-    # and above (H100, H200); values below 32 were not measured on the whole layer.
+    # and above on H200; values below 32 were not measured on the whole layer.
     SGLANG_OPT_INKLING2_HUMMING_MIN_EXPERT_ROWS = EnvInt(32)
 
     # ===================================================================
