@@ -372,8 +372,12 @@ class LRUFileEvictor:
                             remaining[page_stem] = entry.stat(
                                 follow_symlinks=False
                             ).st_size
-                        except OSError:
+                        except FileNotFoundError:
                             pass
+                        except OSError:
+                            # An unreadable survivor can still occupy its last known size.
+                            if page_stem in self._lru:
+                                remaining[page_stem] = self._lru[page_stem]
             self._lru = remaining
             self._pending_writes.clear()
             self._total_bytes = sum(remaining.values())
