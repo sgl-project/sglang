@@ -113,6 +113,7 @@ from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
+    current_moe_backends,
     get_num_fused_shared_experts,
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
@@ -3289,6 +3290,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.hc_stats_stream = hc_stats_stream
         self.config = config
+        self.boundary_reduction = current_moe_backends().boundary_reduction
         self.hidden_size = config.hidden_size
         self.layer_id = layer_id
         self.boundary_pre_from_prev = (
