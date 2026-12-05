@@ -1895,7 +1895,12 @@ class TestNemotronDecisionStartup(CustomTestCase):
 
     def test_rocm_is_rejected_before_causal_attention_can_run(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)
-        args = SimpleNamespace(dllm_algorithm=None, speculative_algorithm=None)
+        args = SimpleNamespace(
+            dllm_algorithm=None,
+            speculative_algorithm=None,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+        )
         for is_hip in (False, True):
             with patch(
                 "sglang.srt.arg_groups.model_overrides.nemotron_decision.get_platform",
@@ -1927,7 +1932,12 @@ class TestNemotronDecisionStartup(CustomTestCase):
             state_end_token_id=101,
             decision_attention_layout="state_sees_own_question",
         )
-        args = SimpleNamespace(dllm_algorithm=None, speculative_algorithm=None)
+        args = SimpleNamespace(
+            dllm_algorithm=None,
+            speculative_algorithm=None,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+        )
         self.assertEqual(
             collect_model_override_declarations("NemotronForDecision", args, config), []
         )
@@ -1943,7 +1953,12 @@ class TestNemotronDecisionStartup(CustomTestCase):
 
     def test_registered_guard_rejects_generation_modes(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)
-        args = SimpleNamespace(dllm_algorithm=None, speculative_algorithm=None)
+        args = SimpleNamespace(
+            dllm_algorithm=None,
+            speculative_algorithm=None,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+        )
         self.assertEqual(
             collect_model_override_declarations("NemotronForDecision", args, config), []
         )
@@ -1963,6 +1978,50 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     ),
                     [],
                 )
+
+    def test_registered_guard_rejects_active_prefill_cp(self):
+        config = SimpleNamespace(is_causal=False, sliding_window=None)
+        base = dict(
+            dllm_algorithm=None,
+            speculative_algorithm=None,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+        )
+        with override_platform(is_cuda=True, is_hip=False):
+            for enable_prefill_cp, attn_cp_size in (
+                (False, 1),
+                (True, 1),
+                (False, 2),
+            ):
+                with self.subTest(
+                    enable_prefill_cp=enable_prefill_cp, attn_cp_size=attn_cp_size
+                ):
+                    allowed = SimpleNamespace(
+                        **{
+                            **base,
+                            "enable_prefill_cp": enable_prefill_cp,
+                            "attn_cp_size": attn_cp_size,
+                        }
+                    )
+                    self.assertEqual(
+                        collect_model_override_declarations(
+                            "NemotronForDecision", allowed, config
+                        ),
+                        [],
+                    )
+            invalid = SimpleNamespace(
+                **{**base, "enable_prefill_cp": True, "attn_cp_size": 2}
+            )
+            with self.assertRaisesRegex(ValueError, "prefill context parallelism"):
+                collect_model_override_declarations(
+                    "NemotronForDecision", invalid, config
+                )
+            self.assertEqual(
+                collect_model_override_declarations(
+                    "Ministral3ForCausalLM", invalid, config
+                ),
+                [],
+            )
 
 
 class TestNemotron35RerankerPlatformOverride(CustomTestCase):

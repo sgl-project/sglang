@@ -80,4 +80,9 @@ def _nemotron_decision_overrides(server_args: Any, hf_config: Any) -> dict:
             "Nemotron Decision scores each question in one bidirectional read; "
             "diffusion generation and speculative decoding are not supported"
         )
+    if cfg.enable_prefill_cp and cfg.attn_cp_size > 1:
+        raise ValueError(
+            "Nemotron Decision does not support prefill context parallelism "
+            "because it requires full bidirectional attention"
+        )
     return {}
