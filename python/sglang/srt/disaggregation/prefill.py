@@ -1558,6 +1558,9 @@ class SchedulerDisaggregationPrefillMixin:
             if not transfer_queue:
                 return []
         senders = [req.disagg_kv_sender for req in transfer_queue]
+        # Each stage's own transfer deadline, before any consensus on the polls.
+        for sender in senders:
+            sender.check_transfer_timeout()
         if parallel.pp_size > 1:
             # PP0 decides from every stage's status; each stage applies the
             # decision so all stages release the same requests the same way.
