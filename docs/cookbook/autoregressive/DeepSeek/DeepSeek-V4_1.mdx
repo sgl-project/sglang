@@ -390,3 +390,85 @@ HIP mHC boundary.
 
 Mega-mHC replaces the fused HIP mHC boundary on prefill steps only. Decode and
 verify steps keep the fused boundary, with or without `--enable-amd-monokernel`.
+
+### 3.8 Single-node PD throughput on MI355X
+
+Use this layout to target high-concurrency agentic throughput with DeepSeek-V4.1-Flash FP4. Run two TP2 prefill workers and one TP4 decode worker on an eight-GPU MI355X Linux host. Each worker uses DP attention and expert parallelism within its GPU group. Prefill uses HiCache at a host-to-device KV ratio of 1.25. See the [InferenceX AgentX benchmark](https://github.com/SemiAnalysisAI/InferenceX/pull/5345) for the throughput and accuracy validation.
+
+Use the same ROCm 10 image as the MI355X release benchmark. Set `MODEL_PATH` to your local DeepSeek-V4.1-Flash checkpoint and `RDMA_DEVICE` to one device listed by `ibv_devices`. Use that rail for all three workers. The host RDMA stack needs AMD GPU peer-memory registration for Mooncake. If the container's RDMA provider differs from the host's, mount the matching host provider as in the benchmark recipe.
+
+```bash
+docker run -it --network host --ipc host --pid host \
+  --device /dev/kfd --device /dev/dri --device /dev/infiniband \
+  --group-add video --cap-add IPC_LOCK --security-opt seccomp=unconfined \
+  --ulimit memlock=-1 --ulimit nofile=1048576:1048576 \
+  -e "RDMA_DEVICE=$RDMA_DEVICE" -v "$MODEL_PATH:/model:ro" --entrypoint bash \
+  lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111
+```
+
+Run the worker commands in the container. The host Engram tables and prefill HiCache pools need host memory, including GTT for HiCache.
+
+```bash
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
+export HSA_NO_SCRATCH_RECLAIM=1 HSA_ENABLE_QUEUE_FAULT_MESSAGE=1 HSA_USERPTR_FOR_PAGED_MEM=0
+export SGLANG_USE_AITER=1 SGLANG_USE_ROCM700A=0 TRITON_HIP_USE_ASYNC_COPY=0
+export ROCM_QUICK_REDUCE_QUANTIZATION=INT8 SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true
+export SGLANG_OPT_HIP_FLYDSL_MXFP8=1 SGLANG_HIP_FP4_INDEXER_ROWGROUP=1
+export TORCH_BLAS_PREFER_HIPBLASLT=1 GPU_MAX_HW_QUEUES=5
+export SGLANG_SHARED_EXPERT_TP1=1 SGLANG_DP_SHARED_EXPERT_LOCAL=1
+export SGLANG_DP_USE_GATHERV=1 SGLANG_DP_USE_REDUCE_SCATTER=1 SGLANG_AITER_CAPTURE_COPY_IN=1
+export SGLANG_HIP_DSV41_INDEX_K_PAGE8=1 SGLANG_TIMEOUT_KEEP_ALIVE=900
+export SGLANG_DEFAULT_THINKING=1 SGLANG_DSV41_REASONING_EFFORT=high
+export MC_GID_INDEX=1 MC_MAX_MR_SIZE=1073741824 MC_IB_TIMEOUT=18
+export MC_DISABLE_HIP=1 MC_RDMA_NOTIFY_ENABLED=0 MC_HIP_KFD_PIN_FIX=0
+export MOONCAKE_DISABLE_HIP_DMABUF=1 RDMAV_FORK_SAFE=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3600
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3600
+export SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1
+
+common=(
+  --model-path /model --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+  --host 0.0.0.0 --trust-remote-code --enable-metrics --watchdog-timeout 3600
+  --speculative-algorithm DSPARK --speculative-dspark-block-size 5
+  --enforce-shared-experts-fusion --fp8-gemm-backend aiter
+  --cuda-graph-backend-prefill disabled --enable-decoder-swa-bounded-replay
+  --reasoning-parser auto --tool-call-parser auto --image-processor-backend pil
+  --tokenizer-backend fastokens --tokenizer-worker-num 2
+  --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$RDMA_DEVICE"
+  --enable-dp-attention --enable-dp-lm-head --enable-dp-attention-local-control-broadcast
+  --load-balance-method follow_bootstrap_room
+)
+prefill=(
+  --disaggregation-mode prefill --tensor-parallel-size 2 --data-parallel-size 2
+  --expert-parallel-size 2 --chunked-prefill-size 32768 --swa-prefix-tails 2048
+  --schedule-policy shortest-prefill-first --mem-fraction-static 0.85
+  --max-running-requests 512 --cuda-graph-max-bs-decode 128
+  --enable-hierarchical-cache --hicache-ratio 1.25
+)
+ROCR_VISIBLE_DEVICES=0,1 python3 -m sglang.launch_server "${common[@]}" "${prefill[@]}" \
+  --port 6100 --nccl-port 17500 --disaggregation-bootstrap-port 28998 \
+  --engine-info-bootstrap-port 26789 > prefill-0.log 2>&1 &
+ROCR_VISIBLE_DEVICES=2,3 python3 -m sglang.launch_server "${common[@]}" "${prefill[@]}" \
+  --port 6300 --nccl-port 17700 --disaggregation-bootstrap-port 28996 \
+  --engine-info-bootstrap-port 26791 > prefill-1.log 2>&1 &
+ROCR_VISIBLE_DEVICES=4,5,6,7 SGLANG_TRITON_LOAD_WARNING_THRESHOLD_GB=1000 \
+  python3 -m sglang.launch_server "${common[@]}" \
+  --disaggregation-mode decode --tensor-parallel-size 4 --data-parallel-size 4 \
+  --expert-parallel-size 4 --swa-prefix-tails 0 --mem-fraction-static 0.84 \
+  --max-running-requests 1024 --cuda-graph-max-bs-decode 256 \
+  --port 6200 --nccl-port 17600 --disaggregation-bootstrap-port 28999 \
+  --engine-info-bootstrap-port 26790 > decode.log 2>&1 &
+```
+
+Wait for `/health` on ports 6100, 6300 and 6200, then start the image's SGLang Model Gateway. The enlarged radix tree retains more routing history across turns, and the decode policy balances by outstanding requests.
+
+```bash
+SGLANG_ROUTER_P2C_LOAD_METRIC=least_requests python3 -m sglang_router.launch_router \
+  --host 0.0.0.0 --port 8000 --pd-disaggregation \
+  --prefill http://127.0.0.1:6100 28998 --prefill http://127.0.0.1:6300 28996 \
+  --decode http://127.0.0.1:6200 --prefill-policy cache_aware --decode-policy power_of_two \
+  --dp-aware --request-id-headers x-correlation-id --max-tree-size 1073741824 \
+  --connect-timeout-secs 900 --request-timeout-secs 14400 \
+  --disable-health-check --disable-retries --disable-circuit-breaker
+```
