@@ -96,6 +96,23 @@ KV-sharded File storage requires the `unified` key scheme, which selects the `pa
 
 Unified keys identify layer and head chunks by their position in the model, so a page's new owner can read the same files. Sharded and unsharded workers using unified keys can share those files when their model identity, page size, KV dtype, and layer and head chunk boundaries match.
 
+### KV cache sharding with Mooncake
+
+Use Mooncake with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Both the default Rust radix tree and the Python radix tree support this setup. Follow the service setup in [Deployment with Mooncake](#deployment-with-mooncake) and use these flags on the prefill worker.
+
+```bash Command
+--enable-kv-cache-sharding \
+--enable-hierarchical-cache \
+--hicache-host-memory-mode cache \
+--hicache-io-backend kernel \
+--hicache-storage-backend mooncake \
+--hicache-storage-key-scheme unified
+```
+
+The unified key scheme selects the `page_unified` host layout. Each rank reads and writes only the pages it owns. Keys identify layer and head chunks by their position in the model, so a new owner can read the same objects. Sharded and unsharded Mooncake workers using unified keys can share objects when the model identity, page size, KV dtype, and layer and head chunk boundaries match.
+
+Runtime attachment requires the `page_unified` layout, the `unified` key scheme, `cache` host memory mode, and a single KV host pool. Omit `tp_lcm_size`. Use the unified layer and head partition options when you need to configure chunk boundaries.
+
 ### Prefetch Policies
 
 ```bash Command
