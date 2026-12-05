@@ -162,9 +162,11 @@ def _draft_verify_prefix_stage1(
         for start_n in tl.range(split_start, split_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_mask = offs_n < split_end
+            # Callers may pass int32 kv_indices; slot * stride overflows int32
+            # once slot >= 2^31 / stride (2M tokens at 8 heads x 128 dim).
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n, mask=n_mask, other=0
-            )
+            ).to(tl.int64)
             base = kv_loc[None, :] * stride_buf_kbs + kv_head_off_k
             k_nope = tl.load(
                 K_Buffer + base + offs_dn[:, None],
