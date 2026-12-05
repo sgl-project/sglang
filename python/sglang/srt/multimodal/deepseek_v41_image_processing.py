@@ -9,12 +9,18 @@ Every one of those positions carries `image_token_id` in `input_ids`; only the t
 apart. The IMAGE slots are filled with aligner rows in reading order.
 """
 
+import logging
 import math
+from functools import partial
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
+
+from sglang.srt.rust_extensions import load_rust_extension
+
+logger = logging.getLogger(__name__)
 
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
@@ -166,6 +172,20 @@ def patchify_image_rust(image, args, *, resize_patchify):
     h, w = plan["height"] // p, plan["width"] // p
     patches = torch.from_numpy(bits).view(torch.bfloat16).view(h * w, 3, p, p)
     return patches, h, w, lh, lw
+
+
+def select_cpu_patchify(backend: str):
+    """(name, function) of the CPU patchify an image processor backend runs:
+    Rust for ``auto`` when the extension loads, else PIL."""
+    if backend != "auto":
+        return "cpu", patchify_image
+    try:
+        extension = load_rust_extension("sglang.srt.rust_extensions._multimodal")
+        resize_patchify = extension.dsv41.resize_patchify
+    except (ImportError, OSError, RuntimeError, AttributeError) as error:
+        logger.warning("V4.1 Rust image processor unavailable; using PIL: %s", error)
+        return "cpu", patchify_image
+    return "rust", partial(patchify_image_rust, resize_patchify=resize_patchify)
 
 
 def prepare_image_gpu(image, args):

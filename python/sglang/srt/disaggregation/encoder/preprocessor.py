@@ -21,6 +21,7 @@ from transformers import AutoProcessor, BaseImageProcessor
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache import parse_content_hash, snapshot_media
+from sglang.srt.multimodal.deepseek_v41_image_processing import num_image_tokens
 from sglang.srt.multimodal.encoder_preprocessing import (
     EncoderMediaProcessorConfig,
     EncoderPreprocessOutput,
@@ -958,6 +959,10 @@ class EncoderPreprocessor:
         ):
             # One Inkling2 image token per 40-pixel cell of the (1, rows, cols) grid.
             return int(grid[0] * grid[1] * grid[2])
+        if self.model_type == "deepseek_v41" and modality == Modality.IMAGE:
+            # The hook's grid is (1, n_llm_h, n_llm_w); the span adds start,
+            # one newline per row and end.
+            return num_image_tokens(int(grid[1]), int(grid[2]))
         if self.model_type == "muse_spark":
             # Muse's hook returns output grids, after spatial/temporal merging.
             return (

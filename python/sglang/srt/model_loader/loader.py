@@ -637,7 +637,10 @@ class DefaultModelLoader(BaseModelLoader):
             if len(hf_weights_files) > 0:
                 if pattern.endswith(".safetensors"):
                     use_safetensors = True
-                break
+                # The default patterns are alternative formats; a model's
+                # overrides together name every file it reads.
+                if allow_patterns_overrides is None:
+                    break
 
         if use_safetensors and index_file is not None:
             # For models like Mistral-7B-Instruct-v0.3
