@@ -29,6 +29,7 @@ Their input tensors therefore do not require a VMM-backed caching allocator.
 """
 
 import logging
+import os
 from contextlib import contextmanager
 from functools import cached_property
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Tuple
@@ -65,6 +66,7 @@ from .configs.custom_all_reduce_v2 import (
 )
 from .custom_all_reduce_utils import (
     can_use_custom_all_reduce_with_nvlink,
+    gather_physical_device_ids,
     is_one_nvlink_clique,
     is_weak_contiguous,
 )
@@ -368,6 +370,8 @@ class CustomAllReduceV2:
             max_pull_size = int(_FORCE_PULL_SIZE_KB) * 1024
         if _FORCE_PUSH_SIZE_KB is not None:
             max_push_size = int(_FORCE_PUSH_SIZE_KB) * 1024
+        if _pcie_push_requested(device):
+            max_pull_size = 0
 
         def force_thresholds(heuristic):
             # forced sizes bypass the tuned NCCL-crossover heuristics: lift
@@ -824,6 +828,49 @@ class CustomAllReduceV2:
         self.close()
 
 
+def _pcie_push_requested(device: torch.device) -> bool:
+    # Only SM120 has a PCIe table; it holds push algorithms only, since a pull
+    # reads peer memory and over PCIe it hung in testing.
+    return (
+        envs.SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_PCIE.get()
+        and not _is_hip
+        and torch.cuda.get_device_capability(device)[0] == 12
+    )
+
+
+def _peers_reachable(group: ProcessGroup, device: torch.device) -> bool:
+    # The driver's peer query, not gpu_p2p_access_check, which startup may stub.
+    visible = list(range(torch.cuda.device_count()))
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cuda_visible_devices:
+        visible = [int(i) for i in cuda_visible_devices.split(",")]
+    peers = gather_physical_device_ids(group=group, device=device)
+    own = visible[device.index]
+    for peer in peers:
+        if peer == own:
+            continue
+        if peer not in visible or not torch.cuda.can_device_access_peer(
+            device.index, visible.index(peer)
+        ):
+            return False
+    return True
+
+
+def _can_use_pcie_push(group: ProcessGroup, device: torch.device) -> bool:
+    """A single-node group whose GPUs all reach each other by PCIe P2P; every rank
+    gets the same answer."""
+    reachable = torch.tensor([int(_peers_reachable(group, device))], dtype=torch.int)
+    dist.all_reduce(reachable, op=dist.ReduceOp.MIN, group=group)
+    if not reachable.item():
+        logger.warning(
+            "CustomAllReduceV2 over PCIe is disabled: GPU P2P is not available "
+            "between every pair of this group's GPUs."
+        )
+        return False
+    logger.info("CustomAllReduceV2 runs its push algorithms over PCIe P2P.")
+    return True
+
+
 def can_use_custom_all_reduce_v2(
     group: ProcessGroup,
     device: torch.device,
@@ -854,6 +901,8 @@ def can_use_custom_all_reduce_v2(
             # clique can host a multi-node workspace
             return probe_fabric_clique(group, device)
         return is_one_nvlink_clique(group, device)
+    if _pcie_push_requested(device):
+        return _can_use_pcie_push(group=group, device=device)
     full_nvlink = can_use_custom_all_reduce_with_nvlink(
         group=group,
         device=device,
