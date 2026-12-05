@@ -40,6 +40,12 @@ except Exception:  # pragma: no cover - CPU-only or missing optional deps
     UnifiedRadixCacheFixtures = object
     _HAS_KIT = False
 
+# peek's cluster order needs peek-kv>=0.3.0 (clpm_order's min_cluster_depth).
+_clpm = getattr(pending_tree_mod._PendingTree, "clpm_order", None) if _HAS_PEEK else None
+_HAS_PEEK_CLUSTER = _clpm is not None and "min_cluster_depth" in (
+    getattr(_clpm, "__text_signature__", "") or ""
+)
+
 
 def _make_req(rid, ids):
     return Req(rid, "", array("q", ids), SamplingParams())
@@ -768,6 +774,39 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
                 getattr(r, "host_hit_length", 0) > 0 for r in lpm_q
             )
         self.assertTrue(saw_host, "write-back host tier never exercised")
+
+    def test_peek_ranks_host_resident_prefix(self):
+        # The full `peek` policy (cluster order) on a HiCache cache: the walk
+        # engages and feeds it device+host hits, so a prefix demoted to host is
+        # still seen as cached -- num_matched matches what lpm's match returns.
+        if not _HAS_PEEK_CLUSTER:
+            self.skipTest("peek requires peek-kv>=0.3.0")
+        g = self._make_seq(5000, 40)
+        self._ins(g)
+        self._ins(g + self._make_seq(9000, 4))
+        self._simulate_backup_tree(self.cache)
+        self.cache.evict(EvictParams(num_tokens=20))  # demote the prefix to host
+        sp = SchedulePolicy(
+            policy="peek",
+            tree_cache=self.cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        self.assertIsNotNone(sp.pending_tree)
+        self.assertTrue(sp.pending_tree.walkable())
+        warm = [_make_req(f"w{i}", g + [7000 + i]) for i in range(3)]
+        q = warm + [_make_req("cold", [1, 2, 3])]
+        order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertEqual(sorted(order), sorted(r.rid for r in q))  # a permutation
+        # The shared prefix is host-resident, and peek credited device+host.
+        ref = _make_req("ref", g + [1])
+        match_kv_cache(ref, self.cache)
+        self.assertGreater(ref.host_hit_length, 0, "prefix should be host-resident")
+        for w in warm:
+            self.assertEqual(
+                w.num_matched_prefix_tokens, ref.num_matched_prefix_tokens, w.rid
+            )
 
 
 class TestPeekRegistration(CustomTestCase):
