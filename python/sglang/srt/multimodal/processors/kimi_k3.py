@@ -29,12 +29,8 @@ from sglang.srt.multimodal.cache import resolve_multimodal_item_hash, snapshot_m
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
-)
-from sglang.srt.multimodal.kimi_k3_image_processing import (
-    fill_transparent_bg as _fill_transparent_bg,
-)
-from sglang.srt.multimodal.kimi_k3_image_processing import (
-    normalization_tensors,
+    composite_transparent_bg,
+    k3_source_hwc,
     to_chw_uint8,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -65,6 +61,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     _gpu_preprocess_images,
     _grid_thw_from_resize_config,
     navit_resize_config,
+    normalization_lut,
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
@@ -219,6 +216,36 @@ def _k3_video_prompt_ids(
     return output + _encode_k3_special_tokens(tokenizer, "<|media_end|>")
 
 
+def _host_preprocess_frames(
+    frames: np.ndarray, resize_config: dict, *, lut: np.ndarray, patch_size: int
+) -> torch.Tensor:
+    """Preprocess NHWC uint8 RGB frames as the checkpoint does images, on the host."""
+    size = (resize_config["new_width"], resize_config["new_height"])
+    resized = np.stack(
+        [
+            np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC))
+            for frame in frames
+        ]
+    )
+    padded = np.pad(
+        resized,
+        (
+            (0, 0),
+            (0, resize_config["pad_height"]),
+            (0, resize_config["pad_width"]),
+            (0, 0),
+        ),
+    )
+    values = lut[np.arange(3), padded]
+    frames, height, width, _ = values.shape
+    patches = values.reshape(
+        frames, height // patch_size, patch_size, width // patch_size, patch_size, 3
+    ).transpose(0, 1, 3, 5, 2, 4)
+    return torch.from_numpy(
+        np.ascontiguousarray(patches).reshape(-1, 3, patch_size, patch_size)
+    )
+
+
 def _preprocess_k3_video(
     video: VideoDecoderWrapper, media_proc_cfg: dict, config: KimiK3PreprocessConfig
 ) -> tuple[tuple[int, int], list[str], int, list]:
@@ -226,23 +253,16 @@ def _preprocess_k3_video(
     indices, resize_config = _plan_k3_video(
         len(video), video.avg_fps, width, height, media_proc_cfg, config
     )
-    image_scale, image_bias = normalization_tensors(
-        config.image_mean, config.image_std, "cpu"
-    )
+    lut = normalization_lut(config.image_mean, config.image_std).numpy()
+    _, grid_h, grid_w = _grid_thw_from_resize_config(resize_config, config.patch_size)
     chunk_size = media_proc_cfg["temporal_merge_kernel_size"]
     timestamps, chunks = [], []
     for start in range(0, len(indices), chunk_size):
         chunk = indices[start : start + chunk_size]
-        frames = torch.as_tensor(video.get_frames_at(chunk)).permute(0, 3, 1, 2)
-        pixel_values, grids = _gpu_preprocess_images(
-            list(frames),
-            [resize_config] * len(chunk),
-            image_scale,
-            image_bias,
-            config.patch_size,
-            to_chw=lambda frame: frame,
+        frames = np.asarray(video.get_frames_at(chunk))
+        pixel_values = _host_preprocess_frames(
+            frames, resize_config, lut=lut, patch_size=config.patch_size
         )
-        _, grid_h, grid_w = grids[0].tolist()
         timestamps.append(_format_k3_timestamp(chunk[0], video.avg_fps))
         chunks.append((pixel_values, (len(chunk), grid_h, grid_w)))
     return (width, height), timestamps, resize_config["num_tokens"], chunks
@@ -277,18 +297,6 @@ def _splice_k3_media(
         output += span_ids
         items += span_items
     return output, items
-
-
-def _k3_to_cuda_chw(image: Union[torch.Tensor, Image.Image]) -> torch.Tensor:
-    if isinstance(image, Image.Image):
-        return to_chw_uint8(image, device="cuda")
-
-    image = image.cuda()
-    if image.dim() == 2:
-        image = image.unsqueeze(0)
-    if image.shape[0] == 1:
-        image = image.repeat(3, 1, 1)
-    return image
 
 
 class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
@@ -330,7 +338,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
     def __call__(self, text=None, images=None, **kwargs):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
-        if images and torch.cuda.is_available():
+        if images and is_cuda():
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -358,26 +366,26 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             input_text, resize_configs, original_input_ids, image_sizes
         )
 
-        image_scale, image_bias = self._get_gpu_norm_tensors()
-        # Shared source-compatible batched pipeline (same as K2.5): RGBA
-        # inputs land in their own source-shape groups, and the
-        # transparent-background compositing runs on each resized batch
-        # before patchify -- identical order to the previous per-image path.
-        pixel_values, grid_thws = _gpu_preprocess_images(
-            images,
-            resize_configs,
-            image_scale,
-            image_bias,
-            self._patch_size,
-            to_chw=_k3_to_cuda_chw,
-            post_resize=lambda x: _fill_transparent_bg(x, self._transparent_bg_config),
-        )
+        pixel_values, grid_thws = self._gpu_preprocess(images, resize_configs)
 
         return {
             "input_ids": input_ids,
             "pixel_values": pixel_values,
             "image_grid_thw": grid_thws,
         }
+
+    def _gpu_preprocess(self, images, resize_configs):
+        return _gpu_preprocess_images(
+            images,
+            resize_configs,
+            image_mean=self._image_mean,
+            image_std=self._image_std,
+            patch_size=self._patch_size,
+            to_hwc=k3_source_hwc,
+            composite=functools.partial(
+                composite_transparent_bg, bg_config=self._transparent_bg_config
+            ),
+        )
 
     def _cpu_call(self, text, images, original_input_ids=None, **kwargs):
         """HF fallback with the same K3 media framing as the GPU path."""
@@ -456,19 +464,8 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if images and torch.cuda.is_available():
-            image_scale, image_bias = self._get_gpu_norm_tensors()
-            pixel_values, grid_thws = _gpu_preprocess_images(
-                images,
-                resize_configs,
-                image_scale,
-                image_bias,
-                self._patch_size,
-                to_chw=_k3_to_cuda_chw,
-                post_resize=lambda x: _fill_transparent_bg(
-                    x, self._transparent_bg_config
-                ),
-            )
+        if images and is_cuda():
+            pixel_values, grid_thws = self._gpu_preprocess(images, resize_configs)
         else:
             # The checkpoint CPU processor couples prompt composition with media
             # preprocessing. A synthetic prompt keeps that API but is discarded;
@@ -614,7 +611,7 @@ class KimiK3ImageProcessor(
             )
             item = MultimodalDataItem(
                 modality=Modality.IMAGE,
-                feature=to_chw_uint8(image),
+                feature=to_chw_uint8(image, resize_config),
                 offsets=[offset],
                 model_specific_data={
                     "image_grid_thw": torch.tensor([grid_thw], dtype=torch.int64),
@@ -698,7 +695,7 @@ class KimiK3ImageProcessor(
                 config.fixed_output_tokens,
             )
             grid_thw = _grid_thw_from_resize_config(resize_config, config.patch_size)
-            feature = to_chw_uint8(image).cpu().contiguous()
+            feature = to_chw_uint8(image, resize_config).cpu().contiguous()
             artifacts[index] = self._make_artifact(
                 content_digest=entry.content_digest,
                 artifact_key=entry.artifact_key,
