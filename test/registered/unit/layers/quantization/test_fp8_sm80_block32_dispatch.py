@@ -147,6 +147,12 @@ class TestLinearMethod(_Sm80Case):
             method.process_weights_after_loading(layer)
         return layer
 
+    def test_packed_decode_is_checked_at_load(self):
+        small = torch.tensor([[2.0**-10, 2.0**7], [1.0, 2.0**-127]])
+        self.assertTrue(self._process(small).weight_scale_inv.packed_decode)
+        large = torch.tensor([[2.0**-10, 2.0**8], [1.0, 1.0]])
+        self.assertFalse(self._process(large).weight_scale_inv.packed_decode)
+
     def test_non_power_of_two_scales_are_refused(self):
         with self.assertRaisesRegex(ValueError, "power-of-two"):
             self._process(torch.tensor([[0.75, 1.0]]))
@@ -157,6 +163,7 @@ class TestLinear(CustomTestCase):
         x = torch.randn(2, 3, 64).bfloat16()
         weight = torch.zeros(96, 64, dtype=torch.float8_e4m3fn)
         scale = torch.nn.Parameter(torch.ones(3, 2), requires_grad=False)
+        scale.packed_decode = True
         bias = torch.ones(96, dtype=torch.bfloat16)
         out = torch.full((6, 96), 2.0, dtype=torch.bfloat16)
         with mock.patch.object(
@@ -169,7 +176,7 @@ class TestLinear(CustomTestCase):
         self.assertEqual(tuple(args[0].shape), (6, 64))
         self.assertIs(args[1], weight)
         self.assertIs(args[2], scale)
-        self.assertEqual(kwargs, {})
+        self.assertEqual(kwargs, {"packed": True})
         self.assertEqual(tuple(y.shape), (2, 3, 96))
         self.assertTrue(torch.equal(y, torch.full_like(y, 3.0)))
 
