@@ -32,7 +32,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 # The decode checkpoint grid is lcm(mamba_cache_chunk_size, tree page,
@@ -62,7 +62,6 @@ def _make_batch() -> tuple[Req, ScheduleBatch]:
     )
     batch.device = "cpu"
     batch.model_config = SimpleNamespace(is_encoder_decoder=False)
-    batch.enable_overlap = True
     batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
     batch.hisparse_coordinator = None
     batch.seq_lens = torch.tensor([2], dtype=torch.int64)
@@ -81,7 +80,6 @@ def _make_processor(
     metrics_reporter.forward_ct_decode = 0
     return processor_class(
         is_generation=True,
-        disaggregation_mode=None,
         model_config=SimpleNamespace(
             think_end_ids=None, self_opened_think_start_ids=None
         ),
