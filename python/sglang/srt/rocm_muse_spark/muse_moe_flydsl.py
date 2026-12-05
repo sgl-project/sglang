@@ -50,8 +50,9 @@ def _require_flydsl():
     return fx, _run_compiled
 
 
-# Widest BF16 batch that keeps the verify tile; measured only up to 512 rows.
-_BF16_VERIFY_MAX_M = 512
+# Widest BF16 batch that keeps the verify tile. Above it the prefill tile stays: at 136-512 rows the verify tile is
+# 1.04-2.05x slower when routing concentrates on 0-20 experts per EP4 rank (MI355X), though faster on spread routing.
+_BF16_VERIFY_MAX_M = 128
 
 
 def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
@@ -94,9 +95,9 @@ def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
         cfg["GEMM2_FLYDSL_K_UNROLL"] = 4
     bf16_verify = not mxfp4 and 32 < M <= _BF16_VERIFY_MAX_M
     if bf16_verify:
-        # Verify widths at EP4 (64 local experts), MI355X, slowest of 4 ranks on popularity-skewed routing: BM32
-        # BN64 BK64 (K unroll 2 / 4) is the fastest tile measured from 33 through 512 rows, 3-10% under BM16 BN32
-        # BK128 at 80..128 and 14-30% under the prefill tile at 136..384; bitwise equal output.
+        # Verify widths at EP4 (64 local experts), MI355X, slowest of 4 ranks: at 65..128 rows BM32 BN64 BK64 (K
+        # unroll 2 / 4) is 2-10% faster than BM16 BN32 BK128 on spread routing and no slower (worst 1.005x) when
+        # routing concentrates on 0-20 experts per rank; bitwise equal output.
         cfg.update(
             BLOCK_M=32,
             BLOCK_N=64,
