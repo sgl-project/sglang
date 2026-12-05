@@ -68,6 +68,16 @@ register_cpu_ci(est_time=46, suite="extra-test-cpu-intel")
 
 _BENCH_SERVING_CLI_CASES = {
     "flush_cache_timeout": ["--flush-cache-timeout", "inf"],
+    "zero_max_concurrency": [
+        "--max-concurrency=0",
+        "--base-url=http://127.0.0.1:1",
+        "--ready-check-timeout-sec=0",
+    ],
+    "negative_max_concurrency": [
+        "--max-concurrency=-1",
+        "--base-url=http://127.0.0.1:1",
+        "--ready-check-timeout-sec=0",
+    ],
     "zipf_without_alpha": [
         "--dataset-name",
         "generated-shared-prefix",
@@ -1526,6 +1536,14 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
             with self.subTest(value=value):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     _finite_positive_float(value)
+
+    def test_serving_benchmark_cli_rejects_non_positive_max_concurrency(self):
+        results = _bench_serving_cli_results()
+        for case in ("zero_max_concurrency", "negative_max_concurrency"):
+            with self.subTest(case=case):
+                result = results[case]
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--max-concurrency must be at least 1", result.stderr)
 
     def test_bench_serving_cli_rejects_zipf_without_alpha_before_server(self):
         # Malformed CLI combinations (zipf with no alpha) must fail at
