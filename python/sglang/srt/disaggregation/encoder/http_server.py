@@ -587,6 +587,10 @@ async def health_generate():
             "part_idx": 0,
         }
 
+        # A busy encoder is alive; queueing the probe behind its work would
+        # time the probe out and get a healthy encoder evicted.
+        if encoder.encode_dispatch_lock.locked() or encoder.has_pending_embeddings():
+            return Response(status_code=200)
         # A health encode participates in the same TP collectives as a real
         # request. Serialize its broadcast and rank-0 forward with every other
         # collective dispatch, then recheck whether traffic made the probe
