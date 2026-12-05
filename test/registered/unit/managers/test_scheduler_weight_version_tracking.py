@@ -365,6 +365,19 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(manager.update_weights_from_disk(_request()).success)
         self.assertIsNone(get_flags().storage.weight_epoch)
 
+    def test_target_update_with_failed_draft_moves_the_storage_epoch(self):
+        """A target weight update must move the storage keys even if the draft update fails."""
+        manager = self._manager(_runner(), _runner((False, "boom")), session=False)
+        self.assertFalse(manager.update_weights_from_disk(_request()).success)
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+        self.assertEqual(self.recorded, [])
+
+    def test_session_without_loads_moves_the_storage_epoch(self):
+        """Storage written before a P2P weight write must not be read back after it."""
+        manager = self._manager(_runner())
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+
     def test_failed_update_does_not_record_the_version(self):
         """A refit that fails must leave the version alone, or later tokens are mislabelled."""
         output = self._manager(

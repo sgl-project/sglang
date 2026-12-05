@@ -178,9 +178,12 @@ class SchedulerWeightUpdaterManager:
         return success, message
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
+        self.scheduler.record_weight_version_change(new_version=weight_version)
+        self.move_storage_keys(weight_version)
+
+    def move_storage_keys(self, weight_version: Optional[str]) -> None:
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        self.scheduler.record_weight_version_change(new_version=weight_version)
         # Storage keys follow the weights: an update without a new version
         # string still moves them, and servers updated alike still share them.
         self._weight_updates += 1
@@ -205,6 +208,8 @@ class SchedulerWeightUpdaterManager:
                 target_updated |= role == "target"
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
+            elif target_updated:
+                self.move_storage_keys(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
@@ -350,6 +355,8 @@ class SchedulerWeightUpdaterManager:
                 target_updated |= role == "target"
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
+            elif target_updated:
+                self.move_storage_keys(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
@@ -431,6 +438,9 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
+        if run_post_load and not group_errors:
+            # P2P/RDMA writers changed the weights without a load call.
+            self.move_storage_keys(None)
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
