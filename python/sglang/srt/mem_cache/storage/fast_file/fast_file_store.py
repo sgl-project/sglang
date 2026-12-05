@@ -48,6 +48,7 @@ import ctypes
 import hashlib
 import logging
 import os
+import stat
 import threading
 import time
 import uuid
@@ -457,7 +458,13 @@ class HiCacheFastFile(HiCacheFile):
             # Check the filesystem, not the positive metadata cache: an entry
             # can outlive an external deletion.
             try:
-                actual_bytes = os.path.getsize(tensor_path)
+                existing = os.stat(tensor_path)
+                if not stat.S_ISREG(existing.st_mode):
+                    logger.warning(
+                        "Refusing to overwrite non-regular FastFile page %s.", key
+                    )
+                    return False, 0
+                actual_bytes = existing.st_size
             except FileNotFoundError:
                 actual_bytes = None
             except OSError as exc:

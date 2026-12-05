@@ -797,6 +797,25 @@ class TestMetadataCacheIntegration(FastFileTestBase):
 
 
 class TestRegularPageLookup(FastFileTestBase):
+    def test_set_refuses_a_directory_with_the_same_size_as_the_page(self):
+        backend = self.make_backend(max_size=16384, enable_metadata_cache=True)
+        key = "page"
+        suffixed = backend._get_suffixed_key(key)
+        path = backend._page_path(suffixed)
+        os.mkdir(path)
+        size = os.stat(path).st_size
+        self.assertLessEqual(size, backend._evictor.max_size_bytes)
+        payload = _t(size, fill=7)
+
+        self.assertFalse(backend.set(key, payload))
+        self.assertTrue(os.path.isdir(path))
+        self.assertFalse(backend.metadata_cache.contains(suffixed))
+        self.assertEqual(backend._evictor.snapshot()["total_bytes"], 0)
+
+        os.rmdir(path)
+        self.assertTrue(backend.set(key, _t(32, fill=7)))
+        torch.testing.assert_close(backend.get(key, _t(32)), _t(32, fill=7))
+
     def test_legacy_prefix_stops_at_a_directory_named_like_a_page(self):
         for enable_cache in (False, True):
             with self.subTest(enable_metadata_cache=enable_cache):
