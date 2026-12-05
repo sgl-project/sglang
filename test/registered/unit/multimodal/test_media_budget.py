@@ -1,7 +1,10 @@
 """Check encoded-media accounting across source types and worker threads."""
 
+import asyncio
 import base64
 import io
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
 from PIL import Image
@@ -11,6 +14,7 @@ from sglang.srt.multimodal.media_budget import (
     MediaBudgetExceeded,
     MediaThreadPool,
     media_budget,
+    wait_for_all,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -54,6 +58,44 @@ def test_local_video_is_charged_once_by_each_loader(tmp_path):
     with media_budget(len(content)) as budget:
         assert media_io._normalize_video_input(path.as_uri()) == str(path)
         assert budget.remaining == 0
+
+
+def test_wait_for_all_resumes_the_caller_once_for_many_inputs():
+    """Awaiting media futures one at a time cost a request two event-loop turns
+    per input, and each turn waits behind every other request's work."""
+
+    async def turns_until_resumed():
+        futures = [Future() for _ in range(8)]
+        waiter = asyncio.create_task(wait_for_all(futures))
+        await asyncio.sleep(0)
+        for index, future in enumerate(futures):
+            future.set_result(index)
+        turns = 0
+        while not waiter.done():
+            turns += 1
+            await asyncio.sleep(0)
+        return turns
+
+    assert asyncio.run(turns_until_resumed()) <= 2
+
+
+def test_cancelled_wait_cancels_media_work_that_has_not_started():
+    async def cancel_while_queued(pool, release):
+        running = pool.submit(release.wait)
+        queued = pool.submit(lambda: None)
+        waiter = asyncio.create_task(wait_for_all([running, queued]))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        return running, queued
+
+    release = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        running, queued = asyncio.run(cancel_while_queued(pool, release))
+    assert queued.cancelled()
+    assert running.result() is True
 
 
 if __name__ == "__main__":

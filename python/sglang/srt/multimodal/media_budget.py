@@ -1,6 +1,8 @@
 """Account for media bytes while request workers materialize their inputs."""
 
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from threading import Lock
@@ -72,6 +74,44 @@ def charge_base64(encoded: str | bytes | bytearray):
 class MediaThreadPool(ThreadPoolExecutor):
     def submit(self, fn, /, *args, **kwargs):
         return super().submit(copy_context().run, fn, *args, **kwargs)
+
+
+async def wait_for_all(futures: Sequence[Future]) -> None:
+    """Wait for worker futures, resuming the caller once.
+
+    On Python 3.12, awaiting each ``asyncio.wrap_future`` in turn costs two
+    event-loop turns per future even when it has already finished. Callers read
+    ``future.result()`` afterwards. Cancelling the wait cancels futures that
+    have not started.
+    """
+    pending = [future for future in futures if not future.done()]
+    if not pending:
+        return
+    loop = asyncio.get_running_loop()
+    all_done = loop.create_future()
+    remaining = len(pending)
+    lock = Lock()
+
+    def resolve():
+        if not all_done.done():
+            all_done.set_result(None)
+
+    def on_done(_):
+        nonlocal remaining
+        with lock:
+            remaining -= 1
+            if remaining:
+                return
+        loop.call_soon_threadsafe(resolve)
+
+    for future in pending:
+        future.add_done_callback(on_done)
+    try:
+        await all_done
+    except asyncio.CancelledError:
+        for future in pending:
+            future.cancel()
+        raise
 
 
 def clear_inherited_media_budget():

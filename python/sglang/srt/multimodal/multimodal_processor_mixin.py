@@ -1,11 +1,10 @@
-import asyncio
 import concurrent.futures
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.multimodal.media_budget import MediaThreadPool
+from sglang.srt.multimodal.media_budget import MediaThreadPool, wait_for_all
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -396,9 +395,10 @@ class MultimodalProcessorMixin:
         videos: List[Any] = [None] * len(video_data) if video_data else []
         audios: List[Any] = [None] * len(audio_data) if audio_data else []
 
+        await wait_for_all([future for _, _, future in futures])
         for modality, idx, future in futures:
             try:
-                result = await asyncio.wrap_future(future)
+                result = future.result()
             except ValueError as e:
                 logger.info(
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
