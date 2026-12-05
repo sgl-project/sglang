@@ -410,3 +410,70 @@ class TorchNativeAttnBackend(AttentionBackend):
         )
 
         return o
+
+    def supports_extend_last_token(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        return (
+            not layer.is_cross_attention
+            and layer.attn_type != AttentionType.ENCODER_ONLY
+            and forward_batch.encoder_lens is None
+        )
+
+    def forward_extend_last_token(
+        self,
+        q_last: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        q_last = q_last.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
+        if layer.qk_head_dim != layer.v_head_dim:
+            o = q_last.new_empty(
+                (q_last.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+            )
+        else:
+            o = torch.empty_like(q_last)
+
+        if save_kv_cache and k is not None and v is not None:
+            self.kv_layers.layer(layer.layer_id).store(
+                layer,
+                KVWriteLoc(
+                    forward_batch.out_cache_loc,
+                    window_locs=window_write_locs(
+                        self.runner_ids, self.swa_out_cache_loc
+                    ),
+                ),
+                k,
+                v,
+            )
+
+        use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
+        q_ = q_last.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        o_ = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+        self._run_sdpa_forward_decode(
+            q_,
+            o_,
+            self.kv_layers.read(layer.layer_id).key(),
+            self.kv_layers.read(layer.layer_id).value(),
+            self.req_to_token_pool.req_to_token,
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            forward_batch.encoder_lens,
+            scaling=layer.scaling,
+            enable_gqa=use_gqa,
+            causal=False,
+            is_cross_attn=False,
+            sliding_window_size=(
+                layer.sliding_window_size
+                if layer.sliding_window_size is not None
+                and layer.sliding_window_size > -1
+                else None
+            ),
+        )
+        return o

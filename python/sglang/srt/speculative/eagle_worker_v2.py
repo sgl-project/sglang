@@ -254,18 +254,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
-
         self.target_embed_and_head_shared = False
         self._maybe_share_embed_before_pool_sizing()
 
     def _maybe_share_embed_before_pool_sizing(self):
-        """Under embedding replication the draft loads its own full embedding table on
-        every rank. Share the target's now, so that copy is freed before the scheduler
-        sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
-            self._share_target_embed_and_head()
+        """Share target vocabulary weights immediately after draft construction so
+        duplicate draft embed_tokens / lm_head allocations (across TP=1, TP>1,
+        DP-attention, and replicated-embedding layouts) are released before
+        Scheduler.init_target_memory_pool() profiles available device memory."""
+        self._share_target_embed_and_head()
 
     def _share_target_embed_and_head(self):
+        if getattr(self, "target_embed_and_head_shared", False):
+            return
         self.init_token_map()
         self.init_lm_head()
         self.target_embed_and_head_shared = True
@@ -289,7 +290,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
-        if not self.target_embed_and_head_shared:
+        if not getattr(self, "target_embed_and_head_shared", False):
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the

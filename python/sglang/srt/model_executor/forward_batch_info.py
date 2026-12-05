@@ -570,6 +570,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Current layer-stack invocation; each TBO child owns a separate stream.
     residual_stream: Optional[ResidualStream] = None
 
+    # Set when a single-layer draft extend forward already pruned hidden_states
+    # to the last token of each sequence after writing all N tokens to KV cache.
+    extend_hidden_states_pruned: bool = False
+
     # For two-batch overlap
     tbo_split_seq_index: Optional[int] = None
 
