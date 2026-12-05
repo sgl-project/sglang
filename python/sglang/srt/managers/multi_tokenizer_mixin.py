@@ -167,14 +167,21 @@ def _extract_output_ids_by_indices(
     return {"output_ids_flat": flat, "output_ids_offsets": offsets}
 
 
-def _extract_pooled_hidden_states_by_index(output: BatchEmbeddingOutput, i: int):
-    states = output.pooled_hidden_states
+def _extract_stacked_field_by_index(
+    output: BatchEmbeddingOutput, field_name: str, i: int
+):
+    states = getattr(output, field_name)
     if states is None:
         return None
-    # Stacked layout: one tensor holding a row per request.
+    # Stacked layout: one tensor holding a row per request. Clone the row so it
+    # does not pickle the whole stacked tensor.
     if len(states) == 1 and len(output.rids) > 1:
-        return [states[0][i]]
+        return [states[0][i].clone()]
     return [states[i]]
+
+
+def _extract_pooled_hidden_states_by_index(output: BatchEmbeddingOutput, i: int):
+    return _extract_stacked_field_by_index(output, "pooled_hidden_states", i)
 
 
 class _CannotSplitBatch(Exception):
@@ -247,7 +254,6 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "token_steps",
         "customized_info",
         "dp_ranks",
-        "tensor_embeddings",
     }
 )
 _NOT_SPLIT_FIELDS = frozenset(
@@ -259,6 +265,7 @@ _NOT_SPLIT_FIELDS = frozenset(
         "output_ids_flat",
         "output_ids_offsets",
         "pooled_hidden_states",
+        "tensor_embeddings",
     }
 )
 
@@ -282,6 +289,9 @@ def _handle_output_by_index(output, i):
     if isinstance(output, BatchEmbeddingOutput):
         split_fields["pooled_hidden_states"] = _extract_pooled_hidden_states_by_index(
             output, i
+        )
+        split_fields["tensor_embeddings"] = _extract_stacked_field_by_index(
+            output, "tensor_embeddings", i
         )
     else:
         split_fields.update(_extract_output_ids_by_indices(output, [i]))
