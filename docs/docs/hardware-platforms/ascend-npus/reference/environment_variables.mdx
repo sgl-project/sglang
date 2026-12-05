@@ -43,6 +43,16 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE</code></td>
+      <td>Set to <code>1</code> on every rank of a single-node Ascend 950 Prefill worker with TP8, attention DP8, CP1, eager execution, and the default device-resident Engram lookup. Uses two synchronous HCCL AllToAll calls when all ranks have the same nonzero token count and require no padding. Uses the default lookup for other batches. Requires scheduler DP metadata gathering and supports the ordinary overlap scheduler with speculation, SBO, and TBO disabled.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE</code></td>
+      <td>Set to <code>1</code> on every rank of a fixed single-node Ascend 950 Decode worker with TP8, attention DP8, CP1, and the default device-resident Engram lookup. Uses two HCCL AllToAll calls for equal-width Decode and target-verify graph buckets and for eager Decode batches with the same nonzero token count on every rank and no padding. Other batches use the default lookup. Requires scheduler DP metadata gathering and disables eligibility with role switching, SBO, or TBO.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
