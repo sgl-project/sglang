@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
     late_layer_whole_extend,
 )
+from sglang.srt.managers.schedule_batch import carry_late_window_floors
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -95,6 +96,63 @@ class TestWholeExtendLayout(CustomTestCase):
         self.assertEqual(tail_lens, [40])
         expected = torch.full((40,), 300 - 40 - SWA_WINDOW, dtype=torch.int32)
         torch.testing.assert_close(floor, expected)
+
+    def test_window_floor_keeps_reads_after_the_cache_hit(self):
+        # Rows of a request that resumed at 700 never read below it; a request
+        # with no carried floor keeps its plain window.
+        _, _, floor = late_layer_tail_layout(
+            extend_lens_cpu=[300, 40, 300],
+            seq_lens_cpu=[1000, 740, 1000],
+            tail_len=SWA_WINDOW,
+            device=CPU,
+            whole_extend=[True, False, True],
+            window_floors=[700, 700, 0],
+        )
+        torch.testing.assert_close(
+            floor[:340], torch.full((340,), 700, dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            floor[340:],
+            torch.full((300,), 1000 - 300 - SWA_WINDOW, dtype=torch.int32),
+        )
+
+    def test_window_floor_carries_to_the_next_chunk(self):
+        # Chunks of 64 and then 40 tokens after a hit at 1024: the second chunk's
+        # window would reach back to 1000 or 960, below the hit.
+        for whole in (True, False):
+            _, _, floor = late_layer_tail_layout(
+                extend_lens_cpu=[300, 40],
+                seq_lens_cpu=[1000, 1024 + 64 + 40],
+                tail_len=SWA_WINDOW,
+                device=CPU,
+                whole_extend=[False, whole],
+                window_floors=[0, 1024],
+            )
+            torch.testing.assert_close(
+                floor[:SWA_WINDOW],
+                torch.full((SWA_WINDOW,), 1000 - SWA_WINDOW, dtype=torch.int32),
+            )
+            torch.testing.assert_close(
+                floor[SWA_WINDOW:], torch.full((40,), 1024, dtype=torch.int32)
+            )
+
+    def test_window_floor_restarts_with_the_swa_window(self):
+        # A new slot or a retraction moves the floor to the new prefix; a later
+        # chunk keeps the first chunk's.
+        def req(req_pool_idx, is_retracted, prefix_len, late_window_floor):
+            return SimpleNamespace(
+                kv=SimpleNamespace(req_pool_idx=req_pool_idx),
+                is_retracted=is_retracted,
+                prefix_len=prefix_len,
+                late_window_floor=late_window_floor,
+            )
+
+        reqs = [
+            req(None, False, 1024, 0),
+            req(3, False, 1088, 1024),
+            req(5, True, 512, 2048),
+        ]
+        self.assertEqual(carry_late_window_floors(reqs), [1024, 1024, 512])
 
 
 class TestPrefillGraphTailCapacity(CustomTestCase):

@@ -284,6 +284,7 @@ class TestFoldWithDecoderSwaTail(CustomTestCase):
             positions=fx.folded_positions(),
             capture_hidden_mode=CaptureHiddenMode.NULL,
             return_logprob=False,
+            late_window_floors_cpu=None,
         )
         with (
             patch.object(DSV4AttnMetadata, "init_compression_metadata"),

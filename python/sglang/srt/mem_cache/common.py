@@ -27,7 +27,13 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_serving,
+    get_spec,
+)
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -36,6 +42,18 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
+
+
+def hicache_drops_late_swa_rows() -> bool:
+    """Whether HiCache skips the SWA rows the decoder replay tail rebuilds each extend;
+    PD decode resumes with no extend, and encoder replay keeps no SWA in the tree."""
+    features = get_exec().features
+    return (
+        features.enable_decoder_swa_bounded_replay
+        and not features.enable_encoder_swa_bounded_replay
+        and get_memory().enable_hierarchical_cache
+        and get_disagg().disaggregation_mode != "decode"
+    )
 
 
 def get_cp_sharded_padded_kv_segments(value):
@@ -267,6 +285,10 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
     if not req.skip_radix_cache_insert:
+        if held_back := tree_cache.checkpoint_holdback_tokens:
+            # The tree's copy of the live window may be a host restore without the
+            # decoder tail's rows (hicache_drops_late_swa_rows); keep it on the request.
+            up_to = max(up_to - held_back, req.kv.cache_protected_len)
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
