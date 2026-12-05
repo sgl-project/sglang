@@ -657,7 +657,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
 
-            if is_float4_e2m1fn_x2(kv_cache_dtype):
+            from sglang.srt.layers.attention.zenmargin_backend import (
+                ZENMARGIN_BYTES_PER_TOKEN_HEAD,
+                uses_zenmargin_pool,
+            )
+
+            if uses_zenmargin_pool(kvc.server_args):
+                cell_size = n * ZENMARGIN_BYTES_PER_TOKEN_HEAD * effective_num_layers
+            elif is_float4_e2m1fn_x2(kv_cache_dtype):
                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
                     get_kv_cache_quant_method,
                     resolve_kv_cache_quant,
