@@ -29,7 +29,6 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_dp_max_num_tokens,
-    require_gathered_buffer,
 )
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
@@ -267,7 +266,7 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
                 if dp_max_num_tokens is not None:
                     max_tokens_per_rank = dp_max_num_tokens
                     dp_synced = True
-            if dp_synced and parallel.attn_cp_size == 1 and require_gathered_buffer():
+            if dp_synced and parallel.attn_cp_size == 1:
                 max_tokens_per_rank = ceil_div(
                     max_tokens_per_rank, parallel.attn_tp_size
                 )
