@@ -57,6 +57,7 @@ from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.function_call.poolside_v1_detector import PoolsideV1Detector
 from sglang.srt.function_call.pythonic_detector import PythonicDetector
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.qwen4_detector import Qwen4Detector
 from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 from sglang.srt.function_call.spark25_detector import Spark25Detector
 from sglang.srt.function_call.step3_detector import Step3Detector
@@ -110,6 +111,7 @@ class FunctionCallParser:
         "pythonic": PythonicDetector,
         "qwen": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
@@ -280,6 +282,22 @@ class FunctionCallParser:
             return "", []
         sp_result = self.detector.finish(self.tools)
         return sp_result.normal_text, sp_result.calls
+
+    def raise_for_unparsed_call(self, finish_reason: Optional[dict]) -> None:
+        """Raise the ToolCallParseError the detector recorded for a call it
+        dropped, when the model ended the turn itself.
+
+        A response cut by the token limit, an abort or a stop string may end
+        inside a call; its finish reason already says so.
+        """
+        error = getattr(self.detector, "parse_error", None)
+        if (
+            error is not None
+            and isinstance(finish_reason, dict)
+            and finish_reason.get("type") == "stop"
+            and not isinstance(finish_reason.get("matched"), str)
+        ):
+            raise error
 
     def get_legacy_structural_tag(
         self, at_least_one: bool = False
