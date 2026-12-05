@@ -1,8 +1,95 @@
 """Utility functions for vision attention layers."""
 
+import functools
+from typing import Callable
+
 import torch
 
 from sglang.srt.runtime_context import get_parallel
+
+
+def _flash_key_block(head_dim: int) -> int:
+    # Keys per block in PyTorch's flash forward, the unit it splits keys in.
+    return 256 if head_dim <= 64 else 128 if head_dim <= 128 else 64
+
+
+def can_batch_packed_segments(query: torch.Tensor) -> bool:
+    """Whether attend_packed_segments may batch segments of ``query``.
+
+    Only NVIDIA fp16/bf16 inputs outside autograd, torch.compile and graph
+    capture, and only while cuDNN SDPA is off: cuDNN chooses its kernel per
+    shape, and on Hopper a batch did not always match its segments bitwise.
+    """
+    return (
+        query.is_cuda
+        and torch.version.hip is None
+        and not torch.backends.cuda.cudnn_sdp_enabled()
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _packed_segment_plan(
+    bounds: tuple[int, ...], max_batched_len: int, device: torch.device
+) -> tuple[tuple, tuple]:
+    singles, starts_by_len = [], {}
+    for start, stop in zip(bounds[:-1], bounds[1:]):
+        if start < stop <= start + max_batched_len:
+            starts_by_len.setdefault(stop - start, []).append(start)
+        elif start < stop:
+            singles.append((start, stop))
+    groups = []
+    for length, starts in starts_by_len.items():
+        if len(starts) == 1:
+            singles.append((starts[0], starts[0] + length))
+            continue
+        index = torch.tensor(starts)[:, None] + torch.arange(length)
+        groups.append((length, len(starts), index.flatten().to(device)))
+    return tuple(singles), tuple(groups)
+
+
+def attend_packed_segments(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    bounds: tuple[int, ...],
+    attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None],
+    *,
+    batch: bool = True,
+) -> torch.Tensor:
+    """Attention within each segment of packed ``[tokens, heads, head_dim]`` inputs.
+
+    ``bounds`` are the segment offsets on the host (``cu_seqlens``);
+    ``attend(q, k, v, out)`` computes one batch of ``[n, length, heads, dim]``
+    views into ``out``. Equal-length segments that fit in one flash key block
+    run as one batch: the kernel cannot split their keys whatever the batch
+    size, so each row keeps the arithmetic of its own call. Inputs outside
+    ``can_batch_packed_segments`` run one call per segment. Pass
+    ``batch=False`` when ``attend`` may pick another kernel or a batch would
+    change the result, e.g. with dropout. Rows outside every segment are left
+    unset.
+    """
+    out = query.new_empty(*query.shape[:-1], value.shape[-1])
+    max_batched_len = 0
+    if batch and can_batch_packed_segments(query):
+        max_batched_len = _flash_key_block(query.shape[-1])
+    singles, groups = _packed_segment_plan(tuple(bounds), max_batched_len, query.device)
+    for start, stop in singles:
+        attend(
+            *(t[start:stop].unsqueeze(0) for t in (query, key, value)),
+            out[start:stop].unsqueeze(0),
+        )
+    for length, count, index in groups:
+        batch_out = out.new_empty(count, length, *out.shape[1:])
+        attend(
+            *(t[index].unflatten(0, (count, length)) for t in (query, key, value)),
+            batch_out,
+        )
+        out.index_copy_(0, index, batch_out.flatten(0, 1))
+    return out
 
 
 def update_vit_attn_dummy_heads_config(config):

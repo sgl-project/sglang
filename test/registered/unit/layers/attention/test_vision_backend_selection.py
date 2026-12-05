@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 import sglang.srt.utils as srt_utils
-from sglang.srt.layers.attention import vision
+from sglang.srt.layers.attention import vision, vision_utils
 from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -193,6 +193,46 @@ def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
     output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
 
     torch.testing.assert_close(output, _masked_forward(backend, q, k, v, cu_seqlens))
+
+
+def test_packed_segment_plan_groups_short_equal_segments():
+    bounds = (0, 4, 8, 8, 10, 14, 30, 32)
+    singles, groups = vision_utils._packed_segment_plan(bounds, 8, torch.device("cpu"))
+    # lengths 4, 4, 0, 2, 4, 16, 2: the 16-token segment exceeds the block
+    assert singles == ((14, 30),)
+    assert [(length, count) for length, count, _ in groups] == [(4, 3), (2, 2)]
+    covered = torch.cat([index for _, _, index in groups]).tolist()
+    covered += list(range(14, 30))
+    assert sorted(covered) == list(range(32))
+    singles, groups = vision_utils._packed_segment_plan(bounds, 0, torch.device("cpu"))
+    assert groups == () and len(singles) == 6
+
+
+def test_attend_packed_segments_matches_per_segment_calls():
+    torch.manual_seed(0)
+    bounds = (0, 5, 5, 12, 20)
+    qkv = torch.randn(20, 3, 4, 8)
+    q = qkv[:, 0]  # strided, as split from a fused projection
+    k, v = qkv[:, 1, :2].contiguous(), qkv[:, 2, :2].contiguous()
+
+    def attend(q, k, v, out):
+        out.copy_(
+            F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True
+            ).transpose(1, 2)
+        )
+
+    actual = vision_utils.attend_packed_segments(q, k, v, bounds, attend)
+    for start, stop in zip(bounds[:-1], bounds[1:]):
+        if start == stop:
+            continue
+        expected = F.scaled_dot_product_attention(
+            q[start:stop].transpose(0, 1),
+            k[start:stop].transpose(0, 1),
+            v[start:stop].transpose(0, 1),
+            enable_gqa=True,
+        ).transpose(0, 1)
+        assert torch.equal(actual[start:stop], expected)
 
 
 @pytest.mark.parametrize(

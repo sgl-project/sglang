@@ -215,6 +215,7 @@ class _IntoOnLongSegments(SDPAImpl):
 
     def __init__(self):
         self.calls = []
+        self.dropout = 0.0
 
     def forward(self, query, key, value, attn_metadata):
         self.calls.append(("forward", query.shape[1]))

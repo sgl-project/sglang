@@ -252,6 +252,16 @@ def test_packed_sdpa_uses_native_varlen_without_changing_values(
         assert torch.equal(actual, expected)
 
 
+@contextmanager
+def _cudnn_sdp(enabled):
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(enabled)
+    try:
+        yield
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
+
+
 @pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
 def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     attention = sdpa_backend.SDPAImpl(4, 64, causal=True, softmax_scale=64**-0.5)
@@ -276,11 +286,66 @@ def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     attention.dropout = 0.0
     with (
         torch.no_grad(),
+        _cudnn_sdp(False),
         patch.object(sdpa_backend, "torch_varlen_attn", None),
         patch.object(attention, "forward", wraps=attention.forward) as forward,
     ):
         attention.forward_varlen(q, k, v, **kwargs)
-    assert forward.call_count == 2
+    # two equal segments within one flash key block run as one batch
+    assert forward.call_count == 1
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        # Qwen2.5-VL windows of a 1024 px image: 64-token windows, short edges
+        ([64] * 9 + [16]) * 9 + [16] * 9 + [4],
+        [64, 0, 64, 32, 784, 32, 64],
+        [784, 784, 784],
+    ],
+)
+@pytest.mark.parametrize("case", ["sdpa", "sdpa_with_cudnn", "dynamic_cudnn"])
+def test_packed_sdpa_batches_short_equal_segments_only_without_cudnn(case, lengths):
+    impl_cls = sdpa_backend.SDPAImpl
+    if case == "dynamic_cudnn":
+        if torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("cuDNN SDPA routing is Blackwell-only")
+        if len(set(lengths)) == 1:
+            pytest.skip("equal segments already run as one cuDNN batch")
+        impl_cls = sdpa_backend.DynamicCudnnSDPAImpl
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
+    attention = impl_cls(16, 80, causal=False, softmax_scale=80**-0.5)
+    with torch.no_grad(), _cudnn_sdp(case == "sdpa_with_cudnn"):
+        expected = torch.cat(
+            [
+                attention.forward(q[a:b][None], k[a:b][None], v[a:b][None], None)[0]
+                for a, b in zip(bounds[:-1], bounds[1:])
+                if a != b
+            ]
+        )
+        with (
+            patch.object(sdpa_backend, "torch_varlen_attn", None),
+            patch.object(attention, "forward", wraps=attention.forward) as forward,
+        ):
+            actual = attention.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                cu_seqlens_host=tuple(bounds),
+            )
+    if case == "sdpa":
+        # one call per distinct short length; segments past a key block run alone
+        short = {n for n in lengths if 0 < n <= 128}
+        assert forward.call_count == len(short) + sum(n > 128 for n in lengths)
+    elif case == "sdpa_with_cudnn":
+        assert forward.call_count == sum(n > 0 for n in lengths)
+    assert torch.equal(actual, expected)
 
 
 # -------------------------------------------------------------------------

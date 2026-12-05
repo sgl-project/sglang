@@ -13,7 +13,6 @@ from sglang.multimodal_gen.runtime.models.encoders.base import (
 )
 from sglang.multimodal_gen.runtime.models.encoders.hunyuan_image3 import (
     HunyuanImage3VisionModel,
-    _PerImageSDPA,
 )
 from sglang.srt.models import siglip, siglip2
 from sglang.srt.runtime_context import get_parallel
@@ -146,7 +145,22 @@ def test_hunyuan_siglip2_preserves_padded_layout(mask_ndim):
 def test_hunyuan_siglip2_attention_does_not_mix_images():
     generator = torch.Generator().manual_seed(42)
     q, k, v = [torch.randn(10, 2, 8, generator=generator) for _ in range(3)]
-    attention = _PerImageSDPA()
+    with get_parallel().override(tp_size=1):
+        model = HunyuanImage3VisionModel(
+            dict(
+                hidden_size=16,
+                intermediate_size=32,
+                num_attention_heads=2,
+                num_hidden_layers=1,
+                num_patches=16,
+                patch_size=2,
+            )
+        )
+    backend = model.vision_model.encoder.layers[0].self_attn.attn.qkv_backend
+
+    def attention(q, k, v, boundaries):
+        return backend(q=q, k=k, v=v, bsz=1, cu_seqlens=boundaries)
+
     boundaries = torch.tensor([0, 6, 10], dtype=torch.int32)
     actual = attention(q, k, v, boundaries)
     expected = torch.cat(
