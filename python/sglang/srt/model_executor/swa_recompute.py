@@ -36,6 +36,8 @@ def swa_recompute_batch(batch: ScheduleBatch, runner) -> Optional[ScheduleBatch]
     replay.input_embeds = None
     replay.replace_embeds = None
     replay.replace_positions = None
+    # The scheduled extend's prefill-graph vote does not cover the replay's rows.
+    replay.can_run_dp_prefill_cuda_graph = False
     return replay
 
 

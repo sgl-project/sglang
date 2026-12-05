@@ -2377,6 +2377,26 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual((req.prefix_len, req.extend_end), (0, 512))
         self.assertEqual(adder.log_replay_tokens, 0)
 
+    def test_swa_recompute_hit_that_never_fits_an_idle_pool_prefills_instead(self):
+        """On an idle server nothing frees window rows, so a refused replay
+        would wait forever; the request is admitted without the gain."""
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=8192, bind=True)
+        check = adder._check_prefill_budget
+
+        def refuse_the_replay(req, **kwargs):
+            if kwargs["host_hit_tokens"]:
+                return False, None
+            return check(req, **kwargs)
+
+        adder._check_prefill_budget = refuse_the_replay
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.init_swa_recompute.assert_not_called()
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual((req.prefix_len, req.extend_end), (0, 4608))
+        self.assertEqual(adder.log_replay_tokens, 0)
+
     def test_swa_recompute_replay_counts_against_the_unchunked_input_cap(self):
         """Without chunking, a later request joins the batch only if its extend
         and its replay rows both fit what is left of the input cap."""

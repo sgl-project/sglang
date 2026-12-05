@@ -2107,15 +2107,18 @@ class PrefillAdder:
 
         return self.budget_state()
 
-    def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
+    def _nothing_releases_capacity(self) -> bool:
         # Running work, admitted prefills (including continuing chunks) and KV
-        # awaiting a decode transfer can release capacity. Only idle budget
-        # failures should force recomputation.
-        if (
+        # awaiting a decode transfer can release capacity.
+        return not (
             self.can_run_list
             or (self.running_batch is not None and self.running_batch.reqs)
             or self.kv_awaiting_transfer
-        ):
+        )
+
+    def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
+        # Only idle budget failures should force recomputation.
+        if not self._nothing_releases_capacity():
             return
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
@@ -2187,6 +2190,23 @@ class PrefillAdder:
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
             )
+            if (
+                req.swa_recompute_hit_length
+                and admission in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE)
+                and self._nothing_releases_capacity()
+            ):
+                # Nothing will free window rows, so the replay never fits.
+                req.swa_recompute_hit_length = 0
+                req.swa_recompute_key = None
+                admission = self._select_prefill_admission(
+                    req,
+                    total_tokens=total_tokens,
+                    state_slots=state_slots,
+                    host_hit_length=req.host_hit_length,
+                    window_host_hit_lengths=req.window_host_hit_lengths,
+                    truncation_align_size=truncation_align_size,
+                    has_chunked_req=has_chunked_req,
+                )
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
