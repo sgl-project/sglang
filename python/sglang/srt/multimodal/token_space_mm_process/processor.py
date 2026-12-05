@@ -135,6 +135,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         image_device=None,
         video_device=None,
         compute_mrope_positions=False,
+        return_item_rows=False,
         package_output=None,
     ):
         """Process media and expand the caller's IDs, like processor(text, media).
@@ -149,13 +150,20 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 request takes both from the video preprocessing device, if any.
             compute_mrope_positions: Also return M-RoPE positions; off for trainers
                 such as Megatron Bridge that compute them themselves.
+            return_item_rows: Also return where each media sits in the merged fields,
+                as `mm_item_rows`, aligned with `mm_modalities` and `mm_spans`: for each
+                media, {field: (start, end)}, its rows along dim 0 of that field. A
+                caller that keeps or drops media one at a time, e.g. to feed an image
+                several samples share once, slices them as views of the fields it
+                already holds. Raises for a model whose merge does not stack its media
+                row by row, e.g. one that pads audio.
             package_output: Runs on the BatchFeature in the same worker task,
                 concurrently with other requests; it may read only state fixed at
                 construction and the worker's own `processor` clone.
 
         Returns:
-            The BatchFeature with `mm_modalities` and `mm_spans`, or what
-            `package_output` returns for it.
+            The BatchFeature with `mm_modalities` and `mm_spans` (and
+            `mm_item_rows`), or what `package_output` returns for it.
         """
         sources = (image_data, video_data, audio_data)
         self._check_media_sources(*sources)
@@ -172,6 +180,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             input_ids=input_ids,
             mm_token_expansion_start_len=mm_token_expansion_start_len,
             compute_mrope_positions=compute_mrope_positions,
+            return_item_rows=return_item_rows,
             package_output=package_output,
         )
 
@@ -409,6 +418,35 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             self._move_processor_output_to_cpu(features)
         return features
 
+    def _item_rows(self, media_items, item_features, media_features):
+        """Each media's [start, end) rows in every merged field it fills, in media order.
+
+        A media's rows in a field are as many as `merge_media` gives it alone, after
+        those of the media merged before it; each range is checked to hold exactly them.
+        """
+        ends = {}
+        item_rows = []
+        for media_item, features in zip(media_items, item_features):
+            rows = {}
+            own = self.strategy.merge_media([media_item], [features])
+            for name, value in own.items():
+                start = ends.get(name, 0)
+                end = start + len(value)
+                merged = media_features[name][start:end]
+                if isinstance(value, torch.Tensor):
+                    stacked = merged.shape == value.shape and torch.equal(merged, value)
+                else:
+                    stacked = list(merged) == list(value)
+                if not stacked:
+                    raise ValueError(
+                        f"{name}: the merge does not stack each media's rows in media "
+                        "order, so the media have no rows of their own"
+                    )
+                rows[name] = (start, end)
+                ends[name] = end
+            item_rows.append(rows)
+        return item_rows
+
     def _build_output(
         self,
         *,
@@ -418,6 +456,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         mm_token_expansion_start_len,
         compute_mrope_positions,
         processor,
+        return_item_rows=False,
         package_output=None,
     ):
         # On a worker thread `processor` is its own clone; see TokenSpaceProcessStrategy.
@@ -441,6 +480,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         # Where each media's tower output goes, aligned with media_items.
         output["mm_modalities"] = [modality for modality, *_ in media_items]
         output["mm_spans"] = mm_spans
+        if return_item_rows:
+            output["mm_item_rows"] = self._item_rows(
+                media_items, item_features, media_features
+            )
         if compute_mrope_positions:
             mrope_positions, mrope_position_delta = (
                 self.strategy.compute_mrope_positions(output)
