@@ -175,6 +175,20 @@ def make_rw_access_desc(device_id: int):
     return desc
 
 
+_NVML_GPU_FABRIC_UUID_LEN = 16
+
+
+def _cluster_uuid_bytes(fabric):
+    try:
+        cluster_uuid_offset = type(fabric).clusterUuid.offset
+    except AttributeError:
+        return bytes(fabric.clusterUuid)
+    # c_char fields truncate at NUL through attribute access; read raw storage instead.
+    return ctypes.string_at(
+        ctypes.addressof(fabric) + cluster_uuid_offset, _NVML_GPU_FABRIC_UUID_LEN
+    )
+
+
 def _gpu_fabric_clique(device: torch.device):
     """Return this GPU's NVLink fabric clique, or ``None`` if not joined."""
     if pynvml is None:
@@ -197,19 +211,26 @@ def _gpu_fabric_clique(device: torch.device):
         fabric = pynvml.c_nvmlGpuFabricInfo_t()
         pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
         clique_id = fabric.partitionId
-    if fabric.state != _NVML_GPU_FABRIC_STATE_COMPLETED:
+    if (
+        fabric.state != _NVML_GPU_FABRIC_STATE_COMPLETED
+        or fabric.status != pynvml.NVML_SUCCESS
+    ):
         return None
-    return (bytes(fabric.clusterUuid), int(clique_id))
+    cluster_uuid = _cluster_uuid_bytes(fabric)
+    if len(cluster_uuid) != _NVML_GPU_FABRIC_UUID_LEN:
+        return None
+    return (cluster_uuid, int(clique_id))
 
 
 def is_gpu_fabric_ready(device: torch.device) -> bool:
-    """Whether one CUDA GPU has completed NVLink fabric initialization."""
+    """Whether one CUDA GPU has a completed, populated NVLink fabric clique."""
     if pynvml is None:
         return False
     try:
         pynvml.nvmlInit()
         try:
-            return _gpu_fabric_clique(device) is not None
+            clique = _gpu_fabric_clique(device)
+            return clique is not None and any(clique[0])
         finally:
             pynvml.nvmlShutdown()
     except Exception as error:
