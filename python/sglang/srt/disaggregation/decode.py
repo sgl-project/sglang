@@ -500,6 +500,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     _defer_publish: bool = False
 
+    # Destinations published, and those starting past a cached prefix
+    # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
+    # them (decode_prefix_reuse), so a test can tell decode prefix reuse happened.
+    published_destinations: int = 0
+    prefix_destinations: int = 0
+    prefix_destination_tokens: int = 0
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -2206,6 +2213,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_page_size = self.token_to_kv_pool.page_size
             return kv_to_page_indices(kv_indices_full, device_page_size)
 
+        def _block_scale_suffix_payload():
+            # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
+            # keeps the block scales of its own pages; only the pages past
+            # decode_prefix_len receive scales.
+            return suffix_page_indices(
+                self.req_to_token_pool.req_to_token,
+                decode_req.req.kv.req_pool_idx,
+                total_prefix_len,
+                seq_len,
+                self.token_to_kv_pool.page_size,
+            )
+
         def _minimax_payload():
             return minimax_index_transfer_pages(
                 self.req_to_token_pool.req_to_token[
@@ -2292,7 +2311,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _full_kv_pages_payload,
+            StateType.BLOCK_SCALE: _block_scale_suffix_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
@@ -2340,6 +2359,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     "Mooncake backend"
                 )
         metadata_kwargs = {"decode_prefix_len": total_prefix_len}
+        self.published_destinations += 1
+        if total_prefix_len > 0:
+            self.prefix_destinations += 1
+            self.prefix_destination_tokens += total_prefix_len
         if device_page_indices is not None:
             metadata_kwargs["device_kv_indices"] = device_page_indices
 
