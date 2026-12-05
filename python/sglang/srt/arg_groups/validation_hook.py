@@ -149,6 +149,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
     "delete_ckpt_after_loading",
+    # The Rust server does not serve the /checkpoint routes.
+    "checkpoint_prepare_on_startup",
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
@@ -364,6 +366,16 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
+
+    if cfg.checkpoint_prepare_on_startup:
+        assert cfg.enable_memory_saver, (
+            "--checkpoint-prepare-on-startup requires --enable-memory-saver"
+        )
+        # /checkpoint/prepare and /checkpoint/restore are ADMIN_FORCE.
+        assert cfg.admin_api_key, (
+            "--checkpoint-prepare-on-startup requires --admin-api-key "
+            "(or SGLANG_ADMIN_API_KEY)"
+        )
 
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1), (
         "multi-node data-parallel replicas are not supported; use attention DP "
