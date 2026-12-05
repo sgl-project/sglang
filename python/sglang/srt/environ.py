@@ -1622,6 +1622,9 @@ class Envs:
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
     # Debug: cross-check every DeepGEMM matmul against the Triton kernel.
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST = EnvBool(False)
+    # SM120/121: bf16 GEMMs with M up to this run a small-M Triton tile that
+    # matches DeepGEMM bit for bit instead of DeepGEMM (0 = off).
+    SGLANG_BATCH_INVARIANT_OPS_SMALL_M_TRITON = EnvInt(0)
     SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 experts into the Marlin layout and run BF16 activations; kept
