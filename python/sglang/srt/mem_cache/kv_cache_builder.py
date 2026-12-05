@@ -48,15 +48,21 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
-    _WRITE_BACK_STAGING_PAGE_CHUNK,
+    fixed_host_token_capacity,
     prepare_page_unified_write_back_staging,
 )
-from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
+from sglang.srt.mem_cache.pool_host.mha import (
+    mha_bytes_per_token,
+    prepare_mha_write_back_staging,
+)
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -105,10 +111,13 @@ def prepare_hicache_staging(
                 is_mla and memory.hicache_mem_layout != "page_unified"
             ):
                 return
-            # Ratio-based host pools can only shrink with post-capture KV sizing.
+            # Bound the scratch by the host pool's pages, an upper bound here:
+            # ratio-based host pools can only shrink with post-capture KV
+            # sizing, and a --hicache-size share is at most the whole size.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
-            if memory.hicache_size <= 0 and not sidecar:
+            info = pool.get_device_pool_infos()[0].buffer_info
+            page_capacity = None
+            if not sidecar and memory.hicache_size <= 0:
                 capacity_tokens = (
                     pool.size
                     if pool.host_capacity_tokens is None
@@ -117,7 +126,17 @@ def prepare_hicache_staging(
                 page_capacity = (
                     int(capacity_tokens * memory.hicache_ratio) // page_size + 1
                 )
-            info = pool.get_device_pool_infos()[0].buffer_info
+            elif not sidecar and not is_mla:
+                # MHA host pools store at least these bytes per token (scale
+                # buffers add to them), so they hold at most this many pages.
+                size_per_token = mha_bytes_per_token(
+                    info, pool.layer_num + len(packed_drafts)
+                )
+                page_capacity = (
+                    fixed_host_token_capacity(memory.hicache_size, size_per_token)
+                    // page_size
+                    + 1
+                )
             if memory.hicache_mem_layout == "page_unified":
                 geometry = resolve_kv_host_geometry(
                     pool,
@@ -366,6 +385,27 @@ def validate_decode_radix_cache(
         )
 
 
+def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> bool:
+    # The native media-aware token representation is larger even for text.
+    # Only select it for deployments that can actually publish causal media keys.
+    if (
+        disable_radix_cache
+        or not model_config.is_multimodal
+        or model_impl != ModelImpl.SGLANG
+        or envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+        or not supports_causal_media_architectures(
+            getattr(model_config.hf_config, "architectures", None)
+        )
+    ):
+        return False
+    disagg = get_disagg()
+    return (
+        disagg.disaggregation_mode == "null"
+        and not disagg.encoder_only
+        and not disagg.language_only
+    )
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -385,9 +425,8 @@ def build_kv_cache(
     sliding_window_size: Optional[int] = None
     full_tokens_per_layer: Optional[int] = None
     swa_tokens_per_layer: Optional[int] = None
-    uses_transformers_backend = (
-        get_resolved_model_impl(model_config) == ModelImpl.TRANSFORMERS
-    )
+    model_impl = get_resolved_model_impl(model_config)
+    uses_transformers_backend = model_impl == ModelImpl.TRANSFORMERS
 
     # Hybrid memory pool
     token_to_kv_pool = tp_worker.model_runner.token_to_kv_pool
@@ -464,6 +503,9 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        enable_media_prefix=_enable_media_prefix_tree(
+            model_config, model_impl, disable_radix_cache
+        ),
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,
