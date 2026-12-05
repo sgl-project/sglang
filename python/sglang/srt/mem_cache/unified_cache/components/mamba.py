@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -969,9 +969,9 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
-        A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes."""
+        its branching point and at its prompt end, where a conversation's next
+        turn resumes. A sliding-window tree keeps every chunk: prefill frees
+        window rows only behind a checkpoint the tree takes."""
         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
@@ -980,10 +980,8 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
-        return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and token_ids_len >= len(req.origin_input_ids)
-        )
+        prompt_len = len(req.origin_input_ids)
+        return not (token_ids_len >= prompt_len and checkpoint_len <= prompt_len)
 
     def prepare_for_caching_req(
         self,
