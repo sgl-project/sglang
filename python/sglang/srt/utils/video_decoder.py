@@ -64,9 +64,13 @@ class VideoDecoderWrapper:
         self._source_path = source if isinstance(source, str) else None
         self._tmp_path = None
         if _BACKEND == "torchcodec":
+            import torch
+
             kwargs = {"dimension_order": "NHWC"}
-            if device == "cuda" and _try_cuda_backend():
-                kwargs["device"] = "cuda"
+            if device == "cuda" and _try_cuda_backend() and torch.cuda.is_available():
+                # Readers on other threads resolve bare "cuda" to their own current GPU,
+                # so pin the GPU this thread selected.
+                kwargs["device"] = f"cuda:{torch.cuda.current_device()}"
             self._tc_kwargs = kwargs
             try:
                 self._decoder = VideoDecoder(source, **kwargs)
@@ -168,15 +172,8 @@ class VideoDecoderWrapper:
         chunks = [list(c) for c in np.array_split(indices, num_threads) if len(c) > 0]
         source = self._source
         kwargs = self._tc_kwargs
-        cuda_device = None
-        if kwargs.get("device") == "cuda":
-            cuda_device = torch.cuda.current_device()
 
         def _decode_chunk(chunk):
-            # CUDA's current device is thread-local.  Without this, decoder
-            # workers created by TP rank > 0 silently default to GPU 0.
-            if cuda_device is not None:
-                torch.cuda.set_device(cuda_device)
             d = VideoDecoder(source, **kwargs)
             return d.get_frames_at(chunk).data
 

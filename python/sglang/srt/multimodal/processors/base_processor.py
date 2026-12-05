@@ -3,6 +3,7 @@ import concurrent
 import concurrent.futures
 import concurrent.futures.process
 import dataclasses
+import functools
 import multiprocessing as mp
 import os
 import re
@@ -60,7 +61,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
-from sglang.srt.utils import envs, logger
+from sglang.srt.utils import envs, is_cuda_alike, logger
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
@@ -414,6 +415,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+
+    def _worker_thread_initializer(self):
+        # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
+        if not is_cuda_alike():
+            return None
+        return functools.partial(torch.cuda.set_device, self.server_args.base_gpu_id)
 
     def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
         start_method = (
