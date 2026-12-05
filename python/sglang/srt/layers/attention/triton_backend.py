@@ -1376,11 +1376,10 @@ class TritonAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             # The DCP window verify packs no rail (2.25 GiB a rank for K3.1's draft).
-            rail_tokens = (
-                0 if self.mla_dcp_window_verify is not None else max_num_tokens
-            )
+            # All non-multistep graph writers pack one KV row per request (up to max_bs).
+            rail_bs = 0 if self.mla_dcp_window_verify is not None else max_bs
             self.cuda_graph_kv_indices = torch.zeros(
-                (rail_tokens * self.max_kv_len),
+                (rail_bs * self.max_kv_len,),
                 dtype=torch.int64,
                 device=self.device,
             )
@@ -1404,9 +1403,7 @@ class TritonAttnBackend(AttentionBackend):
         # buffer (refilled at replay from out_cache_loc).
         self.cuda_graph_window_kv_indices = {
             name: (
-                torch.zeros(
-                    (max_num_tokens * window,), dtype=torch.int64, device=self.device
-                )
+                torch.zeros((max_bs * window,), dtype=torch.int64, device=self.device)
                 if kv_indices_buf is None
                 else torch.zeros_like(kv_indices_buf)
             )
