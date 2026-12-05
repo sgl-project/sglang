@@ -4,6 +4,7 @@ description: Run Wan-Animate-2 character animation (reference image + reference 
 metatags:
     description: "Deploy and use the Wan2.2-Animate-2 14B character-animation model (base and distilled checkpoints) with SGLang Diffusion: reference-image + reference-video conditioning, single-expert native pipeline, config-file and /v1/videos invocation, and multi-GPU presets."
 modalities: [video]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
