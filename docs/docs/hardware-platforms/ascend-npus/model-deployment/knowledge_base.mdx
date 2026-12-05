@@ -1,30 +1,20 @@
 ---
 title: "Deployment Best Practices Knowledge Base"
 metatags:
-  description: "Searchable Ascend NPU deployment knowledge base for SGLang: model-specific best practices, quantization comparisons, hardware sizing, benchmark snapshots, and troubleshooting."
-keywords:
-  - deployment
-  - best practices
-  - knowledge base
-  - ascend npu
-  - benchmark
-  - quantization
-  - performance tuning
-  - hardware sizing
-  - TPOT
+  description: "Entry point for Ascend NPU deployment knowledge in SGLang: model catalog, sizing/quantization decision guidance, and links to tutorials and Best Practices."
 ---
 
-This page is the **entry point** for Ascend NPU deployment knowledge in SGLang. It indexes model tutorials and best-practice pages, and summarizes sizing / quantization decision guidance. Full launch scripts and benchmark tables always live on the linked **Best Practices** pages.
+This page is the **stable entry point** for Ascend NPU deployment knowledge in SGLang. It indexes model tutorials and Best Practices pages and gives cross-model decision guidance. **Full launch scripts, card counts, capture-size lists, TPOT/throughput numbers, and per-row quantization recommendations always live on the linked Best Practices pages** (they change with each validated image). Prefer those pages over copying numbers from this index.
 
 ## How to Use This Knowledge Base
 
 | If you need… | Start here |
 | --- | --- |
 | First-time environment setup | [Installation](/docs/hardware-platforms/ascend-npus/getting-started/installation) → [Quick Start](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) |
-| Pick card count / deploy mode | [Hardware sizing map](#hardware-sizing-map) |
+| Pick card count / deploy mode | [Hardware sizing map](#hardware-sizing-map) → then the model Best Practices table |
 | Choose quantization | [Quantization decision guide](#quantization-decision-guide) |
 | A specific model's launch commands | [Model catalog](#model-catalog) |
-| Graph mode tuning | [NPU Graph (`--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill`)](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#batching-graphs-and-memory) |
+| Graph mode tuning | [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode) · [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#batching-graphs-and-memory) |
 | Profiling bottlenecks | [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling) |
 | Accuracy / perf methodology | [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation), [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing) |
 | Errors during serving | [Troubleshooting and FAQ](/docs/hardware-platforms/ascend-npus/faq) + [Common issues index](#common-issues-index) |
@@ -34,23 +24,25 @@ This page is the **entry point** for Ascend NPU deployment knowledge in SGLang. 
 Use this order when standing up a new model on Ascend NPU:
 
 1. **Confirm hardware generation** — Atlas 800I A2 vs A3. On A3 each card has **2 dies**, so `--tp-size` is typically **2× card count**. See [Glossary — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
-2. **Pick deploy mode** — PD Mixed (simpler ops) vs PD Disaggregation (scale prefill/decode independently). Large MoE models (DeepSeek-R1 / V3.2 class) usually need PD Disaggregation for published low-latency points.
-3. **Start from the model Best Practices row** that matches your **dataset shape** (e.g. 3.5k+1.5k) and latency target — do not copy GPU-only flags.
-4. **Choose quantization** with the [decision guide](#quantization-decision-guide): BF16 for accuracy baselines; W8A8 for most production latency; W4A8 when memory/throughput dominates on supported MoE paths.
-5. **Enable NPU Graph** with a **small** `--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill` list from the model page (often ≤10 sizes). See [NPU Graph (`--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill`)](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#batching-graphs-and-memory).
+2. **Pick deploy mode** — PD Mixed (simpler ops) vs PD Disaggregation (scale prefill/decode independently). Frontier MoE models often need PD Disaggregation for published low-latency points — confirm on the model page.
+3. **Start from the model Best Practices row** that matches your **dataset shape** and latency target — do not copy GPU-only flags.
+4. **Choose quantization** with the [decision guide](#quantization-decision-guide), then verify the exact `--quantization` value on that Best Practices row.
+5. **Enable NPU Graph** with a **short** `--cuda-graph-bs-decode` list from the model page (prefill graphs stay off unless the page opts into breakable prefill token buckets). See [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode).
 6. **Validate** with [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing) and, for correctness-sensitive changes, [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 7. **Profile** only after functional smoke: [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling).
 
 ## Hardware Sizing Map
 
-| Workload class | Typical hardware (A2 / A3 Series) | Cards (published examples) | Deploy mode | Notes |
-| --- | --- | --- | --- | --- |
-| Dense ≤8B low latency | Atlas 800I A3 | **1** | PD Mixed | e.g. Qwen3-8B W8A8 — see model Best Practices for published points |
-| MoE ~30B-A3B | Atlas 800I A3 | **1** | PD Mixed | e.g. Qwen3-30B-A3B W8A8 — low-latency vs throughput rows on Best Practices |
-| Dense 32B | Atlas 800I A2/A3 | **2** (throughput) / **8** (ultra-low latency) | PD Mixed | Prefer 2-card W8A8 for throughput; scale cards for ultra-low latency (see Best Practices) |
-| Large MoE ~235B | Atlas 800I A3 | **8** | PD Mixed | Qwen3-235B-A22B: BF16 low-latency or W8A8 throughput rows |
-| Frontier MoE (DeepSeek-R1) | Atlas 800I A3 | **8 / 16 / 32** | PD Mixed or PD Disaggregation | 8-card mixed throughput; 16–32-card PD for published low-latency points |
-| Long-context MoE (DeepSeek-V3.2) | Atlas 800I A3 | **32** | PD Disaggregation | Published points use 128k+1k style datasets |
+Use this as a **routing table** to the right Best Practices page — not as a substitute for published card counts or TPOT rows.
+
+| Workload class | Typical platform | Deploy mode (common) | Where to get exact sizing |
+| --- | --- | --- | --- |
+| Dense ≤8B | Atlas 800I A2/A3 | PD Mixed | [Qwen3-8B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b) |
+| MoE ~30B-A3B | Atlas 800I A3 | PD Mixed | [Qwen3-30B-A3B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b) |
+| Dense ~32B | Atlas 800I A2/A3 | PD Mixed | [Qwen3-32B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b) |
+| Large MoE ~235B | Atlas 800I A3 | PD Mixed | [Qwen3-235B-A22B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b) |
+| Frontier MoE (DeepSeek-R1 class) | Atlas 800I A3 | PD Mixed or PD Disaggregation | [DeepSeek-R1 Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1) |
+| Long-context MoE (DeepSeek-V3.2 class) | Atlas 800I A3 | PD Disaggregation | [DeepSeek-V3.2 Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2) |
 
 **Operational checklist before multi-node / PD runs:**
 
@@ -58,29 +50,24 @@ Use this order when standing up a new model on Ascend NPU:
 | --- | --- |
 | NIC binding | Set `HCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` to the RDMA/RoCE-facing interface |
 | A3 TP math | Cards × 2 ≈ `--tp-size` unless the model page says otherwise |
-| Graph capture cardinality | Keep `--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill` short; see [FAQ § Graph mode Fill](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) if ACL Fill / stream errors appear |
+| Graph capture cardinality | Keep `--cuda-graph-bs-decode` short; see [FAQ § Graph mode Fill](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) if ACL Fill / stream errors appear |
 
 ## Quantization Decision Guide
 
 | Goal | Prefer | Trade-off | Where to verify |
 | --- | --- | --- | --- |
-| Accuracy baseline / debugging | **BF16 / FP16** | Highest memory; may need more cards | Model tutorial + accuracy eval |
-| Production low latency (dense & many MoE) | **W8A8 INT8** (`--quantization modelslim` on published scripts) | Small accuracy risk vs BF16; best documented TPOT rows | Per-model Best Practices tables |
-| Memory / cost on large MoE | **W4A8 INT8** (where published) | Throughput-oriented; confirm model support | DeepSeek-R1 high-throughput rows |
-| Speculative decode drafts | Draft often **unquant** while target is quantized | Extra HBM for draft weights | `--speculative-draft-model-*` on model pages |
+| Accuracy baseline / debugging | BF16 / FP16 | Highest memory; may need more cards | Model tutorial + accuracy eval |
+| Production low latency (dense & many MoE) | W8A8 INT8 (`--quantization modelslim` on published scripts) | Small accuracy risk vs BF16 | Per-model Best Practices tables |
+| Memory / cost on large MoE | W4A8 INT8 (where published) | Throughput-oriented; confirm model support | DeepSeek-R1 (and similar) Best Practices rows |
+| Speculative decode drafts | Draft often unquant while target is quantized | Extra HBM for draft weights | `--speculative-draft-model-*` on model pages |
 
-**Cross-model pattern (from published Ascend best practices):**
-
-- Small dense (Qwen3-8B): W8A8 on **1×A3** covers both low-latency and high-throughput published points.
-- Mid MoE-A3B (Qwen3-30B-A3B): W8A8 for latency/throughput; BF16 appears mainly as a high-latency / accuracy-style row.
-- Large MoE (Qwen3-235B / DeepSeek): BF16 used for selected ultra-low-latency or specialized rows; W8A8/W4A8 dominate scaled serving.
-- Always re-check the model page — quantization names and kernel support differ by release.
+Always re-check the model page — quantization names and kernel support differ by release.
 
 Deep dive: [Quantization](/docs/hardware-platforms/ascend-npus/optimization/quantization).
 
 ## Model Catalog
 
-Each row links to the **tutorial** (deployment steps) and **best practices** (full benchmark tables + recommended commands).
+Each row links to the **tutorial** (deployment steps) and **best practices** (benchmark tables + recommended commands) as listed in `docs.json`. A dash means that page is not published yet.
 
 | Model | Tutorial | Best Practices | Typical tags |
 | --- | :---: | :---: | --- |
@@ -112,7 +99,7 @@ Each row links to the **tutorial** (deployment steps) and **best practices** (fu
 
 | Mode | When to use | Documentation hooks |
 | --- | --- | --- |
-| PD Mixed | Single cluster, simpler ops | Most Qwen3 best-practice tables |
+| PD Mixed | Single cluster, simpler ops | Most Qwen3 Best Practices tables |
 | PD disaggregation | Scale prefill/decode independently | DeepSeek / large MoE tutorials, [FAQ PD section](/docs/hardware-platforms/ascend-npus/faq) |
 | Speculative decoding | Lower TPOT on supported models | `--speculative-algorithm`, model-specific draft paths |
 
@@ -120,30 +107,23 @@ Each row links to the **tutorial** (deployment steps) and **best practices** (fu
 
 | Switch / env | Purpose | Deep dive |
 | --- | --- | --- |
-| `--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill` | NPU Graph capture sizes | [NPU Graph (`--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill`)](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#batching-graphs-and-memory) |
+| `--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill` | Decode batch sizes / prefill token buckets | [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode) |
 | `--disable-radix-cache` | Prefix cache control | [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning) |
 | `SGLANG_NPU_USE_MLAPO=1` | MLA fusion for DeepSeek-style models | Parameter Tuning |
 | `SGLANG_NPU_USE_MULTI_STREAM=1` | MoE shared/routed overlap | Parameter Tuning |
-| `--enable-dp-attention` | DP attention for throughput | Model best practices |
+| `--enable-dp-attention` | DP attention for throughput | Model Best Practices |
 | `--moe-a2a-backend deepep` | Expert parallel comms | [Expert Parallelism](/docs/advanced_features/expert_parallelism) |
 
 ### Minimal serve skeleton (replace flags from Best Practices)
 
 ```bash Command
-# ============================================================
-# Placeholders:
-#   <nic>                 RDMA/RoCE NIC name for HCCL/GLOO
-#   /path/to/weights      Local model weights directory
-#   <dies-or-cards-per-page>  TP size from the model Best Practices page
-#   <bf16-or-modelslim>   Quantization mode from that page
-#   <short-list-from-page>    cuda-graph capture sizes from that page
 # Skeleton only — copy Optimal Configuration from Best Practices.
-# ============================================================
+# Placeholders must come from the model page for your image.
 export HCCL_SOCKET_IFNAME=<nic>
 export GLOO_SOCKET_IFNAME=<nic>
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path /path/to/weights \
   --device npu \
   --attention-backend ascend \
@@ -160,20 +140,20 @@ python3 -m sglang.launch_server \
 | PD disaggregation GLOO / context corruption | [FAQ](/docs/hardware-platforms/ascend-npus/faq) |
 | Graph mode Fill / ACL runtime | [FAQ §2](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) (confirm against your CANN/TorchNPU version) |
 | Prefill alloc / aivec errors | [FAQ §3](/docs/hardware-platforms/ascend-npus/faq#3-alloc_extend_kernel-error) |
-| Too many captured graphs | [FAQ §2 Graph mode Fill / ACL](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) |
+| Too many captured graphs | [FAQ §2](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) · [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode) |
 | Wrong TP on A3 | Recheck dies×cards rule in [Glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) |
-| TPOT far from published | Align dataset lengths, quant, card count, speculative flags with the same Best Practices row |
+| TPOT far from published | Align dataset lengths, quant, card count, speculative flags with the **same** Best Practices row |
 
 ## Maintenance
 
-This knowledge base is a **curated index + cross-model snapshot** over the Ascend NPU doc tree.
+This knowledge base is a **curated index** over the Ascend NPU doc tree. It intentionally avoids restating volatile Best Practices metrics.
 
 When adding a new model:
 
-1. Publish tutorial + best-practice pages under `model-deployment/`.
-2. Add a row to the [Model catalog](#model-catalog).
-3. If the model introduces a new sizing tier or quantization pattern, update [Hardware sizing map](#hardware-sizing-map) and [Quantization decision guide](#quantization-decision-guide).
-4. Link new quantization/graph/PD notes in [Cross-Cutting Best Practices](#cross-cutting-best-practices).
+1. Publish tutorial and/or Best Practices pages under `model-deployment/` and register them in `docs.json`.
+2. Add a row to the [Model catalog](#model-catalog) (use `—` when a page does not exist yet — never invent a link).
+3. If the model introduces a new sizing tier or quantization pattern, update [Hardware sizing map](#hardware-sizing-map) and [Quantization decision guide](#quantization-decision-guide) with **links**, not copied TPOT/card tables.
+4. Keep terminology consistent with the [Glossary](/docs/hardware-platforms/ascend-npus/reference/glossary) and support pages.
 
 ## See Also
 
@@ -181,4 +161,4 @@ When adding a new model:
 - [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features)
 - [Environment Variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables)
 - [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
-- [NPU Graph (`--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill`)](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#batching-graphs-and-memory)
+- [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode)
