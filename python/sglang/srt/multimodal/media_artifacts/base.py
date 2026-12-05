@@ -501,20 +501,27 @@ class MediaArtifactCacheMixin:
         return artifacts
 
     async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
-        """Copy a retained CPU feature that views a larger storage, such as its batch.
+        """Give a retained CPU feature storage of its own, in shared memory when it can.
 
         The cache charges a tensor its whole storage and frees it only when no
         view is left, so a slice of a batch would cost and keep the whole batch.
+        A feature in shared memory is also sent on a hit without another copy.
         """
         feature = artifact.feature
-        if (
-            not isinstance(feature, torch.Tensor)
-            or feature.device.type != "cpu"
-            or feature.untyped_storage().nbytes() == feature.nbytes
-        ):
+        if not isinstance(feature, torch.Tensor) or feature.device.type != "cpu":
             return artifact
-        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
-        return replace(artifact, feature=owned)
+        owned = await asyncio.wrap_future(
+            self.io_executor.submit(self._owned_feature, feature)
+        )
+        return artifact if owned is None else replace(artifact, feature=owned)
+
+    def _owned_feature(self, feature: torch.Tensor) -> Optional[torch.Tensor]:
+        shared = self._feature_transport.share_cached_feature(feature)
+        if shared is not None:
+            return shared
+        if feature.untyped_storage().nbytes() == feature.nbytes:
+            return None
+        return feature.clone()
 
     async def _compute_cache_misses(
         self,

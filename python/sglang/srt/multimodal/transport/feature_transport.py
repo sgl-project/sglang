@@ -1,6 +1,6 @@
 """How preprocessed multimodal features reach the scheduler."""
 
-from typing import List
+from typing import List, Optional
 
 import torch
 
@@ -13,6 +13,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     get_mm_feature_pool_size_per_worker,
 )
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
+from sglang.srt.multimodal.transport.shared_feature import share_feature
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
 
@@ -47,6 +48,20 @@ class MultimodalFeatureTransport:
             _create_cuda_ipc_pool(base_gpu_id)
             if self.use_cuda_ipc and not skip_mm_pool
             else None
+        )
+
+    def share_cached_feature(self, feature: torch.Tensor) -> Optional[torch.Tensor]:
+        """Move a feature the preprocess cache keeps into shared memory.
+
+        Returns None unless requests send CPU features as shared-memory
+        segments; then a cache hit links the file instead of copying it.
+        """
+        from sglang.srt.managers.mm_utils import sends_features_through_shm
+
+        if self.keep_mm_features_on_device or not sends_features_through_shm():
+            return None
+        return share_feature(
+            feature, processes=max(int(get_serving().tokenizer_worker_num), 1)
         )
 
     def precompute_hashes_before_cpu_transfer(

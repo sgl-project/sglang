@@ -157,7 +157,10 @@ class Mm(msgspec.Struct):
                 "CPU memory budget for content-addressed multimodal preprocessing "
                 "artifacts. Unset selects a model-specific default (256 MiB for "
                 "Kimi-K3); 0 disables the cache. The budget is divided across "
-                "tokenizer workers and does not reserve GPU memory."
+                "tokenizer workers and does not reserve GPU memory. With the cpu "
+                "feature transport on Linux, cached features are held in /dev/shm, "
+                "up to half of its size, and sent to the scheduler without a "
+                "per-request copy."
             ),
             resolvable=True,
         ),

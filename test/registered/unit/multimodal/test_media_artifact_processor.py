@@ -4,6 +4,7 @@ import io
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import Optional
 
 from PIL import Image
@@ -60,6 +61,7 @@ class _Processor(MediaArtifactCacheMixin):
         self.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
         self.mm_processor_executor = None
         self.io_executor = ThreadPoolExecutor(max_workers=4)
+        self._feature_transport = SimpleNamespace(share_cached_feature=lambda _: None)
         self.batches = []
 
     def decode_media_snapshot(self, snapshot, modality):
