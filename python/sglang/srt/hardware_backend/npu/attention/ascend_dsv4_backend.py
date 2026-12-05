@@ -4907,7 +4907,10 @@ class DeepseekV4AscendAttnBackend(
         bs = forward_batch.batch_size
         cu = fm.actual_seq_lengths_q_pa
 
-        cu_cpu = cu.cpu().tolist()
+        cu_host = getattr(fm, "actual_seq_lengths_q_pa_cpu", None)
+        if cu_host is None:
+            cu_host = cu.cpu()
+        cu_cpu = cu_host.tolist()
         fm.dsv4_max_input_capacity = max(
             1,
             max(
