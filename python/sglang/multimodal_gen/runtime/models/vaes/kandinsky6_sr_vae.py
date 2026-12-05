@@ -280,6 +280,30 @@ class _SpatialNorm3D(nn.Module):
         else:
             zq = _chunked_interpolate_nearest(zq, (frames, height, width))
         norm_f = self.norm_layer(f)
+        from sglang.kernels.arch import current_arch
+
+        if (
+            norm_f.is_cuda
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and norm_f.dtype == torch.bfloat16
+            and norm_f.shape[0] == 1
+            and norm_f.is_contiguous()
+            and norm_f.numel() > 0
+            and current_arch().is_sm(10, 0)
+            and (
+                not torch.distributed.is_initialized()
+                or torch.distributed.get_world_size() == 1
+            )
+        ):
+            from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
+                spatial_affine_,
+            )
+
+            # Consume each projection before allocating the next full-size field.
+            spatial_affine_(norm_f, self.conv_y(zq), add=False)
+            spatial_affine_(norm_f, self.conv_b(zq), add=True)
+            return norm_f
         norm_f.mul_(self.conv_y(zq))
         norm_f.add_(self.conv_b(zq))
         return norm_f
