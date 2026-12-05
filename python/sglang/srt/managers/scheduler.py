@@ -426,6 +426,7 @@ from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
+    SpecSamplingOpError,
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -2374,8 +2375,15 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
-                result = self.run_batch(batch)
-                self.process_batch_result(batch, result)
+                try:
+                    result = self.run_batch(batch)
+                except SpecSamplingOpError as e:
+                    # A verify sampling op failed (e.g. a flashinfer JIT
+                    # build); abort this batch's requests, keep serving
+                    # (sglang#43412).
+                    self._abort_batch_on_spec_sampling_op_failure(batch, str(e))
+                else:
+                    self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self._sched_idled = True
@@ -2434,10 +2442,17 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
-                batch_result = self.run_batch(batch)
-                # Fence result processing behind this forward's shared reads.
-                self._apply_war_barrier()
-                self.result_queue.append((batch.copy(), batch_result))
+                try:
+                    batch_result = self.run_batch(batch)
+                except SpecSamplingOpError as e:
+                    # A verify sampling op failed (e.g. a flashinfer JIT
+                    # build); abort this batch's requests, keep serving
+                    # (sglang#43412).
+                    self._abort_batch_on_spec_sampling_op_failure(batch, str(e))
+                else:
+                    # Fence result processing behind this forward's shared reads.
+                    self._apply_war_barrier()
+                    self.result_queue.append((batch.copy(), batch_result))
             else:
                 self._sched_idled = True
 
@@ -7141,6 +7156,40 @@ class Scheduler(
             # Polling can run intake before the newest queued batch becomes last_batch.
             inflight_batches.extend(batch for batch, _ in self.result_queue)
         return inflight_batches
+
+    def _abort_batch_on_spec_sampling_op_failure(
+        self, batch: ScheduleBatch, message: str
+    ):
+        """Abort every request in a batch whose verify sampling op failed.
+
+        The scheduler stays alive: greedy and non-speculative traffic keep
+        serving, and with --speculative-sampling-renorm-fallback armed, later
+        non-greedy verify batches degrade to the in-tree triton renorm.
+        Mirrors the beam-group abort in retract_decode(): mark each request,
+        release its resources, filter the batch, and report the abort to the
+        tokenizer (sglang#43412).
+        """
+        logger.error(
+            "Speculative verify sampling op failed; aborting %d request(s) "
+            "in the current batch (the server keeps serving): %s",
+            len(batch.reqs),
+            message,
+        )
+        for req in list(batch.reqs):
+            # A req that already carries a to_finish (e.g. an in-flight
+            # client abort) keeps its own reason; everything else gets a 500
+            # with the failure detail. The retirer finishes, releases and
+            # reports each request in one move.
+            reason = req.to_finish or FINISH_ABORT(
+                message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            self.request_retirer.abort(
+                req,
+                reason=reason,
+                finished_reason=reason.to_json(),
+                checkpoint=False,
+            )
+        batch.filter_batch(keep_indices=[])
 
     def _abort_waiting(self, recv_req: AbortReq) -> None:
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
