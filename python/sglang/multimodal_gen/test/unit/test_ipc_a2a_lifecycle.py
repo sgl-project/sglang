@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +15,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IpcA2AMultiState,
     _PipelinePool,
+    ipc_a2a_multi_ready,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -175,9 +178,42 @@ def test_ipc_buffers_are_allocated_outside_expandable_segments(expandable):
     assert calls == (expected if expandable else ["alloc"])
 
 
-def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
+@contextmanager
+def _mock_multi_rank_init(
+    state, *, nvlink=True, all_reduce=None, share=None, shareable_zeros=None
+):
+    real_tensor = torch.tensor
+    topology = (
+        MagicMock(side_effect=nvlink)
+        if isinstance(nvlink, BaseException)
+        else MagicMock(return_value=nvlink)
+    )
+    platform = SimpleNamespace(is_cuda=lambda: True, is_full_nvlink=topology)
+    with (
+        patch(f"{_MULTI}.IPC_A2A_MULTI", state),
+        patch(f"{_MULTI}.ipc_shareable_zeros", side_effect=shareable_zeros),
+        patch(f"{_MULTI}.torch.zeros"),
+        patch(f"{_MULTI}.torch.tensor", side_effect=lambda v, **_: real_tensor(v)),
+        patch(f"{_MULTI}.torch.cuda.current_device", return_value=0),
+        patch(f"{_MULTI}.torch.cuda.can_device_access_peer", return_value=True),
+        patch(f"{_MULTI}.torch.cuda.is_current_stream_capturing", return_value=False),
+        patch(f"{_MULTI}.dist.get_rank", return_value=0),
+        patch(f"{_MULTI}.dist.get_world_size", return_value=2),
+        patch(f"{_MULTI}.dist.all_reduce", side_effect=all_reduce),
+        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
+        patch(f"{_MULTI}._StreamMemOps"),
+        patch(f"{_MULTI}.load_ipc_a2a_sync"),
+        patch("ctypes.CDLL"),
+        patch("sglang.multimodal_gen.runtime.platforms.current_platform", platform),
+        patch.object(state, "_share", side_effect=share),
+    ):
+        yield topology
+
+
+def test_multi_rank_transport_exports_only_ipc_shareable_buffers(monkeypatch):
     # under expandable segments a plain allocation exports a handle whose import
     # needs pidfd_getfd, so one such buffer sends the whole group to NCCL
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     state = IpcA2AMultiState()
     shareable, exported = [], []
 
@@ -189,26 +225,49 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         exported.append(t)
         return [t, t]
 
-    agreed = MagicMock()
-    agreed.item.return_value = 1
-    with (
-        patch(f"{_MULTI}.ipc_shareable_zeros", side_effect=shareable_zeros),
-        patch(f"{_MULTI}.torch.zeros"),
-        patch(f"{_MULTI}.torch.tensor", return_value=agreed),
-        patch(f"{_MULTI}.torch.cuda.current_device", return_value=0),
-        patch(f"{_MULTI}.torch.cuda.can_device_access_peer", return_value=True),
-        patch(f"{_MULTI}.torch.cuda.is_current_stream_capturing", return_value=False),
-        patch(f"{_MULTI}.dist.get_rank", return_value=0),
-        patch(f"{_MULTI}.dist.get_world_size", return_value=2),
-        patch(f"{_MULTI}.dist.all_reduce"),
-        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
-        patch(f"{_MULTI}._StreamMemOps"),
-        patch(f"{_MULTI}.load_ipc_a2a_sync"),
-        patch("ctypes.CDLL"),
-        patch.object(state, "_share", side_effect=share),
-    ):
+    with _mock_multi_rank_init(state, shareable_zeros=shareable_zeros, share=share):
         state.init(object())
         state.get_staging(8, torch.bfloat16)
         _PipelinePool(state, torch.bfloat16, 8, 8, 2)
     # flags, timeout flag, staging, pipeline receive/output boxes and counters
     assert [any(t is s for s in shareable) for t in exported] == [True] * 7
+
+
+@pytest.mark.parametrize(
+    ("nvlink", "peer_waves", "ready", "expected"),
+    [
+        (False, 3, True, 2),
+        (True, 3, True, None),
+        (True, 1, True, 2),
+        (RuntimeError("nvml"), 1, False, None),
+    ],
+    ids=["pcie_local", "nvlink", "pcie_peer", "nvml_error"],
+)
+def test_multi_rank_min_waves_follows_nvlink_topology(
+    monkeypatch, nvlink, peer_waves, ready, expected
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1")
+    state = IpcA2AMultiState()
+    reduce_sizes = []
+
+    def reduce_min(tensor, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        reduce_sizes.append(tensor.numel())
+        if tensor.numel() == 2:
+            tensor[1] = min(int(tensor[1]), peer_waves)
+
+    with (
+        _mock_multi_rank_init(state, nvlink=nvlink, all_reduce=reduce_min) as topology,
+        patch(f"{_MULTI}._sm_count", return_value=188),
+        patch.object(state, "_prebuild_group_copies"),
+    ):
+        assert ipc_a2a_multi_ready(object(), enabled=True) is ready
+        if ready:
+            q = SimpleNamespace(shape=(1, 2064, 28, 128), dtype=torch.bfloat16)
+            plan = state._plan(q, q, q, (None, None, None), True, -1, False)
+            assert (None if plan is None else plan.groups) == expected
+        else:
+            assert state.failed
+
+    topology.assert_called_once_with([1, 3])
+    assert reduce_sizes == [1, 2]
