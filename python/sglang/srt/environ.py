@@ -1665,6 +1665,9 @@ class Envs:
     SGLANG_DEEPGEMM_SANITY_CHECK = EnvBool(False)
     SGLANG_DEEPGEMM_PDL = EnvBool(True)
     SGLANG_ENABLE_FP8_BLOCK_GEMV = EnvBool(False)
+    # SM120: run 32x32 block-fp8 linears of at most 8 rows on sm120_fp8_block_gemv (bf16
+    # activations stay unquantized) instead of the MXFP8 GEMM.
+    SGLANG_ENABLE_SM120_FP8_BLOCK_GEMV = EnvBool(False)
     SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
