@@ -522,6 +522,10 @@ pub struct ComponentState {
     pub(crate) evict_device_pending_num_tokens: usize,
     /// Token budget for the current eviction walk.
     pub(crate) evict_device_request_cnt: usize,
+    /// Whether the SWA walk still passes over branch tails.
+    pub(crate) evict_device_spares_tails: bool,
+    /// Whether the SWA walk passed over a branch tail it may have to reclaim.
+    pub(crate) evict_device_spared_tail: bool,
     /// The walk evicts this component alone from device leaves, never collapsing
     /// a leaf with its Full value (a joint walk's SWA side).
     pub(crate) evict_device_strip_only: bool,
@@ -886,6 +890,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         state.is_evict_device_ongoing = true;
         state.evict_device_request_cnt = request_cnt;
+        state.evict_device_spares_tails = true;
+        state.evict_device_spared_tail = false;
         state.evict_device_cursor = None;
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;
@@ -3018,7 +3024,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         // SWA victims evict through the SWA walk without collapsing Full leaves.
         self.evict_device_start(SWA, usize::MAX);
-        self.component_state_mut(SWA).evict_device_strip_only = true;
+        let swa = self.component_state_mut(SWA);
+        swa.evict_device_strip_only = true;
+        // The joint order picks each SWA victim, so the walk must not skip past one.
+        swa.evict_device_spares_tails = false;
         let mut heap = BinaryHeap::new();
         for idx in self.evictable_device_leaves.iter() {
             let rank = self.arena.node(idx).id;
