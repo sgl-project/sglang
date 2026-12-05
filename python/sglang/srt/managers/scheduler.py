@@ -5489,6 +5489,7 @@ class Scheduler(
             self.model_config,
             self.spec_algorithm,
             chunked_req=self.chunked_req,
+            has_bidir_reqs=batch_has_bidir,
         )
 
         # A parked chunked request runs no chunk in this batch.

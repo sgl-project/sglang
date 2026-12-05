@@ -627,6 +627,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         spec_algorithm: SpeculativeAlgorithm,
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
+        has_bidir_reqs: Optional[bool] = None,
     ):
         return_logprob = any(req.return_logprob for req in reqs)
 
@@ -640,7 +641,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             model_config=model_config,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
-            has_bidir_reqs=any(req.bidir_prefix_len >= 0 for req in reqs),
+            has_bidir_reqs=(
+                any(req.bidir_prefix_len >= 0 for req in reqs)
+                if has_bidir_reqs is None
+                else has_bidir_reqs
+            ),
             device=req_to_token_pool.device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
