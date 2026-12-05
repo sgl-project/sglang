@@ -155,6 +155,57 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self.assertEqual(batch.global_num_tokens, [8192])
         self.assertEqual(batch.all_dp_global_num_tokens, [8192, 512])
 
+        # Normal multi-DP gather leaves all_dp_global_num_tokens unset.
+        _update_gather_batch(batch, mlp_sync_info, require_mlp_tp_gather=True)
+        self.assertEqual(batch.global_num_tokens, [8192, 512])
+        self.assertIsNone(batch.all_dp_global_num_tokens)
+
+        # ForwardBatch.init_mlp_sync_metadata keeps all_dp_global_num_tokens_cpu
+        # strictly on the singleton MegaMoE path (never on DeepEP or multi-DP).
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.speculative.dp_spec_prefill_coordination import (
+            DPSpecPrefillCoordinationPlan,
+        )
+
+        coord_batch = SimpleNamespace(
+            global_num_tokens=[256],
+            global_num_tokens_for_logprob=[1],
+            all_dp_global_num_tokens=[256, 96],
+            draft_global_num_tokens=None,
+            dp_spec_prefill_coordination_applied=False,
+            is_extend_in_batch=False,
+            can_run_decode_cuda_graph=True,
+            can_run_dp_draft_cuda_graph=True,
+            can_run_dp_prefill_cuda_graph=True,
+        )
+        plan = DPSpecPrefillCoordinationPlan(
+            counts=[256, 96],
+            logprob_counts=[1, 96],
+            prefills=torch.tensor([1, 0]),
+            draft_width=1,
+            verify_width=4,
+        )
+        plan.apply(coord_batch, "target", rank=0, local_only=True)
+        self.assertEqual(coord_batch.global_num_tokens, [256])
+        self.assertEqual(coord_batch.all_dp_global_num_tokens, [256, 384])
+
+        for backend, expected_all_dp in (
+            (MoeA2ABackend.DEEPEP, None),
+            (MoeA2ABackend.MEGAMOE, [256, 384]),
+        ):
+            with get_flags().moe.override(a2a_backend=backend):
+                fb = ForwardBatch(
+                    forward_mode=None,
+                    batch_size=1,
+                    input_ids=torch.empty(0),
+                    req_pool_indices=torch.empty(0),
+                    seq_lens=torch.empty(0),
+                    out_cache_loc=torch.empty(0),
+                    seq_lens_sum=0,
+                )
+                fb.init_mlp_sync_metadata(coord_batch, device="cpu")
+                self.assertEqual(fb.all_dp_global_num_tokens_cpu, expected_all_dp)
+
         cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
         with (
             get_context().override_server_args(
@@ -217,15 +268,14 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     ):
                         mega_moe.should_use_mega_moe(localized_moe, local)
 
-                # Without a gathered buffer, rows are not SP-sharded across attn_tp.
+                # Under attention DP, layer_boundary sparse FFN still slices
+                # across attn_tp even with --disable-attn-tp-gather.
                 with get_parallel().override(disable_attn_tp_gather=True):
                     self.assertFalse(require_gathered_buffer())
                     set_dp_buffer_len(
                         8192, 8192, False, [8192], None, dp_max_num_tokens=8192
                     )
-                    self.assertFalse(mega_moe.should_use_mega_moe(moe, local))
-                    with cap.override(8192):
-                        self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
+                    self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
             finally:
                 set_dp_buffer_len(0, 0, False, None, None, dp_max_num_tokens=None)
 

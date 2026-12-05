@@ -84,6 +84,10 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
                             [tokens[rank]] if local_only else tokens,
                         )
                         self.assertEqual(
+                            batch.all_dp_global_num_tokens,
+                            tokens if local_only else None,
+                        )
+                        self.assertEqual(
                             batch.global_num_tokens_for_logprob,
                             [logprobs[rank]] if local_only else logprobs,
                         )

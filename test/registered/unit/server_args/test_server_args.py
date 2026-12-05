@@ -992,8 +992,70 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(128):
                 validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
-            # 2. Unsharded DP layout (disable_attn_tp_gather + DP LM head + dense TP1):
-            # must not divide by attn_tp_size, and ERNIE uses its unsharded layout.
+            # Unset max_running_requests bounds eager decode by the automatic pool.
+            auto_pool = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
+            )
+            declare_resolution(
+                auto_pool,
+                "test_qwen3_auto_pool",
+                chunked_prefill_size=256,
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=64)
+                ),
+            )
+            with (
+                cap.override(128),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"largest decode / verify rows on one rank = 2048.*automatic",
+                ),
+            ):
+                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+            with cap.override(2048):
+                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+
+            # TP4/EP4 decode with attn_dp_size=1 also slices sparse FFN over TP
+            # unless --disable-attn-tp-gather leaves batches unpadded.
+            tp4_decode = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=1,
+                ep_size=4,
+                max_running_requests=1024,
+                disaggregation_mode="decode",
+            )
+            with cap.override(256):
+                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+            with (
+                cap.override(255),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 256"
+                ),
+            ):
+                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+            declare_resolution(
+                tp4_decode,
+                "test_tp4_unpadded_decode",
+                disable_attn_tp_gather=True,
+            )
+            with (
+                cap.override(256),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 1024"
+                ),
+            ):
+                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+            with cap.override(1024):
+                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+
+            # 2. DP + disable_attn_tp_gather + DP LM head + dense TP1:
+            # ERNIE uses its unsharded layout, while layer_boundary sparse FFN
+            # (e.g. Qwen3 MoE) still slices over attn_tp under DP.
             unsharded = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",
@@ -1022,12 +1084,12 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(4096):
                 validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
 
-            with (
-                cap.override(1024),
-                self.assertRaisesRegex(ValueError, "required_per_rank=2048"),
-            ):
+            with cap.override(1024):
                 validate_mega_moe_token_budget(unsharded, "Qwen3MoeForCausalLM")
-            with cap.override(2048):
+            with (
+                cap.override(1023),
+                self.assertRaisesRegex(ValueError, "required_per_rank=1024"),
+            ):
                 validate_mega_moe_token_budget(unsharded, "Qwen3MoeForCausalLM")
 
             # With gathered buffer enabled, ERNIE shards prefill rows by attn_tp_size.

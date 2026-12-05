@@ -929,9 +929,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if global_num_tokens_source is None:
             return
 
-        all_dp_global_num_tokens_source = getattr(
-            batch, "all_dp_global_num_tokens", None
-        )
         assert global_num_tokens_for_logprob_source is not None
         if (
             self.spec_info is not None
@@ -946,18 +943,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     global_num_tokens_for_logprob_source,
                 )
             )
-            all_dp_global_num_tokens = (
-                [
-                    x * self.spec_info.num_tokens_per_req
-                    for x in all_dp_global_num_tokens_source
-                ]
-                if all_dp_global_num_tokens_source is not None
-                else None
-            )
         else:
             global_num_tokens = global_num_tokens_source
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
-            all_dp_global_num_tokens = all_dp_global_num_tokens_source
+
+        all_dp_global_num_tokens = None
+        if len(global_num_tokens) == 1:
+            all_dp_global_num_tokens_source = getattr(
+                batch, "all_dp_global_num_tokens", None
+            )
+            if (
+                all_dp_global_num_tokens_source is not None
+                and len(all_dp_global_num_tokens_source) > 1
+            ):
+                from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+                if get_moe_a2a_backend().is_megamoe():
+                    if (
+                        self.spec_info is not None
+                        and not batch.dp_spec_prefill_coordination_applied
+                    ):
+                        all_dp_global_num_tokens = [
+                            x * self.spec_info.num_tokens_per_req
+                            for x in all_dp_global_num_tokens_source
+                        ]
+                    else:
+                        all_dp_global_num_tokens = all_dp_global_num_tokens_source
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
@@ -1923,7 +1934,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.global_dp_buffer_len = buffer_len
         self.global_num_tokens_padded_cpu = global_num_tokens
         if (
-            self.all_dp_global_num_tokens_cpu is not None
+            sync_group_size == 1
+            and self.all_dp_global_num_tokens_cpu is not None
             and len(self.all_dp_global_num_tokens_cpu) > 1
         ):
             all_dp_aligned = [
