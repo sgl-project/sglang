@@ -2196,14 +2196,10 @@ class PrefillAdder:
                 and self._nothing_releases_capacity()
             ):
                 # Nothing will free window rows, so the replay never fits.
-                req.swa_recompute_hit_length = 0
-                req.swa_recompute_key = None
-                admission = self._select_prefill_admission(
+                admission = self._select_without_swa_recompute(
                     req,
                     total_tokens=total_tokens,
                     state_slots=state_slots,
-                    host_hit_length=req.host_hit_length,
-                    window_host_hit_lengths=req.window_host_hit_lengths,
                     truncation_align_size=truncation_align_size,
                     has_chunked_req=has_chunked_req,
                 )
@@ -2358,21 +2354,19 @@ class PrefillAdder:
                 recomputed = init_swa_recompute(
                     self.tree_cache, req, req.swa_recompute_key
                 )
-                req.swa_recompute_hit_length = 0
-                req.swa_recompute_key = None
                 if recomputed is None:
-                    admission = self._select_prefill_admission(
+                    admission = self._select_without_swa_recompute(
                         req,
                         total_tokens=total_tokens,
                         state_slots=state_slots,
-                        host_hit_length=0,
-                        window_host_hit_lengths={},
                         truncation_align_size=truncation_align_size,
                         has_chunked_req=has_chunked_req,
                     )
                     if isinstance(admission, AddReqResult):
                         return admission
                 else:
+                    req.swa_recompute_hit_length = 0
+                    req.swa_recompute_key = None
                     gained_len, req.last_node, req.swa_recompute = recomputed
                     req.prefix_len += gained_len
                     req.kv.protect_prefix(req.prefix_len)
@@ -2397,6 +2391,16 @@ class PrefillAdder:
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
+
+    def _select_without_swa_recompute(
+        self, req: Req, **kwargs
+    ) -> _PrefillAdmission | AddReqResult:
+        """Forget the replay and select the prefill as an ordinary miss."""
+        req.swa_recompute_hit_length = 0
+        req.swa_recompute_key = None
+        return self._select_prefill_admission(
+            req, host_hit_length=0, window_host_hit_lengths={}, **kwargs
+        )
 
     def _select_prefill_admission(
         self,

@@ -2739,14 +2739,14 @@ class TestSWARecomputePoolFloor(CustomTestCase):
         return allocator
 
     def test_refuses_a_pool_one_replay_cannot_fit(self):
-        """A pool smaller than one replay, a decode window and a page of extend
-        would leave a recompute hit waiting on an idle server forever."""
+        """A pool that cannot hold one replay beside the request's own window, a
+        decode window and a page of extend never admits the hit when drained."""
         v4_flash = dict(
             is_swa_enabled=True, replay_len=5632, sliding_window=128, page_size=256
         )
-        validate_swa_recompute(self._allocator(6400), **v4_flash)
-        with self.assertRaisesRegex(ValueError, "at least 6400 tokens, got 6399"):
-            validate_swa_recompute(self._allocator(6399), **v4_flash)
+        validate_swa_recompute(self._allocator(6656), **v4_flash)
+        with self.assertRaisesRegex(ValueError, "at least 6656 tokens, got 6655"):
+            validate_swa_recompute(self._allocator(6655), **v4_flash)
 
 
 if __name__ == "__main__":

@@ -2397,6 +2397,30 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual((req.prefix_len, req.extend_end), (0, 4608))
         self.assertEqual(adder.log_replay_tokens, 0)
 
+    def test_swa_recompute_hit_waits_while_running_work_can_free_rows(self):
+        """While decodes run they can free window rows, so a refused replay
+        waits instead of giving up its gain."""
+        adder, req, _ = self._swa_recompute_case(chunk_tokens=8192, bind=True)
+        adder.running_batch = self.create_running_batch(
+            [self._create_delayer_req(16, rid="decoding")]
+        )
+        check = adder._check_prefill_budget
+
+        def refuse_the_replay(req, **kwargs):
+            if kwargs["host_hit_tokens"]:
+                return False, None
+            return check(req, **kwargs)
+
+        adder._check_prefill_budget = refuse_the_replay
+
+        result = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+
+        self.assertEqual(result, AddReqResult.NO_TOKEN)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(req.swa_recompute_hit_length, 4096)
+
     def test_swa_recompute_replay_counts_against_the_unchunked_input_cap(self):
         """Without chunking, a later request joins the batch only if its extend
         and its replay rows both fit what is left of the input cap."""

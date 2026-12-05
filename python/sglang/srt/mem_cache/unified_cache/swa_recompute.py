@@ -67,14 +67,18 @@ def validate_swa_recompute(
             "--enable-swa-recompute needs a sliding-window tree on a separate "
             "SWA pool without a per-request ring"
         )
-    # A replay, a decode window and one page of extend must fit the idle pool,
-    # or the hit waits forever.
-    min_pool_tokens = page_size + estimate_swa_kv_tokens(
-        page_size,
-        sliding_window,
-        sliding_window_size=sliding_window,
-        page_size=page_size,
-        host_hit_length=replay_len,
+    # A replay, the request's own locked window, a decode window and one page of
+    # extend must fit the drained pool.
+    min_pool_tokens = (
+        page_size
+        + ceil_align(sliding_window, page_size)
+        + estimate_swa_kv_tokens(
+            page_size,
+            sliding_window,
+            sliding_window_size=sliding_window,
+            page_size=page_size,
+            host_hit_length=replay_len,
+        )
     )
     if allocator.size_swa < min_pool_tokens:
         raise ValueError(
