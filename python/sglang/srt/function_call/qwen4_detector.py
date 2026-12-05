@@ -479,7 +479,7 @@ def _streamable_json_prefix(
     properties = get_schema_properties(root_schema)
     additional = (root_schema or {}).get("additionalProperties")
     declared = set(properties)
-    lines = body.replace("\r\n", "\n").split("\n")
+    lines = body.removesuffix("\r").replace("\r\n", "\n").split("\n")
     entries: list[tuple[str, str, bool]] = []
     seen_keys: set[str] = set()
     next_nonblank: list[Optional[str]] = [None] * (len(lines) + 1)
@@ -510,7 +510,10 @@ def _streamable_json_prefix(
             continue
         if (
             line
-            and next_nonblank[index + 1] is None
+            and (
+                next_nonblank[index + 1] is None
+                or TOOL_CALL_CLOSE.startswith(next_nonblank[index + 1])
+            )
             and (line.startswith(_FUNCTION_CLOSE) or _FUNCTION_CLOSE.startswith(line))
         ):
             break
@@ -524,6 +527,17 @@ def _streamable_json_prefix(
             seen_keys.add(key)
             key = None
             continue
+        next_line = next_nonblank[index + 1]
+        if (
+            line.startswith(_PARAMETER_CLOSE[:-1])
+            and next_line is not None
+            and not next_line.endswith(">")
+            and (
+                _PARAMETER_OPEN.startswith(next_line)
+                or next_line.startswith(_PARAMETER_OPEN)
+            )
+        ):
+            break
         next_key = _parameter_key(line)
         if (
             next_key is not None
@@ -1103,7 +1117,14 @@ class Qwen4Detector(BaseFormatDetector):
         self.repaired_tool_call_count = stream.repaired_tool_call_count
         return StreamingParseResult(
             normal_text="".join(result.normal_text for result in results),
-            calls=[call for result in results for call in result.calls],
+            calls=[
+                ToolCallItem(
+                    tool_index=index,
+                    name=call["name"],
+                    parameters=json.dumps(call["arguments"], ensure_ascii=False),
+                )
+                for index, call in enumerate(stream.prev_tool_call_arr)
+            ],
         )
 
     def _content(self, text: str) -> str:
