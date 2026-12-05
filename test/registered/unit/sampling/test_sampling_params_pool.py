@@ -177,6 +177,17 @@ class TestSamplerParams(_PoolTestCase):
                     (all_greedy, any_greedy, need_top_k, npu, max_top_k),
                 )
 
+    def test_bounded_top_k_follows_gathered_slots(self):
+        pool = SamplingParamsPool(num_rows=6, vocab_size=8, device=DEVICE)
+        pool.write(
+            [_req(i + 1, top_k=k) for i, k in enumerate((2, 7, 8, 10, TOP_K_ALL))]
+        )
+        for slots, expected in (([], 0), ([1, 2], 7), ([3, 4, 5], 0), ([5, 1, 4], 2)):
+            with self.subTest(slots=slots):
+                self.assertEqual(_gather(pool, slots).facts.max_bounded_top_k, expected)
+        pool.write([_req(1, top_k=TOP_K_ALL)])
+        self.assertEqual(_gather(pool, [5, 1, 4]).facts.max_bounded_top_k, 0)
+
     def test_flags_drop_when_the_last_row_using_them_leaves(self):
         """Each gather derives need_top_p and need_min_p from
         its own rows, so they go off once the last top-p or min-p row leaves."""
