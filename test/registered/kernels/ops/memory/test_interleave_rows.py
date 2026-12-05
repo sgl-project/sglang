@@ -64,6 +64,11 @@ def test_round_trip_matches_reference(cp_size, tokens, row_shape, dtype):
     )
     torch.testing.assert_close(restored, seq, rtol=0, atol=0)
 
+    preallocated = torch.full_like(restored, 7)
+    returned = interleave_rows(rank_major, cp_size, tokens, out=preallocated)
+    assert returned is preallocated
+    torch.testing.assert_close(preallocated, seq, rtol=0, atol=0)
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 @pytest.mark.parametrize("to_rank_major", [False, True])

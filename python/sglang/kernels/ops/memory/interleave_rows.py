@@ -39,6 +39,7 @@ def interleave_rows(
     output_rows: int,
     *,
     to_rank_major: bool = False,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Reorder contiguous rows; zero-pad sequence-to-rank copies when needed.
 
@@ -51,7 +52,16 @@ def interleave_rows(
     rank_total = output_rows if to_rank_major else x.shape[0]
     sequence_total = x.shape[0] if to_rank_major else output_rows
     assert rank_total % cp_size == 0 and sequence_total <= rank_total
-    out = x.new_empty((output_rows, *x.shape[1:]))
+    out_shape = (output_rows, *x.shape[1:])
+    if out is None:
+        out = x.new_empty(out_shape)
+    else:
+        assert (
+            out.shape == out_shape
+            and out.dtype == x.dtype
+            and out.device == x.device
+            and out.is_contiguous()
+        )
     width = math.prod(x.shape[1:])
     if output_rows and width:
         block = min(triton.next_power_of_2(width), 8192)
