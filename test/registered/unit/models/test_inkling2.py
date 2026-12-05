@@ -1114,6 +1114,28 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
         assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual)
         for got, want in zip(actual, expected, strict=True):
             assert torch.equal(got, want)
+        from sglang.srt.layers.quantization.unquant import Bf16GemmBackend
+        from sglang.srt.models.inkling_common import inkling2_attn as attn_mod
+
+        with (
+            override_platform(is_sm90=True, is_sm120=False),
+            monkeypatch.context() as mp,
+        ):
+            mp.setattr(
+                attn_mod,
+                "get_bf16_gemm_backend",
+                lambda: Bf16GemmBackend.TORCH,
+            )
+            mp.setattr(attn.kvqr, "forward", _fail_forward)
+            assert not attn._can_use_qkvr_fast_path()
+            assert attn._can_use_qkvr_fast_path(allow_torch_backend=True)
+            actual_sm90_sliced = attn._project_sources(src_min)
+            assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual_sm90_sliced)
+            for got, want in zip(actual_sm90_sliced, expected, strict=True):
+                assert torch.equal(got, want)
+            actual_sm90_ext = attn._project_sources(src_min, ForwardMode.EXTEND)
+            for got, want in zip(actual_sm90_ext, expected, strict=True):
+                assert torch.equal(got, want)
     with torch.enable_grad():
         assert not attn._can_slice_qkvr_prefill(
             sources=AttentionSources(xq_c.clone().requires_grad_(True), xk_c, xv_c),

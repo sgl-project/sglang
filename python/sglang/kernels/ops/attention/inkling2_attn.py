@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.srt.utils import is_hip
 
@@ -153,6 +154,63 @@ def _combine_gate_sink_kernel(
     tl.store(Y + row * SY + head * D + cols, result)
 
 
+@cache_once
+def _combine_gate_sink_module(heads, head_dim, splits_mode, has_l):
+    args = f"{heads}, {head_dim}, {splits_mode}, {'true' if has_l else 'false'}"
+    return load_jit(
+        "inkling2_combine_gate_sink",
+        *(str(v) for v in (heads, head_dim, splits_mode, int(has_l))),
+        cuda_files=["inkling2/gate_sink.cuh"],
+        cuda_wrappers=[("run_combine", f"inkling2_gate_sink::run_combine<{args}>")],
+    )
+
+
+def _cuda_combine_gate_sink(
+    o_partial, m_partial, l_partial, gate, sinks, out, splits, qlen, heads, d
+):
+    if _is_hip or not current_arch().is_sm(9, 0):
+        return False
+    if not (
+        d == 128
+        and o_partial.is_cuda
+        and o_partial.dtype == torch.float32
+        and m_partial.is_cuda
+        and m_partial.dtype == torch.float32
+        and (
+            l_partial is None
+            or (
+                l_partial.is_cuda
+                and l_partial.dtype == torch.float32
+                and l_partial.is_contiguous()
+            )
+        )
+        and gate.is_cuda
+        and sinks.is_cuda
+        and gate.dtype == sinks.dtype == out.dtype == torch.bfloat16
+        and gate.stride(-1) == 1
+        and sinks.stride(-1) == 1
+        and out.is_contiguous()
+        and o_partial.data_ptr() % 16 == 0
+        and gate.data_ptr() % 8 == 0
+        and gate.stride(0) % 4 == 0
+        and out.data_ptr() % 8 == 0
+    ):
+        return False
+    splits_mode = splits if splits in (1, 2) else 0
+    has_l = l_partial is not None
+    _combine_gate_sink_module(heads, d, splits_mode, has_l).run_combine(
+        o_partial,
+        m_partial,
+        l_partial if has_l else m_partial,
+        gate,
+        sinks,
+        out,
+        int(splits),
+        int(qlen),
+    )
+    return True
+
+
 def combine_gate_sink(o_partial, m_partial, l_partial, *, gate, sinks):
     """gate_sink over the split-KV attention partials (splits, tokens, 1, heads[, d])
     of paged_rel_bias_decode, combined as its reduction kernel does. With l_partial
@@ -165,7 +223,9 @@ def combine_gate_sink(o_partial, m_partial, l_partial, *, gate, sinks):
     assert batch * qlen == tokens
     m_strides = m_partial.stride()
     out = torch.empty((tokens, heads * d), device=gate.device, dtype=gate.dtype)
-    if tokens:
+    if tokens and not _cuda_combine_gate_sink(
+        o_partial, m_partial, l_partial, gate, sinks, out, splits, qlen, heads, d
+    ):
         _combine_gate_sink_kernel[(tokens, heads)](
             o_partial,
             m_partial,

@@ -260,9 +260,12 @@ def _decode_partials(
         if PREFETCH_BIAS:
             bias = bias_now.to(tl.float32)
         else:
+            bias_mask = head_mask[:, None] & keep
+            if WINDOW < 0 or WINDOW >= EXTENT:
+                bias_mask = bias_mask & (dist < EXTENT)
             bias = tl.load(
                 Bias + token[:, None] * SB0 + qh[:, None] * SB1 + dist,
-                head_mask[:, None] & keep & (dist < EXTENT),
+                bias_mask,
                 other=0,
             ).to(tl.float32)
         s = tl.where(keep, s + bias, float("-inf"))
@@ -344,7 +347,19 @@ def decode_partials(
         block_n, splits, num_stages = swa_cfg
     else:
         block_n = 128 if qlen == 1 and span >= 128 * max_splits else 32
-        splits = min(triton.cdiv(span, block_n), max_splits)
+        if (
+            current_arch().is_sm(9, 0)
+            and window_size_left is not None
+            and window_size_left >= 0
+            and qlen == 1
+            and block_n == 128
+            and batch * heads_k >= (sms * 9) // 10
+        ):
+            # Single-wave SWA decode on Hopper (e.g. BS=64, 2 KV heads -> 128 CTAs on
+            # 132 SMs): avoids a second CTA wave and halves O/M/L partial traffic.
+            splits = 1
+        else:
+            splits = min(triton.cdiv(span, block_n), max_splits)
         num_stages = 2 if qlen == 1 else 3
     mxfp8 = k_scale is not None
     if mxfp8:
@@ -359,7 +374,7 @@ def decode_partials(
         assert k_words.stride() == v_words.stride()
     else:
         k_words = v_words = k_cache
-    interior, prefetch = _verify_path(qlen, group, window_size_left, mxfp8)
+    interior, prefetch = _verify_path(qlen, group, window_size_left, mxfp8, block_n)
     o = torch.empty(
         (splits, tokens, 1, heads_q, head_dim), dtype=torch.float32, device=q.device
     )
@@ -411,16 +426,20 @@ def decode_partials(
     return o, m, l
 
 
-def _verify_path(qlen, group, window_size_left, mxfp8):
+def _verify_path(qlen, group, window_size_left, mxfp8, block_n=32):
     """(keys per unmasked interior tile or 0, bias gathered a tile ahead) for a global
-    layer's verify; (0, False) keeps main's path. Measured on H200 at 6 heads per KV
-    head: interior tiles pay off at 64 rows (6 to 10 tokens) but ran up to 1.4% slower
-    than main at 32 rows (3 to 5 tokens) on 1536 keys, and 128-key ones spilled at 128
-    rows; at 16 rows (2 tokens) the bias prefetch alone ran up to 4% slower than
-    main."""
-    if qlen == 1 or window_size_left is not None or not 16 < qlen * group <= 64:
+    layer; (0, False) keeps main's path. On SM90 BF16 global single-token decode with
+    128-key tiles, keys beyond EXTENT use pipelined unmasked 128-key interior tiles.
+    Measured on H200 at 6 heads per KV head for verify: interior tiles pay off at 64
+    rows (6 to 10 tokens) but ran up to 1.4% slower than main at 32 rows (3 to 5
+    tokens) on 1536 keys, and 128-key ones spilled at 128 rows; at 16 rows (2 tokens)
+    the bias prefetch alone ran up to 4% slower than main."""
+    if window_size_left is not None or mxfp8:
         return 0, False
-    # The interior tiles read no MXFP8 scales; SM120 and MXFP8 caches were not timed.
-    if mxfp8 or not current_arch().is_sm(9):
+    if qlen == 1:
+        if block_n == 128 and current_arch().is_sm(9, 0):
+            return 128, False
+        return 0, False
+    if not 16 < qlen * group <= 64 or not current_arch().is_sm(9):
         return 0, False
     return (64 if qlen * group > 32 else 0), True

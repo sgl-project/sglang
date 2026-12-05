@@ -2,6 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.srt.utils import is_hip
 
@@ -20,6 +21,8 @@ _INT_DTYPES = (
 )
 # Extend batches of at least this many rows use the 2-D tiled kernel.
 PREFILL_MIN_ROWS = 2048
+SCONV_PREFILL_SM90_HIDDEN = 2304
+SCONV_PREFILL_SM90_WIDTH = 4
 
 
 @triton.jit
@@ -428,6 +431,134 @@ def _cuda_sconv(
     return True
 
 
+@cache_once
+def _sconv_prefill_sm90_module(epilogue, residual, weight_dtype, cache_dtype):
+    if not current_arch().is_sm(9, 0):
+        raise RuntimeError("sconv_prefill_sm90 requires NVIDIA SM90 (Hopper)")
+    args = (
+        f"{epilogue}, {'true' if residual else 'false'}, "
+        f"{_CUDA_TYPES[weight_dtype]}, {_CUDA_TYPES[cache_dtype]}"
+    )
+    return load_jit(
+        "inkling2_sconv_prefill_sm90",
+        str(epilogue),
+        str(int(residual)),
+        str(weight_dtype).split(".")[-1],
+        str(cache_dtype).split(".")[-1],
+        cuda_files=["inkling2/sconv_prefill_sm90.cuh"],
+        cuda_wrappers=[("run", f"inkling2_sconv_prefill_sm90::run<{args}>")],
+    )
+
+
+def can_use_sconv_prefill_sm90(
+    x,
+    weight,
+    cache,
+    metadata,
+    *,
+    width,
+    dynamic=False,
+    decode=False,
+    window=None,
+    attention=None,
+    partial=None,
+    out=None,
+):
+    if _is_hip or not current_arch().is_sm(9, 0):
+        return False
+    if (
+        dynamic
+        or decode
+        or window is not None
+        or width != SCONV_PREFILL_SM90_WIDTH
+        or not x.is_cuda
+        or x.ndim != 2
+        or x.shape[0] < PREFILL_MIN_ROWS
+        or x.shape[1] != SCONV_PREFILL_SM90_HIDDEN
+        or x.dtype != torch.bfloat16
+        or x.stride(-1) != 1
+        or x.stride(0) % 8 != 0
+        or x.data_ptr() % 16 != 0
+        or weight.ndim != 2
+        or weight.dtype not in _CUDA_TYPES
+        or not weight.is_cuda
+        or cache.dtype not in _CUDA_TYPES
+        or not cache.is_cuda
+        or cache.ndim != 3
+        or cache.shape[1:] != (width - 1, SCONV_PREFILL_SM90_HIDDEN)
+        or cache.stride(2) != 1
+        or cache.stride(0) % 8 != 0
+        or cache.stride(1) % 8 != 0
+        or cache.data_ptr() % 16 != 0
+    ):
+        return False
+    for t in (attention, partial, out):
+        if t is not None and not (
+            t.is_cuda
+            and t.dtype == torch.bfloat16
+            and t.shape == x.shape
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+        ):
+            return False
+    ints = (
+        metadata["safe_idx"],
+        metadata["cache_mask"],
+        metadata["cu"],
+        metadata["si"],
+    )
+    return all(
+        t.is_cuda and t.dtype == dtype and t.is_contiguous()
+        for t, dtype in zip(ints, _INT_DTYPES[:4], strict=True)
+    )
+
+
+def _cuda_sconv_prefill_sm90(
+    x,
+    weight,
+    cache,
+    metadata,
+    out,
+    *,
+    width,
+    residual,
+    scale,
+    attention=None,
+    partial=None,
+):
+    if not can_use_sconv_prefill_sm90(
+        x,
+        weight,
+        cache,
+        metadata,
+        width=width,
+        attention=attention,
+        partial=partial,
+        out=out,
+    ):
+        return False
+    epilogue = 0 if attention is None else (2 if partial is None else 1)
+    ptr = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
+    _sconv_prefill_sm90_module(epilogue, residual, weight.dtype, cache.dtype).run(
+        x,
+        x.shape[0],
+        x.stride(0),
+        weight.data_ptr(),
+        *weight.stride(),
+        cache.data_ptr(),
+        *cache.stride()[:2],
+        metadata["safe_idx"].data_ptr(),
+        metadata["cache_mask"].data_ptr(),
+        metadata["cu"].data_ptr(),
+        metadata["si"].data_ptr(),
+        ptr(partial),
+        ptr(attention),
+        out.data_ptr(),
+        scale,
+    )
+    return True
+
+
 def short_convolution(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -454,6 +585,17 @@ def short_convolution(
         assert cache.ndim == 3 and cache.shape[1:] == (width - 1, x.shape[1])
         assert (track_mask is None) == (track_indices is None)
         if not decode and window is None and x.shape[0] >= PREFILL_MIN_ROWS:
+            if not dynamic and _cuda_sconv_prefill_sm90(
+                x,
+                weight,
+                cache,
+                metadata,
+                output,
+                width=width,
+                residual=use_residual,
+                scale=scale,
+            ):
+                return output
             _sconv_prefill_kernel[
                 (triton.cdiv(x.shape[0], 16), triton.cdiv(x.shape[1], 128))
             ](
@@ -633,4 +775,44 @@ def routed_sconv_epilogue(
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
+    return out
+
+
+def prefill_sconv_epilogue(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cache: torch.Tensor,
+    metadata: dict,
+    attention: torch.Tensor,
+    partial: torch.Tensor | None = None,
+    *,
+    use_residual: bool = True,
+) -> torch.Tensor:
+    """Prefill fusion of non-dynamic short convolution and finalize_layer residual add:
+    returns partial + attention + conv(x) when partial is provided, else attention + conv(x)."""
+    width = weight.shape[1]
+    scale = (width + int(use_residual)) ** -0.5
+    out = torch.empty_like(attention if partial is None else partial)
+    if x.shape[0]:
+        if _cuda_sconv_prefill_sm90(
+            x,
+            weight,
+            cache,
+            metadata,
+            out,
+            width=width,
+            residual=use_residual,
+            scale=scale,
+            attention=attention,
+            partial=partial,
+        ):
+            return out
+        conv = short_convolution(
+            x, weight, cache, metadata, decode=False, use_residual=use_residual
+        )
+        if partial is None:
+            return attention + conv
+        from sglang.kernels.ops.elementwise.inkling2_residual_add import residual_add
+
+        return residual_add(partial, attention, conv)
     return out

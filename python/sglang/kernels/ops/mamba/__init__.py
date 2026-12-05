@@ -189,3 +189,13 @@ for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
         )
     )
 del _fn
+register_kernel(
+    KernelSpec(
+        op="mamba.inkling2_prefill_sconv_epilogue_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.mamba.inkling2_sconv:prefill_sconv_epilogue",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
