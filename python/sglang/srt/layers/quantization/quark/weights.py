@@ -67,6 +67,8 @@ def _load_gptoss_quark_expert_weights(model, weights, quark_expert_pat):
     intermediate_size_block = intermediate_size // mxfp4_block
 
     for name, weight in weights:
+        if not model._is_on_this_pp_rank(name):
+            continue
         # Quark stores experts separately as
         # `experts.{N}.{gate_up_proj|down_proj}.{suffix}`; pull the
         # expert id out of the name (mxfp4 has it as axis 0 instead).
