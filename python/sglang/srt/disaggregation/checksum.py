@@ -133,12 +133,17 @@ def _state_indices(
             return window
         slots = _state_slots(scheduler, req)
         return [slots if t == StateType.MAMBA else window for t in types]
-    if isinstance(pool, (DSATokenToKVPool, MiniMaxSparseKVPool)):
-        device_page_size = pool.page_size
+    from sglang.srt.mem_cache.static_kv_storage import registers_plain_block_scales
+
+    # Block scales mirror _block_scale_suffix_payload: the pages past the decode
+    # prefix, which both peers pass as start_idx.
+    if isinstance(
+        pool, (DSATokenToKVPool, MiniMaxSparseKVPool)
+    ) or registers_plain_block_scales(pool):
         kv_full = scheduler.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, start_idx:seq_len
         ]
-        return _to_page_indices_gpu(kv_full, device_page_size)
+        return _to_page_indices_gpu(kv_full, pool.page_size)
     return None
 
 
