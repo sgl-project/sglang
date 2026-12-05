@@ -46,6 +46,27 @@ class TestDefaultModelLoader(CustomTestCase):
                         )
                         self.assertEqual(sorted(weight_files), expected)
 
+    def test_instanttensor_gets_the_model_host_tensor_pattern(self):
+        """What a model keeps in host memory must reach InstantTensor's iterator,
+        which otherwise stages it on the device."""
+        loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.INSTANTTENSOR))
+        source = DefaultModelLoader.Source.init_new(
+            SimpleNamespace(model_path="/ckpt", revision=None),
+            SimpleNamespace(host_tensor_pattern="table"),
+        )
+        resolved = DefaultModelLoader.ResolvedSource(
+            source=source,
+            hf_folder="/ckpt",
+            weight_files=("/ckpt/model.safetensors",),
+            use_safetensors=True,
+        )
+        with patch.object(
+            loader_mod, "instanttensor_weights_iterator", return_value=iter(())
+        ) as iterator:
+            list(loader._get_weights_iterator(source, resolved_source=resolved))
+
+        self.assertEqual(iterator.call_args.kwargs["host_tensor_pattern"], "table")
+
     def test_boot_paths_preserve_load_order_and_custom_override(self):
         class CustomModelLoader(DefaultModelLoader):
             def load_weights_and_postprocess(self, model, weights, target_device):

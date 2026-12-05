@@ -504,6 +504,11 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        host_tensor_pattern: Optional[str] = None
+        """Regex for the whole name of the checkpoint tensors the model keeps in
+        host memory. A loader that stages tensors on the device reads these from
+        the mapped file instead."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -518,6 +523,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                host_tensor_pattern=getattr(model, "host_tensor_pattern", None),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -737,6 +743,7 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files,
                 extra_config=extra_config,
                 load_group=self.load_config.load_group,
+                host_tensor_pattern=source.host_tensor_pattern,
             )
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
