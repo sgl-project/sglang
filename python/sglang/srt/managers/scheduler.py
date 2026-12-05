@@ -736,7 +736,8 @@ class Scheduler(
 
         # Prefill read-done lets the schedule stream run ahead of the forward that
         # writes a stashed chunk. The cache controller's fence streams above order
-        # its copies behind that forward; the decode offload controller has none.
+        # its copies behind that forward; decode offload keeps the coarse barrier
+        # even though its write path is fenced on forward_stream.
         self.tp_worker.model_runner.kv_offload_fenced_on_forward_stream = (
             self.enable_hierarchical_cache
             and self.tree_cache.cache_controller is not None
@@ -3255,7 +3256,18 @@ class Scheduler(
                 tp_group=self.dp_tp_cpu_group,
                 tree_cache=self.tree_cache,
                 request_retirer=self.request_retirer,
+                mtp_draft_device_pools=getattr(
+                    self.tp_worker.model_runner, "mtp_draft_device_pools", ()
+                ),
             )
+            cache_controller = self.decode_offload_manager.cache_controller
+            if cache_controller is not None:
+                cache_controller.write_fence_stream = (
+                    self.tp_worker.model_runner.forward_stream
+                )
+                cache_controller.forward_on_fence_stream = (
+                    get_schedule().launches_before_result
+                )
 
     def init_batch_result_processor(self) -> None:
         processor_class = get_batch_result_processor_class()

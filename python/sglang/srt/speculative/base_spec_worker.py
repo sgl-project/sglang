@@ -69,7 +69,10 @@ def _can_pack_hicache_mtp(
     memory = get_memory()
     uses_host_pool = memory.enable_hierarchical_cache or (
         not memory.enable_unified_cache_external_linker
-        and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+        and (
+            get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+            or get_disagg().disaggregation_decode_enable_offload_kvcache
+        )
     )
     if not uses_host_pool:
         return True
@@ -349,6 +352,7 @@ class BaseSpecWorker(ABC):
             get_memory().enable_hierarchical_cache
             or get_memory().enable_unified_cache_external_linker
             or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+            or get_disagg().disaggregation_decode_enable_offload_kvcache
         ):
             return HiCacheDraftPlan()
 

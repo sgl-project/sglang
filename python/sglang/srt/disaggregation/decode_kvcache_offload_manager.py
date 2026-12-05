@@ -25,8 +25,14 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
+    SidecarPoolSpec,
+)
+from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
+    prepare_host_pool_config,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    _build_cache_controller,
+    build_host_pool_group,
     build_kv_host_pool,
     build_unified_host_stack,
 )
@@ -71,10 +77,15 @@ class DecodeKVCacheOffloadManager:
         tp_group: torch.distributed.ProcessGroup,
         tree_cache: BasePrefixCache,
         request_retirer: RequestRetirer,
+        mtp_draft_device_pools: tuple = (),
     ) -> None:
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.page_size = get_schedule().page_size
+        self.page_size = (
+            self.token_to_kv_pool_allocator.page_size
+            if get_parallel().dcp_enabled
+            else get_schedule().page_size
+        )
         self.request_counter = 0
         self.tree_cache = tree_cache
         self.request_retirer = request_retirer
@@ -106,6 +117,7 @@ class DecodeKVCacheOffloadManager:
             self.token_to_kv_pool_allocator.hands_out_virtual_ids
             and router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
         )
+        self._sidecars: tuple[SidecarPoolSpec, ...] = ()
         if self._unified_window:
             params = CacheInitParams(
                 disable=False,
@@ -113,6 +125,7 @@ class DecodeKVCacheOffloadManager:
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 page_size=self.page_size,
                 tp_cache_group=tp_group,
+                mtp_draft_device_pools=mtp_draft_device_pools,
             )
             stack = build_unified_host_stack(
                 storage=self.token_to_kv_pool_allocator.storage,
@@ -125,24 +138,55 @@ class DecodeKVCacheOffloadManager:
             )
             self.decode_host_mem_pool = stack.host_pool_group
             self.cache_controller = stack.cache_controller
+            self._sidecars = tuple(getattr(stack, "sidecars", ()))
         else:
             if not isinstance(self.kv_cache, (MHATokenToKVPool, MLATokenToKVPool)):
                 raise ValueError("Unsupported KV cache type for decode offload")
-            self.decode_host_mem_pool = build_kv_host_pool(
-                kv_pool=self.kv_cache,
-                page_size=self.page_size,
+            config = prepare_host_pool_config(
+                root=self.kv_cache,
+                full_layer_mapping={i: i for i in range(self.kv_cache.layer_num)},
+                transfer_layer_id_max=self.kv_cache.layer_num,
+                transfer_page_size=self.page_size,
+                packed_draft_device_pools=mtp_draft_device_pools,
             )
-            self.cache_controller = HiCacheController(
-                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                mem_pool_host=self.decode_host_mem_pool,
-                page_size=self.page_size,
-                tp_group=tp_group,
-                io_backend=get_memory().hicache_io_backend,
-                load_cache_event=threading.Event(),
-                storage_backend=get_memory().hicache_storage_backend,
-                model_name=get_serving().served_model_name,
-                storage_backend_extra_config=hicache_storage_backend_extra_config,
-            )
+            if config.sidecars or config.packed_draft_device_pools:
+                params = CacheInitParams(
+                    disable=False,
+                    req_to_token_pool=self.req_to_token_pool,
+                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                    page_size=self.page_size,
+                    tp_cache_group=tp_group,
+                    mtp_draft_device_pools=mtp_draft_device_pools,
+                )
+                self.decode_host_mem_pool = build_host_pool_group(config=config)
+                self.cache_controller = _build_cache_controller(
+                    params=params,
+                    host_pool_group=self.decode_host_mem_pool,
+                    transfer_layer_id_max=self.kv_cache.layer_num,
+                    load_cache_event=threading.Event(),
+                    storage_backend=get_memory().hicache_storage_backend,
+                    prefetch_threshold=256,
+                    model_name=get_serving().served_model_name,
+                    storage_backend_extra_config=hicache_storage_backend_extra_config,
+                    enable_storage_metrics=False,
+                )
+                self._sidecars = tuple(c.sidecar_spec() for c in config.sidecars)
+            else:
+                self.decode_host_mem_pool = build_kv_host_pool(
+                    kv_pool=self.kv_cache,
+                    page_size=self.page_size,
+                )
+                self.cache_controller = HiCacheController(
+                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                    mem_pool_host=self.decode_host_mem_pool,
+                    page_size=self.page_size,
+                    tp_group=tp_group,
+                    io_backend=get_memory().hicache_io_backend,
+                    load_cache_event=threading.Event(),
+                    storage_backend=get_memory().hicache_storage_backend,
+                    model_name=get_serving().served_model_name,
+                    storage_backend_extra_config=hicache_storage_backend_extra_config,
+                )
 
         self.ongoing_offload = {}
         self.ongoing_backup = {}
@@ -181,8 +225,16 @@ class DecodeKVCacheOffloadManager:
         self, virtual_indices: torch.Tensor
     ) -> tuple[torch.Tensor, list[PoolTransfer]]:
         full_indices = virtual_indices
+        transfers: list[PoolTransfer] = [
+            PoolTransfer(
+                name=spec.pool_name,
+                hit_policy=spec.hit_policy,
+                indices_from_pool=spec.indices_from_pool,
+            )
+            for spec in getattr(self, "_sidecars", ())
+        ]
         if not self._unified_window:
-            return full_indices, []
+            return full_indices, transfers
 
         window = self.kv_cache.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW).name
         swa_indices = self.token_to_kv_pool_allocator.id_spaces()[window].ids(
@@ -191,15 +243,15 @@ class DecodeKVCacheOffloadManager:
         # Page-aligned chunks have whole-page bindings; zero denotes the sink page.
         # Window rows go by the owner's ids; the copy translates them.
         live_indices = virtual_indices[swa_indices > 0].to(torch.int64)
-        if live_indices.numel() == 0:
-            return full_indices, []
-        return full_indices, [
-            PoolTransfer(
-                name=PoolName.SWA,
-                device_indices=live_indices,
-                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        if live_indices.numel() > 0:
+            transfers.append(
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    device_indices=live_indices,
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
             )
-        ]
+        return full_indices, transfers
 
     def offload_kv_cache(self, req) -> bool:
         """Offload incremental KV cache for decode side."""
@@ -366,11 +418,15 @@ class DecodeKVCacheOffloadManager:
                 ack_id
             )
 
-            # Release host memory
+            # Release host memory (KV-derived sidecars share the anchor's host slots)
             for transfer in pool_transfers:
-                self.decode_host_mem_pool.get_pool(transfer.name).free(
-                    transfer.host_indices
-                )
+                if (
+                    transfer.indices_from_pool is None
+                    and transfer.host_indices is not None
+                ):
+                    self.decode_host_mem_pool.get_pool(transfer.name).free(
+                        transfer.host_indices
+                    )
             self.decode_host_mem_pool.free(host_indices)
 
             logger.debug(
@@ -389,8 +445,11 @@ class DecodeKVCacheOffloadManager:
         """Trigger async backup from host to storage."""
         page_hashes = self._compute_prefix_hash(req, incremental_tokens, prior_hash)
         for transfer in pool_transfers:
-            page_count = transfer.device_indices.numel() // self.page_size
-            transfer.keys = page_hashes[-page_count:]
+            if transfer.indices_from_pool == PoolName.KV:
+                transfer.keys = page_hashes
+            elif transfer.device_indices is not None:
+                page_count = transfer.device_indices.numel() // self.page_size
+                transfer.keys = page_hashes[-page_count:]
         ack_id = self.cache_controller.write_storage(
             host_indices,
             incremental_tokens,
