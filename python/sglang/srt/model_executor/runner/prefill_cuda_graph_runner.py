@@ -525,11 +525,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         # A multimodal target prepares the EAGLE3 draft inputs as a merged
         # embedding sequence, so capture that path instead of baking
-        # embed_tokens(input_ids). EAGLE(MTP) drafts are excluded since
-        # they handle embeds in their own forward and reject an explicit
-        # input_embeds argument.
+        # embed_tokens(input_ids). MTP drafts prepare their transformer
+        # input in their own forward and use a separate body-input slot.
         self._use_draft_input_embeds = (
             is_breakable_eagle_draft and model_runner.spec_algorithm.is_eagle3()
+        )
+        # Some MTP wrappers compute the transformer input from token embeddings
+        # and target hidden states before calling the captured body. Keep that
+        # input separate from EAGLE3's outer-model input_embeds handling.
+        needs_body_input_embeds = is_breakable_eagle_draft and getattr(
+            model_runner.model, "prefill_graph_body_input_embeds", False
+        )
+        register_input_embeds = (
+            self.is_multimodal
+            or self._use_draft_input_embeds
+            or needs_body_input_embeds
         )
         if is_breakable_eagle_draft:
             self.capture_hidden_mode = CaptureHiddenMode.LAST
@@ -549,9 +559,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         # --- buffers ---------------------------------------------------
-        # `hidden_size` here sizes only the multimodal `input_embeds` buffer,
-        # which `general_mm_embed_routine` copies the merged text+media
-        # embeddings into. A model whose merge happens above the embedding width
+        # `hidden_size` here sizes the `input_embeds` buffer. A model whose
+        # merge happens above the embedding width
         # (e.g. a residual-stream merge) writes a wider tensor than
         # `config.hidden_size`, so let it declare that width.
         input_embeds_hidden_size = self._input_embeds_hidden_size()
@@ -566,7 +575,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             dtype=self.model_runner.dtype,
             enable_mamba_track=self.mamba_track_enabled,
             deepstack_replay_width=deepstack_replay_width,
-            enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            enable_input_embeds=register_input_embeds,
             pp_size=self.pp_size,
             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
             hc_hidden_size=getattr(
@@ -603,7 +612,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
-            register_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            register_input_embeds=register_input_embeds,
             source=self.buffers,
         )
 

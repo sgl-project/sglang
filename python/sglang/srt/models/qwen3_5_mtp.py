@@ -115,6 +115,7 @@ def _mtp_quant_config(quant_config):
 
 
 class Qwen3_5ForCausalLMMTP(nn.Module):
+    prefill_graph_body_input_embeds = True
     # The loader reads this off the model class and hands it to the quant
     # config, which needs it to expand fused module names (qkv_proj ->
     # q/k/v_proj) before matching them against an exclude list. Without it an
