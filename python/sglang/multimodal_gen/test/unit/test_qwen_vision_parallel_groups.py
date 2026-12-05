@@ -38,6 +38,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=8),
                 prefix="visual",
                 model_name="Qwen",
+                full_attention=True,
             )
         self.assertEqual(module.num_attention_heads_per_partition, 2)
         tp = Mock(all_reduce=Mock(side_effect=lambda x: x * 2))
@@ -104,6 +105,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=8),
                 prefix="visual",
                 model_name="Qwen",
+                full_attention=True,
                 replicated=True,
             )
         # every head stays on this rank, whatever the TP width
@@ -148,3 +150,49 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
             torch.testing.assert_close(layer.bias, expected_bias, rtol=0, atol=0)
         tp.all_reduce.assert_not_called()
         attn.all_reduce.assert_not_called()
+
+    def test_hopper_runs_whole_image_layers_on_fa3_and_windows_on_varlen(self):
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            get_attn_backend,
+            global_force_attn_backend_context_manager,
+        )
+        from sglang.multimodal_gen.runtime.models.encoders import qwen_vl_vision
+        from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=1, attn_dp_size=1)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=0))
+        kwargs = dict(
+            head_dim=4,
+            local_heads=8,
+            softmax_scale=0.5,
+            prefix="visual",
+            model_name="Qwen",
+        )
+        with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
+            sdpa = get_attn_backend(4, torch.float32)
+        chosen = {}
+        with patch.object(qwen_vl_vision, "get_attn_backend", return_value=sdpa):
+            for hopper in (True, False):
+                with patch.object(
+                    qwen_vl_vision.current_platform, "is_hopper", return_value=hopper
+                ):
+                    for full_attention in (True, False):
+                        chosen[hopper, full_attention] = (
+                            qwen_vl_vision._vision_qkv_backend(
+                                full_attention=full_attention, **kwargs
+                            )
+                        )
+                    # an explicitly forced backend still applies to whole-image layers
+                    with global_force_attn_backend_context_manager(
+                        AttentionBackendEnum.TORCH_SDPA
+                    ):
+                        chosen[hopper, "forced"] = qwen_vl_vision._vision_qkv_backend(
+                            full_attention=True, **kwargs
+                        )
+        self.assertEqual(chosen[True, True], "fa3")
+        for key in ((True, False), (False, True), (False, False)):
+            self.assertIsInstance(chosen[key], qwen_vl_vision._PackedVarlenAttention)
+        for hopper in (True, False):
+            self.assertIsInstance(
+                chosen[hopper, "forced"], qwen_vl_vision._PackedVarlenAttention
+            )

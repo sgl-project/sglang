@@ -79,6 +79,7 @@ class Qwen3VLVisionBlock(nn.Module):
             config,
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
+            full_attention=True,
             quant_config=quant_config,
             replicated=parallel_group == "replicated",
         )
