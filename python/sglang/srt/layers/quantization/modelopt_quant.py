@@ -53,6 +53,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
     apply_fp4_marlin_linear,
+    check_gated_w13_scale_collapse_for_marlin,
     prepare_moe_nvfp4_layer_for_marlin,
     prepare_nvfp4_layer_for_marlin,
 )
@@ -2918,21 +2919,29 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
-            # the gate/up columns to the gate scale here. Other backends keep the
-            # raw scale and split the halves later (see _compute_gemm1_alphas).
+            # the gate/up columns to the gate scale here (a shard Marlin pads
+            # refuses columns that are not exactly equal instead). Other backends
+            # keep the raw scale and split the halves later (see
+            # _compute_gemm1_alphas).
             if layer.moe_runner_config.is_gated:
                 if layer.w13_weight_scale_2.dim() == 1:
                     # Some checkpoints store a shared scale for w1/w3.
                     w13_weight_scale_2 = layer.w13_weight_scale_2
                 else:
-                    if layer.w13_weight_scale_2.shape[1] >= 2 and not torch.allclose(
-                        layer.w13_weight_scale_2[:, 0],
-                        layer.w13_weight_scale_2[:, 1],
-                    ):
-                        logger.warning_once(
-                            "w1_weight_scale_2 must match w3_weight_scale_2. "
-                            "Accuracy may be affected."
+                    if layer.w13_weight_scale_2.shape[1] >= 2:
+                        check_gated_w13_scale_collapse_for_marlin(
+                            intermediate_size=layer.w13_weight.shape[1] // 2,
+                            w1_global_scale=layer.w13_weight_scale_2[:, 0],
+                            w3_global_scale=layer.w13_weight_scale_2[:, 1],
                         )
+                        if not torch.allclose(
+                            layer.w13_weight_scale_2[:, 0],
+                            layer.w13_weight_scale_2[:, 1],
+                        ):
+                            logger.warning_once(
+                                "w1_weight_scale_2 must match w3_weight_scale_2. "
+                                "Accuracy may be affected."
+                            )
 
                     w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0]
             else:
