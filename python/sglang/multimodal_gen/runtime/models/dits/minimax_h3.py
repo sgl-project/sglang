@@ -7,6 +7,7 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import math
 import os
@@ -28,6 +29,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
 )
 from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
+    MINIMAX_H3_XPU_QKNORM_ROPE,
     BitExactFusionGate,
     aten_head_rmsnorm,
     can_use_aten_head_rmsnorm,
@@ -157,6 +159,38 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+
+_xpu_indexed_scale_shift_bf16_ = None
+_xpu_indexed_gate_bf16_ = None
+_xpu_fused_qknorm_rope = None
+_xpu_rmsnorm_indexed_scale_shift = None
+if current_platform.is_xpu():
+    from sgl_kernel import fused_inplace_qknorm_rope as _sgl_fused_qknorm_rope
+    from sgl_kernel import silu_and_mul as _xpu_silu_and_mul
+
+    # round_norm_before_rope reproduces the eager chain bit for bit; it ships with
+    # sgl-project/sgl-kernel-xpu#582, older wheels keep the eager chain.
+    if "round_norm_before_rope" in inspect.signature(_sgl_fused_qknorm_rope).parameters:
+        _xpu_fused_qknorm_rope = _sgl_fused_qknorm_rope
+
+    # Bit-exact and faster than the Triton kernels; ships in sgl-kernel-xpu with
+    # sgl-project/sgl-kernel-xpu#627, older wheels fall back to Triton.
+    try:
+        from sgl_kernel import indexed_gate_bf16_ as _xpu_indexed_gate_bf16_
+        from sgl_kernel import (
+            indexed_scale_shift_bf16_ as _xpu_indexed_scale_shift_bf16_,
+        )
+    except ImportError:
+        pass
+
+    # RMSNorm + indexed AdaLN in one kernel, with the eager chain's bf16 roundings;
+    # ships with sgl-project/sgl-kernel-xpu#623, older wheels keep the chain.
+    try:
+        from sgl_kernel import (
+            rmsnorm_indexed_scale_shift as _xpu_rmsnorm_indexed_scale_shift,
+        )
+    except ImportError:
+        pass
 
 logger = init_logger(__name__)
 
@@ -462,6 +496,42 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _can_use_xpu_rmsnorm_indexed_scale_shift(
+    x: torch.Tensor,
+    norm: nn.RMSNorm | RMSNorm,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+) -> bool:
+    # Mirrors the input checks of sgl_kernel.rmsnorm_indexed_scale_shift (it raises).
+    weight = norm.weight
+    return (
+        x.is_xpu
+        and x.dtype == dtype == _BF16_DTYPE
+        and x.dim() == 2
+        and x.is_contiguous()
+        and x.shape[1] > 0
+        and weight is not None
+        and weight.device == x.device
+        and weight.dtype == x.dtype
+        and weight.shape == (x.shape[1],)
+        and weight.is_contiguous()
+        and shift.device == scale.device == indices.device == x.device
+        and shift.dtype == scale.dtype == x.dtype
+        and shift.dim() == scale.dim() == 2
+        and shift.shape == scale.shape
+        and shift.shape[1] == x.shape[1]
+        and (x.shape[0] == 0 or shift.shape[0] > 0)
+        and shift.stride(1) == scale.stride(1) == 1
+        and indices.dim() == 1
+        and indices.numel() == x.shape[0]
+        and indices.dtype in (torch.int32, torch.int64)
+        and indices.stride(0) == 1
+    )
+
+
 def _modulate_rmsnorm_scale_shift(
     x: torch.Tensor,
     norm: nn.RMSNorm | RMSNorm,
@@ -476,7 +546,8 @@ def _modulate_rmsnorm_scale_shift(
 
     The reference chain rounds after the norm and after every modulation op.
     ``fused`` (quality lossless / high) runs one fp32 pass with one rounding,
-    which moves the denoising trajectory at rounding level.
+    which moves the denoising trajectory at rounding level. On XPU at
+    quality="exact", the sgl-kernel op runs instead; it matches the chain bit for bit.
     """
     if (
         fused
@@ -487,6 +558,23 @@ def _modulate_rmsnorm_scale_shift(
     ):
         eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
         return rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices, eps)
+    # After the fused path: on CRI at H3's shape the single-rounding Triton kernel
+    # is ~2x faster (0.64 vs 1.38 ms), so the XPU kernel only replaces the chain.
+    if (
+        _xpu_rmsnorm_indexed_scale_shift is not None
+        and _can_use_xpu_rmsnorm_indexed_scale_shift(
+            x, norm, shift, scale, indices, dtype=dtype
+        )
+    ):
+        eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+        return _XPU_RMSNORM_ADALN.run(
+            lambda: _xpu_rmsnorm_indexed_scale_shift(
+                x, norm.weight, shift, scale, indices, eps
+            ),
+            lambda: _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype),
+            equal=tensors_equal,
+            logger=logger,
+        )
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype)
 
 
@@ -507,10 +595,10 @@ def _modulate_scale_shift(
     *,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Apply indexed affine modulation, reusing disposable CUDA BF16 input."""
+    """Apply indexed affine modulation, reusing disposable CUDA/XPU BF16 input."""
     # Apply per-index affine modulation: x * (1 + scale[idx]) + shift[idx].
     if (
-        x.is_cuda
+        (x.is_cuda or x.is_xpu)
         and x.dtype == _BF16_DTYPE
         and dtype == _BF16_DTYPE
         and shift.dtype == scale.dtype
@@ -519,8 +607,11 @@ def _modulate_scale_shift(
     ):
         # Serialized INT8 checkpoints keep the AdaLN tables in FP32.
         if shift.dtype == _BF16_DTYPE:
+            if x.is_xpu and _xpu_indexed_scale_shift_bf16_ is not None:
+                return _xpu_indexed_scale_shift_bf16_(x, shift, scale, indices)
             return indexed_scale_shift_bf16_(x, shift, scale, indices)
-        if shift.dtype == _FP32_DTYPE:
+        # the FP32-table kernel relies on PTX-only rounding helpers
+        if shift.dtype == _FP32_DTYPE and x.is_cuda:
             return indexed_scale_shift_fp32_(x, shift, scale, indices)
     return (
         x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)
@@ -542,7 +633,7 @@ def _modulate_gate(
     # Apply the per-index gated residual: x + gate[idx] * other.
     rows = other.mine if isinstance(other, PartialSum) else other
     kernel = (
-        x.is_cuda
+        (x.is_cuda or x.is_xpu)
         and x.dtype == _BF16_DTYPE
         and dtype == _BF16_DTYPE
         and rows.dtype == _BF16_DTYPE
@@ -551,12 +642,21 @@ def _modulate_gate(
         and gate.stride(-1) == 1
     )
     if kernel and gate.dtype == _BF16_DTYPE:
+        if (
+            allow_inplace
+            and x.is_xpu
+            and _xpu_indexed_gate_bf16_ is not None
+            and not isinstance(other, PartialSum)
+        ):
+            # the SYCL kernel takes a reduced residual; partial sums use the Triton one
+            return _xpu_indexed_gate_bf16_(x, gate, other, indices)
         if allow_inplace:
             return indexed_gate_bf16_(x, gate, other, indices)
         return indexed_gate_bf16(x, gate, other, indices)
     if isinstance(other, PartialSum):
         other = other.reduce()
-    if kernel and gate.dtype == _FP32_DTYPE:
+    # the FP32-table kernel relies on PTX-only rounding helpers
+    if kernel and gate.dtype == _FP32_DTYPE and x.is_cuda:
         if allow_inplace:
             return indexed_gate_fp32_(x, gate, other, indices)
         return indexed_gate_fp32(x, gate, other, indices)
@@ -575,12 +675,19 @@ def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
         # Quantized fc2 needs contiguous rows, so keep the fused result out of
         # the packed fc1 buffer while preserving the eager BF16 SiLU rounding.
         return silu_and_mul_with_activation_rounding(hidden)
+    if hidden.is_xpu and hidden.dtype == _BF16_DTYPE and hidden.is_contiguous():
+        # sgl-kernel-xpu rounds silu(gate) to bf16 before the multiply, as eager does
+        return _xpu_silu_and_mul(hidden)
     gate, up = hidden.chunk(2, dim=-1)
     return nn.functional.silu(gate) * up
 
 
 # ROCm: replays aten's rms_norm reduction, so the first call checks it against eager
 _ATEN_HEAD_RMSNORM = BitExactFusionGate("MiniMax-H3 ROCm QK RMSNorm")
+# XPU: the sgl-kernel ops replay torch-xpu's nn.RMSNorm summation order, which a newer
+# torch-xpu may change under an older wheel; the first call checks them against eager
+_XPU_QKNORM_ROPE = BitExactFusionGate("MiniMax-H3 XPU QK RMSNorm + RoPE")
+_XPU_RMSNORM_ADALN = BitExactFusionGate("MiniMax-H3 XPU RMSNorm + AdaLN")
 
 
 def _apply_qk_norm(
@@ -1464,6 +1571,17 @@ class MiniMaxH3Attention(nn.Module):
                 round_norm_before_rope=True,
             )
         )
+        # The XPU kernel takes one eps for both norms, reproduces torch-xpu's RMSNorm
+        # summation order only for head_dim 64/128, and needs each rotary half to
+        # cover whole head_dim/16-wide lanes.
+        self._use_xpu_qknorm_rope = (
+            _xpu_fused_qknorm_rope is not None
+            and self.q_norm.eps == self.k_norm.eps
+            and self.head_dim in (64, 128)
+            and rope_dim % (self.head_dim // 8) == 0
+        )
+        if self._use_xpu_qknorm_rope:
+            MINIMAX_H3_XPU_QKNORM_ROPE.mark(self)
         self.out_proj = RowParallelLinear(
             self.inner_dim,
             arch.hidden_size,
@@ -1807,6 +1925,52 @@ class MiniMaxH3Attention(nn.Module):
         out, _ = self.out_proj(out)
         return out
 
+    def _xpu_qknorm_rope(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        def fused(in_place: bool) -> tuple[torch.Tensor, torch.Tensor]:
+            # the first-sight check runs the eager reference on q and k afterwards
+            q_out, k_out = (q, k) if in_place else (q.clone(), k.clone())
+            _xpu_fused_qknorm_rope(
+                q_out,
+                k_out,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                # the eager rotary (_apply_rotary_emb) multiplies in fp32 and rounds once,
+                # which the kernel reproduces for a float32 cache
+                cos_sin_cache.float(),
+                positions,
+                True,
+                eps=self.q_norm.eps,
+                head_dim=self.head_dim,
+                rope_dim=cos_sin_cache.shape[-1],
+                round_norm_before_rope=True,
+            )
+            return q_out, k_out
+
+        # lossless / high allow rounding differences, so they skip the first-sight check
+        if MINIMAX_H3_XPU_QKNORM_ROPE.is_enabled(self):
+            return fused(in_place=True)
+        return _XPU_QKNORM_ROPE.run(
+            lambda: fused(in_place=_XPU_QKNORM_ROPE.verified),
+            lambda: _apply_qk_norm_rope(
+                q,
+                k,
+                self.q_norm,
+                self.k_norm,
+                self.head_dim,
+                cos_sin_cache,
+                positions,
+                self.rotary_emb,
+            ),
+            equal=tensors_equal,
+            logger=logger,
+        )
+
     def _attend(
         self,
         x: torch.Tensor,
@@ -1861,6 +2025,8 @@ class MiniMaxH3Attention(nn.Module):
                     rope_dim=cos_sin_cache.shape[-1],
                     round_norm_before_rope=True,
                 )
+            elif self._use_xpu_qknorm_rope and q.dtype == k.dtype == _BF16_DTYPE:
+                q, k = self._xpu_qknorm_rope(q, k, cos_sin_cache, positions)
             else:
                 q, k = _apply_qk_norm_rope(
                     q,
