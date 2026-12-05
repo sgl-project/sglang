@@ -13,6 +13,7 @@ from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_disp
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
     NPUGeluAndMul,
+    NPURelu2,
     NPUSitu,
     NPUSituMXFP8Quant,
     NPUSwiglu,
@@ -240,6 +241,8 @@ class AscendRunnerCore(MoeRunnerCore):
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
                 inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
+            elif config.activation == "relu2" and not config.is_gated:
+                inner = NPURelu2()
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is

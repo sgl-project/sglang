@@ -359,6 +359,9 @@ class ReLU2(BaseFusedOp):
         # The JIT relu2 kernel is CUDA-only and not imported on ROCm.
         return self.forward_native(x)
 
+    def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        return npu_activation_ops.relu2(x)
+
 
 class QuickGELU(BaseFusedOp):
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:

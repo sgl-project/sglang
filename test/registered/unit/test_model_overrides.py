@@ -725,6 +725,21 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             hf_config,
         )
 
+    def test_nemotron_h_bf16_uses_npu_moe_runner(self):
+        from sglang.srt.arg_groups.model_overrides.nemotron_h import (
+            _nemotron_h_overrides,
+        )
+
+        server_args, hf_config = self._nemotron_h_args(quantized_layers={})
+        server_args.quantization = server_args._model_config.quantization = None
+        with override_platform(is_npu=True, is_blackwell=False):
+            self.assertEqual(
+                _nemotron_h_overrides(server_args, hf_config),
+                {"moe_runner_backend": "triton"},
+            )
+            server_args.moe_runner_backend = "triton"
+            self.assertEqual(_nemotron_h_overrides(server_args, hf_config), {})
+
     def _nemotron_h_omni_args(self, architecture, quant_algo, quantized_layers=None):
         quantization_config = {"quant_algo": quant_algo}
         if quantized_layers is not None:
