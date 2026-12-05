@@ -17,6 +17,7 @@ Using mistral-community/pixtral-12b as reference.
 """
 
 import itertools
+import logging
 from array import array
 from dataclasses import dataclass, fields
 from typing import Iterable, List, Optional, Set, Tuple, Union
@@ -32,6 +33,7 @@ from transformers.models.pixtral.modeling_pixtral import (
     generate_block_attention_mask as _get_pixtral_attention_mask,
 )
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -50,8 +52,20 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
+from sglang.srt.runtime_context import get_exec
 
 PATCH_MERGE = "patch_merge"
+
+logger = logging.getLogger(__name__)
+
+
+def _use_grouped_vit_attention() -> bool:
+    # The unmasked fused SDPA varies run to run on ROCm (measured on MI350X), while the
+    # masked path is bitwise repeatable; deterministic inference keeps the masked path.
+    return (
+        envs.SGLANG_ENABLE_PIXTRAL_GROUPED_VIT.get()
+        and not get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 # Vision encoder
@@ -136,7 +150,9 @@ class PixtralForConditionalGeneration(nn.Module):
                 quant_config=kwargs.get("quant_config"),
             )
 
-        self.vision_encoder = VisionTransformer(self.vision_args)
+        self.vision_encoder = VisionTransformer(
+            self.vision_args, grouped_attention=_use_grouped_vit_attention()
+        )
 
         if self.vision_args.add_pre_mm_projector_layer_norm:
             self.pre_mm_projector_norm = RMSNorm(self.vision_args.hidden_size, eps=1e-5)
@@ -356,7 +372,7 @@ def get_sub_grids(
 
 
 class VisionTransformer(nn.Module):
-    def __init__(self, args: VisionEncoderArgs):
+    def __init__(self, args: VisionEncoderArgs, grouped_attention: bool = False):
         super().__init__()
         self.args = args
         self.patch_conv = Conv2dLayer(
@@ -372,6 +388,8 @@ class VisionTransformer(nn.Module):
         head_dim = self.args.hidden_size // self.args.num_attention_heads
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
         self._freqs_cis: torch.Tensor | None = None
+        self.grouped_attention = grouped_attention
+        self._grouped_logged = False
 
     @property
     def max_patches_per_side(self) -> int:
@@ -413,6 +431,9 @@ class VisionTransformer(nn.Module):
                 all tokens of all images of shape (N_toks, D)
         """
         patch_embeds_list = [self.patch_conv(img.to(self.dtype)) for img in images]
+        # An item holding several stacked images (B > 1) keeps the masked path.
+        if self.grouped_attention and all(p.shape[0] == 1 for p in patch_embeds_list):
+            return self._forward_grouped(patch_embeds_list)
 
         patch_embeds = [p.flatten(2).permute(0, 2, 1) for p in patch_embeds_list]
 
@@ -431,6 +452,36 @@ class VisionTransformer(nn.Module):
             [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
         )
         return self.transformer(patch_embeds, mask=mask, freqs_cis=freqs_cis)
+
+    def _forward_grouped(self, patch_embeds_list: list[torch.Tensor]) -> torch.Tensor:
+        # Equals the masked path (block-diagonal attention; norms and MLPs are
+        # per token) without its dense N_total^2 mask, which blocks fused SDPA.
+        # Output keeps the masked path's token order and shape: (1, N_total, D).
+        groups: dict[tuple[int, int], list[int]] = {}
+        for i, p in enumerate(patch_embeds_list):
+            groups.setdefault((p.shape[-2], p.shape[-1]), []).append(i)
+        if not self._grouped_logged:
+            self._grouped_logged = True
+            logger.info(
+                "Pixtral grouped ViT attention enabled (first call: %d images "
+                "in %d same-size groups)",
+                len(patch_embeds_list),
+                len(groups),
+            )
+
+        outs: list[Optional[torch.Tensor]] = [None] * len(patch_embeds_list)
+        for (h, w), idx in groups.items():
+            x = torch.cat(
+                [patch_embeds_list[i].flatten(2).permute(0, 2, 1) for i in idx]
+            )  # (G, h * w, D)
+            g, n, d = x.shape
+            x = self.ln_pre(x.reshape(-1, d)).view(g, n, d)
+            positions = position_meshgrid([patch_embeds_list[idx[0]]]).to(self.device)
+            freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
+            y = self.transformer(x, mask=None, freqs_cis=freqs_cis)
+            for j, i in enumerate(idx):
+                outs[i] = y[j]
+        return torch.cat(outs, dim=0).unsqueeze(0)
 
 
 def position_meshgrid(
@@ -687,7 +738,7 @@ class Attention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        mask: Optional[torch.Tensor],
         freqs_cis: torch.Tensor,
     ) -> torch.Tensor:
         batch, patches, _ = x.shape
@@ -720,7 +771,7 @@ class TransformerBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        mask: Optional[torch.Tensor],
         freqs_cis: torch.Tensor,
     ) -> torch.Tensor:
         attention_norm_x = self.attention_norm(x.view(-1, x.shape[-1]))
@@ -744,7 +795,7 @@ class Transformer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        mask: Optional[torch.Tensor],
         freqs_cis: torch.Tensor | None,
     ) -> torch.Tensor:
         for layer in self.layers:
