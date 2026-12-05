@@ -4944,6 +4944,7 @@ class Scheduler(
             prefill_delayer_single_pass = PrefillDelayerSinglePassExecutor(
                 self.prefill_delayer,
                 token_usage=max_pool_usage,
+                waiting_queue=self.waiting_queue,
                 **coalesce_inputs,
             )
 
