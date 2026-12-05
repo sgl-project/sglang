@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import time
+import unicodedata
 from statistics import mean, median
 
 import httpx
@@ -12,8 +13,24 @@ import numpy as np
 import soundfile
 from datasets import load_dataset
 from evaluate import load
+from jiwer import cer
 from openai import AsyncOpenAI, OpenAI
 from transformers import AutoTokenizer
+
+
+def normalize_for_cer(text, *, chat_output=False):
+    # Qwen3-ASR chat completions include a language label before the transcript.
+    if chat_output:
+        metadata, tag, transcript = text.partition("<asr_text>")
+        metadata = metadata.strip().lower()
+        if tag and (not metadata or metadata.startswith("language ")):
+            text = transcript
+    text = unicodedata.normalize("NFKC", text).lower()
+    return "".join(
+        char
+        for char in text
+        if not char.isspace() and not unicodedata.category(char).startswith("P")
+    )
 
 
 def to_bytes(y, sr):
@@ -100,19 +117,24 @@ def run_asr_transcription_stream_sync(
         files={"file": ("audio.wav", audio_bytes, "audio/wav")},
         timeout=60.0,
     ) as response:
+        response.raise_for_status()
         for line in response.iter_lines():
-            if line.startswith("data: ") and not line.startswith("data: [DONE]"):
-                try:
-                    chunk = json.loads(line[6:])
-                    if "choices" in chunk and chunk["choices"]:
-                        delta = chunk["choices"][0].get("delta", {})
-                        content = delta.get("content", "")
-                        if content:
-                            text_chunks.append(content)
-                            if show_stream:
-                                print(content, end="", flush=True)
-                except json.JSONDecodeError:
-                    pass
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].lstrip()
+            if data == "[DONE]":
+                break
+            chunk = json.loads(data)
+            if "error" in chunk:
+                raise ValueError(chunk["error"])
+            if chunk.get("choices"):
+                content = chunk["choices"][0].get("delta", {}).get("content")
+                if content:
+                    text_chunks.append(content)
+                    if show_stream:
+                        print(content, end="", flush=True)
+        else:
+            raise ValueError("Transcription stream ended before [DONE]")
 
     if show_stream:
         print()  # newline after stream
@@ -162,6 +184,7 @@ async def bound_asr(
     stream=False,
     base_url=None,
     show_stream=False,
+    error_rate="wer",
 ):
     async with sem:
         try:
@@ -181,16 +204,18 @@ async def bound_asr(
             # Calculate tokens for throughput metrics
             num_output_tokens = len(tokenizer(text, add_special_tokens=False).input_ids)
 
-            # Normalize for WER evaluation
-            # Whisper tokenizer has a normalize method
-            if hasattr(tokenizer, "normalize"):
+            if error_rate == "cer":
+                out = normalize_for_cer(text, chat_output=api_type == "chat")
+                ref = normalize_for_cer(reference)
+            elif hasattr(tokenizer, "normalize"):
                 out = tokenizer.normalize(text)
                 ref = tokenizer.normalize(reference)
             else:
                 out = text.lower().strip()
                 ref = reference.lower().strip()
 
-            return latency, num_output_tokens, out, ref
+            samples, sample_rate = audio
+            return latency, num_output_tokens, out, ref, len(samples) / sample_rate
         except Exception as e:
             print(f"Error during ASR: {e}")
             return None
@@ -206,6 +231,7 @@ async def process_dataset(
     stream=False,
     base_url=None,
     show_predictions=False,
+    error_rate="wer",
 ):
     sem = asyncio.Semaphore(concurrent_request)
     tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -228,6 +254,7 @@ async def process_dataset(
         stream=stream,
         base_url=base_url,
         show_stream=False,  # Don't show stream during warmup
+        error_rate=error_rate,
     )
 
     tasks = []
@@ -235,25 +262,26 @@ async def process_dataset(
     for sample in data:
         audio, sr = sample["audio"]["array"], sample["audio"]["sampling_rate"]
         tasks.append(
-            asyncio.create_task(
-                bound_asr(
-                    sem,
-                    client,
-                    model_name,
-                    tokenizer,
-                    (audio, sr),
-                    sample["text"],
-                    api_type=api_type,
-                    language=language,
-                    stream=stream,
-                    base_url=base_url,
-                    show_stream=show_predictions and stream,
-                )
+            bound_asr(
+                sem,
+                client,
+                model_name,
+                tokenizer,
+                (audio, sr),
+                sample["text"],
+                api_type=api_type,
+                language=language,
+                stream=stream,
+                base_url=base_url,
+                show_stream=show_predictions and stream,
+                error_rate=error_rate,
             )
         )
 
+    start = time.perf_counter()
     results = await asyncio.gather(*tasks)
-    return [r for r in results if r is not None]
+    elapsed = time.perf_counter() - start
+    return [r for r in results if r is not None], elapsed
 
 
 def run_evaluation(args):
@@ -264,7 +292,7 @@ def run_evaluation(args):
         client = AsyncOpenAI(base_url=f"{args.base_url}/v1", api_key="None")
 
     print(f"Loading dataset: {args.dataset}...")
-    print(f"Using API type: {args.api_type}" + (f" (streaming)" if args.stream else ""))
+    print(f"Using API type: {args.api_type}" + (" (streaming)" if args.stream else ""))
     dataset = load_dataset(args.dataset, split=args.split)
 
     # Filter by duration if needed (Whisper max is 30s)
@@ -281,8 +309,7 @@ def run_evaluation(args):
     if args.n_examples > 0:
         dataset = dataset.select(range(min(args.n_examples, len(dataset))))
 
-    start = time.perf_counter()
-    results = asyncio.run(
+    results, total_test_time = asyncio.run(
         process_dataset(
             args.model,
             client,
@@ -293,9 +320,9 @@ def run_evaluation(args):
             stream=args.stream,
             base_url=args.base_url,
             show_predictions=args.show_predictions,
+            error_rate=args.error_rate,
         )
     )
-    total_test_time = time.perf_counter() - start
 
     if not results:
         print("No successful results to evaluate.")
@@ -306,19 +333,26 @@ def run_evaluation(args):
     total_tokens = sum([res[1] for res in results])
     predictions = [res[2] for res in results]
     references = [res[3] for res in results]
+    audio_duration_s = sum(res[4] for res in results)
+    rtfx = audio_duration_s / total_test_time
 
-    wer_metric = load("wer")
-    wer_score = 100 * wer_metric.compute(references=references, predictions=predictions)
+    if args.error_rate == "cer":
+        score = 100 * cer(references, predictions)
+    else:
+        score = 100 * load("wer").compute(
+            references=references, predictions=predictions
+        )
 
     print("-" * 30)
     print(f"Results for {args.model}:")
     print(f"Total Requests: {len(results)}")
-    print(f"WER: {wer_score:.4f}")
+    print(f"{args.error_rate.upper()}: {score:.4f}")
     print(f"Average Latency: {mean(latencies):.4f}s")
     print(f"Median Latency: {median(latencies):.4f}s")
     print(f"95th Latency: {np.percentile(latencies, 95):.4f}s")
     print(f"Throughput: {len(results) / total_test_time:.2f} req/s")
     print(f"Token Throughput: {total_tokens / total_test_time:.2f} tok/s")
+    print(f"Audio Throughput (RTFx): {rtfx:.2f}x real time")
     print(f"Total Test Time: {total_test_time:.4f}s")
     print("-" * 30)
 
@@ -330,10 +364,14 @@ def run_evaluation(args):
                 {
                     "model": args.model,
                     "dataset": args.dataset,
-                    "wer": wer_score,
+                    args.error_rate: score,
                     "avg_latency": mean(latencies),
                     "throughput": len(results) / total_test_time,
                     "token_throughput": total_tokens / total_test_time,
+                    "successful_requests": len(results),
+                    "audio_duration_s": audio_duration_s,
+                    "benchmark_duration_s": total_test_time,
+                    "rtfx": rtfx,
                 },
                 f,
                 indent=2,
@@ -364,6 +402,12 @@ if __name__ == "__main__":
         help="HF dataset repo",
     )
     parser.add_argument("--split", default="validation", help="Dataset split")
+    parser.add_argument(
+        "--error-rate",
+        choices=["wer", "cer"],
+        default="wer",
+        help="Report word or character error rate as a percentage.",
+    )
     parser.add_argument(
         "--concurrency", type=int, default=4, help="Number of concurrent requests"
     )
