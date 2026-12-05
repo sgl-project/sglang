@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import dataclasses
 import logging
 from typing import Optional
 
 import torch
 
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     HostTensorAllocator,

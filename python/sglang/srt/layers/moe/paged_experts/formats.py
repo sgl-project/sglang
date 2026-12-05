@@ -116,6 +116,7 @@ class PostLoad:
         self._state = {k: v for k, v in vars(layer).items() if k not in _MODULE_ATTRS}
         self._params = set(layer._parameters)
         self._runs = 0
+        self.opaque_formats: Dict[str, Tuple[Tuple[int, ...], torch.dtype, int]] = {}
 
     def run(
         self, experts: Sequence[int], out: Optional[Dict[str, torch.Tensor]] = None
@@ -149,12 +150,33 @@ class PostLoad:
                 f"Paged experts: {type(self.base_method).__name__} leaves no per-expert "
                 "tensors after loading"
             )
-        self.rows_like = rows_like(layer, names)
-        given = {name: getattr(layer, name).data[: len(experts)] for name in names}
+        self.rows_like, self.opaque_formats = _paged_rows_like(layer, names)
         if out is None:
+            given = {}
+            for name in names:
+                data = getattr(layer, name).data
+                if name in self.opaque_formats:
+                    from sglang.kernels.ops.moe.paged_experts_npu import (
+                        npu_copy_storage_d2h,
+                    )
+
+                    row_bytes = self.rows_like[name][0][0]
+                    buf = torch.empty((len(experts), row_bytes), dtype=torch.uint8)
+                    npu_copy_storage_d2h(buf, data, len(experts))
+                    given[name] = buf
+                else:
+                    given[name] = data[: len(experts)]
             return given
         for name, rows_ in out.items():
-            rows_.copy_(given[name])
+            data = getattr(layer, name).data
+            if name in self.opaque_formats:
+                from sglang.kernels.ops.moe.paged_experts_npu import (
+                    npu_copy_storage_d2h,
+                )
+
+                npu_copy_storage_d2h(rows_, data, len(experts))
+            else:
+                rows_.copy_(data[: len(experts)])
         return out
 
     def mixing_experts(self) -> List[int]:
@@ -182,8 +204,20 @@ class PostLoad:
         paging copies host rows verbatim, so it must neither transform the loaded weights
         (e.g. a kernel-specific shuffle or row interleave) nor create others."""
         layer, base_method = self.layer, self.base_method
+        if self.opaque_formats:
+            store.opaque_formats = dict(self.opaque_formats)
         for name, host in store.host.items():
-            getattr(layer, name).data.copy_(host[: self.num_slots])
+            param = getattr(layer, name)
+            if name in self.opaque_formats:
+                from sglang.kernels.ops.moe.paged_experts_npu import (
+                    npu_copy_storage_h2d,
+                )
+
+                npu_copy_storage_h2d(
+                    param.data, host[: self.num_slots], num_rows=self.num_slots
+                )
+            else:
+                param.data.copy_(host[: self.num_slots])
         if self.repacks:
             return
         base_method.process_weights_after_loading(layer)
@@ -217,6 +251,35 @@ class PostLoad:
             delattr(layer, name)
         for name, template in self._templates.items():
             layer.register_parameter(name, template)
+
+
+def _paged_rows_like(layer, names: Sequence[str]):
+    """Row layout for paged tensors, preserving opaque NPU physical byte sizes (e.g. FRACTAL_NZ)."""
+    from sglang.srt.utils import is_npu
+
+    if not is_npu():
+        return rows_like(layer, names), {}
+    from sglang.kernels.ops.moe.paged_experts_npu import (
+        get_npu_format,
+        is_opaque_npu_tensor,
+        npu_row_nbytes,
+    )
+
+    layout = {}
+    opaque = {}
+    for name in names:
+        param = getattr(layer, name)
+        if is_opaque_npu_tensor(param.data):
+            row_bytes = npu_row_nbytes(param.data)
+            layout[name] = ((row_bytes,), torch.uint8)
+            opaque[name] = (
+                tuple(param.shape[1:]),
+                param.dtype,
+                get_npu_format(param.data),
+            )
+        else:
+            layout[name] = (tuple(param.shape[1:]), param.dtype)
+    return layout, opaque
 
 
 def build_store(
@@ -310,12 +373,15 @@ class W8A8Int8Format(ExpertFormat):
     @classmethod
     def supports(cls, base_method, scheme) -> bool:
         from sglang.srt.layers.quantization import w8a8_int8
+        from sglang.srt.utils import is_npu
 
-        # On AMX and arm64 hosts the method runs a CPU kernel instead of its runner.
-        return (
-            isinstance(base_method, w8a8_int8.W8A8Int8MoEMethod)
-            and not w8a8_int8._is_cpu_amx_available
-            and not w8a8_int8._is_cpu_arm64
+        # On AMX and arm64 CPU hosts the method runs a CPU kernel instead of its runner.
+        return isinstance(base_method, w8a8_int8.W8A8Int8MoEMethod) and (
+            is_npu()
+            or (
+                not w8a8_int8._is_cpu_amx_available
+                and not w8a8_int8._is_cpu_arm64
+            )
         )
 
 
@@ -454,6 +520,27 @@ class _ThroughMarlinRunner:
         return layer.scheme.runner.run(dispatch_output, quant_info)
 
 
+class NpuMoEFormat(ExpertFormat):
+    """NPU native MoE quantization methods (``_NPUMoEMethodBase`` and ``ModelSlimFusedMoEMethod``)."""
+
+    label = "Ascend NPU MoE"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return False
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            _NPUMoEMethodBase,
+        )
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimFusedMoEMethod,
+        )
+
+        return isinstance(base_method, (_NPUMoEMethodBase, ModelSlimFusedMoEMethod))
+
+
 FORMATS = (
     UnquantizedFormat,
     Fp8BlockFormat,
@@ -468,6 +555,7 @@ FORMATS = (
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
+    NpuMoEFormat,
 )
 
 

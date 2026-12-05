@@ -59,7 +59,14 @@ _SOURCE_FILES = tuple(
 )
 _SOURCE_DIRS = ("kernels/jit/csrc/gemm/marlin",)
 _SOURCE_SUFFIXES = (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp")
-_PACKAGES = ("torch", "triton", "sglang-kernel", "flashinfer-python")
+_PACKAGES = (
+    "torch",
+    "triton",
+    "sglang-kernel",
+    "flashinfer-python",
+    "torch-npu",
+    "sgl-kernel-npu",
+)
 # What the Marlin runner's post-load steps run beyond the base method's and its scheme's
 # modules: the repack helpers, the repack ops and their kernels.
 _REPACK_SOURCES = (
