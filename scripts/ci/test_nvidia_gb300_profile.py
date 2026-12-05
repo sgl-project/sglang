@@ -6,6 +6,7 @@ use the standard-library harness instead of importing its GPU test utilities.
 
 import copy
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -371,6 +372,66 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         self.assertIn("--auto-partition-id", test_step["run"])
         self.assertIn("--auto-partition-size", test_step["run"])
         self.assertIn("$CONTINUE_ON_ERROR_FLAG", test_step["run"])
+
+        # Exercise the real finish script: the additive lane must not turn a
+        # failure/cancellation green, while the disabled lane may remain skipped.
+        for result, succeeds in (
+            ("success", True),
+            ("skipped", True),
+            ("failure", False),
+            ("cancelled", False),
+        ):
+            with self.subTest(nvidia_result=result):
+                finished = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", checker["run"]],
+                    env={
+                        **os.environ,
+                        "NEEDS_JSON": json.dumps(
+                            {
+                                "base-c-test-aarch64": {"result": "success"},
+                                "base-c-test-nvidia-gb300": {"result": result},
+                            }
+                        ),
+                    },
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    finished.returncode == 0,
+                    succeeds,
+                    finished.stdout + finished.stderr,
+                )
+
+    def test_each_nvidia_shard_checks_health_before_artifacts_and_install(self):
+        # The CPU check alone cannot see failures occurring after it completed.
+        steps = self.stage["jobs"]["run"]["steps"]
+        health = next(
+            step
+            for step in steps
+            if step.get("name") == "Check PR test health (NVIDIA)"
+        )
+        self.assertEqual(health["if"], "inputs.nvidia_gb300")
+        self.assertEqual(health["uses"], "actions/github-script@v8")
+        self.assertNotIn("continue-on-error", health)
+        self.assertEqual(
+            health["env"]["SKIP_PR_TEST_HEALTH_CHECK"],
+            "${{ env.SKIP_PR_TEST_HEALTH_CHECK }}",
+        )
+        for name in (
+            "Download native ARM64 Rust extensions",
+            "Download native ARM64 sgl-router",
+            "Install rootless NVIDIA dependencies",
+            "Run test",
+        ):
+            later = next(step for step in steps if step.get("name") == name)
+            self.assertLess(steps.index(health), steps.index(later))
+        # Keep the ordinary composite call for existing host callers.
+        host = next(
+            step
+            for step in steps
+            if step.get("uses") == "./.github/actions/check-pr-test-health"
+        )
+        self.assertIn("!inputs.nvidia_gb300", host["if"])
 
     def test_gpu_job_retains_artifact_identity_and_private_cache_cleanup(self):
         steps = self.stage["jobs"]["run"]["steps"]

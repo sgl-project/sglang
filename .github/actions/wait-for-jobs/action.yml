@@ -195,7 +195,20 @@ runs:
             let totalCount = 0;
 
             for (const spec of normalizedSpecs) {
-              const matchingJobs = jobs.filter(job => matchesSpec(job.name, spec));
+              const matchingJobs = [];
+              for (const job of jobs.filter(job => matchesSpec(job.name, spec))) {
+                // This reusable-workflow preparation job is not a test shard.
+                // Exclude it from counts and unexpanded-skip detection, while
+                // preserving fail-fast and explicit exact-name waits for it.
+                if (!spec.exact && job.name === spec.prefix + ' / nvidia-checks') {
+                  if (job.status === 'completed' &&
+                      job.conclusion !== 'success' && job.conclusion !== 'skipped') {
+                    failedJobs.push(job.name);
+                  }
+                  continue;
+                }
+                matchingJobs.push(job);
+              }
 
               for (const job of matchingJobs) {
                 totalCount++;

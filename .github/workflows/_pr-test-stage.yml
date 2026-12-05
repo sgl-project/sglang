@@ -258,6 +258,21 @@ jobs:
       - uses: ./.github/actions/check-pr-test-health
         if: ${{ !inputs.nvidia_gb300 }}
 
+      # The job-pod workspace cannot resolve repo-local composite actions.
+      # Call the same health logic directly before each shard installs or runs.
+      - name: Check PR test health (NVIDIA)
+        if: inputs.nvidia_gb300
+        uses: actions/github-script@v8
+        env:
+          SKIP_PR_TEST_HEALTH_CHECK: ${{ env.SKIP_PR_TEST_HEALTH_CHECK }}
+          INDEPENDENT_TEST_JOB_PREFIX: ''
+          MAX_QUOTA_WAIT_MINUTES: '2'
+        with:
+          retries: 3
+          script: |
+            const { checkPrTestHealth } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/check-pr-test-health.cjs`);
+            await checkPrTestHealth({ github, context, core });
+
       - uses: ./.github/actions/check-maintenance
         if: ${{ !inputs.nvidia_gb300 }}
 
