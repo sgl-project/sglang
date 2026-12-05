@@ -21,6 +21,36 @@ from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import (
 )
 
 MAX_SPLITS = 64
+# SM90 global decode (BLOCK_N=128, ~74 KB smem) fits 3 resident CTAs/SM for both
+# BF16 and MXFP8. Targeting one wave avoids tail waves; capping splits at 128
+# keeps combine_gate_sink's static_range(SPLITS_P) <= 128.
+DECODE_RESIDENT_CTAS = 3
+DECODE_MAX_SPLITS = 128
+
+
+def _choose_decode_launch(batch, heads_k, qlen, span, sms, window_size_left):
+    """Choose (block_n, splits) for decode_partials, shared by BF16 and MXFP8."""
+    bh = max(1, batch * heads_k)
+    base_max_splits = max(1, min(2 * sms // bh, MAX_SPLITS))
+    block_n = 128 if qlen == 1 and span >= 128 * base_max_splits else 32
+    total_tiles = (span + block_n - 1) // block_n
+    baseline = block_n, min(total_tiles, base_max_splits)
+    if qlen != 1 or window_size_left is not None or block_n != 128:
+        return baseline
+
+    arch = current_arch()
+    if arch.is_sm(12, 0):
+        # Both KV dtypes fit one CTA/SM on SM120. Only lift the legacy cap
+        # when it prevents filling even one wave (TP4 b1: 64 -> 94 on 188 SMs).
+        wave_splits = sms // bh
+        if wave_splits > MAX_SPLITS:
+            return block_n, min(total_tiles, wave_splits, DECODE_MAX_SPLITS)
+        return baseline
+    if not arch.is_sm(9):
+        return baseline
+
+    wave_splits = (DECODE_RESIDENT_CTAS * sms) // bh
+    return block_n, max(1, min(total_tiles, wave_splits, DECODE_MAX_SPLITS))
 
 
 def _sm12x_swa_launch_config(
@@ -343,8 +373,9 @@ def decode_partials(
     if swa_cfg is not None:
         block_n, splits, num_stages = swa_cfg
     else:
-        block_n = 128 if qlen == 1 and span >= 128 * max_splits else 32
-        splits = min(triton.cdiv(span, block_n), max_splits)
+        block_n, splits = _choose_decode_launch(
+            batch, heads_k, qlen, span, sms, window_size_left
+        )
         num_stages = 2 if qlen == 1 else 3
     mxfp8 = k_scale is not None
     if mxfp8:
