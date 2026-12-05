@@ -314,3 +314,21 @@ def test_tensor_parallel_srt_text_model_matches_reference(output_hidden_states):
 @pytest.mark.parametrize("case", sorted(_PROJECTION_CASES))
 def test_tensor_parallel_projection_layouts_match_reference(case):
     _check(**_PROJECTION_CASES[case])
+
+
+@two_ranks
+@pytest.mark.usefixtures("tensor_parallel")
+def test_whole_embedding_matches_the_sharded_table():
+    config = _text_config(1)
+    torch.manual_seed(0)
+    table = torch.randn(config.vocab_size, config.hidden_size).to(torch.bfloat16)
+    ids = torch.randint(config.vocab_size, (2, 37), device="cuda")
+    sharded = Qwen3VLTextModel(config)
+    whole = Qwen3VLTextModel(config)
+    whole.keep_whole_embedding()
+    assert (sharded.embed_tokens.tp_size, whole.embed_tokens.tp_size) == (2, 1)
+    for model in (sharded, whole):
+        model.cuda().to(torch.bfloat16)
+        model.load_weight("embed_tokens.weight", table)
+        with torch.no_grad():
+            assert torch.equal(model.embed_tokens(ids), table.cuda()[ids])
