@@ -45,11 +45,16 @@ MAX_RANGES_PER_READ = 4096
 
 
 def _storage_suffix(
-    *, rank_replicated: bool, tp_rank: int, attn_cp_rank: int | None, pp_rank: int
+    *,
+    rank_replicated: bool,
+    tp_rank: int,
+    tp_size: int,
+    attn_cp_rank: int | None,
+    pp_rank: int,
 ) -> str:
     parts = []
     if not rank_replicated:
-        parts.append(f"tp{tp_rank}")
+        parts.append(f"tp{tp_rank}of{tp_size}")
     if attn_cp_rank is not None:
         parts.append(f"cp{attn_cp_rank}")
     parts.append(f"pp{pp_rank}")
@@ -63,6 +68,7 @@ def _shared_pool_suffix(
     *,
     tp_shared: bool,
     tp_rank: int,
+    tp_size: int,
     attn_cp_rank: int | None,
     pp_rank: int,
     dcp_sharded: bool,
@@ -71,7 +77,7 @@ def _shared_pool_suffix(
 ) -> str:
     """Key suffix for a pool whose pages are byte-identical across attention TP.
     The versioned shared term keeps it from aliasing an older per-rank object."""
-    parts = ["tpshared_v1" if tp_shared else f"tp{tp_rank}"]
+    parts = ["tpshared_v1" if tp_shared else f"tp{tp_rank}of{tp_size}"]
     if dcp_sharded:
         parts.append(f"dcp{dcp_size}r{dcp_rank}")
     if attn_cp_rank is not None:
@@ -104,6 +110,7 @@ def _storage_sharing(
         name: _shared_pool_suffix(
             tp_shared=name in tp_shared,
             tp_rank=tp_rank,
+            tp_size=tp_size,
             attn_cp_rank=attn_cp_rank,
             pp_rank=pp_rank,
             dcp_sharded=name in dcp_sharded,
@@ -214,6 +221,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
+            tp_size=tp_size,
             attn_cp_rank=key_cp_rank,
             pp_rank=params.pp_rank,
         )
@@ -244,8 +252,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pp_rank = params.pp_rank
         local_suffixes = {
-            name: self.storage.pool_suffixes.get(name, storage_suffix)
-            for name in self.pools
+            name: f"{self.storage.pool_suffixes.get(name, storage_suffix)}_"
+            f"{pool.key_tag}"
+            for name, pool in self.pools.items()
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
