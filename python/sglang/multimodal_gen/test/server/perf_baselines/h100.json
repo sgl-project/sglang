@@ -817,7 +817,7 @@
             "expected_median_denoise_ms": 184.09,
             "load_peak_vram_mb": 42026.0,
             "runtime_peak_vram_mb": 46696.0,
-            "warmup_peak_vram_mb": 43424.0,
+            "warmup_peak_vram_mb": 46680.0,
             "load_peak_allocated_mb": 41798.14,
             "runtime_peak_allocated_mb": 44854.98,
             "estimated_full_test_time_s": 60.0
