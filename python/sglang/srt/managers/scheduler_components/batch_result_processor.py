@@ -246,7 +246,7 @@ class SchedulerBatchResultProcessor:
 
     def _maybe_collect_indexer_topk(self, req: Req):
         capturer = get_global_indexer_capturer()
-        if capturer is None:
+        if capturer is None or not capturer.has_host_cache:
             return
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
         req.indexer_topk = capturer.get_topk(

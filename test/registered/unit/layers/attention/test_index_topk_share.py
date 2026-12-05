@@ -243,5 +243,22 @@ def test_invalid_ragged_indices_are_not_clamped(invalid, path):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
 
 
+def test_mha_runs_indexer_for_rollout_capture_without_mtp_seed():
+    batch = SimpleNamespace(spec_info=None)
+    for capturer in (None, object()):
+        indexer = Mock()
+        with patch.object(
+            forward_mha, "get_global_indexer_capturer", return_value=capturer
+        ):
+            forward_mha.forward_dsa_indexer_for_mha(
+                indexer,
+                hidden_states=None,
+                q_lora=None,
+                positions=None,
+                forward_batch=batch,
+            )
+        assert indexer.call_args.kwargs["return_indices"] is (capturer is not None)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
