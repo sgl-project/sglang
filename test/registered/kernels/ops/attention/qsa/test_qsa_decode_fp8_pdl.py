@@ -46,6 +46,7 @@ class TestQSADecodeFP8Gating(CustomTestCase):
             patch.object(fp8_decode, "is_npu", return_value=False),
             patch.object(fp8_decode, "is_hip", return_value=False),
             patch.object(fp8_decode, "is_sm100_supported", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
             patch.object(
                 fp8_decode, "is_batch_invariant_mode_enabled", return_value=True
             ),
@@ -64,6 +65,7 @@ class TestQSADecodeFP8Gating(CustomTestCase):
             patch.object(fp8_decode, "is_npu", return_value=False),
             patch.object(fp8_decode, "is_hip", return_value=False),
             patch.object(fp8_decode, "is_sm100_supported", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
             patch.object(
                 fp8_decode, "is_batch_invariant_mode_enabled", return_value=False
             ),
@@ -73,6 +75,34 @@ class TestQSADecodeFP8Gating(CustomTestCase):
             )
             self.assertFalse(fp8_decode.is_qsa_fp8_decode_supported(q, k_bf16, k_bf16))
             self.assertTrue(fp8_decode.is_qsa_fp8_decode_supported(q, k_fp8, k_fp8))
+        # SM107 (10, 7) must NOT be intercepted by the SM100/103 decode paths.
+        with (
+            patch.object(fp8_decode, "is_npu", return_value=False),
+            patch.object(fp8_decode, "is_hip", return_value=False),
+            patch.object(fp8_decode, "is_sm100_supported", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 7)),
+            patch.object(
+                fp8_decode, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+        ):
+            self.assertFalse(fp8_decode.is_qsa_fp8_decode_supported(q, k_fp8, k_fp8))
+            with (
+                patch.object(mqa, "is_hip", return_value=False),
+                patch.object(mqa, "is_sm100_supported", return_value=True),
+                patch.object(mqa, "is_batch_invariant_mode_enabled", return_value=False),
+                patch.object(mqa, "HAS_TILELANG", True),
+                patch.object(mqa, "triton_qsa_mqa_decode_uniform") as mock_triton,
+                patch.object(
+                    mqa, "tilelang_qsa_mqa_decode", return_value=torch.empty(0)
+                ) as mock_tl,
+            ):
+                q_mqa = torch.empty((128, 32, 128), dtype=torch.bfloat16, device=device)
+                k_mqa = torch.empty((2, 64, 128), dtype=torch.bfloat16, device=device)
+                pt = torch.zeros((32, 2), dtype=torch.int32, device=device)
+                lens = torch.full((128,), 64, dtype=torch.int32, device=device)
+                mqa.qsa_mqa_decode(q_mqa, k_mqa, pt, lens, 128, rows_per_request=4)
+                mock_triton.assert_not_called()
+                mock_tl.assert_called_once()
         with (
             patch.object(fp8_decode, "is_npu", return_value=False),
             patch.object(fp8_decode, "is_hip", return_value=False),
@@ -91,6 +121,7 @@ class TestQSADecodeFP8Gating(CustomTestCase):
             patch.object(fp8_decode, "is_npu", return_value=False),
             patch.object(fp8_decode, "is_hip", return_value=False),
             patch.object(fp8_decode, "is_sm100_supported", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
             patch.object(
                 fp8_decode, "is_batch_invariant_mode_enabled", return_value=False
             ),

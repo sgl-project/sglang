@@ -865,6 +865,7 @@ def qsa_mqa_prefill_relative(
 
 
 _DECODE_UNIFORM_BLOCK_N = 64
+_SM100_103_CAPABILITIES = ((10, 0), (10, 3))
 
 
 def _uniform_decode_tiles_per_program(num_requests: int, columns: int) -> int:
@@ -1106,6 +1107,7 @@ def qsa_mqa_decode(
         and rows_per_request > 1
         and q.shape[0] >= 96
         and q.shape[0] % rows_per_request == 0
+        and torch.cuda.get_device_capability(q.device) in _SM100_103_CAPABILITIES
     ):
         return triton_qsa_mqa_decode_uniform(
             q,
