@@ -30,7 +30,22 @@ def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor
         return _flashinfer_top_k(
             scores.contiguous(), k, sorted=True, deterministic=True
         )
+    if scores.device.type == "npu":
+        return _npu_topk(scores, k)
     return torch.topk(scores, k, dim=-1)
+
+
+def _npu_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    # DeepSelect's Ascend radix select is the same kernel DeepInfer uses
+    # (topk_select_ascend): ~19x faster than torch.topk at vocab 129280.
+    import deep_select
+
+    if scores.dtype != torch.float32:
+        # Ascend bf16 only supports int32 indices and unsorted output.
+        return torch.topk(scores, k, dim=-1)
+    return deep_select.topk(
+        scores.contiguous(), k, sorted=True, indices_type=torch.int64
+    )
 
 
 __all__ = ["radix_topk"]
