@@ -339,32 +339,10 @@ class QSAIndexer(MultiPlatformOp):
 
         # Boundary-crossing groups for unaligned prefixes (e.g. mixed-chunk decode rows)
         # have their members in the pending ring after the store above.
-        mixed_ring_write_locs = getattr(metadata, "mixed_ring_write_locs", None)
-        mixed_ring_group_locs = getattr(metadata, "mixed_ring_group_locs", None)
-        if (
-            mixed_ring_write_locs is not None
-            and mixed_ring_write_locs.numel() > 0
-            and mixed_ring_group_locs is not None
-        ):
-            if self._use_fused_compress(pool):
-                self._fused_compress_store(
-                    pool,
-                    mixed_ring_group_locs,
-                    mixed_ring_write_locs,
-                )
-            else:
-                ring_locs = mixed_ring_group_locs.long()
-                key_groups = pool.get_qsa_key_state_buffer(self.layer_id)[ring_locs]
-                pooled = average_pool_qsa_keys(key_groups)
-                compressed_rope_positions = self._rope_from_matrix(
-                    pool.qsa_rope_position_buffer[ring_locs[:, 0]]
-                )
-                normalized = self.normalize_compressed_keys(
-                    pooled, compressed_rope_positions
-                )
-                pool.set_qsa_compressed_k_buffer(
-                    self.layer_id, mixed_ring_write_locs, normalized
-                )
+        mixed_w = getattr(metadata, "mixed_ring_write_locs", None)
+        mixed_g = getattr(metadata, "mixed_ring_group_locs", None)
+        if mixed_w is not None and mixed_w.numel() > 0 and mixed_g is not None:
+            self._compress_and_store_groups(pool, mixed_g, mixed_w)
 
         if metadata.write_locs is None:
             raise RuntimeError(
@@ -408,6 +386,13 @@ class QSAIndexer(MultiPlatformOp):
                 )
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
             source_rope = pool.qsa_rope_position_buffer
+        self._compress_and_store_groups(
+            pool, group_locs, compressed_locs, source_keys, source_rope
+        )
+
+    def _compress_and_store_groups(
+        self, pool, group_locs, compressed_locs, source_keys=None, source_rope=None
+    ) -> None:
         if self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
@@ -417,14 +402,16 @@ class QSAIndexer(MultiPlatformOp):
                 source_rope=source_rope,
             )
             return
-        group_locs_long = group_locs.long()
-        key_groups = source_keys[group_locs_long]
-        pooled = average_pool_qsa_keys(key_groups)
-        compressed_rope_positions = self._rope_from_matrix(
-            source_rope[group_locs_long[:, 0]]
+        if source_keys is None:
+            source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
+        if source_rope is None:
+            source_rope = pool.qsa_rope_position_buffer
+        locs = group_locs.long()
+        pooled = average_pool_qsa_keys(source_keys[locs])
+        rope = self._rope_from_matrix(source_rope[locs[:, 0]])
+        pool.set_qsa_compressed_k_buffer(
+            self.layer_id, compressed_locs, self.normalize_compressed_keys(pooled, rope)
         )
-        normalized = self.normalize_compressed_keys(pooled, compressed_rope_positions)
-        pool.set_qsa_compressed_k_buffer(self.layer_id, compressed_locs, normalized)
 
     def _compress_decode_cuda_graph(self, metadata) -> None:
         """Fixed-shape graph-replay compression; non-boundary rows write slot 0."""
