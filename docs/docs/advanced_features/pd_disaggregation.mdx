@@ -18,7 +18,7 @@ PD Disaggregation resolves these by separating the two stages, enabling tailored
 
 For the design details, please refer to [link](https://docs.google.com/document/d/1rQXJwKd5b9b1aOzLh98mnyMhBMhlxXA5ATZTHoQrwvc/edit?tab=t.0).
 
-Currently, we support Mooncake and NIXL as the transfer engine.
+The transfer engine is selected with `--disaggregation-transfer-backend`: `mooncake` (default), `mooncake_tcp`, `nixl`, `mori`, or `ascend`.
 
 ## Decode allocation policy
 
@@ -41,10 +41,11 @@ requests for destination KV capacity. It also retains KV on prefill longer and
 removes overlap between chunked prefill and KV transfer. Compare both policies
 for your workload; this option is not a general throughput improvement.
 
-This initial implementation requires Mooncake (RDMA or `mooncake_tcp`), the Python
-bootstrap registry, attention TP/CP sizes of one, and a decode pipeline size of one;
-prefill may use pipeline parallelism. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+This initial implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL, the
+Python bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
+prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
+parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
+least prefill attention TP. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.
@@ -129,7 +130,7 @@ Serving-side capability enforcement is tracked in [#39122](https://github.com/sg
 ### Requirements
 
 ```bash
-uv pip install mooncake-transfer-engine
+uv pip install "mooncake-transfer-engine-cuda13==0.3.14"
 ```
 
 On Intel XPU, the PyPI wheel has no XPU support. Use the XPU Docker image (`docker/xpu.Dockerfile`), or build Mooncake from source with icpx and `-DUSE_XPU=ON -DUSE_TENT=ON`; see [Intel GPUs (XPU)](../hardware-platforms/xpu) for the runtime settings.
@@ -471,10 +472,10 @@ sgl-router \
 ## NIXL
 ### Requirements
 
-Install via pip.
+Install via pip. The `nixl` package pulls the CUDA 12 binaries, so on a CUDA 13 environment install it without dependencies together with `nixl-cu13`:
 
 ```bash
-pip install nixl
+pip install nixl nixl-cu13 --no-deps
 ```
 
 Or build from source - may be required if you already have UCX installed.
@@ -609,7 +610,7 @@ To use per-GPU CLI selection, unset `UCX_NET_DEVICES`; keep it configured on hos
 Use ascend backend with [memfabric_hybrid](https://gitcode.com/Ascend/memfabric_hybrid) and ASCEND_MF_STORE_URL being set
 
 ```bash Command
-pip install memfabric-hybrid==1.0.0
+pip install "memfabric-hybrid==1.5.0.dev20261127"
 export ASCEND_MF_STORE_URL="tcp://xxx.xx.xxx.xxx:xxxx"
 ```
 Use mooncake backend, more details can be found in mooncake section.

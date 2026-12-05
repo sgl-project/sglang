@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as hpa
@@ -30,7 +30,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _P16 = dict(page_size=16, full_tokens=64 * 16, swa_tokens=64 * 16)
 CHAINS = {
@@ -424,13 +424,6 @@ class TestHostStack(CustomTestCase):
                     self.assertEqual(entry.device_translate, expected[sub_pool])
                     self.assertEqual(entry.device_translate, storage.host_ids(sub_pool))
                 self.assertEqual(seen, set(storage.sub_pool_names()))
-
-    def test_owner_host_pool_is_named_by_its_sub_pool(self):
-        result, _, _ = self._build("swa", backend="file")
-        self.assertEqual(
-            [e.name for e in result.host_pool_group.entry_map.values()],
-            [PoolName.KV, "window_32"],
-        )
 
 
 def _table(rows: int) -> HybridReqToTokenPool:

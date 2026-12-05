@@ -474,40 +474,24 @@ def get_token_ids_logprobs_chunk(
 def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
-    predict: torch.Tensor,
-    *,
-    accept_index: Optional[torch.Tensor] = None,
-    chain_stride: Optional[int] = None,
+    gathered_logits: torch.Tensor,
+    accept_tokens: torch.Tensor,
+    width: int,
 ):
-    assert (accept_index is None) != (chain_stride is None), (
-        "pass exactly one of accept_index / chain_stride"
-    )
-
+    """The logprobs of a verify's accepted tokens, into ``logits_output``:
+    ``gathered_logits`` [bs * width, vocab] holds the logits row of each
+    token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
-    next_token_logits = logits_output.next_token_logits
 
-    if accept_index is not None:
-        max_accept = accept_index.shape[1]
-        flat_accept_idx = accept_index.long().reshape(-1)
-        gathered_logits = next_token_logits[flat_accept_idx]
-        accepted_token_ids = predict[flat_accept_idx]
-    else:
-        max_accept = chain_stride
-        # Guards the layout contract the identity gather rests on: out token
-        # (b, j) must come from logits row b * stride + j.
-        assert next_token_logits.shape[0] == bs * max_accept, (
-            f"chain layout expects {bs * max_accept} logits rows, got "
-            f"{next_token_logits.shape[0]}"
-        )
-        gathered_logits = next_token_logits
-        accepted_token_ids = predict
-
-    if batch.sampling_info.is_all_greedy or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
+    if (
+        batch.sampling_info.facts.all_greedy
+        or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
+    ):
         gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
     else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
-            max_accept,
+            width,
             dim=0,
         )
         gathered_logprobs = torch.nn.functional.log_softmax(
@@ -516,12 +500,12 @@ def compute_spec_logprobs(
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accepted_token_ids.long().view(-1, 1)
-    ).view(bs, max_accept)
+        1, accept_tokens.long().view(-1, 1)
+    ).view(bs, width)
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0
     if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
-        # Every row asks for the same k: one [bs * max_accept, k] pair, so the
+        # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
         (
@@ -530,7 +514,7 @@ def compute_spec_logprobs(
         ) = gathered_logprobs.topk(top_k, dim=-1)
     elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
         top_logprobs_nums_expanded = [
-            num for num in batch.top_logprobs_nums for _ in range(max_accept)
+            num for num in batch.top_logprobs_nums for _ in range(width)
         ]
         (
             logits_output.next_token_top_logprobs_val,
@@ -543,7 +527,7 @@ def compute_spec_logprobs(
         x is not None for x in batch.token_ids_logprobs
     ):
         token_ids_logprobs_expanded = [
-            ids for ids in batch.token_ids_logprobs for _ in range(max_accept)
+            ids for ids in batch.token_ids_logprobs for _ in range(width)
         ]
         (
             logits_output.next_token_token_ids_logprobs_val,
