@@ -1665,6 +1665,7 @@
                     "group": "GensPI",
                     "tag": "NEW",
                     "pages": [
+                      "cookbook/diffusion/GensPI/Vidu-S3",
                       "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },

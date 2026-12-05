@@ -287,6 +287,12 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#7-vdn-h3-hybrid-attention-8-step-distill",
     },
     {
+      name: "Vidu S3",
+      modelIds: ["GensPI/Vidu-S3"],
+      cookbook: "/cookbook/diffusion/GensPI/Vidu-S3",
+      note: "Offline Avatar and Editing, Mini and Pro.",
+    },
+    {
       name: "MAGI-2-preview",
       modelIds: ["sand-ai/MAGI-2-preview"],
       cookbook: "/cookbook/diffusion/MAGI/MAGI-2",

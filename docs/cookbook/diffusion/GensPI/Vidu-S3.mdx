@@ -1,0 +1,95 @@
+---
+title: Vidu S3
+description: Generate offline Avatar and Editing videos with the Vidu S3 backbone and high-resolution refiner.
+tag: NEW
+modalities: [video, audio]
+---
+
+import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
+
+<DiffusionModelTags tags={["video + audio", "speech-driven avatars", "reference-guided editing", "24 fps"]} />
+
+## 1. Quick start
+
+From the SGLang checkout on a Linux CUDA host with four RTX 5090 GPUs, install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the absolute path of the Vidu S3 example assets on that host. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
+
+```bash Install and select the example assets
+uv pip install -e "python[diffusion]" --prerelease=allow
+export ASSETS=/path/to/vidu-s3/assets
+# For a local checkpoint, set MODEL_PATH to its root directory.
+# export MODEL_PATH=/path/to/Vidu-S3
+```
+
+<Deployment config={config} />
+
+## 2. Model capabilities
+
+Avatar animates a portrait from a driving soundtrack and a caption. It accepts timestamped captions for changes during the clip. The generated MP4 includes the input audio with one frame of leading silence for alignment with the initial portrait.
+
+Editing transforms a source video according to one static prompt and one or two ordered reference images. Each variant generates low-resolution latents, refines them at twice the spatial resolution, and feeds the last decoded frame back into the next window. Both models export video at 24 fps with a visible AI-generated mark.
+
+- Choose `avatar-mini` or `avatar-pro` for video with stereo audio.
+- Choose `editing-mini` or `editing-pro` for video editing.
+
+The Vidu S3 Community Model License Agreement governs the Avatar and Editing backbone and refiner weights, including when you use them through SGLang. Review the license and usage terms in the [Vidu S3 model card](https://huggingface.co/GensPI/Vidu-S3) before using these weights.
+
+## 3. Generate offline
+
+<Tabs>
+  <Tab title="Editing">
+```bash Editing Mini or Pro
+sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --model-variant "${VARIANT:-editing-mini}" --num-gpus 4 \
+  --dit-cpu-offload true --attention-backend torch_sdpa \
+  --video-path "$ASSETS/editing_example_source.mp4" \
+  --image-path "$ASSETS/editing_example_ref_img.png" \
+  --prompt "$(cat "$ASSETS/editing_example_prompt.txt")" \
+  --num-frames 48 --seed 42 --output-file-path editing.mp4
+```
+  </Tab>
+  <Tab title="Avatar">
+```bash Avatar Mini or Pro
+sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --model-variant "${VARIANT:-avatar-mini}" --num-gpus 4 \
+  --dit-cpu-offload true --attention-backend torch_sdpa \
+  --image-path "$ASSETS/avatar_example_image.png" \
+  --audio-path "$ASSETS/avatar_example_audio.wav" \
+  --prompt "$(cat "$ASSETS/avatar_example_prompt.json")" \
+  --num-frames 49 --seed 42 --output-file-path avatar.mp4
+```
+  </Tab>
+</Tabs>
+
+Set `VARIANT=editing-pro` or `VARIANT=avatar-pro` to select the Pro backbone for that task.
+
+The Mini backbone uses INT8 weights with grouped scales. Pro uses a W4A8 mixture of experts whose weights are partitioned across four ranks. Both variants load the same refiner for a given task.
+
+Use the root model directory containing `model_index.json`. The variant selects the quantized backbone and the matching refiner. A fully offline snapshot also contains `local/text_encoder/`, `local/video_vae/Wan2.2_VAE.pth`, and, for Avatar, `local/wav2vec/`. Download these components following the [Vidu S3 model instructions](https://huggingface.co/GensPI/Vidu-S3). The Vidu and third-party checkpoint terms apply separately.
+
+For Avatar, pass the portrait to `--image-path` and the driving audio to `--audio-path`. A two-second audio interval produces 49 video frames, including the initial portrait. Choose at least one second and increase duration in half-second increments. For Editing, pass the source to `--video-path` and supply the reference images in order with `--image-path first.png second.png`. Editing reads the source at 24 fps. Omit `--num-frames` to edit the full input, or specify a frame count up to the number available at 24 fps. The default output follows the displayed orientation of the source and aligns the backbone dimensions to multiples of 16.
+
+Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. Segments include their start time and exclude their end time. A segment that falls entirely between two selection times is skipped. To change the prompt at exactly one second, pass this JSON as `--prompt` or read it from a file:
+
+```json
+[[0, 1, "Look at the camera."], [1, 2, "Wave at the camera."]]
+```
+
+The video VAE defaults to BF16. Set `--vae-precision` to `bf16`, `fp16`, or `fp32` for both encoding and decoding. Set `--vae-decode-precision` to override decoding separately.
+
+For multipart HTTP uploads, supply `num_frames` explicitly when editing a clip of a different length than four seconds. The shared form endpoint defaults to four seconds when both `num_frames` and `seconds` are omitted.
+
+All four variants include their own high-resolution refiner. Leave the optional SGLang postprocessing flags `--enable-frame-interpolation` and `--enable-upscaling` off for Vidu S3.
+
+The default recipe runs the text and audio encoders on the CPU and exchanges video token shards across the replica. To stream transformer blocks from host memory, replace `--dit-cpu-offload true` with `--layerwise-offload-components dit`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
+
+On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder.
+
+## 4. Run in ComfyUI
+
+**Editing.** Start the SGLang server with the desired Editing variant. In the [SGLDiffusion plugin](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion), connect `SGLDiffusion Server Model` to `SGLDiffusion Generate Video`. Supply the source clip and one reference image. Set steps to 2, CFG to 1, fps to 24, and both dimensions to positive multiples of 32. Choose a frame count the source covers at 24 fps. For two reference images, use the offline Editing command above.
+
+The plugin client was tested against an Editing Mini server with a six-frame clip. Editing Pro uses the same request fields. The full ComfyUI canvas workflow has not been validated.
+
+**Avatar.** The generic video node has no driving audio input. Use the offline Avatar command above to pass the portrait and soundtrack together.
