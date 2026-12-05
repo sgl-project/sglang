@@ -543,7 +543,9 @@ def build_offline_throughput_argv(
     common_server_argv.append(
         "--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay"
     )
-
+    common_server_argv.append(
+        "--enable-ecoder-swa-bounded-replay"
+    )
     effective_engram_offload = False
     if engram_config:
         common_server_argv += ["--engram-config", engram_config]
