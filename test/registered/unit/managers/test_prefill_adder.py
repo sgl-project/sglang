@@ -11,7 +11,11 @@ from sglang.srt.disaggregation.prefill import (
     max_bootstrap_input_len,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
@@ -39,6 +43,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -966,6 +971,84 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIs(adder.new_chunked_req, req)
         self.assertEqual(req.extend_end, 64 + 128)
         self.assertEqual(adder.rem_chunk_tokens, 0)
+
+    def _make_image_req(self, rid, prompt_len, image_spans, *, ignore_eos=False):
+        req = self.create_mock_req(rid, priority=0, max_new_tokens=8)
+        req.origin_input_ids = list(range(prompt_len))
+        req.full_untruncated_fill_ids = list(range(prompt_len))
+        req.multimodal_inputs = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(modality=Modality.IMAGE, offsets=[span])
+                for span in image_spans
+            ]
+        )
+        req.sampling_params.ignore_eos = ignore_eos
+        return req
+
+    def _image_chunk_adder(self, chunk_size):
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        return self.create_adder(
+            self.create_running_batch(), rem_chunk_tokens=chunk_size
+        )
+
+    def test_image_span_crossing_chunk_boundary_stays_atomic(self):
+        req = self._make_image_req("image", 400, [(32, 287)])
+        adder = self._image_chunk_adder(128)
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(req.extend_end, 288)
+        self.assertIs(adder.new_chunked_req, req)
+        req.prefix_len = req.extend_end
+        continuation = self._image_chunk_adder(128)
+        self.assertIsNone(continuation.add_chunked_req(req))
+        self.assertEqual(req.extend_end, 400)
+
+    def test_each_image_in_a_multi_image_prompt_stays_atomic(self):
+        req = self._make_image_req("multi-image", 400, [(32, 159), (192, 319)])
+        adder = self._image_chunk_adder(128)
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(req.extend_end, 160)
+
+        req.prefix_len = req.extend_end
+        continuation = self._image_chunk_adder(128)
+        self.assertIs(continuation.add_chunked_req(req), req)
+        self.assertEqual(req.extend_end, 320)
+
+        req.prefix_len = req.extend_end
+        final_chunk = self._image_chunk_adder(128)
+        self.assertIsNone(final_chunk.add_chunked_req(req))
+        self.assertEqual(req.extend_end, 400)
+
+    def test_text_and_large_chunks_keep_existing_boundaries(self):
+        text = self.create_mock_req("text", priority=0, max_new_tokens=8)
+        text.full_untruncated_fill_ids = list(range(400))
+        text.multimodal_inputs = None
+        text_adder = self._image_chunk_adder(128)
+        text_adder.add_one_req(text, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(text.extend_end, 128)
+
+        image = self._make_image_req("large-chunk", 400, [(32, 287)])
+        image_adder = self._image_chunk_adder(512)
+        image_adder.add_one_req(
+            image, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertEqual(image.extend_end, 400)
+        self.assertIsNone(image_adder.new_chunked_req)
+
+    def test_ignore_eos_also_keeps_an_image_atomic(self):
+        self.mock_tree_cache.disable = True
+        req = self._make_image_req(
+            "ignore-eos-image", 400, [(32, 287)], ignore_eos=True
+        )
+        adder = self._image_chunk_adder(128)
+
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(req.extend_end, 288)
+        self.assertIs(adder.new_chunked_req, req)
 
     def create_sharded_adder(
         self,
