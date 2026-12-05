@@ -810,6 +810,19 @@ def link_column_tails_hip(model) -> None:
     """Hand each stream-writing latent MoE of a KimiK3LinearModel the next layer's
     attention read, which its column-parallel tail's all-gather then runs (gfx950
     TP8)."""
+    parallel = get_parallel()
+    if (
+        not get_exec().comm.disable_custom_all_reduce
+        and parallel.attn_dcp_size == 8
+        and parallel.dcp_comm_backend == "a2a"
+    ):
+        from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+            init_dcp_ll_comm_hip,
+        )
+
+        init_dcp_ll_comm_hip(
+            parallel.dcp_group, torch.device("cuda", torch.cuda.current_device())
+        )
     if model.attn_bank is None:
         return
     layers = model.layers
