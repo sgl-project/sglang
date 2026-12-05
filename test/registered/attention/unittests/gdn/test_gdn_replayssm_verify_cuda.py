@@ -109,13 +109,13 @@ def _out(case):
     return torch.full_like(case["v"], SENTINEL)
 
 
-def _cuda(case):
+def _cuda(case, kernel=0):
     from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
         gdn_replayssm_verify_cuda,
     )
 
     out = gdn_replayssm_verify_cuda(
-        **case, out=_out(case), scale=D**-0.5, null_block_id=-1
+        **case, out=_out(case), scale=D**-0.5, null_block_id=-1, kernel=kernel
     )
     torch.cuda.synchronize()
     return out
@@ -177,11 +177,12 @@ def _close(a, b, rel):
 @pytest.mark.parametrize("spec_len", [4, 3])
 @pytest.mark.parametrize("index_dtype", [torch.int64, torch.int32])
 @pytest.mark.parametrize("strided", [False, True])
-def test_matches_triton_verify(seed, spec_len, index_dtype, strided):
+@pytest.mark.parametrize("kernel", [1, 2])
+def test_matches_triton_verify(seed, spec_len, index_dtype, strided, kernel):
     case = _case(seed, spec_len=spec_len, index_dtype=index_dtype, strided=strided)
     assert _supported(case, spec_len)
     cuda, triton = _clone(case), _clone(case)
-    out_cuda, out_triton = _cuda(cuda), _triton(triton, spec_len)
+    out_cuda, out_triton = _cuda(cuda, kernel), _triton(triton, spec_len)
     _close(out_cuda, out_triton, 1e-2)
     null = STATE_ROWS.index(-1)
     assert not out_cuda[null * spec_len : (null + 1) * spec_len].any()
@@ -230,7 +231,8 @@ def test_gate_parameter_dtypes(gate_dtypes):
 
 
 @pytest.mark.parametrize("rows", [96, 200])
-def test_many_rows_match_triton(rows):
+@pytest.mark.parametrize("kernel", [1, 2])
+def test_many_rows_match_triton(rows, kernel):
     slots, spec_len = rows + 32, 4
     gen = torch.Generator(device=DEVICE).manual_seed(5)
     cpu = torch.Generator().manual_seed(5)
@@ -266,7 +268,7 @@ def test_many_rows_match_triton(rows):
     )
     assert _supported(case, spec_len)
     cuda, triton = _clone(case), _clone(case)
-    _close(_cuda(cuda), _triton(triton, spec_len), 1e-2)
+    _close(_cuda(cuda, kernel), _triton(triton, spec_len), 1e-2)
     _close(
         cuda["d_cache"].float() + cuda["d_residual_cache"].float(),
         triton["d_cache"].float() + triton["d_residual_cache"].float(),

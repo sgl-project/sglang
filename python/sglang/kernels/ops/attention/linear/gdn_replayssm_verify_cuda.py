@@ -143,6 +143,7 @@ def gdn_replayssm_verify_cuda(
     is_flush: torch.Tensor,  # [rings] int8
     scale: float,
     null_block_id: int = -1,
+    kernel: int = 0,  # 0 auto, 1 one worker set per CTA, 2 three worker sets per CTA
 ) -> torch.Tensor:
     _jit_gdn_replayssm_verify_module().verify(
         q,
@@ -167,5 +168,6 @@ def gdn_replayssm_verify_cuda(
         is_flush,
         float(scale),
         null_block_id,
+        kernel,
     )
     return out

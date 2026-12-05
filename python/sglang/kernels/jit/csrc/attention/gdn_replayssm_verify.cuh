@@ -28,11 +28,10 @@ constexpr int kL = 16;
 constexpr int kCols = 16;                // operand columns: q hi, k hi, q lo, k lo of the 4 tokens
 constexpr int kWorkers = 128;            // thread = checkpoint row = TMEM lane
 constexpr int kThreads = kWorkers + 32;  // plus one issuer warp for the TMA copies and the MMAs
-constexpr int kEarly = 8;
-constexpr int kPlane = kD * 128;        // bytes of one K half: 128 checkpoint rows x 64 bf16
-constexpr int kColPlane = kCols * 128;  // bytes of one K half: 16 operand columns x 64 bf16
-constexpr int kTmemCols = 4 * kCols;    // checkpoint, key history hi, lo, Gram
-constexpr int kSmemPerSM = 233472;      // SM100 shared memory per SM (228 KB)
+constexpr int kEarly = kL - kS;          // ring records held in registers; a valid ring has at most kL - kS
+constexpr int kPlane = kD * 128;         // bytes of one K half: 128 checkpoint rows x 64 bf16
+constexpr int kColPlane = kCols * 128;   // bytes of one K half: 16 operand columns x 64 bf16
+constexpr int kTmemCols = 4 * kCols;     // checkpoint, key history hi, lo, Gram
 constexpr unsigned kFull = 0xffffffffu;
 
 constexpr uint32_t pack_pairs(const int (&v)[16]) {
@@ -85,7 +84,6 @@ struct Layout {
   static constexpr int bar = a + 2 * kPlane;     // mbarriers: checkpoint in, product done, small products done
   static constexpr int tmem = bar + 24;
   static constexpr int bytes = tmem + 8;
-  static constexpr int per_sm = kSmemPerSM / (bytes + 1024);  // 1 KB reserved per CTA
 };
 
 SGL_DEVICE int64_t load_index(const void* p, const int64_t i, const bool is64) {
@@ -151,8 +149,8 @@ SGL_DEVICE void load_head(
     const bool on,
     uint16_t (&v)[kS],
     uint16_t (&d_hi)[kEarly],
-    uint16_t (&d_lo)[kEarly]) {
-  const int tid = threadIdx.x;
+    uint16_t (&d_lo)[kEarly],
+    const int tid) {
   const int64_t hv_off = static_cast<int64_t>(hv) * kL * kD + tid;
   const uint16_t* hi = p.d_hi + ring * p.s_dhi + hv_off;
   const uint16_t* lo = p.d_lo + ring * p.s_dlo + hv_off;
@@ -206,26 +204,22 @@ SGL_DEVICE float sum8(float x) {
 
 // Named barriers: 1 operands staged, 2 tables of head j written, 3 and 4 table buffer of an even or odd head free,
 // 5 checkpoint product read from TMEM.
-template <bool kUsePDL>
-__global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const __grid_constant__ Params p) {
+SGL_DEVICE void unit_body(
+    const Params& p,
+    uint8_t* const smem,
+    const uint32_t t_base,
+    const int tid,
+    const int h,
+    const int n) {
   using Lay = Layout;
-  extern __shared__ __align__(1024) uint8_t smem[];
-  const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const bool issuer = warp == kWorkers / 32;
-  const int h = blockIdx.x;
-  const int n = blockIdx.y;
   const int heads = p.hv_per_h;
   const int hv0 = h * heads;
   uint64_t* const s_bar = reinterpret_cast<uint64_t*>(smem + Lay::bar);
-  uint32_t* const s_tmem = reinterpret_cast<uint32_t*>(smem + Lay::tmem);
-
-  if (issuer) {
-    tcgen05::alloc(s_tmem, kTmemCols);
-    tcgen05::relinquish_alloc_permit();
-  }
-  device::PDLWaitPrimary<kUsePDL>();
+  uint64_t* const s_prod = s_bar + 1;
+  uint64_t* const s_small = s_bar + 2;
 
   const int64_t slot = load_index(p.state_idx, n * p.s_si, p.si64);
   const int64_t bos = load_index(p.qsl, n * p.s_qsl, p.qsl64);
@@ -233,9 +227,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
   const int64_t ring = load_index(p.ring_idx, n * p.s_ri, p.ri64);
   const int S = static_cast<int>(min(eos - bos, static_cast<int64_t>(kS)));
   if (slot <= p.null_block_id) {
-    if (issuer) {
-      tcgen05::dealloc(*s_tmem, kTmemCols);
-    } else {
+    if (!issuer) {
       for (int j = 0; j < heads; ++j) {
 #pragma unroll
         for (int s = 0; s < kS; ++s) {
@@ -246,21 +238,12 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
     return;
   }
   const uint32_t s_a = device::ptx::to_shared(smem + Lay::a);
-  if (issuer && lane == 0) {
-    device::ptx::mbar_init(s_bar, 1);
-    device::ptx::mbar_init(s_bar + 1, 1);
-    device::ptx::mbar_init(s_bar + 2, 1);
-    device::ptx::fence_barrier_init();
-    load_checkpoint(p, s_bar, s_a, hv0, slot);
-  }
+  if (issuer && lane == 0) load_checkpoint(p, s_bar, s_a, hv0, slot);
   const int8_t flush = p.is_flush[ring * p.s_fl];
   const int r = min(max(p.write_pos[ring * p.s_wp], 0), kL);
   const int base = p.cache_base[ring * p.s_cb];
   if (flush != 0) {
-    if (issuer) {
-      if (lane == 0) device::ptx::mbar_wait_parity(s_bar, 0);
-      tcgen05::dealloc(*s_tmem, kTmemCols);
-    }
+    if (issuer && lane == 0) device::ptx::mbar_wait_parity(s_bar, 0);
     return;
   }
 
@@ -293,7 +276,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
       float* const s_sc = reinterpret_cast<float*>(s_tab + Lay::sc);
       float* const s_coef = reinterpret_cast<float*>(s_tab + Lay::coef);
       float* const s_ex = reinterpret_cast<float*>(s_tab + Lay::ex);
-      const uint32_t t_d = *s_tmem;
+      const uint32_t t_d = t_base;
       const float x = bf_lo(in.a) + gate_value(in.bias, p.dtb16);
       const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
       const float gate = live ? -expf(gate_value(in.rate, p.alog16)) * sp : 0.f;
@@ -330,7 +313,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
         pe[m] = __shfl_sync(kFull, e, kL + 4 + hi * (hi - 1) / 2 + lo);
       }
       if (j == 0) {
-        device::ptx::mbar_wait_parity(s_bar + 2, 0);
+        device::ptx::mbar_wait_parity(s_small, 0);
         tcgen05::fence_after_thread_sync();
 #pragma unroll
         for (int block = 3; block > 0; --block) {
@@ -377,12 +360,12 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
       if (lane == 0) {
         device::ptx::mbar_wait_parity(s_bar, j & 1);
         issue_product<kD>(t_d, adesc, kPlane, bdesc);
-        tcgen05::commit(s_bar + 1);
+        tcgen05::commit(s_prod);
       }
       __syncwarp();
       device::ptx::bar_arrive(2, kThreads);
       if (lane == 0 && j + 1 < heads) {
-        device::ptx::mbar_wait_parity(s_bar + 1, j & 1);
+        device::ptx::mbar_wait_parity(s_prod, j & 1);
         load_checkpoint(p, s_bar, s_a, hv + 1, slot);
       }
     }
@@ -390,7 +373,6 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
     device::ptx::bar_sync(3, kThreads);
     if (heads >= 2) device::ptx::bar_sync(4, kThreads);
     tcgen05::fence_after_thread_sync();
-    tcgen05::dealloc(*s_tmem, kTmemCols);
     return;
   }
 
@@ -404,7 +386,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
   const int64_t wtoken = bos + (wlive ? ws : 0);
   const uint4 raw = load_u4((is_k ? p.k + wtoken * p.s_k : p.q + wtoken * p.s_q) + h * kD + chunk * 8);
   uint16_t v_raw[kS] = {}, dh_raw[kEarly] = {}, dl_raw[kEarly] = {};
-  load_head(p, ring, bos, S, r, base, hv0, true, v_raw, dh_raw, dl_raw);
+  load_head(p, ring, bos, S, r, base, hv0, true, v_raw, dh_raw, dl_raw, tid);
   uint4 key_hi[2], key_lo[2];
   {
     const int64_t off = (static_cast<int64_t>(h) * kL + ((base + row) & (kL - 1))) * kD + part * 16;
@@ -461,7 +443,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
   device::ptx::fence_proxy_async_shared();
   device::ptx::bar_sync(1, kThreads);
   tcgen05::fence_after_thread_sync();
-  const uint32_t t_d = *s_tmem + (static_cast<uint32_t>(warp * 32) << 16);
+  const uint32_t t_d = t_base + (static_cast<uint32_t>(warp * 32) << 16);
   if (tid == 0) {
     const auto bdesc = tcgen05::make_desc_kmajor_sw128(smem + Lay::b);
     issue_product<64>(t_d + 3 * kCols, bdesc, kColPlane, bdesc);
@@ -470,7 +452,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
       issue_product<64>(t_d + kCols, kdesc, kColPlane, bdesc);
       issue_product<64>(t_d + 2 * kCols, kdesc.advance_bytes(2 * kColPlane), kColPlane, bdesc);
     }
-    tcgen05::commit(s_bar + 2);
+    tcgen05::commit(s_small);
   }
 
 #pragma unroll 1
@@ -503,7 +485,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
     const float t31 = -a31 - a32 * t21;
     const float t30 = -a30 - a31 * t10 - a32 * t20;
 
-    device::ptx::mbar_wait_parity(s_bar + 1, j & 1);
+    device::ptx::mbar_wait_parity(s_prod, j & 1);
     tcgen05::fence_after_thread_sync();
     float hw[kCols];
     tcgen05::ld_32x32b<kCols>(t_d, hw);
@@ -526,23 +508,12 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
         hq[s] *= decay;
         hk[s] *= decay;
       }
-      for (int i = 0; i < r; ++i) {
-        float d;
-        if (i < kEarly) {
-          uint32_t hi = dh_raw[0];
-          uint32_t lo = dl_raw[0];
 #pragma unroll
-          for (int e = 1; e < kEarly; ++e) {
-            if (i == e) {
-              hi = dh_raw[e];
-              lo = dl_raw[e];
-            }
-          }
-          d = bf_lo(hi) + bf_lo(lo);
-        } else {
-          const int phys = (base + i) & (kL - 1);
-          d = bf_lo(d_hi[phys * kD]) + bf_lo(d_lo[phys * kD]);
-        }
+      for (int i = 0; i < kL; ++i) {
+        if (i >= r) break;
+        const int phys = (base + i) & (kL - 1);
+        const float d = i < kEarly ? bf_lo(dh_raw[i < kEarly ? i : 0]) + bf_lo(dl_raw[i < kEarly ? i : 0])
+                                   : bf_lo(d_hi[phys * kD]) + bf_lo(d_lo[phys * kD]);
         const float4 sq = *reinterpret_cast<const float4*>(s_sc + i * 8);
         const float4 sk = *reinterpret_cast<const float4*>(s_sc + i * 8 + 4);
         hq[0] = fmaf(d, sq.x, hq[0]);
@@ -560,7 +531,7 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
 #pragma unroll
     for (int s = 0; s < kS; ++s)
       R[s] = beta[s] * (bf_lo(v_raw[s]) - eG[s] * hk[s]);
-    load_head(p, ring, bos, S, r, base, hv + 1, j + 1 < heads, v_raw, dh_raw, dl_raw);
+    load_head(p, ring, bos, S, r, base, hv + 1, j + 1 < heads, v_raw, dh_raw, dl_raw, tid);
     const float D[kS] = {
         R[0],
         R[0] * t10 + R[1],
@@ -596,6 +567,447 @@ __global__ void __launch_bounds__(kThreads, Layout::per_sm) verify_kernel(const 
   }
 }
 
+// One CTA per (request, key head) with kSets worker sets of 128 threads, value head j on set j % kSets: its own
+// checkpoint buffer, TMEM columns and table buffer, so the heads' copies, products and epilogues overlap.
+// Named barriers: 1 operands staged, 2 + set tables of a head written, 5 + set the set's previous head done. The ids
+// are run-time values, so ptxas reserves all 16; harmless at one CTA per SM.
+template <int kSets>
+struct LayoutS : Layout {
+  static constexpr int threads = kSets * kWorkers + 32;
+  static constexpr int bar = a + kSets * 2 * kPlane;  // mbarriers: kSets checkpoints in, kSets products, small
+  static constexpr int tmem = bar + 8 * (2 * kSets + 1);
+  static constexpr int bytes = tmem + 8;
+  static constexpr uint32_t tmem_cols = (kSets + 3) * kCols <= 128 ? 128 : 256;
+  static_assert(kSets * tables <= 4 * kColPlane, "tables reuse the key history");
+  static_assert(kSets <= 3, "named barriers 2 + set and 5 + set must not overlap");
+};
+
+template <int kSets>
+SGL_DEVICE void
+sets_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int tid, const int h, const int n) {
+  using Lay = LayoutS<kSets>;
+  constexpr int kAll = Lay::threads;
+  constexpr int kPair = kWorkers + 32;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const bool issuer = warp == kSets * kWorkers / 32;
+  const int set = warp >> 2;
+  const int lt = tid & (kWorkers - 1);
+  const int heads = p.hv_per_h;
+  const int hv0 = h * heads;
+  uint64_t* const s_bar = reinterpret_cast<uint64_t*>(smem + Lay::bar);
+  uint64_t* const s_prod = s_bar + kSets;
+  uint64_t* const s_small = s_bar + 2 * kSets;
+  const uint32_t t_small = t_base + kSets * kCols;
+  const int first_loads = min(heads, kSets);
+
+  const int64_t slot = load_index(p.state_idx, n * p.s_si, p.si64);
+  const int64_t bos = load_index(p.qsl, n * p.s_qsl, p.qsl64);
+  const int64_t eos = load_index(p.qsl, (n + 1) * p.s_qsl, p.qsl64);
+  const int64_t ring = load_index(p.ring_idx, n * p.s_ri, p.ri64);
+  const int S = static_cast<int>(min(eos - bos, static_cast<int64_t>(kS)));
+  if (slot <= p.null_block_id) {
+    if (!issuer) {
+      for (int j = set; j < heads; j += kSets) {
+#pragma unroll
+        for (int s = 0; s < kS; ++s) {
+          if (s < S) p.o[(bos + s) * p.s_o + (hv0 + j) * kD + lt] = 0;
+        }
+      }
+    }
+    return;
+  }
+  const uint32_t s_a = device::ptx::to_shared(smem + Lay::a);
+  if (issuer && lane == 0) {
+    for (int i = 0; i < first_loads; ++i)
+      load_checkpoint(p, s_bar + i, s_a + i * 2 * kPlane, hv0 + i, slot);
+  }
+  const int8_t flush = p.is_flush[ring * p.s_fl];
+  const int r = min(max(p.write_pos[ring * p.s_wp], 0), kL);
+  const int base = p.cache_base[ring * p.s_cb];
+  if (flush != 0) {
+    if (issuer && lane == 0) {
+      for (int i = 0; i < first_loads; ++i)
+        device::ptx::mbar_wait_parity(s_bar + i, 0);
+    }
+    return;
+  }
+
+  if (issuer) {
+    const int s = lane & 3;
+    const bool live = s < S;
+    const int64_t token = bos + (live ? s : 0);
+    const auto adesc = tcgen05::make_desc_kmajor_sw128(smem + Lay::a);
+    const auto bdesc = tcgen05::make_desc_kmajor_sw128(smem + Lay::b);
+    float kx[2 * kS], sc[2 * kS];
+    GateInputs next = load_gates(p, ring, token, r, base, hv0, true);
+#pragma unroll 1
+    for (int j = 0; j < heads; ++j) {
+      const int hv = hv0 + j;
+      const GateInputs in = next;
+      next = load_gates(p, ring, token, r, base, hv + 1, j + 1 < heads);
+      if (j == 0) {
+        tcgen05::fence_before_thread_sync();
+        device::ptx::bar_sync(1, kAll);
+        tcgen05::fence_after_thread_sync();
+      } else if (j >= kSets) {
+        device::ptx::bar_sync(5 + j % kSets, kPair);
+        tcgen05::fence_after_thread_sync();
+      }
+      uint8_t* const s_tab = smem + (j % kSets) * Lay::tables;
+      float* const s_sc = reinterpret_cast<float*>(s_tab + Lay::sc);
+      float* const s_coef = reinterpret_cast<float*>(s_tab + Lay::coef);
+      float* const s_ex = reinterpret_cast<float*>(s_tab + Lay::ex);
+      const uint32_t t_d = t_base + (j % kSets) * kCols;
+      const float x = bf_lo(in.a) + gate_value(in.bias, p.dtb16);
+      const float sp = x <= 20.f ? logf(1.f + expf(x)) : x;
+      const float gate = live ? -expf(gate_value(in.rate, p.alog16)) * sp : 0.f;
+      const float beta = live ? 1.f / (1.f + expf(-bf_lo(in.b))) : 0.f;
+      const float G0 = __shfl_sync(kFull, gate, 0);
+      const float G1 = G0 + __shfl_sync(kFull, gate, 1);
+      const float G2 = G1 + __shfl_sync(kFull, gate, 2);
+      const float G3 = G2 + __shfl_sync(kFull, gate, 3);
+      float before = in.g;
+#pragma unroll
+      for (int step = 1; step < kL; step *= 2) {
+        const float up = __shfl_up_sync(kFull, before, step);
+        if (lane >= step) before += up;
+      }
+      const float total = __shfl_sync(kFull, before, kL - 1);
+      float arg = total;
+      if (lane < kL) {
+        arg = total - before;
+      } else if (lane < kL + 4) {
+        arg = pick(G0, G1, G2, G3, lane - kL);
+      } else if (lane < kL + 10) {
+        const int pi = (kPairRows >> (2 * (lane - kL - 4))) & 3;
+        const int pj = (kPairCols >> (2 * (lane - kL - 4))) & 3;
+        arg = pick(G0, G1, G2, G3, pi) - pick(G0, G1, G2, G3, pj);
+      }
+      const float e = expf(arg);
+      const float eG = __shfl_sync(kFull, e, kL + s);
+      const float decay = __shfl_sync(kFull, e, kL + 10);
+      float pe[kS];
+#pragma unroll
+      for (int m = 0; m < kS; ++m) {
+        const int hi = max(s, m);
+        const int lo = min(s, m);
+        pe[m] = __shfl_sync(kFull, e, kL + 4 + hi * (hi - 1) / 2 + lo);
+      }
+      if (j == 0) {
+        device::ptx::mbar_wait_parity(s_small, 0);
+        tcgen05::fence_after_thread_sync();
+#pragma unroll
+        for (int block = 3; block > 0; --block) {
+          float t[kCols];
+          if (block == 3 || r > 0) tcgen05::ld_32x32b<kCols>(t_small + (block - 1) * kCols, t);
+          tcgen05::wait_ld();
+#pragma unroll
+          for (int m = 0; m < 2 * kS; ++m) {
+            const float sum = t[m] + t[2 * kS + m];
+            if (block == 3) {
+              kx[m] = sum + __shfl_xor_sync(kFull, sum, 8);
+            } else if (block == 2) {
+              sc[m] = sum;
+            } else {
+              sc[m] = r > 0 ? sc[m] + sum : 0.f;
+            }
+          }
+        }
+      }
+      if (r > 0 && lane < kL) {
+        *reinterpret_cast<float4*>(s_sc + lane * 8) = make_float4(sc[0] * e, sc[1] * e, sc[2] * e, sc[3] * e);
+        *reinterpret_cast<float4*>(s_sc + lane * 8 + 4) = make_float4(sc[4] * e, sc[5] * e, sc[6] * e, sc[7] * e);
+      }
+      if (lane >= kS && lane < 2 * kS) {
+        float af[2 * kS];
+#pragma unroll
+        for (int m = 0; m < kS; ++m) {
+          af[m] = m < s ? beta * pe[m] * kx[kS + m] : 0.f;
+          af[kS + m] = m < s ? 0.f : m == s ? kx[m] : pe[m] * kx[m];
+        }
+        *reinterpret_cast<float4*>(s_coef + s * 8) = make_float4(af[0], af[1], af[2], af[3]);
+        *reinterpret_cast<float4*>(s_coef + s * 8 + 4) = make_float4(af[4], af[5], af[6], af[7]);
+      }
+      if (lane < kS) {
+        s_ex[lane] = eG;
+        s_ex[kS + lane] = beta;
+        s_ex[2 * kS + lane] = decay;
+        s_ex[3 * kS + lane] = gate;
+      }
+      if (lane == 0) {
+        device::ptx::mbar_wait_parity(s_bar + j % kSets, (j / kSets) & 1);
+        issue_product<kD>(t_d, adesc.advance_bytes((j % kSets) * 2 * kPlane), kPlane, bdesc);
+        tcgen05::commit(s_prod + j % kSets);
+      }
+      __syncwarp();
+      device::ptx::bar_arrive(2 + j % kSets, kPair);
+      if (lane == 0 && j + kSets < heads) {
+        device::ptx::mbar_wait_parity(s_prod + j % kSets, (j / kSets) & 1);
+        load_checkpoint(p, s_bar + j % kSets, s_a + (j % kSets) * 2 * kPlane, hv + kSets, slot);
+      }
+    }
+    return;
+  }
+
+  const int c = lt >> 4;
+  const int ws = c & 3;
+  const int chunk = lt & 15;
+  const int row = lt >> 3;
+  const int part = lt & 7;
+  const bool wlive = ws < S;
+  const bool is_k = c >= kS;
+  const int64_t wtoken = bos + (wlive ? ws : 0);
+  uint16_t v_raw[kS] = {}, dh_raw[kEarly] = {}, dl_raw[kEarly] = {};
+  load_head(p, ring, bos, S, r, base, hv0 + set, set < heads, v_raw, dh_raw, dl_raw, lt);
+  if (set == 0) {
+    const uint4 raw = load_u4((is_k ? p.k + wtoken * p.s_k : p.q + wtoken * p.s_q) + h * kD + chunk * 8);
+    uint4 key_hi[2], key_lo[2];
+    {
+      const int64_t off = (static_cast<int64_t>(h) * kL + ((base + row) & (kL - 1))) * kD + part * 16;
+      const uint16_t* hi = p.k_hi + ring * p.s_khi + off;
+      const uint16_t* lo = p.k_lo + ring * p.s_klo + off;
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        key_hi[e] = row < r ? load_u4(hi + 8 * e) : make_uint4(0, 0, 0, 0);
+        key_lo[e] = row < r ? load_u4(lo + 8 * e) : make_uint4(0, 0, 0, 0);
+      }
+    }
+
+    {
+      const float x[8] = {
+          bf_lo(raw.x),
+          bf_hi(raw.x),
+          bf_lo(raw.y),
+          bf_hi(raw.y),
+          bf_lo(raw.z),
+          bf_hi(raw.z),
+          bf_lo(raw.w),
+          bf_hi(raw.w)};
+      float ss = 0.f;
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        ss += x[e] * x[e];
+      ss += __shfl_xor_sync(kFull, ss, 8);
+      ss = sum8(ss);
+      float rn = wlive ? 1.f / sqrtf(ss + 1e-6f) : 0.f;
+      if (!is_k) rn *= p.scale;
+      uint32_t hi[4], lo[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float y0 = x[2 * e] * rn;
+        const float y1 = x[2 * e + 1] * rn;
+        const uint32_t h0 = to_bf(y0);
+        const uint32_t h1 = to_bf(y1);
+        hi[e] = h0 | (h1 << 16);
+        lo[e] = to_bf(y0 - bf_lo(h0)) | (to_bf(y1 - bf_lo(h1)) << 16);
+      }
+      const uint4 hi4 = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+      const uint4 lo4 = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+      uint8_t* const col = smem + Lay::b + (chunk >> 3) * kColPlane;
+      *reinterpret_cast<uint4*>(col + tcgen05::sw128_off(c, chunk & 7)) = hi4;
+      *reinterpret_cast<uint4*>(col + tcgen05::sw128_off(2 * kS + c, chunk & 7)) = lo4;
+      if (is_k && wlive && r + ws < kL) {
+        const int64_t off = (static_cast<int64_t>(h) * kL + ((base + r + ws) & (kL - 1))) * kD + chunk * 8;
+        *reinterpret_cast<uint4*>(p.k_hi + ring * p.s_khi + off) = hi4;
+        *reinterpret_cast<uint4*>(p.k_lo + ring * p.s_klo + off) = lo4;
+      }
+    }
+    if (r > 0) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int c16 = 2 * part + e;
+        uint8_t* const dst = smem + Lay::aux + (c16 >> 3) * kColPlane + tcgen05::sw128_off(row, c16 & 7);
+        *reinterpret_cast<uint4*>(dst) = key_hi[e];
+        *reinterpret_cast<uint4*>(dst + 2 * kColPlane) = key_lo[e];
+      }
+    }
+  }
+  device::ptx::fence_proxy_async_shared();
+  device::ptx::bar_sync(1, kAll);
+  tcgen05::fence_after_thread_sync();
+  const uint32_t t_d = t_base + set * kCols + (static_cast<uint32_t>((warp & 3) * 32) << 16);
+  if (tid == 0) {
+    const auto bdesc = tcgen05::make_desc_kmajor_sw128(smem + Lay::b);
+    issue_product<64>(t_small + 2 * kCols, bdesc, kColPlane, bdesc);
+    if (r > 0) {
+      const auto kdesc = tcgen05::make_desc_kmajor_sw128(smem + Lay::aux);
+      issue_product<64>(t_small, kdesc, kColPlane, bdesc);
+      issue_product<64>(t_small + kCols, kdesc.advance_bytes(2 * kColPlane), kColPlane, bdesc);
+    }
+    tcgen05::commit(s_small);
+  }
+
+#pragma unroll 1
+  for (int j = set; j < heads; j += kSets) {
+    const int hv = hv0 + j;
+    device::ptx::bar_sync(2 + set, kPair);
+    tcgen05::fence_after_thread_sync();
+    const uint8_t* const s_tab = smem + set * Lay::tables;
+    const float* const s_sc = reinterpret_cast<const float*>(s_tab + Lay::sc);
+    const float* const s_coef = reinterpret_cast<const float*>(s_tab + Lay::coef);
+    const float* const s_ex = reinterpret_cast<const float*>(s_tab + Lay::ex);
+    const float4 c0 = *reinterpret_cast<const float4*>(s_coef + 4);
+    const float4 a1 = *reinterpret_cast<const float4*>(s_coef + 8);
+    const float4 c1 = *reinterpret_cast<const float4*>(s_coef + 12);
+    const float4 a2 = *reinterpret_cast<const float4*>(s_coef + 16);
+    const float4 c2 = *reinterpret_cast<const float4*>(s_coef + 20);
+    const float4 a3 = *reinterpret_cast<const float4*>(s_coef + 24);
+    const float4 c3 = *reinterpret_cast<const float4*>(s_coef + 28);
+    const float4 eG4 = *reinterpret_cast<const float4*>(s_ex);
+    const float4 beta4 = *reinterpret_cast<const float4*>(s_ex + kS);
+    const float eG[kS] = {eG4.x, eG4.y, eG4.z, eG4.w};
+    const float beta[kS] = {beta4.x, beta4.y, beta4.z, beta4.w};
+    const float a10 = a1.x, a20 = a2.x, a21 = a2.y, a30 = a3.x, a31 = a3.y, a32 = a3.z;
+    const float f00 = c0.x, f01 = c0.y, f02 = c0.z, f03 = c0.w, f11 = c1.y;
+    const float f12 = c1.z, f13 = c1.w, f22 = c2.z, f23 = c2.w, f33 = c3.w;
+    const float t10 = -a10;
+    const float t21 = -a21;
+    const float t32 = -a32;
+    const float t20 = -a20 - a21 * t10;
+    const float t31 = -a31 - a32 * t21;
+    const float t30 = -a30 - a31 * t10 - a32 * t20;
+
+    device::ptx::mbar_wait_parity(s_prod + set, (j / kSets) & 1);
+    tcgen05::fence_after_thread_sync();
+    float hw[kCols];
+    tcgen05::ld_32x32b<kCols>(t_d, hw);
+    tcgen05::wait_ld();
+    float hq[kS], hk[kS];
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+      hq[s] = hw[s] + hw[2 * kS + s];
+      hk[s] = hw[kS + s] + hw[3 * kS + s];
+    }
+    const int64_t hv_off = static_cast<int64_t>(hv) * kL * kD + lt;
+    uint16_t* const d_hi = p.d_hi + ring * p.s_dhi + hv_off;
+    uint16_t* const d_lo = p.d_lo + ring * p.s_dlo + hv_off;
+    if (r > 0) {
+      const float decay = s_ex[2 * kS];
+#pragma unroll
+      for (int s = 0; s < kS; ++s) {
+        hq[s] *= decay;
+        hk[s] *= decay;
+      }
+#pragma unroll
+      for (int i = 0; i < kL; ++i) {
+        if (i >= r) break;
+        const int phys = (base + i) & (kL - 1);
+        const float d = i < kEarly ? bf_lo(dh_raw[i < kEarly ? i : 0]) + bf_lo(dl_raw[i < kEarly ? i : 0])
+                                   : bf_lo(d_hi[phys * kD]) + bf_lo(d_lo[phys * kD]);
+        const float4 sq = *reinterpret_cast<const float4*>(s_sc + i * 8);
+        const float4 sk = *reinterpret_cast<const float4*>(s_sc + i * 8 + 4);
+        hq[0] = fmaf(d, sq.x, hq[0]);
+        hq[1] = fmaf(d, sq.y, hq[1]);
+        hq[2] = fmaf(d, sq.z, hq[2]);
+        hq[3] = fmaf(d, sq.w, hq[3]);
+        hk[0] = fmaf(d, sk.x, hk[0]);
+        hk[1] = fmaf(d, sk.y, hk[1]);
+        hk[2] = fmaf(d, sk.z, hk[2]);
+        hk[3] = fmaf(d, sk.w, hk[3]);
+      }
+    }
+
+    float R[kS];
+#pragma unroll
+    for (int s = 0; s < kS; ++s)
+      R[s] = beta[s] * (bf_lo(v_raw[s]) - eG[s] * hk[s]);
+    load_head(p, ring, bos, S, r, base, hv + kSets, j + kSets < heads, v_raw, dh_raw, dl_raw, lt);
+    const float D[kS] = {
+        R[0],
+        R[0] * t10 + R[1],
+        R[0] * t20 + R[1] * t21 + R[2],
+        R[0] * t30 + R[1] * t31 + R[2] * t32 + R[3],
+    };
+    const float O[kS] = {
+        eG[0] * hq[0] + D[0] * f00,
+        eG[1] * hq[1] + D[0] * f01 + D[1] * f11,
+        eG[2] * hq[2] + D[0] * f02 + D[1] * f12 + D[2] * f22,
+        eG[3] * hq[3] + D[0] * f03 + D[1] * f13 + D[2] * f23 + D[3] * f33,
+    };
+    uint16_t* const out = p.o + bos * p.s_o + hv * kD + lt;
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+      if (s < S) {
+        out[s * p.s_o] = static_cast<uint16_t>(to_bf(O[s]));
+        if (r + s < kL) {
+          const int phys = (base + r + s) & (kL - 1);
+          const uint32_t dh = to_bf(D[s]);
+          d_hi[phys * kD] = static_cast<uint16_t>(dh);
+          d_lo[phys * kD] = static_cast<uint16_t>(to_bf(D[s] - bf_lo(dh)));
+          if (lt == 0) p.g[ring * p.s_g + hv * kL + phys] = s_ex[3 * kS + s];
+        }
+      }
+    }
+    if (j + kSets < heads) {
+      tcgen05::fence_before_thread_sync();
+      device::ptx::bar_arrive(5 + set, kPair);
+    }
+  }
+}
+
+template <bool kUsePDL, int kSets>
+__global__ void __launch_bounds__(LayoutS<kSets>::threads, 1) verify_kernel_sets(const __grid_constant__ Params p) {
+  using Lay = LayoutS<kSets>;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int tid = threadIdx.x;
+  const bool issuer = tid >= kSets * kWorkers;
+  uint64_t* const s_bar = reinterpret_cast<uint64_t*>(smem + Lay::bar);
+  uint32_t* const s_tmem = reinterpret_cast<uint32_t*>(smem + Lay::tmem);
+  if (issuer) {
+    tcgen05::alloc(s_tmem, Lay::tmem_cols);
+    tcgen05::relinquish_alloc_permit();
+    if (tid == kSets * kWorkers) {
+#pragma unroll
+      for (int i = 0; i < 2 * kSets + 1; ++i)
+        device::ptx::mbar_init(s_bar + i, 1);
+      device::ptx::fence_barrier_init();
+    }
+  }
+  tcgen05::fence_before_thread_sync();
+  __syncthreads();
+  tcgen05::fence_after_thread_sync();
+  device::PDLWaitPrimary<kUsePDL>();
+  sets_body<kSets>(p, smem, *s_tmem, tid, blockIdx.x, blockIdx.y);
+  tcgen05::fence_before_thread_sync();
+  __syncthreads();
+  if (issuer) {
+    tcgen05::fence_after_thread_sync();
+    tcgen05::dealloc(*s_tmem, Lay::tmem_cols);
+  }
+}
+
+template <bool kUsePDL>
+__global__ void __launch_bounds__(kThreads, 4) verify_kernel(const __grid_constant__ Params p) {
+  using Lay = Layout;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int tid = threadIdx.x;
+  const bool issuer = tid >= kWorkers;
+  uint64_t* const s_bar = reinterpret_cast<uint64_t*>(smem + Lay::bar);
+  uint32_t* const s_tmem = reinterpret_cast<uint32_t*>(smem + Lay::tmem);
+  if (issuer) {
+    tcgen05::alloc(s_tmem, kTmemCols);
+    tcgen05::relinquish_alloc_permit();
+    if (tid == kWorkers) {
+#pragma unroll
+      for (int i = 0; i < 3; ++i)
+        device::ptx::mbar_init(s_bar + i, 1);
+      device::ptx::fence_barrier_init();
+    }
+  }
+  tcgen05::fence_before_thread_sync();
+  __syncthreads();
+  tcgen05::fence_after_thread_sync();
+  device::PDLWaitPrimary<kUsePDL>();
+  unit_body(p, smem, *s_tmem, tid, blockIdx.x, blockIdx.y);
+  tcgen05::fence_before_thread_sync();
+  __syncthreads();
+  if (issuer) {
+    tcgen05::fence_after_thread_sync();
+    tcgen05::dealloc(*s_tmem, kTmemCols);
+  }
+}
+
 }  // namespace gdn_replayssm_verify
 
 template <bool kUsePDL>
@@ -622,7 +1034,8 @@ struct GdnReplaySSMVerify {
       const tvm::ffi::TensorView cache_base,
       const tvm::ffi::TensorView is_flush,
       double scale,
-      int64_t null_block_id) {
+      int64_t null_block_id,
+      int64_t kernel) {
     using namespace host;
     using namespace gdn_replayssm_verify;
     auto T_ = SymbolicSize{"tokens"};
@@ -733,10 +1146,21 @@ struct GdnReplaySSMVerify {
         .dtb16 = dt_bias.dtype().bits == 16,
     };
     const DLDevice dev = device.unwrap();
-    constexpr int smem = Layout::bytes;
-    runtime::set_max_dynamic_smem_per_device<verify_kernel<kUsePDL>>(dev, smem);
     const dim3 grid(static_cast<uint32_t>(num_h), static_cast<uint32_t>(rows));
-    LaunchKernel(grid, kThreads, dev, smem).enable_pdl(kUsePDL)(verify_kernel<kUsePDL>, params);
+    const bool sets =
+        kernel == 2 ||
+        (kernel == 0 && num_hv > num_h && num_h * rows <= static_cast<int64_t>(runtime::get_sm_count(dev.device_id)));
+    if (sets) {
+      constexpr auto k = verify_kernel_sets<kUsePDL, 3>;
+      runtime::init_per_device<runtime::details::Tag<k>>(dev, [] {
+        runtime::set_max_dynamic_smem(k, LayoutS<3>::bytes);
+        runtime::set_smem_carveout(k, 100);
+      });
+      LaunchKernel(grid, LayoutS<3>::threads, dev, LayoutS<3>::bytes).enable_pdl(kUsePDL)(k, params);
+    } else {
+      runtime::set_max_dynamic_smem_per_device<verify_kernel<kUsePDL>>(dev, Layout::bytes);
+      LaunchKernel(grid, kThreads, dev, Layout::bytes).enable_pdl(kUsePDL)(verify_kernel<kUsePDL>, params);
+    }
   }
 };
 
