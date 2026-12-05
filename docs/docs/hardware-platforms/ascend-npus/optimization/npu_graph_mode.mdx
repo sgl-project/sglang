@@ -164,7 +164,7 @@ See also [Troubleshooting and FAQ — Graph mode aclnnInplaceFillScalar error](/
 
 ### Serving with graphs enabled (production-like)
 
-Use normal serving settings and collect traces with `bench_serving --profile`:
+Use normal serving settings and collect traces with `python -m sglang.benchmark.serving --profile`:
 
 ```bash Command
 export SGLANG_TORCH_PROFILER_DIR=./sglang_profile
@@ -202,11 +202,11 @@ This reduces decode performance and is intended **only** for profiling sessions.
 To analyze **capture construction** overhead and failures (not steady-state replay):
 
 ```bash Command
-export SGLANG_TORCH_PROFILER_DIR=./graph_capture_profile
+export SGLANG_TORCH_PROFILER_DIR=./sglang_profile
 sglang serve ... --enable-profile-cuda-graph
 ```
 
-Traces are written under `SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/`.
+Traces are written under `SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/` (same path convention as [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling)).
 
 ## Troubleshooting Quick Reference
 
