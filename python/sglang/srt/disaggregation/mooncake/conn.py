@@ -392,6 +392,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _validate_efa_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
+        self.draft_lane = args.draft_lane
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self.transport = MooncakeTransport(engine=self.engine)
@@ -406,6 +407,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Prefill only: decode peers by mooncake session id.
         self._peers: Dict[str, PeerBuffers] = {}
         self.register_buffer_to_engine()
+        if self.draft_lane is not None:
+            self.draft_lane.bind_engine(self)
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.draft_kv_tensors = None
         self._draft_head_packer = None
@@ -546,7 +549,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.kv_args.state_data_lens or [],
             )
         )
-        return [
+        registrations = [
             Registration(
                 key=key,
                 ptr=ptr,
@@ -555,6 +558,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             for key, ptr in keyed_ptrs
         ]
+        registrations.extend(
+            Registration(
+                key=MooncakeBufferKey(BufferKind.DRAFT, index),
+                ptr=ptr,
+                length=length,
+                device=self.kv_args.gpu_id,
+            )
+            for index, (ptr, length) in enumerate(
+                getattr(self.kv_args, "draft_lane_regions", ())
+            )
+        )
+        return registrations
 
     def register_buffer_to_engine(self):
         self.transport.register_all(self._kv_args_registrations())
@@ -3902,6 +3917,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
+                if self.draft_lane is not None and self.draft_lane.handle_control(
+                    waiting_req_bytes
+                ):
+                    continue
                 room = waiting_req_bytes[0].decode("ascii")
                 # Staging: decode reports consumption watermark back to prefill
                 if room == "WATERMARK":
@@ -3976,6 +3995,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             while not self._stopped:
                 msg = recv()
                 if msg is None:
+                    continue
+                if self.draft_lane is not None and self.draft_lane.handle_control(msg):
                     continue
                 if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
                     self._handle_aux_data(msg)
@@ -4246,14 +4267,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.get_session_id().encode("ascii"),
             kv_indices.tobytes() if not is_dummy else b"",
             str(aux_index).encode("ascii") if not is_dummy else b"",
-            pack_int_lists(state_indices, "i")
-            if not is_dummy and state_indices
-            else b"",
+            (
+                pack_int_lists(state_indices, "i")
+                if not is_dummy and state_indices
+                else b""
+            ),
             str(required_dst_info_num).encode("ascii"),
             str(decode_prefix_len or 0).encode("ascii"),
-            np.asarray(device_kv_indices, dtype=np.int32).tobytes()
-            if not is_dummy and device_kv_indices is not None
-            else b"",
+            (
+                np.asarray(device_kv_indices, dtype=np.int32).tobytes()
+                if not is_dummy and device_kv_indices is not None
+                else b""
+            ),
         ]
 
 
