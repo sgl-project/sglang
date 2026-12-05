@@ -33,7 +33,7 @@ from sglang.srt.server_args import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 CHUNK = 64
 
@@ -235,7 +235,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         scheduler.truncation_align_size = None
         scheduler.tree_cache = self._window_tree()
         scheduler.chunked_prefill_size = CHUNK // 2
-        scheduler.disaggregation_mode = None
         with get_context().override_server_args(
             disable_radix_cache=False,
             mamba_radix_cache_strategy="extra_buffer",
