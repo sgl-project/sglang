@@ -101,4 +101,6 @@ def get_mm_processor(
             f"No processor registered for architecture: {hf_config.architectures}.\n"
             f"Registered architectures: {[model_cls.__name__ for model_cls in PROCESSOR_MAPPING.keys()]}"
         )
+    if model_config is not None:
+        kwargs.setdefault("model_dtype", model_config.dtype)
     return processor_cls(hf_config, server_args, processor, transport_mode, **kwargs)
