@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     release_intermediates: bool = False,
+    sr: Optional[dict] = None,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -85,6 +86,9 @@ def chunk_gated_delta_rule_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         **({"inplace_v_new": True} if (release_intermediates and not is_intel) else {}),
+        # Stochastic rounding of the final-state store (kwargs of
+        # chunk_gated_delta_rule_fwd_h; None keeps round-to-nearest).
+        **(sr or {}),
     )
     if release_intermediates:
         del w, u
@@ -135,6 +139,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_indices: Optional[torch.Tensor] = None,
         track_state: Optional[torch.Tensor] = None,
         track_chunk_idx: Optional[torch.Tensor] = None,
+        sr: Optional[dict] = None,
     ):
         q_orig = q
         k_orig = k
@@ -167,6 +172,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             track_state=track_state,
             track_chunk_idx=track_chunk_idx,
             release_intermediates=True,
+            sr=sr,
         )
         return o.to(q.dtype), h
 
@@ -191,6 +197,7 @@ def chunk_gated_delta_rule(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    sr: Optional[dict] = None,
 ):
     r"""
     Args:
@@ -230,6 +237,9 @@ def chunk_gated_delta_rule(
             chunk boundary given by `track_chunk_idx` (a prefix-cache checkpoint). Default: `None`.
         track_chunk_idx (Optional[torch.Tensor]):
             Per-sequence chunk index of that boundary; passed together with `track_state`.
+        sr (Optional[dict]):
+            Stochastic rounding of the final-state store (`sr_key`, `positions`, `layer_id`,
+            `sr_seed`, `sr_rounds`, `hv_offset`; see chunk_gated_delta_rule_fwd_h). Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -348,6 +358,7 @@ def chunk_gated_delta_rule(
         output_indices,
         track_state,
         track_chunk_idx,
+        sr,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")
