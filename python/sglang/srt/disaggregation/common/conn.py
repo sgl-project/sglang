@@ -3999,7 +3999,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._runner = web.AppRunner(self.app, access_log=access_log)
             self._loop.run_until_complete(self._runner.setup())
 
-            site = web.TCPSite(self._runner, host=self.host, port=self.port)
+            # A new decode engine can contact the bootstrap server from every
+            # rank at once. Leave room for that burst and let the OS cap it.
+            site = web.TCPSite(
+                self._runner, host=self.host, port=self.port, backlog=4096
+            )
             self._loop.run_until_complete(site.start())
             logger.info(
                 f"CommonKVBootstrapServer started successfully on {self.host}:{self.port}"
