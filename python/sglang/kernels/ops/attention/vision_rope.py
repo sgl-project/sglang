@@ -199,23 +199,3 @@ def apply_fused_qk_complex_rope_inplace(
         rope_dim=cos_sin_cache.size(-1),
     )
     return q, k
-
-
-def precompile_fused_qk_complex_rope(
-    *,
-    num_heads: int,
-    head_dim: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> bool:
-    """Compile the dynamic-token QKV-view specialization before serving."""
-
-    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
-        return False
-    qkv = torch.empty((1, 3, num_heads, head_dim), dtype=dtype, device=device)
-    q, k, _ = torch.unbind(qkv, dim=1)
-    freqs = torch.ones((1, head_dim // 2), dtype=torch.complex64, device=device)
-    if not can_use_fused_qk_complex_rope(dtype=dtype, device=q.device, freqs_cis=freqs):
-        return False
-    apply_fused_qk_complex_rope(q, k, freqs)
-    return True
