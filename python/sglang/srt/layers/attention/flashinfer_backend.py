@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_schedule,
 )
 
 """
@@ -39,6 +40,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
     get_cp_strategy,
+    is_cp_enabled,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
@@ -58,6 +60,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    cuda_graph_fully_disabled,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -177,6 +180,9 @@ class PrefillMetadata:
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
     ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
+    # The ragged plan bidirectional sliding-window layers run on in this
+    # extend; None keeps them causal.
+    bidirectional_window_wrapper: Optional[BatchPrefillWithRaggedKVCacheWrapper] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -389,6 +395,10 @@ class FlashInferAttnBackend(AttentionBackend):
         # FIXME: remove dllm workarounds from flashinfer
         self.dllm_config = DllmConfig.from_server_args(model_runner.server_args)
         self.is_dllm_model = self.dllm_config is not None
+
+        self.allow_bidirectional_attention_in_extend = (
+            self._bidirectional_extend_allowed()
+        )
 
         self.kv_cache_quant_method = self.token_to_kv_pool.get_kv_cache_quant_method()
         self.prefill_kv_access = self.kv_cache_quant_method.resolve_attention_access(
@@ -615,6 +625,12 @@ class FlashInferAttnBackend(AttentionBackend):
                     use_tensor_cores=self.decode_use_tensor_cores,
                 )
             )
+
+        # FlashInfer windows are left-only, so a bidirectional sliding-window
+        # layer gets a ragged plan masked to the window on both sides. Its
+        # wrapper is created on first use.
+        self.bidirectional_window_size = _bidirectional_window_size(model_runner)
+        self.bidirectional_window_wrapper = None
 
         # Create indices updater
         self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
@@ -1261,6 +1277,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                bidirectional_window_wrapper=self._plan_bidirectional_window(
+                    forward_batch, use_ragged
+                ),
             )
 
     def init_cuda_graph_state(
@@ -1549,6 +1568,78 @@ class FlashInferAttnBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
 
+    @staticmethod
+    def _bidirectional_extend_allowed() -> bool:
+        # Bidirectional extend attention needs the whole prompt in one forward.
+        # Chunked prefill and the CUDA graph modes that split or pad a prefill
+        # break that, as in the Triton backend's gate. So does prefill context
+        # parallelism: a shard reads keys only up to its own end.
+        return (
+            (
+                cuda_graph_fully_disabled()
+                or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            )
+            and get_schedule().chunked_prefill_size == -1
+            and not is_cp_enabled()
+        )
+
+    def _extend_is_causal(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        two_sided_window: bool,
+    ) -> bool:
+        if layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY:
+            return False
+        if layer.attn_type != AttentionType.DECODER_BIDIRECTIONAL:
+            return True
+        mode = forward_batch.forward_mode
+        if mode.is_target_verify() or mode.is_draft_extend_v2():
+            # Speculative tokens attend like decode.
+            return True
+        if _has_sliding_window(layer) and not two_sided_window:
+            # A left-only window would drop the keys after each query.
+            return True
+        # A DLLM extend is one complete, fixed-width canvas, so it stays
+        # bidirectional even when the generic gate is off.
+        return not (
+            self.allow_bidirectional_attention_in_extend
+            or forward_batch.forward_mode.is_dllm_extend()
+        )
+
+    def _plan_bidirectional_window(
+        self, forward_batch: ForwardBatch, use_ragged: bool
+    ) -> Optional[BatchPrefillWithRaggedKVCacheWrapper]:
+        """The ragged plan bidirectional window layers run on in this extend:
+        the full-attention plan when every request fits in the window, else a
+        plan masked to the window on both sides. None keeps them causal."""
+        if (
+            self.bidirectional_window_size is None
+            or self.dispatch_reason != WrapperDispatch.SLIDING_WINDOW
+            or not use_ragged
+        ):
+            return None
+        if not (
+            self.allow_bidirectional_attention_in_extend
+            or forward_batch.forward_mode.is_dllm_extend()
+        ):
+            return None
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        mask = _two_sided_window_mask(
+            extend_lens, self.bidirectional_window_size, forward_batch.seq_lens.device
+        )
+        if mask is None:
+            return self.prefill_wrappers_ragged[1]
+        if self.bidirectional_window_wrapper is None:
+            self.bidirectional_window_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+                self.workspace_buffer, "NHD", backend="fa2"
+            )
+        # Planned with a mask every time: a plan without one keeps the old mask.
+        self.indices_updater_prefill.plan_ragged_with_mask(
+            self.bidirectional_window_wrapper, extend_lens, mask
+        )
+        return self.bidirectional_window_wrapper
+
     @debug_kernel_api
     def forward_extend(
         self,
@@ -1592,6 +1683,14 @@ class FlashInferAttnBackend(AttentionBackend):
 
         wrapper_idx = self._get_wrapper_idx(layer)
         prefill_wrapper_paged = self.forward_metadata.prefill_wrappers[wrapper_idx]
+        bidirectional_window_wrapper = (
+            self.forward_metadata.bidirectional_window_wrapper
+        )
+        causal = self._extend_is_causal(
+            layer,
+            forward_batch,
+            two_sided_window=bidirectional_window_wrapper is not None,
+        )
         # Window-read planning may put the window in a custom mask. Other
         # wrappers leave per-layer windows to forward, even when planned with -1.
         paged_window_left = layer.sliding_window_size
@@ -1648,10 +1747,6 @@ class FlashInferAttnBackend(AttentionBackend):
                     *self._kv_write_scales(layer),
                 )
 
-            causal = (
-                not layer.is_cross_attention
-                and layer.attn_type != AttentionType.ENCODER_ONLY
-            )
             o = prefill_wrapper_paged.forward(
                 q.view(-1, layer.tp_q_head_num, layer.head_dim),
                 kv_cache,
@@ -1674,12 +1769,6 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
                 k = self.kv_layers.read(layer.layer_id).kv()[0]
                 v = self.kv_layers.read(layer.layer_id).kv()[1]
-            causal = True
-            if (
-                layer.is_cross_attention
-                or layer.attn_type == AttentionType.ENCODER_ONLY
-            ):
-                causal = False
             if not self.is_dllm_model and layer.attn_type == AttentionType.ENCODER_ONLY:
                 save_kv_cache = False
 
@@ -1687,6 +1776,17 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
             )
             prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
+            ragged_window_left = layer.sliding_window_size
+            if (
+                not causal
+                and layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL
+                and _has_sliding_window(layer)
+            ):
+                # The two-sided plan holds the window in its mask. The cached
+                # prefix lies left of every query, so the paged pass keeps its
+                # left window.
+                prefill_wrapper_ragged = bidirectional_window_wrapper
+                ragged_window_left = -1
             if self.forward_metadata.extend_no_prefix:
                 # NOTE: FlashInfer currently has limitations with head_dim = 32 or other dimensions
                 # The FlashInfer head_dim limitation itself is tracked here:
@@ -1697,13 +1797,13 @@ class FlashInferAttnBackend(AttentionBackend):
                     v.view(-1, layer.tp_v_head_num, layer.head_dim),
                     causal=causal,
                     sm_scale=layer.scaling,
-                    window_left=layer.sliding_window_size,
+                    window_left=ragged_window_left,
                     logits_soft_cap=logits_soft_cap,
                 )
 
             else:
                 swa_window_left = (
-                    layer.sliding_window_size
+                    ragged_window_left
                     if not (
                         self.forward_metadata.multi_item_params
                         and self.forward_metadata.multi_item_params.is_enabled()
@@ -2353,6 +2453,25 @@ class FlashInferIndicesUpdaterPrefill:
                 plan=plan,
             )
 
+    def plan_ragged_with_mask(
+        self,
+        wrapper: BatchPrefillWithRaggedKVCacheWrapper,
+        extend_lens: List[int],
+        custom_mask: torch.Tensor,
+    ) -> None:
+        """Plan ``wrapper`` over each request's extend tokens with ``custom_mask``."""
+        qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32)
+        qo_indptr[1:] = torch.tensor(extend_lens, dtype=torch.int32).cumsum(0)
+        wrapper.begin_forward(
+            qo_indptr,
+            qo_indptr,
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            q_data_type=self.q_data_type,
+            custom_mask=custom_mask,
+        )
+
     def _build_swa_prefix_custom_mask(
         self,
         prefix_lens: torch.Tensor,
@@ -2670,6 +2789,45 @@ class FlashInferIndicesUpdaterPrefill:
             max_item_len_ptr=max_item_len_ptr,
             **paged_plan_kwargs,
         )
+
+
+def _has_sliding_window(layer) -> bool:
+    window = getattr(layer, "sliding_window_size", None)
+    return window is not None and window > -1
+
+
+def _bidirectional_window_size(model_runner) -> Optional[int]:
+    """The sliding window of the model's bidirectional window layers, if any."""
+    model = getattr(model_runner, "model", None)
+    if model is None:
+        return None
+    windows = {
+        module.sliding_window_size
+        for module in model.modules()
+        if getattr(module, "attn_type", None) == AttentionType.DECODER_BIDIRECTIONAL
+        and _has_sliding_window(module)
+    }
+    if len(windows) > 1:
+        raise ValueError(
+            "bidirectional sliding-window layers share one plan, got windows "
+            f"{sorted(windows)}"
+        )
+    return next(iter(windows), None)
+
+
+def _two_sided_window_mask(
+    extend_lens: List[int], window: int, device
+) -> Optional[torch.Tensor]:
+    """Each request's row-major [query, key] mask over its extend tokens,
+    keeping keys at most ``window`` positions away on either side. None when
+    every request fits in the window."""
+    if max(extend_lens, default=0) <= window + 1:
+        return None
+    blocks = []
+    for n in extend_lens:
+        band = torch.ones(n, n, dtype=torch.bool, device=device)
+        blocks.append(band.triu_(-window).tril_(window).flatten())
+    return torch.cat(blocks)
 
 
 def _build_draft_indptr_host(

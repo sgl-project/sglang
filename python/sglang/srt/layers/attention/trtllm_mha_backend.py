@@ -15,7 +15,7 @@ Sliding window and attention sink features are supported.
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
@@ -171,6 +171,19 @@ def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
     )
 
 
+def _fits_window(
+    *, prefix_lens: Optional[List[int]], extend_lens: List[int], window: int
+) -> bool:
+    """Whether no request, prefix included, has a key more than ``window``
+    positions away from one of its queries."""
+    seq_lens = (
+        extend_lens
+        if prefix_lens is None
+        else [prefix + extend for prefix, extend in zip(prefix_lens, extend_lens)]
+    )
+    return max(seq_lens, default=0) <= window + 1
+
+
 @dataclass
 class TRTLLMMHAMetadata:
     # Sequence lengths for the forward batch
@@ -207,6 +220,9 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_table: torch.Tensor = None
     # Per-forward memoization of pre-expanded [B, 2, M] fmha_v2 block tables
     fmha_v2_block_tables: Optional[dict] = None
+    # Every request, prefix included, fits in the bidirectional window, so
+    # bidirectional window layers attend to all of their keys.
+    bidirectional_window_fits: bool = False
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -1487,6 +1503,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             # Query-side max length, sourced from the host-resident extend lengths
             # (sync-free); for plain prefill these equal the full seq lens.
             metadata.max_seq_len_q = int(max(forward_batch.extend_seq_lens_cpu))
+            if self.bidirectional_window_size is not None:
+                metadata.bidirectional_window_fits = _fits_window(
+                    prefix_lens=forward_batch.extend_prefix_lens_cpu,
+                    extend_lens=forward_batch.extend_seq_lens_cpu,
+                    window=self.bidirectional_window_size,
+                )
             if (
                 forward_batch.forward_mode.is_extend()
                 and forward_batch.spec_info is None
@@ -1887,6 +1909,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _extend_mask(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Tuple[bool, int]:
+        """The causal flag and left window of the layer's prefill kernel."""
+        # The prefill kernels take a left window only, so a bidirectional window
+        # layer runs without one, and only when every key is inside its window.
+        causal = self._extend_is_causal(
+            layer,
+            forward_batch,
+            two_sided_window=self.forward_metadata.bidirectional_window_fits,
+        )
+        if not causal and layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL:
+            return False, -1
+        return causal, layer.sliding_window_size
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1950,6 +1987,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         uses_decode_kernel = (
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        # Verify runs the decode kernels, which take no causal flag.
+        causal, window_left = (
+            (True, layer.sliding_window_size)
+            if uses_decode_kernel
+            else self._extend_mask(layer, forward_batch)
         )
 
         q_scale = 1.0
@@ -2140,12 +2183,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 block_tables=fmha_v2_block_tables,
                 out=None if out is None else out.view_as(q),
                 out_dtype=self.q_data_type,
-                mask_mode=(
-                    "padding"
-                    if layer.attn_type == AttentionType.ENCODER_ONLY
-                    else "causal"
-                ),
-                window_left=layer.sliding_window_size,
+                mask_mode="causal" if causal else "padding",
+                window_left=window_left,
                 sinks=attention_sink,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
                 or 0.0,
@@ -2185,13 +2224,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     batch_size=cu_seqlens_q.shape[0] - 1,
                     cum_seq_lens_q=cu_seqlens_q,
                     cum_seq_lens_kv=cu_seqlens_kv,
-                    window_left=layer.sliding_window_size,
+                    window_left=window_left,
                     sinks=attention_sink,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
                     out=out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
                     kv_cache_sf=kv_cache_block_scales,
-                    causal=layer.attn_type != AttentionType.ENCODER_ONLY,
+                    causal=causal,
                 )
 
             if cp_active:
