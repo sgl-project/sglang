@@ -3805,14 +3805,19 @@ fn internal_swa_pending_protocol_prevents_double_free_and_allows_abandonment() {
 #[test]
 fn internal_swa_write_back_preserves_host_mamba_before_device_cascade() {
     for backup_succeeds in [false, true] {
-        let (mut tc, [a, _, _]) = internal_swa_write_back_fixture(2, 1, true);
+        let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, true);
         tc.evict_device_start(SWA, 1);
         request_internal_swa_backup(&mut tc, a, 1);
         if backup_succeeds {
             commit_internal_swa_backup(&mut tc, a);
         }
         let step = tc.finish_swa_state_eviction(a);
-        assert_eq!(step.tracker, HashMap::from([(SWA, 1), (MAMBA, 1)]));
+        // Without a host copy of a's row, b's two-token window is broken for good.
+        let mamba_evicted = if backup_succeeds { 1 } else { 2 };
+        assert_eq!(
+            step.tracker,
+            HashMap::from([(SWA, 1), (MAMBA, mamba_evicted)])
+        );
         assert!(step.device_frees[&MAMBA][0].equal(&Tensor::from_slice(&[70i64])));
         assert!(!step.device_frees.contains_key(&FULL));
         let node = tc.arena.node(tc.arena.resolve(a).unwrap());
@@ -3821,9 +3826,33 @@ fn internal_swa_write_back_preserves_host_mamba_before_device_cascade() {
             assert!(!node.has_device_value(ct));
             assert_eq!(node.has_host_value(ct), backup_succeeds);
         }
+        let b = tc.arena.resolve(b).unwrap();
+        assert_eq!(tc.arena.has_device_value(b, MAMBA), backup_succeeds);
         tc.evict_device_end(SWA);
         tc.sanity_check(&[], &[]);
     }
+}
+
+#[test]
+fn host_window_eviction_takes_the_states_it_strands() {
+    // A host copy keeps b's window restorable until the host walk drops it.
+    let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, true);
+    tc.evict_device_start(SWA, 1);
+    request_internal_swa_backup(&mut tc, a, 1);
+    commit_internal_swa_backup(&mut tc, a);
+    tc.finish_swa_state_eviction(a);
+    tc.evict_device_end(SWA);
+    let b = tc.arena.resolve(b).unwrap();
+    assert!(tc.arena.has_device_value(b, MAMBA));
+
+    let result = tc.drive_host_eviction(SWA, /* num_tokens = */ 1);
+    let a = tc.arena.resolve(a).unwrap();
+    assert!(!tc.arena.has_host_value(a, SWA));
+    assert!(!tc.arena.has_host_value(a, MAMBA));
+    assert!(!tc.arena.has_device_value(b, MAMBA));
+    // a's host state goes with its host window; b's device state is stranded.
+    assert_eq!(result.tracker.get(&MAMBA), Some(&2));
+    tc.sanity_check(&[], &[]);
 }
 
 #[test]
