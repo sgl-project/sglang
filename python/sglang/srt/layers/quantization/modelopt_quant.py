@@ -6,7 +6,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import regex as re
 import torch
@@ -321,8 +321,8 @@ class ModelOptQuantConfig(QuantizationConfig):
         layer: torch.nn.Module,
         prefix: str,
         *,
-        Linear: type[LinearMethodBase],
-        Moe: type[FusedMoEMethodBase],
+        Linear: Callable[[ModelOptQuantConfig], LinearMethodBase],
+        Moe: Callable[[ModelOptQuantConfig], FusedMoEMethodBase],
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -1123,9 +1123,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo == "MXFP8":
                 return Fp8LinearMethod(self.mxfp8_linear_config)
             if quant_algo == "NVFP4":
-                return ModelOptFp4LinearMethod(self.nvfp4_config)
+                return _sm90_humming_method(
+                    layer, self.nvfp4_config
+                ) or ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
-                return ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
+                return _sm90_humming_method(
+                    layer, self.nvfp4a16_config
+                ) or ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
             return UnquantizedLinearMethod()
 
         # Must stay after the ParallelLMHead branch: ParallelLMHead subclasses
@@ -1155,10 +1159,15 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                         layer, prefix
                     )
                 return Fp8MoEMethod(self.fp8_block_config)
-            if quant_algo == "NVFP4":
-                return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
-            if quant_algo == "W4A16_NVFP4":
-                return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+            if quant_algo in ("NVFP4", "W4A16_NVFP4"):
+                config = (
+                    self.nvfp4a16_config
+                    if quant_algo == "W4A16_NVFP4"
+                    else self.nvfp4_config
+                )
+                return _sm90_humming_method(
+                    layer, config
+                ) or ModelOptNvFp4FusedMoEMethod(config)
             return None
 
         return None
@@ -1777,15 +1786,17 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                 return ModelOptNvFp4FusedMoEMethod(self)
             return None
 
+        linear = (
+            ModelOptNvFp4A16LinearMethod if self.is_w4a16 else ModelOptFp4LinearMethod
+        )
         return self._get_quant_method(
             layer,
             prefix,
-            Linear=(
-                ModelOptNvFp4A16LinearMethod
-                if self.is_w4a16
-                else ModelOptFp4LinearMethod
+            Linear=lambda config: _sm90_humming_method(layer, config) or linear(config),
+            Moe=lambda config: (
+                _sm90_humming_method(layer, config)
+                or ModelOptNvFp4FusedMoEMethod(config)
             ),
-            Moe=ModelOptNvFp4FusedMoEMethod,
         )
 
 
@@ -2424,6 +2435,80 @@ def _compute_gemm1_alphas(
     g1_alphas = (w13_input_scale * gate_scale).to(torch.float32)
     g1_alphas_up = (w13_input_scale * up_scale).to(torch.float32)
     return g1_alphas, g1_alphas_up
+
+
+# MoeRunnerConfig fields this route has not validated on the Humming runner, at
+# the values that mean "nothing to apply". A layer that sets any other value
+# keeps its method.
+_HUMMING_MOE_IGNORED_DEFAULTS = {
+    "apply_router_weight_on_input": False,
+    "no_combine": False,
+    "no_combine_keep_router_weight": False,
+    "gemm1_alpha": None,
+    "gemm1_beta": None,
+    "gemm1_clamp_limit": None,
+    "swiglu_limit": None,
+    "use_tp_all_gather_activation": False,
+    "silu_mul_keep_fp32": False,
+}
+
+
+def _sm90_humming_method(
+    layer: torch.nn.Module, quant_config: ModelOptFp4Config
+) -> Optional[QuantizeMethodBase]:
+    """Humming's W4A16 method for a serialized NVFP4 linear or MoE layer when
+    auto picks its GEMM on SM90 with TP 1, else None. Humming's WGMMA kernels
+    prefill faster than Marlin's mma.sync ones, and both keep activations
+    16-bit. An explicit --fp4-gemm-backend or --moe-runner-backend keeps its
+    runner, as does anything Humming does not implement: AWQ's pre-quant
+    scale, the MoE options in _HUMMING_MOE_IGNORED_DEFAULTS, non-gated or
+    other activations, fused shared experts, paged and KT CPU experts."""
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+    from sglang.srt.layers.quantization.humming import (
+        HummingLayerQuantizationConfig,
+        HummingLinearMethod,
+        HummingMoEMethod,
+    )
+
+    if (
+        not is_cuda()
+        or _worker_device_capability() != (9, 0)
+        # Measured at TP 1 only. Under TP, Humming pads sharded experts and
+        # replicated heads need bitwise-identical output across ranks.
+        or get_parallel().tp_size != 1
+        or quant_config.is_awq
+    ):
+        return None
+    if isinstance(layer, LinearBase):
+        if get_exec().kernel.fp4_gemm_runner_backend != "auto":
+            return None
+        method = HummingLinearMethod
+    elif isinstance(layer, FusedMoE):
+        moe, config = get_exec().moe, layer.moe_runner_config
+        if (
+            not get_moe_runner_backend().is_auto()
+            or not get_moe_a2a_backend().is_none()
+            or not config.is_gated
+            or config.activation not in ("silu", "gelu")
+            or config.num_fused_shared_experts
+            or any(
+                getattr(config, field) != default
+                for field, default in _HUMMING_MOE_IGNORED_DEFAULTS.items()
+            )
+            or moe.enable_paged_experts
+            or moe.kt_weight_path is not None
+        ):
+            return None
+        method = HummingMoEMethod
+    else:
+        return None
+    logger.info_once("ModelOpt NVFP4 on SM90: auto uses humming (W4A16)")
+    return method(
+        HummingLayerQuantizationConfig.for_modelopt_nvfp4_w4a16(
+            has_input_scale=not quant_config.is_w4a16
+        )
+    )
 
 
 def _worker_device_capability() -> Tuple[int, int]:

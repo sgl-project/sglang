@@ -6,6 +6,8 @@
 // layout is exactly: experts sorted ascending, one block per expert,
 // slot i of block b = flat topk index for b's expert, remaining block
 // slots padded with numel (= topk). num_tokens_post_padded = topk * block.
+// With kDropInvalid, a negative id gets an all-padding block on expert 0, so a
+// consumer that cannot skip inactive blocks reads no expert out of range.
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
 #include <sgl_kernel/utils.h>   // For RuntimeCheck
@@ -28,7 +30,7 @@ struct AlignSingleTokenParams {
   uint32_t block_size;
 };
 
-template <bool kUsePDL, bool kWriteInactivePrefixCount = false>
+template <bool kUsePDL, bool kWriteInactivePrefixCount = false, bool kDropInvalid = false>
 __global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_constant__ params) {
   using namespace device;
   const uint32_t lane = threadIdx.x;  // one warp
@@ -50,10 +52,11 @@ __global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_co
   }
 
   if (lane < topk) {
-    params.expert_ids[rank] = my_id;
+    const bool drop = kDropInvalid && my_id < 0;
+    params.expert_ids[rank] = drop ? 0 : my_id;
     // block `rank`: first slot is my flat index (token 0, slot `lane`),
     // rest padded with numel (= topk).
-    params.sorted_ids[rank * bs] = static_cast<int32_t>(lane);
+    params.sorted_ids[rank * bs] = static_cast<int32_t>(drop ? topk : lane);
   }
   // Fill padding cooperatively: positions not equal to a block start.
   for (uint32_t p = lane; p < topk * bs; p += 32) {
@@ -73,9 +76,9 @@ __global__ void align_single_token_kernel(const AlignSingleTokenParams __grid_co
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <bool kUsePDL, bool kWriteInactivePrefixCount = false>
+template <bool kUsePDL, bool kWriteInactivePrefixCount = false, bool kDropInvalid = false>
 struct AlignSingleTokenKernel {
-  static constexpr auto kernel = align_single_token_kernel<kUsePDL, kWriteInactivePrefixCount>;
+  static constexpr auto kernel = align_single_token_kernel<kUsePDL, kWriteInactivePrefixCount, kDropInvalid>;
 
   static void
   run(const tvm::ffi::TensorView topk_ids,
