@@ -617,3 +617,69 @@ test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating
   assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
   assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
 })
+
+test("LingBot-VLA-2.0 builder preserves single-GPU limits, precision/batching flags, quoted paths, and request schemas", async () => {
+  const page = readFileSync(join(docs, "cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0.mdx"), "utf8")
+  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf('<a id="2-start-the-policy-server" />'))
+  assert.ok(page.indexOf('<a id="2-start-the-policy-server" />') < page.indexOf("<Deployment config={config} />"))
+  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+
+  const src = readFileSync(join(docs, "src/snippets/configs/LingBot/lingbot-vla2.jsx"), "utf8")
+  const { config: lb } = await import("data:text/javascript," + encodeURIComponent(src))
+  for (const [key, bounds] of Object.entries(lb.commandBuilder.resource.limits)) {
+    if (bounds.disabledWhen?.(selection(lb))) {
+      assert.equal(bounds.disabledValue, 1, `missing disabledValue on ${key}`)
+    }
+  }
+  assert.ok(resolve(lb, { gpus_per_node: 2 }).builder.errors.length > 0)
+  assert.ok(resolve(lb, { nodes: 2 }).builder.errors.length > 0)
+  assert.ok(resolve(lb, { topology_mode: "manual", tp_size: 2 }).builder.errors.length > 0)
+
+  const rtFp32 = resolve(lb)
+  assert.deepEqual(rtFp32.builder.errors, [])
+  assert.equal(rtFp32.verified, true)
+  assert.equal(rtFp32.builder.verification.serve, "verified")
+  assert.equal(rtFp32.builder.verification.request, "verified")
+  assert.ok(rtFp32.flags.includes("--model-path robbyant/lingbot-vla-v2-6b-robotwin"))
+  assert.ok(rtFp32.flags.includes("--dit-precision fp32"))
+  assert.ok(!rtFp32.flags.some((f) => f.includes("--batching-max-size") || f.includes("--pipeline-config-path")))
+
+  const baseBf16 = resolve(lb, { weights: "base", dit_precision: "bf16" })
+  assert.equal(baseBf16.verified, true)
+  assert.ok(baseBf16.flags.includes("--model-path robbyant/lingbot-vla-v2-6b"))
+  assert.ok(!baseBf16.flags.some((f) => f.includes("--dit-precision")))
+
+  const strictRt = resolve(lb, { weights: "robotwin", dit_precision: "fp32_strict" })
+  assert.equal(strictRt.verified, true)
+  assert.ok(strictRt.flags.includes("--allow-cudnn-tf32 false"))
+  assert.equal(resolve(lb, { weights: "base", dit_precision: "fp32_strict" }).verified, false)
+
+  const multi4 = resolve(lb, { weights: "base", dit_precision: "bf16", batching: "multi4" })
+  assert.equal(multi4.verified, true)
+  assert.ok(multi4.flags.includes("--batching-max-size 4"))
+  assert.ok(multi4.flags.includes("--batching-delay-ms 5"))
+  assert.equal(resolve(lb, { weights: "base", dit_precision: "bf16", batching: "multi4", cuda_graph: "off" }).verified, false)
+
+  const localEager = resolve(lb, { source: "local", cuda_graph: "off" })
+  assert.deepEqual(localEager.builder.errors, [])
+  assert.equal(localEager.verified, false)
+  assert.ok(localEager.flags.includes("--model-path '{{LOCAL_MODEL_PATH}}'"))
+  assert.ok(localEager.flags.includes("--pipeline-config-path '{{EAGER_CONFIG}}'"))
+
+  for (const hw of ["b200", "h100"]) {
+    const other = resolve(lb, { hw })
+    assert.deepEqual(other.builder.errors, [])
+    assert.equal(other.verified, false)
+    assert.equal(other.builder.verification.serve, "unverified")
+    assert.ok(other.builder.warnings.length > 0)
+  }
+
+  assert.match(curl(lb), /\/v1\/actions\/metadata$/)
+  const rtBody = body(lb, { weights: "robotwin", request_type: "generate" })
+  assert.equal(rtBody.input.observation.state.length, 14)
+  assert.deepEqual(Object.keys(rtBody.input.observation.images), ["cam_high", "cam_left_wrist", "cam_right_wrist"])
+  const baseBody = body(lb, { weights: "base", dit_precision: "bf16", request_type: "generate" })
+  assert.equal(baseBody.input.observation.state.length, 55)
+  assert.deepEqual(Object.keys(baseBody.input.observation.images), ["camera_top", "camera_wrist_left", "camera_wrist_right"])
+})
