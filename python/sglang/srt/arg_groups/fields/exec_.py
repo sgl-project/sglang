@@ -425,6 +425,7 @@ class ExecKernel(msgspec.Struct):
                 "flashmla_kv",
                 "flashmla_auto",
                 "flashinfer_sparse_mla",
+                "triton_sparse_mla",
                 "fa3",
                 "tilelang",
                 "triton",
