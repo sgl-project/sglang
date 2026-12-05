@@ -586,7 +586,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         num_v_heads = v.shape[2]
         head_v_dim = v.shape[3]
 
-        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
+        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(
+            q[0], k[0], v[0], qk_planes=kwargs.get("qk_planes", False)
+        )
 
         output = kwargs.get("output")
         output_fi = None

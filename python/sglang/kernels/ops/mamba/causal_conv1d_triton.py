@@ -898,7 +898,7 @@ def causal_conv1d_fn(
         validate_data=validate_data,
         block_table=block_table,
         output_split_size=output_split_size,
-        output_split_tail=output_split_tail,
+        **({"output_split_tail": output_split_tail} if output_split_tail else {}),
         **kwargs,
     )
 

@@ -202,8 +202,10 @@ def gdn_prefill_qkv_prepare_fwd(
     k: torch.Tensor,
     v: torch.Tensor,
     eps: float = 1e-6,
+    qk_planes: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Prepare Q/K/V for FlashInfer, materializing only strided inputs."""
+    """Prepare Q/K/V for FlashInfer, materializing only strided inputs. ``qk_planes``:
+    q and k may be adjacent planes of one buffer (the split conv), normalized in one launch."""
     if q.ndim != 3 or k.shape != q.shape or v.ndim != 3:
         raise ValueError(
             "GDN fused prepare requires equal Q/K [T, Hqk, D] shapes and "
@@ -225,9 +227,9 @@ def gdn_prefill_qkv_prepare_fwd(
     if D > 512:
         raise ValueError(f"GDN fused prepare supports head dim <= 512, got {D}")
     if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
-        # Adjacent q and k planes of the split conv's buffer normalize in one launch.
         if (
-            k.untyped_storage().data_ptr() == q.untyped_storage().data_ptr()
+            qk_planes
+            and k.untyped_storage().data_ptr() == q.untyped_storage().data_ptr()
             and k.storage_offset() == q.storage_offset() + q.numel()
         ):
             qk = q.as_strided((2, *q.shape), (q.numel(), *q.stride()))

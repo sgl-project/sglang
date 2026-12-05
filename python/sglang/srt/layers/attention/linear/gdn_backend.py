@@ -1709,7 +1709,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
 
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if isinstance(mixed_qkv, tuple):
+        qk_planes = isinstance(mixed_qkv, tuple)
+        if qk_planes:
             query, key, value = mixed_qkv
             query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
             key = key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim)
@@ -1852,6 +1853,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_metadata.state_checkpoint_every_n_tokens
                 ),
                 state_checkpoint_indices=forward_metadata.state_checkpoint_indices,
+                qk_planes=qk_planes,
                 a=a,
                 b=b,
                 A_log=layer.A_log,
