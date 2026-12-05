@@ -3103,6 +3103,18 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
+def _fuses_attn_res_all_reduce(config: KimiLinearConfig) -> bool:
+    """Whether the attention-residual bank's FFN read takes o_proj's
+    all-reduce into its fused Lamport kernel."""
+    attn_tp_size = get_parallel().attn_tp_size
+    return (
+        attn_tp_size > 1
+        and attn_tp_size == get_parallel().tp_size
+        and config.hidden_size == 7168
+        and k3_ar_fusion.attn_res_lamport_enabled()
+    )
+
+
 def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
@@ -3355,6 +3367,9 @@ class KimiK3DecoderLayer(nn.Module):
                 fuses_slice_collectives=self._sp_moe
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
+                fuses_all_reduce=not self._sp_moe
+                and not sp_collective
+                and _fuses_attn_res_all_reduce(config),
                 reads_slices=_carries_bank_slices(config),
                 **row,
             ).residual_ops()
