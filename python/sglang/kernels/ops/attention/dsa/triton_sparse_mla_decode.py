@@ -8,7 +8,11 @@ on DSA shapes:
   output:  [1, bs, H, D_V]  bf16
 """
 
+import functools
+
 import torch
+import triton
+from packaging.version import Version
 
 from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _FP8_MAX,
@@ -31,9 +35,29 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _sparse_mla_split_k_kernel,
     _validate_input_dtypes,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 _SplitKWorkspace = list[tuple[torch.Tensor, torch.Tensor]]
 _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
+
+
+@functools.lru_cache(maxsize=1)
+def _fp8_lengths_split_pipe_stages() -> int:
+    """PIPE_STAGES of the split-K tile loop for an FP8 launch with ``lengths``.
+
+    With ``lengths`` and three stages (the kernel default), Triton 3.9.0 places
+    the 64-wide tail MFMA four instructions after the 128-wide score MFMA whose
+    result it accumulates onto. Its LLVM puts no wait states between two
+    different MFMAs that share an accumulator (llvm/llvm-project#218363 does,
+    and is not in 3.9.0), so on gfx950 the tail read the accumulator too early:
+    from three tiles per split up, the partial LSEs were wrong and changed from
+    run to run. Two stages keep the two MFMAs apart. Triton 3.8.0 keeps the
+    default: there it is two stages that are wrong (16 heads, 2 rows).
+    """
+    if not is_gfx95_supported():
+        return 3
+    triton_version = Version(Version(triton.__version__).base_version)
+    return 2 if triton_version >= Version("3.9") else 3
 
 
 def _gfx950_sparse_mla_decode_tile_config(
@@ -278,6 +302,11 @@ def triton_sparse_mla_decode_splitk(
             KV_SPLITS=kv_splits,
             BLOCK_H=BLOCK_H,
             BLOCK_K=BLOCK_K,
+            PIPE_STAGES=(
+                _fp8_lengths_split_pipe_stages()
+                if lengths is not None and use_fp8_dot
+                else 3
+            ),
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
             KV_SCALED=kv_scaled,
