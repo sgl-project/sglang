@@ -483,10 +483,18 @@ class HiCacheFastFile(HiCacheFile):
                     value_bytes,
                     actual_bytes,
                 )
-            return self._publish_page_locked(key, suffixed, tensor_path, buffers)
+            return self._publish_page_locked(
+                key, suffixed, tensor_path, buffers, path_missing=actual_bytes is None
+            )
 
     def _publish_page_locked(
-        self, key: str, suffixed: str, tensor_path: str, buffers: list[memoryview]
+        self,
+        key: str,
+        suffixed: str,
+        tensor_path: str,
+        buffers: list[memoryview],
+        *,
+        path_missing: bool,
     ) -> tuple[bool, int]:
         value_bytes = sum(len(buffer) for buffer in buffers)
         tmp_path = f"{tensor_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
@@ -494,6 +502,8 @@ class HiCacheFastFile(HiCacheFile):
         fd = -1
         try:
             if not self._evictor.reserve(suffixed, value_bytes, key=key):
+                if path_missing and self.metadata_cache is not None:
+                    self.metadata_cache.invalidate(suffixed)
                 return False, 0
             reserved = True
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

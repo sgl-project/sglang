@@ -928,6 +928,47 @@ class TestMetadataCacheIntegration(FastFileTestBase):
                     [] if unlink else [os.path.basename(path)],
                 )
 
+    def test_refused_rewrite_fences_delayed_metadata_for_missing_page(self):
+        for unlink in (False, True):
+            with self.subTest(unlink=unlink):
+                backend = self.make_backend(
+                    max_size=128, enable_metadata_cache=True, metadata_ttl=-1.0
+                )
+                old_page = _t(64, fill=3)
+                self.assertTrue(backend.set("page", old_page))
+                key = backend._get_suffixed_key("page")
+                path = backend._page_path(key)
+                metadata = backend.metadata_cache
+                add = metadata.add
+                reached_add = threading.Event()
+                resume = threading.Event()
+
+                def pause_add(stem, **kwargs):
+                    reached_add.set()
+                    if not resume.wait(timeout=5):
+                        raise TimeoutError("test did not resume the read")
+                    add(stem, **kwargs)
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_add),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    reader = executor.submit(backend.get, "page", _t(64))
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        if unlink:
+                            os.remove(path)
+                        self.assertFalse(backend.set("page", _t(192)))
+                    finally:
+                        resume.set()
+                    torch.testing.assert_close(reader.result(timeout=5), old_page)
+
+                self.assertEqual(
+                    (metadata.contains(key), backend.batch_exists(["page"])),
+                    (not unlink, int(not unlink)),
+                )
+                self.assertEqual(os.path.isfile(path), not unlink)
+
     def test_eviction_discards_only_the_evicted_pages_delayed_metadata(self):
         for lookup_name in ("get", "exists", "batch_exists_v2"):
             for evict_page in (True, False):
