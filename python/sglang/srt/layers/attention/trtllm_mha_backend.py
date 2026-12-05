@@ -296,7 +296,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         config = model_runner.model_config
 
         # MHA-specific dimensions
-        self.max_context_len = model_runner.model_config.context_len
         self.hidden_size = config.hidden_size
 
         # Runtime parameters
@@ -333,7 +332,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if self.prefill_uses_native_fp4 and not skip_prefill:
                 # Includes PP dynamic-chunk growth and piecewise capture bounds.
                 prefill_limit = _native_fp4_prefill_output_capacity(
-                    self.max_context_len,
+                    self.max_kv_len,
                     get_schedule().max_prefill_tokens or 0,
                     max_prefill_buffer_tokens(),
                 )
@@ -376,9 +375,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # CUDA graph state
         self.decode_cuda_graph_metadata = {}
 
-        # True iff the model declares ENCODER_ONLY (bidirectional) layers, which
-        # need the expanded TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*).
-        self.expand_encoder_only_verify = any(
+        # True iff ENCODER_ONLY (bidirectional) layers need the expanded
+        # TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*). GenMHA with
+        # FP8/BF16 output folds the verify window into the GQA group instead.
+        self.expand_encoder_only_verify = (
+            self.is_xqa_impl or self.uses_trtllm_gen_native_fp4
+        ) and any(
             getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
             for module in model_runner.model.modules()
         )
@@ -401,9 +403,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # Static page-table width (upper bound). The CUDA-graph path builds the
         # page table on-device sized to this constant, so it never reads a runtime
         # max. See _fill_page_table_device.
-        self.max_num_pages = (
-            self.max_context_len + self.page_size - 1
-        ) // self.page_size
+        self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
 
         # Forward metadata
         self.forward_metadata: Optional[TRTLLMMHAMetadata] = None
@@ -934,7 +934,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             is_draft_runner=self.is_draft_runner,
             skip_prefill=self.skip_prefill,
             max_bs=max_bs,
-            max_context_len=self.max_context_len,
+            max_kv_len=self.max_kv_len,
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             is_read=False,
@@ -1692,7 +1692,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     workspace_buffer=self.workspace_buffer,
                     block_tables=group_block_tables,
                     seq_lens=group_seq_lens,
-                    max_seq_len=self.max_context_len,
+                    max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=window_left,
@@ -1706,7 +1706,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
-        num_splits = min(self.decode_seq_len_splits, num_requests)
+        # A sliding-window layer reads at most window_left + 1 tokens per request, so
+        # its requests are already balanced and length groups only add launches.
+        num_splits = (
+            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
+        )
         if num_splits == 1:
             return run_group(query, block_tables, seq_lens, out)
 
@@ -2013,26 +2017,52 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             ):
                 # ENCODER_ONLY layers need bidirectional attention over the
                 # verify window; the spec-decode kernel is causal in-window, so
-                # run bs*L single-token rows over the full window instead (the
+                # run single-token rows over the full window instead (the
                 # window's K/V are already in the pool).
                 assert not self.forward_metadata.is_ragged_verify, (
                     "ENCODER_ONLY target_verify does not support ragged verify layouts"
                 )
-                assert self.forward_metadata.encoder_cache_seqlens is not None, (
-                    "ENCODER_ONLY target_verify requires the expanded decode "
-                    "metadata (built only on the draft worker)"
-                )
+                if self.expand_encoder_only_verify:
+                    assert self.forward_metadata.encoder_cache_seqlens is not None, (
+                        "ENCODER_ONLY target_verify requires the expanded decode "
+                        "metadata (built only on the draft worker)"
+                    )
+                    encoder_q = q
+                    encoder_page_table = self.forward_metadata.encoder_page_table
+                    encoder_seq_lens = self.forward_metadata.encoder_cache_seqlens
+                    encoder_sinks = attention_sink
+                else:
+                    # One row per request: the window's tokens join the GQA
+                    # group, so each request's K/V is read once, not per token.
+                    bs = forward_batch.batch_size
+                    window = self.forward_metadata.max_seq_len_q
+                    kv_heads = layer.tp_k_head_num
+                    group = layer.tp_q_head_num // kv_heads
+                    encoder_q = (
+                        q.reshape(bs, window, kv_heads, group, layer.head_dim)
+                        .transpose(1, 2)
+                        .reshape(bs, -1, layer.head_dim)
+                    )
+                    encoder_page_table = page_table
+                    encoder_seq_lens = self.forward_metadata.cache_seqlens_int32
+                    encoder_sinks = (
+                        None
+                        if attention_sink is None
+                        else attention_sink.reshape(kv_heads, 1, group)
+                        .expand(-1, window, -1)
+                        .reshape(-1)
+                    )
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=q,
+                    query=encoder_q,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
-                    block_tables=self.forward_metadata.encoder_page_table,
-                    seq_lens=self.forward_metadata.encoder_cache_seqlens,
-                    max_seq_len=self.max_context_len,
+                    block_tables=encoder_page_table,
+                    seq_lens=encoder_seq_lens,
+                    max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=layer.sliding_window_size,
-                    sinks=attention_sink,
+                    sinks=encoder_sinks,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
                     out=native_out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
@@ -2040,6 +2070,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     q_len_per_req=1,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
+                if not self.expand_encoder_only_verify:
+                    o = (
+                        o.reshape(bs, kv_heads, window, group, layer.head_dim)
+                        .transpose(1, 2)
+                        .reshape(q.shape)
+                    )
             elif self.forward_metadata.is_ragged_verify:
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=q,
@@ -2047,7 +2083,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     workspace_buffer=self.workspace_buffer,
                     block_tables=page_table,
                     seq_lens=self.forward_metadata.cache_seqlens_int32,
-                    max_seq_len=self.max_context_len,
+                    max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=layer.sliding_window_size,
@@ -2095,7 +2131,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 workspace_buffer=self.fmha_v2_workspace_buffer,
                 seq_lens=self.forward_metadata.cache_seqlens_int32,
                 max_q_len=self.forward_metadata.max_seq_len_q,
-                max_kv_len=self.max_context_len,
+                max_kv_len=self.max_kv_len,
                 bmm1_scale=bmm1_scale,
                 bmm2_scale=bmm2_scale,
                 batch_size=forward_batch.batch_size,
@@ -2143,7 +2179,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     block_tables=block_tables,
                     seq_lens=cache_seqlens,
                     max_q_len=max_seqlen_q,
-                    max_kv_len=self.max_context_len,
+                    max_kv_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     batch_size=cu_seqlens_q.shape[0] - 1,
@@ -2226,7 +2262,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
-        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):

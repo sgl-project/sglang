@@ -46,6 +46,12 @@ Full/SWA/Mamba within existing linker layout limits and requires PP=1.
 All attention TP ranks read into private GPU slots; only complete KV confirmed
 successful by every rank joins the radix tree. Failed reads fall back to recomputation.
 
+With pipeline parallelism, use `layer_wise` in PD prefill mode. PP0 checks every
+stage's objects for a batch of arriving requests with one query and forwards the
+restorable prefix with each request, so every stage admits the same prefix. A
+stage whose read fails reports the request through the pipeline, and every stage
+aborts it. An offload is committed only after every stage has stored its part.
+
 Set `prefetch_policy` in the same JSON:
 
 - `best_effort`: use completed KV at admission; otherwise stop waiting and recompute.
@@ -427,7 +433,7 @@ A node that only reads from the pool (a consumer) contributes no segment. Set `g
 ```
 
 * `enable_egm_store_pool`, `MOONCAKE_ENABLE_EGM_STORE_POOL`: Back the segment with EGM host memory. Default `false`. Requires `protocol` set to `"nvlink"` and cannot be combined with `standalone_storage`.
-* `egm_numa_nodes`, `MOONCAKE_EGM_NUMA_NODES`: Host NUMA nodes the segment is allocated on, as `"auto"` or a comma-separated list such as `"0,1"`. When unset, each rank uses the host NUMA node of its own GPU, so the segment stays on that GPU's socket. `"auto"` lets Mooncake split the segment across the nodes of every GPU the process can see.
+* `egm_numa_nodes`, `MOONCAKE_EGM_NUMA_NODES`: Host NUMA nodes the segment is allocated on, as `"auto"` or a comma-separated list such as `"0,1"`. When unset, each rank uses the host NUMA node of its own GPU, so the segment stays on that GPU's socket; if that node cannot be read (no `cuda-python`, or a driver without the attribute), the rank logs a warning and uses `"auto"`. `"auto"` lets Mooncake split the segment across the nodes of every GPU the process can see.
 
 Requirements:
 

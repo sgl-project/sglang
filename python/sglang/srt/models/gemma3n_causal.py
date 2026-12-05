@@ -3,7 +3,7 @@ from typing import Iterable, Optional, Set, Tuple
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import AutoModel, Gemma3nTextConfig, PretrainedConfig, PreTrainedModel
+from transformers import Gemma3nTextConfig, PretrainedConfig, PreTrainedModel
 
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.layernorm import RMSNorm
@@ -295,21 +295,6 @@ class Gemma3nAltUp(nn.Module):
     def scale_corrected_output(self, corrected: torch.Tensor) -> torch.Tensor:
         """Scales the provided 3D tensor."""
         return corrected * self.correct_output_scale.to(corrected.dtype)
-
-    def forward(
-        self, hidden_states: torch.Tensor, activated: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Predicts, correct, and optionally scales the output of a layer using trainable maps.
-
-        hidden_states: [num_altup_inputs, num_tokens, hidden_size]
-        """
-
-        predictions = self.predict(hidden_states)
-        corrected = self.correct(predictions=predictions, activated=activated)
-        output = corrected[self.config.altup_active_idx]
-        if self.config.altup_correct_scale:
-            output = self.scale_corrected_output(output)
-        return corrected, output
 
 
 class Gemma3nAttention(nn.Module):
@@ -619,7 +604,7 @@ class Gemma3nDecoderLayer(nn.Module):
             first_prediction = self.altup.scale_corrected_output(first_prediction)
 
         # per_layer_input_gate
-        first_prediction = first_prediction.to(self.per_layer_input_gate.weight.dtype)
+        first_prediction = first_prediction.to(self.per_layer_input_gate.params_dtype)
         first_prediction, _ = self.per_layer_input_gate(first_prediction)
         first_prediction = F.gelu(first_prediction, approximate="tanh")
         first_prediction = torch.multiply(first_prediction, per_layer_input)
@@ -899,10 +884,6 @@ class Gemma3nForCausalLM(PreTrainedModel):
         ".gate_up_proj",
         ".down_proj",
     ]
-    # Gemma does not apply LoRA to the embedding layer
-    embedding_modules = {}
-    embedding_padding_modules = []
-    supports_lora = True
 
     def __init__(
         self,
@@ -1014,4 +995,3 @@ class Gemma3nForCausalLM(PreTrainedModel):
 
 
 EntryClass = Gemma3nForCausalLM
-AutoModel.register(Gemma3nTextConfig, Gemma3nForCausalLM, exist_ok=True)
