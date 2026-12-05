@@ -451,6 +451,13 @@ class KVCacheConfigurator:
             return self.draft_parallel_layout.attn_tp_size
         return legacy_draft_attn_tp_size(self.spec_algorithm)
 
+    @property
+    def memory_pool_config_cls(self) -> type[MemoryPoolConfig]:
+        """The class ``config_from_budget`` returns."""
+        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+
+        return MemoryPoolConfig
+
     def __post_init__(self) -> None:
         aux = self.spec_aux_config
         if (
