@@ -634,6 +634,7 @@ class TestSizing(CustomTestCase):
         context_length=None,
         refuse=False,
         reserve_slots=0,
+        aiter_reserved_slots=0,
         **schedule,
     ):
         """Two layers built with K = top_k, sized through ``ExpertSlotSizing`` against a static
@@ -647,6 +648,8 @@ class TestSizing(CustomTestCase):
         layers = [layer for _, layer, _ in built]
         row = sizing._bytes_per_slot(built[0][0])
         kvc = self._kvc()
+        # Bytes the KV configurator held back for the aiter decode workspaces.
+        kvc.aiter_workspace_reserved_bytes = aiter_reserved_slots * row
         caps = []
         with (
             self._patched(context_length, **schedule) as overrides,
@@ -682,6 +685,14 @@ class TestSizing(CustomTestCase):
             post_capture_kv_active=False,
             model_config=SimpleNamespace(context_len=4096),
         )
+
+    def test_slots_leave_the_aiter_workspace_reserve_free(self):
+        """The bytes the KV configurator reserved for the aiter decode workspaces are
+        not given to slots: 2 reserved slots' worth leaves 2 of the 4 budgeted."""
+        full, _, _, _ = self._sized(budget_slots=4)
+        ks, _, _, _ = self._sized(budget_slots=4, aiter_reserved_slots=2 * 2)
+        self.assertEqual(full, [K, K])
+        self.assertLess(ks[0], full[0])
 
     def _mamba_slots(self, budget, context_length=None, kv_bytes=1, **schedule):
         """Mamba slots of 1000 B, 2 per request; ``kv_bytes`` per KV token, rounded down to
