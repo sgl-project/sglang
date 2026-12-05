@@ -201,7 +201,10 @@ class TestMxfp8AiterRouteGfx95(CustomTestCase):
     )
     def test_preshuffled_weight_within_one_bf16_ulp_of_the_bf16_route(self):
         # 2049: a prefill row count, which the preshuffled weight also serves
-        with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(True):
+        with (
+            envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(True),
+            envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE_SHAPES.override("all"),
+        ):
             self._check_route(AITER_MS + (2049,), preshuffled=True)
 
     def _check_route(self, ms, preshuffled=False):
