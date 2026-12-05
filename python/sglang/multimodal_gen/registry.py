@@ -44,6 +44,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.sana_robot import (
+    SANA_ROBOT_HF_PATHS,
+    is_sana_robot_release,
+)
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_MODEL_IDS,
     is_sensenova_u1_adapter_only_model,
@@ -210,6 +214,7 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "flux-3-action": "Flux3ActionPipeline",
     "praxis-1-droid": "PraxisPipeline",
     "praxis-1-yam": "PraxisPipeline",
+    "sana-robot-ar": "SanaRobotPipeline",
     "herzogenhorn/f3-image-small": "Flux3ImagePipeline",
     **{pattern: "Flux3ImagePipeline" for pattern in FLUX3_IMAGE_NAME_PATTERNS},
     "hunyuan3d": "Hunyuan3D2Pipeline",
@@ -492,6 +497,8 @@ def _get_config_info(
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_ACTION_HF_PATHS[0]])
     if is_praxis_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[PRAXIS_HF_PATHS[0]])
+    if is_sana_robot_release(model_path):
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[SANA_ROBOT_HF_PATHS[0]])
     if is_flux3_image_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_IMAGE_HF_PATHS[0]])
 
@@ -755,6 +762,8 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "Flux3ActionPipeline"
     if is_praxis_package(model_path):
         return "PraxisPipeline"
+    if is_sana_robot_release(model_path):
+        return "SanaRobotPipeline"
     if is_flux3_image_package(model_path):
         return "Flux3ImagePipeline"
     if is_lingbot_vla2_package(model_path):
