@@ -4915,6 +4915,9 @@ class HybridLinearKVPool(KVCache):
             )
 
     def get_v_head_dim(self):
+        # Read recorded dim directly so FP4 pools do not dequantize the buffer.
+        if isinstance(self.full_kv_pool, (MHAKVView, MiniMaxSparseKVPool)):
+            return self.full_kv_pool.v_head_dim
         # Use start_layer to handle pipeline parallelism where layer 0
         # may not be present in this stage's buffer.
         return self.full_kv_pool.get_value_buffer(self.full_kv_pool.start_layer).shape[
