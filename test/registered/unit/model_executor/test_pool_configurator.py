@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
+    get_memory,
     get_parallel,
     get_schedule,
     get_server_args,
@@ -1019,6 +1020,42 @@ class TestEagleConfigurator(CustomTestCase):
         used = full_tokens * full_pt * 2 + swa_tokens * swa_pt * 3
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
+
+
+class TestDSAIndexerAllocationPolicy(CustomTestCase):
+    @patch(
+        "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+        return_value=576,
+    )
+    def test_npu_pd_hicache_opt_in_returns_saved_bytes_to_token_capacity(self, _):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(
+            self, num_layers=78, use_mla_backend=True, disaggregation_mode="prefill"
+        )
+        _configure_dsa_model(mr)
+        mr.model_config.hf_config.index_topk_freq = 4
+        mr.model_config.hf_config.index_skip_topk_offset = 3
+        capacity = []
+        for enabled, producer_layers in ((False, 78), (True, 21)):
+            with (
+                self.subTest(enabled=enabled),
+                mock_cpu_env(kv_size=2),
+                get_memory().override(enable_hierarchical_cache=True),
+                patch("sglang.srt.mem_cache.kv_cache_configurator._is_npu", True),
+                patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=False,
+                ),
+                envs.SGLANG_NPU_COMPACT_DSA_INDEXER.override(enabled),
+            ):
+                cfg = DefaultPoolConfigurator(mr)
+                self.assertEqual(cfg._cell_size, (576 * 78 + 128 * producer_layers) * 2)
+                sizes = cfg.calculate_pool_sizes(100_000_000, page_size=128)
+                capacity.append(sizes.max_total_num_tokens)
+        self.assertGreater(capacity[1], capacity[0])
 
 
 class TestDflashDraftKvBudget(CustomTestCase):
