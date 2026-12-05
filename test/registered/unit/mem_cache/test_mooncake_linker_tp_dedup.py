@@ -291,7 +291,7 @@ class TestStorageSharing(CustomTestCase):
         )
         self.assertEqual(multiplier, 1)
         self.assertEqual(
-            keys, [f"p0_cp0_pp0_k_{entry.key_tag}", f"p1_cp0_pp0_k_{entry.key_tag}"]
+            keys, [f"p0_cp0_pp0_{entry.key_tag}_k", f"p1_cp0_pp0_{entry.key_tag}_k"]
         )
 
     def test_non_owner_rank_offloads_nothing(self):

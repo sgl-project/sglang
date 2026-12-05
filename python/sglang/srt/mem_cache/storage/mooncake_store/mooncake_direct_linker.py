@@ -252,8 +252,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pp_rank = params.pp_rank
         local_suffixes = {
-            name: self.storage.pool_suffixes.get(name, storage_suffix)
-            for name in self.pools
+            name: f"{self.storage.pool_suffixes.get(name, storage_suffix)}_"
+            f"{pool.key_tag}"
+            for name, pool in self.pools.items()
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
