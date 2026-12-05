@@ -32,6 +32,99 @@ _DEVICE_GROUP = object()
 _CPU_GROUP = object()
 
 
+class TestDPAttnSchedulerMetadata(CustomTestCase):
+    def test_pooled_prefill_sizes_logprob_tokens_and_votes_eager(self):
+        prefill_runner = Mock(spec=dp_attn.PrefillCudaGraphRunner)
+        prefill_runner.enable_lora = False
+        prefill_runner.max_context_size = None
+        prefill_runner.max_seq_len = None
+        prefill_runner._backend_vote_prefill_cuda_graph = None
+        prefill_runner.can_replay_locally.return_value = True
+
+        def run_case(positions_list):
+            reqs = [
+                SimpleNamespace(
+                    rid=f"req-{i}",
+                    seqlen=length,
+                    token_indices_to_pool=positions,
+                )
+                for i, (length, positions) in enumerate(zip((83, 110), positions_list))
+            ]
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_num_tokens=193,
+                extend_lens=[83, 110],
+                extend_logprob_start_lens=[0, 0],
+                prefix_lens=[0, 0],
+                return_logprob=True,
+                is_prefill_only=True,
+                encoder_swa_reset=None,
+                input_embeds=None,
+                replace_embeds=None,
+                multimodal_inputs=None,
+                seq_lens_cpu=torch.tensor([83, 110], dtype=torch.int64),
+                spec_info=None,
+                reqs=reqs,
+                batch_size=lambda: 2,
+            )
+            tbo_preparer = Mock()
+            tbo_preparer.prepare_all_gather.return_value = (
+                False,
+                ForwardMode.EXTEND.value,
+            )
+            tbo_preparer.compute_output.return_value = (None, ForwardMode.EXTEND)
+            with (
+                envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+                patch.object(
+                    dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer
+                ),
+                patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+                patch.object(
+                    dp_attn,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        num_dp_ranks=1,
+                        attn_tp_size=1,
+                        attn_cp_size=1,
+                        tp_group=SimpleNamespace(
+                            device_group=object(), device="cpu", cpu_group=object()
+                        ),
+                    ),
+                ),
+                patch.object(
+                    dp_attn,
+                    "check_cuda_graph_backend",
+                    side_effect=lambda phase, backend: backend == Backend.BREAKABLE,
+                ),
+            ):
+                return dp_attn.prepare_mlp_sync_batch_raw(
+                    batch,
+                    model_runner=SimpleNamespace(
+                        prefill_cuda_graph_runner=prefill_runner,
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                        model_config=object(),
+                        attn_backend=SimpleNamespace(folds_encoder_swa_replay=False),
+                    ),
+                    get_idle_batch=Mock(
+                        side_effect=AssertionError("DP1 must not emit idle batch")
+                    ),
+                    disable_cuda_graph=False,
+                    require_mlp_tp_gather=True,
+                    disable_overlap_schedule=True,
+                    offload_tags=set(),
+                )
+
+        pooled = run_case([[82], [97, 109]])
+        self.assertEqual(pooled.global_num_tokens, [193])
+        self.assertEqual(pooled.global_num_tokens_for_logprob, [3])
+        self.assertFalse(pooled.can_run_dp_prefill_cuda_graph)
+
+        regular = run_case([None, None])
+        self.assertEqual(regular.global_num_tokens, [193])
+        self.assertEqual(regular.global_num_tokens_for_logprob, [193])
+        self.assertTrue(regular.can_run_dp_prefill_cuda_graph)
+
+
 class TestDPBalanceStats(CustomTestCase):
     def _prepare_dp2_batch(
         self,

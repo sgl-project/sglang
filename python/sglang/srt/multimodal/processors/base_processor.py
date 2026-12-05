@@ -47,6 +47,7 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    get_vision_spatial_merge_size,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
@@ -1333,7 +1334,37 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        return resolve_hf_image_token_counts(self._processor, images)
+        if (
+            self._default_image_token_processor is self._processor
+            and not self.image_config
+            and self._spatial_merge_hf_config is self.hf_config
+        ):
+            assert images is not None
+            image_sizes = [
+                (
+                    tuple(image.shape[-2:])
+                    if isinstance(image, torch.Tensor)
+                    else (image.height, image.width)
+                )
+                for image in images
+            ]
+            return [
+                int(count)
+                for count in self._processor._get_num_multimodal_tokens(
+                    image_sizes=image_sizes
+                ).num_image_tokens
+            ]
+        spatial_merge_size = (
+            self._spatial_merge_size
+            if self._spatial_merge_hf_config is self.hf_config
+            else get_vision_spatial_merge_size(self.hf_config)
+        )
+        return resolve_hf_image_token_counts(
+            self._processor,
+            images,
+            self.image_config,
+            spatial_merge_size,
+        )
 
     @staticmethod
     def _expand_input_ids(
@@ -1442,7 +1473,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                     f"expected list[int] input_ids, got {type(base_output.input_ids)}"
                 )
                 try:
-                    counts = self.resolve_image_token_counts(raw_images)
+                    if (
+                        "resolve_image_token_counts" not in self.__dict__
+                        and type(self).resolve_image_token_counts
+                        is _BASE_RESOLVE_IMAGE_TOKEN_COUNTS
+                    ):
+                        spatial_merge_size = (
+                            self._spatial_merge_size
+                            if self._spatial_merge_hf_config is self.hf_config
+                            else get_vision_spatial_merge_size(self.hf_config)
+                        )
+                        counts = resolve_hf_image_token_counts(
+                            processor,
+                            raw_images,
+                            self.image_config,
+                            spatial_merge_size=spatial_merge_size,
+                            processed_inputs=ret,
+                        )
+                    else:
+                        counts = self.resolve_image_token_counts(raw_images)
                     image_placeholder_token_id = mm_tokens.image_token_id
                     if image_placeholder_token_id is None:
                         raise ValueError(
@@ -1623,3 +1672,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             mm_tokens,
             **kwargs,
         )
+
+
+_BASE_RESOLVE_IMAGE_TOKEN_COUNTS = BaseMultimodalProcessor.resolve_image_token_counts

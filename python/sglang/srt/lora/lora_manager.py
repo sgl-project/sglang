@@ -230,6 +230,10 @@ class LoRAManager:
         if (
             not forward_batch.forward_mode.is_extend()
             or forward_batch.forward_mode.is_cuda_graph()
+            or (
+                isinstance(forward_batch, ForwardBatch)
+                and forward_batch.token_indices_to_pool is not None
+            )
         ):
             return False
         if forward_batch.extend_num_tokens is None:

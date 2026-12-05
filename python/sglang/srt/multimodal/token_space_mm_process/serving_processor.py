@@ -13,9 +13,12 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    get_vision_spatial_merge_size,
+    normalize_spatial_merge_size,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
+    validate_image_merge_size,
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
@@ -117,6 +120,12 @@ class TokenSpaceSGLangProcessor:
             allow_private_media_hosts=mm.allow_private_media_hosts,
             allowed_local_media_paths=mm.allowed_local_media_paths,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
+        )
+        validate_image_merge_size(
+            _processor,
+            (mm.mm_process_config or {}).get("image", {}),
+            get_vision_spatial_merge_size(hf_config),
+            require_saved_merge_size=TokenSpaceProcessor.require_saved_image_merge_size,
         )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,
@@ -294,7 +303,16 @@ class TokenSpaceSGLangProcessor:
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
-        return resolve_hf_image_token_counts(self._core._processor, images)
+        strategy = self._core.strategy
+        return resolve_hf_image_token_counts(
+            self._core._processor,
+            images,
+            strategy.image_config,
+            spatial_merge_size=normalize_spatial_merge_size(
+                strategy.mm_token_expansion_params.get("spatial_merge_size")
+            ),
+            require_saved_merge_size=self._core.require_saved_image_merge_size,
+        )
 
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""

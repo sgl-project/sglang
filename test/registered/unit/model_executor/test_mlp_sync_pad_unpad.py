@@ -297,6 +297,48 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         )
         self.assertEqual(logits_output.next_token_logits.shape[0], 1)
 
+    def test_post_forward_preserves_none_next_token_logits(self):
+        for mode, orig_bs, orig_tokens in (
+            (ForwardMode.EXTEND, 1, 5),
+            (ForwardMode.IDLE, 0, 0),
+            (ForwardMode.DECODE, 1, 1),
+        ):
+            with self.subTest(mode=mode):
+                fb = ForwardBatch(
+                    forward_mode=mode,
+                    batch_size=2,
+                    input_ids=torch.arange(max(orig_tokens, 2)),
+                    req_pool_indices=torch.tensor([0, 1]),
+                    seq_lens=torch.tensor([max(orig_tokens, 1), 1]),
+                    out_cache_loc=torch.arange(max(orig_tokens, 2)),
+                    seq_lens_sum=max(orig_tokens, 1) + 1,
+                    positions=torch.arange(max(orig_tokens, 2)),
+                    seq_lens_cpu=torch.tensor([max(orig_tokens, 1), 1]),
+                    lora_ids=[None, None],
+                )
+                fb._original_batch_size = orig_bs
+                fb._original_num_tokens = orig_tokens
+                mm_embeds = torch.randn(8, 4) if mode == ForwardMode.EXTEND else None
+                hidden = torch.randn(8, 4)
+                logits_output = SimpleNamespace(
+                    next_token_logits=None,
+                    hidden_states=hidden,
+                    last_hidden_states=None,
+                    mm_input_embeds=mm_embeds,
+                    input_token_logprobs=torch.zeros(2),
+                )
+                fb.post_forward_mlp_sync_batch(logits_output)
+                self.assertIsNone(logits_output.next_token_logits)
+                self.assertEqual(logits_output.input_token_logprobs.shape[0], 2)
+                expected_rows = orig_tokens if mode == ForwardMode.EXTEND else orig_bs
+                torch.testing.assert_close(
+                    logits_output.hidden_states, hidden[:expected_rows]
+                )
+                if mm_embeds is not None:
+                    torch.testing.assert_close(
+                        logits_output.mm_input_embeds, mm_embeds[:orig_tokens]
+                    )
+
     def test_draft_extend_dummy_request_pads_cpu_and_gpu_lens(self):
         spec_info = MagicMock()
         spec_info.num_tokens_per_req = 4

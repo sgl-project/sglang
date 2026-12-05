@@ -11,6 +11,7 @@ from sglang.srt.multimodal.multimodal_processor_mixin import (
     _tokenizer_of,
 )
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.serving_preprocessing import validate_image_merge_size
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
@@ -28,6 +29,8 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
     """
 
     strategy_class = None
+    require_saved_image_merge_size = False
+    validate_saved_image_merge_size_at_init = False
 
     @classmethod
     @functools.cache
@@ -212,6 +215,16 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             ],
             **item_kwargs,
         }
+        if modality == Modality.IMAGE and self._spatial_merge_size is not None:
+            effective_image_config = (
+                {**options, **preprocess_kwargs} if preprocess_kwargs else options
+            )
+            validate_image_merge_size(
+                processor,
+                effective_image_config,
+                self._spatial_merge_size,
+                require_saved_merge_size=False,
+            )
         # The CUDA memory pool is thread-local, so each worker wraps its own item.
         with self._temporary_fast_processor_cuda_pool(options.get("device")):
             features = self.strategy.process_item(

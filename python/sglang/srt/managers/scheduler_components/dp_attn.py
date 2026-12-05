@@ -681,6 +681,7 @@ def prepare_mlp_sync_batch_raw(
     attn_tp_size = parallel.attn_tp_size
     tp_group = parallel.tp_group
     # Check if other DP workers have running batches
+    is_pooled_prefill = False
     if (
         local_batch is None
         or local_batch.forward_mode.is_prebuilt()
@@ -698,18 +699,28 @@ def prepare_mlp_sync_batch_raw(
             and model_runner.attn_backend.folds_encoder_swa_replay
         ):
             num_tokens += folded_replay_rows(local_batch)
-        num_tokens_for_logprob = sum(
-            # We should have at least 1 token for sample in every case.
-            max(extend_len - logprob_start_len, 1)
-            for logprob_start_len, extend_len in zip(
-                local_batch.extend_logprob_start_lens,
-                local_batch.extend_lens,
+        is_pooled_prefill = bool(
+            local_batch.is_prefill_only
+            and local_batch.reqs
+            and all(r.token_indices_to_pool is not None for r in local_batch.reqs)
+        )
+        if is_pooled_prefill:
+            num_tokens_for_logprob = sum(
+                len(r.token_indices_to_pool) for r in local_batch.reqs
             )
-        )
-        assert (
-            local_batch.return_logprob
-            or num_tokens_for_logprob == local_batch.batch_size()
-        )
+        else:
+            num_tokens_for_logprob = sum(
+                # We should have at least 1 token for sample in every case.
+                max(extend_len - logprob_start_len, 1)
+                for logprob_start_len, extend_len in zip(
+                    local_batch.extend_logprob_start_lens,
+                    local_batch.extend_lens,
+                )
+            )
+            assert (
+                local_batch.return_logprob
+                or num_tokens_for_logprob == local_batch.batch_size()
+            )
 
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
         local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
@@ -728,14 +739,17 @@ def prepare_mlp_sync_batch_raw(
         and local_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         else 0
     )
-    can_run_prefill_cuda_graph = _local_prefill_cuda_graph_vote(
-        local_batch=local_batch,
-        num_tokens=num_tokens,
-        prefill_graph_runner=prefill_graph_runner,
-        coordinated_prefill=coordinated_prefill,
-        breakable_prefill=breakable_prefill,
-        spec_algorithm=model_runner.spec_algorithm,
-        model_config=model_runner.model_config,
+    can_run_prefill_cuda_graph = (
+        not is_pooled_prefill
+        and _local_prefill_cuda_graph_vote(
+            local_batch=local_batch,
+            num_tokens=num_tokens,
+            prefill_graph_runner=prefill_graph_runner,
+            coordinated_prefill=coordinated_prefill,
+            breakable_prefill=breakable_prefill,
+            spec_algorithm=model_runner.spec_algorithm,
+            model_config=model_runner.model_config,
+        )
     )
 
     is_extend_in_batch = local_batch.forward_mode.is_extend() if local_batch else False

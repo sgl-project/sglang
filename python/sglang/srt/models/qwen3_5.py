@@ -2574,7 +2574,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
                     weight_loader(param_lm_head, loaded_weight)
             loaded_params.add(name)
-        if bare_backbone and self.pp_group.is_last_rank:
+        if bare_backbone and self.pp_group.is_last_rank and self.lm_head is not None:
             self._load_decision_readout()
             loaded_params.add("lm_head.weight")
         if isinstance(self.pooler, JointSchemaPooler):
@@ -2603,13 +2603,31 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 "This Qwen3_5Model checkpoint has no LM head and no "
                 "decision_config.json readout to serve in its place"
             )
-        readout = load_file(
+        token_ids = config["token_ids"]
+        vocab_size = self.lm_head.org_vocab_size
+        if any(tid < 0 or tid >= vocab_size for tid in token_ids):
+            raise ValueError(
+                f"decision_config.json token_ids must be in [0, {vocab_size})"
+            )
+        state_dict = load_file(
             cached_file(
                 model.model_path, "readout.safetensors", revision=model.revision
             )
-        )["weight"]
-        head = readout.new_zeros(self.lm_head.org_vocab_size, readout.shape[1])
-        head[config["token_ids"]] = readout
+        )
+        readout = state_dict.get("weight")
+        expected_width = self.lm_head.embedding_dim
+        if (
+            readout is None
+            or readout.ndim != 2
+            or readout.shape != (len(token_ids), expected_width)
+        ):
+            raise ValueError(
+                "readout.safetensors weight shape "
+                f"{None if readout is None else tuple(readout.shape)} does not match "
+                f"expected ({len(token_ids)}, {expected_width})"
+            )
+        head = readout.new_zeros(vocab_size, expected_width)
+        head[token_ids] = readout
         self.lm_head.weight_loader(self.lm_head.weight, head)
 
 

@@ -556,6 +556,13 @@ def get_lm_head_pruned_lens(
     if not lm_head_pruning:
         return None
 
+    if (
+        isinstance(forward_batch, ForwardBatch)
+        and forward_batch.is_prefill_only
+        and forward_batch.token_indices_to_pool is not None
+    ):
+        return [len(indices) for indices in forward_batch.token_indices_to_pool]
+
     if forward_batch.return_logprob:
         pruned_lens = []
         for ext_len, start_len in zip(

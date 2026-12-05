@@ -200,11 +200,36 @@ class TestExternalModelConfig(CustomTestCase):
 
 
 class TestDecisionCheckpointConfig(CustomTestCase):
-    def _checkpoint(self, directory, **decision):
-        Qwen3_5Config(architectures=["Qwen3_5Model"]).save_pretrained(directory)
-        decision = {"format_version": 1, "codes": ["A"], "token_ids": [32], **decision}
+    _JOINT_CONFIG = {
+        "version": 3,
+        "template": "joint-question-inline-readout-v1",
+        "marker": "<|fim_suffix|>",
+        "readout_offset": 0,
+        "max_questions": None,
+        "max_length": None,
+        "usage": "nonpadding_joint_sequence_including_template_and_image_positions",
+    }
+
+    def _checkpoint(
+        self, directory, tie_word_embeddings=False, joint="default", **decision
+    ):
+        Qwen3_5Config(
+            architectures=["Qwen3_5Model"], tie_word_embeddings=tie_word_embeddings
+        ).save_pretrained(directory)
+        decision = {
+            "format_version": 1,
+            "codes": ["A"],
+            "token_ids": [32],
+            "temperature": 1.0,
+            **decision,
+        }
         with open(os.path.join(directory, "decision_config.json"), "w") as f:
             json.dump(decision, f)
+        if joint == "default":
+            joint = self._JOINT_CONFIG if decision["format_version"] == 2 else None
+        if joint is not None:
+            with open(os.path.join(directory, "joint_config.json"), "w") as f:
+                json.dump(joint, f)
 
     def test_attention_mode_reaches_the_text_config(self):
         """A noncausal decision checkpoint must not be served with causal full attention."""
@@ -223,13 +248,122 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 else:
                     self.assertIs(config.hf_text_config.is_causal, False)
 
+    def test_joint_prompt_format_is_loaded(self):
+        """Version 2 reads the version 1 readout at a marker after each question."""
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(
+                checkpoint, format_version=2, attention_mode="noncausal_full_attention"
+            )
+            config = ModelConfig(model_path=checkpoint)
+        self.assertEqual(config.decision_config["format_version"], 2)
+        self.assertIs(config.hf_text_config.is_causal, False)
+
+    def test_tied_backbone_keeps_its_embeddings(self):
+        """Loading the readout into a tied LM head overwrote the embedding table."""
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(checkpoint, tie_word_embeddings=True)
+            config = ModelConfig(model_path=checkpoint)
+        self.assertIs(config.hf_config.tie_word_embeddings, False)
+        self.assertIs(config.hf_text_config.tie_word_embeddings, False)
+
     def test_unsupported_decision_fields_are_refused(self):
-        """An attention mode or pooling the server does not honor must not be served."""
-        for decision in ({"attention_mode": "bidirectional"}, {"pooling": "mean"}):
-            with self.subTest(decision=decision), TemporaryDirectory() as checkpoint:
-                self._checkpoint(checkpoint, **decision)
+        """A format, attention mode, pooling, temperature, or joint protocol the server does not honor must not be served."""
+        v2 = {"format_version": 2, "attention_mode": "noncausal_full_attention"}
+        for decision, joint in (
+            ({"format_version": 3}, "default"),
+            ({"attention_mode": "bidirectional"}, "default"),
+            ({"format_version": 2, "attention_mode": "causal"}, "default"),
+            ({"pooling": "mean"}, "default"),
+            ({"temperature": -1.0}, "default"),
+            ({"temperature": float("nan")}, "default"),
+            ({"temperature": True}, "default"),
+            ({"codes": ["A", "B"], "token_ids": [32, 32]}, "default"),
+            ({"codes": ["A", "B"], "token_ids": [32]}, "default"),
+            (v2, None),
+            (v2, {**self._JOINT_CONFIG, "readout_offset": 1}),
+            (v2, {**self._JOINT_CONFIG, "extra": True}),
+        ):
+            with (
+                self.subTest(decision=decision, joint=joint),
+                TemporaryDirectory() as checkpoint,
+            ):
+                self._checkpoint(checkpoint, joint=joint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
+
+    def test_decision_readout_weight_and_vocab_validation(self):
+        import torch
+        from safetensors.torch import save_file
+
+        from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+        from sglang.srt.runtime_context import get_context
+
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(
+                checkpoint,
+                format_version=2,
+                attention_mode="noncausal_full_attention",
+                codes=["A", "B"],
+                token_ids=[32, 248320],
+            )
+            with self.assertRaisesRegex(ValueError, "token_ids must be in"):
+                ModelConfig(model_path=checkpoint)
+
+        for token_ids, weight_shape, error_re in (
+            ([10, 11], (1, 16), "weight shape"),
+            ([10, 64], (2, 16), "token_ids must be in"),
+            ([10, 11], (2, 16), None),
+        ):
+            with (
+                self.subTest(token_ids=token_ids, weight_shape=weight_shape),
+                TemporaryDirectory() as checkpoint,
+            ):
+                self._checkpoint(
+                    checkpoint,
+                    format_version=2,
+                    attention_mode="noncausal_full_attention",
+                    codes=["A", "B"],
+                    token_ids=token_ids,
+                )
+                save_file(
+                    {"weight": torch.ones(*weight_shape)},
+                    os.path.join(checkpoint, "readout.safetensors"),
+                )
+                override = get_context().override_server_args(
+                    model_path=checkpoint, revision=None
+                )
+                override.install()
+                self.addCleanup(override.restore)
+                model = object.__new__(Qwen3_5ForConditionalGeneration)
+                loaded = {}
+
+                def fake_loader(param, tensor):
+                    loaded["head"] = tensor
+
+                model.lm_head = SimpleNamespace(
+                    org_vocab_size=64,
+                    embedding_dim=16,
+                    weight=torch.zeros(64, 16),
+                    weight_loader=fake_loader,
+                )
+                if error_re is not None:
+                    with self.assertRaisesRegex(ValueError, error_re):
+                        model._load_decision_readout()
+                else:
+                    model._load_decision_readout()
+                    self.assertEqual(tuple(loaded["head"].shape), (64, 16))
+                    encoder_only = object.__new__(Qwen3_5ForConditionalGeneration)
+                    encoder_only.config = SimpleNamespace(tie_word_embeddings=False)
+                    encoder_only.pp_group = SimpleNamespace(is_last_rank=True)
+                    encoder_only.lm_head = None
+                    encoder_only.pooler = None
+                    encoder_only.named_parameters = lambda remove_duplicate=False: []
+                    self.assertEqual(
+                        encoder_only.load_weights(
+                            [("language_model.embed_tokens.weight", torch.zeros(2, 2))]
+                        ),
+                        set(),
+                    )
 
 
 class TestDefaultContextLength(CustomTestCase):
