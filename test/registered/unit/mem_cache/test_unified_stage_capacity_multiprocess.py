@@ -293,6 +293,7 @@ def _loop_worker(rank, path, level, drift_round):
 
     class Stage(SchedulerPPMixin):
         ingest_requests = Scheduler.ingest_requests
+        enable_cancel_retirement_receipts = False
 
         def __init__(self):
             self.token_to_kv_pool_allocator = allocator
