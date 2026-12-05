@@ -1,0 +1,168 @@
+"""Build JIT kernel modules in a side thread while the model weights load.
+
+With a cold JIT cache, each `load_jit` module compiles at its first call. Most
+first calls come after the weight load (CUDA graph setup, graph capture, KV
+cache build), so the compiles add to the startup critical path. Most module
+keys depend only on the server args, the model config and the GPU, which are
+all known before the weight load. A provider returns the builders for those
+keys, and `JitPrewarm` runs them in a side thread during the weight load. The
+first call then gets the module from the JIT cache. With a warm cache, each
+builder is a cache hit.
+
+To add a kernel family, write a provider next to the code that loads the
+module and add its `module:function` path to `PROVIDERS`. A provider takes a
+`JitPrewarmInputs` and returns builders: the `cache_once` module factory with
+its arguments bound, as for `parallel_compile`. It must return the keys that
+the runtime loads; test it against the runtime selection. A provider that
+cannot derive its keys returns none, and its kernels compile on first use, as
+without the prewarm.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import logging
+import threading
+import time
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+
+import torch
+
+from sglang.kernels.jit.utils import parallel_compile
+from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+
+logger = logging.getLogger(__name__)
+
+PROVIDERS = (
+    "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
+    "sglang.srt.layers.attention.dsa.dsa_topk_backend:dsa_topk_jit_prewarm_builders",
+    "sglang.srt.layers.activation:activation_jit_prewarm_builders",
+    "sglang.srt.speculative.eagle_utils:eagle_tree_jit_prewarm_builders",
+)
+
+Builder = Callable[[], object]
+
+
+@dataclasses.dataclass(frozen=True)
+class JitPrewarmInputs:
+    """What a provider can use to derive its keys, before the weight load."""
+
+    model_config: ModelConfig
+
+
+class JitPrewarm:
+    """The side thread that builds the provider keys. `wait` joins it."""
+
+    def __init__(self, thread: Optional[threading.Thread] = None):
+        self._thread = thread
+
+    @classmethod
+    def start(
+        cls,
+        inputs: JitPrewarmInputs,
+        *,
+        gpu_id: Optional[int],
+        tp_rank: int = 0,
+        providers: Sequence[str] = PROVIDERS,
+    ) -> JitPrewarm:
+        if (
+            not envs.SGLANG_JIT_PREWARM.get()
+            or not torch.cuda.is_available()
+            or torch.version.hip
+        ):
+            return cls()
+        builders = collect_builders(inputs, providers)
+        if not builders:
+            return cls()
+        # The ranks start on different keys; the JIT build lock gives each key
+        # to one rank, and the others get it from the cache.
+        offset = tp_rank % len(builders)
+        builders = builders[offset:] + builders[:offset]
+        thread = threading.Thread(
+            target=_build_all,
+            args=(builders, gpu_id),
+            name="jit-prewarm",
+            daemon=True,
+        )
+        thread.start()
+        return cls(thread)
+
+    def wait(self) -> None:
+        """Join the thread. Call before the first kernel load that can race it."""
+        thread, self._thread = self._thread, None
+        if thread is None:
+            return
+        tic = time.perf_counter()
+        thread.join()
+        logger.info("JIT prewarm wait: %.2f s.", time.perf_counter() - tic)
+
+
+def collect_builders(
+    inputs: JitPrewarmInputs, providers: Sequence[str] = PROVIDERS
+) -> List[Builder]:
+    """The builders of all providers. A provider that fails gives none."""
+    builders: List[Builder] = []
+    for path in providers:
+        module_name, _, attr = path.partition(":")
+        try:
+            provider = getattr(importlib.import_module(module_name), attr)
+            builders += list(provider(inputs))
+        except Exception:
+            logger.warning(
+                "JIT prewarm provider %s failed; its kernels build on first use.",
+                path,
+                exc_info=True,
+            )
+    return builders
+
+
+def _build_all(builders: List[Builder], gpu_id: Optional[int]) -> None:
+    tic = time.perf_counter()
+    if gpu_id is not None:
+        # The CUDA current device is per thread.
+        torch.cuda.set_device(gpu_id)
+    failed = [
+        name
+        for name in parallel_compile(
+            (_guarded(b) for b in builders),
+            max_workers=envs.SGLANG_JIT_PREWARM_MAX_WORKERS.get(),
+        )
+        if name is not None
+    ]
+    logger.info(
+        "JIT prewarm built %d modules in %.2f s (%d failed).",
+        len(builders),
+        time.perf_counter() - tic,
+        len(failed),
+    )
+
+
+def _guarded(builder: Builder) -> Callable[[], Optional[str]]:
+    """Run `builder`; return None, or its name if it failed."""
+
+    def run() -> Optional[str]:
+        try:
+            builder()
+            return None
+        except Exception:
+            name = _builder_name(builder)
+            logger.warning(
+                "JIT prewarm of %s failed; it builds on first use.",
+                name,
+                exc_info=True,
+            )
+            return name
+
+    return run
+
+
+def _builder_name(builder: Builder) -> str:
+    func = getattr(builder, "func", builder)
+    args = getattr(builder, "args", ())
+    keywords = getattr(builder, "keywords", {})
+    params = [repr(a) for a in args] + [f"{k}={v!r}" for k, v in keywords.items()]
+    return f"{getattr(func, '__name__', repr(func))}({', '.join(params)})"
