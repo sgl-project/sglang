@@ -78,7 +78,6 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
     conv_block_table: torch.Tensor  # [max_conv_blocks, 2] (seq, block)
     track_mode: torch.Tensor  # [max_seqs]
     track_h_row: torch.Tensor  # [max_seqs] row of the per-chunk states h
-    track_chunk_idx: torch.Tensor  # [max_seqs] the row's own chunk, -1 if none
     track_conv_start: torch.Tensor  # [max_seqs]
     num_logical_tokens: torch.Tensor  # [1]
     host: np.ndarray  # int32 staging for `packed`
@@ -88,13 +87,15 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
     has_initial_state: torch.Tensor  # [max_seqs] bool
     track_dst: torch.Tensor  # [max_seqs] int64
 
-    @classmethod
+    track_chunk_idx: torch.Tensor | None = None
+
+    @staticmethod
     def allocate(
-        cls,
         *,
         num_tokens: int,
         max_seqs_cap: int,
         track: bool,
+        fp32_snapshots: bool = False,
         cache_index_dtype: torch.dtype,
         device: torch.device,
     ) -> GDNPrefillGraphMetadata:
@@ -108,13 +109,17 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             2 * max_conv_blocks,  # conv_block_table
             max_seqs,  # track_mode
             max_seqs,  # track_h_row
-            max_seqs,  # track_chunk_idx
             max_seqs,  # track_conv_start
             1,  # num_logical_tokens
         ]
+        snapshot = track and fp32_snapshots
+        metadata_cls = GDNPrefillGraphMetadata
+        if snapshot:
+            sizes.append(max_seqs)  # track_chunk_idx
+            metadata_cls = GDNFP32PrefillGraphMetadata
         packed = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
         views = torch.split(packed, sizes)
-        return cls(
+        return metadata_cls(
             num_tokens=num_tokens,
             max_seqs=max_seqs,
             max_chunks=max_chunks,
@@ -127,9 +132,9 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             conv_block_table=views[3].view(max_conv_blocks, 2),
             track_mode=views[4],
             track_h_row=views[5],
-            track_chunk_idx=views[6],
-            track_conv_start=views[7],
-            num_logical_tokens=views[8],
+            track_conv_start=views[6],
+            num_logical_tokens=views[7],
+            track_chunk_idx=views[8] if snapshot else None,
             host=np.zeros(sum(sizes), dtype=np.int32),
             cache_indices=torch.full(
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
@@ -159,9 +164,10 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             f"batch of {bs} sequences / {sum(extend_seq_lens)} tokens exceeds the "
             f"captured bounds ({self.max_seqs} / {self.num_tokens})"
         )
-        self._write_host_tables(
+        written = self._write_host_tables(
             lens=np.asarray(extend_seq_lens, dtype=np.int64), track_rows=track_rows
         )
+        assert written == self.host.size
         # A pinned block from the caching host allocator keeps the copy
         # asynchronous and is not reused before the copy completes.
         self.packed.copy_(torch.from_numpy(self.host).pin_memory(), non_blocking=True)
@@ -174,8 +180,8 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
 
     def _write_host_tables(
         self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
-    ) -> None:
-        """Write every host-built table into ``self.host`` in ``packed`` order."""
+    ) -> int:
+        """Write the host tables in packed order and return the next offset."""
         bs = lens.shape[0]
         total = int(lens.sum())
 
@@ -207,13 +213,11 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
 
         track_mode = np.zeros(self.max_seqs, dtype=np.int64)
         track_h_row = np.zeros(self.max_seqs, dtype=np.int64)
-        track_chunk_idx = np.full(self.max_seqs, -1, dtype=np.int64)
         track_conv_start = np.zeros(self.max_seqs, dtype=np.int64)
         if track_rows is not None:
             # Same source rows as the eager plan: h_offsets[row] + chunk.
             for row, chunk in track_rows.chunk_rows:
                 track_h_row[row] = offsets[row] + chunk
-                track_chunk_idx[row] = chunk
                 track_mode[row] = TRACK_CHUNK_STATE
             for row in track_rows.final_rows:
                 track_mode[row] = TRACK_FINAL_STATE
@@ -221,10 +225,8 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
                 track_conv_start[row] = cu[row] + aligned_len - track_rows.conv_len
         o = self._write(o=o, values=track_mode)
         o = self._write(o=o, values=track_h_row)
-        o = self._write(o=o, values=track_chunk_idx)
         o = self._write(o=o, values=track_conv_start)
-        o = self._write(o=o, values=np.array([total]))
-        assert o == self.host.shape[0]
+        return self._write(o=o, values=np.array([total]))
 
     def _write(self, *, o: int, values: np.ndarray) -> int:
         self.host[o : o + values.shape[0]] = values
@@ -243,3 +245,16 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         table[n:, 0] = pad[0]
         table[n:, 1] = pad[1]
         return o + 2 * rows
+
+
+class GDNFP32PrefillGraphMetadata(GDNPrefillGraphMetadata):
+    def _write_host_tables(
+        self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
+    ) -> int:
+        o = super()._write_host_tables(lens=lens, track_rows=track_rows)
+        track_chunk_idx = self.host[o:]
+        track_chunk_idx.fill(-1)
+        if track_rows is not None:
+            for row, chunk in track_rows.chunk_rows:
+                track_chunk_idx[row] = chunk
+        return o + self.max_seqs

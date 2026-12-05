@@ -67,7 +67,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.device import is_gfx95_supported, is_pin_memory_available
-from sglang.srt.utils.log_utils import rank0_log
+from sglang.srt.utils.log_utils import print_warning_once, rank0_log
+
+_FLYDSL_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.DLLM_EXTEND)
 
 _is_hip = is_hip()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
@@ -328,11 +330,49 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
         )
 
 
-def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
-    """Take prefix-cache checkpoints from the kernel's fp32 snapshot. It costs an fp32
-    buffer per tracked request in every GDN layer, so only batch-invariant mode uses it:
-    checkpoints rounded to bf16 change the results after a prefix-cache hit."""
-    return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
+def _copy_graph_chunk_states(meta, ssm_states, h, snapshot):
+    gdn_track_ssm_state(
+        ssm_pool=ssm_states,
+        h=h,
+        track_h_row=meta.track_h_row,
+        track_mode=meta.track_mode,
+        track_dst=meta.track_dst,
+        cache_indices=meta.cache_indices,
+    )
+
+
+def _copy_graph_fp32_snapshots(meta, ssm_states, h, snapshot):
+    kda_track_ssm_state(
+        ssm_pool=ssm_states,
+        h_track=snapshot,
+        track_mode=meta.track_mode,
+        track_dst=meta.track_dst,
+        cache_indices=meta.cache_indices,
+    )
+
+
+def use_track_state_snapshot(
+    kernel: LinearAttnKernelBase,
+    state_dtype: torch.dtype,
+    activation_dtype: torch.dtype,
+) -> bool:
+    """Preserve FP32 boundaries for batch invariance or explicit mixed-precision tracking."""
+    requested = get_exec().mamba.enable_gdn_fp32_snapshots
+    enabled = kernel.supports_track_state_snapshot and (
+        is_batch_invariant_mode_enabled()
+        or (
+            state_dtype == torch.float32
+            and activation_dtype in (torch.float16, torch.bfloat16)
+            and requested
+        )
+    )
+    if requested and not enabled:
+        print_warning_once(
+            f"--enable-gdn-fp32-snapshots has no effect with {type(kernel).__name__} "
+            f"(snapshot support={kernel.supports_track_state_snapshot}, "
+            f"state dtype={state_dtype}, activation dtype={activation_dtype})."
+        )
+    return enabled
 
 
 class GDNKernelDispatcher:
@@ -646,6 +686,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
+    _build_flydsl_prefill_metadata = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -688,6 +729,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        self.configure_fp32_snapshots(
+            self.state_pool.mamba_cache.temporal.dtype, model_runner.dtype
+        )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -723,6 +767,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 f"kernel, but the dispatcher selected {type(kernel).__name__}."
             )
         self._lossless_kernel_checked = True
+
+    def configure_fp32_snapshots(
+        self, state_dtype: torch.dtype, activation_dtype: torch.dtype
+    ) -> None:
+        kernel = self.kernel_dispatcher.extend_kernel
+        self.use_fp32_snapshots = use_track_state_snapshot(
+            kernel, state_dtype, activation_dtype
+        )
+        self._copy_graph_ssm_state = (
+            _copy_graph_fp32_snapshots
+            if self.use_fp32_snapshots
+            else _copy_graph_chunk_states
+        )
+        if isinstance(kernel, TritonGDNKernel):
+            kernel.configure_chunk_state(self.use_fp32_snapshots)
+
+        if isinstance(kernel, FlyDSLGDNKernel):
+            self._build_flydsl_prefill_metadata = (
+                self._build_flydsl_metadata_unless_snapshot_needed
+                if self.use_fp32_snapshots
+                else kernel.build_prefill_metadata
+            )
+
+    def _build_flydsl_metadata_unless_snapshot_needed(
+        self, seq_lens_cpu, *, cu_seqlens
+    ):
+        metadata = self.forward_metadata
+        if metadata.has_mamba_track_mask and metadata.track_ssm_h_src.numel() > 0:
+            # FlyDSL does not export chunk-boundary snapshots. Use its Triton fallback.
+            return None
+        return self.kernel_dispatcher.extend_kernel.build_prefill_metadata(
+            seq_lens_cpu, cu_seqlens=cu_seqlens
+        )
 
     def prewarm_flashinfer_extend(self, model: torch.nn.Module) -> None:
         """Compile every FlashInfer prefill variant serving can reach, for the
@@ -820,6 +897,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # Any replay of this bucket may carry prefix-cache snapshots (the
             # extra buffer is only on with the radix cache).
             track=get_exec().mamba.enable_mamba_extra_buffer,
+            fp32_snapshots=self.use_fp32_snapshots,
             cache_index_dtype=cache_indices.dtype,
             device=self.device,
         )
@@ -927,16 +1005,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
-        extend_kernel = self.kernel_dispatcher.extend_kernel
         if (
-            isinstance(extend_kernel, FlyDSLGDNKernel)
-            and forward_batch.forward_mode.is_extend()
-            and not forward_batch.forward_mode.is_target_verify()
-            and not forward_batch.forward_mode.is_mixed()
+            self._build_flydsl_prefill_metadata is not None
+            and forward_batch.logical_forward_mode in _FLYDSL_PREFILL_MODES
             and not forward_batch.eager_mixed_as_extend
             and forward_batch.extend_seq_lens_cpu is not None
         ):
-            self.kernel_prefill_metadata = extend_kernel.build_prefill_metadata(
+            self.kernel_prefill_metadata = self._build_flydsl_prefill_metadata(
                 forward_batch.extend_seq_lens_cpu,
                 cu_seqlens=self.forward_metadata.query_start_loc,
             )
@@ -1428,17 +1503,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
-        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
-        # row's FP32 chunk-boundary state, not the per-chunk states h.
-        h_track = None
-        if meta.track and use_track_state_snapshot(
-            self.kernel_dispatcher.extend_kernel
-        ):
-            h_track = torch.empty(
+        # note (wirybeaver): snapshots must bypass activation-dtype chunk states.
+        snapshot = (
+            torch.empty(
                 (meta.max_seqs, *ssm_states.shape[1:]),
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
+            if meta.track_chunk_idx is not None
+            else None
+        )
         core_attn_out, _, h = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1450,26 +1524,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
-            track_state=h_track,
-            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+            track_state=snapshot,
+            track_chunk_idx=meta.track_chunk_idx,
         )
-        if h_track is not None:
-            kda_track_ssm_state(
-                ssm_pool=ssm_states,
-                h_track=h_track,
-                track_mode=meta.track_mode,
-                track_dst=meta.track_dst,
-                cache_indices=meta.cache_indices,
-            )
-        elif meta.track:
-            gdn_track_ssm_state(
-                ssm_pool=ssm_states,
-                h=h,
-                track_mode=meta.track_mode,
-                track_h_row=meta.track_h_row,
-                track_dst=meta.track_dst,
-                cache_indices=meta.cache_indices,
-            )
+        if meta.track:
+            self._copy_graph_ssm_state(meta, ssm_states, h, snapshot)
         return core_attn_out
 
     def forward_extend(
@@ -1713,14 +1772,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else:
                 g, beta = self._prefill_gates(layer, a, b)
             h_track_buf = None
-            if (
+            needs_track_state = (
                 forward_metadata.has_mamba_track_mask
                 and forward_metadata.track_ssm_h_src.numel() > 0
-                and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
-            ):
+            )
+            if needs_track_state and self.use_fp32_snapshots:
                 # Snapshot-capable kernels can supply just the selected FP32
                 # checkpoint instead of materializing all per-chunk states.
-                assert forward_metadata.track_chunk_idx is not None
                 h_track_buf = torch.empty(
                     (len(cache_indices), *ssm_states.shape[1:]),
                     dtype=torch.float32,
@@ -1751,10 +1809,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
                 track_state=h_track_buf,
-                needs_track_state=(
-                    forward_metadata.has_mamba_track_mask
-                    and forward_metadata.track_ssm_h_src.numel() > 0
-                ),
+                needs_track_state=needs_track_state,
                 track_chunk_idx=(
                     forward_metadata.track_chunk_idx
                     if h_track_buf is not None
