@@ -554,10 +554,14 @@ class Runtime:
     def encode(
         self,
         prompt: Union[str, List[str], List[Dict], List[List[Dict]]],
+        **kwargs,
     ):
-        json_data = {"text": prompt}
+        json_data = {**kwargs, "text": prompt}
         response = requests.post(self.url + "/encode", json=json_data)
         return json.dumps(response.json())
+
+    def flush_cache(self):
+        return self.endpoint.flush_cache()
 
     async def get_server_info(self):
         async with aiohttp.ClientSession() as session:
