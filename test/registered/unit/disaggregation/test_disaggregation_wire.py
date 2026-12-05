@@ -1559,29 +1559,34 @@ class TestQwen4StateWire(unittest.TestCase):
         self.assertEqual(len(manager.sent), 1)
         self.assertEqual(manager.sent[0]["item_lens"], [16])
 
-    def test_draft_ring_sent_once_under_mixed_tp_on_non_mla(self):
+    def test_draft_ring_and_corrector_window_sent_once_under_mixed_tp(self):
+        state_types = [
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
         req = SimpleNamespace(
-            room=42, mooncake_session_id="session", dst_state_indices=[[5, 6], [3]]
+            room=42,
+            mooncake_session_id="session",
+            dst_state_indices=[[8, 9], [4], [5, 6], [3]],
         )
         decode_info = SimpleNamespace(
             dst_attn_tp_size=1,
-            dst_state_data_ptrs=[[2000], [3000]],
-            dst_state_item_lens=[[576], [4]],
-            dst_state_dim_per_tensor=[[], []],
-            dst_state_layer_ids=[[], []],
+            dst_state_data_ptrs=[[1500], [1600], [2000], [3000]],
+            dst_state_item_lens=[[512], [4], [576], [4]],
+            dst_state_dim_per_tensor=[[], [], [], []],
+            dst_state_layer_ids=[[], [], [], []],
         )
-        for engine_rank, expected in (
-            (0, [StateType.DRAFT_RING, StateType.REQUEST_ROW]),
-            (1, []),
-        ):
+        for engine_rank, expected in ((0, state_types), (1, [])):
             manager = self._qsa_compressed_manager(src_item_len=576)
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
-                state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
-                state_data_ptrs=[[1000], [1100]],
-                state_item_lens=[[576], [4]],
-                state_dim_per_tensor=[[], []],
-                state_layer_ids=[[], []],
+                state_types=state_types,
+                state_data_ptrs=[[900], [950], [1000], [1100]],
+                state_item_lens=[[512], [4], [576], [4]],
+                state_dim_per_tensor=[[], [], [], []],
+                state_layer_ids=[[], [], [], []],
             )
             attach_mooncake_transport(
                 manager,
@@ -1592,7 +1597,7 @@ class TestQwen4StateWire(unittest.TestCase):
             rc = MooncakeKVManager.maybe_send_extra(
                 manager,
                 req,
-                [[1, 2], [7]],
+                [[10, 11], [2], [1, 2], [7]],
                 None,
                 target_rank_registration_info=decode_info,
             )

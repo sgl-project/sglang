@@ -5,7 +5,6 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -42,7 +41,7 @@ class TestSchedulerUBTreeAdmission(CustomTestCase):
     def test_rejection_does_not_enter_queue_or_poison_next_request(self):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.enable_session_radix_cache = False
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.enable_unified_cache_external_linker = False
         scheduler.model_config = SimpleNamespace(
             hf_eos_token_id={0}, vocab_size=128, token_id_vocab_size=120
         )
