@@ -523,6 +523,7 @@ def _build_chain_tree_kernel(
     TABLE_COL: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
     WRITE_MROPE: tl.constexpr,
+    WRITE_MASK: tl.constexpr,
 ):
     offset = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     row = offset // WIDTH
@@ -549,9 +550,10 @@ def _build_chain_tree_kernel(
         retrieve + BS * WIDTH + offset, tl.where(col + 1 < WIDTH, col + 1, -1), valid
     )
     tl.store(retrieve + 2 * BS * WIDTH + offset, -1, valid)
-    mask_col = offset % WIDTH
-    mask_row = (offset // WIDTH) % WIDTH
-    tl.store(mask + offset, mask_col <= mask_row, offset < BS * WIDTH * WIDTH)
+    if WRITE_MASK:
+        mask_col = offset % WIDTH
+        mask_row = (offset // WIDTH) % WIDTH
+        tl.store(mask + offset, mask_col <= mask_row, offset < BS * WIDTH * WIDTH)
 
 
 def build_chain_tree(
@@ -562,16 +564,18 @@ def build_chain_tree(
     req_pool_indices=None,
     req_to_token=None,
     with_mrope=False,
+    write_mask=True,
 ):
     bs, depth = draft_tokens.shape
     width = depth + 1
     assert bonus_tokens.numel() == seq_lens.numel() == bs
     mask = tree_mask_buf
-    if mask is None:
-        mask = torch.empty(
-            (bs * width * width,), dtype=torch.bool, device=seq_lens.device
-        )
-    assert mask.is_contiguous() and mask.numel() >= bs * width * width
+    if write_mask:
+        if mask is None:
+            mask = torch.empty(
+                (bs * width * width,), dtype=torch.bool, device=seq_lens.device
+            )
+        assert mask.is_contiguous() and mask.numel() >= bs * width * width
     positions = torch.empty((bs * width,), dtype=torch.int64, device=seq_lens.device)
     retrieve = torch.empty((3, bs, width), dtype=torch.int64, device=seq_lens.device)
     tokens = torch.empty(
@@ -588,11 +592,12 @@ def build_chain_tree(
     if req_to_token is not None:
         assert req_pool_indices is not None and req_pool_indices.numel() == bs
     if bs:
-        _build_chain_tree_kernel[(triton.cdiv(bs * width * width, 128),)](
+        grid_numel = bs * width * width if write_mask else bs * width
+        _build_chain_tree_kernel[(triton.cdiv(grid_numel, 128),)](
             bonus_tokens,
             draft_tokens,
             seq_lens,
-            mask,
+            mask if write_mask else None,
             positions,
             retrieve,
             tokens,
@@ -614,6 +619,7 @@ def build_chain_tree(
             TABLE_COL=req_to_token.stride(1) if req_to_token is not None else 0,
             WRITE_CACHE=req_to_token is not None,
             WRITE_MROPE=with_mrope,
+            WRITE_MASK=write_mask,
         )
     return (
         mask,
