@@ -990,9 +990,18 @@ class Gemma4TextModel(PreTrainedModel):
                 self.hidden_size_per_layer_input,
                 config.rms_norm_eps,
             )
-            self.per_layer_input_scale = torch.rsqrt(torch.tensor(2.0))
-            self.per_layer_projection_scale = torch.tensor(
-                config.hidden_size**-0.5,
+            # Register as non-persistent buffers so sleep-mode release/resume
+            # (_export_static_state / _import_static_state) and module device
+            # moves preserve these scale factors instead of zeroing them out.
+            self.register_buffer(
+                "per_layer_input_scale",
+                torch.rsqrt(torch.tensor(2.0)),
+                persistent=False,
+            )
+            self.register_buffer(
+                "per_layer_projection_scale",
+                torch.tensor(config.hidden_size**-0.5),
+                persistent=False,
             )
         else:
             self.embed_tokens_per_layer = None
