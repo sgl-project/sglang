@@ -1927,6 +1927,7 @@ class KVCacheConfigurator:
                 is_dsa_model=is_dsa_model,
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
+                max_running_requests=req_to_token_pool.req_to_token.shape[0],
             )
         elif self.use_mla_backend and is_dsa_model and not self.mambaish_config:
             token_to_kv_pool = self._build_dsa_kv_pool(
@@ -2645,6 +2646,7 @@ class KVCacheConfigurator:
         is_dsa_model: bool,
         mla_pool_class: type,
         dsa_pool_class: type,
+        max_running_requests: Optional[int] = None,
     ) -> KVCache:
         """Build a hybrid MLA pool with independent full/SWA cache geometries.
 
@@ -2663,15 +2665,48 @@ class KVCacheConfigurator:
             "kv_lora_rank": self.model_config.kv_lora_rank,
             "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
         }
+        swa_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+        }
         if is_dsa_model:
+            mla_kv_cache_dim = calculate_mla_kv_cache_dim(
+                model_config=self.model_config,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
             full_pool_kwargs.update(
                 index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
-                kv_cache_dim=calculate_mla_kv_cache_dim(
-                    model_config=self.model_config,
-                    kv_cache_dtype=self.kv_cache_dtype,
+                index_kpool=get_dsa_index_kpool(self.model_config.hf_config),
+                index_kpool_compress=get_dsa_index_kpool_compress(
+                    self.model_config.hf_config
                 ),
+                tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
+                max_running_requests=max_running_requests,
+                kv_cache_dim=mla_kv_cache_dim,
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
+            swa_raw_dim = (
+                self.model_config.swa_kv_lora_rank
+                + self.model_config.swa_qk_rope_head_dim
+            )
+            # Only use packed DSA FP8 layout on the window sub-pool when the
+            # window layers themselves run through DSA (e.g. Hy4-Flash), not
+            # MHA/FA3 window backends such as Dots3.
+            arch = (
+                getattr(self.model_config.hf_config, "architectures", None) or [None]
+            )[0]
+            if (
+                arch == "HYV4FlashForConditionalGeneration"
+                and self.model_config.swa_kv_lora_rank == self.model_config.kv_lora_rank
+                and self.model_config.swa_qk_rope_head_dim
+                == self.model_config.qk_rope_head_dim
+                and mla_kv_cache_dim != swa_raw_dim
+            ):
+                swa_pool_kwargs.update(
+                    use_dsa=True,
+                    override_kv_cache_dim=mla_kv_cache_dim,
+                )
 
         return SWAKVPool(
             size=full_max_total_num_tokens,
@@ -2686,11 +2721,7 @@ class KVCacheConfigurator:
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,
             full_kv_pool_kwargs=full_pool_kwargs,
-            swa_kv_pool_kwargs={
-                **common,
-                "kv_lora_rank": self.model_config.swa_kv_lora_rank,
-                "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
-            },
+            swa_kv_pool_kwargs=swa_pool_kwargs,
         )
 
     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
