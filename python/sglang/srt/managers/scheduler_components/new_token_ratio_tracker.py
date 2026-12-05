@@ -37,10 +37,19 @@ class NewTokenRatioTracker:
     def reset(self) -> None:
         self.current = self.init
 
+    def update_on_retract(self, estimated_ratio: float) -> float:
+        # Retraction signals KV saturation; never loosen admission below
+        # the current ratio or init (e.g. long-prefix early retraction).
+        self.current = max(estimated_ratio, self.current, self.init)
+        return self.current
+
     @staticmethod
     def estimate_new_token_ratio_after_retract(reqs: Sequence[Req]) -> float:
+        clip_max_new_tokens = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
         total_decoded_tokens = sum(len(r.output_ids) for r in reqs)
-        total_max_new_tokens = sum(r.sampling_params.max_new_tokens for r in reqs)
+        total_max_new_tokens = sum(
+            min(r.sampling_params.max_new_tokens, clip_max_new_tokens) for r in reqs
+        )
 
         new_estimate_ratio = (
             total_decoded_tokens + envs.SGLANG_RETRACT_DECODE_STEPS.get() * len(reqs)
