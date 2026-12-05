@@ -16,7 +16,7 @@ from typing import Callable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
-from transformers import AutoProcessor
+from transformers import AutoProcessor, BaseImageProcessor
 
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.environ import envs
@@ -48,6 +48,7 @@ from sglang.srt.multimodal.processors.glm4v import (
     split_glm_video_items,
 )
 from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
     get_mm,
@@ -102,6 +103,19 @@ class EncoderPreprocessResult:
     token_counts: List[int]
 
 
+def preprocess_images_on_device(image_processor, model_preprocessor) -> bool:
+    """Whether the encoder preprocesses images on its GPU: where colocated
+    serving does (it runs a fast HF image processor there), so both produce the
+    same embeddings, unless SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU says otherwise."""
+    if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.is_set():
+        return envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
+    return (
+        model_preprocessor is None
+        and isinstance(image_processor, BaseImageProcessor)
+        and current_platform.is_cuda_alike()
+    )
+
+
 class EncoderPreprocessor:
     """CPU-bound multimodal preprocessing pipeline.
 
@@ -138,12 +152,11 @@ class EncoderPreprocessor:
 
         self.device = get_device().device
 
-        use_image_processor_gpu = envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
-        self.use_image_processor_gpu = (
-            use_image_processor_gpu and get_mm().image_processor_backend != "pil"
-        )
-
         self._load_mm_processor(server_args)
+        self.use_image_processor_gpu = (
+            preprocess_images_on_device(self.image_processor, model_preprocessor)
+            and get_mm().image_processor_backend != "pil"
+        )
         self._supported_modalities = frozenset(
             modality
             for modality, processor in (

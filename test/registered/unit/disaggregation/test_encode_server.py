@@ -12,11 +12,13 @@ import torch
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
 from sglang.encoder.v1 import encoder_pb2
+from sglang.srt.disaggregation.encoder import preprocessor as encoder_preprocessor
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
 from sglang.srt.disaggregation.encoder.grpc_server import SGLangEncoderServer
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
+    preprocess_images_on_device,
 )
 from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
 from sglang.srt.disaggregation.encoder.runtime import (
@@ -35,6 +37,7 @@ from sglang.srt.disaggregation.encoder.server import (
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MooncakeTransferEngine,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import unwrap_from_pickle
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
@@ -416,6 +419,23 @@ class TestEncoderPreprocessorKimiGrid(CustomTestCase):
         )
 
         torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
+
+
+class TestEncoderPreprocessDevice(CustomTestCase):
+    def test_images_preprocess_where_colocated_serving_does(self):
+        """Unless overridden, a fast HF image processor runs on the encoder GPU,
+        as in colocated serving, so both give the same embeddings; models with
+        their own encoder preprocessing keep it."""
+        from transformers import Qwen2VLImageProcessor
+
+        processor = Qwen2VLImageProcessor()
+        with patch.object(
+            encoder_preprocessor.current_platform, "is_cuda_alike", return_value=True
+        ):
+            self.assertTrue(preprocess_images_on_device(processor, None))
+            self.assertFalse(preprocess_images_on_device(processor, Mock()))
+            with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(False):
+                self.assertFalse(preprocess_images_on_device(processor, None))
 
 
 class TestEncoderDPAbandonedRequest(CustomTestCase):
