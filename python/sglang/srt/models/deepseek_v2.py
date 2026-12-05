@@ -1535,11 +1535,12 @@ class DeepseekV2MoE(nn.Module):
                 topk_output,
                 pre_quant_input=pre_quant_input,
             )
+        elif _is_npu:
+            from sglang.srt.layers.moe.prefill_moe_tile import run_prefill_experts
+
+            final_hidden_states = run_prefill_experts(self, hidden_states, topk_output)
         else:
-            final_hidden_states = self.experts(
-                hidden_states,
-                topk_output,
-            )
+            final_hidden_states = self.experts(hidden_states, topk_output)
         if (
             not _is_cuda
             and not _is_musa
