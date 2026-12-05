@@ -75,6 +75,7 @@ def draft_kv_ring_unsupported_reason(
     enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
+    allow_full_attention: bool = False,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
     once the launch flags allow a ring."""
@@ -99,6 +100,7 @@ def draft_kv_ring_unsupported_reason(
             enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
+            allow_full_attention=allow_full_attention,
         )
     if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
@@ -134,6 +136,7 @@ def _mha_ring_unsupported_reason(
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
+    allow_full_attention: bool = False,
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
@@ -150,11 +153,13 @@ def _mha_ring_unsupported_reason(
     )
 
     draft_hf_config = load_draft_hf_config()
-    layer_types = get_dflash_layer_types(draft_hf_config)
-    if not layer_types or any(t != "sliding_attention" for t in layer_types):
-        return f"not every draft layer is sliding_attention ({layer_types})"
     if parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla:
         return f"draft backend {draft_backend!r} does not serve an MLA draft"
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    if not allow_full_attention and (
+        not layer_types or any(t != "sliding_attention" for t in layer_types)
+    ):
+        return f"not every draft layer is sliding_attention ({layer_types})"
     return None
 
 
@@ -181,14 +186,28 @@ def draft_kv_ring_paged_rows_per_req(
     return (-(-span // page_size) + 1) * page_size
 
 
-def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
-    """For this launch's draft, block size and DCP; the draft pool's size and
-    the ring's locs both take it from here."""
+def draft_kv_ring_window_left_from_config(draft_hf_config) -> int:
+    """Resolve ring window size: native sliding window, or HiDraft budget for full-attention drafts."""
     from sglang.srt.speculative.dflash_utils import (
         get_dflash_attention_sliding_window_size,
     )
 
     window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
+    if window_left is not None and window_left > 0:
+        return int(window_left)
+    spec = get_spec()
+    if spec.enable_hidraft:
+        from sglang.srt.speculative.hidraft.config import parse_hidraft_config
+
+        budget = parse_hidraft_config(spec.hidraft_config).budget
+        return int(budget) if budget > 0 else 2047
+    return int(window_left)
+
+
+def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
+    """For this launch's draft, block size and DCP; the draft pool's size and
+    the ring's locs both take it from here."""
+    window_left = draft_kv_ring_window_left_from_config(draft_hf_config)
     block_size = int(get_spec().speculative_num_draft_tokens)
     if draft_kv_ring_is_paged(draft_hf_config):
         return draft_kv_ring_paged_rows_per_req(

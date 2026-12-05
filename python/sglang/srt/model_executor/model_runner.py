@@ -572,6 +572,7 @@ class ModelRunner:
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
+        self.hidraft_controller = None
 
         # The native overlap path replaces this during load_model(). Keep the
         # no-pending-work invariant for lightweight backends that override the
@@ -2303,6 +2304,9 @@ class ModelRunner:
                     replays_graph=can_run_graph,
                     decode_graph_runner=self.decode_cuda_graph_runner,
                 )
+
+            if self.hidraft_controller is not None:
+                self.hidraft_controller.on_target_forward_start(forward_batch)
 
             # Replay cuda graph if applicable
             if can_run_graph:

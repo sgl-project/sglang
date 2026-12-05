@@ -309,6 +309,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # stash on that instead.
             algo.handle_server_args(server_args)
 
+    _resolve_hidraft(server_args)
+
 
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
@@ -1049,6 +1051,7 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "scheduler, which is off under SGLANG_RAGGED_VERIFY_MODE=static; it "
             "will be a no-op."
         )
+    _resolve_dflash_draft_kv_ring(server_args)
 
 
 def _load_draft_hf_config(cfg):
@@ -1261,12 +1264,21 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         draft_kv_ring_unsupported_reason,
     )
 
-    if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
-        return
     cfg = resolving_view(server_args)
+    env_ring = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get()
+    hidraft_wants_ring = False
+    if cfg.enable_hidraft and not env_ring and current_platform.is_cuda():
+        from sglang.srt.speculative.hidraft.config import parse_hidraft_config
+
+        hidraft_wants_ring = parse_hidraft_config(cfg.hidraft_config).offload
+    if not env_ring and not hidraft_wants_ring:
+        return
+    draft_backend = cfg.speculative_draft_attention_backend
+    if draft_backend is None and cfg.speculative_algorithm == "DSPARK":
+        draft_backend = cfg.attention_backend or "fa3"
     reason = draft_kv_ring_unsupported_reason(
         lambda: _load_draft_hf_config(cfg),
-        draft_backend=cfg.speculative_draft_attention_backend,
+        draft_backend=draft_backend,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         disaggregation_decode_host_receive_threshold=(
@@ -1278,14 +1290,61 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
+        allow_full_attention=hidraft_wants_ring,
     )
     if reason is not None:
-        raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
-    logger.info("DFLASH draft KV ring: on.")
+        if env_ring:
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info(
+            "HiDraft: DFLASH draft KV ring unavailable (%s); running HiDraft "
+            "over the resident draft KV pool.",
+            reason,
+        )
+        return
+    logger.info("DFLASH draft KV ring: on%s.", " (enabled by HiDraft)" if hidraft_wants_ring else "")
     declare_resolution(
         server_args,
         "_resolve_dflash_draft_kv_ring",
         speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _resolve_hidraft(server_args: ServerArgs) -> None:
+    """Validate and resolve --enable-hidraft / --hidraft-config."""
+    from sglang.srt.speculative.hidraft.config import (
+        HIDRAFT_SUPPORTED_ALGORITHMS,
+        parse_hidraft_config,
+    )
+
+    cfg = resolving_view(server_args)
+    if not cfg.enable_hidraft:
+        if cfg.hidraft_config is not None:
+            raise ValueError("--hidraft-config requires --enable-hidraft.")
+        return
+
+    if cfg.speculative_algorithm is None:
+        raise ValueError("--enable-hidraft requires --speculative-algorithm.")
+    if cfg.speculative_algorithm not in HIDRAFT_SUPPORTED_ALGORITHMS:
+        raise ValueError(
+            f"--enable-hidraft does not support --speculative-algorithm="
+            f"{cfg.speculative_algorithm!r}. Supported: {HIDRAFT_SUPPORTED_ALGORITHMS}."
+        )
+    if cfg.device != "cuda":
+        raise ValueError("--enable-hidraft currently requires CUDA.")
+
+    hcfg = parse_hidraft_config(cfg.hidraft_config)
+
+    logger.info(
+        "HiDraft enabled: algo=%s, budget=%s, recent=%d, pick_layer=%d, "
+        "offload=%s (host_memory_gb=%.1f), compact_rope=%s, overlap=%s",
+        cfg.speculative_algorithm,
+        "auto" if hcfg.budget == 0 else hcfg.budget,
+        hcfg.recent,
+        hcfg.pick_layer,
+        hcfg.offload,
+        hcfg.host_memory_gb,
+        hcfg.compact_rope,
+        hcfg.overlap,
     )
 
 

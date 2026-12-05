@@ -122,6 +122,8 @@ class RadixAttention(nn.Module):
         self.pos_encoding_mode = pos_encoding_mode
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
+        self._hidraft_target_hook = None
+        self._hidraft_draft_hook = None
 
     @property
     def graph_layer_id(self) -> int:
@@ -189,8 +191,14 @@ class RadixAttention(nn.Module):
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
         real_num_tokens = padded_extend_real_tokens(q.shape[0], forward_batch)
+        if self._hidraft_draft_hook is not None:
+            hidraft_out = self._hidraft_draft_hook.on_draft_attention(
+                self, q, k, v, forward_batch, save_kv_cache, kwargs
+            )
+            if hidraft_out is not None:
+                return hidraft_out
         if real_num_tokens is not None:
-            return _attention_on_real_rows(
+            out = _attention_on_real_rows(
                 self,
                 real_num_tokens,
                 q,
@@ -201,9 +209,17 @@ class RadixAttention(nn.Module):
                 key_value_num_tokens=key_value_num_tokens,
                 **kwargs,
             )
-        return get_attn_backend().forward(
-            q, k, v, self, forward_batch, save_kv_cache, **kwargs
-        )
+        else:
+            out = get_attn_backend().forward(
+                q, k, v, self, forward_batch, save_kv_cache, **kwargs
+            )
+        if self._hidraft_draft_hook is not None:
+            out = self._hidraft_draft_hook.on_draft_attention_after(
+                self, q, k, v, out, forward_batch
+            )
+        if self._hidraft_target_hook is not None:
+            self._hidraft_target_hook.on_target_attention(self, q, forward_batch)
+        return out
 
     @eager_on_graph
     def _eager_attention(

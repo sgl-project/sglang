@@ -88,6 +88,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
+    draft_kv_ring_window_left_from_config,
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -1073,7 +1074,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             dcp_size=dcp_size,
             req_to_token_rows=req_to_token_rows,
             device=self.device,
-            window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
+            window_left=draft_kv_ring_window_left_from_config(draft_hf_config),
             dcp_rank=parallel.attn_dcp_rank,
             pool=pool,
             page_size=(
@@ -1107,6 +1108,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        from sglang.srt.speculative.hidraft import HiDraftController
+
+        self.hidraft = HiDraftController.maybe_attach_dflash(self)
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -2568,6 +2572,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                     k = attn.apply_k_rope(positions, k)
                     k = k.view(-1, attn.num_kv_heads, attn.head_dim)
                     v = v.view(-1, attn.num_kv_heads, attn.head_dim)
+                    if getattr(self, "hidraft", None) is not None:
+                        self.hidraft.on_draft_ctx_kv(
+                            self.hidraft.layer_id_to_idx[attn.attn.layer_id],
+                            k,
+                            v,
+                            positions,
+                            cache_loc,
+                        )
 
                     self.draft_model_runner.token_to_kv_pool.layer_router.layer(
                         attn.attn.layer_id
@@ -2748,6 +2760,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 k = attn.apply_k_rope(ctx_positions, k)
             k = k.view(-1, attn.num_kv_heads, attn.head_dim)
             v = v.view(-1, attn.num_kv_heads, attn.head_dim)
+            if getattr(self, "hidraft", None) is not None:
+                self.hidraft.on_draft_ctx_kv(
+                    self.hidraft.layer_id_to_idx[attn.attn.layer_id],
+                    k,
+                    v,
+                    ctx_positions,
+                    ctx_cache_loc,
+                )
             self.draft_model_runner.token_to_kv_pool.layer_router.layer(
                 attn.attn.layer_id
             ).store(
@@ -2787,6 +2807,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             cache_v: torch.Tensor,
         ) -> None:
             attn = self.draft_model.layers[layer_idx].self_attn.attn
+            if getattr(self, "hidraft", None) is not None:
+                self.hidraft.on_draft_ctx_kv(
+                    layer_idx, cache_k, cache_v, ctx_positions, ctx_cache_loc
+                )
             if ctx_cache_loc_2d is not None and commit_lens is not None:
                 token_to_kv_pool.layer_router.layer(attn.layer_id).store_prefix(
                     attn,
@@ -3289,6 +3313,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
+            if getattr(self, "hidraft", None) is not None:
+                self.hidraft.on_dflash_prefill_before(batch, positions, ctx_lens)
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=logits_output.hidden_states,
                 cache_loc=draft_cache_loc,
@@ -3312,6 +3338,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     else None
                 ),
             )
+            if getattr(self, "hidraft", None) is not None:
+                self.hidraft.on_dflash_prefill_after(batch)
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -4002,6 +4030,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             if ring_block_locs is not None
             else self._draft_write_ids(iteration_ids)
         )
+        if getattr(self, "hidraft", None) is not None:
+            self.hidraft.on_dflash_decode_before_commit(batch, int(self.block_size))
         self._append_target_hidden_decode(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,

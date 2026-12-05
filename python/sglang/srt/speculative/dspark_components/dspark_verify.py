@@ -414,7 +414,15 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        if self.kv_injector.draft_kv_ring is not None:
+            vlen = verify_window.verify_cache_loc_2d.shape[1]
+            cache_loc = self.kv_injector.draft_kv_ring.block_locs(
+                batch.req_pool_indices[:bs],
+                verify_window.positions_2d.reshape(-1),
+                vlen,
+            )
+        else:
+            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -778,7 +786,12 @@ class DsparkVerifyEpilogue:
                     stride=self.stride,
                     valid=gated_commit_lens > 0,
                 )
-        cache_loc = io.out_cache_loc
+        if self.commit_ctx.kv_injector.draft_kv_ring is not None:
+            cache_loc = self.commit_ctx.kv_injector.draft_kv_ring.block_locs(
+                io.req_pool_indices, io.positions, self.stride
+            )
+        else:
+            cache_loc = io.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
             state_slot = (

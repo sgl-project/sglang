@@ -361,7 +361,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_model_scope(),
         ):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
+            if (
+                check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+                and not get_spec().enable_hidraft
+            ):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
             self._capture_cuda_graphs()
 
@@ -1676,6 +1679,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
         ):
             self._init_post_verify_graphs()
+        from sglang.srt.speculative.hidraft import HiDraftController
+
+        self.hidraft = HiDraftController.maybe_attach_eagle(self)
 
     def _init_post_verify_graphs(self) -> None:
         # A key is captured at its first rounds, which attention-DP ranks do not reach

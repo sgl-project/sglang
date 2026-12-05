@@ -202,6 +202,20 @@ class Spec(msgspec.Struct):
         Optional[int],
         "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",
     ] = None
+    enable_hidraft: A[
+        bool,
+        "Enable HiDraft: target-guided hierarchical sparse draft attention with "
+        "bounded GPU draft KV and dynamically pooled host DRAM offloading for "
+        "speculative drafters (DFLASH, DSPARK, EAGLE/EAGLE3, NEXTN/MTP, STANDALONE).",
+    ] = False
+    hidraft_config: A[
+        Optional[str],
+        Arg(
+            help="A dictionary in JSON string format for HiDraft configuration. "
+            'Example: \'{"budget": 2047, "recent": 512, "pick_layer": -1, '
+            '"host_memory_gb": 8.0, "compact_rope": "auto", "offload": true}\''
+        ),
+    ] = None
     speculative_moe_runner_backend: A[
         Optional[str],
         Arg(

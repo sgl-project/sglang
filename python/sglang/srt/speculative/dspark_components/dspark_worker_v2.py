@@ -32,7 +32,13 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.dflash_draft_ring import (
+    DFlashDraftKVRing,
+    draft_kv_ring_is_paged,
+    draft_kv_ring_rows_per_req_from_config,
+    draft_kv_ring_window_left_from_config,
+)
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -416,6 +422,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             block_pos_offsets=self._block_pos_offsets,
         )
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
         # The step's simulated correct-draft count, read by the eager and graph accepts.
         self._simulated_num_correct_drafts = (
@@ -698,6 +705,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        if get_spec().speculative_dflash_draft_kv_ring:
+            self._init_draft_kv_ring()
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -706,11 +715,52 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "but its FULL KV slots are not the target's unremapped slots"
             )
 
+    def _init_draft_kv_ring(self) -> None:
+        parallel = get_parallel()
+        dcp_size = parallel.attn_dcp_size
+        pool = self.draft_model_runner.token_to_kv_pool
+        draft_hf_config = self.draft_model_runner.model_config.hf_config
+        req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        self.draft_kv_ring = DFlashDraftKVRing(
+            rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
+            dcp_size=dcp_size,
+            req_to_token_rows=req_to_token_rows,
+            device=self.device,
+            window_left=draft_kv_ring_window_left_from_config(draft_hf_config),
+            dcp_rank=parallel.attn_dcp_rank,
+            pool=pool,
+            page_size=(
+                pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None
+            ),
+        )
+        self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.verify_num_draft_tokens)
+        self._kv_injector.draft_kv_ring = self.draft_kv_ring
+        if parallel.tp_rank == 0:
+            logger.info(
+                "DSPARK draft KV ring: %d rows per request per rank (%d positions), "
+                "%d req_to_token rows, draft pool %d rows.",
+                self.draft_kv_ring.rows_per_req,
+                self.draft_kv_ring.span,
+                req_to_token_rows,
+                pool.size,
+            )
+
+    def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
+        if self.draft_kv_ring is not None:
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
+
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        if self.draft_kv_ring is not None:
+            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        from sglang.srt.speculative.hidraft import HiDraftController
+
+        self.hidraft = HiDraftController.maybe_attach_dspark(self)
+        self._kv_injector.hidraft = self.hidraft
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,
@@ -948,6 +998,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                     batch.req_pool_indices.index_select(0, placed_rows), valid_from
                 )
         # Inject under the draft's TP placement, like the draft and decode paths.
+        if getattr(self, "hidraft", None) is not None:
+            self.hidraft.on_dflash_prefill_before(
+                batch,
+                placement.positions,
+                torch.tensor(batch.extend_lens, dtype=torch.int64, device=device),
+            )
         with self._draft_context():
             self._kv_injector.inject_prefill(
                 placement,
@@ -955,6 +1011,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 token_indices=logits_output.hidden_states_token_indices,
                 target_hidden_is_projected=target_hidden_is_projected,
             )
+        if getattr(self, "hidraft", None) is not None:
+            self.hidraft.on_dflash_prefill_after(batch)
         self._on_prefill_target_hidden(batch, logits_output.hidden_states)
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
@@ -1227,6 +1285,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        if getattr(self, "hidraft", None) is not None:
+            self.hidraft.on_dflash_decode_before_commit(
+                batch, int(self.verify_num_draft_tokens)
+            )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
