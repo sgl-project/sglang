@@ -2,11 +2,14 @@
 
 import json
 import os
+import string
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 from transformers import (
     Cohere2Config,
     Gemma2Config,
@@ -15,6 +18,7 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -23,6 +27,10 @@ from sglang.srt.configs.model_config import (
     is_layer_types_hybrid_swa_model,
     load_decision_config,
     register_model_config_factory,
+)
+from sglang.srt.configs.multi_vector_encoder import (
+    load_multi_vector_encoder,
+    prepare_multi_vector_prompt,
 )
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
@@ -230,6 +238,273 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 self._checkpoint(checkpoint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
+
+
+class TestMultiVectorEncoderConfig(CustomTestCase):
+    """A bare Qwen3_5Model exported as a Sentence Transformers MultiVectorEncoder,
+    shaped like perplexity-ai/pplx-embed-v2-late-0.6b."""
+
+    # Full attention every second layer, though the checkpoint declares an interval of 4.
+    LAYER_TYPES = ["linear_attention", "full_attention"] * 2
+    DECISION = {"format_version": 1, "codes": ["A"], "token_ids": [32]}
+
+    def _checkpoint(
+        self,
+        directory,
+        *,
+        model_type="MultiVectorEncoder",
+        layer_types=LAYER_TYPES,
+        dense_bias=False,
+        skiplist_tasks=("document",),
+        max_seq_length=None,
+        edit=None,
+    ):
+        Qwen3_5Config(
+            architectures=["Qwen3_5Model"],
+            text_config={
+                "hidden_size": 64,
+                "num_hidden_layers": len(layer_types),
+                "layer_types": layer_types,
+                "full_attention_interval": 4,
+                "is_causal": False,
+            },
+        ).save_pretrained(directory)
+        files = {
+            "config_sentence_transformers.json": {
+                "model_type": model_type,
+                "prompts": {"query": "[Q] ", "document": "[D] "},
+                "default_prompt_name": None,
+            },
+            "modules.json": [
+                {
+                    "path": "",
+                    "type": "sentence_transformers.base.modules.transformer.Transformer",
+                },
+                {
+                    "path": "1_Dense",
+                    "type": "sentence_transformers.base.modules.dense.Dense",
+                },
+                {
+                    "path": "2_MultiVectorMask",
+                    "type": "sentence_transformers.multi_vector_encoder.modules.MultiVectorMask",
+                },
+                {
+                    "path": "3_Normalize",
+                    "type": "sentence_transformers.base.modules.Normalize",
+                },
+            ],
+            "sentence_bert_config.json": {
+                "query_length": 1024,
+                "document_length": 4096,
+                "query_expansion": None,
+                **(
+                    {} if max_seq_length is None else {"max_seq_length": max_seq_length}
+                ),
+            },
+            "tokenizer_config.json": {"model_max_length": 262144},
+            "1_Dense/config.json": {
+                "in_features": 64,
+                "out_features": 128,
+                "bias": dense_bias,
+                "activation_function": "torch.nn.modules.linear.Identity",
+                "use_residual": False,
+            },
+            "2_MultiVectorMask/config.json": {
+                "skiplist_words": list(string.punctuation),
+                "skiplist_tasks": list(skiplist_tasks),
+                "keep_only_token_ids": None,
+            },
+        }
+        if edit is not None:
+            filename, key, value = edit
+            files[filename][key] = value
+        for name, content in files.items():
+            os.makedirs(os.path.dirname(os.path.join(directory, name)), exist_ok=True)
+            with open(os.path.join(directory, name), "w") as f:
+                json.dump(content, f)
+        vocab = {word: i for i, word in enumerate([*string.punctuation, "[UNK]", "a"])}
+        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tokenizer.add_special_tokens(["[Q] ", "[D] "])
+        tokenizer.save(os.path.join(directory, "tokenizer.json"))
+
+    def test_export_is_served_as_a_text_only_token_embedder(self):
+        """It must load as its own embedding model, text only, with full attention
+        on the layers its layer_types name rather than every fourth layer."""
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(checkpoint)
+            config = ModelConfig(model_path=checkpoint)
+        self.assertEqual(config.hf_config.architectures, ["PplxEmbedV2LateModel"])
+        self.assertFalse(config.is_generation)
+        self.assertTrue(config.embedding_model_spec.auto_enable_embedding)
+        self.assertTrue(config.embedding_model_spec.supports_token_embeddings)
+        self.assertFalse(config.is_multimodal)
+        self.assertFalse(config.model_is_mrope)
+        self.assertEqual(config.hf_text_config.full_attention_layer_ids, [1, 3])
+
+    def test_served_in_bfloat16_as_one_uncached_prefill_per_prompt(self):
+        """dtype auto must not serve the FP32 checkpoint in float16, where pplx-embed-v1
+        returns NaN; a cached prefix or a prefill chunk would see part of the prompt."""
+        # Resolution writes environment defaults that later tests must not see.
+        with TemporaryDirectory() as checkpoint, mock.patch.dict(os.environ):
+            self._checkpoint(checkpoint)
+            # Host-independent resolution: CPU runners have no accelerator to detect.
+            server_args = ServerArgs(model_path=checkpoint, device="cuda")
+            server_args.resolve_once()
+        for field, value in (
+            ("dtype", "bfloat16"),
+            ("is_embedding", True),
+            ("disable_radix_cache", True),
+            ("chunked_prefill_size", -1),
+        ):
+            self.assertEqual(resolution_result(server_args, field), value, field)
+
+    def test_rocm_prefills_with_a_bidirectional_backend(self):
+        """ROCm's default aiter backend, like wave, prefills causally whatever the layer
+        asks, which would silently make the full attention causal."""
+        for attention_backend in (None, "aiter", "wave"):
+            with (
+                self.subTest(attention_backend=attention_backend),
+                TemporaryDirectory() as checkpoint,
+                mock.patch.dict(os.environ),
+                mock.patch(
+                    "sglang.srt.arg_groups.model_overrides.pplx_embed_v2_late.get_platform",
+                    return_value=SimpleNamespace(is_hip=True),
+                ),
+            ):
+                self._checkpoint(checkpoint)
+                server_args = ServerArgs(
+                    model_path=checkpoint,
+                    device="cuda",
+                    attention_backend=attention_backend,
+                )
+                if attention_backend is not None:
+                    with self.assertRaisesRegex(ValueError, "bidirectional"):
+                        server_args.resolve_once()
+                    continue
+                server_args.resolve_once()
+                self.assertEqual(
+                    resolution_result(server_args, "attention_backend"), "triton"
+                )
+
+    def test_prompt_is_cut_where_the_reference_cuts_it(self):
+        """A query, a document and an unmarked prompt are each cut to the reference's
+        length for their task, marker included; an image request is refused."""
+        word = 33  # Any id but a marker's.
+        for max_seq_length, untasked_length in ((None, 262144), (2000, 2000)):
+            with TemporaryDirectory() as checkpoint:
+                self._checkpoint(checkpoint, max_seq_length=max_seq_length)
+                spec = load_multi_vector_encoder(checkpoint, None)
+            for prompt, kept in (
+                ([spec.query_token_id] + [word] * 1100, 1024),
+                ([spec.document_token_id] + [word] * 4100, 4096),
+                ([word] * (untasked_length + 10), untasked_length),
+            ):
+                with self.subTest(max_seq_length=max_seq_length, first=prompt[0]):
+                    cut = prepare_multi_vector_prompt(
+                        spec, input_ids=prompt, has_non_text_input=False
+                    )
+                    self.assertEqual(cut, prompt[:kept])
+        with self.assertRaisesRegex(ValueError, "text only"):
+            prepare_multi_vector_prompt(
+                spec, input_ids=[spec.document_token_id, word], has_non_text_input=True
+            )
+
+    def test_other_bare_qwen3_5_checkpoints_keep_their_architecture(self):
+        """A decision readout or another Sentence Transformers export is not this model."""
+        for model_type, decision, architecture in (
+            ("SentenceTransformer", False, "Qwen3_5Model"),
+            ("MultiVectorEncoder", True, "Qwen3_5ForConditionalGeneration"),
+        ):
+            with self.subTest(model_type=model_type, decision=decision):
+                with TemporaryDirectory() as checkpoint:
+                    self._checkpoint(checkpoint, model_type=model_type)
+                    if decision:
+                        path = os.path.join(checkpoint, "decision_config.json")
+                        with open(path, "w") as f:
+                            json.dump(self.DECISION, f)
+                    config = ModelConfig(model_path=checkpoint)
+                self.assertEqual(config.hf_config.architectures, [architecture])
+                self.assertIsNone(config.multi_vector_encoder)
+
+    def test_unsupported_exports_are_refused(self):
+        """An export whose head or layer layout the server does not reproduce must not be served."""
+        for variant in (
+            {"dense_bias": True},
+            {"skiplist_tasks": ("query", "document")},
+            {"layer_types": ["linear_attention", "full_attention", "full_attention"]},
+        ):
+            with self.subTest(variant=variant), TemporaryDirectory() as checkpoint:
+                self._checkpoint(checkpoint, **variant)
+                with self.assertRaises(ValueError):
+                    load_multi_vector_encoder(checkpoint, None)
+
+    def test_incomplete_exports_are_refused_by_name(self):
+        """An export missing its prompts or its text config is refused with an error
+        that names the entry, not a KeyError."""
+        for filename, key in (
+            ("config_sentence_transformers.json", "prompts"),
+            ("config.json", "text_config"),
+        ):
+            with self.subTest(key=key), TemporaryDirectory() as checkpoint:
+                self._checkpoint(checkpoint)
+                path = os.path.join(checkpoint, filename)
+                with open(path) as f:
+                    content = json.load(f)
+                del content[key]
+                with open(path, "w") as f:
+                    json.dump(content, f)
+                with self.assertRaisesRegex(ValueError, key):
+                    load_multi_vector_encoder(checkpoint, None)
+
+    def test_settings_the_server_does_not_reproduce_stop_startup(self):
+        """Pipeline parallelism and each export setting the served head would silently
+        ignore must stop startup, each with its own error."""
+        token_pooling = {
+            "path": "3_HierarchicalTokenPooling",
+            "type": "sentence_transformers.multi_vector_encoder.modules.HierarchicalTokenPooling",
+        }
+        for edit, pp_size, error in (
+            (None, 2, "--pp-size 1"),
+            (
+                ("config_sentence_transformers.json", "default_prompt_name", "query"),
+                1,
+                "default_prompt_name",
+            ),
+            (
+                (
+                    "sentence_bert_config.json",
+                    "query_expansion",
+                    {"strategy": "fixed", "attend": False, "length": 32},
+                ),
+                1,
+                "query expansion",
+            ),
+            (("modules.json", 3, token_pooling), 1, "MultiVectorMask and Normalize"),
+            (
+                ("2_MultiVectorMask/config.json", "keep_only_token_ids", [0]),
+                1,
+                "documents alone",
+            ),
+            (
+                (
+                    "1_Dense/config.json",
+                    "activation_function",
+                    "torch.nn.modules.activation.Tanh",
+                ),
+                1,
+                "activation or residual",
+            ),
+        ):
+            with (
+                self.subTest(error=error),
+                TemporaryDirectory() as checkpoint,
+                mock.patch.dict(os.environ),
+            ):
+                self._checkpoint(checkpoint, edit=edit)
+                with self.assertRaisesRegex(ValueError, error):
+                    ServerArgs(
+                        model_path=checkpoint, device="cuda", pp_size=pp_size
+                    ).resolve_once()
 
 
 class TestDefaultContextLength(CustomTestCase):
