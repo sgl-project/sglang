@@ -16,13 +16,13 @@ register_npu_ci(
 )
 
 
-class TestQwen3Next(GSM8KAscendMixin, TestMMLU, CustomTestCase):
+class TestAscendOpsQwen3Next(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     """
-    Testcase:Test the Qwen3-Next-80B-A3B-Instruct-W8A8 model with DeepEP's auto mode enabled, and verify that there is
-    no drop in accuracy compared to when DeepEP is not enabled.
+    Testcase:Test the Qwen3-Next-80B-A3B-Instruct-W8A8 model with AscendOps' auto-equivalent config enabled,
+    and verify that there is no drop in accuracy compared to when AscendOps is not enabled.
 
     [Test Category] Parameter
-    [Test Target] --moe-a2a-backend deepep, --deepep-mode auto
+    [Test Target] --moe-a2a-backend ascend_ops, --moe-ascend-ops-config
     """
 
     model = QWEN3_NEXT_80B_A3B_INSTRUCT_WEIGHTS_PATH
@@ -51,22 +51,18 @@ class TestQwen3Next(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "--max-total-tokens",
         450560,
         "--moe-a2a-backend",
-        "deepep",
-        "--deepep-mode",
-        "auto",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
         "--chunked-prefill-size",
         -1,
     ]
     env = {
-        # In NPU scenarios, operators only support BF16 precision.
-        # This environment variable needs to be set for quantizing weights.
-        "SGLANG_DEEPEP_BF16_DISPATCH": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "STREAMS_PER_DEVICE": "32",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "HCCL_ALGO": "level0:NA;level1:ring",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "20",
-        "DEEPEP_HYBRID_DEPLOYMENT": "1",
         "HCCL_BUFFSIZE": "2000",
         "GDN_ATTN_BACKEND_TRITON": "1",
         **os.environ,

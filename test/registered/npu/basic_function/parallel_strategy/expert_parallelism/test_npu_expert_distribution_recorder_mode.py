@@ -34,6 +34,13 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
     expert_distribution_recorder_mode = "stat"
     enable_eplb = True
 
+    a2a_args = [
+        "--moe-a2a-backend",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
+    ]
+
     path = "/tmp/pt"
 
     @classmethod
@@ -55,10 +62,7 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
                 "--expert-parallel-size",
                 "2",
                 *(["--enable-eplb"] if cls.enable_eplb else []),
-                "--moe-a2a-backend",
-                "deepep",
-                "--deepep-mode",
-                "normal",
+                *cls.a2a_args,
                 "--expert-distribution-recorder-mode",
                 cls.expert_distribution_recorder_mode,
                 *ADMIN_LAUNCH_ARGS_FOR_TEST,
@@ -128,6 +132,8 @@ class TestExpertDistributionRecorderModeStatic(CustomTestCase):
 class TestExpertDistributionRecorderModeStatApprox(
     TestExpertDistributionRecorderModeStatic
 ):
+    # stat_approx still relies on DeepEP's normal-mode dispatch statistics.
+    a2a_args = ["--moe-a2a-backend", "deepep", "--deepep-mode", "normal"]
     expert_distribution_recorder_mode = "stat_approx"
 
 
