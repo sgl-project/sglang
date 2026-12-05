@@ -74,6 +74,163 @@ def _dcp_verify_backend(asm_cprr):
     return backend
 
 
+class TestAiterPrefixChunkKvPacking(CustomTestCase):
+    def test_fp8_packing_needs_ps_metadata_on_every_chunk(self):
+        """A chunk without PS metadata runs on bf16 varlen, so one such chunk keeps every chunk's K/V bf16."""
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        k_nope = torch.randn(5, 2, 4, dtype=torch.bfloat16)
+        # forward_mha passes one shared rope key per token for the hook to broadcast.
+        k_pe = torch.randn(5, 1, 3, dtype=torch.bfloat16)
+        v = torch.randn(5, 2, 4, dtype=torch.bfloat16)
+        packed = (torch.empty(0), torch.empty(0))
+        for metadatas, fp8 in (([object(), None], False), ([object(), object()], True)):
+            with self.subTest(metadatas=metadatas):
+                backend.forward_metadata = SimpleNamespace(
+                    chunked_prefix_ps_metadatas=metadatas
+                )
+                with patch.object(
+                    aiter_backend, "mla_kv_pack_quantize_fp8", return_value=packed
+                ) as pack_fp8:
+                    k, packed_v = backend.pack_prefix_chunk_kv(k_nope, k_pe, v)
+                self.assertEqual(pack_fp8.called, fp8)
+                if fp8:
+                    self.assertIs(k, packed[0])
+                    self.assertIs(packed_v, packed[1])
+                else:
+                    self.assertTrue(
+                        torch.equal(
+                            k, torch.cat([k_nope, k_pe.expand(-1, 2, -1)], dim=-1)
+                        )
+                    )
+                    self.assertIs(packed_v, v)
+
+
+class TestAiterExtendedMlaFp8PrefillModels(CustomTestCase):
+    def test_kimi_k3_only(self):
+        """Only Kimi-K3 takes the extended asm fp8 prefill paths;
+        Kimi-K3.1 (DSA layers) and other MLA models keep the default ones."""
+        for arch in (
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+            "KimiK3LinearForCausalLM",
+        ):
+            with self.subTest(arch=arch):
+                self.assertTrue(
+                    aiter_backend._uses_extended_mla_fp8_prefill(
+                        SimpleNamespace(architectures=[arch])
+                    )
+                )
+        for arch in ("KimiK31ForConditionalGeneration", "KimiK3LinearForCausalLM"):
+            with self.subTest(arch=arch, index_topk=2048):
+                self.assertFalse(
+                    aiter_backend._uses_extended_mla_fp8_prefill(
+                        SimpleNamespace(architectures=[arch], index_topk=2048)
+                    )
+                )
+        self.assertFalse(
+            aiter_backend._uses_extended_mla_fp8_prefill(
+                SimpleNamespace(architectures=["DeepseekV3ForCausalLM"])
+            )
+        )
+
+
+class TestAiterExtendedMlaFp8PrefillHeads(CustomTestCase):
+    def test_head_count_follows_the_aiter_probe_on_the_extended_paths(self):
+        """12 heads run natively only when AITER reports the instance and the paths are extended;
+        otherwise they pad up to the static table's 16."""
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        for supported, extended, expected in (
+            (True, True, 12),
+            (False, True, 16),
+            (True, False, 16),
+        ):
+            with self.subTest(supported=supported, extended=extended):
+                with patch.object(
+                    aiter_backend,
+                    "_aiter_has_mla_reduce_v1_instance",
+                    return_value=supported,
+                ):
+                    num_head = backend.check_fp8_prefill_num_head(
+                        num_head=12, num_kv_head=12, v_head_dim=128, ask_aiter=extended
+                    )
+                self.assertEqual(num_head, expected)
+
+    def test_probe_maps_only_a_missing_api_to_false(self):
+        """A failure inside mla_reduce_v1_supports must surface, not read as an unsupported shape."""
+        probe = aiter_backend._aiter_has_mla_reduce_v1_instance
+
+        def failing_supports(**_kwargs):
+            raise AttributeError("probe failed")
+
+        without_api = SimpleNamespace()
+        failing_api = SimpleNamespace(mla_reduce_v1_supports=failing_supports)
+        probe.cache_clear()
+        try:
+            with patch.dict("sys.modules", {"aiter.ops.attention": without_api}):
+                self.assertFalse(probe(num_head=12, head_dim=128))
+            probe.cache_clear()
+            with patch.dict("sys.modules", {"aiter.ops.attention": failing_api}):
+                with self.assertRaises(AttributeError):
+                    probe(num_head=12, head_dim=128)
+        finally:
+            probe.cache_clear()
+
+
+class TestAiterKeylessPrefixChunkMetadata(CustomTestCase):
+    def _chunk_metadatas(self, *, chunk_lens, extended):
+        extend_lens = [3, 2, 4]
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend.device = torch.device("cpu")
+        backend.use_fp8_prefill_attn = True
+        backend.mla_fp8_prefill_extended = extended
+        backend.forward_metadata = SimpleNamespace(
+            qo_indptr=torch.tensor([0, 3, 5, 9], dtype=torch.int32),
+            max_q_len=max(extend_lens),
+            chunked_prefix_ps_metadatas=None,
+        )
+        # The PS planner is AITER's; record what the backend asks it to plan.
+        backend._build_prefill_ps_metadata = lambda **kwargs: kwargs
+        batch = SimpleNamespace(
+            extend_seq_lens_cpu=extend_lens,
+            num_prefix_chunks=2,
+            prefix_chunk_seq_lens_cpu=[
+                torch.tensor(chunk_lens, dtype=torch.int32),
+                torch.zeros(3, dtype=torch.int32),
+            ],
+            prefix_chunk_has_zero_kv=[True, True],
+        )
+        backend.init_mha_chunk_metadata(batch, disable_flashinfer_ragged=True)
+        return backend.forward_metadata.chunked_prefix_ps_metadatas
+
+    def test_keyed_requests_of_a_mixed_chunk_get_ps_metadata(self):
+        """A chunk mixing keyed and keyless requests plans only the keyed ones;
+        a chunk without keys stays on bf16 varlen (None)."""
+        for chunk_lens, rows, kv_lens, q_indptr in (
+            ([5, 0, 6], [0, 1, 2, 5, 6, 7, 8], [5, 6], [0, 3, 7]),
+            ([0, 5, 6], slice(3, 9), [5, 6], [0, 2, 6]),
+        ):
+            with self.subTest(chunk_lens=chunk_lens):
+                mixed, keyless = self._chunk_metadatas(
+                    chunk_lens=chunk_lens, extended=True
+                )
+                self.assertIsNone(keyless)
+                self.assertEqual(mixed["qo_indptr_cpu"].tolist(), q_indptr)
+                self.assertEqual(mixed["kv_lens_cpu"].tolist(), kv_lens)
+                self.assertEqual(mixed["kv_indptr_cpu"].tolist(), [0, 5, 11])
+                self.assertEqual(mixed["num_kv_tokens"], 11)
+                self.assertFalse(mixed["is_causal"])
+                self.assertTrue(mixed["need_lse"])
+                if isinstance(rows, slice):
+                    self.assertEqual(mixed["active_q_rows"], rows)
+                else:
+                    self.assertEqual(mixed["active_q_rows"].tolist(), rows)
+                # Without the extended paths the mixed chunk stays on bf16 varlen too.
+                self.assertEqual(
+                    self._chunk_metadatas(chunk_lens=chunk_lens, extended=False),
+                    [None, None],
+                )
+
+
 class TestAiterDcpVerifyGraphReplay(CustomTestCase):
     """Graph replay must plan each rank's DCP verify shard from the lengths eager
     plans: the asm cp verify reads the draft tokens from the cache, so its shard
