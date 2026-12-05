@@ -1,14 +1,17 @@
 """Humming's WGMMA expert GEMM on the Marlin NVFP4 weights (inkling2_humming_sm90):
 the shared bytes against Humming's own transform, every kernel of the stream-K-free
-table against the Marlin MoE GEMM, and the Marlin routing at any block size."""
+table against the Marlin MoE GEMM, the Marlin routing at any block size, and where
+Inkling2Experts switches to it."""
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=240, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 # One EP rank's experts [START, START + LOCAL) of GLOBAL.
 GLOBAL, LOCAL, START, N, K, TOP_K = 64, 16, 16, 512, 1024, 8
@@ -154,6 +157,79 @@ class TestInkling2HummingSm90(unittest.TestCase):
                 expert_ids[: len(want_experts)].tolist(), want_experts, size
             )
             self.assertTrue(bool((expert_ids[len(want_experts) :] == -1).all()), size)
+
+    def test_experts_switch_at_the_row_threshold(self):
+        """Inkling2Experts runs both NVFP4 GEMMs on Humming once tokens x top-k reaches
+        32 rows per global expert, matching Marlin's output, and keeps Marlin below
+        that and under batch-invariant mode."""
+        from sglang.kernels.ops.gemm import inkling2_humming_sm90 as h
+        from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+        from sglang.srt.models.inkling_common import inkling2_moe as moe
+        from sglang.test.inkling2_test_utils import precision_group
+
+        experts, top_k, hidden = 8, 2, 512
+        threshold = 32 * experts // top_k
+        # One rank on one GPU: inkling2_comm returns a world-size-1 group's own sums.
+        parallel = SimpleNamespace(
+            moe_tp_rank=0,
+            moe_tp_size=1,
+            moe_ep_rank=0,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            moe_ep_group=SimpleNamespace(world_size=1),
+        )
+        prefix = "model.llm.layers.0.mlp.experts."
+        names = [prefix + name + "_weight" for name in ("w13", "w2")]
+        quant = Inkling2QuantConfig(
+            {"model": {"parameter_groups": [precision_group("nvfp4", names)]}}
+        )
+        config = SimpleNamespace(
+            hidden_size=hidden,
+            intermediate_size=512,
+            mlp_gate_softcap=4,
+            mlp_up_softcap=25,
+            num_experts_per_tok=top_k,
+            route_scale=8.0,
+        )
+        gemm = mock.Mock(wraps=h.gemm)
+        torch.manual_seed(0)
+        with (
+            mock.patch.object(moe, "get_parallel", lambda: parallel),
+            mock.patch.object(h, "gemm", gemm),
+            torch.device("cuda"),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            layer = moe.Inkling2Experts(config, experts, prefix, quant)
+            for name, value in layer.named_parameters():
+                if name.endswith("outer_scale_denominator"):
+                    value.fill_(2688)
+                elif value.dtype == torch.uint8:
+                    value.copy_(torch.randint(0, 256, value.shape, dtype=torch.uint8))
+                else:
+                    value.copy_((torch.rand(value.shape) + 0.125).to(value.dtype))
+            layer.swizzle_nvfp4_scales()
+            for tokens, invariant, calls in (
+                (threshold - 1, False, 0),
+                (threshold, True, 0),
+                (threshold, False, 2),
+            ):
+                x = torch.randn(tokens, hidden)
+                ids = torch.stack(
+                    [torch.randperm(experts)[:top_k] for _ in range(tokens)]
+                )
+                weights = torch.rand(tokens, top_k, dtype=torch.float32)
+                gemm.reset_mock()
+                with mock.patch.object(
+                    moe, "is_batch_invariant_mode_enabled", lambda: invariant
+                ):
+                    out = layer(x, weights, ids)
+                self.assertEqual(gemm.call_count, calls, (tokens, invariant))
+            packs, layer._humming = layer._humming, {}
+            ref = layer(x, weights, ids)
+            layer._humming = packs
+        ulps = (_ordered_bits(out) - _ordered_bits(ref)).abs()
+        self.assertLessEqual(int((ulps > 0).sum()), out.numel() // 100)
 
 
 if __name__ == "__main__":
