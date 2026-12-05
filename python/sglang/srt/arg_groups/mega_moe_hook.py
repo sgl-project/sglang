@@ -111,11 +111,22 @@ def _requests_per_rank(cfg, max_running_requests: int) -> int:
     )
 
 
+def _kv_limited_request_cap(cfg, request_cap: int | None) -> int | None:
+    """Clamp a request cap by --max-total-tokens // 2 per DP worker, matching
+    KVCacheConfigurator.resolve_max_num_reqs."""
+    max_total_tokens = getattr(cfg, "max_total_tokens", None)
+    if max_total_tokens is None or max_total_tokens <= 0:
+        return request_cap
+    kv_cap = max(1, max_total_tokens // 2) * getattr(cfg, "attn_dp_size", 1)
+    return min(request_cap, kv_cap) if request_cap is not None else kv_cap
+
+
 def mega_moe_decode_tokens_per_rank(cfg) -> int:
     cg_config = cfg.cuda_graph_config
     decode_max_bs = (cg_config.decode.max_bs if cg_config is not None else 0) or 0
-    if cfg.max_running_requests is not None:
-        per_rank_requests = _requests_per_rank(cfg, cfg.max_running_requests)
+    effective_max_reqs = _kv_limited_request_cap(cfg, cfg.max_running_requests)
+    if effective_max_reqs is not None:
+        per_rank_requests = _requests_per_rank(cfg, effective_max_reqs)
         decode_max_bs = min(decode_max_bs, per_rank_requests)
     num_tokens_per_req = (
         (cfg.speculative_num_draft_tokens or 1) if cfg.speculative_algorithm else 1
@@ -270,6 +281,24 @@ def _sparse_ffn_shards_over_attn_tp(cfg) -> bool:
     return cfg.attn_dp_size > 1 or not getattr(cfg, "disable_attn_tp_gather", False)
 
 
+_MINIMAX_M3_ARCHS = frozenset(
+    {
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
+    }
+)
+
+
+def _decode_bypasses_mega_moe(cfg, model_label: str) -> bool:
+    """True when non-speculative decode returns through another MoE runner
+    instead of calling MegaMoE (MiniMaxM3MoE.trtllm_decode_with_mega_moe)."""
+    return (
+        model_label in _MINIMAX_M3_ARCHS
+        and getattr(cfg, "moe_runner_backend", None) == "flashinfer_trtllm_routed"
+        and not cfg.speculative_algorithm
+    )
+
+
 def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -280,10 +309,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    if cfg.disaggregation_mode != "prefill":
+    if cfg.disaggregation_mode != "prefill" and not _decode_bypasses_mega_moe(
+        cfg, model_label
+    ):
         request_cap = cfg.max_running_requests
         if model_label != "KimiK31ForConditionalGeneration" and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
+        if request_cap is not None:
+            request_cap = _kv_limited_request_cap(cfg, request_cap)
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if request_cap is not None:
             eager_requests = _requests_per_rank(cfg, request_cap)
