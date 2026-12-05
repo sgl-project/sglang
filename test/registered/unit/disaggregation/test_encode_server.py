@@ -421,6 +421,29 @@ class TestEncoderPreprocessorKimiGrid(CustomTestCase):
         torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
 
 
+class TestEncoderHealth(CustomTestCase):
+    def test_a_busy_encoder_answers_health_at_once(self):
+        """/health on an encoder in the middle of a long encode answers at once,
+        so a prefill's health check does not evict a working encoder."""
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run():
+            lock = asyncio.Lock()
+            await lock.acquire()
+            encoder = SimpleNamespace(
+                encode_dispatch_lock=lock,
+                has_pending_embeddings=lambda: False,
+                supports_modality=lambda modality: True,
+            )
+            with (
+                patch.object(http_server, "dp_dispatcher", None),
+                patch.object(http_server, "encoder", encoder),
+            ):
+                return await asyncio.wait_for(http_server.health_generate(), 1)
+
+        self.assertEqual(asyncio.run(run()).status_code, 200)
+
+
 class TestEncoderPreprocessDevice(CustomTestCase):
     def test_images_preprocess_where_colocated_serving_does(self):
         """Unless overridden, a fast HF image processor runs on the encoder GPU,
