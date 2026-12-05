@@ -805,21 +805,44 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self._init_cuda_graph_metadata(
                 bs, forward_mode, forward_batch.seq_lens.device
             )
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
+        if self._metadata_in_graph(forward_mode):
+            return  # init_forward_metadata_in_graph computes it inside the graph
+        self._apply_cuda_graph_metadata(
+            plan=forward_batch.iteration_ids,
+            bs=bs,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_mode=forward_mode,
+        )
+
+    def _metadata_in_graph(self, forward_mode: ForwardMode) -> bool:
+        """The draft runner's target-verify graphs compute their graph metadata (verify seq
+        lens, block tables) inside the graph from the runner's static input buffers, instead
+        of an eager prep on the main stream before every replay. Device inputs only: the
+        translating runner ids (a host-planned page table) keep the eager prep."""
+        return (
+            self.is_draft_runner
+            and forward_mode.is_target_verify()
+            and not get_parallel().dcp_enabled
+            and not self.runner_ids.is_translating
+        )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_mode = forward_batch.forward_mode
+        if not self._metadata_in_graph(forward_mode):
+            return super().init_forward_metadata_in_graph(forward_batch)
+        if not getattr(self, "_in_graph_logged", False):
+            self._in_graph_logged = True
+            logger.info(
+                "trtllm_mla: draft target-verify metadata computed inside the draft graph"
             )
-        else:
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
-            )
+        self._apply_cuda_graph_metadata(
+            plan=forward_batch.iteration_ids,
+            bs=forward_batch.batch_size,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_mode=forward_mode,
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
