@@ -70,6 +70,10 @@ from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     install_stack_dump_handler,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
+from sglang.multimodal_gen.runtime.observability.transport import (
+    TransportReporter,
+    init_transport_reporter,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     normalize_output_seeds,
@@ -144,6 +148,7 @@ class Scheduler(
     _socket_lock = threading.Lock()
 
     metrics: DiffusionMetrics | None = None
+    _transport_reporter: TransportReporter | None = None
 
     def __init__(
         self,
@@ -185,6 +190,9 @@ class Scheduler(
                 init_progress_reporter(
                     context=self.context, endpoint=server_args.progress_endpoint
                 )
+            self._transport_reporter = init_transport_reporter(
+                self.context, server_args
+            )
             reporter = init_execution_reporter(
                 self.context, server_args, self.dp_replica
             )
@@ -1617,6 +1625,10 @@ class Scheduler(
                             self.metrics.enqueue(
                                 id(req_or_group), is_warmup=req.is_warmup, now=now
                             )
+                if self._transport_reporter is not None and new_reqs:
+                    self._transport_reporter.report_received(
+                        identity for identity, _ in new_reqs if identity is not None
+                    )
                 # Reset error count on success
                 self._consecutive_error_count = 0
             except Exception as e:
