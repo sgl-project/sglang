@@ -91,6 +91,7 @@ class ForwardMetadata:
 
     is_target_verify: bool = False
     draft_token_num: int = 1
+    fused_verify_active: bool = False
 
     # KDA fused-accept: the [N, T] slot-indexed scratch rows and the per-request
     # accept length that seed the verify kernel. Every KDA layer of a forward
