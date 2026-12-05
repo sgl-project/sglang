@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from contextlib import ExitStack
+from types import ModuleType
+from types import SimpleNamespace as NS
 from unittest import mock
 
 import torch
@@ -14,487 +16,242 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.layers.attention.qsa import kernel as qsa_kernel  # noqa: E402
-from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_mod  # noqa: E402
+from sglang.srt.layers.attention.qsa import kernel as qk  # noqa: E402
+from sglang.srt.layers.attention.qsa import qsa_indexer as qi  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+I32 = torch.int32
 
 
-class _FakeCudaTensor:
-    """Minimal stand-in exposing CUDA tensor metadata for CPU dispatch tests."""
-
-    def __init__(
-        self,
-        shape: tuple[int, ...],
-        *,
-        dtype: torch.dtype = torch.float32,
-        strides: tuple[int, ...] | None = None,
-        data_ptr_val: int = 0x1000,
-    ) -> None:
-        self.shape = shape
-        self.dtype = dtype
-        self.ndim = len(shape)
-        self.is_cuda = True
-        self.device = torch.device("cpu")
-        if strides is None:
-            if len(shape) == 2:
-                strides = (shape[1], 1)
-            else:
-                strides = (1,)
-        self._strides = strides
-        self._ptr = data_ptr_val
+class _Fake:
+    def __init__(self, shape, *, dtype=torch.float32, strides=None, ptr=0x1000):
+        self.shape, self.dtype, self.ndim = shape, dtype, len(shape)
+        self.is_cuda, self.device = True, torch.device("cpu")
+        self._s = strides or ((shape[1], 1) if len(shape) == 2 else (1,))
+        self._p = ptr
 
     def stride(self, dim: int) -> int:
-        return self._strides[dim]
+        return self._s[dim]
 
     def data_ptr(self) -> int:
-        return self._ptr
+        return self._p
 
-    def to(self, *args, **kwargs):
+    def to(self, *a, **kw):
         return self
 
-    def __getitem__(self, _item):
+    def __getitem__(self, _):
         return self
 
 
 class TestQsaTopkGvr2Dispatch(CustomTestCase):
+    def _env(self, *, cc=(10, 3), hip=False, bi=False, gvr2=None, err=None, mods=None):
+        st = ExitStack()
+        if mods:
+            st.enter_context(mock.patch.dict(sys.modules, mods))
+        for m in (qk, qi):
+            st.enter_context(mock.patch.object(m, "_is_npu", False))
+            st.enter_context(
+                mock.patch.object(m, "is_batch_invariant_mode_enabled", return_value=bi)
+            )
+        st.enter_context(mock.patch.object(qk, "is_hip", return_value=hip))
+        st.enter_context(
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=cc)
+        )
+        if err is not None:
+            st.enter_context(
+                mock.patch.object(qk, "_get_flashinfer_gvr2_topk", side_effect=err)
+            )
+        elif gvr2 is not None:
+            st.enter_context(
+                mock.patch.object(qk, "_get_flashinfer_gvr2_topk", return_value=gvr2)
+            )
+        return st
+
+    def _run_decode(self, logits, lens, max_len, *, env_kw, fake_mqa):
+        idx = NS(block_topk=512, index_n_heads=4)
+        with self._env(**env_kw), mock.patch.object(qi, "qsa_mqa_decode", fake_mqa):
+            return qi.QSAIndexer.select_decode_tokens(
+                idx,
+                q=logits,
+                compressed_cache=logits,
+                compressed_page_table=lens,
+                compressed_lengths=lens,
+                max_model_len=max_len,
+                query_positions=lens,
+                sequence_lengths=lens,
+                defer_expansion=True,
+            )
+
     def test_blackwell_regular_mode_uses_flashinfer_gvr2(self):
-        logits = _FakeCudaTensor((8, 1024), dtype=torch.float32)
-        lengths = torch.full((8,), 1024, dtype=torch.int32)
-        expected = torch.zeros((8, 512), dtype=torch.int32)
+        lg, ln = _Fake((8, 1024)), torch.full((8,), 1024, dtype=I32)
+        exp, calls = torch.zeros((8, 512), dtype=I32), []
 
-        gvr2_calls: list[tuple] = []
-
-        def fake_top_k_varlen(*args, **kwargs):
-            gvr2_calls.append((args, kwargs))
-            return expected, None
+        def fake(*a, **kw):
+            calls.append((a, kw))
+            return exp, None
 
         for cc in ((10, 0), (10, 3), (10, 7)):
-            gvr2_calls.clear()
-            with self.subTest(cc=cc):
-                with (
-                    mock.patch.object(qsa_kernel, "_is_npu", False),
-                    mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-                    mock.patch.object(
-                        qsa_kernel,
-                        "is_batch_invariant_mode_enabled",
-                        return_value=False,
-                    ),
-                    mock.patch.object(
-                        torch.cuda, "get_device_capability", return_value=cc
-                    ),
-                    mock.patch.object(
-                        qsa_kernel,
-                        "_get_flashinfer_gvr2_topk",
-                        return_value=(fake_top_k_varlen, lambda *a, **kw: True),
-                    ),
-                ):
-                    out = qsa_kernel.qsa_fast_topk_zero_start(logits, lengths, topk=512)
-
-                self.assertIs(out, expected)
-                self.assertEqual(len(gvr2_calls), 1)
-                args, kwargs = gvr2_calls[0]
-                self.assertIs(args[0], logits)
-                self.assertEqual(args[2], 512)
-                self.assertEqual(kwargs["compress_ratio"], 1)
-                self.assertEqual(kwargs["backend"], "gvr_2")
-
-    def test_batch_invariant_mode_keeps_ragged_deterministic_and_zero_min_scored_len(
-        self,
-    ):
-        logits = _FakeCudaTensor((4, 1024), dtype=torch.float32)
-        lengths = torch.full((4,), 1024, dtype=torch.int32)
-        expected = torch.zeros((4, 512), dtype=torch.int32)
-
-        ragged_calls: list[dict] = []
-        seen_min_scored: list[int] = []
-
-        fake_fi = ModuleType("flashinfer")
-        fake_fi.TopKTieBreak = SimpleNamespace(SMALL="small")
-
-        def fake_ragged(*args, **kwargs):
-            ragged_calls.append(kwargs)
-            return expected
-
-        fake_fi.top_k_ragged_transform = fake_ragged
-
-        def fake_mqa_decode(*args, min_scored_len: int, **_kwargs):
-            seen_min_scored.append(min_scored_len)
-            return logits
-
-        indexer = SimpleNamespace(block_topk=512, index_n_heads=4)
-        with (
-            mock.patch.dict(sys.modules, {"flashinfer": fake_fi}),
-            mock.patch.object(qsa_kernel, "_is_npu", False),
-            mock.patch.object(qsa_indexer_mod, "_is_npu", False),
-            mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-            mock.patch.object(
-                qsa_kernel, "is_batch_invariant_mode_enabled", return_value=True
-            ),
-            mock.patch.object(
-                qsa_indexer_mod, "is_batch_invariant_mode_enabled", return_value=True
-            ),
-            mock.patch.object(qsa_indexer_mod, "qsa_mqa_decode", fake_mqa_decode),
-            mock.patch.object(
-                qsa_kernel,
-                "_get_flashinfer_gvr2_topk",
-                side_effect=AssertionError(
-                    "gvr_2 must not run in batch-invariant mode"
-                ),
-            ),
-        ):
-            out = qsa_indexer_mod.QSAIndexer.select_decode_tokens(
-                indexer,
-                q=logits,
-                compressed_cache=logits,
-                compressed_page_table=lengths,
-                compressed_lengths=lengths,
-                max_model_len=1024,
-                query_positions=lengths,
-                sequence_lengths=lengths,
-                defer_expansion=True,
+            calls.clear()
+            with self.subTest(cc=cc), self._env(cc=cc, gvr2=(fake, lambda *a, **k: 1)):
+                out = qk.qsa_fast_topk_zero_start(lg, ln, topk=512)
+            self.assertIs(out, exp)
+            a, kw = calls[0]
+            self.assertEqual(
+                (len(calls), a[2], kw["compress_ratio"], kw["backend"]),
+                (1, 512, 1, "gvr_2"),
             )
 
-        self.assertIs(out, expected)
-        self.assertEqual(seen_min_scored, [0])
-        self.assertEqual(len(ragged_calls), 1)
-        self.assertTrue(ragged_calls[0]["deterministic"])
+    def test_decode_batch_invariant_vs_regular_min_scored_len(self):
+        # Batch-invariant mode: ragged deterministic + min_scored_len=0.
+        lg, ln = _Fake((4, 1024)), torch.full((4,), 1024, dtype=I32)
+        exp, ragged, mins = torch.zeros((4, 512), dtype=I32), [], []
+        fi = ModuleType("flashinfer")
+        fi.TopKTieBreak = NS(SMALL="small")
+        fi.top_k_ragged_transform = lambda *a, **k: ragged.append(k) or exp
+
+        def mqa(*_a, min_scored_len: int, **_k):
+            mins.append(min_scored_len)
+            return lg
+
+        out = self._run_decode(
+            lg,
+            ln,
+            1024,
+            env_kw=dict(
+                bi=True, err=AssertionError("no gvr_2"), mods={"flashinfer": fi}
+            ),
+            fake_mqa=mqa,
+        )
+        self.assertIs(out, exp)
+        self.assertEqual(
+            (mins, len(ragged), ragged[0]["deterministic"]), ([0], 1, True)
+        )
+
+        # Regular Blackwell mode: gvr_2 + min_scored_len=512.
+        lg, ln = _Fake((8, 2048)), torch.full((8,), 2048, dtype=I32)
+        exp, mins, gcalls = torch.zeros((8, 512), dtype=I32), [], []
+        out = self._run_decode(
+            lg,
+            ln,
+            2048,
+            env_kw=dict(
+                gvr2=(
+                    lambda *a, **k: gcalls.append(k) or (exp, None),
+                    lambda *a, **k: 1,
+                )
+            ),
+            fake_mqa=mqa,
+        )
+        self.assertIs(out, exp)
+        self.assertEqual((mins, gcalls[0]["backend"]), ([512], "gvr_2"))
 
     def test_fallbacks_to_jit_fast_topk_when_gvr2_ineligible(self):
-        lengths = torch.full((4,), 1024, dtype=torch.int32)
-        expected = torch.full((4, 512), 7, dtype=torch.int32)
-        jit_calls: list[tuple] = []
+        ln, exp, jcalls = (
+            torch.full((4,), 1024, dtype=I32),
+            torch.full((4, 512), 7, dtype=I32),
+            [],
+        )
+        fmod = ModuleType("sglang.kernels.ops.attention.fast_topk")
+        fmod.fast_topk = lambda *a, **k: jcalls.append(k) or exp
 
-        fake_fast_topk_mod = ModuleType("sglang.kernels.ops.attention.fast_topk")
+        def forbid(*a, **k):
+            raise AssertionError("gvr_2 unexpected")
 
-        def fake_fast_topk(*args, **kwargs):
-            jit_calls.append((args, kwargs))
-            return expected
-
-        fake_fast_topk_mod.fast_topk = fake_fast_topk
-
+        ok = lambda *a, **k: True  # noqa: E731
         cases = [
-            ("hopper_sm90", _FakeCudaTensor((4, 1024)), (9, 0), False, True),
-            ("hip_device", _FakeCudaTensor((4, 1024)), (10, 0), True, True),
-            (
-                "non_fp32_logits",
-                _FakeCudaTensor((4, 1024), dtype=torch.bfloat16),
-                (10, 3),
-                False,
-                True,
-            ),
-            (
-                "unaligned_stride",
-                _FakeCudaTensor((4, 1026), strides=(1026, 1)),
-                (10, 3),
-                False,
-                True,
-            ),
-            (
-                "unaligned_ptr",
-                _FakeCudaTensor((4, 1024), data_ptr_val=0x1004),
-                (10, 3),
-                False,
-                True,
-            ),
-            (
-                "flashinfer_check_false",
-                _FakeCudaTensor((4, 1024)),
-                (10, 3),
-                False,
-                False,
-            ),
+            ("sm90", _Fake((4, 1024)), (9, 0), False, ok),
+            ("hip", _Fake((4, 1024)), (10, 0), True, ok),
+            ("bf16", _Fake((4, 1024), dtype=torch.bfloat16), (10, 3), False, ok),
+            ("stride", _Fake((4, 1026), strides=(1026, 1)), (10, 3), False, ok),
+            ("ptr", _Fake((4, 1024), ptr=0x1004), (10, 3), False, ok),
+            ("chk_false", _Fake((4, 1024)), (10, 3), False, lambda *a, **k: False),
+            ("no_chk", _Fake((4, 1024)), (10, 3), False, None),
         ]
+        mods = {"sglang.kernels.ops.attention.fast_topk": fmod}
+        for name, lg, cc, hip, chk in cases:
+            jcalls.clear()
+            with (
+                self.subTest(case=name),
+                self._env(cc=cc, hip=hip, gvr2=(forbid, chk), mods=mods),
+            ):
+                self.assertFalse(qk.can_use_flashinfer_gvr2_topk(lg, ln, 512))
+                out = qk.qsa_fast_topk_zero_start(lg, ln, topk=512)
+            self.assertIs(out, exp)
+            self.assertEqual(jcalls, [{"topk": 512, "row_starts": None}])
 
-        for name, logits, cc, hip, check_ok in cases:
-            jit_calls.clear()
-            with self.subTest(case=name):
-                with (
-                    mock.patch.dict(
-                        sys.modules,
-                        {"sglang.kernels.ops.attention.fast_topk": fake_fast_topk_mod},
-                    ),
-                    mock.patch.object(qsa_kernel, "_is_npu", False),
-                    mock.patch.object(qsa_kernel, "is_hip", return_value=hip),
-                    mock.patch.object(
-                        qsa_kernel,
-                        "is_batch_invariant_mode_enabled",
-                        return_value=False,
-                    ),
-                    mock.patch.object(
-                        torch.cuda, "get_device_capability", return_value=cc
-                    ),
-                    mock.patch.object(
-                        qsa_kernel,
-                        "_get_flashinfer_gvr2_topk",
-                        return_value=(
-                            lambda *a, **kw: (_ for _ in ()).throw(
-                                AssertionError("gvr_2 should not be invoked")
-                            ),
-                            lambda *a, **kw: check_ok,
-                        ),
-                    ),
-                ):
-                    out = qsa_kernel.qsa_fast_topk_zero_start(logits, lengths, topk=512)
-
-                self.assertIs(out, expected)
-                self.assertEqual(len(jit_calls), 1)
-                self.assertEqual(jit_calls[0][1]["topk"], 512)
-                self.assertIsNone(jit_calls[0][1]["row_starts"])
-
-    def test_select_decode_tokens_preserves_min_scored_len_on_gvr2(self):
-        logits = _FakeCudaTensor((8, 2048), dtype=torch.float32)
-        lengths = torch.full((8,), 2048, dtype=torch.int32)
-        expected = torch.zeros((8, 512), dtype=torch.int32)
-        seen_min_scored: list[int] = []
-        gvr2_calls: list[dict] = []
-
-        def fake_mqa_decode(*args, min_scored_len: int, **_kwargs):
-            seen_min_scored.append(min_scored_len)
-            return logits
-
-        def fake_top_k_varlen(*args, **kwargs):
-            gvr2_calls.append(kwargs)
-            return expected, None
-
-        indexer = SimpleNamespace(block_topk=512, index_n_heads=4)
-        with (
-            mock.patch.object(qsa_kernel, "_is_npu", False),
-            mock.patch.object(qsa_indexer_mod, "_is_npu", False),
-            mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-            mock.patch.object(
-                qsa_kernel, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            mock.patch.object(
-                qsa_indexer_mod, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            mock.patch.object(
-                torch.cuda, "get_device_capability", return_value=(10, 3)
-            ),
-            mock.patch.object(
-                qsa_kernel,
-                "_get_flashinfer_gvr2_topk",
-                return_value=(fake_top_k_varlen, lambda *a, **kw: True),
-            ),
-            mock.patch.object(qsa_indexer_mod, "qsa_mqa_decode", fake_mqa_decode),
+    def test_empty_logits_and_noncontiguous_lengths(self):
+        for name, lg, ln in (
+            ("zero_rows", _Fake((0, 1024)), torch.empty(0, dtype=I32)),
+            ("zero_cols", _Fake((4, 0)), torch.zeros(4, dtype=I32)),
         ):
-            out = qsa_indexer_mod.QSAIndexer.select_decode_tokens(
-                indexer,
-                q=logits,
-                compressed_cache=logits,
-                compressed_page_table=lengths,
-                compressed_lengths=lengths,
-                max_model_len=2048,
-                query_positions=lengths,
-                sequence_lengths=lengths,
-                defer_expansion=True,
-            )
-
-        self.assertIs(out, expected)
-        self.assertEqual(seen_min_scored, [512])
-        self.assertEqual(len(gvr2_calls), 1)
-        self.assertEqual(gvr2_calls[0]["backend"], "gvr_2")
-
-    def test_empty_logits_short_circuit_and_reject_gvr2(self):
-        cases = [
-            (
-                "zero_rows",
-                _FakeCudaTensor((0, 1024)),
-                torch.empty(0, dtype=torch.int32),
-            ),
-            ("zero_cols", _FakeCudaTensor((4, 0)), torch.zeros(4, dtype=torch.int32)),
-        ]
-        for name, logits, lengths in cases:
-            with self.subTest(case=name):
-                with (
-                    mock.patch.object(qsa_kernel, "_is_npu", False),
-                    mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-                    mock.patch.object(
-                        qsa_kernel,
-                        "is_batch_invariant_mode_enabled",
-                        return_value=False,
-                    ),
-                    mock.patch.object(
-                        torch.cuda, "get_device_capability", return_value=(10, 3)
-                    ),
-                    mock.patch.object(
-                        qsa_kernel,
-                        "_get_flashinfer_gvr2_topk",
-                        side_effect=AssertionError(
-                            "gvr_2 must not be probed for empty logits"
-                        ),
-                    ),
-                ):
-                    self.assertFalse(
-                        qsa_kernel.can_use_flashinfer_gvr2_topk(logits, lengths, 512)
-                    )
-                    out = qsa_kernel.qsa_fast_topk_zero_start(logits, lengths, topk=512)
-                self.assertEqual(out.shape, (logits.shape[0], 512))
-                self.assertEqual(out.dtype, torch.int32)
+            with self.subTest(case=name), self._env(err=AssertionError("no probe")):
+                self.assertFalse(qk.can_use_flashinfer_gvr2_topk(lg, ln, 512))
+                out = qk.qsa_fast_topk_zero_start(lg, ln, topk=512)
+                self.assertEqual((out.shape, out.dtype), ((lg.shape[0], 512), I32))
                 self.assertTrue((out == -1).all().item())
 
-    def test_noncontiguous_lengths_rejected_directly_and_normalized_in_zero_start(
-        self,
-    ):
-        logits = _FakeCudaTensor((4, 1024), dtype=torch.float32)
-        noncontig_lengths = torch.tensor(
-            [1024, 0, 1024, 0, 1024, 0, 1024, 0], dtype=torch.int32
-        )[::2]
-        self.assertFalse(noncontig_lengths.is_contiguous())
-        wrong_ndim = torch.full((4, 1), 1024, dtype=torch.int32)
-        wrong_len = torch.full((3,), 1024, dtype=torch.int32)
-        wrong_dtype = torch.full((4,), 1024, dtype=torch.int64)
-
-        expected = torch.zeros((4, 512), dtype=torch.int32)
-        seen_lengths: list[torch.Tensor] = []
-
-        def fake_top_k_varlen(_logits, lens, _topk, **_kwargs):
-            seen_lengths.append(lens)
-            return expected, None
-
-        with (
-            mock.patch.object(qsa_kernel, "_is_npu", False),
-            mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-            mock.patch.object(
-                qsa_kernel, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            mock.patch.object(
-                torch.cuda, "get_device_capability", return_value=(10, 3)
-            ),
-            mock.patch.object(
-                qsa_kernel,
-                "_get_flashinfer_gvr2_topk",
-                return_value=(fake_top_k_varlen, lambda *a, **kw: True),
-            ),
-        ):
-            for bad_lens in (noncontig_lengths, wrong_ndim, wrong_len, wrong_dtype):
-                self.assertFalse(
-                    qsa_kernel.can_use_flashinfer_gvr2_topk(logits, bad_lens, 512)
-                )
-            out = qsa_kernel.qsa_fast_topk_zero_start(
-                logits, noncontig_lengths, topk=512
-            )
-
-        self.assertIs(out, expected)
-        self.assertEqual(len(seen_lengths), 1)
-        self.assertTrue(seen_lengths[0].is_contiguous())
-        self.assertEqual(seen_lengths[0].dtype, torch.int32)
-
-    def test_missing_check_fn_falls_back_safely_to_jit_fast_topk(self):
-        logits = _FakeCudaTensor((4, 1024), dtype=torch.float32)
-        lengths = torch.full((4,), 1024, dtype=torch.int32)
-        expected = torch.full((4, 512), 3, dtype=torch.int32)
-        jit_calls: list[tuple] = []
-
-        fake_fast_topk_mod = ModuleType("sglang.kernels.ops.attention.fast_topk")
-
-        def fake_fast_topk(*args, **kwargs):
-            jit_calls.append((args, kwargs))
-            return expected
-
-        fake_fast_topk_mod.fast_topk = fake_fast_topk
-
-        with (
-            mock.patch.dict(
-                sys.modules,
-                {"sglang.kernels.ops.attention.fast_topk": fake_fast_topk_mod},
-            ),
-            mock.patch.object(qsa_kernel, "_is_npu", False),
-            mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-            mock.patch.object(
-                qsa_kernel, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            mock.patch.object(
-                torch.cuda, "get_device_capability", return_value=(10, 3)
-            ),
-            mock.patch.object(
-                qsa_kernel,
-                "_get_flashinfer_gvr2_topk",
-                return_value=(
-                    lambda *a, **kw: (_ for _ in ()).throw(
-                        AssertionError("gvr_2 must not run without check_fn")
-                    ),
-                    None,
-                ),
-            ),
-        ):
-            self.assertFalse(
-                qsa_kernel.can_use_flashinfer_gvr2_topk(logits, lengths, 512)
-            )
-            out = qsa_kernel.qsa_fast_topk_zero_start(logits, lengths, topk=512)
-
-        self.assertIs(out, expected)
-        self.assertEqual(len(jit_calls), 1)
-        self.assertEqual(jit_calls[0][1]["topk"], 512)
+        lg = _Fake((4, 1024))
+        nc = torch.tensor([1024, 0] * 4, dtype=I32)[::2]
+        exp, seen = torch.zeros((4, 512), dtype=I32), []
+        gvr2 = (
+            lambda _l, lens, _k, **_kw: seen.append(lens) or (exp, None),
+            lambda *a, **k: 1,
+        )
+        with self._env(gvr2=gvr2):
+            for bad in (
+                nc,
+                torch.full((4, 1), 1024, dtype=I32),
+                torch.full((3,), 1024, dtype=I32),
+                torch.full((4,), 1024, dtype=torch.int64),
+            ):
+                self.assertFalse(qk.can_use_flashinfer_gvr2_topk(lg, bad, 512))
+            out = qk.qsa_fast_topk_zero_start(lg, nc, topk=512)
+        self.assertIs(out, exp)
+        self.assertTrue(seen[0].is_contiguous() and seen[0].dtype == I32)
 
     def test_select_prefill_tokens_aligns_relative_width_to_4(self):
         rows = 4
-        q = _FakeCudaTensor((rows, 4, 128), dtype=torch.bfloat16)
-        compressed_keys = _FakeCudaTensor((2048, 1, 128), dtype=torch.bfloat16)
-        row_starts = torch.zeros(rows, dtype=torch.int32)
-        query_positions = torch.arange(rows, dtype=torch.int32)
-        seq_lens_rows = torch.full((rows,), 2048, dtype=torch.int32)
+        q, ck = (
+            _Fake((rows, 4, 128), dtype=torch.bfloat16),
+            _Fake((2048, 1, 128), dtype=torch.bfloat16),
+        )
+        rs, pos, sl = (
+            torch.zeros(rows, dtype=I32),
+            torch.arange(rows, dtype=I32),
+            torch.full((rows,), 2048, dtype=I32),
+        )
+        sw, gw = [], []
 
-        seen_widths: list[int] = []
-        gvr2_widths: list[int] = []
+        def fake_rel(_q, _ck, _s, _e, w: int, _sc=None, _min: int = 0):
+            sw.append(w)
+            return _Fake((rows, w))
 
-        def fake_prefill_relative(
-            _q,
-            _ck,
-            _starts,
-            _ends,
-            width: int,
-            _score_scale=None,
-            _min_scored_len: int = 0,
-        ):
-            seen_widths.append(width)
-            return _FakeCudaTensor((rows, width), dtype=torch.float32)
+        def fake_var(lg, _ln, k, **_kw):
+            gw.append(lg.shape[1])
+            return torch.full((rows, k), 5, dtype=I32), None
 
-        def fake_top_k_varlen(logits, _lens, topk, **_kwargs):
-            gvr2_widths.append(logits.shape[1])
-            return torch.full((rows, topk), 5, dtype=torch.int32), None
-
-        indexer = SimpleNamespace(block_topk=512, token_topk=2048, compress_ratio=4)
-        inputs = [1, 513, 1025, 1026, 1027, 1028]
+        idx = NS(block_topk=512, token_topk=2048, compress_ratio=4)
         with (
-            mock.patch.object(qsa_kernel, "_is_npu", False),
-            mock.patch.object(qsa_indexer_mod, "_is_npu", False),
-            mock.patch.object(qsa_indexer_mod, "HAS_TILELANG", True),
-            mock.patch.object(qsa_kernel, "is_hip", return_value=False),
-            mock.patch.object(
-                qsa_kernel, "is_batch_invariant_mode_enabled", return_value=False
-            ),
-            mock.patch.object(
-                torch.cuda, "get_device_capability", return_value=(10, 3)
-            ),
-            mock.patch.object(
-                qsa_kernel,
-                "_get_flashinfer_gvr2_topk",
-                return_value=(fake_top_k_varlen, lambda *a, **kw: True),
-            ),
-            mock.patch.object(
-                qsa_indexer_mod, "qsa_mqa_prefill_relative", fake_prefill_relative
-            ),
+            self._env(gvr2=(fake_var, lambda *a, **k: 1)),
+            mock.patch.object(qi, "HAS_TILELANG", True),
+            mock.patch.object(qi, "qsa_mqa_prefill_relative", fake_rel),
         ):
-            for max_row_keys in inputs:
-                row_ends = torch.full((rows,), max_row_keys, dtype=torch.int32)
-                out = qsa_indexer_mod.QSAIndexer.select_prefill_tokens(
-                    indexer,
+            for mk in (1, 513, 1025, 1026, 1027, 1028):
+                out = qi.QSAIndexer.select_prefill_tokens(
+                    idx,
                     q=q,
-                    compressed_keys=compressed_keys,
-                    row_starts=row_starts,
-                    row_ends=row_ends,
-                    query_positions=query_positions,
-                    sequence_lengths_for_rows=seq_lens_rows,
-                    max_row_keys=max_row_keys,
+                    compressed_keys=ck,
+                    row_starts=rs,
+                    row_ends=torch.full((rows,), mk, dtype=I32),
+                    query_positions=pos,
+                    sequence_lengths_for_rows=sl,
+                    max_row_keys=mk,
                     defer_expansion=True,
                 )
                 self.assertEqual(out.shape, (rows, 512))
                 self.assertTrue((out == 5).all().item())
-
-        expected_widths = [4, 516, 1028, 1028, 1028, 1028]
-        self.assertEqual(seen_widths, expected_widths)
-        self.assertEqual(gvr2_widths, expected_widths)
+        self.assertEqual(sw, [4, 516, 1028, 1028, 1028, 1028])
+        self.assertEqual(gw, sw)
 
 
 if __name__ == "__main__":

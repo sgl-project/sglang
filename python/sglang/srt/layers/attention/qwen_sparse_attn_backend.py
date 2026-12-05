@@ -1864,27 +1864,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
             return False
-        storage = self._get_kv_storage()
-        if storage is None or getattr(storage, "use_hnd", False):
-            return False
         geom = self._get_flashinfer_prefill_pool_geometry()
-        if geom is None:
+        if geom is None or self._flashinfer_prefill_tp_q_heads <= 0:
             return False
         kv_dtype, head_dim, kv_heads, page_size = geom
-        q_heads = self._flashinfer_prefill_tp_q_heads
-        if q_heads <= 0:
-            return False
         runner_dtype = getattr(self.runner, "dtype", None)
-        q_dtype = runner_dtype if isinstance(runner_dtype, torch.dtype) else None
         return is_flashinfer_qsa_prefill_supported(
             kv_dtype=kv_dtype,
             block_size=self.compress_ratio,
             block_topk=self.qsa_profile.block_topk,
             head_dim=head_dim,
-            num_q_heads=q_heads,
+            num_q_heads=self._flashinfer_prefill_tp_q_heads,
             num_kv_heads=kv_heads,
             page_size=page_size,
-            q_dtype=q_dtype,
+            q_dtype=runner_dtype if isinstance(runner_dtype, torch.dtype) else None,
         )
 
     def _uses_block_indices(self, indices):
@@ -1974,50 +1967,39 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _resolve_extend_seq_lens_cpu(
-        forward_batch,
-        metadata: Optional[QwenSparseAttnMetadata] = None,
+        forward_batch, metadata: Optional[QwenSparseAttnMetadata] = None
     ) -> Tuple[List[int], List[int]]:
-        extend_seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
-        if extend_seq_lens_cpu is not None:
-            extend_vals = (
-                extend_seq_lens_cpu.tolist()
-                if isinstance(extend_seq_lens_cpu, torch.Tensor)
-                else extend_seq_lens_cpu
+        def _as_ints(src, limit=None):
+            if isinstance(src, torch.Tensor):
+                src = (src[:limit] if limit is not None else src).cpu().tolist()
+            elif limit is not None:
+                src = src[:limit]
+            return [int(x) for x in src]
+
+        ext_src = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if ext_src is None:
+            ext_src = getattr(forward_batch, "extend_seq_lens", None)
+        if ext_src is None:
+            raise ValueError(
+                "QSA extend requires extend_seq_lens or extend_seq_lens_cpu"
             )
-            extend_lens = [int(x) for x in extend_vals]
-        else:
-            extend_seq_lens = getattr(forward_batch, "extend_seq_lens", None)
-            if extend_seq_lens is None:
-                raise ValueError(
-                    "QSA extend requires extend_seq_lens or extend_seq_lens_cpu"
-                )
-            extend_lens = [int(x) for x in extend_seq_lens.cpu().tolist()]
+        extend_lens = _as_ints(ext_src)
         num_reqs = len(extend_lens)
         if metadata is not None and num_reqs != metadata.sequence_lengths.numel():
             raise ValueError(
-                "QSA extend request count mismatch: "
-                f"extend_seq_lens={num_reqs}, "
-                f"metadata={metadata.sequence_lengths.numel()}"
+                f"QSA extend request count mismatch: extend_seq_lens={num_reqs}, metadata={metadata.sequence_lengths.numel()}"
             )
-        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
-        if seq_lens_cpu is not None:
-            seq_vals = (
-                seq_lens_cpu.tolist()
-                if isinstance(seq_lens_cpu, torch.Tensor)
-                else seq_lens_cpu
-            )
-            sequence_lens = [int(x) for x in seq_vals[:num_reqs]]
-        else:
-            seq_lens_src = getattr(forward_batch, "seq_lens", None)
-            if seq_lens_src is None and metadata is not None:
-                seq_lens_src = metadata.sequence_lengths
-            if seq_lens_src is None:
-                raise ValueError("QSA extend requires seq_lens or seq_lens_cpu")
-            sequence_lens = [int(x) for x in seq_lens_src[:num_reqs].cpu().tolist()]
+        seq_src = getattr(forward_batch, "seq_lens_cpu", None)
+        if seq_src is None:
+            seq_src = getattr(forward_batch, "seq_lens", None)
+        if seq_src is None and metadata is not None:
+            seq_src = metadata.sequence_lengths
+        if seq_src is None:
+            raise ValueError("QSA extend requires seq_lens or seq_lens_cpu")
+        sequence_lens = _as_ints(seq_src, num_reqs)
         if len(sequence_lens) != num_reqs:
             raise ValueError(
-                "QSA extend sequence length count mismatch: "
-                f"seq_lens={len(sequence_lens)}, extend_seq_lens={num_reqs}"
+                f"QSA extend sequence length count mismatch: seq_lens={len(sequence_lens)}, extend_seq_lens={num_reqs}"
             )
         return extend_lens, sequence_lens
 
@@ -2032,10 +2014,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Hoist per-step FlashInfer QSA prefill metadata once across all QSA layers."""
         key = (device, num_valid_rows, page_size)
         cached = self._flashinfer_prefill_step_cache
-        if cached is not None:
-            ref, cached_key, state = cached
-            if ref() is forward_batch and cached_key == key:
-                return state
+        if cached is not None and cached[0]() is forward_batch and cached[1] == key:
+            return cached[2]
 
         extend_lens, sequence_lens = self._resolve_extend_seq_lens_cpu(
             forward_batch, metadata
@@ -2044,34 +2024,28 @@ class QwenSparseAttnBackend(AttentionBackend):
         cu_seqlens_q_cpu = torch.tensor([0] + extend_lens, dtype=torch.int32).cumsum(
             0, dtype=torch.int32
         )
-        if getattr(forward_batch, "extend_seq_lens", None) is not None:
-            extend_lens_gpu = forward_batch.extend_seq_lens[:num_reqs].to(
-                device=device, dtype=torch.int32
-            )
-        else:
-            extend_lens_gpu = torch.tensor(
-                extend_lens, dtype=torch.int32, device=device
-            )
-        if getattr(forward_batch, "seq_lens", None) is not None:
-            seq_lens_gpu = (
-                forward_batch.seq_lens[:num_reqs]
-                .to(device=device, dtype=torch.int32)
-                .contiguous()
-            )
-        else:
-            seq_lens_gpu = torch.tensor(sequence_lens, dtype=torch.int32, device=device)
+        ext_fb = getattr(forward_batch, "extend_seq_lens", None)
+        extend_lens_gpu = (
+            ext_fb[:num_reqs].to(device=device, dtype=torch.int32)
+            if ext_fb is not None
+            else torch.tensor(extend_lens, dtype=torch.int32, device=device)
+        )
+        seq_fb = getattr(forward_batch, "seq_lens", None)
+        seq_lens_gpu = (
+            seq_fb[:num_reqs].to(device=device, dtype=torch.int32).contiguous()
+            if seq_fb is not None
+            else torch.tensor(sequence_lens, dtype=torch.int32, device=device)
+        )
         prefix_lens_gpu = (seq_lens_gpu - extend_lens_gpu).clamp_min(0)
         cu_seqlens_q = F.pad(
             extend_lens_gpu.cumsum(0, dtype=torch.int32), (1, 0)
         ).contiguous()
 
         req_indices = forward_batch.req_pool_indices[:num_reqs].long()
-        max_seq = max(sequence_lens, default=1)
-        raw_pages = max(1, (max_seq + page_size - 1) // page_size)
+        raw_pages = max(1, (max(sequence_lens, default=1) + page_size - 1) // page_size)
         req_to_token = self.req_to_token_pool.req_to_token
         max_avail_pages = req_to_token.shape[1] // page_size
-        # Bucket page-table width to 64-page (4096-token) boundaries so repeat
-        # prefills of similar lengths hit the cached FlashInfer wrapper plan.
+        # Bucket page-table width to 64-page (4096-token) steps for wrapper plan hits.
         bucket_pages = ((raw_pages + 63) // 64) * 64
         num_pages = (
             min(max_avail_pages, bucket_pages)
@@ -2088,22 +2062,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             .to(torch.int32)
             .contiguous()
         )
-
         token_to_req = (
             metadata.token_to_batch_idx[:num_valid_rows]
             .to(device=device, dtype=torch.int32)
             .contiguous()
         )
-        token_to_req_long = token_to_req.long()
+        t2r_long = token_to_req.long()
         logical_positions = (
             torch.arange(num_valid_rows, device=device, dtype=torch.int32)
-            - cu_seqlens_q.index_select(0, token_to_req_long)
-            + prefix_lens_gpu.index_select(0, token_to_req_long)
+            - cu_seqlens_q.index_select(0, t2r_long)
+            + prefix_lens_gpu.index_select(0, t2r_long)
         ).contiguous()
         qo_indptr = self._flashinfer_prefill_cache.prepare_qo_indptr(
-            cu_seqlens_q_cpu,
-            num_valid_rows,
-            device=device,
+            cu_seqlens_q_cpu, num_valid_rows, device=device
         )
         skip_zero_partial_tail = all(
             s % self.compress_ratio == 0 for s in sequence_lens
@@ -2257,23 +2228,20 @@ class QwenSparseAttnBackend(AttentionBackend):
                     q_dtype=q.dtype,
                 )
             ):
-                metadata = self._resolve_metadata(forward_batch)
                 (
                     block_table,
                     seq_lens_tensor,
                     token_to_req,
                     logical_positions,
                     qo_indptr,
-                    skip_zero_partial_tail,
+                    skip_tail,
                 ) = self._get_or_build_flashinfer_prefill_step(
                     forward_batch,
-                    metadata,
+                    self._resolve_metadata(forward_batch),
                     q.device,
                     num_valid_rows,
                     page_size,
                 )
-                # QSA stores K/V unscaled across all paths (matching
-                # _forward_trtllm_sparse, _forward_extend_cp, and sparse_attn.py).
                 output = qsa_sparse_paged_prefill_flashinfer(
                     q,
                     k_buffer,
@@ -2286,11 +2254,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                     page_size=page_size,
                     block_size=self.compress_ratio,
                     scale=layer.scaling,
-                    k_scale=1.0,
-                    v_scale=1.0,
                     qo_indptr=qo_indptr,
                     prefill_cache=self._flashinfer_prefill_cache,
-                    skip_zero_partial_tail=skip_zero_partial_tail,
+                    skip_zero_partial_tail=skip_tail,
                 )
                 return self._pad_extend_output(output, num_output_rows)
 
@@ -3266,128 +3232,86 @@ def prewarm_qsa_prefill_kernels(
         else torch.bfloat16
     )
 
-    def _unique_bucket_qs(is_fp8: bool) -> list[int]:
-        seen = set()
-        qs: list[int] = []
-        for candidate_q in (16, 48, 96, 256, 2048):
-            cfg = _get_best_config(candidate_q, is_fp8=is_fp8)
+    def _unique_qs(is_fp8: bool) -> list[int]:
+        seen, qs = set(), []
+        for q_len in (16, 48, 96, 256, 2048):
+            cfg = _get_best_config(q_len, is_fp8=is_fp8)
             if cfg not in seen:
                 seen.add(cfg)
-                qs.append(candidate_q)
+                qs.append(q_len)
         return qs
 
+    def _q_and_idx(tq: int, nq: int, hd: int):
+        q = torch.zeros((tq, nq, hd), dtype=q_dtype, device=device)
+        idx = torch.full((tq, final_topk), -1, dtype=torch.int32, device=device)
+        idx[:, 0] = 0
+        return q, idx
+
     runs = 0
-    for (num_q_heads, num_kv_heads, head_dim), _layer_id in attn_geoms.items():
-        scale = head_dim**-0.5
-        # Warm non-prefix (_sparse_gqa_prefill) for BF16/FP16 configs.
-        for total_q in _unique_bucket_qs(is_fp8=False):
-            q = torch.zeros(
-                (total_q, num_q_heads, head_dim), dtype=q_dtype, device=device
-            )
-            indices = torch.full(
-                (total_q, final_topk), -1, dtype=torch.int32, device=device
-            )
-            indices[:, 0] = 0
-            cu_q_1 = torch.tensor([0, 1], dtype=torch.int32, device=device)
-            k_flat = torch.zeros(
-                (total_q, num_kv_heads, head_dim), dtype=q_dtype, device=device
-            )
-            v_flat = torch.zeros_like(k_flat)
+    for (nq, nkv, hd), _ in attn_geoms.items():
+        scale = hd**-0.5
+        cu_1 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        for tq in _unique_qs(False):
+            q, idx = _q_and_idx(tq, nq, hd)
+            kf = torch.zeros((tq, nkv, hd), dtype=q_dtype, device=device)
             sparse_gqa_fwd_interface_triton(
-                q, k_flat, v_flat, 1, indices, cu_q_1, scale
+                q, kf, torch.zeros_like(kf), 1, idx, cu_1, scale
             )
             runs += 1
-        # Warm paged-prefix (_resolve_prefill_slots + _sparse_gqa_chunk_prefill)
-        # with a 2-slot contiguous NHD scratch buffer (same per-slot/head strides
-        # and dtype as the full NHD pool, without touching or dequantizing it).
-        k_scratch = torch.zeros(
-            (2, num_kv_heads, head_dim), dtype=kv_dtype, device=device
-        )
-        v_scratch = torch.zeros_like(k_scratch)
-        slot_table = torch.zeros((2, slot_width), dtype=slot_dtype, device=device)
-        seq_lens = torch.ones((2,), dtype=torch.int32, device=device)
-        cu_q_2 = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
-        for total_q in _unique_bucket_qs(is_fp8=k_scratch.element_size() == 1):
-            q = torch.zeros(
-                (total_q, num_q_heads, head_dim), dtype=q_dtype, device=device
-            )
-            indices = torch.full(
-                (total_q, final_topk), -1, dtype=torch.int32, device=device
-            )
-            indices[:, 0] = 0
+        # 2-slot NHD scratch warms paged-prefix without touching/dequantizing full pool.
+        ks = torch.zeros((2, nkv, hd), dtype=kv_dtype, device=device)
+        vs = torch.zeros_like(ks)
+        st = torch.zeros((2, slot_width), dtype=slot_dtype, device=device)
+        sl = torch.ones((2,), dtype=torch.int32, device=device)
+        cu_2 = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        for tq in _unique_qs(ks.element_size() == 1):
+            q, idx = _q_and_idx(tq, nq, hd)
             sparse_gqa_paged_prefill_triton(
-                q,
-                k_scratch,
-                v_scratch,
-                slot_table,
-                indices,
-                cu_q_2,
-                seq_lens,
-                scale,
-                max_q=1,
+                q, ks, vs, st, idx, cu_2, sl, scale, max_q=1
             )
             runs += 1
 
-    # Warm _gather_qsa_compressed_keys_kernel (do_not_specialize covers dynamic strides/counts).
     if attn_geoms and hasattr(pool, "get_qsa_compressed_k_buffer"):
-        first_layer_id = next(iter(attn_geoms.values()))
         try:
-            comp_buf = pool.get_qsa_compressed_k_buffer(first_layer_id)
+            comp_buf = pool.get_qsa_compressed_k_buffer(next(iter(attn_geoms.values())))
         except Exception:
             comp_buf = None
         if comp_buf is not None:
-            comp_slot_table = torch.zeros(
+            cst = torch.zeros(
                 (1, max(16, pool.qsa_compress_ratio * 4)),
                 dtype=slot_dtype,
                 device=device,
             )
-            cu_blocks = torch.tensor([0, 2], dtype=torch.int32, device=device)
+            cu_b = torch.tensor([0, 2], dtype=torch.int32, device=device)
             gather_qsa_compressed_keys(
-                comp_buf, comp_slot_table, cu_blocks, 2, 2, pool.qsa_compress_ratio
+                comp_buf, cst, cu_b, 2, 2, pool.qsa_compress_ratio
             )
             runs += 1
 
     if HAS_TILELANG:
         from sglang.srt.layers.attention.qsa.mqa import _prefill_key_splits
 
-        indexer_geoms = {
+        idx_geoms = {
             (m.index_n_heads, m.index_head_dim, m.block_topk)
             for m in model.modules()
             if isinstance(m, QSAIndexer)
         }
-        scoring_dtype = pool.qsa_compressed_dtype
-        for index_n_heads, index_head_dim, block_topk in indexer_geoms:
-            k_comp = torch.zeros(
-                (64, 1, index_head_dim), dtype=scoring_dtype, device=device
-            )
-            block_q = max(1, 128 // index_n_heads)
-            min_scored_len = QSAIndexer.prefill_min_scored_len(block_topk)
-            seen_splits = set()
-            for rows, width in (
-                (block_q, 4096),
-                (block_q * 4, 4096),
-                (block_q * 16, 4096),
-                (block_q * 32, 4096),
-                (block_q * 64, 4096),
-                (block_q * 128, 4096),
-                (block_q * 256, 4096),
-                (block_q, 64),
-            ):
-                row_blocks = (rows + block_q - 1) // block_q
-                ks = _prefill_key_splits(row_blocks, width, 64, device)
-                if ks in seen_splits:
+        sdt = pool.qsa_compressed_dtype
+        for nh, hd, btopk in idx_geoms:
+            kc = torch.zeros((64, 1, hd), dtype=sdt, device=device)
+            bq = max(1, 128 // nh)
+            msl = QSAIndexer.prefill_min_scored_len(btopk)
+            seen_s = set()
+            shapes = [(bq * m, 4096) for m in (1, 4, 16, 32, 64, 128, 256)] + [(bq, 64)]
+            for rows, w in shapes:
+                ks = _prefill_key_splits((rows + bq - 1) // bq, w, 64, device)
+                if ks in seen_s:
                     continue
-                seen_splits.add(ks)
-                q_idx = torch.zeros(
-                    (rows, index_n_heads, index_head_dim),
-                    dtype=scoring_dtype,
-                    device=device,
-                )
-                starts = torch.zeros(rows, dtype=torch.int32, device=device)
-                ends = torch.ones(rows, dtype=torch.int32, device=device)
-                qsa_mqa_prefill_relative(
-                    q_idx, k_comp, starts, ends, width, None, min_scored_len
-                )
+                seen_s.add(ks)
+                qi = torch.zeros((rows, nh, hd), dtype=sdt, device=device)
+                z = torch.zeros(rows, dtype=torch.int32, device=device)
+                o = torch.ones(rows, dtype=torch.int32, device=device)
+                qsa_mqa_prefill_relative(qi, kc, z, o, w, None, msl)
                 runs += 1
 
     if runs:

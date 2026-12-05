@@ -22,23 +22,22 @@ _device_capability_cache: dict[int, tuple[int, int]] = {}
 
 
 def _get_cuda_device_capability(device: torch.device) -> Optional[tuple[int, int]]:
-    if device.type == "cuda":
-        dev_idx = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
-        cached = _device_capability_cache.get(dev_idx)
-        if cached is not None:
-            return cached
-        try:
-            cc = torch.cuda.get_device_capability(dev_idx)
-        except Exception:
-            return None
-        _device_capability_cache[dev_idx] = cc
-        return cc
+    dev_idx = (
+        (device.index if device.index is not None else torch.cuda.current_device())
+        if device.type == "cuda"
+        else None
+    )
+    if dev_idx is not None and dev_idx in _device_capability_cache:
+        return _device_capability_cache[dev_idx]
     try:
-        return torch.cuda.get_device_capability(device)
+        cc = torch.cuda.get_device_capability(
+            dev_idx if dev_idx is not None else device
+        )
     except Exception:
         return None
+    if dev_idx is not None:
+        _device_capability_cache[dev_idx] = cc
+    return cc
 
 
 def _get_flashinfer_gvr2_topk():
@@ -53,23 +52,14 @@ def _get_flashinfer_gvr2_topk():
                 _fi_topk_varlen, "_gvr2_top_k_varlen_check", None
             )
         except Exception:
-            _flashinfer_gvr2_topk_fn = None
-            _flashinfer_gvr2_check_fn = None
+            _flashinfer_gvr2_topk_fn = _flashinfer_gvr2_check_fn = None
     return _flashinfer_gvr2_topk_fn, _flashinfer_gvr2_check_fn
 
 
 def can_use_flashinfer_gvr2_topk(
-    logits: torch.Tensor,
-    lengths: torch.Tensor,
-    topk: int,
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
 ) -> bool:
-    """Return whether FlashInfer ``top_k_varlen(..., backend='gvr_2')`` can run.
-
-    ``gvr_2`` requires datacenter Blackwell/Rubin (SM100/103/107), CuTe DSL,
-    zero-based row offsets, fp32 2-D contiguous-inner logits with 16-byte
-    alignment and 4-element row stride alignment, and K == 512.
-    Batch-invariant mode stays on ``top_k_ragged_transform(deterministic=True)``.
-    """
+    """Return whether FlashInfer ``top_k_varlen(..., backend='gvr_2')`` can run."""
     if (
         _is_npu
         or is_hip()
@@ -86,31 +76,21 @@ def can_use_flashinfer_gvr2_topk(
         or lengths.dtype != torch.int32
         or lengths.device != logits.device
         or not lengths.is_contiguous()
+        or (logits.shape[0] > 1 and logits.stride(0) < logits.shape[1])
     ):
         return False
-    if logits.shape[0] > 1 and logits.stride(0) < logits.shape[1]:
-        return False
     npad = logits.stride(0) if logits.shape[0] > 1 else logits.shape[1]
-    if npad % 4 != 0 or (logits.data_ptr() & 15) != 0:
+    if (
+        npad % 4 != 0
+        or (logits.data_ptr() & 15) != 0
+        or _get_cuda_device_capability(logits.device) not in _FLASHINFER_GVR2_CCS
+    ):
         return False
-
-    cc = _get_cuda_device_capability(logits.device)
-    if cc not in _FLASHINFER_GVR2_CCS:
-        return False
-
     topk_fn, check_fn = _get_flashinfer_gvr2_topk()
     if topk_fn is None or check_fn is None:
         return False
     try:
-        return bool(
-            check_fn(
-                logits,
-                lengths,
-                topk,
-                compress_ratio=1,
-                backend="gvr_2",
-            )
-        )
+        return bool(check_fn(logits, lengths, topk, compress_ratio=1, backend="gvr_2"))
     except Exception:
         return False
 
@@ -199,25 +179,12 @@ def qsa_fast_topk(
 
 
 def qsa_fast_topk_zero_start(
-    logits: torch.Tensor,
-    lengths: torch.Tensor,
-    topk: int,
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
 ) -> torch.Tensor:
-    """Zero-based row top-K for QSA decode and relative prefill.
-
-    On datacenter Blackwell/Rubin (SM100/103/107) in regular mode, dispatches
-    to FlashInfer's self-sampling ``top_k_varlen(..., backend='gvr_2')`` kernel
-    (with ``compress_ratio=1`` because ``lengths`` are already in compressed
-    block units). Like SGLang's JIT ``fast_topk``, ``gvr_2`` skips score reads
-    for short rows (``length <= topk``) and emits ``0..length-1`` plus ``-1``
-    padding, preserving the ``min_scored_len`` contract in ``qsa_mqa_decode``.
-    """
+    """Zero-based row top-K for QSA decode and relative prefill (gvr_2 on Blackwell)."""
     if logits.shape[0] == 0 or logits.shape[1] == 0:
         return torch.full(
-            (logits.shape[0], topk),
-            -1,
-            dtype=torch.int32,
-            device=logits.device,
+            (logits.shape[0], topk), -1, dtype=torch.int32, device=logits.device
         )
     lengths_i32 = lengths.to(device=logits.device, dtype=torch.int32).contiguous()
     if not _is_npu and logits.is_cuda:
@@ -238,19 +205,13 @@ def qsa_fast_topk_zero_start(
         if can_use_flashinfer_gvr2_topk(logits, lengths_i32, topk):
             topk_fn, _ = _get_flashinfer_gvr2_topk()
             return topk_fn(
-                logits,
-                lengths_i32,
-                topk,
-                compress_ratio=1,
-                backend="gvr_2",
+                logits, lengths_i32, topk, compress_ratio=1, backend="gvr_2"
             )[0]
         if topk == 512:
             from sglang.kernels.ops.attention.fast_topk import fast_topk
 
             return fast_topk(logits, lengths_i32, topk=512, row_starts=None)
-
-    row_starts = torch.zeros_like(lengths_i32)
-    return qsa_fast_topk(logits, row_starts, lengths_i32, topk=topk)
+    return qsa_fast_topk(logits, torch.zeros_like(lengths_i32), lengths_i32, topk=topk)
 
 
 def torch_expand_qsa_block_indices(
