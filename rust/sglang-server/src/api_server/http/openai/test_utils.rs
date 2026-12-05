@@ -55,6 +55,7 @@ pub(crate) fn core_handle() -> CoreHandle {
         crate::api_server::handlers::CoreConfig {
             response_capacity: 8,
             response_activity: Default::default(),
+            thread_panics: Default::default(),
             startup_ready: false,
             is_disaggregation: false,
             mm_limits: Default::default(),
@@ -168,6 +169,7 @@ pub(super) fn frontend_closed() -> CoreHandle {
         crate::api_server::handlers::CoreConfig {
             response_capacity: 8,
             response_activity: Default::default(),
+            thread_panics: Default::default(),
             startup_ready: false,
             is_disaggregation: false,
             mm_limits: Default::default(),
@@ -260,6 +262,7 @@ fn answering_app_state_built(
         crate::api_server::handlers::CoreConfig {
             response_capacity: 8,
             response_activity: Default::default(),
+            thread_panics: Default::default(),
             startup_ready: false,
             is_disaggregation: false,
             mm_limits: Default::default(),

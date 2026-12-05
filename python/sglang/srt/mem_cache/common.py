@@ -342,6 +342,7 @@ def backup_kv_cache(
     if req.seqlen <= 1:
         return True
 
+    token_to_kv_pool_allocator.get_kvcache().prepare_backup([req])
     unified_cache = cast("UnifiedRadixCache", tree_cache)
     req.kv.retraction_backup = unified_cache.backup_kv_cache(req)
     return req.kv.retraction_backup is not None

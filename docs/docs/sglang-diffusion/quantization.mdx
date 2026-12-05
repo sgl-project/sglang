@@ -171,9 +171,9 @@ backend.
     </tr>
     <tr>
       <td><code>comfy-fp8</code></td>
-      <td>One selected Comfy safetensors file with per-layer <code>comfy_quant</code> metadata</td>
+      <td>One selected Comfy safetensors file with per-layer <code>comfy_quant</code> metadata, or an older ComfyUI <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> file (one <code>scale_weight</code> per layer, or none)</td>
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
-      <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs</td>
+      <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs; Wan <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files (Comfy-Org and Kijai layouts)</td>
       <td>None</td>
       <td>CUDA; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul.</td>
     </tr>
@@ -956,6 +956,39 @@ component-loading instructions and hardware requirements.
 - On disk, the quantization config stays `quant_method=modelopt` with
   `quant_algo=NVFP4`; the `modelopt-nvfp4` label here is again a documentation
   family name rather than a serialized config key.
+
+## ComfyUI FP8 files
+
+ComfyUI distributes many DiTs as one FP8 safetensors file. Files written with
+`comfy_quant` metadata are covered by `comfy-fp8` in the table above. Older
+files carry no metadata: `fp8_scaled` releases (Comfy-Org's
+`wan2.1_t2v_14B_fp8_scaled.safetensors`, Kijai's `*_fp8_e4m3fn_scaled_KJ`) store
+one `scale_weight` per layer, and plain `fp8_e4m3fn` files store none. SGLang
+recognizes both from the tensor dtypes and names, so no `--quantization` flag is
+needed:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --transformer-weights-path \
+    Comfy-Org/Wan-2.1/split_files/diffusion_models/wan2.1_t2v_14B_fp8_scaled.safetensors \
+  --prompt "A corgi running along a sunny beach" \
+  --height 480 --width 832 --num-frames 33 \
+  --save-output
+```
+
+On 1x RTX PRO 6000 Blackwell, Comfy-Org's Wan2.1 T2V 14B `fp8_scaled` file
+(13.3 GiB, 406 FP8 layers) produced 480x832, 33-frame video at 20.1 dB PSNR /
+0.78 SSIM against BF16 with the same seed, and Kijai's
+`Wan2_1-T2V-14B_fp8_e4m3fn_scaled_KJ` (one-element scales) 17.7 dB / 0.68.
+Comfy-Org's `qwen_image_2512_fp8_e4m3fn.safetensors` keeps every tensor in FP8
+under the `model.diffusion_model.` prefix; it loads with
+`--model-path Qwen/Qwen-Image-2512` at 23.8 dB / 0.88 for a 1024x1024 image.
+
+Linears inside the DiT run the FP8 GEMM with per-tensor weight scales and
+dynamic activation scales. Embedders and the final projection, which SGLang
+builds unquantized, load as `weight * scale_weight`. `float8_e5m2` files are
+rejected; use the e4m3fn release of the same checkpoint.
 
 ## GGUF
 
