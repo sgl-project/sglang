@@ -816,12 +816,9 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.supports_fast_match_prefix()
 
     def probes_external_store(self) -> bool:
-        # PD decode has no linker load-back path; prefetch mode looks up on enqueue.
-        return (
-            self.linker is not None
-            and self.linker.load_mode != "prefetch"
-            and get_disagg().disaggregation_mode != "decode"
-        )
+        # PD decode has no linker load-back path. Prefetch mode probes too: a
+        # refused or evicted prefetch leaves admission to find the hit again.
+        return self.linker is not None and get_disagg().disaggregation_mode != "decode"
 
     def touch_prefix(self, key: RadixKey) -> None:
         # Tree walk only; skips match_prefix's session shortcut, finalizers and linker.
