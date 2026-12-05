@@ -2,6 +2,7 @@
 title: MiniMax-M3.1
 description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA and AMD."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

@@ -560,6 +560,17 @@ class ExecMamba(msgspec.Struct):
         doc="Whether the hybrid-mamba radix cache keeps its extra state "
         "buffer: the radix cache is on and the strategy asks for one.",
     )
+    enable_mamba_decode_tracking = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.mamba_decode_tracking_of",
+        doc="Whether decode records reusable Mamba checkpoints.",
+    )
+    disable_mamba_decode_tracking: A[
+        bool,
+        Arg(
+            help="Skip decode checkpoint tracking. The caller owns prompt checkpoint publication.",
+            no_cli=True,
+        ),
+    ] = False
     decode_state_free_radix = Derived(
         fn="sglang.srt.arg_groups.model_override_base.decode_state_free_radix_of",
         doc="Whether a PD decode server's radix cache holds FULL KV only and "
@@ -885,9 +896,11 @@ class ExecComm(msgspec.Struct):
             "redistribution; rs and rsv permit fixed-size and variable-size "
             "reduce-scatter respectively; rs+rsv permits both (RSv first). "
             "Unsupported paths fall back to ar. The option applies to the FFN "
-            "stages of decoders built with stage boundaries, where auto resolves "
-            "the model default; other models ignore it. Required attention and "
-            "MoE collectives and all-reduce fusion are unaffected.",
+            "stages of decoders built with stage boundaries and DeepSeek-V4 "
+            "synchronous MoE DP returns. Auto resolves the model default; V4 "
+            "preserves SGLANG_DP_USE_REDUCE_SCATTER defaults. Other models ignore "
+            "it. Required attention, MoE and TBO collectives and all-reduce "
+            "fusion are unaffected.",
             resolvable=True,
         ),
     ] = "auto"
