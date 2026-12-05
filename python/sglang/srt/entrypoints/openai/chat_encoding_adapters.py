@@ -373,8 +373,9 @@ def token_output_sse_chunks(
     content: str,
     tool_calls: list[ToolCall],
 ) -> list[str]:
-    """One streamed step of a token-level output parser: a reasoning chunk, a content
-    chunk, then one chunk per tool call; the step's logprobs ride on the first."""
+    """One streamed step of a token-level output parser: pieces that continue an
+    earlier step's call, a reasoning chunk, a content chunk, then the other tool-call
+    pieces; the step's logprobs ride on its first text chunk."""
     from sglang.srt.entrypoints.openai.protocol import (
         ChatCompletionResponseStreamChoice,
         ChatCompletionStreamResponse,
@@ -382,19 +383,7 @@ def token_output_sse_chunks(
     )
     from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 
-    fields = dict(
-        chunk_id=chunk_id, created=created, model=model, index=index, usage=usage
-    )
-    chunks = []
-    if reasoning:
-        chunks.append(
-            build_sse_content(reasoning_content=reasoning, logprobs=logprobs, **fields)
-        )
-        logprobs = None
-    if content:
-        chunks.append(build_sse_content(content=content, logprobs=logprobs, **fields))
-        logprobs = None
-    for tool_call in tool_calls:
+    def tool_call_chunk(tool_call: ToolCall) -> str:
         chunk = ChatCompletionStreamResponse(
             id=chunk_id,
             created=created,
@@ -408,7 +397,27 @@ def token_output_sse_chunks(
             model=model,
             usage=usage,
         )
-        chunks.append(f"data: {chunk.model_dump_json()}\n\n")
+        return f"data: {chunk.model_dump_json()}\n\n"
+
+    fields = dict(
+        chunk_id=chunk_id, created=created, model=model, index=index, usage=usage
+    )
+    # Unnamed pieces before the first named one continue a call from an earlier step
+    # and precede this step's text, which ends that call for /v1/messages clients.
+    num_continued = next(
+        (i for i, call in enumerate(tool_calls) if call.function.name is not None),
+        len(tool_calls),
+    )
+    chunks = [tool_call_chunk(call) for call in tool_calls[:num_continued]]
+    if reasoning:
+        chunks.append(
+            build_sse_content(reasoning_content=reasoning, logprobs=logprobs, **fields)
+        )
+        logprobs = None
+    if content:
+        chunks.append(build_sse_content(content=content, logprobs=logprobs, **fields))
+        logprobs = None
+    chunks += [tool_call_chunk(call) for call in tool_calls[num_continued:]]
     if logprobs is not None:
         chunks.append(build_sse_content(logprobs=logprobs, **fields))
     return chunks

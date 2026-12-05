@@ -91,6 +91,45 @@ def _inkling2_serving(tokenizer):
     return serving
 
 
+def _stream_chat(adapter, request, chunks, *, incremental):
+    """Streams each chunk of output ids as one Chat step, the last stopping on its
+    final token; returns each step's SSE deltas."""
+    from sglang.srt.runtime_context import get_context
+
+    output_ids = [token_id for chunk in chunks for token_id in chunk]
+    finish = {"type": "stop", "matched": output_ids[-1]}
+    parser_dict, steps = {}, []
+    with get_context().override_server_args(incremental_streaming_output=incremental):
+        for index, chunk in enumerate(chunks):
+            sent = sum(len(previous) for previous in chunks[: index + 1])
+            finish_reason = finish if index == len(chunks) - 1 else None
+            lines = adapter.stream_chat_chunks(
+                content={
+                    "output_ids": chunk if incremental else output_ids[:sent],
+                    "meta_info": {
+                        "id": "chatcmpl-1",
+                        "completion_tokens": sent,
+                        "finish_reason": finish_reason,
+                    },
+                },
+                index=0,
+                request=request,
+                created=0,
+                parser_dict=parser_dict,
+                has_tool_calls={},
+                choice_logprobs=None,
+                finish_reason_type=finish_reason and finish_reason["type"],
+                usage=None,
+            )
+            steps.append(
+                [
+                    json.loads(line[len("data: ") :])["choices"][0]["delta"]
+                    for line in lines
+                ]
+            )
+    return steps
+
+
 _THINKING_CALL_OUTPUT = (
     "<|message_model|>",
     "<|content_thinking|>",
@@ -125,14 +164,44 @@ def _call(body, *, closed=True):
 
 _END_SAMPLING = ("<|content_model_end_sampling|>",)
 _LITERAL = '<|end_message|><|content_invoke_tool_json|> 中文 "quote" \\ tail'
+_NESTED_ARGS = {"q": '} " {[\\', "list": [1, {"a": "]"}], "empty": {}}
 _MALFORMED_CALLS = [
     '{"name":"lookup","args":{"key":"<|end_message|>"}',
     '{"name":"lookup","args":[]}',
     '{"name":7,"args":{}}',
     '"<|content_invoke_tool_json|>"',
+    '{"name":"other","args":{"id":0}}',
+    '{"name":"look\\up","args":{}}',
 ]
 
 
+def _client_calls(parser, tool_calls):
+    """Rejoins call pieces by index as a client does: the names, and the arguments
+    of the calls the parser accepted. A rejected call's arguments never parse."""
+    from sglang.srt.entrypoints.openai.serving_chat import (
+        _incomplete_tool_call_indices,
+    )
+
+    calls = {}
+    for piece in tool_calls:
+        if piece.name is None:
+            calls[piece.index][1] += piece.arguments
+        else:
+            calls[piece.index] = [piece.name, piece.arguments]
+    assert sorted(calls) == list(range(len(calls)))
+    incomplete = _incomplete_tool_call_indices(parser)
+    for index in incomplete:
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(calls[index][1])
+    names = [name for name, _ in calls.values()]
+    return names, [
+        json.loads(arguments)
+        for index, (_, arguments) in sorted(calls.items())
+        if index not in incomplete
+    ]
+
+
+@pytest.mark.parametrize("stream_tool_calls", [False, True])
 @pytest.mark.parametrize("stream_reasoning", [False, True])
 @pytest.mark.parametrize(
     "blocks, reasoning, content, calls",
@@ -209,6 +278,16 @@ _MALFORMED_CALLS = [
             [{"key": _LITERAL}],
             id="literal-framing",
         ),
+        pytest.param(
+            [
+                _call(json.dumps({"name": "lookup", "args": _NESTED_ARGS})),
+                _END_SAMPLING,
+            ],
+            "",
+            "",
+            [_NESTED_ARGS],
+            id="nested-arguments",
+        ),
         *(
             pytest.param(
                 [
@@ -223,13 +302,30 @@ _MALFORMED_CALLS = [
             )
             for index, body in enumerate(_MALFORMED_CALLS)
         ),
+        # Names the reference parser rejects under an empty header.
+        *(
+            pytest.param(
+                [
+                    _message("invoke_tool_json", body),
+                    _call('{"name":"lookup","args":{"id":1}}'),
+                ],
+                "",
+                body,
+                [{"id": 1}],
+                id=f"rejected-name-{index}",
+            )
+            for index, body in enumerate(
+                ['{"name":"","args":{"id":0}}', '{"name":"\\ud800","args":{"id":0}}']
+            )
+        ),
     ],
 )
 def test_blocks_parse_identically_at_every_token_boundary(
-    blocks, reasoning, content, calls, stream_reasoning
+    blocks, reasoning, content, calls, stream_reasoning, stream_tool_calls
 ):
     """Every split and per-token feed yields the batch result: ordered calls,
-    literal marker spellings as text, and malformed calls recovering as text."""
+    literal marker spellings as text, and malformed calls recovering as text.
+    Streamed calls rejoin into the same calls under their header's name."""
     token_ids = _ids(*(piece for block in blocks for piece in block))
     boundaries = [[split, len(token_ids)] for split in range(len(token_ids) + 1)]
     boundaries.append(list(range(1, len(token_ids) + 1)))
@@ -238,6 +334,7 @@ def test_blocks_parse_identically_at_every_token_boundary(
             separate_reasoning=True,
             parse_tool_calls=True,
             stream_reasoning=stream_reasoning,
+            stream_tool_calls=stream_tool_calls,
             spec="inkling2",
         )
         delta, start = InklingOutputDelta(), 0
@@ -246,10 +343,8 @@ def test_blocks_parse_identically_at_every_token_boundary(
             start = end
         delta = delta.merge(parser.finish(token_ids[start:]))
         assert (delta.reasoning, delta.content) == (reasoning, content), ends
-        assert [
-            (call.index, call.name, json.loads(call.arguments))
-            for call in delta.tool_calls
-        ] == [(index, "lookup", arguments) for index, arguments in enumerate(calls)]
+        names, arguments = _client_calls(parser, delta.tool_calls)
+        assert set(names) <= {"lookup"} and arguments == calls, ends
         assert parser.finish() == InklingOutputDelta()
 
 
@@ -317,7 +412,6 @@ def test_held_reasoning_streams_only_at_the_thinking_boundary(
     """Bug regression: with stream_reasoning=False, invalid bytes inside thinking
     streamed partial reasoning chunks before the block closed."""
     from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-    from sglang.srt.runtime_context import get_context
 
     adapter = _inkling2_serving(served)._encoding_adapter
     request = ChatCompletionRequest(
@@ -334,42 +428,61 @@ def test_held_reasoning_streams_only_at_the_thinking_boundary(
             "<|content_model_end_sampling|>",
         ),
     ]  # fmt: skip
-    output_ids = [token_id for chunk in chunks for token_id in chunk]
-    finish = {"type": "stop", "matched": output_ids[-1]}
-    parser_dict, per_chunk = {}, []
-    with get_context().override_server_args(incremental_streaming_output=incremental):
-        for index, chunk in enumerate(chunks):
-            sent = sum(len(previous) for previous in chunks[: index + 1])
-            finish_reason = finish if index == len(chunks) - 1 else None
-            lines = adapter.stream_chat_chunks(
-                content={
-                    "output_ids": chunk if incremental else output_ids[:sent],
-                    "meta_info": {
-                        "id": "chatcmpl-1",
-                        "completion_tokens": sent,
-                        "finish_reason": finish_reason,
-                    },
-                },
-                index=0,
-                request=request,
-                created=0,
-                parser_dict=parser_dict,
-                has_tool_calls={},
-                choice_logprobs=None,
-                finish_reason_type=finish_reason and finish_reason["type"],
-                usage=None,
-            )
-            deltas = [
-                json.loads(line[len("data: ") :])["choices"][0]["delta"]
-                for line in lines
-            ]
-            per_chunk.append(
-                (
-                    "".join(d.get("reasoning_content") or "" for d in deltas),
-                    "".join(d.get("content") or "" for d in deltas),
-                )
-            )
+    per_chunk = [
+        (
+            "".join(d.get("reasoning_content") or "" for d in deltas),
+            "".join(d.get("content") or "" for d in deltas),
+        )
+        for deltas in _stream_chat(adapter, request, chunks, incremental=incremental)
+    ]
     assert per_chunk == [("", ""), ("", ""), ("left�mid��right", ""), ("", "A")]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_streams_call_arguments_as_they_are_sampled(
+    serving_context, served, incremental
+):
+    """A Chat stream names a call once its payload reaches the arguments, then
+    sends them as they are sampled. Their closing brace waits for the call to
+    parse, and goes out before the text sampled after the call."""
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+    adapter = _inkling2_serving(served)._encoding_adapter
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "weather?"}],
+        tools=[_WEATHER_TOOL],
+    )
+    chunks = [
+        _ids(
+            "<|message_model|>", "weather", "<|content_invoke_tool_json|>",
+            '{"name":"weather",',
+        ),
+        _ids('"args":{"city":"San'),
+        _ids(' Francisco"'),
+        _ids(
+            "}}", "<|end_message|>", *_message("text", "Done"),
+            "<|content_model_end_sampling|>",
+        ),
+    ]  # fmt: skip
+    sent = []
+    for deltas in _stream_chat(adapter, request, chunks, incremental=incremental):
+        sent.append([])
+        for delta in deltas:
+            for call in delta.get("tool_calls") or []:
+                # Only a call's first piece carries its id and name.
+                assert (call["id"] is None) == (call["function"]["name"] is None)
+                sent[-1].append(
+                    (call["function"]["name"], call["function"]["arguments"])
+                )
+            if delta.get("content"):
+                sent[-1].append(("content", delta["content"]))
+    assert sent == [
+        [],
+        [("weather", ""), (None, '{"city":"San')],
+        [(None, ' Francisco"')],
+        [(None, "}"), ("content", "Done")],
+    ]
 
 
 @pytest.mark.parametrize("incremental", [False, True])
@@ -432,10 +545,16 @@ def test_abort_never_completes_an_open_tool_call(serving_context, served, increm
                 finish_reason,
             )[2]
         ]
-    assert not any(
-        json.loads(line[len("data: ") :])["choices"][0]["delta"].get("tool_calls")
-        for line in lines
+    deltas = [
+        json.loads(line[len("data: ") :])["choices"][0]["delta"] for line in lines
+    ]
+    arguments = "".join(
+        call["function"]["arguments"]
+        for delta in deltas
+        for call in delta.get("tool_calls") or []
     )
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(arguments)
     assert items == []
     assert (
         adapter.parse_chat_response(
