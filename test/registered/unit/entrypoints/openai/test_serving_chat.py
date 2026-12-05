@@ -1951,69 +1951,38 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.tm.tokenizer.bos_token_id = None
 
-        mixed_messages = [
-            {"role": "user", "content": "hi"},
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "<think>step"},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "http://example.com/a.png"},
-                    },
-                ],
-            },
+        img = {"type": "image_url", "image_url": {"url": "http://example.com/a.png"}}
+        mixed = [{"type": "text", "text": "<think>step"}, img]
+        text_only = [
+            {"type": "text", "text": "<think>step 1"},
+            {"type": "text", "text": "step 2"},
         ]
-
-        # String-format template flattens mixed content -> serving appends
-        # "<think>step" and ReasoningParser resumes inside reasoning.
-        self.template_manager.jinja_template_content_format = "string"
-        req_str = ChatCompletionRequest(
-            model="x", messages=mixed_messages, continue_final_message=True
-        )
-        processed_str = self.chat._process_messages(req_str, is_multimodal=False)
-        self.assertEqual(processed_str.prompt_ids, [1, 2, 99])
-        self.assertEqual(req_str._continue_final_message_prefix, "<think>step")
-        parser_str = ReasoningParser("qwen3", request=req_str)
-        self.assertTrue(parser_str.detector.in_reasoning)
-        reasoning, normal = parser_str.parse_stream_chunk(" more</think>done")
-        self.assertEqual(reasoning, " more")
-        self.assertEqual(normal, "done")
-
-        # OpenAI-format template keeps mixed list -> serving does not extract
-        # a prefix and ReasoningParser does not infer reasoning state.
-        self.template_manager.jinja_template_content_format = "openai"
-        req_mm = ChatCompletionRequest(
-            model="x", messages=mixed_messages, continue_final_message=True
-        )
-        processed_mm = self.chat._process_messages(req_mm, is_multimodal=False)
-        self.assertEqual(processed_mm.prompt_ids, [1, 2])
-        self.assertEqual(req_mm._continue_final_message_prefix, "")
-        parser_mm = ReasoningParser("qwen3", request=req_mm)
-        self.assertFalse(parser_mm.detector.in_reasoning)
-
-        # OpenAI-format template with text-only list -> both extract prefix.
-        req_text = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "<think>step 1"},
-                        {"type": "text", "text": "step 2"},
+        cases = [
+            ("string", mixed, [1, 2, 99], "<think>step", True),
+            ("openai", mixed, [1, 2], "", False),
+            ("openai", text_only, [1, 2, 99], "<think>step 1 step 2", True),
+        ]
+        for fmt, content, exp_ids, exp_prefix, exp_in_reasoning in cases:
+            with self.subTest(fmt=fmt, exp_prefix=exp_prefix):
+                self.template_manager.jinja_template_content_format = fmt
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": content},
                     ],
-                },
-            ],
-            continue_final_message=True,
-        )
-        processed_text = self.chat._process_messages(req_text, is_multimodal=False)
-        self.assertEqual(processed_text.prompt_ids, [1, 2, 99])
-        self.assertEqual(
-            req_text._continue_final_message_prefix, "<think>step 1 step 2"
-        )
-        parser_text = ReasoningParser("qwen3", request=req_text)
-        self.assertTrue(parser_text.detector.in_reasoning)
+                    continue_final_message=True,
+                )
+                processed = self.chat._process_messages(req, is_multimodal=False)
+                self.assertEqual(processed.prompt_ids, exp_ids)
+                self.assertEqual(req._continue_final_message_prefix, exp_prefix)
+                parser = ReasoningParser("qwen3", request=req)
+                self.assertEqual(parser.detector.in_reasoning, exp_in_reasoning)
+                if exp_in_reasoning:
+                    self.assertEqual(
+                        parser.parse_stream_chunk(" more</think>done"),
+                        (" more", "done"),
+                    )
 
     def test_jinja_uses_openai_tool_schema_first(self):
         """Ensure Jinja chat templates receive OpenAI-shaped tools by default."""

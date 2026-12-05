@@ -64,12 +64,12 @@ class StreamingParseResult:
         self.reasoning_text = reasoning_text or ""
 
 
-def _normalize_previous_content(previous_content: str | list | None) -> str:
-    if isinstance(previous_content, str):
-        return previous_content
-    if isinstance(previous_content, list):
+def extract_text_content_parts(content: str | list | None) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
         parts: list[str] = []
-        for part in previous_content:
+        for part in content:
             if isinstance(part, ChatCompletionMessageContentTextPart):
                 parts.append(part.text)
             elif (
@@ -79,9 +79,9 @@ def _normalize_previous_content(previous_content: str | list | None) -> str:
             ):
                 parts.append(part["text"])
             else:
-                return ""
+                return None
         return " ".join(parts)
-    return ""
+    return None
 
 
 class BaseReasoningFormatDetector:
@@ -125,7 +125,7 @@ class BaseReasoningFormatDetector:
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
-            self.previous_content = _normalize_previous_content(previous_content)
+            self.previous_content = extract_text_content_parts(previous_content) or ""
             self.previous_count = len(self.previous_content)
         else:
             self.previous_content = ""
