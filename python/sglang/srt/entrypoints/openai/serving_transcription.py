@@ -53,7 +53,13 @@ from sglang.srt.entrypoints.openai.streaming_asr import (
     process_asr_chunk,
     split_audio_chunks,
 )
-from sglang.srt.entrypoints.openai.transcription_adapters import resolve_adapter
+from sglang.srt.entrypoints.openai.transcription_adapters import (
+    Qwen3ASRAdapter,
+    resolve_adapter,
+)
+from sglang.srt.entrypoints.openai.transcription_adapters.qwen3_word_alignment import (
+    Qwen3WordAligner,
+)
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.runtime_context import get_serving
 
@@ -72,6 +78,21 @@ class OpenAIServingTranscription(OpenAIServingBase):
         self._adapter = resolve_adapter(
             getattr(model_config.hf_config, "architectures", [])
         )
+        aligner_path = get_serving().asr_word_aligner
+        self._word_aligner = (
+            Qwen3WordAligner(aligner_path)
+            if aligner_path and isinstance(self._adapter, Qwen3ASRAdapter)
+            else None
+        )
+        if self._word_aligner:
+            prompt_tokens = len(
+                tokenizer_manager.tokenizer.encode(self._adapter.prompt_template)
+            )
+            self._adapter.configure_word_alignment(
+                tokenizer_manager.max_req_len
+                - tokenizer_manager.num_reserved_tokens
+                - prompt_tokens
+            )
         # Cap concurrent /v1/realtime sessions. The Semaphore is bound to the
         # event loop on first acquire (uvicorn's loop in normal serving).
         self._session_semaphore = asyncio.Semaphore(
@@ -145,6 +166,22 @@ class OpenAIServingTranscription(OpenAIServingBase):
         ORJSONResponse,
     ]:
         """Main entry point for transcription requests."""
+        align_words = isinstance(self._adapter, Qwen3ASRAdapter) and "word" in (
+            timestamp_granularities or []
+        )
+        if align_words:
+            if self._word_aligner is None:
+                return self.create_error_response(
+                    "Qwen3-ASR word timestamps require --asr-word-aligner."
+                )
+            if stream or response_format != "verbose_json":
+                return self.create_error_response(
+                    "Word timestamps require a non-streaming verbose_json response."
+                )
+            if self._adapter.word_alignment_clip_s < 2:
+                return self.create_error_response(
+                    "The model context is too short for Qwen3-ASR word timestamps."
+                )
         # Calculate audio duration for usage reporting. Run in a thread:
         # the fallback path decodes the full file and would block the
         # event loop on long inputs.
@@ -157,7 +194,11 @@ class OpenAIServingTranscription(OpenAIServingBase):
         # request and the texts are stitched back in order.
         audio_chunks: Optional[List[bytes]] = None
         chunk_offsets_s: Optional[List[float]] = None
-        max_clip_s = self._adapter.max_audio_clip_s
+        max_clip_s = (
+            self._adapter.word_alignment_clip_s
+            if align_words
+            else self._adapter.max_audio_clip_s
+        )
         if max_clip_s is not None and audio_duration_s > max_clip_s:
             split_error = (
                 f"Failed to split audio longer than {max_clip_s:g} seconds into "
@@ -278,6 +319,8 @@ class OpenAIServingTranscription(OpenAIServingBase):
             return Response(content=text, media_type="text/plain")
 
         if request.response_format == "verbose_json":
+            if self._word_aligner and "word" in (request.timestamp_granularities or []):
+                return await self._word_aligner.align(request, [ret], usage)
             tokenizer = self.tokenizer_manager.tokenizer
             return self._adapter.build_verbose_response(
                 request, text, ret, tokenizer, usage
@@ -430,6 +473,8 @@ class OpenAIServingTranscription(OpenAIServingBase):
             return Response(content=text, media_type="text/plain")
 
         if request.response_format == "verbose_json":
+            if self._word_aligner and "word" in (request.timestamp_granularities or []):
+                return await self._word_aligner.align(request, rets, usage)
             return self._adapter.build_verbose_response_chunked(
                 request,
                 text,

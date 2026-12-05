@@ -257,6 +257,26 @@ curl http://localhost:30000/v1/audio/transcriptions \
   -F response_format=verbose_json
 ```
 
+For Qwen3-ASR word timestamps, add `--asr-word-aligner Qwen/Qwen3-ForcedAligner-0.6B-hf`
+to the launch command. The HTTP worker loads this extra checkpoint on CPU on its
+first alignment request. Send the audio and request the alignment in the same call:
+
+```bash
+curl http://localhost:30000/v1/audio/transcriptions \
+  -F file=@audio.wav -F model=qwen3-asr \
+  -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+```
+
+Each entry in `words` has a `word`, `start`, and `end` in seconds from the
+beginning of the recording. For both word and audio-chunk boundaries, also send
+`-F 'timestamp_granularities[]=segment'`. Alignment runs after transcription
+and requires a non-streaming request. Long recordings are split at pauses into
+chunks of up to 180 seconds, shortened when the server context requires it.
+The official aligner supports English,
+Chinese, Cantonese, French, German, Italian, Japanese, Korean, Portuguese,
+Russian, and Spanish. Install `nagisa` for Japanese or `soynlp` for Korean
+word segmentation.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "30%"}} />

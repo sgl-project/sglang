@@ -88,6 +88,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "grpc_worker_threads": "Deprecated; the Python gRPC bridge it sized was removed.",
     # Routes the Rust server does not serve: their clients get a 404.
     "asr_max_concurrent_sessions": "/v1/realtime is not served.",
+    "asr_word_aligner": "/v1/audio/transcriptions is not served.",
     "enable_response_store": "The Rust frontend serves /v1/responses without a store; stateful requests get Python's store-disabled refusal.",
     "tool_server": "The Rust /v1/responses skips built-in tools, which only a tool server would run.",
     "enable_mis": "/v1/decisions is not served.",

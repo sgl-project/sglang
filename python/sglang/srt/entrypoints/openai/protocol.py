@@ -2653,6 +2653,16 @@ class TranscriptionVerboseResponse(BaseModel):
     usage: Optional[TranscriptionUsage] = None
 
 
+class TranscriptionWord(BaseModel):
+    word: str
+    start: float
+    end: float
+
+
+class TranscriptionVerboseResponseWithWords(TranscriptionVerboseResponse):
+    words: List[TranscriptionWord]
+
+
 class TranscriptionStreamChoice(BaseModel):
     """Delta content for streaming transcription."""
 
