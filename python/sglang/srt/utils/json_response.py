@@ -35,7 +35,10 @@ def model_json_response(content: Any) -> Any:
     """Serialize a pydantic result in one pass, skipping FastAPI's jsonable_encoder walk."""
     if not isinstance(content, BaseModel):
         return content
-    return Response(
-        content=content.model_dump_json(by_alias=True),
-        media_type="application/json",
-    )
+    dump = content.model_dump_json
+    if getattr(dump, "__func__", None) is BaseModel.model_dump_json:
+        # model_dump_json decodes these UTF-8 bytes, then Response encodes them again.
+        body = content.__pydantic_serializer__.to_json(content, by_alias=True)
+    else:
+        body = dump(by_alias=True)
+    return Response(content=body, media_type="application/json")
