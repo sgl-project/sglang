@@ -624,6 +624,13 @@ class ExecMamba(msgspec.Struct):
             choices=[2, 3],
         ),
     ] = 2
+    enable_mamba_unit_eviction: A[
+        bool,
+        "Evict a cached Mamba state together with the full-attention KV that only "
+        "it can serve, and evict KV that no state can serve before other KV (unit "
+        "eviction from FlashStates). Needs a hybrid model with Mamba states; uses "
+        "the slower Python radix tree core.",
+    ] = False
     enable_mamba_cache_stochastic_rounding: A[
         bool,
         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
