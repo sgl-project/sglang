@@ -178,6 +178,7 @@ class SystemOneServing(OpenAIServingDecisions):
         views: List[QuestionView],
         raw_request: Request,
     ) -> ORJSONResponse:
+        adapted_request.custom_labels = self.extract_custom_labels(raw_request)
         rets = await self.tokenizer_manager.generate_request(
             adapted_request, raw_request
         ).__anext__()
@@ -262,6 +263,7 @@ class SystemOneServing(OpenAIServingDecisions):
         raw_request: Request,
     ) -> ORJSONResponse:
         await self._encode_joint_schema_prompt(adapted_request, request)
+        adapted_request.custom_labels = self.extract_custom_labels(raw_request)
         ret = await self.tokenizer_manager.generate_request(
             adapted_request, raw_request
         ).__anext__()

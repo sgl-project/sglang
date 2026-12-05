@@ -312,6 +312,20 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(events, ["encode", "other"] * 3)
 
+    async def test_custom_labels_reach_the_scoring_request(self):
+        """Allowed metric labels from the request header ride on the scoring request."""
+        manager = ScoringManager(
+            self.tokenizer, tokenizer_metrics_allowed_custom_labels=["caller"]
+        )
+        raw_request = SimpleNamespace(
+            headers={"x-custom-labels": '{"caller": "qi", "team": "billing"}'}
+        )
+        request = _request("s", {"urgent": _question("yes_no")})
+        response = await _handler(manager).handle_request(request, raw_request)
+        self.assertEqual(response.status_code, 200)
+        (scored,) = manager.requests
+        self.assertEqual(scored.custom_labels, {"caller": "qi"})
+
     async def test_returned_ids_are_the_scored_ids(self):
         manager = ScoringManager(self.tokenizer)
         request = _request(
