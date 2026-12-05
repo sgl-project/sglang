@@ -91,7 +91,7 @@ from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
     prepare_fp8_layer_for_marlin,
-    repack_moe_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
     mxfp8_block_convert_required,
@@ -3134,7 +3134,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self.process_weights_hip_scale_padding(layer)
 
     def _process_weights_for_marlin(self, layer: Module) -> None:
-        if self.use_mxfp8 and not self.quant_config.is_checkpoint_fp8_serialized:
+        if not self.use_mxfp8:
+            prepare_moe_fp8_layer_for_marlin(
+                layer, self.weight_block_size, torch.bfloat16
+            )
+            return
+        if not self.quant_config.is_checkpoint_fp8_serialized:
             # Online MXFP8 uses the serialized checkpoint layout before repacking.
             for name in ("w13", "w2"):
                 weight = getattr(layer, f"{name}_weight").data
@@ -3152,12 +3157,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     f"{name}_weight_scale_inv",
                     Parameter(scale.view(experts, rows, k // 32), requires_grad=False),
                 )
-        repack_moe_fp8_layer_for_marlin(
-            layer,
-            "mxfp8" if self.use_mxfp8 else "block",
-            scales="weight_scale_inv",
-            block_n=None if self.use_mxfp8 else self.weight_block_size[0],
-        )
+        # BF16 Marlin scales are faster than the E8M0-scale kernel.
+        prepare_moe_fp8_layer_for_marlin(layer, [1, 32], torch.bfloat16)
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.use_marlin:
