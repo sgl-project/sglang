@@ -827,6 +827,19 @@ class TritonAttnBackend(AttentionBackend):
             return self.target_verify_num_tokens_per_req
         return spec_info.num_tokens_per_req
 
+    def _draft_extend_num_tokens_per_req(
+        self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> int:
+        # The runner stamps its width (draft tokens plus any front rows); unset
+        # falls back to V2's num_draft_tokens (num_steps+1 only equals it at topk 1).
+        if spec_info is None or spec_info.num_tokens_per_req <= 0:
+            return (
+                self.num_draft_tokens
+                if forward_mode.is_draft_extend_v2()
+                else self.speculative_num_steps + 1
+            )
+        return spec_info.num_tokens_per_req
+
     def _update_target_verify_buffers(
         self,
         plan: IterationIds,
@@ -903,12 +916,8 @@ class TritonAttnBackend(AttentionBackend):
     ):
         """Fill QO + KV cuda-graph buffers for draft_extend mode."""
         seq_lens = seq_lens[:bs]
-        # V2 draft-extend fills num_draft_tokens per req; num_steps+1 only equals
-        # that when topk == 1.
-        num_tokens_per_req = (
-            self.num_draft_tokens
-            if forward_mode.is_draft_extend_v2()
-            else self.speculative_num_steps + 1
+        num_tokens_per_req = self._draft_extend_num_tokens_per_req(
+            forward_mode, spec_info
         )
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
@@ -1523,10 +1532,8 @@ class TritonAttnBackend(AttentionBackend):
                 # build qo_indptr above, else the extend kernel grid is too small
                 # for topk > 1 (num_draft_tokens > num_steps+1) and drops query
                 # blocks.
-                max_extend_len=(
-                    self.num_draft_tokens
-                    if forward_mode.is_draft_extend_v2()
-                    else self.speculative_num_steps + 1
+                max_extend_len=self._draft_extend_num_tokens_per_req(
+                    forward_mode, spec_info
                 ),
                 num_kv_splits=None,
                 kv_indptr=self.kv_indptr[: bs + 1],
