@@ -881,7 +881,6 @@ def _check_marlin_inactive_routes(
     ):
         flags = get_flags().moe
         flag_values = {name: getattr(flags, name) for name in flags.__struct_fields__}
-        flag_values["in_speculative_scope"] = False
         with (
             flags.override(**flag_values),
             get_parallel().override(
@@ -1255,6 +1254,8 @@ def test_muse_marlin_inactive_routes(
     layer.intermediate_size_per_partition = intermediate
     layer.num_local_experts = local_experts
     layer.global_num_experts = 4 if use_expert_map else local_experts
+    # The test shapes are not the tuned SM90 W4A16 shape; exercise the Marlin path.
+    layer.use_fused_w4a16 = False
     layer._expert_map = (
         torch.tensor([-1, -1, 0, 1], device="cuda", dtype=torch.int32)
         if use_expert_map
