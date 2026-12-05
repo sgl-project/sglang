@@ -25,7 +25,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=61, suite="base-a-test-cpu")
+register_cpu_ci(est_time=76, suite="base-a-test-cpu")
 
 # The TP group's two process groups, told apart by identity.
 _DEVICE_GROUP = object()
@@ -506,7 +506,6 @@ class TestDPStepCounter(CustomTestCase):
             tree_cache=None,
             offload_tags=set(),
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
         )
@@ -592,7 +591,9 @@ class TestDPStepCounter(CustomTestCase):
             patch.object(
                 dp_attn,
                 "get_schedule",
-                return_value=SimpleNamespace(disable_overlap_schedule=True),
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
+                ),
             ),
             patch.object(
                 dp_attn.SchedulerDPAttnAdapter,
