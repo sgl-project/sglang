@@ -60,7 +60,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+register_cpu_ci(est_time=94, suite="base-a-test-cpu")
 
 
 class _StopLoop(Exception):
@@ -136,11 +136,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
     chunked_req = Scheduler.chunked_req
     pause_generation = Scheduler.pause_generation
-    _start_pause_window = Scheduler._start_pause_window
     _retract_batches = Scheduler._retract_batches
     _publish_paused_state = Scheduler._publish_paused_state
     continue_generation = Scheduler.continue_generation
-    _resume_pause = Scheduler._resume_pause
     increment_scheduler_iterations = Scheduler.increment_scheduler_iterations
     _on_step_processed = Scheduler._on_step_processed
     _release_mm_inputs = Scheduler._release_mm_inputs
@@ -225,7 +223,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
                 "log_batch_result_stats",
                 "update_device_timer",
                 "record_scheduler_active",
-                "prefill_busy_clock",
             ]
         )
         self.metrics_reporter.current_scheduler_metrics_enabled = False
@@ -1020,11 +1017,13 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 start_send_idx=0,
                 pending_bootstrap=False,
                 early_send_prefix_end=None,
+                pp_linker_verdict_pending=False,
             )
             batch = SimpleNamespace(
                 reqs=[req],
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
+                pp_linker_load=False,
                 extend_num_tokens=32,
                 forward_mode=SimpleNamespace(
                     is_prebuilt=lambda: False, is_extend=lambda: True
@@ -1127,7 +1126,11 @@ def _launched(reqs, forward_iter, chunked_req=None):
 def _sampled(*token_ids, customized_info=None):
     return SimpleNamespace(
         next_token_ids=torch.tensor(token_ids),
-        logits_output=SimpleNamespace(customized_info=customized_info),
+        logits_output=SimpleNamespace(
+            customized_info=customized_info, auxiliary_device_output=None
+        ),
+        forward_auxiliary_output=None,
+        auxiliary_host_output=None,
     )
 
 
@@ -1191,6 +1194,23 @@ class TestPPPrefillEarlySend(CustomTestCase):
         last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
         self.assertEqual([s[0] for s in last.sent], ["done"])
         self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
+
+    def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
+        self.enterContext(published_topology(pp_size=2))
+        batch = _launched([_early_req("done", 1)], 5)
+        for location in ("sampling", "forward", "host"):
+            with self.subTest(location=location):
+                result = _sampled(7)
+                if location == "sampling":
+                    result.logits_output.auxiliary_device_output = object()
+                elif location == "forward":
+                    result.forward_auxiliary_output = object()
+                else:
+                    result.auxiliary_host_output = object()
+                last = _PPEarlySendScheduler(is_last_rank=True)
+                last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
+                self.assertFalse(last.disagg_prefill_early_send_pending)
+                self.assertEqual(last.sent, [])
 
     def test_stage_keeps_the_aux_for_a_decode_that_runs_pp(self):
         # A decode rank that never pulls the last stage reads its aux from this
