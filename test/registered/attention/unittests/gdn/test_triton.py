@@ -450,6 +450,79 @@ class TestTritonGDNBackendCorrectness(CustomTestCase):
                 sub_backend.init_forward_metadata_out_graph, fb
             )
 
+    def test_chunk_gated_delta_rule_fwd_h_large_nh_grid_x(self):
+        """N * H > 65535 must launch cleanly on grid.x instead of exceeding CUDA grid.y limit."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from sglang.kernels.ops.attention.fla.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_h,
+        )
+
+        # N=2048, H=32 => N * H = 65536 > 65535 (CUDA grid.y hardware max).
+        N, H, K, V = 2048, 32, 64, 32
+        device = "cuda"
+        torch.manual_seed(0)
+        k = torch.randn((1, N, H, K), device=device, dtype=torch.bfloat16)
+        w = torch.randn((1, N, H, K), device=device, dtype=torch.bfloat16)
+        u = torch.randn((1, N, H, V), device=device, dtype=torch.bfloat16)
+        g = torch.full((1, N, H), -0.05, device=device, dtype=torch.float32)
+        cu_seqlens = torch.arange(0, N + 1, device=device, dtype=torch.int64)
+        state = torch.zeros((N, H, V, K), device=device, dtype=torch.float32)
+        state_indices = torch.arange(N, device=device, dtype=torch.int64)
+
+        chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=state,
+            initial_state_indices=state_indices,
+            cu_seqlens=cu_seqlens,
+            save_new_value=False,
+            inplace_update=True,
+        )
+        self.assertTrue(torch.isfinite(state).all().item())
+        # Spot-check first and last sequences against exact 1-token update from zero state.
+        for seq_idx in (0, N - 1):
+            expected = torch.einsum(
+                "hv,hk->hvk", u[0, seq_idx].float(), k[0, seq_idx].float()
+            )
+            torch.testing.assert_close(state[seq_idx], expected, rtol=1e-3, atol=1e-3)
+
+    def test_chunk_gated_delta_rule_fwd_h_non_varlen_1d_grid(self):
+        """Non-varlen path with NV > 1 exercises 1D grid decomposition and int64 bos/boh."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from sglang.kernels.ops.attention.fla.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_h,
+        )
+
+        # V=128 ensures NV = cdiv(128, BV) >= 2 so both i_v and i_nh decomposition are tested.
+        B, T, H, K, V = 4, 1, 16, 128, 128
+        device = "cuda"
+        torch.manual_seed(1)
+        k = torch.randn((B, T, H, K), device=device, dtype=torch.bfloat16)
+        w = torch.randn((B, T, H, K), device=device, dtype=torch.bfloat16)
+        u = torch.randn((B, T, H, V), device=device, dtype=torch.bfloat16)
+        g = torch.full((B, T, H), -0.05, device=device, dtype=torch.float32)
+        state = torch.zeros((B, H, V, K), device=device, dtype=torch.float32)
+        state_indices = torch.arange(B, device=device, dtype=torch.int64)
+
+        chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=state,
+            initial_state_indices=state_indices,
+            cu_seqlens=None,
+            save_new_value=False,
+            inplace_update=True,
+        )
+        self.assertTrue(torch.isfinite(state).all().item())
+        expected = torch.einsum("bhv,bhk->bhvk", u[:, 0].float(), k[:, 0].float())
+        torch.testing.assert_close(state, expected, rtol=1e-3, atol=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()
