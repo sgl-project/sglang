@@ -13,6 +13,7 @@ from sglang.srt.function_call.utils import (
     infer_type_from_json_schema,
     safe_literal_eval,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -161,17 +162,17 @@ def _parse_function_block(
 
             if key in arguments:
                 logger.warning(
-                    "Ignoring duplicate param '%s' in tool call '%s'",
-                    key,
-                    func_name,
+                    "Ignoring duplicate param %s in tool call %s",
+                    redact_content(key),
+                    redact_content(func_name),
                 )
                 continue
 
             if props and key not in props and key not in required:
                 logger.warning(
-                    "Ignoring unknown param '%s' in tool call '%s'",
-                    key,
-                    func_name,
+                    "Ignoring unknown param %s in tool call %s",
+                    redact_content(key),
+                    redact_content(func_name),
                 )
                 continue
 
@@ -181,8 +182,8 @@ def _parse_function_block(
 
         if text.startswith(PARAM_OPEN, pos_in_body):
             logger.warning(
-                "Ignoring param without name in tool call '%s'",
-                func_name,
+                "Ignoring param without name in tool call %s",
+                redact_content(func_name),
             )
             close = text.find(PARAM_CLOSE, pos_in_body, body_end)
             if close == -1:
@@ -194,7 +195,8 @@ def _parse_function_block(
 
     if not required.issubset(arguments):
         logger.warning(
-            "Dropped tool call '%s' due to missing required params", func_name
+            "Dropped tool call %s due to missing required params",
+            redact_content(func_name),
         )
         return None, end_pos, True
     return {"name": func_name, "parameters": arguments}, end_pos, True
@@ -261,7 +263,7 @@ class MiniCPM5Detector(BaseFormatDetector):
 
             return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
         except Exception as e:
-            logger.error("Error in detect_and_parse: %s", e)
+            logger.error("Error in detect_and_parse: %s", redact_exception(e))
             return StreamingParseResult(normal_text=text)
 
     def parse_streaming_increment(

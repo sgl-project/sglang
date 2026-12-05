@@ -13,6 +13,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -321,7 +322,8 @@ class HunyuanDetector(BaseFormatDetector):
                 function_name = function_name.strip()
                 if function_name not in tool_indices and not forward_unknown:
                     logger.warning(
-                        "Model attempted to call undefined function: %s", function_name
+                        "Model attempted to call undefined function: %s",
+                        redact_content(function_name),
                     )
                     continue
 
@@ -339,7 +341,9 @@ class HunyuanDetector(BaseFormatDetector):
                 )
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error(
+                f"Error in detect_and_parse: {redact_exception(e)}", exc_info=True
+            )
             return StreamingParseResult(normal_text=text)
 
     # ------------------------------------------------------------------
@@ -357,7 +361,10 @@ class HunyuanDetector(BaseFormatDetector):
         try:
             return self._parse_streaming_increment_impl(new_text, tools)
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                f"Error in parse_streaming_increment: {redact_exception(e)}",
+                exc_info=True,
+            )
             return StreamingParseResult()
 
     def _parse_streaming_increment_impl(
@@ -425,7 +432,8 @@ class HunyuanDetector(BaseFormatDetector):
                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
                 ):
                     logger.warning(
-                        "Model attempted to call undefined function: %s", tool_name
+                        "Model attempted to call undefined function: %s",
+                        redact_content(tool_name),
                     )
 
                 self._streaming_tool_name = tool_name

@@ -8,6 +8,7 @@ from typing import Any
 
 import msgspec
 
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.parser.inkling_renderer import load_tml_renderers
 
 logger = logging.getLogger(__name__)
@@ -305,7 +306,8 @@ class InklingOutputParser:
         self, delta: _DeltaBuilder, exc: Exception, *, block_open: bool = False
     ) -> None:
         logger.warning(
-            "Inkling output failed TMLv0 parsing; surfacing as text: %s", exc
+            "Inkling output failed TMLv0 parsing; surfacing as text: %s",
+            redact_exception(exc),
         )
         text = self._payload_text()
         kind_id = self._content_kind_id()
