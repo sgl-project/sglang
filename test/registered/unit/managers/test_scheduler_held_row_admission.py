@@ -30,13 +30,14 @@ from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 NUM_ROWS = 4
 
 
 class _Req:
     owner_list = None
+    pp_linker_verdict_pending = False
 
     def __init__(self, holds_row, rid=None, input_len=0, prefix_len=0):
         self.rid = rid
