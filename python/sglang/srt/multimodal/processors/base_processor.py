@@ -51,7 +51,6 @@ from sglang.srt.multimodal.serving_preprocessing import (
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
-    route_preprocessing_by_free_memory,
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -670,22 +669,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             apply_npu_image_preprocess_patches(processor)
         return device
 
-    def _estimate_gpu_preprocess_bytes(self, images: List, image_kwargs: dict) -> int:
-        """Peak GPU bytes to preprocess `images`; 0 for a model with no estimate."""
-        return 0
-
-    def _preprocess_device_for_images(
-        self, device: Optional[str], images: List, image_kwargs: dict
-    ) -> Optional[str]:
-        reserve_mb = envs.SGLANG_MM_GPU_PREPROCESS_RESERVE_MB.get()
-        if reserve_mb <= 0:
-            return device
-        return route_preprocessing_by_free_memory(
-            device,
-            estimated_bytes=self._estimate_gpu_preprocess_bytes(images, image_kwargs),
-            reserve_bytes=reserve_mb * 1024 * 1024,
-        )
-
     def process_mm_data(
         self,
         input_text,
@@ -741,10 +724,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             and not self.disable_fast_image_processor
         ):
             processor_device = self._fast_image_processor_device(processor)
-            if images:
-                processor_device = self._preprocess_device_for_images(
-                    processor_device, images, kwargs.get("images_kwargs") or {}
-                )
             if processor_device is not None:
                 kwargs["device"] = processor_device
 

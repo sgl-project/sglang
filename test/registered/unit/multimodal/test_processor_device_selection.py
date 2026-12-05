@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock, patch
 import torch
 from transformers import PreTrainedTokenizerFast
 
-from sglang.srt.environ import envs
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
@@ -402,59 +401,6 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
         )
         self.assertEqual(released_at_empty_cache, [True])
         self.assertEqual(calls, ["cuda:0", "cpu"])
-
-
-class TestFreeMemoryRouting(CustomTestCase):
-    """SGLANG_MM_GPU_PREPROCESS_RESERVE_MB sends image preprocessing straight to
-    the CPU when the shared GPU lacks headroom, instead of failing there first."""
-
-    MiB = 1024 * 1024
-
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-
-    def _run(self, *, reserve_mb, free_mib, estimate_mib=0):
-        processor, calls, _ = _image_processor_stub(retry=False)
-        processor._estimate_gpu_preprocess_bytes = lambda images, kw: (
-            estimate_mib * self.MiB
-        )
-        with (
-            envs.SGLANG_MM_GPU_PREPROCESS_RESERVE_MB.override(reserve_mb),
-            _gpu_placement(),
-            patch(f"{BASE}.BaseImageProcessor", _ImageProcessor),
-            patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
-            patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
-            patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=nullcontext()),
-            patch(
-                f"{PLACEMENT}.torch.cuda.mem_get_info",
-                return_value=(free_mib * self.MiB, 0),
-            ) as mem_get_info,
-            patch(f"{PLACEMENT}.torch.cuda.memory_reserved", return_value=0),
-            patch(f"{PLACEMENT}.torch.cuda.memory_allocated", return_value=0),
-        ):
-            processor.process_mm_data("test", images=["image"])
-        return calls, mem_get_info
-
-    def test_disabled_reserve_never_queries_the_gpu(self):
-        calls, mem_get_info = self._run(reserve_mb=0, free_mib=1)
-        self.assertEqual(calls, ["cuda:0"])
-        mem_get_info.assert_not_called()
-
-    def test_routes_by_free_memory_against_estimate_plus_reserve(self):
-        cases = [
-            ("below the reserve", 1024, 4096, 0, ["cpu"]),
-            ("reserve met, estimate not", 4500, 4096, 512, ["cpu"]),
-            ("estimate plus reserve met", 8192, 4096, 512, ["cuda:0"]),
-        ]
-        for name, free_mib, reserve_mb, estimate_mib, expected in cases:
-            with self.subTest(name):
-                calls, _ = self._run(
-                    reserve_mb=reserve_mb,
-                    free_mib=free_mib,
-                    estimate_mib=estimate_mib,
-                )
-                self.assertEqual(calls, expected)
 
 
 if __name__ == "__main__":

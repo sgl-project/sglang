@@ -682,17 +682,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         image_grid_thw = self._get_processor_output_value(result, "image_grid_thw")
         return features, image_grid_thw
 
-    def _estimate_gpu_preprocess_bytes(self, images, image_kwargs) -> int:
-        factor, min_pixels, max_pixels = self._preprocess_cost_params(
-            self._processor, image_kwargs
-        )
-        return sum(
-            _estimate_preprocess_bytes(
-                image, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels
-            )
-            for image in images
-        )
-
     def _preprocess_cost_params(self, processor, image_kwargs):
         ip = processor.image_processor
         patch = getattr(ip, "patch_size", 14)
@@ -829,9 +818,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             and not self.disable_fast_image_processor
         ):
             processor_device = self._fast_image_processor_device(processor)
-            processor_device = self._preprocess_device_for_images(
-                processor_device, [entry.media for entry in entries], image_kwargs
-            )
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
 

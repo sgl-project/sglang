@@ -28,21 +28,6 @@ class TestChunkByByteBudget(CustomTestCase):
         groups = _chunk_by_byte_budget([3, 50, 3], budget=10)
         self.assertEqual(groups, [([0], False), ([1], True), ([2], False)])
 
-class TestRequestEstimate(CustomTestCase):
-    def test_request_estimate_sums_its_images(self):
-        """The free-memory check needs the whole request's need, which grows
-        with both the image count and the image size."""
-        proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
-        proc._spatial_merge_size = 2
-        proc._processor = SimpleNamespace(image_processor=SimpleNamespace(size={}))
-        small, big = Image.new("RGB", (500, 500)), Image.new("RGB", (3000, 3000))
-        one_small = proc._estimate_gpu_preprocess_bytes([small], {})
-        self.assertGreater(proc._estimate_gpu_preprocess_bytes([big], {}), one_small)
-        self.assertEqual(
-            proc._estimate_gpu_preprocess_bytes([small, small], {}), 2 * one_small
-        )
-
-
 
 class TestChunkedRun(CustomTestCase):
     def _make(self, fail_on_gpu=False, gpu_error=None):
