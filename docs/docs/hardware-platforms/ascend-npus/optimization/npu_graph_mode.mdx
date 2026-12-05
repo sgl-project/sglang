@@ -1,19 +1,12 @@
 ---
 title: "NPU Graph Mode Usage Guide"
 metatags:
-  description: "Consolidated Ascend NPU graph mode guide for SGLang: adaptation, capture batch sizes, graph updates, profiling, and troubleshooting."
-keywords:
-  - npu graph
-  - cuda graph
-  - aclgraph
-  - graph capture
-  - graph update
-  - ascend npu
+  description: "Consolidated Ascend NPU graph mode guide for SGLang: capture, replay, profiling, and troubleshooting."
 ---
 
-This guide consolidates NPU graph mode (internally **NPU Graph**, exposed via CUDA Graph CLI flags) into one place. On Ascend, SGLang captures compute graphs with `torch.npu.NPUGraph` and replays them to remove per-step kernel launch overhead during decode.
+This guide consolidates NPU graph mode (internally **NPU Graph**, exposed via CUDA Graph CLI flags) into one place. On Ascend, SGLang captures compute graphs with `torch.npu.NPUGraph` and replays them to cut per-step kernel launch overhead during decode.
 
-For general tuning knobs, see [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning). For graph-related profiling, see [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling).
+For the full switch/knob inventory and batch-size alignment rules, see [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning). For graph-related profiling methods, see [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling). Model-specific capture lists belong on the model **Best Practices** / tutorial pages.
 
 ## Concepts
 
@@ -21,16 +14,28 @@ For general tuning knobs, see [Parameter Tuning](/docs/hardware-platforms/ascend
 | --- | --- |
 | **NPU Graph** | Graph capture/replay path backed by `torch.npu.NPUGraph` |
 | **CLI flags** | Cross-platform CUDA Graph knobs: `--cuda-graph-bs-decode` / `--cuda-graph-backend-{decode,prefill}` |
-| **Capture batch size** | Discrete decode batch sizes listed in `--cuda-graph-bs-decode` |
-| **Graph update stream** | Dedicated stream used when refreshing captured graphs after shape/control-flow changes |
+| **Decode capture sizes** | Discrete decode batch sizes listed in `--cuda-graph-bs-decode` (subject to [batch-size alignment](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#graph-batch-size-alignment)) |
+| **Prefill token buckets** | Values in `--cuda-graph-bs-prefill` for breakable prefill graphs: aggregate token buckets, not “number of requests” |
 
-NPU Graph is most effective when decode batch sizes are stable and predictable. It requires fixed control flow and tensor shapes during capture, so some feature combinations are only partially compatible.
+NPU Graph works best when decode batch sizes are stable and predictable. Capture needs fixed control flow and tensor shapes, so some feature combinations are only partially compatible.
+
+## How Capture and Replay Work
+
+On Ascend:
+
+1. **Capture happens at startup** (and during scheduled warmup), for the discrete decode sizes / prefill token buckets you configured.
+2. **Replay** rebinds captured inputs and runs the recorded graph for a matching live batch.
+3. **Out-of-range batches fall back to eager** — they do **not** trigger a runtime recapture. If a live decode batch size was never captured (or failed alignment), you pay eager kernel-launch cost until you add that size and restart / re-warmup with an updated capture list.
+
+Treat “graph update stream exhaustion” / ACL Fill errors as a **capacity** problem from capturing too many graphs, not as a normal online recapture path. See [Troubleshooting](#troubleshooting-quick-reference).
 
 ## Enable and Configure
 
 ### Default behavior
 
-NPU Graph is **enabled by default** on supported decode paths. Typical model tutorials document recommended capture sizes, for example:
+Decode NPU Graph is **enabled by default** on supported paths. **Prefill graphs are off by default** on NPU; when you opt in, the supported production backend is **`breakable`** (`--cuda-graph-backend-prefill=breakable`), not a full opaque prefill graph.
+
+Typical tutorials document recommended decode capture sizes, for example:
 
 ```bash Command
 sglang serve \
@@ -52,7 +57,11 @@ sglang serve \
     </tr>
     <tr>
       <td><code>--cuda-graph-backend-prefill=disabled</code></td>
-      <td>Disable prefill-phase graph capture/replay.</td>
+      <td>Disable prefill-phase graph capture/replay (NPU default).</td>
+    </tr>
+    <tr>
+      <td><code>--cuda-graph-backend-prefill=breakable</code></td>
+      <td>Opt into breakable prefill graphs (token-bucket capture). Prefer this over <code>full</code> for production NPU prefill.</td>
     </tr>
     <tr>
       <td><code>--cuda-graph-bs-decode</code></td>
@@ -60,7 +69,7 @@ sglang serve \
     </tr>
     <tr>
       <td><code>--cuda-graph-bs-prefill</code></td>
-      <td>Explicit list of prefill batch sizes to capture (when prefill graphs are enabled).</td>
+      <td>Explicit list of <strong>aggregate token buckets</strong> for breakable prefill capture (not request-count batch sizes).</td>
     </tr>
     <tr>
       <td><code>--cuda-graph-max-bs-decode</code></td>
@@ -68,15 +77,15 @@ sglang serve \
     </tr>
     <tr>
       <td><code>--disable-decode-cuda-graph</code></td>
-      <td>Convenience alias for <code>--cuda-graph-backend-decode=disabled</code> (PD prefill role).</td>
+      <td>Convenience alias for <code>--cuda-graph-backend-decode=disabled</code> (common on PD prefill roles).</td>
     </tr>
     <tr>
       <td><code>--disable-prefill-cuda-graph</code></td>
-      <td>Convenience alias for <code>--cuda-graph-backend-prefill=disabled</code> (PD decode role).</td>
+      <td>Convenience alias for <code>--cuda-graph-backend-prefill=disabled</code> (common on PD decode roles).</td>
     </tr>
     <tr>
       <td><code>--enable-profile-cuda-graph</code></td>
-      <td>Capture graph construction traces under <code>SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/</code>.</td>
+      <td>Profile graph <strong>construction</strong>; traces land under <code>SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -85,14 +94,14 @@ sglang serve \
 `--disable-cuda-graph` was **removed** in SGLang 1.0 (listed in `REMOVED_FLAGS`); passing it aborts launch and tells you to use `--disable-decode-cuda-graph` / `--disable-prefill-cuda-graph` (or `--cuda-graph-backend-{decode,prefill}=disabled`). `--cuda-graph-bs` no longer exists — use `--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill`.
 </Info>
 
-### Choosing capture batch sizes
+### Choosing capture sizes
 
-1. Start from the model tutorial or best-practice page for your target model.
-2. Include the batch sizes you expect under steady serving load (`--max-running-requests`, DP width, speculative verify width).
-3. Keep the list **small** (often ≤10 distinct sizes) to reduce capture time, memory, and graph-update stream pressure.
-4. If latency spikes appear only at certain concurrency levels, add those batch sizes rather than capturing a dense range.
+1. Start from the model tutorial or Best Practices page for your target model — those lists are the validated starting point for a given image.
+2. Include the decode batch sizes you expect under steady serving load (`--max-running-requests`, DP width, speculative verify width), after [alignment filtering](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#graph-batch-size-alignment).
+3. Keep the decode list **short** (often on the order of ≤10 distinct sizes) to reduce capture time, memory, and stream pressure. This is operational guidance, not a hard product limit.
+4. If decode latency spikes only at certain concurrency levels, check server logs for eager fallback, then add the missing aligned batch size and restart — do not expect online recapture.
 
-Example for an 8B dense model on one card:
+Example for an 8B dense model on one card (illustrative only — prefer the model page list):
 
 ```bash Command
 sglang serve \
@@ -120,52 +129,34 @@ sglang serve \
 
 Confirm correctness first. Graph mode should never be the first debugging surface for a new model.
 
-### 2. Enable graphs with conservative capture sizes
+### 2. Enable decode graphs with conservative capture sizes
 
-Re-enable graphs using a minimal `--cuda-graph-bs-decode` list from the model tutorial. Warm up with a few requests before measuring TPOT/throughput.
+Re-enable decode graphs using a minimal `--cuda-graph-bs-decode` list from the model tutorial. Warm up with a few requests before measuring TPOT/throughput.
 
 ### 3. Expand capture sizes only when needed
 
-Add batch sizes incrementally when benchmarks show replay misses (fallback to eager kernels) at specific concurrency levels. Watch server logs for `npu graph: True` in batch summaries during serving.
+Add decode batch sizes incrementally when benchmarks show eager fallback at specific concurrency levels. Watch server logs for `npu graph: True` (or equivalent) in batch summaries during serving.
 
 ### 4. Validate feature compatibility
 
-Before enabling advanced features together with NPU Graph, check [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features) and the model tutorial notes. Typical compatibility notes:
+Before combining advanced features with NPU Graph, check [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features) and the model tutorial notes.
 
-- `--enable-torch-compile` is usually paired with `--cuda-graph-backend-decode=disabled` (and often prefill disabled as well).
-- Some PD disaggregation roles disable one graph phase by design.
-- Speculative decoding and dynamic batching may need a narrower capture list.
+Typical NPU notes:
 
-## Graph Update Operations
+- **`--enable-torch-compile` with decode graphs:** On NPU, decode capture can compile **inside** the graph via `npugraph_ex`. You do **not** need to disable decode graphs solely to use torch.compile. Real incompatibilities include **breakable prefill graphs** and **`--disable-cuda-graph-padding`** (the latter forces a huge compile/autotune surface). See [Parameter Tuning — Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility).
+- Some PD disaggregation roles disable one graph phase by design (`--disable-decode-cuda-graph` / `--disable-prefill-cuda-graph`).
+- Speculative decoding and dynamic batching may need a narrower, alignment-safe capture list.
 
-Graph refresh happens when SGLang must recapture after a shape or routing change. Treat graph updates as a **capacity-managed** operation.
+## Capture Capacity and Stream Pressure
 
-### When updates occur
-
-Typical triggers include:
-
-- First request at a previously unseen decode batch size (if not pre-captured).
-- Configuration changes that alter decode batch shape or control flow.
-- Warmup transitions from prefill-heavy to decode-heavy steady state.
-
-### Operational guidance
-
-| Scenario | Recommendation |
-| --- | --- |
-| High capture cardinality | Reduce `--cuda-graph-bs-decode` entries; prefer ≤10 sizes |
-| Stream/resource conflicts | Upgrade CANN/TorchNPU; reduce captured graphs |
-| PD mixed serving | Follow model tutorial PD flags; do not reuse GPU-only capture lists blindly |
-| Debugging update failures | Temporarily disable graphs and compare eager traces |
-
-### Known issue: graph update stream exhaustion
-
-If too many graphs are captured, the dedicated graph update stream can conflict with per-graph streams. Symptoms include `aclnnInplaceFillScalar` / ACL runtime errors during decode.
+Capturing many graphs increases memory and can stress the graph update / per-graph streams. Symptoms include `aclnnInplaceFillScalar` / ACL runtime errors during decode.
 
 **Mitigations:**
 
-1. Upgrade to a CANN/TorchNPU combination recommended by your Ascend release notes (CANN 8.5 + TorchNPU 2.8 resolves several historical cases).
-2. Reduce captured graph count to **10 or fewer** distinct batch sizes.
+1. Upgrade to a CANN/TorchNPU combination recommended by your Ascend release notes (historically CANN 8.5 + TorchNPU 2.8 resolved several cases).
+2. Reduce captured decode graph count (often toward ≤10 distinct sizes).
 3. Narrow `--cuda-graph-max-bs-decode` when auto-generated sizes are too broad.
+4. Confirm buckets survive [alignment filtering](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#graph-batch-size-alignment) so you are not capturing a useless empty set.
 
 See also [Troubleshooting and FAQ — Graph mode aclnnInplaceFillScalar error](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error).
 
@@ -208,7 +199,7 @@ This reduces decode performance and is intended **only** for profiling sessions.
 
 ### Profiling graph capture itself
 
-To analyze capture overhead and failures:
+To analyze **capture construction** overhead and failures (not steady-state replay):
 
 ```bash Command
 export SGLANG_TORCH_PROFILER_DIR=./graph_capture_profile
@@ -222,14 +213,15 @@ Traces are written under `SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/`.
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
 | ACL Fill / graph kernel launch failures | Too many captured graphs / stream conflict | Reduce `--cuda-graph-bs-decode`; upgrade CANN/TorchNPU |
-| TPOT regression after feature toggle | Graph replay miss → eager fallback | Add missing batch size or disable incompatible feature |
+| TPOT regression after feature toggle | Eager fallback for an uncaptured / unaligned batch | Add an aligned decode size and restart, or disable the incompatible feature |
 | Missing Python stacks in trace | Graph mode enabled | Re-run with `--cuda-graph-backend-decode=disabled` for profiling only |
-| PD role mismatch | Wrong phase graph disabled/enabled | Use PD-specific flags from model tutorial |
-| OOM during startup | Excessive capture sizes | Lower `--cuda-graph-max-bs-decode` and capture list |
+| PD role mismatch | Wrong phase graph disabled/enabled | Use PD-specific flags from the model tutorial |
+| OOM during startup | Excessive capture sizes | Lower `--cuda-graph-max-bs-decode` and the capture list |
+| Startup `capture_bs=[]` | Every decode bucket missed alignment | See [Graph batch-size alignment](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#graph-batch-size-alignment) |
 
 ## Model-Specific Starting Points
 
-Each model tutorial documents recommended graph settings. Use these as authoritative starting lists:
+Each model tutorial / Best Practices page documents recommended graph settings for a validated image. Prefer those lists over inventing a dense capture range:
 
 - [Qwen3-8B Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b)
 - [Qwen3-235B-A22B Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b)
