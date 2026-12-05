@@ -343,6 +343,15 @@ class FourierRotaryEmbedding(nn.Module):
         return s
 
 
+def _cache_device(device, given):
+    """Where to build a RoPE cache: on ``device`` when the caller named it, else
+    on the device of a build in progress (the loader's, or meta for a snapshot
+    reader's skeleton), else on ``device``, the platform's."""
+    if given or torch.get_default_device().type == "cpu":
+        return device
+    return None
+
+
 class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
     """RotaryEmbedding extended with YaRN method.
 
@@ -381,6 +390,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self.sin_cached_total = None
         self.cos_cached = None
         self.sin_cached = None
+        self._device_given = device is not None
         self.device = device if device is not None else get_device()
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
@@ -440,7 +450,13 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
         pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float, device=self.device)
+            torch.arange(
+                0,
+                self.rotary_dim,
+                2,
+                dtype=torch.float,
+                device=_cache_device(self.device, self._device_given),
+            )
             / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
@@ -455,7 +471,11 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         inv_freq_mask = (
             1
             - yarn_linear_ramp_mask(
-                low, high, self.rotary_dim // 2, dtype=torch.float, device=self.device
+                low,
+                high,
+                self.rotary_dim // 2,
+                dtype=torch.float,
+                device=_cache_device(self.device, self._device_given),
             )
         ) * self.extrapolation_factor
         inv_freq = (
@@ -468,7 +488,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
             self.max_position_embeddings * self.scaling_factor,
-            device=self.device,
+            device=_cache_device(self.device, self._device_given),
             dtype=torch.float32,
         )
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
