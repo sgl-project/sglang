@@ -578,9 +578,9 @@ def _on_gpu_numa_node(allocator: HostTensorAllocator):
 
     The GPU reads a pinned pool by DMA through its own node, and pinned pages
     never migrate, so the node is decided here rather than left to first touch
-    on whichever CPUs the scheduler was given. A node chosen with --numa-node is
-    the operator's reservation and is hard-bound; a node found automatically is
-    only preferred, so a full node spills onto others as it would unplaced.
+    on whichever CPUs the scheduler was given. The node is only preferred, so a
+    full node spills onto others as an unplaced pool would, and a process
+    already bound with numactl --membind keeps its binding.
     """
     node = _host_pool_numa_node()
     if node is None:
@@ -597,8 +597,7 @@ def _on_gpu_numa_node(allocator: HostTensorAllocator):
             )
         yield
         return
-    strict = get_context().server_args.numa_node is not None
-    with numa_utils.allocate_on_node(node, strict=strict) as mode:
+    with numa_utils.allocate_on_node(node) as mode:
         if (node, mode) not in _logged_numa_placements:
             _logged_numa_placements.add((node, mode))
             logger.info(
