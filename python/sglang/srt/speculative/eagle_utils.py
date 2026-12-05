@@ -45,6 +45,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -64,8 +65,19 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
+_DEFAULT_TOP_K_RENORM_PROB = top_k_renorm_prob
+_DEFAULT_TOP_P_RENORM_PROB = top_p_renorm_prob
+_npu_top_k_top_p_renorm_prob = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.sample import (
+            top_k_top_p_renorm_prob as _npu_top_k_top_p_renorm_prob,
+        )
+    except ImportError:
+        _npu_top_k_top_p_renorm_prob = None
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
 
@@ -688,6 +700,34 @@ def _apply_joint_top_k_top_p(
     top_p_renorm_prob,
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
+    max_top_k = sampling_info.facts.max_top_k
+    if (
+        _is_npu
+        and _npu_top_k_top_p_renorm_prob is not None
+        and top_k_renorm_prob is _DEFAULT_TOP_K_RENORM_PROB
+        and top_p_renorm_prob is _DEFAULT_TOP_P_RENORM_PROB
+        and probs.device.type == "npu"
+        and probs.dtype == torch.float32
+        and probs.ndim == 2
+        and 1 <= probs.shape[-1] <= (1 << 23)
+        and sampling_info.facts.need_top_k
+        and max_top_k is not None
+        and 1 <= max_top_k <= 2048
+    ):
+        top_ks = torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0)
+        top_ps = (
+            torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0)
+            if sampling_info.facts.need_top_p
+            else 1.0
+        )
+        probs = _npu_top_k_top_p_renorm_prob(
+            probs,
+            top_ks,
+            top_ps,
+            max_keep=max_top_k,
+        )
+        maybe_detect_nan(probs, "verify: target_probs after joint top_k_top_p_renorm")
+        return probs
     if sampling_info.facts.need_top_p:
         probs = top_p_renorm_prob(
             probs,
