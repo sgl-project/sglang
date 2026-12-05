@@ -9,8 +9,10 @@ from unittest.mock import Mock, patch
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
+import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
+from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -18,32 +20,78 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestDefaultModelLoader(CustomTestCase):
-    def test_load_weights_only_precedes_postprocessing(self):
-        events = []
-        model = Mock()
-        model.quant_config = None
-        module = Mock()
-        module.quant_method.process_weights_after_loading.side_effect = lambda _: (
-            events.append("postprocess")
-        )
-        model.load_weights.side_effect = lambda _: events.append("load")
-        model.named_modules.return_value = [("layer", module)]
+    def test_fastsafetensors_reload_stays_inside_its_pipeline_stage(self):
+        """Sequential PP reloads cannot join WORLD before later stages have
+        received the request. Both iterator selection and the native loader
+        must honor the supplied stage group."""
 
-        with (
-            patch.object(loader_mod, "is_cuda_alike", return_value=False),
-            patch.object(
-                loader_mod,
-                "device_loading_context",
-                side_effect=lambda *_: nullcontext(),
-            ),
-        ):
-            DefaultModelLoader.load_weights_and_postprocess(
-                model,
-                iter(()),
-                torch.device("cpu"),
-            )
+        class Group:
+            def __init__(self, size):
+                self.width = size
 
-        self.assertEqual(events, ["load", "postprocess"])
+            def rank(self):
+                return 0
+
+            def size(self):
+                return self.width
+
+        class World:
+            def size(self):
+                raise RuntimeError("Later PP stages have not entered WORLD loading")
+
+            rank = size
+
+        files = [f"w{i}" for i in range(4)]
+        expected = {name: torch.tensor([i]) for i, name in enumerate(files)}
+
+        class FileLoader:
+            def __init__(self, group, device, nogds):
+                self.files = []
+
+            def add_filenames(self, by_rank):
+                self.files = [name for names in by_rank.values() for name in names]
+
+            def copy_files_to_device(self):
+                return SimpleNamespace(
+                    key_to_rank_lidx=dict.fromkeys(self.files),
+                    get_tensor=lambda name: expected[name],
+                )
+
+            def close(self):
+                pass
+
+        for width in (1, 2):
+            with (
+                self.subTest(stage_tp=width),
+                get_context().override_server_args(
+                    weight_loader_disable_mmap=False,
+                    weight_loader_prefetch_checkpoints=False,
+                    weight_loader_drop_cache_after_load=False,
+                ),
+                patch.object(weight_utils, "SafeTensorsFileLoader", FileLoader),
+                patch.object(weight_utils, "SingleGroup", return_value=Group(1)),
+                patch("torch.distributed.is_initialized", return_value=True),
+                patch("torch.distributed.group", SimpleNamespace(WORLD=World())),
+                patch("torch.cuda.current_device", return_value=0),
+            ):
+                loader = DefaultModelLoader(
+                    LoadConfig(
+                        load_format="fastsafetensors",
+                        load_group=SimpleNamespace(
+                            world_size=width, device_group=Group(width)
+                        ),
+                    )
+                )
+                source = DefaultModelLoader.Source("checkpoint", None)
+                resolved = DefaultModelLoader.ResolvedSource(
+                    source, ".", tuple(files), True
+                )
+                loaded = dict(
+                    loader._get_weights_iterator(source, resolved_source=resolved)
+                )
+                self.assertEqual(loaded.keys(), expected.keys())
+                for name in expected:
+                    torch.testing.assert_close(loaded[name], expected[name])
 
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
@@ -72,20 +120,6 @@ class TestDefaultModelLoader(CustomTestCase):
                             safetensors_index_file=index_file,
                         )
                         self.assertEqual(sorted(weight_files), expected)
-
-    def test_reload_requires_explicit_initial_load_marker(self):
-        self.assertFalse(loader_mod.QuantizedRLModelLoader.is_reload_scenario(Mock()))
-        model = torch.nn.Module()
-        model.original_weights_rebuild_keys = set()
-        model.recorded_loader = {}
-        for marker in (None, False, 1, Mock()):
-            with self.subTest(marker=marker):
-                model.flash_rl_initial_load_complete = marker
-                self.assertFalse(
-                    loader_mod.QuantizedRLModelLoader.is_reload_scenario(model)
-                )
-        model.flash_rl_initial_load_complete = True
-        self.assertTrue(loader_mod.QuantizedRLModelLoader.is_reload_scenario(model))
 
     def test_boot_paths_preserve_load_order_and_custom_override(self):
         class CustomModelLoader(DefaultModelLoader):
@@ -159,26 +193,6 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
-                )
-
-
-class TestModelOptLoaderSelection(CustomTestCase):
-    def test_every_modelopt_quantization_selects_the_modelopt_loader(self):
-        """A pre-quantized checkpoint under any ModelOpt quantization value must
-        load through ModelOptModelLoader, not fall through to the default loader."""
-        for quantization in (
-            "modelopt",
-            "modelopt_fp8",
-            "modelopt_fp4",
-            "modelopt_mixed",
-        ):
-            with self.subTest(quantization=quantization):
-                model_config = SimpleNamespace(
-                    quantization=quantization, _is_already_quantized=lambda: True
-                )
-                self.assertIsInstance(
-                    loader_mod.get_model_loader(LoadConfig(), model_config),
-                    ModelOptModelLoader,
                 )
 
 

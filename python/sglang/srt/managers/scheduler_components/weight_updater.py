@@ -160,10 +160,16 @@ class SchedulerWeightUpdaterManager:
     def has_pending_rejected_receive(self) -> bool:
         return self._pending_rejected_receive is not None
 
-    def take_held_control_requests(self) -> List[Any]:
-        if self.has_pending_rejected_receive():
-            return []
+    def take_held_control_requests(
+        self, received: Optional[List[Any]] = None
+    ) -> List[Any]:
+        # The ordinary poll passes its list through without copying it. Only
+        # controls held behind a completed receive need prepending.
+        if not self._held_control_requests or self.has_pending_rejected_receive():
+            return [] if received is None else received
         requests, self._held_control_requests = self._held_control_requests, []
+        if received:
+            requests.extend(received)
         return requests
 
     def defer_control_request(self, recv_req) -> bool:
@@ -316,7 +322,8 @@ class SchedulerWeightUpdaterManager:
             if error := getattr(recv_req, "pp_load_error", None):
                 return UpdateWeightFromDiskReqOutput(success=False, message=error)
             idle, message = self._agree_native_update(
-                self.is_fully_idle(), "Pipeline disk reload requires an idle engine."
+                self.is_fully_idle(ignore_waiting=self.scheduler.pause_state.paused),
+                "Pipeline disk reload requires an idle engine.",
             )
             if not idle:
                 # The same request is relayed after dispatch. A later idle
@@ -336,6 +343,13 @@ class SchedulerWeightUpdaterManager:
             )
             if not success:
                 logger.error(message)
+            if get_parallel().pp_size > 1 and not weights_loaded:
+                # A refused loader can be stage-local (for example, a missing
+                # checkpoint mount). Do not let later stages install a new
+                # checkpoint after this stage has already reported failure.
+                recv_req.pp_load_error = (
+                    message or "An earlier pipeline stage failed to load weights."
+                )
             return UpdateWeightFromDiskReqOutput(
                 success=success,
                 message=message,
@@ -740,6 +754,12 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+            if self.memory_saver_adapter.enabled:
+                # CUDA graph padding uses row zero, so restore it to zero
+                # after resuming the unbacked KV allocation.
+                with torch.inference_mode():
+                    for _, runner in self._select_runners():
+                        runner.req_to_token_pool.req_to_token[0].zero_()
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:

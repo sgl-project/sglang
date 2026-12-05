@@ -12,6 +12,7 @@ from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
+    FlushCacheReqOutput,
     ProfileReq,
     ProfileReqOutput,
     ProfileReqType,
@@ -35,6 +36,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestFlushCache(CustomTestCase):
+    def test_busy_dp_replica_prevents_success(self):
+        manager = MagicMock()
+        busy = FlushCacheReqOutput(success=False, message="busy")
+        manager.flush_cache_communicator = AsyncMock(
+            return_value=[FlushCacheReqOutput(success=True), busy]
+        )
+
+        self.assertIs(asyncio.run(TokenizerControlMixin.flush_cache(manager)), busy)
+        manager.mm_processor.clear_preprocess_cache.assert_not_called()
 
 
 class _QuietProfilePlatform(SRTPlatform):
@@ -99,7 +112,9 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
             names=[], dtypes=[], shapes=[], weight_version=version
         ),
         "tensor": lambda version: UpdateWeightsFromTensorReqInput(
-            serialized_named_tensors=[b""], weight_version=version
+            serialized_named_tensors=[b""]
+            * (get_parallel().tp_size * get_parallel().pp_size),
+            weight_version=version,
         ),
         "ipc": lambda version: UpdateWeightsFromIPCReqInput(
             zmq_handles={}, weight_version=version
@@ -170,6 +185,7 @@ class TestGlobalNativeWeightVersion(CustomTestCase):
                 flush_cache=lambda **kwargs: state.flush_ok,
                 is_fully_idle=lambda **kwargs: True,
                 scheduler=SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=paused),
                     record_weight_version_change=record,
                     wait_for_launched_forward=lambda: None,
                 ),

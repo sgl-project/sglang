@@ -26,7 +26,6 @@ register_npu_ci(
 )
 
 GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -62,7 +61,6 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
 }
 
 GLM_5_3_PCP_PD_SEP_DECODE_ENVS = {
-    "ASCEND_MF_TRANSFER_PROTOCOL": "sdma",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "TRANSFORMERS_VERBOSITY": "error",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -102,7 +100,7 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "--quantization",
     "modelslim",
     "--disaggregation-transfer-backend",
-    "ascend",
+    "mooncake",
     "--max-running-requests",
     64,
     "--served-model-name",
@@ -210,7 +208,7 @@ GLM_5_3_PCP_PD_SEP_DECODE_ARGS = [
     "--cuda-graph-max-bs-decode",
     8,
     "--disaggregation-transfer-backend",
-    "ascend",
+    "mooncake",
     "--watchdog-timeout",
     9000,
     "--context-length",
@@ -275,8 +273,10 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
 
     @classmethod
     def setUpClass(cls):
-        # Only the prefill node runs the L3 store client; the decode node has no
-        # storage backend. The Mooncake store config is one JSON passed through
+        # The Mooncake disaggregation transfer backend runs on both the prefill
+        # and the decode node, so both get the TENT config and the
+        # memfabric/mooncake library path of this pod. Only the prefill node
+        # runs the L3 store client: the store config is one JSON passed through
         # --hicache-storage-backend-extra-config (once it carries
         # master_server_address the client ignores the MOONCAKE_* env vars).
         # The master runs on the first prefill pod; each scheduler rank
@@ -291,6 +291,17 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
                 "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-pcp",
             }
         )
+        mooncake_envs = {
+            # TENT transport over the NPU device path.
+            "MC_USE_TENT": "1",
+            "MF_PROTOCOL": "device_sdma",
+            "MF_TRANSFER_TIMEOUT": "10000",
+            "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "true",
+            "MC_TENT_CONF": write_memfabric_tent_conf(),
+            "LD_LIBRARY_PATH": append_ld_library_path(
+                ("memfabric_hybrid", "lib"), ("mooncake", None)
+            ),
+        }
         cls.model_config = {
             "model_path": GLM_5_3_W8A8_MODEL_PATH,
             "prefill_args": [
@@ -301,10 +312,12 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
             "decode_args": list(GLM_5_3_PCP_PD_SEP_DECODE_ARGS),
             "prefill_envs": {
                 **GLM_5_3_PCP_PD_SEP_PREFILL_ENVS,
-                "MC_TENT_CONF": write_memfabric_tent_conf(),
-                "LD_LIBRARY_PATH": append_ld_library_path(("memfabric_hybrid", "lib")),
+                **mooncake_envs,
             },
-            "decode_envs": dict(GLM_5_3_PCP_PD_SEP_DECODE_ENVS),
+            "decode_envs": {
+                **GLM_5_3_PCP_PD_SEP_DECODE_ENVS,
+                **mooncake_envs,
+            },
             "router_args": [
                 "--policy",
                 "round_robin",
