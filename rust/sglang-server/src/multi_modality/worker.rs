@@ -2,6 +2,7 @@
 //! and hand each request back with the expanded ids and the named feature
 //! buffers that ride the ring with it.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use sglang_mm::pipeline::{Tensor, TensorData};
@@ -19,6 +20,7 @@ use crate::tokenizer_manager::wiring::TmEvent;
 use crate::utils::error::Error;
 use crate::utils::fsm::Event;
 use crate::utils::runtime::Runnable;
+use crate::utils::threads::ThreadPanics;
 
 /// Preserve legacy routing hints for observers. These do not override the
 /// full content identity computed by `make_buffers` for cache equality.
@@ -589,12 +591,39 @@ fn process(
     })
 }
 
+/// Run `step` of one request on a thread of pool `pool`. A panic in it fails
+/// the request as an internal error and is counted in [`ThreadPanics`].
+/// Health is not affected, and the thread goes on, so the requests queued
+/// behind it are still answered.
+fn guarded<T>(
+    panics: &ThreadPanics,
+    pool: &str,
+    step: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    // The thread serves on after a panic here, so state shared across
+    // requests must tolerate poisoning (a poisoned lock is taken with
+    // `PoisonError::into_inner`), and a lazy init a request can reach must be
+    // infallible.
+    catch_unwind(AssertUnwindSafe(step)).unwrap_or_else(|payload| {
+        panics.record_request_panic(pool, &*payload);
+        Err(Error::Internal("media processing panicked".into()))
+    })
+}
+
 /// Write a request's outcome back and advance its FSM: on success, the
 /// expanded ids and the buffers laid out from `processed` (`EncodeDone` ->
 /// PreSendValidating); else `Error` -> Failed, which intake rejects to the
-/// client with the error's class.
-fn complete(ctx: &MmContext, req: &mut Request, processed: Result<Processed, Error>) {
-    let outcome = processed.and_then(|processed| processed.into_buffers(ctx));
+/// client with the error's class. Runs on a thread of pool `pool`; a panic
+/// laying out the buffers fails only this request (see [`guarded`]).
+fn complete(
+    ctx: &MmContext,
+    panics: &ThreadPanics,
+    pool: &str,
+    req: &mut Request,
+    processed: Result<Processed, Error>,
+) {
+    let outcome =
+        processed.and_then(|processed| guarded(panics, pool, || processed.into_buffers(ctx)));
     let event = match (outcome, &mut req.kind) {
         (Ok((input_ids, buffers)), RequestKind::Generate(g)) => {
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
@@ -627,27 +656,37 @@ pub struct MmWiring {
     pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
 }
 
+/// The MM worker pool's name, its threads' prefix and its panics' label.
+pub(crate) const MM_WORKER_POOL: &str = "mm-worker";
+
+/// The feature publisher pool's name, its threads' prefix and its panics'
+/// label.
+pub(crate) const MM_PUBLISHER_POOL: &str = "mm-publisher";
+
 /// One MM worker, spawned via `Runtime::start_mm_workers` (which owns the
 /// pinning policy for this pool — see its docs).
 pub struct MmWorker {
     mm_rx: flume::Receiver<Request>,
     tm_tx: flume::Sender<TmEvent>,
     ctx: Arc<MmContext>,
+    panics: Arc<ThreadPanics>,
     /// The feature publishers' queue, when the processor has publishers
     /// ([`MmProcessor::feature_publishers`]).
     publish_tx: Option<flume::Sender<Publication>>,
 }
 
 impl MmWorker {
-    pub fn new(
+    pub(crate) fn new(
         mm_rx: flume::Receiver<Request>,
         tm_tx: flume::Sender<TmEvent>,
         ctx: Arc<MmContext>,
+        panics: Arc<ThreadPanics>,
     ) -> Self {
         Self {
             mm_rx,
             tm_tx,
             ctx,
+            panics,
             publish_tx: None,
         }
     }
@@ -669,7 +708,7 @@ impl Runnable for MmWorker {
     /// request, process, write the result back, advance the FSM
     /// (see [`complete`]), and return the request as `Encoded`. With
     /// publishers, a processed request goes to them instead, and they finish
-    /// it.
+    /// it. A panic fails only its request (see [`guarded`]).
     fn run(self) {
         while let Ok(mut req) = self.mm_rx.recv() {
             // A request is never dropped here: a kind this pool cannot serve
@@ -687,7 +726,9 @@ impl Runnable for MmWorker {
                     runtime_rid: req.rid.as_str(),
                     bootstrap_room: g.bootstrap_room,
                 };
-                process(&self.ctx, request, input_ids, mm)
+                guarded(&self.panics, MM_WORKER_POOL, || {
+                    process(&self.ctx, request, input_ids, mm)
+                })
             } else {
                 tracing::error!(rid = %req.rid, "mm pool received a non-generate request");
                 Err(Error::Internal(
@@ -703,7 +744,7 @@ impl Runnable for MmWorker {
                 }
                 (processed, _) => processed,
             };
-            complete(&self.ctx, &mut req, processed);
+            complete(&self.ctx, &self.panics, MM_WORKER_POOL, &mut req, processed);
             if self.tm_tx.send(TmEvent::Encoded(req)).is_err() {
                 return; // to-scheduler gone: shutdown
             }
@@ -725,6 +766,7 @@ pub(crate) struct MmPublisher {
     publish_rx: flume::Receiver<Publication>,
     tm_tx: flume::Sender<TmEvent>,
     ctx: Arc<MmContext>,
+    panics: Arc<ThreadPanics>,
 }
 
 impl MmPublisher {
@@ -732,11 +774,13 @@ impl MmPublisher {
         publish_rx: flume::Receiver<Publication>,
         tm_tx: flume::Sender<TmEvent>,
         ctx: Arc<MmContext>,
+        panics: Arc<ThreadPanics>,
     ) -> Self {
         Self {
             publish_rx,
             tm_tx,
             ctx,
+            panics,
         }
     }
 }
@@ -745,7 +789,13 @@ impl Runnable for MmPublisher {
     /// Drain until every worker, each holding a sender, is gone.
     fn run(self) {
         while let Ok(Publication { mut req, processed }) = self.publish_rx.recv() {
-            complete(&self.ctx, &mut req, Ok(processed));
+            complete(
+                &self.ctx,
+                &self.panics,
+                MM_PUBLISHER_POOL,
+                &mut req,
+                Ok(processed),
+            );
             if self.tm_tx.send(TmEvent::Encoded(req)).is_err() {
                 return; // to-scheduler gone: shutdown
             }
@@ -1499,7 +1549,7 @@ mod tests {
         ));
         let worker = std::thread::spawn({
             let mm_rx = mm_rx.clone();
-            move || MmWorker::new(mm_rx, tm_tx, ok_ctx).run()
+            move || MmWorker::new(mm_rx, tm_tx, ok_ctx, Default::default()).run()
         });
         mm_tx.send(encoding_req("ok", vec![1, 2])).unwrap();
         drop(mm_tx); // closes the pool edge -> the loop exits after draining
@@ -1547,7 +1597,7 @@ mod tests {
             mm_tx.send(encoding_req("bad", vec![1, 2])).unwrap();
             drop(mm_tx);
             let logs = crate::utils::logging::capture_logs();
-            MmWorker::new(mm_rx, tm_tx, ctx).run();
+            MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run();
             assert_eq!(logs.text(), "");
             let TmEvent::Encoded(req) = tm_rx.try_recv().expect("returned") else {
                 panic!("expected Encoded");
@@ -1627,10 +1677,10 @@ mod tests {
         let (publish_tx, publish_rx) = flume::bounded(1);
         let publisher = std::thread::spawn({
             let (tm_tx, ctx) = (tm_tx.clone(), ctx.clone());
-            move || MmPublisher::new(publish_rx, tm_tx, ctx).run()
+            move || MmPublisher::new(publish_rx, tm_tx, ctx, Default::default()).run()
         });
         let worker = std::thread::spawn(move || {
-            MmWorker::new(mm_rx, tm_tx, ctx)
+            MmWorker::new(mm_rx, tm_tx, ctx, Default::default())
                 .publishing_to(publish_tx)
                 .run()
         });
@@ -1749,7 +1799,8 @@ mod tests {
         let ctx = Arc::new(MmContext::with_processor(processor.clone(), false));
         let (mm_tx, mm_rx) = flume::unbounded::<Request>();
         let (tm_tx, _tm_rx) = flume::unbounded::<TmEvent>();
-        let worker = std::thread::spawn(move || MmWorker::new(mm_rx, tm_tx, ctx).run());
+        let worker =
+            std::thread::spawn(move || MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run());
         let mut req = encoding_req("unused", vec![1, 2]);
         req.rid = crate::message::ids::Rid::from_client("client");
         let runtime_rid = req.rid.as_str().to_owned();
@@ -1851,7 +1902,7 @@ mod tests {
             })
             .unwrap();
         drop(mm_tx);
-        MmWorker::new(mm_rx, tm_tx, ctx).run();
+        MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run();
 
         let TmEvent::Encoded(req) = tm_rx.try_recv().expect("returned, not dropped") else {
             panic!("expected Encoded");
