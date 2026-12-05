@@ -7,6 +7,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
@@ -262,6 +263,22 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) -> 
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
     }
+
+
+def _supports_cross_request_image_batch(data_embedding_func: DataEmbeddingFunc) -> bool:
+    """Encoders validated for one cross-request image batch on every platform.
+
+    Pixtral qualifies only with grouped attention: its masked path attends over
+    one dense mask spanning every image in the call.
+    """
+    owner = getattr(data_embedding_func, "__self__", None)
+    if owner is None or getattr(data_embedding_func, "__name__", None) != (
+        "get_image_feature"
+    ):
+        return False
+    if owner.__class__.__name__ == "PixtralForConditionalGeneration":
+        return owner.vision_encoder.grouped_attention
+    return False
 
 
 def _move_items_to_device(
@@ -610,6 +627,9 @@ def _get_chunked_prefill_embedding(
     ViT call for efficiency.
     """
     device = input_ids.device
+    batch_images = envs.SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH.get() and (
+        _supports_cross_request_image_batch(data_embedding_func)
+    )
     # FIXME(Xinyuan): temporary workaround for eagle3
     max_iterations = min(len(items_size) - 1, len(prefix_length))
 
@@ -646,13 +666,16 @@ def _get_chunked_prefill_embedding(
             extend_seq_len=extend_seq_len,
         )
 
-        # Audio items may span several runs (interleaved with transcript text).
+        # Audio items may span several runs (interleaved with transcript text);
+        # so may image items (one run per Pixtral patch row), for allowed encoders.
         is_per_image = all(
-            len(item.offsets) == 1 or item.is_audio()
+            len(item.offsets) == 1
+            or item.is_audio()
+            or (batch_images and item.is_image())
             for item in embedding_items_per_req
         )
         if is_per_image:
-            if _is_hip or _is_xpu:
+            if (_is_hip or _is_xpu) and not batch_images:
                 # ROCm CI regressed with one large cross-request ViT batch; keep
                 # the previous per-request path on HIP/XPU while CUDA and NPU use batching.
                 chunk_slices = _get_chunked_embedding_by_item(
