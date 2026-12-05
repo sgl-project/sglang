@@ -10,6 +10,7 @@ from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
 from sglang.srt.environ import envs
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -91,6 +92,9 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
     2. New format: {0: "ib0, ib1", 1: "ib2, ib3", 2: "ib4"}
     3. JSON file: path to a JSON file containing the mapping
 
+    With SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS, every process sees its GPU as 0,
+    so mapping keys are the GPUs the launcher assigned instead.
+
     Args:
         ib_device_str: The original IB device string or path to JSON file
         gpu_id: The GPU ID to get devices for
@@ -104,6 +108,9 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 
     if isinstance(parsed_config, str):
         return parsed_config
+
+    if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get():
+        gpu_id = current_platform.assigned_device_id(gpu_id)
 
     if gpu_id in parsed_config:
         return parsed_config[gpu_id]
