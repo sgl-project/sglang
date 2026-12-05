@@ -57,6 +57,7 @@ from sglang.srt.speculative.base_spec_worker import (
     HiCacheDraftMode,
     HiCacheDraftPlan,
 )
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import CustomTestCase
@@ -814,6 +815,10 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 self.assertTrue(all(event.query() for event in backup.copy_events))
                 release(req, source)
 
+    @unittest.skipIf(
+        is_hip(),
+        "HIP queue scheduling can starve the copy's index chain until step N ends",
+    )
     def test_a_second_backup_copies_its_earlier_pages_before_step_n(self):
         """Two backups in one iteration: the second copies its earlier pages while
         step N still runs, behind neither step N nor the first's fenced copy."""
