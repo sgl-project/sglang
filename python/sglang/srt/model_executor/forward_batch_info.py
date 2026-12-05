@@ -272,6 +272,42 @@ def _elastic_should_preserve_local_token_counts(
     return uneven_token_count
 
 
+def _dspark_fixed_block_alignment(
+    batch: ForwardBatch,
+    model_runner: ModelRunner,
+    attn_tp_size: int,
+    sync_group_size: int,
+) -> Optional[int]:
+    """Return cluster-wide token alignment for fixed-width DSpark blocks.
+
+    Every DP rank in ``prepare_mlp_sync_batch`` must compute the identical
+    ``global_num_tokens`` array, so this helper reads only rank-invariant
+    state (never local ``forward_mode`` or ``spec_info``).
+    """
+    if batch.spec_algorithm is None or not batch.spec_algorithm.is_dspark():
+        return None
+    if batch.is_extend_in_batch and not batch.dp_spec_prefill_coordination_applied:
+        return None
+    is_draft_worker = bool(getattr(model_runner, "is_draft_worker", False))
+    if not is_draft_worker:
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is RaggedVerifyMode.COMPACT:
+            return None
+        if batch.dp_spec_prefill_coordination_applied:
+            prefill_mask = batch.dp_spec_prefill_coordination_prefills
+            if prefill_mask is None or len(prefill_mask) != sync_group_size:
+                return None
+    decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
+    width = decode_width_fn() if callable(decode_width_fn) else None
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 1:
+        return None
+    return lcm(attn_tp_size, width)
+
+
 def input_candidate_selectors(batch: ScheduleBatch) -> Optional[List[Optional[Any]]]:
     """The requests' input candidate selectors, or None when an extend batch
     has none: only prefill reads them."""
@@ -561,6 +597,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For DP attention
     is_extend_in_batch: bool = False
     dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
     can_run_decode_cuda_graph: bool = False
     # Draft-only companion to the generic DP decode graph vote.
     can_run_dp_draft_cuda_graph: bool = False
@@ -909,6 +946,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         """Populate per-rank token counts for DP-attention MLP synchronization."""
         self.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        self.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
@@ -1805,24 +1845,31 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
 
-        # Fixed-width DSpark verification, including idle participants, must
-        # preserve complete request blocks. Ragged verification indexes rows.
-        fixed_dspark_verify = (
-            self.spec_algorithm is not None
-            and self.spec_algorithm.is_dspark()
-            and self.spec_info is not None
-            and (self.forward_mode.is_target_verify() or self.forward_mode.is_idle())
-            and getattr(self.spec_info, "num_tokens_per_req", 0) > 1
-            and getattr(self.spec_info, "ragged_verify_layout", None) is None
+        # Fixed-width DSpark verification/drafting must preserve complete
+        # request blocks using only cluster-wide state so every DP rank
+        # computes the identical global_num_tokens vector.
+        dspark_block_alignment = _dspark_fixed_block_alignment(
+            self, model_runner, attn_tp_size, sync_group_size
         )
-        token_alignment = attn_tp_size
-        if fixed_dspark_verify:
-            token_alignment = lcm(token_alignment, self.spec_info.num_tokens_per_req)
-
+        prefill_mask = (
+            self.dp_spec_prefill_coordination_prefills
+            if self.dp_spec_prefill_coordination_applied
+            else None
+        )
         for i in range(sync_group_size):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], token_alignment)
+            slot_alignment = (
+                attn_tp_size
+                if dspark_block_alignment is None
+                or (
+                    prefill_mask is not None
+                    and len(prefill_mask) == sync_group_size
+                    and prefill_mask[i]
+                )
+                else dspark_block_alignment
+            )
+            global_num_tokens[i] = ceil_align(global_num_tokens[i], slot_alignment)
 
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens

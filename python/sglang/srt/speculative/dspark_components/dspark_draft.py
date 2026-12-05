@@ -802,6 +802,9 @@ class DraftBlockProposer:
         forward_batch.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
         )
+        forward_batch.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
+        )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()
         if self._num_token_non_padded is not None:

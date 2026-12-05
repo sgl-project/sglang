@@ -42,12 +42,19 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
 
     def apply(self, batch, phase, rank, *, local_only):
         tokens, logprobs = self.phase_counts(phase)
+        prefill_mask = (
+            [False] * len(self.prefills)
+            if phase == "draft"
+            else [bool(p) for p in self.prefills]
+        )
         # Local drafts and EP-only batches retain only this rank's counts.
         if local_only:
             tokens, logprobs = [tokens[rank]], [logprobs[rank]]
+            prefill_mask = [prefill_mask[rank]]
         batch.global_num_tokens = tokens
         batch.global_num_tokens_for_logprob = logprobs
         batch.dp_spec_prefill_coordination_applied = True
+        batch.dp_spec_prefill_coordination_prefills = prefill_mask
         batch.is_extend_in_batch = True
         batch.can_run_decode_cuda_graph = False
         batch.can_run_dp_prefill_cuda_graph = False
