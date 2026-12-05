@@ -3576,11 +3576,14 @@ class KVCacheConfigurator:
         # the free-memory profile the pool sizes come from differs between the two.
         replayed = get_foundry_adapter().replay_saved_memory_pool_config()
         if replayed is not None:
+            if get_memory().enable_unified_memory and not self.is_draft_worker:
+                self._replay_unified_sizing(replayed)
             return replayed
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
         config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
+            config.unified_budget_bytes = available_bytes
             get_foundry_adapter().record_memory_pool_config(config)
             return config
         config.max_running_requests = self.resolve_max_num_reqs(
@@ -3592,6 +3595,18 @@ class KVCacheConfigurator:
         # Foundry SAVE records the resolved config for LOAD.
         get_foundry_adapter().record_memory_pool_config(config)
         return config
+
+    def _replay_unified_sizing(self, replayed: MemoryPoolConfig) -> None:
+        """Rebuild the unified storage plan from the budget SAVE recorded;
+        pool construction reads the plan, not only the config."""
+        config = self._unified_config_from_budget(replayed.unified_budget_bytes)
+        config.mem_fraction_static = replayed.mem_fraction_static
+        config.unified_budget_bytes = replayed.unified_budget_bytes
+        if config != replayed:
+            raise RuntimeError(
+                "CUDA graph persistence LOAD: the unified pool sized from the saved "
+                f"budget differs from the saved config: {config} != {replayed}"
+            )
 
     def config_from_budget(
         self, budget_bytes: int, *, cap_tokens: Optional[int] = None

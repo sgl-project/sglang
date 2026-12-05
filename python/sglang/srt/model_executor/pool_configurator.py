@@ -93,6 +93,9 @@ class MemoryPoolConfig:
     # Unified pool only: the profiled byte budget the buffer is sized from,
     # instead of re-summing token counts; None when a user token cap is the budget.
     unified_total_bytes: Optional[int] = None
+    # Unified pool only: the profiled budget the sizing solved from; CUDA graph
+    # persistence LOAD re-runs the sizing with it to rebuild the storage plan.
+    unified_budget_bytes: Optional[int] = None
 
     # The target priced a compact DFLASH draft pool per sliding-window token: the
     # draft pool holds swa_max_total_num_tokens rows indexed by the target's SWA ids.
