@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -203,20 +203,19 @@ class TestQwen2MoeMlpBlockFp8FusionGating(CustomTestCase):
                         mlp._can_use_silu_block_fp8_quant_fusion(gate_up), expected
                     )
 
-    def test_scale_layout_selection(self):
+    def test_forward_passes_fused_input_with_expected_scale_layout(self):
         gate_up = torch.empty((8, 1024), dtype=torch.bfloat16)
         cases = [
-            # (use_gemv, deepgemm_ok, dg_ue8m0, act_ue8m0) -> (exp_ue8m0, exp_transposed)
-            (True, True, False, False, False, False),
-            (False, True, False, False, False, True),
-            (False, False, False, False, False, False),
-            (False, True, True, False, True, True),
+            # (use_gemv, deepgemm_ok, dg_ue8m0) -> (exp_ue8m0, exp_transposed)
+            (True, True, False, False, False),
+            (False, True, False, False, True),
+            (False, False, False, False, False),
+            (False, True, True, True, True),
         ]
         for (
             use_gemv,
             dg_ok,
             dg_ue8m0,
-            act_ue8m0,
             exp_ue8m0,
             exp_transposed,
         ) in cases:
@@ -224,17 +223,32 @@ class TestQwen2MoeMlpBlockFp8FusionGating(CustomTestCase):
                 use_gemv=use_gemv,
                 dg_ok=dg_ok,
                 dg_ue8m0=dg_ue8m0,
-                act_ue8m0=act_ue8m0,
             ):
                 mlp = _make_mlp(intermediate_size=512)
-                mlp._block_fp8_down_act_ue8m0 = act_ue8m0
-                mlp._block_fp8_down_deepgemm_ok = dg_ok
+                mlp._enable_silu_fp4_quant_fusion = False
+                mlp.gate_up_proj = Mock(return_value=(gate_up, None))
+                mlp.act_fn = Mock(side_effect=AssertionError("unexpected fallback"))
+                output = torch.empty((8, 2048), dtype=torch.bfloat16)
+                mlp.down_proj = Mock(
+                    spec=mlp.down_proj,
+                    return_value=(output, None),
+                    **vars(mlp.down_proj),
+                )
                 captured = {}
 
                 def _fake_quant(**kwargs):
                     captured.update(kwargs)
 
                 with (
+                    patch("sglang.srt.models.qwen2_moe._is_cuda", True),
+                    patch(
+                        "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                        return_value=False,
+                    ),
+                    patch(
+                        "sglang.srt.layers.quantization.fp8_utils._deepgemm_block_fp8_supported",
+                        return_value=dg_ok,
+                    ),
                     patch(
                         "sglang.srt.layers.quantization.fp8_utils._use_fp8_block_gemv",
                         return_value=use_gemv,
@@ -248,8 +262,13 @@ class TestQwen2MoeMlpBlockFp8FusionGating(CustomTestCase):
                         side_effect=_fake_quant,
                     ),
                 ):
-                    mlp._silu_and_mul_block_fp8_quant(gate_up)
+                    self.assertIs(mlp.forward(gate_up), output)
 
+                mlp.down_proj.assert_called_once()
+                (quantized,) = mlp.down_proj.call_args.args
+                self.assertIsInstance(quantized, tuple)
+                self.assertIs(quantized[0], captured["output"])
+                self.assertIs(quantized[1], captured["output_scale"])
                 self.assertEqual(captured["scale_ue8m0"], exp_ue8m0)
                 self.assertEqual(captured["transposed"], exp_transposed)
                 self.assertEqual(captured["quant_group_size"], 128)
