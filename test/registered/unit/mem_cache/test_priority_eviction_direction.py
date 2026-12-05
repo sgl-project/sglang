@@ -411,6 +411,43 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                             expected = ~expected
                         self.assertEqual(node.priority, expected)
 
+    def test_finished_checkpoint_keeps_extreme_prompt_tiers_distinct(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        cache, allocator = self._make_cache(low_first=True)
+        fixture = UnifiedRadixCacheFixtures()
+        fixture.cfg = CacheConfig()
+        prompts = []
+        # Insert the more urgent request first so a saturated-key collision
+        # would incorrectly evict its older prompt through the LRU tiebreak.
+        for tokens, priority in (
+            ([1, 2, 3, 4], -(1 << 63)),
+            ([5, 6, 7, 8], -(1 << 63) + 1),
+        ):
+            req, _ = fixture._make_inflight_req(
+                cache, allocator, cache.req_to_token_pool, tokens[:2], tokens[2:]
+            )
+            req.priority = priority
+            with unittest.mock.patch.object(req, "finished", return_value=True):
+                cache.checkpoint(req, up_to=4)
+            # The scheduler releases the request's tree lock on completion.
+            cache.unlock(req.lock)
+            req.lock = None
+            match = cache.match_prefix(MatchPrefixParams(key=self._key(tokens[:2])))
+            prompt = cache.tree_core.node_by_id(match.last_device_node)
+            self.assertEqual(prompt.priority, ~priority)
+            self.assertEqual(prompt.priority_boost, 1)
+            prompts.append(prompt)
+
+        self.assertNotEqual(prompts[0].priority, prompts[1].priority)
+        cache.evict(EvictParams(num_tokens=6))
+        self.assertTrue(TestPriorityEvictionDirection._present(cache, [1, 2]))
+        self.assertFalse(TestPriorityEvictionDirection._present(cache, [1, 2, 3, 4]))
+        self.assertFalse(TestPriorityEvictionDirection._present(cache, [5, 6]))
+
     def test_cache_mode_prefetch_checkpoint_and_eviction(self):
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
