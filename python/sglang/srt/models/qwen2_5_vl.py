@@ -73,10 +73,20 @@ from sglang.srt.models.utils import RotaryPosMixin, WeightsMapper, permute_inv
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import is_cpu, is_cuda, is_npu
+from sglang.srt.utils import is_cpu, is_cuda, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
+_is_xpu = is_xpu()
+
+if _is_xpu:
+    from sglang.srt.hardware_backend.xpu.graph_runner.vit_xpu_graph_runner import (
+        ViTXpuGraphRunner,
+    )
+
+    _vit_graph_runner_cls = ViTXpuGraphRunner
+else:
+    _vit_graph_runner_cls = ViTCudaGraphRunner
 
 logger = logging.getLogger(__name__)
 
@@ -420,11 +430,13 @@ class Qwen2_5_VisionTransformer(nn.Module, RotaryPosMixin):
 
         # Resource prepared for vit cuda graph
         self.max_position_embeddings = max_position_embeddings
-        self.enable_cg = _is_cuda and envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        self.enable_cg = (
+            _is_cuda or _is_xpu
+        ) and envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
 
         self.cuda_graph_runner: Optional[ViTCudaGraphRunner] = None
         if self.enable_cg:
-            self.cuda_graph_runner = ViTCudaGraphRunner(self)
+            self.cuda_graph_runner = _vit_graph_runner_cls(self)
 
     def get_window_index(self, grid_thw):
         cu_window_seqlens: list = [0]
