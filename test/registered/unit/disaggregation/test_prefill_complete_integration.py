@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait as wait_fu
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
+import zmq
+
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -426,7 +428,7 @@ class TestAllocationIntegration(CustomTestCase):
                 entered.set()
                 release.wait(5)
             delivered.append(kwargs["bootstrap_room"])
-            orig_send(**kwargs)
+            return orig_send(**kwargs)
 
         self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
         with patch.object(
@@ -448,6 +450,48 @@ class TestAllocationIntegration(CustomTestCase):
                 receiver.failure_exception()
             self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_bootstrap_replay_retries_timeout_without_marking_notified(self):
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                room = 206 + int(recover)
+                receiver = self.receiver(room=room)
+                self.flush()
+                attempts = []
+                original_send = self.prefill._send_multipart_locked
+
+                def send(endpoint, parts, **kwargs):
+                    if endpoint != "tcp://decode:2":
+                        return
+                    state = self.prefill.deferred_bootstrap.rooms[room]
+                    attempts.append(DECODE in state.failed_notified)
+                    if len(attempts) == 1 or not recover:
+                        raise zmq.Again()
+                    original_send(endpoint, parts, **kwargs)
+
+                with patch.object(
+                    self.prefill, "_send_multipart_locked", side_effect=send
+                ):
+                    bootstrap = self.prefill.deferred_bootstrap
+                    bootstrap.fail(room, status_code=400)
+                    self.prefill._bootstrap_notify_peer_overflow = True
+                    self.prefill._enqueue_bootstrap_notification(
+                        209, ([("trigger", 3)], True)
+                    )
+                    self.flush()
+
+                expected_attempts = (
+                    [False, False]
+                    if recover
+                    else [False] * bootstrap.max_failed_notify_retries
+                )
+                self.assertEqual(attempts, expected_attempts)
+                self.assertEqual(
+                    DECODE in bootstrap.rooms[room].failed_notified, recover
+                )
+                self.assertEqual(
+                    receiver.poll(), KVPoll.Failed if recover else KVPoll.Bootstrapping
+                )
+
     def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
         self,
     ):
@@ -458,6 +502,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
         self.prefill.BOOTSTRAP_NOTIFY_DRAIN_SLICE = 1
         max_len_seen = 0
+        delivered = []
         orig_pending = self.prefill.deferred_bootstrap.pending_failures_for
         injected = False
         orig_send = self.prefill.send_kv_status_message
@@ -467,11 +512,12 @@ class TestAllocationIntegration(CustomTestCase):
             dq = self.prefill._bootstrap_notify_queues.get(DECODE)
             if dq is not None:
                 max_len_seen = max(max_len_seen, len(dq))
-            orig_send(**kwargs)
+            delivered.append(kwargs["bootstrap_room"])
+            return orig_send(**kwargs)
 
-        def pending_with_concurrent_enqueue(endpoint, limit):
+        def pending_with_concurrent_enqueue(endpoint, limit, **kwargs):
             nonlocal injected
-            res = orig_pending(endpoint, limit)
+            res = orig_pending(endpoint, limit, **kwargs)
             if not injected:
                 injected = True
                 # Fill the peer queue while _drain_bootstrap_peer is outside the lock.
@@ -486,7 +532,7 @@ class TestAllocationIntegration(CustomTestCase):
             if not entered.is_set():
                 entered.set()
                 release.wait(5)
-            tracking_send(**kwargs)
+            return tracking_send(**kwargs)
 
         with (
             patch.object(
@@ -508,8 +554,44 @@ class TestAllocationIntegration(CustomTestCase):
             self.flush()
 
         self.assertLessEqual(max_len_seen, 2)
+        self.assertLess(delivered.index(213), delivered.index(214))
+        self.assertLess(delivered.index(213), delivered.index(215))
         for receiver in receivers:
             self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_bootstrap_peer_rescan_keeps_concurrent_overflow(self):
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_WORKERS = 1
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
+        receiver = self.receiver(room=218)
+        self.flush()
+        bootstrap = self.prefill.deferred_bootstrap
+        original_scan = bootstrap.pending_failure_endpoints
+        original_send = self.prefill.send_kv_status_message
+        injected = False
+
+        def scan(active, limit):
+            nonlocal injected
+            result = original_scan(active, limit)
+            if not injected:
+                injected = True
+                self.prefill._enqueue_bootstrap_notification(217, ([("new", 3)], True))
+                self.prefill.fail_before_sender(218)
+            return result
+
+        def send(**kwargs):
+            if kwargs["targets"] == [DECODE]:
+                return original_send(**kwargs)
+            return False
+
+        with (
+            patch.object(bootstrap, "pending_failure_endpoints", side_effect=scan),
+            patch.object(self.prefill, "send_kv_status_message", side_effect=send),
+        ):
+            self.prefill._bootstrap_notify_peer_overflow = True
+            self.prefill._enqueue_bootstrap_notification(216, ([("old", 3)], True))
+            self.flush()
+
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
 
     def test_bootstrap_notify_yields_worker_for_healthy_peer(self):
         """A busy peer yields its worker after a bounded slice so another peer runs."""
@@ -556,7 +638,6 @@ class TestAllocationIntegration(CustomTestCase):
     def test_tp_handshake_failure_propagates_status_code_across_ranks(self):
         """When rank 1 receives a 400 wakeup first, rank 0 still aborts with 400."""
         from http import HTTPStatus
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
 
         class _Rank0Receiver:
             def failure_exception(self):
@@ -603,9 +684,30 @@ class TestAllocationIntegration(CustomTestCase):
             ),
         ):
             queue_obj._update_handshake_waiters()
+            with patch(
+                "sglang.srt.disaggregation.decode.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_allocation_policy="early"
+                ),
+            ) as policy:
+                queue_obj._update_handshake_waiters()
+                policy.reset_mock()
+                with patch(
+                    "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+                    return_value=[KVPoll.WaitingForInput],
+                ):
+                    queue_obj._update_handshake_waiters()
+                policy.assert_not_called()
+                self.assertTrue(decode_req.waiting_for_input)
 
         mock_ar.assert_called_once()
-        self.assertEqual(aborted, [("r-tp2", HTTPStatus.BAD_REQUEST)])
+        self.assertEqual(
+            aborted,
+            [
+                ("r-tp2", HTTPStatus.BAD_REQUEST),
+                ("r-tp2", HTTPStatus.INTERNAL_SERVER_ERROR),
+            ],
+        )
 
     def test_scheduler_release_host_resources_closes_bootstrap_notify_worker(self):
         """Graceful scheduler teardown discards queued bootstrap notifications."""

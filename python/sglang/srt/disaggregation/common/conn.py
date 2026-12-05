@@ -976,9 +976,11 @@ class CommonKVManager(BaseKVManager):
         room: int,
         notification: BootstrapNotification,
         status_code: Optional[int] = None,
-    ) -> None:
+        *,
+        record_retry: bool = False,
+    ) -> bool:
         if notification is None:
-            return
+            return False
         endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
@@ -987,18 +989,26 @@ class CommonKVManager(BaseKVManager):
             if failed
             else None
         )
-        try:
-            self.send_kv_status_message(
-                targets=endpoints,
+        retry_pending = False
+        for endpoint in endpoints:
+            send_failed = self.send_kv_status_message(
+                targets=[endpoint],
                 bootstrap_room=room,
                 status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
                 failure_reason=failure_reason,
                 include_reason=failed and status_code is not None,
             )
-        finally:
             if failed and self.deferred_bootstrap is not None:
-                for endpoint in endpoints:
+                if not send_failed:
                     self.deferred_bootstrap.mark_failed_notified(room, endpoint)
+                elif (
+                    record_retry
+                    and self.deferred_bootstrap.record_failed_notify_failure(
+                        room, endpoint
+                    )
+                ):
+                    retry_pending = True
+        return retry_pending
 
     def _get_bootstrap_notify_lock(self) -> threading.Lock:
         lock = self.__dict__.get("_bootstrap_notify_lock")
@@ -1067,6 +1077,7 @@ class CommonKVManager(BaseKVManager):
 
     def _drain_bootstrap_peer(self, endpoint: Tuple[str, int]) -> None:
         lock = self._get_bootstrap_notify_lock()
+        retry_needed = False
         for _ in range(self.BOOTSTRAP_NOTIFY_DRAIN_SLICE):
             with lock:
                 if self.__dict__.get("_bootstrap_notify_closed", False):
@@ -1082,11 +1093,23 @@ class CommonKVManager(BaseKVManager):
                     break
                 room, failed, status_code = dq.popleft()
             try:
-                self._notify_bootstrap(
-                    room, ([endpoint], failed), status_code=status_code
-                )
+                if self._notify_bootstrap(
+                    room,
+                    ([endpoint], failed),
+                    status_code=status_code,
+                    record_retry=True,
+                ):
+                    retry_needed = True
             except Exception as e:
                 logger.warning("Failed to send async bootstrap notification: %s", e)
+                if (
+                    failed
+                    and self.deferred_bootstrap is not None
+                    and self.deferred_bootstrap.record_failed_notify_failure(
+                        room, endpoint
+                    )
+                ):
+                    retry_needed = True
 
         refill_endpoint = False
         with lock:
@@ -1098,30 +1121,33 @@ class CommonKVManager(BaseKVManager):
                 return
             dq = self._bootstrap_notify_queues.get(endpoint)
             overflow_peers = self.__dict__.get("_bootstrap_notify_overflow_peers")
+            if retry_needed and overflow_peers is not None:
+                overflow_peers.add(endpoint)
             if (
                 dq is not None
-                and not dq
                 and overflow_peers is not None
                 and endpoint in overflow_peers
             ):
                 overflow_peers.discard(endpoint)
                 refill_endpoint = True
+                queued_rooms = {room for room, _, _ in dq}
 
         if refill_endpoint and self.deferred_bootstrap is not None:
             items, has_more = self.deferred_bootstrap.pending_failures_for(
-                endpoint, self.BOOTSTRAP_NOTIFY_BACKLOG
+                endpoint, 1, exclude_rooms=queued_rooms
             )
             with lock:
                 if not self.__dict__.get("_bootstrap_notify_closed", False):
                     dq = self._bootstrap_notify_queues.get(endpoint)
                     if dq is not None and items:
-                        remaining = max(0, self.BOOTSTRAP_NOTIFY_BACKLOG - len(dq))
-                        if remaining > 0:
-                            dq.extend(
-                                (room, True, sc) for room, sc in items[:remaining]
-                            )
-                        if len(items) > remaining:
-                            has_more = True
+                        room, sc = items[0]
+                        if not any(queued_room == room for queued_room, _, _ in dq):
+                            # Give a skipped failure the next slot, even if new
+                            # arrivals refilled the queue during the scan.
+                            if len(dq) == self.BOOTSTRAP_NOTIFY_BACKLOG:
+                                dq.pop()
+                                has_more = True
+                            dq.appendleft((room, True, sc))
                     if has_more and overflow_peers is not None:
                         overflow_peers.add(endpoint)
 
@@ -1152,6 +1178,7 @@ class CommonKVManager(BaseKVManager):
                 )
                 if rescan_avail > 0:
                     rescan_active = set(self._bootstrap_notify_queues)
+                    self._bootstrap_notify_peer_overflow = False
 
         if rescan_active is not None and self.deferred_bootstrap is not None:
             extra = self.deferred_bootstrap.pending_failure_endpoints(
@@ -1160,19 +1187,23 @@ class CommonKVManager(BaseKVManager):
             with lock:
                 if self.__dict__.get("_bootstrap_notify_closed", False):
                     return
-                if len(extra) < rescan_avail:
-                    self._bootstrap_notify_peer_overflow = False
+                if len(extra) == rescan_avail:
+                    self._bootstrap_notify_peer_overflow = True
                 executor = self.__dict__.get("_bootstrap_notify_executor")
                 futures = self.__dict__.get("_bootstrap_notify_futures")
                 if executor is None or futures is None:
                     return
                 for ep in extra:
+                    if ep in self._bootstrap_notify_queues:
+                        if overflow_peers is not None:
+                            overflow_peers.add(ep)
+                        continue
                     if (
-                        ep in self._bootstrap_notify_queues
-                        or len(self._bootstrap_notify_queues)
+                        len(self._bootstrap_notify_queues)
                         >= self.BOOTSTRAP_NOTIFY_MAX_PEERS
                     ):
-                        continue
+                        self._bootstrap_notify_peer_overflow = True
+                        break
                     self._bootstrap_notify_queues[ep] = deque()
                     if overflow_peers is not None:
                         overflow_peers.add(ep)
@@ -1318,25 +1349,28 @@ class CommonKVManager(BaseKVManager):
         status: KVPoll,
         failure_reason: Optional[str] = None,
         include_reason: bool = False,
-    ) -> None:
-        """Push bootstrap readiness or transfer status to decode endpoints."""
+    ) -> bool:
+        """Push status to decode endpoints; return whether any send failed."""
         if not targets:
-            return
+            return False
         parts = self._encode_kv_status_message(
             bootstrap_room=bootstrap_room,
             status=status,
             failure_reason=failure_reason,
             include_reason=include_reason,
         )
+        failed = False
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)
             try:
                 self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
             except Exception as e:
+                failed = True
                 logger.warning(
                     f"Failed to sync status {status} of room {bootstrap_room} to "
                     f"{na.to_host_port_str()}: {e}"
                 )
+        return failed
 
     def send_chunk_ready(
         self,

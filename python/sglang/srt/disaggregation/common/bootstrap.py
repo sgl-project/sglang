@@ -24,6 +24,8 @@ class BootstrapRoom(msgspec.Struct):
     ready_notified: list[Endpoint] = []
     failed: bool = False
     failed_notified: list[Endpoint] = []
+    # Count failed async replay attempts per endpoint without recording delivery.
+    failed_retry_counts: dict[Endpoint, int] = msgspec.field(default_factory=dict)
     failure_status_code: int | None = None
     expires_at: float = 0.0
     # The transfer succeeded and decode has been told; the owner has not
@@ -36,8 +38,9 @@ class BootstrapRoom(msgspec.Struct):
 
 
 class DeferredBootstrap:
-    def __init__(self, timeout: float):
+    def __init__(self, timeout: float, max_failed_notify_retries: int = 3):
         self.timeout = timeout
+        self.max_failed_notify_retries = max_failed_notify_retries
         self.rooms: dict[int, BootstrapRoom] = {}
         self.lock = threading.Lock()
         self._next_cleanup = 0.0
@@ -98,6 +101,7 @@ class DeferredBootstrap:
                     state.next_endpoints = state.next_endpoints + [endpoint]
                 return None
             if endpoint in state.endpoints:
+                state.failed_retry_counts.pop(endpoint, None)
                 return self._notification(state, [endpoint])
             if not state.endpoints:
                 state.fan_in = fan_in
@@ -170,7 +174,11 @@ class DeferredBootstrap:
                 state.failed_notified = state.failed_notified + [endpoint]
 
     def pending_failures_for(
-        self, endpoint: Endpoint, limit: int
+        self,
+        endpoint: Endpoint,
+        limit: int,
+        *,
+        exclude_rooms: set[int] | None = None,
     ) -> tuple[list[tuple[int, int | None]], bool]:
         """Return up to `limit` un-notified failed rooms subscribed by `endpoint`,
         plus whether more remain."""
@@ -179,11 +187,15 @@ class DeferredBootstrap:
             items: list[tuple[int, int | None]] = []
             has_more = False
             for room, state in self.rooms.items():
+                if exclude_rooms is not None and room in exclude_rooms:
+                    continue
                 if (
                     state.failed
                     and (state.owner is not None or state.expires_at > now)
                     and endpoint in state.endpoints
                     and endpoint not in state.failed_notified
+                    and state.failed_retry_counts.get(endpoint, 0)
+                    < self.max_failed_notify_retries
                 ):
                     if len(items) >= limit:
                         has_more = True
@@ -206,12 +218,27 @@ class DeferredBootstrap:
                 ):
                     continue
                 for ep in state.endpoints:
-                    if ep not in seen and ep not in state.failed_notified:
+                    if (
+                        ep not in seen
+                        and ep not in state.failed_notified
+                        and state.failed_retry_counts.get(ep, 0)
+                        < self.max_failed_notify_retries
+                    ):
                         seen.add(ep)
                         endpoints.append(ep)
                         if len(endpoints) >= limit:
                             return endpoints
             return endpoints
+
+    def record_failed_notify_failure(self, room: int, endpoint: Endpoint) -> bool:
+        """Record a failed async failure-wakeup attempt; return True while retries remain."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or not state.failed or endpoint not in state.endpoints:
+                return False
+            count = state.failed_retry_counts.get(endpoint, 0) + 1
+            state.failed_retry_counts[endpoint] = count
+            return count < self.max_failed_notify_retries
 
     def cancel(self, room: int) -> None:
         """Record decode's ABORT; on a concluded room it cancels the room's

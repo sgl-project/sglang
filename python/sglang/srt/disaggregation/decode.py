@@ -1489,7 +1489,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.gloo_group,
             )
 
-        failed_items = []
+        failed_items = None
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
@@ -1516,9 +1516,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                             local_status = int(HTTPStatus(int(err_status)))
                         except ValueError:
                             pass
-                failed_items.append(
-                    (decode_req, error_message, is_propagated, local_status)
-                )
+                if get_disagg().disaggregation_decode_allocation_policy == "early":
+                    self._abort_failed_handshake(
+                        decode_req, error_message, is_propagated, local_status
+                    )
+                else:
+                    if failed_items is None:
+                        failed_items = []
+                    failed_items.append(
+                        (decode_req, error_message, is_propagated, local_status)
+                    )
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
@@ -1534,24 +1541,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             for (decode_req, error_message, is_propagated, _), synced_status in zip(
                 failed_items, synced_statuses
             ):
-                abort_status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-                if synced_status != 999:
-                    try:
-                        abort_status_code = HTTPStatus(synced_status)
-                    except ValueError:
-                        pass
-                # Mute error message for propagated exceptions to avoid duplicate logging
-                if is_propagated:
-                    logger.debug(error_message)
-                else:
-                    logger.error(error_message)
-                prepare_abort(
-                    decode_req.req,
+                self._abort_failed_handshake(
+                    decode_req,
                     error_message,
-                    status_code=abort_status_code,
+                    is_propagated,
+                    synced_status,
                 )
-                if self.scheduler.metrics_reporter.enable_metrics:
-                    self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+
+    def _abort_failed_handshake(
+        self,
+        decode_req: DecodeRequest,
+        error_message: str,
+        is_propagated: bool,
+        status: int,
+    ) -> None:
+        try:
+            abort_status_code = HTTPStatus(status)
+        except ValueError:
+            abort_status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+        if is_propagated:
+            logger.debug(error_message)
+        else:
+            logger.error(error_message)
+        prepare_abort(decode_req.req, error_message, status_code=abort_status_code)
+        if self.scheduler.metrics_reporter.enable_metrics:
+            self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
