@@ -1467,6 +1467,9 @@ class Envs:
     # ===================================================================
     SGLANG_IS_FLASHINFER_AVAILABLE = EnvBool(True)
     SGLANG_FLASHINFER_USE_PAGED = EnvBool(False)
+    # Route eligible SM120 FP8 KV prefill attention through FlashInfer's
+    # cute-dsl-prims SM120 FMHA kernels, falling back to FA2 otherwise.
+    SGLANG_FLASHINFER_SM120_FP8_PRIMS = EnvBool(True)
     # Force FlashInfer decode on (1) or off (0) tensor cores; unset picks from
     # the KV cache dtype and the GQA group size.
     SGLANG_FLASHINFER_USE_TENSOR_CORE = EnvBool(None)

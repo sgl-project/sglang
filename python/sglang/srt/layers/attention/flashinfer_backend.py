@@ -15,6 +15,7 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -23,6 +24,14 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Union
 import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.attention.flashinfer_sm120_prims import (
+    INVALID_PRIMS_SCALE,
+    gather_nhd_kv_to_hnd_pages,
+    is_hnd_paged_kv_pool,
+    probe_sm120_fp8_prims_capabilities,
+    quantize_fp8_e4m3_for_prims,
+    resolve_prims_scalar_scale,
+)
 from sglang.kernels.ops.attention.kv_indices import spec_kv_index_token_blocks
 from sglang.kernels.ops.attention.utils import (
     assert_buffer_fits,
@@ -61,8 +70,14 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
 )
 from sglang.srt.speculative.eagle_utils import draft_step_writes
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -176,6 +191,17 @@ class PrefillMetadata:
     multi_item_params: Optional[MultiItemScoringParams] = None
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
+    prims_ragged_wrappers: Optional[
+        List[Optional[BatchPrefillWithRaggedKVCacheWrapper]]
+    ] = None
+    prims_paged_wrappers: Optional[
+        List[Optional[BatchPrefillWithPagedKVCacheWrapper]]
+    ] = None
+    prims_page_tok_start: Optional[torch.Tensor] = None
+    prims_page_valid_len: Optional[torch.Tensor] = None
+    prims_kv_indices: Optional[torch.Tensor] = None
+    prims_total_pages: int = 0
+    prims_pool_is_hnd: bool = False
     ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
 
 
@@ -616,6 +642,8 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
             )
 
+        self._init_sm120_prims_prefill(model_runner, init_new_workspace)
+
         # Create indices updater
         self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
         if (
@@ -660,6 +688,118 @@ class FlashInferAttnBackend(AttentionBackend):
         self.full_cg_prefill_wrappers: Optional[
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
+
+    def _init_sm120_prims_prefill(
+        self, model_runner: ModelRunner, init_new_workspace: bool
+    ) -> None:
+        """Initialize optional FlashInfer SM120 cute-dsl-prims FP8 prefill wrappers."""
+        self._sm120_prims_enabled = False
+        self._sm120_prims_supported_head_dims: frozenset[int] = frozenset()
+        self._sm120_prims_supported_page_sizes: frozenset[int] = frozenset()
+        self._sm120_prims_num_qo_heads = 0
+        self._sm120_prims_num_kv_heads = 0
+        self._sm120_prims_head_dim = 0
+        self._sm120_prims_o_dtype = model_runner.dtype
+        self._sm120_prims_planned_sm_scale = 0.0
+        self.prims_workspace_buffer = None
+        self.prefill_wrappers_ragged_prims: List[
+            Optional[BatchPrefillWithRaggedKVCacheWrapper]
+        ] = [None] * self.num_wrappers
+        self.prefill_wrappers_paged_prims: List[
+            Optional[BatchPrefillWithPagedKVCacheWrapper]
+        ] = [None] * self.num_wrappers
+        self._prims_gather_k_buf: Optional[torch.Tensor] = None
+        self._prims_gather_v_buf: Optional[torch.Tensor] = None
+
+        available, supported_head_dims, supported_page_sizes = (
+            probe_sm120_fp8_prims_capabilities(model_runner.device)
+        )
+        if not available:
+            return
+        if (
+            self.skip_prefill
+            or self.prefill_uses_dequant_workspace
+            or self.flashinfer_kv_cache_dtype != torch.float8_e4m3fn
+            or self.enable_deterministic
+            or self.enable_mis
+            or self.is_multimodal
+            or self.is_dllm_model
+            or self.dispatch_reason == WrapperDispatch.CROSS_ATTENTION
+            or model_runner.model_config.attention_arch != AttentionArch.MHA
+            or model_runner.dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return
+
+        num_qo_heads = (
+            model_runner.model_config.get_max_num_attention_heads()
+            // get_parallel().attn_tp_size
+        )
+        num_kv_heads = model_runner.model_config.get_num_kv_heads(
+            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+        )
+        head_dim = model_runner.model_config.head_dim
+        v_head_dim = model_runner.model_config.v_head_dim
+        if (
+            head_dim != v_head_dim
+            or head_dim not in supported_head_dims
+            or num_kv_heads <= 0
+            or num_qo_heads % num_kv_heads != 0
+        ):
+            return
+
+        prims_ws_size = min(
+            envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(), 128 * 1024 * 1024
+        )
+        try:
+            if init_new_workspace:
+                prims_ws = torch.empty(
+                    prims_ws_size, dtype=torch.uint8, device=model_runner.device
+                )
+            else:
+                prims_ws = get_buffer(
+                    "flashinfer_prims_workspace",
+                    lambda: torch.empty(
+                        prims_ws_size, dtype=torch.uint8, device=model_runner.device
+                    ),
+                )
+            use_paged_prims = self.page_size in supported_page_sizes
+            ragged_wrappers: List[Optional[BatchPrefillWithRaggedKVCacheWrapper]] = [
+                None
+            ] * self.num_wrappers
+            paged_wrappers: List[Optional[BatchPrefillWithPagedKVCacheWrapper]] = [
+                None
+            ] * self.num_wrappers
+            for wrapper_id in range(self.num_wrappers):
+                if (
+                    self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+                    and wrapper_id == 0
+                ):
+                    continue
+                ragged_wrappers[wrapper_id] = BatchPrefillWithRaggedKVCacheWrapper(
+                    prims_ws, "NHD", backend="cute-dsl-prims"
+                )
+                if use_paged_prims:
+                    paged_wrappers[wrapper_id] = BatchPrefillWithPagedKVCacheWrapper(
+                        prims_ws, "HND", backend="cute-dsl-prims"
+                    )
+        except (ImportError, RuntimeError, NotImplementedError, ValueError) as exc:
+            logger.warning(
+                "Disabling SM120 cute-dsl-prims prefill wrappers; using FA2 (%s: %s).",
+                type(exc).__name__,
+                exc,
+            )
+            return
+
+        self.prims_workspace_buffer = prims_ws
+        self.prefill_wrappers_ragged_prims = ragged_wrappers
+        self.prefill_wrappers_paged_prims = paged_wrappers
+        self._sm120_prims_supported_head_dims = supported_head_dims
+        self._sm120_prims_supported_page_sizes = supported_page_sizes
+        self._sm120_prims_num_qo_heads = num_qo_heads
+        self._sm120_prims_num_kv_heads = num_kv_heads
+        self._sm120_prims_head_dim = head_dim
+        self._sm120_prims_planned_sm_scale = 1.0 / math.sqrt(head_dim)
+        self._sm120_prims_enabled = True
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -1238,6 +1378,11 @@ class FlashInferAttnBackend(AttentionBackend):
                 forward_batch, use_ragged
             )
 
+            can_plan_prims = self._can_plan_sm120_prims(
+                forward_batch, multi_item_params
+            )
+            prims_plan_state = {} if can_plan_prims else None
+
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,
@@ -1253,6 +1398,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 cross_attention_custom_mask=forward_batch.cross_attention_custom_mask,
                 extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
                 custom_kv_indices=self.dq_page_table,
+                prims_plan_state=prims_plan_state,
                 plan=forward_batch.iteration_ids,
             )
             self.forward_metadata = PrefillMetadata(
@@ -1261,7 +1407,71 @@ class FlashInferAttnBackend(AttentionBackend):
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                prims_ragged_wrappers=(
+                    prims_plan_state.get("ragged_wrappers")
+                    if prims_plan_state is not None
+                    else None
+                ),
+                prims_paged_wrappers=(
+                    prims_plan_state.get("paged_wrappers")
+                    if prims_plan_state is not None
+                    else None
+                ),
+                prims_page_tok_start=(
+                    prims_plan_state.get("page_tok_start")
+                    if prims_plan_state is not None
+                    else None
+                ),
+                prims_page_valid_len=(
+                    prims_plan_state.get("page_valid_len")
+                    if prims_plan_state is not None
+                    else None
+                ),
+                prims_kv_indices=(
+                    prims_plan_state.get("kv_indices")
+                    if prims_plan_state is not None
+                    else None
+                ),
+                prims_total_pages=(
+                    prims_plan_state.get("total_pages", 0)
+                    if prims_plan_state is not None
+                    else 0
+                ),
+                prims_pool_is_hnd=(
+                    bool(prims_plan_state.get("pool_is_hnd", False))
+                    if prims_plan_state is not None
+                    else False
+                ),
             )
+
+    def _can_plan_sm120_prims(
+        self,
+        forward_batch: ForwardBatch,
+        multi_item_params: Optional[MultiItemScoringParams],
+    ) -> bool:
+        if not getattr(self, "_sm120_prims_enabled", False):
+            return False
+        if not envs.SGLANG_FLASHINFER_SM120_FP8_PRIMS.get():
+            return False
+        if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return False
+        if forward_batch.batch_size <= 0:
+            return False
+        if forward_batch.cross_attention_custom_mask is not None:
+            return False
+        if multi_item_params is not None and multi_item_params.is_enabled():
+            return False
+        if self.dq_page_table is not None:
+            return False
+        if (
+            is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+            or is_in_full_prefill_graph()
+        ):
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        return True
 
     def init_cuda_graph_state(
         self,
@@ -1630,6 +1840,35 @@ class FlashInferAttnBackend(AttentionBackend):
         else:
             kv_cache = self.kv_layers.read(layer.layer_id).kv()
 
+        prims_route = self._resolve_sm120_prims_extend_plan(
+            layer=layer,
+            forward_batch=forward_batch,
+            q=q,
+            k=k,
+            v=v,
+            kv_cache=kv_cache,
+            wrapper_idx=wrapper_idx,
+        )
+        if prims_route is not None:
+            prims_out = self._run_sm120_prims_extend(
+                q=q,
+                k=k,
+                v=v,
+                layer=layer,
+                forward_batch=forward_batch,
+                kv_cache=kv_cache,
+                prefill_wrapper_paged=prefill_wrapper_paged,
+                paged_window_left=paged_window_left,
+                logits_soft_cap=logits_soft_cap,
+                save_kv_cache=save_kv_cache,
+                prims_route=prims_route,
+            )
+            if prims_out is not None:
+                return prims_out.view(-1, layer.tp_q_head_num * layer.head_dim)
+            # If non-ragged HND preparation fell back after storing k/v, avoid double store.
+            if not self.forward_metadata.use_ragged:
+                save_kv_cache = False
+
         # use paged attention
         if not self.forward_metadata.use_ragged:
             if k is not None and save_kv_cache:
@@ -1749,6 +1988,345 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+
+    def _resolve_sm120_prims_extend_plan(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        kv_cache,
+        wrapper_idx: int,
+    ):
+        if not getattr(self, "_sm120_prims_enabled", False):
+            return None
+        if not envs.SGLANG_FLASHINFER_SM120_FP8_PRIMS.get():
+            return None
+        if (
+            is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+            or is_in_full_prefill_graph()
+        ):
+            return None
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
+        if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return None
+        if self.prefill_uses_dequant_workspace:
+            return None
+        if layer.is_cross_attention or layer.attn_type != AttentionType.DECODER:
+            return None
+        if layer.sliding_window_size >= 0:
+            return None
+        if layer.logit_cap:
+            return None
+        if getattr(layer, "sinks", None) is not None:
+            return None
+        if (
+            layer.tp_q_head_num != self._sm120_prims_num_qo_heads
+            or layer.tp_k_head_num != self._sm120_prims_num_kv_heads
+            or layer.tp_v_head_num != self._sm120_prims_num_kv_heads
+            or layer.head_dim != self._sm120_prims_head_dim
+            or layer.v_head_dim != self._sm120_prims_head_dim
+        ):
+            return None
+        if q.dtype != self._sm120_prims_o_dtype or q.shape[0] <= 0:
+            return None
+        planned_scale = self._sm120_prims_planned_sm_scale
+        if abs(float(layer.scaling) - planned_scale) > 1e-7 * max(
+            1.0, abs(planned_scale)
+        ):
+            return None
+
+        k_scale = resolve_prims_scalar_scale(
+            getattr(layer, "k_scale_float", None), getattr(layer, "k_scale", None)
+        )
+        v_scale = resolve_prims_scalar_scale(
+            getattr(layer, "v_scale_float", None), getattr(layer, "v_scale", None)
+        )
+        q_scale = resolve_prims_scalar_scale(
+            getattr(layer, "q_scale_float", None),
+            getattr(layer, "q_scale", None),
+            allow_none=True,
+        )
+        if (
+            k_scale is INVALID_PRIMS_SCALE
+            or v_scale is INVALID_PRIMS_SCALE
+            or q_scale is INVALID_PRIMS_SCALE
+        ):
+            return None
+
+        meta = self.forward_metadata
+        if meta is None or not isinstance(meta, PrefillMetadata):
+            return None
+
+        def _fp8_kv_pair(pair) -> bool:
+            return (
+                isinstance(pair, tuple)
+                and len(pair) == 2
+                and pair[0].dtype == torch.float8_e4m3fn
+                and pair[1].dtype == torch.float8_e4m3fn
+            )
+
+        if meta.use_ragged:
+            if (
+                meta.prims_ragged_wrappers is None
+                or wrapper_idx >= len(meta.prims_ragged_wrappers)
+                or meta.prims_ragged_wrappers[wrapper_idx] is None
+            ):
+                return None
+            if (
+                k is None
+                or v is None
+                or k.shape[0] != q.shape[0]
+                or v.shape[0] != q.shape[0]
+            ):
+                return None
+            prims_ragged = meta.prims_ragged_wrappers[wrapper_idx]
+            prims_paged = (
+                meta.prims_paged_wrappers[wrapper_idx]
+                if meta.prims_paged_wrappers is not None
+                and wrapper_idx < len(meta.prims_paged_wrappers)
+                else None
+            )
+            if not meta.extend_no_prefix and not _fp8_kv_pair(kv_cache):
+                return None
+            return prims_ragged, prims_paged, q_scale, float(k_scale), float(v_scale)
+
+        if (
+            meta.prims_paged_wrappers is None
+            or wrapper_idx >= len(meta.prims_paged_wrappers)
+            or meta.prims_paged_wrappers[wrapper_idx] is None
+        ):
+            return None
+        if not _fp8_kv_pair(kv_cache):
+            return None
+        return (
+            None,
+            meta.prims_paged_wrappers[wrapper_idx],
+            q_scale,
+            float(k_scale),
+            float(v_scale),
+        )
+
+    def _resolve_prims_pool_is_hnd(self) -> bool:
+        pool = getattr(self, "token_to_kv_pool", None)
+        view = None
+        try:
+            kv_layers = self.kv_layers
+        except AttributeError:
+            kv_layers = None
+        if kv_layers is not None:
+            try:
+                view = kv_layers.view(IdSpaceKind.FULL)
+            except (AttributeError, KeyError, TypeError):
+                view = None
+        target = view if view is not None else pool
+        return getattr(target, "kv_cache_layout", "nhd") == "hnd"
+
+    def _get_prims_hnd_kv_cache(
+        self,
+        kv_cache,
+        meta: PrefillMetadata,
+        layer: RadixAttention,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if not isinstance(kv_cache, tuple) or len(kv_cache) != 2:
+            return None
+        k_cache, v_cache = kv_cache
+        if k_cache is None or v_cache is None:
+            return None
+
+        is_hnd_pool = is_hnd_paged_kv_pool(
+            k_cache,
+            v_cache,
+            layer.tp_k_head_num,
+            self.page_size,
+            layer.head_dim,
+        )
+        if meta.prims_pool_is_hnd:
+            return (k_cache, v_cache) if is_hnd_pool else None
+
+        # Planned with sequential gathered page IDs (0..total_pages-1); never index a physical HND pool directly.
+        if is_hnd_pool:
+            return None
+        if (
+            meta.prims_page_tok_start is None
+            or meta.prims_page_valid_len is None
+            or meta.prims_kv_indices is None
+            or meta.prims_total_pages <= 0
+        ):
+            return None
+
+        if k_cache.ndim == 4:
+            if (
+                self.page_size == 1
+                and k_cache.shape[1] == 1
+                and tuple(k_cache.shape[2:]) == (layer.tp_k_head_num, layer.head_dim)
+                and v_cache.shape == k_cache.shape
+            ):
+                k_cache = k_cache.squeeze(1)
+                v_cache = v_cache.squeeze(1)
+            else:
+                return None
+
+        total_pages = meta.prims_total_pages
+        num_kv_heads = layer.tp_k_head_num
+        head_dim = layer.head_dim
+        req_shape = (total_pages, num_kv_heads, self.page_size, head_dim)
+        if (
+            self._prims_gather_k_buf is None
+            or self._prims_gather_k_buf.shape[0] < total_pages
+            or self._prims_gather_k_buf.shape[1:] != req_shape[1:]
+            or self._prims_gather_k_buf.device != k_cache.device
+        ):
+            self._prims_gather_k_buf = torch.empty(
+                req_shape, dtype=torch.float8_e4m3fn, device=k_cache.device
+            )
+            self._prims_gather_v_buf = torch.empty(
+                req_shape, dtype=torch.float8_e4m3fn, device=v_cache.device
+            )
+
+        if not gather_nhd_kv_to_hnd_pages(
+            k_cache,
+            v_cache,
+            meta.prims_kv_indices,
+            meta.prims_page_tok_start,
+            meta.prims_page_valid_len,
+            total_pages,
+            self.page_size,
+            self._prims_gather_k_buf,
+            self._prims_gather_v_buf,
+        ):
+            return None
+        return (
+            self._prims_gather_k_buf[:total_pages],
+            self._prims_gather_v_buf[:total_pages],
+        )
+
+    def _run_sm120_prims_extend(
+        self,
+        *,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        kv_cache,
+        prefill_wrapper_paged: BatchPrefillWithPagedKVCacheWrapper,
+        paged_window_left: int,
+        logits_soft_cap: float,
+        save_kv_cache: bool,
+        prims_route,
+    ) -> Optional[torch.Tensor]:
+        prims_ragged, prims_paged, q_scale, k_scale, v_scale = prims_route
+        meta = self.forward_metadata
+        q_view = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+
+        if not meta.use_ragged:
+            if k is not None and save_kv_cache:
+                assert v is not None
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer,
+                    KVWriteLoc.for_layer(
+                        forward_batch,
+                        layer,
+                        window_locs=window_write_locs(
+                            self.runner_ids, meta.swa_out_cache_loc
+                        ),
+                    ),
+                    k,
+                    v,
+                    *self._kv_write_scales(layer),
+                )
+            hnd_kv = self._get_prims_hnd_kv_cache(kv_cache, meta, layer)
+            if hnd_kv is None:
+                return None
+            q_fp8, resolved_q_scale = quantize_fp8_e4m3_for_prims(q_view, q_scale)
+            return prims_paged.run(
+                q_fp8,
+                hnd_kv,
+                q_scale=resolved_q_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+
+        k_view = k.view(-1, layer.tp_k_head_num, layer.head_dim)
+        v_view = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+        k_fp8, resolved_k_scale = quantize_fp8_e4m3_for_prims(k_view, k_scale)
+        v_fp8, resolved_v_scale = quantize_fp8_e4m3_for_prims(v_view, v_scale)
+        q_fp8, resolved_q_scale = quantize_fp8_e4m3_for_prims(q_view, q_scale)
+
+        if meta.extend_no_prefix:
+            o = prims_ragged.run(
+                q_fp8,
+                k_fp8,
+                v_fp8,
+                q_scale=resolved_q_scale,
+                k_scale=resolved_k_scale,
+                v_scale=resolved_v_scale,
+            )
+        else:
+            o1, s1 = prims_ragged.run_return_lse(
+                q_fp8,
+                k_fp8,
+                v_fp8,
+                q_scale=resolved_q_scale,
+                k_scale=resolved_k_scale,
+                v_scale=resolved_v_scale,
+            )
+            hnd_kv = (
+                self._get_prims_hnd_kv_cache(kv_cache, meta, layer)
+                if prims_paged is not None
+                else None
+            )
+            if hnd_kv is not None:
+                o2, s2 = prims_paged.run_return_lse(
+                    q_fp8,
+                    hnd_kv,
+                    q_scale=resolved_q_scale,
+                    k_scale=resolved_k_scale,
+                    v_scale=resolved_v_scale,
+                )
+            else:
+                o2, s2 = prefill_wrapper_paged.forward_return_lse(
+                    q_view,
+                    kv_cache,
+                    causal=False,
+                    sm_scale=layer.scaling,
+                    window_left=paged_window_left,
+                    logits_soft_cap=logits_soft_cap,
+                    k_scale=resolved_k_scale,
+                    v_scale=resolved_v_scale,
+                )
+            o, _ = _safe_merge_state(o1, s1, o2, s2)
+
+        if save_kv_cache:
+            can_reuse_fp8_kv = (
+                k.dtype != torch.float8_e4m3fn
+                and not self.kv_cache_quant_method.needs_global_scale()
+                and getattr(self.token_to_kv_pool, "dtype", None) == torch.float8_e4m3fn
+                and getattr(self.token_to_kv_pool, "store_dtype", None)
+                == torch.float8_e4m3fn
+                and (layer.k_scale is None or layer.k_scale_float is not None)
+                and (layer.v_scale is None or layer.v_scale_float is not None)
+            )
+            store_k, store_v = (k_fp8, v_fp8) if can_reuse_fp8_kv else (k, v)
+            self.kv_layers.layer(layer.layer_id).store(
+                layer,
+                KVWriteLoc.for_layer(
+                    forward_batch,
+                    layer,
+                    window_locs=window_write_locs(
+                        self.runner_ids, meta.swa_out_cache_loc
+                    ),
+                ),
+                store_k,
+                store_v,
+                *self._kv_write_scales(layer),
+            )
+        return o
 
     @debug_kernel_api
     def forward_decode(
@@ -2163,6 +2741,12 @@ class FlashInferIndicesUpdaterPrefill:
             if ragged_wrappers is None
             else ragged_wrappers
         )
+        self.prefill_wrappers_ragged_prims = getattr(
+            attn_backend, "prefill_wrappers_ragged_prims", None
+        )
+        self.prefill_wrappers_paged_prims = getattr(
+            attn_backend, "prefill_wrappers_paged_prims", None
+        )
 
         # Dispatch the update function
         if self.attn_backend.dispatch_reason == WrapperDispatch.SLIDING_WINDOW:
@@ -2189,6 +2773,7 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        prims_plan_state: Optional[dict] = None,
         *,
         plan: IterationIds,
     ):
@@ -2211,6 +2796,7 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        prims_plan_state: Optional[dict] = None,
         *,
         plan: IterationIds,
     ):
@@ -2243,6 +2829,8 @@ class FlashInferIndicesUpdaterPrefill:
             multi_item_params=multi_item_params,
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
+            wrapper_id=0,
+            prims_plan_state=prims_plan_state,
             plan=plan,
         )
 
@@ -2262,6 +2850,7 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        prims_plan_state: Optional[dict] = None,
         *,
         plan: IterationIds,
     ):
@@ -2350,6 +2939,8 @@ class FlashInferIndicesUpdaterPrefill:
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
                 window=window if wrapper_id == 0 else None,
+                wrapper_id=wrapper_id,
+                prims_plan_state=prims_plan_state if wrapper_id == 1 else None,
                 plan=plan,
             )
 
@@ -2410,6 +3001,7 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        prims_plan_state: Optional[dict] = None,
         *,
         plan: IterationIds,
     ):
@@ -2471,6 +3063,8 @@ class FlashInferIndicesUpdaterPrefill:
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         window: Optional[WindowRead] = None,
+        wrapper_id: int = 0,
+        prims_plan_state: Optional[dict] = None,
         *,
         plan: IterationIds,
     ):
@@ -2670,6 +3264,198 @@ class FlashInferIndicesUpdaterPrefill:
             max_item_len_ptr=max_item_len_ptr,
             **paged_plan_kwargs,
         )
+
+        if prims_plan_state is not None:
+            self._maybe_plan_sm120_prims(
+                wrapper_id=wrapper_id,
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr,
+                kv_indices=kv_indices,
+                paged_kernel_lens_sum=paged_kernel_lens_sum,
+                kv_start_idx=kv_start_idx,
+                use_ragged=use_ragged,
+                spec_info=spec_info,
+                use_sliding_window_kv_pool=use_sliding_window_kv_pool,
+                multi_item_enabled=multi_item_enabled,
+                use_custom_mask=use_custom_mask,
+                window=window,
+                prims_plan_state=prims_plan_state,
+            )
+
+    def _maybe_plan_sm120_prims(
+        self,
+        *,
+        wrapper_id: int,
+        qo_indptr: torch.Tensor,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        paged_kernel_lens_sum: int,
+        kv_start_idx: Optional[torch.Tensor],
+        use_ragged: bool,
+        spec_info: Optional[SpecInput],
+        use_sliding_window_kv_pool: bool,
+        multi_item_enabled: bool,
+        use_custom_mask: Optional[torch.Tensor],
+        window: Optional[WindowRead],
+        prims_plan_state: dict,
+    ) -> None:
+        if (
+            spec_info is not None
+            or use_sliding_window_kv_pool
+            or window is not None
+            or use_custom_mask is not None
+            or multi_item_enabled
+        ):
+            return
+
+        bs = int(qo_indptr.numel()) - 1
+        if bs <= 0:
+            return
+        qo_indptr_cpu = qo_indptr.detach().cpu().tolist()
+        if qo_indptr_cpu[-1] <= 0:
+            return
+
+        num_wrappers = self.attn_backend.num_wrappers
+        wrapper_ragged_prims = (
+            self.prefill_wrappers_ragged_prims[wrapper_id]
+            if self.prefill_wrappers_ragged_prims is not None
+            and wrapper_id < len(self.prefill_wrappers_ragged_prims)
+            else None
+        )
+        wrapper_paged_prims = (
+            self.prefill_wrappers_paged_prims[wrapper_id]
+            if self.prefill_wrappers_paged_prims is not None
+            and wrapper_id < len(self.prefill_wrappers_paged_prims)
+            else None
+        )
+        planned_sm_scale = self.attn_backend._sm120_prims_planned_sm_scale
+
+        if use_ragged and wrapper_ragged_prims is not None:
+            try:
+                wrapper_ragged_prims.plan(
+                    qo_indptr,
+                    qo_indptr,
+                    self.num_qo_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    causal=True,
+                    pos_encoding_mode="NONE",
+                    window_left=-1,
+                    logits_soft_cap=0.0,
+                    sm_scale=planned_sm_scale,
+                    q_data_type=torch.float8_e4m3fn,
+                    kv_data_type=torch.float8_e4m3fn,
+                    o_data_type=self.q_data_type,
+                    non_blocking=True,
+                )
+                ragged_list = prims_plan_state.setdefault(
+                    "ragged_wrappers", [None] * num_wrappers
+                )
+                ragged_list[wrapper_id] = wrapper_ragged_prims
+            except (RuntimeError, ValueError, NotImplementedError):
+                return
+
+        if (
+            wrapper_paged_prims is None
+            or paged_kernel_lens_sum <= 0
+            or (kv_start_idx is not None and bool(torch.any(kv_start_idx != 0)))
+        ):
+            return
+
+        kv_indptr_cpu = kv_indptr.detach().cpu().tolist()
+        q_lens_cpu = [qo_indptr_cpu[i + 1] - qo_indptr_cpu[i] for i in range(bs)]
+        paged_lens_cpu = [kv_indptr_cpu[i + 1] - kv_indptr_cpu[i] for i in range(bs)]
+        if not use_ragged and any(
+            ql > kl for ql, kl in zip(q_lens_cpu, paged_lens_cpu)
+        ):
+            return
+
+        page_size = self.attn_backend.page_size
+        page_counts = [(kl + page_size - 1) // page_size for kl in paged_lens_cpu]
+        total_pages = sum(page_counts)
+        if total_pages <= 0:
+            return
+
+        page_indptr_cpu = [0]
+        tok_starts: List[int] = []
+        valid_lens: List[int] = []
+        last_page_lens_cpu: List[int] = []
+        for req_idx, (kl, n_pages) in enumerate(zip(paged_lens_cpu, page_counts)):
+            page_indptr_cpu.append(page_indptr_cpu[-1] + n_pages)
+            last_page_lens_cpu.append(((kl - 1) % page_size + 1) if kl > 0 else 0)
+            base_tok = kv_indptr_cpu[req_idx]
+            for p in range(n_pages):
+                tok_starts.append(base_tok + p * page_size)
+                valid_lens.append(min(page_size, kl - p * page_size))
+
+        device = kv_indices.device
+        page_indptr = torch.tensor(page_indptr_cpu, dtype=torch.int32, device=device)
+        last_page_lens = torch.tensor(
+            last_page_lens_cpu, dtype=torch.int32, device=device
+        )
+        pool_is_hnd = self.attn_backend._resolve_prims_pool_is_hnd()
+        if pool_is_hnd:
+            max_req_idx = max(ts + vl for ts, vl in zip(tok_starts, valid_lens))
+            if max_req_idx > int(kv_indices.numel()):
+                return
+            tok_starts_t = torch.tensor(tok_starts, dtype=torch.int64, device=device)
+            valid_lens_t = torch.tensor(valid_lens, dtype=torch.int64, device=device)
+            start_slots = kv_indices[tok_starts_t].to(torch.int64)
+            offsets = torch.arange(page_size, dtype=torch.int64, device=device)
+            valid_mask = offsets.unsqueeze(0) < valid_lens_t.unsqueeze(1)
+            gather_idx = tok_starts_t.unsqueeze(1) + offsets.unsqueeze(0)
+            safe_idx = torch.where(valid_mask, gather_idx, 0)
+            actual_slots = kv_indices[safe_idx].to(torch.int64)
+            expected_slots = start_slots.unsqueeze(1) + offsets.unsqueeze(0)
+            hnd_ok = bool(
+                (
+                    torch.all((start_slots >= 0) & ((start_slots % page_size) == 0))
+                    & torch.all((actual_slots == expected_slots) | ~valid_mask)
+                ).item()
+            )
+            if not hnd_ok:
+                return
+            page_indices = (start_slots // page_size).to(torch.int32)
+        else:
+            page_indices = torch.arange(total_pages, dtype=torch.int32, device=device)
+
+        try:
+            wrapper_paged_prims.plan(
+                qo_indptr,
+                page_indptr,
+                page_indices,
+                last_page_lens,
+                self.num_qo_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                page_size,
+                causal=not use_ragged,
+                pos_encoding_mode="NONE",
+                window_left=-1,
+                logits_soft_cap=0.0,
+                sm_scale=planned_sm_scale,
+                q_data_type=torch.float8_e4m3fn,
+                kv_data_type=torch.float8_e4m3fn,
+                o_data_type=self.q_data_type,
+                non_blocking=True,
+            )
+        except (RuntimeError, ValueError, NotImplementedError):
+            return
+
+        paged_list = prims_plan_state.setdefault(
+            "paged_wrappers", [None] * num_wrappers
+        )
+        paged_list[wrapper_id] = wrapper_paged_prims
+        prims_plan_state["pool_is_hnd"] = pool_is_hnd
+        if not pool_is_hnd:
+            prims_plan_state["page_tok_start"] = torch.tensor(
+                tok_starts, dtype=torch.int32, device=device
+            )
+            prims_plan_state["page_valid_len"] = torch.tensor(
+                valid_lens, dtype=torch.int32, device=device
+            )
+            prims_plan_state["kv_indices"] = kv_indices
+            prims_plan_state["total_pages"] = total_pages
 
 
 def _build_draft_indptr_host(
