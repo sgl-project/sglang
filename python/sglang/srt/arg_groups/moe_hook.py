@@ -458,6 +458,13 @@ def handle_a2a_moe(server_args: Any):
         )
 
     if a2a_backend == "deepep":
+        # FP16 fails in every DeepEP mode: low-latency asserts BF16 at decode graph
+        # capture; normal mode hits a dtype mismatch at the first post-MoE add-norm.
+        if cfg.dtype in ("float16", "half"):
+            raise ValueError(
+                "--moe-a2a-backend deepep does not support float16 activations; "
+                "use --dtype bfloat16."
+            )
         if cfg.moe_runner_backend == "flashinfer_cutedsl":
             if cfg.deepep_mode == "auto":
                 declare_resolution(

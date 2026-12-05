@@ -4639,6 +4639,28 @@ class TestDeepEPv2Args(CustomTestCase):
         )
         handle_a2a_moe(args)
 
+    def test_legacy_deepep_rejects_float16(self):
+        # DeepEP dispatch/combine are BF16-only in every mode; FP16 crashed at
+        # decode graph capture (low_latency) or the first post-MoE norm (normal).
+        for mode in ("auto", "low_latency", "normal"):
+            for dtype in ("float16", "half"):
+                with self.subTest(mode=mode, dtype=dtype):
+                    args = self._args(
+                        moe_a2a_backend="deepep",
+                        moe_runner_backend="deep_gemm",
+                        deepep_mode=mode,
+                        dtype=dtype,
+                    )
+                    with self.assertRaisesRegex(ValueError, "float16"):
+                        handle_a2a_moe(args)
+        handle_a2a_moe(
+            self._args(
+                moe_a2a_backend="deepep",
+                moe_runner_backend="deep_gemm",
+                dtype="bfloat16",
+            )
+        )
+
     def test_runner_restored_by_declaration_fails_fast(self):
         # Validate the declaration-resolved runner rather than the raw field.
         args = self._args(moe_runner_backend="auto")
