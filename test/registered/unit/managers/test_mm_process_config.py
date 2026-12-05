@@ -124,41 +124,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 {}, image_processor=MagicMock(spec=BaseImageProcessor)
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
-
-    def test_auto_single_worker_runs_off_the_event_loop(self):
-        """An inline single worker blocks the tokenizer's event loop for a whole
-        preprocessing call (a CPU fallback included), stalling every request.
-        The auto-sized worker gets its own thread; an explicit count of 1 still
-        runs inline."""
-        from transformers import BaseImageProcessor
-
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        # (requested workers, processor supports threads, executor)
-        cases = {
-            "auto": (0, True, True),
-            "explicit 1": (1, True, False),
-            "not thread-safe": (0, False, False),
-        }
-        for name, (requested, supported, threaded) in cases.items():
-            with (
-                self.subTest(name),
-                patch.object(
-                    BaseMultimodalProcessor,
-                    "supports_mm_processor_concurrency",
-                    supported,
-                ),
-                self._patch_platform(cuda_alike=True, device_type="cuda"),
-            ):
-                proc = self._make_processor(
-                    {},
-                    mm_processor_worker_num=requested,
-                    image_processor=MagicMock(spec=BaseImageProcessor),
-                )
-                self.assertEqual(proc.mm_processor_worker_num, 1)
-                self.assertEqual(proc.mm_processor_executor is not None, threaded)
+        self.assertIsNone(proc.mm_processor_executor)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):

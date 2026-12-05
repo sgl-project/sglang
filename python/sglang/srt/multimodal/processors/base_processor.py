@@ -284,7 +284,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             allow_local_media_files=get_mm().allow_local_media_files,
             allow_private_media_hosts=get_mm().allow_private_media_hosts,
             allowed_local_media_paths=get_mm().allowed_local_media_paths,
-            run_single_worker_on_thread=True,
         )
         MultimodalProcessorMixin._initialize_processor(
             self, hf_config, _processor, processor_config=processor_config
