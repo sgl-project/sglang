@@ -569,6 +569,39 @@ class TestV41KVPoolLayouts(CustomTestCase):
             ):
                 self.assertEqual(hicache_drops_late_swa_rows(), drops)
 
+    def test_running_checkpoint_keeps_the_live_window(self):
+        """A request that recomputes a prefix another request restored from host
+        keeps its own window rows: the tree's copy lacks the decoder tail's."""
+        from sglang.srt.mem_cache.common import checkpoint_kv_cache
+
+        tree_cache = MagicMock()
+        tree_cache.window_reprefill_tail_tokens.return_value = 128
+        for hicache, extend_end, protected, up_to in (
+            (True, 256, 0, 128),
+            (True, 300, 256, 256),
+            (False, 256, 0, 256),
+        ):
+            req = SimpleNamespace(
+                rid="r",
+                finished=lambda: False,
+                skip_radix_cache_insert=False,
+                extend_end=extend_end,
+                prefix_len=0,
+                kv=SimpleNamespace(cache_protected_len=protected),
+            )
+            tree_cache.checkpoint.reset_mock()
+            with (
+                self.subTest(hicache=hicache, extend_end=extend_end),
+                get_context().override_server_args(
+                    page_size=PAGE_SIZE,
+                    enable_decoder_swa_bounded_replay=True,
+                    enable_hierarchical_cache=hicache,
+                ),
+            ):
+                checkpoint_kv_cache(req, tree_cache)
+            tree_cache.checkpoint.assert_called_once_with(req, up_to=up_to)
+            self.assertEqual(req.prefix_len, extend_end)
+
     def test_sidecar_draft_is_not_packed_into_target_swa(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
