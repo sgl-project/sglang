@@ -1,4 +1,4 @@
-"""Eager BF16 MLA with dense MHA one-shot and chunked-prefix prefill."""
+"""BF16 MLA with full decode graphs and breakable prefill graphs."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -7,12 +7,12 @@ import torch
 import torch_mlu_ops
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
+from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
     ForwardMetadata,
     build_forward_metadata,
 )
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -87,7 +87,9 @@ class MLUMhaChunkKVRunner:
         return result
 
 
-class MLUMLABackend(AttentionBackend):
+class MLUMLABackend(MLUAttentionBackend):
+    metadata_cls = MLAForwardMetadata
+
     def __init__(self, model_runner: "ModelRunner") -> None:
         self.device = model_runner.device
         self.page_size = model_runner.page_size
@@ -105,10 +107,6 @@ class MLUMLABackend(AttentionBackend):
             raise NotImplementedError("MLU MLA does not support context parallelism.")
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.mha_chunk_kv_runner = MLUMhaChunkKVRunner(self)
-
-    def get_cuda_graph_seq_len_fill_value(self) -> int:
-        # Eager DP attention also uses this value when padding requests.
-        return 1
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
         if forward_batch.forward_mode.is_idle():
