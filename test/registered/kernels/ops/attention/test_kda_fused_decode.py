@@ -39,7 +39,7 @@ def _randn(shape, dtype, generator, scale=1.0):
     return (torch.randn(shape, device="cuda", generator=generator) * scale).to(dtype)
 
 
-def _make_case(heads: int, seed: int):
+def _make_case(heads: int, seed: int, state_dtype: torch.dtype = torch.float32):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     seg = heads * _HEAD_DIM
     conv_dim = 3 * seg
@@ -54,7 +54,7 @@ def _make_case(heads: int, seed: int):
         (_SLOTS, _CONV_STATE_W, conv_dim), torch.bfloat16, generator, scale=0.2
     )
     ssm_states = _randn(
-        (_SLOTS, heads, _HEAD_DIM, _HEAD_DIM), torch.float32, generator, scale=0.02
+        (_SLOTS, heads, _HEAD_DIM, _HEAD_DIM), state_dtype, generator, scale=0.02
     )
     cache_indices = torch.arange(_BATCH, device="cuda", dtype=torch.int32)
 
@@ -139,8 +139,14 @@ def _prebuild_modules() -> None:
     from sglang.kernels.jit.utils import parallel_compile
 
     parallel_compile(
-        partial(kda_fused_decode.precompile_kda_fused_decode, heads, heads in (8, 16))
+        partial(
+            kda_fused_decode.precompile_kda_fused_decode,
+            heads,
+            heads in (8, 16),
+            state_bf16,
+        )
         for heads in (3, 6, 12, 8, 16)
+        for state_bf16 in (False, True)
     )
 
 
@@ -158,7 +164,10 @@ def _prebuild_modules() -> None:
 )
 # Batch 72 takes the 3-stage state staging at H >= 8, on SM90 with streaming at H = 8.
 @pytest.mark.parametrize("batch", [4, _BATCH])
-def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch: int):
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_kda_fused_decode_matches_unfused_chain(
+    heads: int, tp_size: int, batch: int, state_dtype: torch.dtype
+):
     lower_bound = -5.0 if heads in (8, 16) else None
     (
         mixed_qkv,
@@ -173,7 +182,7 @@ def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch:
         a_log,
         dt_bias,
         onorm_weight,
-    ) = _make_case(heads=heads, seed=20260731 + tp_size)
+    ) = _make_case(heads=heads, seed=20260731 + tp_size, state_dtype=state_dtype)
     mixed_qkv, a, b, onorm_g, cache_indices = (
         t[:batch] for t in (mixed_qkv, a, b, onorm_g, cache_indices)
     )
