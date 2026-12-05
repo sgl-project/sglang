@@ -166,15 +166,21 @@ def synthetic_clip(*, height: int, width: int, frames: int) -> torch.Tensor:
 
 
 def to_output_video(video: torch.Tensor) -> torch.Tensor:
-    """uint8 ``[3, T, H, W]`` -> fp16 ``[1, 3, T, H, W]`` in [0, 1] that saves losslessly.
+    """Convert uint8 ``[3, T, H, W]`` to fp16 ``[1, 3, T, H, W]`` that saves losslessly.
 
     The framework writers truncate ``(x * 255)`` to uint8.  fp16 halves the memory of a
     large clip, but a plain ``k / 255`` stored in fp16 truncates to ``k - 1`` for over half
     of the values when a consumer upcasts before multiplying.  ``(k + 0.5) / 255`` stays
-    inside the bucket of ``k`` in every evaluation order.  Converted in frame chunks to
-    bound the float32 temporaries.
+    inside the bucket of ``k`` in every evaluation order.
     """
     channels, frames, height, width = video.shape
+    if video.device.type == "cpu" and video.dtype == torch.uint8:
+        # Each byte and its midpoint k + 0.5 are exactly representable in fp16.
+        output = video.unsqueeze(0).to(
+            torch.float16, memory_format=torch.contiguous_format
+        )
+        return output.add_(0.5).div_(255.0)
+
     out = torch.empty((1, channels, frames, height, width), dtype=torch.float16)
     for start in range(0, frames, OUTPUT_FRAME_CHUNK):
         chunk = video[:, start : start + OUTPUT_FRAME_CHUNK]
