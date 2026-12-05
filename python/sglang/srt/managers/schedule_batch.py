@@ -598,6 +598,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # For DP attention
     global_num_tokens: Optional[List[int]] = None
     global_num_tokens_for_logprob: Optional[List[int]] = None
+    # Full cross-DP token counts from the scheduler all-gather, retained even
+    # when not require_mlp_tp_gather stores only this DP group's singleton.
+    all_dp_global_num_tokens: Optional[List[int]] = None
     # The draft model can use a different MoE A2A backend than the target.
     draft_global_num_tokens: Optional[List[int]] = None
     draft_global_num_tokens_for_logprob: Optional[List[int]] = None
@@ -2020,6 +2023,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
+            all_dp_global_num_tokens=self.all_dp_global_num_tokens,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,
             can_run_dp_draft_cuda_graph=self.can_run_dp_draft_cuda_graph,
             can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
