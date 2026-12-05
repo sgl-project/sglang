@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -1668,7 +1669,30 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
+    @staticmethod
+    def _finish_output(output, dtype, output_gate):
+        if output_gate is None:
+            return output.to(dtype)
+        return fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
+
     def forward_extend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        forward_batch,
+        save_kv_cache: bool = True,
+        topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        output = self._forward_extend(
+            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+        )
+        return self._finish_output(output, q.dtype, output_gate)
+
+    def _forward_extend(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
@@ -2228,6 +2252,23 @@ class QwenSparseAttnBackend(AttentionBackend):
         return self._flydsl_decode_workspace
 
     def forward_decode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        forward_batch,
+        save_kv_cache: bool = True,
+        topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        output = self._forward_decode(
+            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+        )
+        return self._finish_output(output, q.dtype, output_gate)
+
+    def _forward_decode(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
