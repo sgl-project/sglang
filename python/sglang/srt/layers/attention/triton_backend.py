@@ -67,6 +67,7 @@ from sglang.srt.utils import (
     next_power_of_2,
     use_gfx115_kernels,
 )
+from sglang.srt.utils.common import ceil_align
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -267,7 +268,9 @@ class TritonAttnBackend(AttentionBackend):
 
         # Parse args
         self.skip_prefill = skip_prefill
-        max_bs = model_runner.req_to_token_pool.size
+        max_bs = ceil_align(
+            model_runner.req_to_token_pool.size, max(get_parallel().attn_tp_size, 1)
+        )
         self.sliding_window_size = model_runner.sliding_window_size
         self.is_gfx950_m31_draft = self.verify_reads_window_kv_only = False
         if _is_hip:
@@ -2866,7 +2869,10 @@ class TritonMultiStepDraftBackend:
     ):
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
-        max_bs = model_runner.req_to_token_pool.size * self.topk
+        max_bs = ceil_align(
+            model_runner.req_to_token_pool.size * self.topk,
+            max(get_parallel().attn_tp_size, 1),
+        )
         self.kv_indptr = torch.zeros(
             (
                 self.speculative_num_steps,
