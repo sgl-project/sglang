@@ -67,7 +67,9 @@ cost of a few microseconds, which caps loads from peer HBM far below link
 bandwidth. Set `linker_load_staging_mb` in the linker JSON to read whole objects
 into a per-rank device buffer of that size and scatter their layers with one
 kernel launch; both load modes use it. Size it to the largest load you expect in
-one pass; larger loads take several passes.
+one pass; larger loads take several passes. The buffer is allocated after the
+KV pool and is not counted in `--mem-fraction-static`, so lower that fraction to
+leave room for it.
 
 ### Decode context parallelism (DCP)
 

@@ -529,10 +529,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
-            reads = (
-                []
-                if self.staging is not None
-                else [
+            reads = []
+            if self.staging is None:
+                reads = [
                     [
                         read
                         for name, (keys, locations) in batches.items()
@@ -540,7 +539,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     ]
                     for group in groups
                 ]
-            )
             # Wait before opening sessions so the slot fence does not consume
             # their leases.
             if ready_event is not None:
@@ -762,7 +760,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 result[index] = value
         return result
 
-    def _range_get(self, name: PoolName, keys, ptrs, sizes, offsets) -> None:
+    def _range_get(self, name: str, keys, ptrs, sizes, offsets) -> None:
         result = self._get_layer_ranges(keys, ptrs, sizes, offsets)
         expected = [sum(item) for item in sizes]
         if result is None or isinstance(result, int) or list(result) != expected:
