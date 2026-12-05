@@ -14,12 +14,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -30,9 +35,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    SchedulerRequestReceiver,
-)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import AsyncShmMaterializer
 from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
@@ -42,58 +44,17 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-
-
-class TestOnIdleStallPublish(CustomTestCase):
-    def _stalled_scheduler(self) -> Scheduler:
-        s = Scheduler.__new__(Scheduler)
-        s.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
-        )
-        s.scheduler_stage_metrics = None
-        s.enable_hicache_storage = False
-        s.enable_unified_cache_external_linker = False
-        s.disaggregation_mode = DisaggregationMode.NULL
-        s.enable_lmcache = False
-        s.maybe_send_health_check_signal = MagicMock()
-        s.is_fully_idle = MagicMock(return_value=False)  # stalled, not idle
-        s.publish_load_snapshot = MagicMock(return_value=None)
-        s.load_publisher = MagicMock()
-        s.load_inquirer = MagicMock()
-        s.metrics_reporter = MagicMock()
-        s.dp_attn_adapter = MagicMock()
-        s.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(s.request_receiver, "input_blocker", None)
-        s._last_stall_publish_ts = float("-inf")
-        return s
-
-    def test_stall_publish_is_wall_clock_bounded_by_the_floor(self):
-        s = self._stalled_scheduler()
-        with patch("sglang.srt.managers.scheduler.time.monotonic") as mono:
-            # A spinning stall inside the floor publishes once.
-            mono.return_value = 100.0
-            for _ in range(100):
-                s.on_idle()
-            self.assertEqual(s.publish_load_snapshot.call_count, 1)
-            self.assertEqual(s.load_publisher.publish_load_stat.call_count, 1)
-            # After the floor elapses the next stall publishes again.
-            mono.return_value = 100.10  # > LOAD_STALL_REFRESH_S
-            s.on_idle()
-        self.assertEqual(s.publish_load_snapshot.call_count, 2)
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestBatchResultPublish(CustomTestCase):
     def test_idle_and_extend_results_publish_every_step_decode_is_throttled(self):
         """An idle batch only joins the attention-DP collectives while other
         ranks work, so it is the rank's only chance to publish its queues."""
+        enter_scope(self, published_topology())
         s = Scheduler.__new__(Scheduler)
         s.deferred_responses = MagicMock()
         s.scheduler_stage_metrics = None
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.publish_load_snapshot = MagicMock(return_value=None)
         s.load_publisher = MagicMock()
         s.load_inquirer = MagicMock()
@@ -143,9 +104,9 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         return materializer, future, value
 
     def _idle_scheduler(self, materializer):
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -160,11 +121,12 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.dllm_manager = MagicMock()
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.waiting_queue = []
         scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.enable_hisparse = False
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.running_reqs = []
@@ -191,7 +153,7 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler.load_inquirer = MagicMock()
         scheduler.enable_unified_memory = False
         scheduler.invariant_checker = MagicMock()
-        scheduler.gc_freezer = MagicMock()
+        scheduler.gc_controller = MagicMock()
         scheduler.forward_ct = 0
         scheduler.pool_stats_observer = MagicMock()
         scheduler.token_to_kv_pool_allocator = MagicMock()

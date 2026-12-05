@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
+    get_pp_group,
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
     get_tp_group,
@@ -107,6 +108,7 @@ from sglang.multimodal_gen.runtime.realtime.video import (
 from sglang.multimodal_gen.runtime.server_args import PortArgs, ServerArgs
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
@@ -325,6 +327,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
         self.cfg_group = get_cfg_group()
         self.cfg_cpu_group = self.cfg_group.cpu_group
+        self.pp_group = get_pp_group()
+        self.pp_cpu_group = self.pp_group.cpu_group
         self._realtime_sessions = RealtimeSessionCache(max_sessions=1)
         self.memory_occupation: MemoryOccupationController | None = None
         self._async_output_save = (
@@ -468,8 +472,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ring_degree=self.server_args.ring_degree,
             sp_size=self.server_args.sp_degree,
             dp_size=self.server_args.dp_size,
-            distributed_init_method=rendezvous_addr.to_tcp(),
+            distributed_init_method=(
+                None if self.server_args.num_gpus == 1 else rendezvous_addr.to_tcp()
+            ),
             dist_timeout=self.server_args.dist_timeout,
+            pp_size=self.server_args.pp_size,
         )
 
         from sglang.srt.runtime_context import get_context, publish
@@ -905,7 +912,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         except Exception as e:
             if (
                 forward_failed
-                and isinstance(e, _oom_exceptions())
+                and is_out_of_memory_error(e)
                 and get_replica_group().world_size > 1
             ):
                 # Other ranks may still be inside this forward's collectives.
@@ -1349,24 +1356,23 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not current_platform.is_cuda():
             return
 
-        peaks = torch.tensor(
-            [
-                self._load_peak_reserved_mb,
-                self._runtime_peak_reserved_mb,
-                self._warmup_peak_reserved_mb,
-                self._load_peak_allocated_mb,
-                self._runtime_peak_allocated_mb,
-            ],
-            dtype=torch.float64,
-        )
+        peaks = [
+            self._load_peak_reserved_mb,
+            self._runtime_peak_reserved_mb,
+            self._warmup_peak_reserved_mb,
+            self._load_peak_allocated_mb,
+            self._runtime_peak_allocated_mb,
+        ]
         replica = get_replica_group()
         if replica.world_size > 1:
             # Host counters over gloo: the device group's first collective
             # sets up NCCL connections, which cost the first dumped request
             # 0.15 s of latency.
+            counters = torch.tensor(peaks, dtype=torch.float64, device="cpu")
             torch.distributed.all_reduce(
-                peaks, op=torch.distributed.ReduceOp.MAX, group=replica.cpu_group
+                counters, op=torch.distributed.ReduceOp.MAX, group=replica.cpu_group
             )
+            peaks = counters.tolist()
         if not self.is_output_rank:
             return
 
@@ -1377,7 +1383,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             warmup_peak_mb,
             load_peak_allocated_mb,
             runtime_peak_allocated_mb,
-        ) = peaks.tolist()
+        ) = peaks
         for metrics in output_metrics:
             metrics.record_memory_snapshot(
                 "load_peak",
@@ -1821,7 +1827,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             return OutputBatch(error="Profiler is already running")
 
         try:
-            profiler = SGLDiffusionProfiler(
+            SGLDiffusionProfiler(
                 request_id=profile_id,
                 rank=self.rank,
                 full_profile=True,  # Always profile all stages

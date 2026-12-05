@@ -136,6 +136,11 @@ pub struct ServerArgs {
     #[arg(long)]
     pub grpc_port: Option<u16>,
 
+    /// Require the router to lower OpenAI generation requests to /generate locally.
+    /// Reject requests that would otherwise be sent to a worker's OpenAI route.
+    #[arg(long)]
+    pub strict_openai_lowering: bool,
+
     /// Keep serving after SIGTERM with /readyz returning 503 before stopping accepts.
     /// Leave time in the pod grace period for in-flight requests; cover readiness
     /// probe failureThreshold * periodSeconds when probe-driven. 0 disables the pause.
@@ -181,6 +186,13 @@ pub struct ServerArgs {
     /// PD: return decode's stream only once prefill completes.
     #[arg(long)]
     pub pd_stream_after_prefill: bool,
+
+    /// PD: answer a chat, completions or generate request for at most one
+    /// token (one sample, one prompt) on the prefill engine alone, with no
+    /// decode and no KV transfer. A prefill whose /server_info does not report
+    /// `prefill_answers_alone` keeps the normal prefill and decode path.
+    #[arg(long)]
+    pub pd_one_token_on_prefill_only: bool,
 
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
@@ -686,6 +698,7 @@ impl Cli {
                 host: self.server.host,
                 port: self.server.port,
                 grpc_port: self.server.grpc_port,
+                strict_openai_lowering: self.server.strict_openai_lowering,
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
@@ -734,6 +747,7 @@ impl Cli {
                 max_backoff_ms: self.server.retry_max_backoff_ms,
                 decode_dispatch_limit: self.server.decode_dispatch_limit,
                 stream_after_prefill: self.server.pd_stream_after_prefill,
+                one_token_on_prefill_only: self.server.pd_one_token_on_prefill_only,
             },
             router_inflight_load: InflightLoadConfig {
                 stale_request_timeout_secs: self.server.stale_request_timeout_secs,

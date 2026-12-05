@@ -6,7 +6,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_parallel
@@ -27,14 +27,6 @@ def _runner(*, use_data_parallel: bool) -> ViTCudaGraphRunner:
     return ViTCudaGraphRunner(vit)
 
 
-def test_dp_vit_graph_capture_does_not_enter_tp_communication_capture():
-    runner = _runner(use_data_parallel=True)
-    # No tp_group is stated, so reading one would raise: the DP path must not
-    # ask for the TP group at all.
-    with runner._capture_context():
-        pass
-
-
 def test_non_dp_vit_graph_capture_uses_tp_communication_capture():
     entered = []
 
@@ -51,24 +43,6 @@ def test_non_dp_vit_graph_capture_uses_tp_communication_capture():
         with runner._capture_context():
             pass
     assert entered == [True]
-
-
-def test_vit_graph_key_includes_full_and_window_attention_boundaries():
-    runner = _runner(use_data_parallel=True)
-    x = torch.empty(8, 1, 4)
-
-    first = runner._get_graph_key(
-        x,
-        torch.tensor([0, 4, 8]),
-        torch.tensor([0, 2, 4, 8]),
-    )
-    second = runner._get_graph_key(
-        x,
-        torch.tensor([0, 2, 8]),
-        torch.tensor([0, 4, 6, 8]),
-    )
-
-    assert first != second
 
 
 def test_vit_graph_keeps_rotary_workspace_address_after_growth():

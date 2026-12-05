@@ -14,7 +14,7 @@ use crate::message::types::OneOrMany;
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::ToSchedulerTx;
 pub use crate::tokenizer_manager::to_scheduler_types::{Limits, MmDispatch};
-pub(crate) use crate::tokenizer_manager::to_scheduler_validation::fit_input;
+pub(crate) use crate::tokenizer_manager::to_scheduler_validation::input_length_error;
 use crate::tokenizer_manager::to_scheduler_validation::{
     check_total_tokens, validate, validate_input_ids,
 };
@@ -91,7 +91,14 @@ enum Lane {
     Event(TmEvent),
 }
 
+/// The rid of a request that panics intake, for tests of its panic.
+#[cfg(test)]
+pub(crate) const TEST_PANIC_RID: &str = "test-panic-intake";
+
 impl Runnable for Intake {
+    /// Without it no request reaches the scheduler.
+    const FATAL_ON_PANIC: bool = true;
+
     fn run(mut self) {
         loop {
             // Select, not a drain-then-block: an abort arriving while the inbox is
@@ -107,6 +114,10 @@ impl Runnable for Intake {
                 // handoff; requests returning from either worker pool are already
                 // owned by Intake and continue through the state machine directly.
                 Some(Lane::Event(TmEvent::Intake { request, admission })) => {
+                    #[cfg(test)]
+                    if request.rid.client_facing() == TEST_PANIC_RID {
+                        panic!("injected to-scheduler panic");
+                    }
                     if admission.try_accept() {
                         self.drive(request);
                     } else {
