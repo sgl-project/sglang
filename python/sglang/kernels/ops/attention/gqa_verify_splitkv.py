@@ -117,9 +117,9 @@ def _verify_partials(
             mask = mask & (absolute_query[:, None] - positions[None, :] < WINDOW)
         scores = tl.where(mask, scores, float("-inf"))
         new_maximum = tl.maximum(maximum, tl.max(scores, axis=1))
-        new_maximum = tl.where(new_maximum > float("-inf"), new_maximum, 0.0)
-        probabilities = tl.exp2(scores - new_maximum[:, None])
-        rescale = tl.exp2(maximum - new_maximum)
+        safe_maximum = tl.where(new_maximum > float("-inf"), new_maximum, 0.0)
+        probabilities = tl.exp2(scores - safe_maximum[:, None])
+        rescale = tl.exp2(maximum - safe_maximum)
         denom = denom * rescale + tl.sum(probabilities, axis=1)
         accum = tl.dot(probabilities.to(tl.bfloat16), v, acc=accum * rescale[:, None])
         maximum = new_maximum
