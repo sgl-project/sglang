@@ -27,11 +27,13 @@ def handle_mamba_backend(server_args: Any):
         )
 
     if cfg.enable_mamba_cache_stochastic_rounding:
-        if cfg.mamba_ssm_dtype != "float16":
+        # float16: Mamba2 (and GDN); bfloat16: GDN only, where the GDN backend
+        # validates the model-specific requirements at startup.
+        if cfg.mamba_ssm_dtype not in ("float16", "bfloat16"):
             raise ValueError(
                 "Stochastic rounding for the Mamba SSM cache requires "
-                f"--mamba-ssm-dtype float16, got {cfg.mamba_ssm_dtype!r}. "
-                "Run with --mamba-ssm-dtype float16 or disable "
+                f"--mamba-ssm-dtype float16 (or bfloat16 for GDN models), got "
+                f"{cfg.mamba_ssm_dtype!r}. Set one of them or disable "
                 "--enable-mamba-cache-stochastic-rounding."
             )
         if not get_platform().is_cuda:
@@ -40,7 +42,11 @@ def handle_mamba_backend(server_args: Any):
                 "supported on NVIDIA CUDA platforms. Disable "
                 "--enable-mamba-cache-stochastic-rounding on this platform."
             )
-        if cfg.mamba_backend == "triton" and not get_platform().is_sm100:
+        if (
+            cfg.mamba_ssm_dtype == "float16"
+            and cfg.mamba_backend == "triton"
+            and not get_platform().is_sm100
+        ):
             raise ValueError(
                 "Stochastic rounding for the Mamba SSM cache with "
                 "--mamba-backend triton requires SM100 with CUDA >= 12.8 "

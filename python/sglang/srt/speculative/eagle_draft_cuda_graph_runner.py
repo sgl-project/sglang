@@ -200,6 +200,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             rids_int = (
                 torch.zeros((self.max_bs,), dtype=torch.int64)
                 if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get()
+                or get_exec().mamba.enable_mamba_cache_stochastic_rounding
                 else None
             )
             bootstrap_room_ids_int = (
