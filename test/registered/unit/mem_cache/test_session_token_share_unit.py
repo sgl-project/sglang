@@ -8,7 +8,8 @@
   carrying an inconsistent array.
 
 And for non-streaming sessions, that a close (explicit or by the timeout
-reaper) does not free media an unfinished request reads.
+reaper) does not free media a request still reads: one unfinished, or one a
+launched step still carries.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -126,6 +127,35 @@ class TestSessionTokenShare(CustomTestCase):
         self._decode_and_finish(second, [6])
         third = self._create("third", [7])
         self.assertEqual(third.cache_salt, second.cache_salt)
+
+    def test_causal_media_history_survives_append_and_abort(self):
+        image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(1, 2)])
+        image.set_identity(b"A" * 32)
+        first = self._create("first", [1] + image.padding_sequence(2) + [4])
+        first.media_prefix_enabled = True
+        first.extend_image_inputs(
+            MultimodalInputs(mm_items=[image], causal_media_prefix=True)
+        )
+        original_salt = first.cache_salt
+        self.assertTrue(original_salt.startswith("sglang-mm-v1:"))
+        self.assertFalse(first.media_prefix_identity.boundaries)
+        self._decode_and_finish(first, [5])
+
+        extra = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(5, 5)])
+        extra.set_identity(b"B" * 32)
+        second = self._create("second", extra.padding_sequence(1) + [7])
+        second.extend_image_inputs(
+            MultimodalInputs(mm_items=[extra], causal_media_prefix=True)
+        )
+        self.assertTrue(second.cache_salt.startswith("sglang-mm-v1:"))
+        self.assertNotEqual(second.cache_salt, original_salt)
+        self.assertFalse(second.media_prefix_identity.boundaries)
+        self.assertEqual(first.cache_salt, original_salt)
+        self.session.abort_req()
+        third = self._create("third", [8])
+        self.assertEqual(third.cache_salt, original_salt)
+        self.assertFalse(third.media_prefix_identity.boundaries)
+        self.assertEqual(len(third.multimodal_inputs.mm_items), 1)
 
     def test_normal_multi_turn_share_and_carry(self):
         in1, out1 = list(range(100, 110)), [1, 2, 3]
@@ -292,6 +322,21 @@ class TestSessionTeardown(CustomTestCase):
                 self._reap()
                 self.assertNotIn("s", self.controller)
                 self.assertIsNone(item.feature)
+
+    def test_close_waits_for_a_finished_reader_a_step_still_carries(self):
+        """A turn finished while a launched step still reads its media keeps
+        the session until that step is processed."""
+        parent = self._create("parent", image=b"A")
+        [item] = parent.multimodal_inputs.mm_items
+        parent.inflight_steps = 1
+        self._finish(parent)
+        self._close()
+        self.assertIn("s", self.controller)
+        self.assertIsNotNone(item.feature)
+        parent.inflight_steps = 0
+        self._reap()
+        self.assertNotIn("s", self.controller)
+        self.assertIsNone(item.feature)
 
 
 if __name__ == "__main__":

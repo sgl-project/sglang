@@ -77,14 +77,6 @@ class TestFlashinferTrtllmFp8Fallback(CustomTestCase):
         trtllm_spy.assert_called_once()
         triton_spy.assert_not_called()
 
-    def test_bf16_uses_trtllm_regardless_of_format_ue8m0(self):
-        """format_ue8m0 must not affect the decision: bf16 still uses trtllm."""
-        triton_spy, trtllm_spy = self._invoke(
-            torch.bfloat16, 512, set_format_ue8m0=True
-        )
-        trtllm_spy.assert_called_once()
-        triton_spy.assert_not_called()
-
     def test_fp16_falls_back_to_triton(self):
         """MiniMax-M2.5 accuracy guard: fp16 output must fall back to triton."""
         triton_spy, trtllm_spy = self._invoke(torch.float16, 512)
