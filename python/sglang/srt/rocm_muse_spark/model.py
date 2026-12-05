@@ -2545,6 +2545,15 @@ class MuseSparkTextForCausalLM(nn.Module):
             keep_native = bool(experts) and _a4w4_keeps_native(experts)
             for module in experts:
                 mxfp4_moe.prepare_a4w4_weights(module, keep_native=keep_native)
+            if mxfp4_moe.COMPACT_A4_SPLIT_N:
+                # Partially quantized checkpoints keep some MoE layers in BF16 (no a4w4 state).
+                mxfp4_moe.prepare_compact_a4_split_n(
+                    [
+                        moe
+                        for moe in moe_layers
+                        if isinstance(moe.experts, MuseSpark1xMxfp4Experts)
+                    ]
+                )
         if _DENSE_TILED:
             for moe in moe_layers:
                 for proj in (moe.pre_expert_proj, moe.post_expert_proj):
