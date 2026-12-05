@@ -719,10 +719,6 @@ class ExaoneMoEForCausalLM(nn.Module):
     def end_layer(self):
         return self.model.end_layer
 
-    # The window below is the tokens before the query alone; a decode gather
-    # that counts the query inside its window keeps one key more.
-    attention_window_excludes_query = True
-
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return get_attention_sliding_window_size(self.config)
 

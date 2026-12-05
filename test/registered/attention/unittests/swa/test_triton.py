@@ -361,32 +361,6 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
             with self.subTest(case=case.name, backend=case.backend):
                 run_dense_cuda_graph_decode_case(self, case)
 
-    def test_decode_keeps_the_query_when_the_window_excludes_it(self):
-        """A model stating its window as the tokens before the query alone has
-        decode read `[q - window, q]`, eager and graphed, as extend does."""
-        init = dense_attention.MockModelRunner.__init__
-
-        def init_with_stating_model(runner, **kwargs):
-            init(runner, **kwargs)
-            runner.model.attention_window_excludes_query = True
-
-        with (
-            patch.object(
-                dense_attention.MockModelRunner, "__init__", init_with_stating_model
-            ),
-            # The reference then takes the extend rule for Triton decode too.
-            patch.object(
-                dense_attention, "_SWA_DECODE_MIN_SEQ_LEN_WINDOW", frozenset()
-            ),
-            patch.object(
-                dense_attention, "_SWA_DECODE_EXTEND_WINDOW", frozenset({"triton"})
-            ),
-        ):
-            for case in self.CUDA_GRAPH_CASES:
-                with self.subTest(case=case.name):
-                    run_dense_attention_case(self, case)
-                    run_dense_cuda_graph_decode_case(self, case)
-
     @unittest.skipIf(
         is_hip(),
         "split-op extend runner exercises the piecewise-CUDA-graph path "

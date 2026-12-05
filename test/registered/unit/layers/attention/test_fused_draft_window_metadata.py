@@ -288,35 +288,6 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 graph.replay()
                 check(301)
 
-    def test_triton_steps_keep_the_query_when_the_window_excludes_it(self):
-        """A draft stating its window as the tokens before the query alone:
-        each step's rail keeps that window and the step's own token."""
-        window = 64
-        _, batch, physical, _ = self._fixture(window, None)
-        self.runner.model = SimpleNamespace(attention_window_excludes_query=True)
-        inner = SimpleNamespace(max_kv_len=512)
-        with patch.object(tb, "TritonAttnBackend", return_value=inner):
-            backend = tb.TritonMultiStepDraftBackend(self.runner, 1, 3)
-        full_ids = torch.empty((3, 512), dtype=torch.int64, device="cuda")
-        window_ids = torch.zeros((3, window + 1), dtype=torch.int64, device="cuda")
-        observed = []
-
-        def collect(step, fb):
-            observed.append(
-                (
-                    step,
-                    fb.spec_info.window_kv_indptr.clone(),
-                    fb.spec_info.window_kv_indices.clone(),
-                )
-            )
-
-        backend.common_template(batch, full_ids, collect, window_ids)
-        self.assertTrue(observed)
-        for step, indptr, indices in observed:
-            end = 300 + step + 1
-            self.assertEqual(indptr.tolist(), [0, window + 1])
-            torch.testing.assert_close(indices, physical[end - window - 1 : end])
-
     def _flashinfer_draft_extend_plans(self, window, seq_len, accept, *, graph):
         """How each FlashInfer prefill wrapper plans a window draft's draft
         extend, eagerly as a plain extend or as a graph replay plans it from
