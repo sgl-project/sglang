@@ -75,6 +75,16 @@ class Session:
             return
         req.input_ids = req.input_ids[1:]
         if req.mm_inputs:
+            padded = req.mm_inputs.padded_input_ids
+            if padded is not None:
+                # A pre-padded turn is another representation of the same tokens.
+                # Drop stale or inconsistent buffers and let the model pad locally.
+                req.mm_inputs.padded_input_ids = (
+                    padded[1:]
+                    if len(padded) == len(req.input_ids) + 1
+                    and padded[0] == tokenizer.bos_token_id
+                    else None
+                )
             for item in req.mm_inputs.mm_items:
                 if item.offsets:
                     if any(s == 0 for s, _ in item.offsets):
@@ -430,13 +440,13 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):
-        # For session requests, adjust mm_inputs offsets by the prefix length.
-        # Session.create_req prepends previous context to origin_input_ids,
-        # so offsets from the new prompt need to be shifted.
-        if len(recv_req.input_ids) >= len(req.origin_input_ids):
-            return
-        prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
+    def adjust_mm_offsets(prefix_len: int, image_inputs):
+        # Padding runs in turn-local coordinates. Publish absolute positions
+        # only after it finishes, including starts recorded by token-pair models.
+        if getattr(image_inputs, "data_offsets", None):
+            image_inputs.data_offsets = [
+                x + prefix_len for x in image_inputs.data_offsets
+            ]
         for mm_item in image_inputs.mm_items:
             if mm_item.offsets:
                 mm_item.offsets = [
