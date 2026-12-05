@@ -850,6 +850,7 @@ def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
 
 def test_kimi_k3_untrusted_path_change_is_a_cache_miss():
     processor = object.__new__(KimiK3ImageProcessor)
+    processor._feature_transport = SimpleNamespace(share_cached_feature=lambda _: None)
     processor.processor_fingerprint = "processor"
     processor.trust_mm_content_hashes = False
     processor.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
@@ -885,6 +886,7 @@ def test_kimi_k3_untrusted_path_change_is_a_cache_miss():
 
 def test_kimi_k3_partial_hits_deduplicate_misses_and_preserve_order():
     processor = object.__new__(KimiK3ImageProcessor)
+    processor._feature_transport = SimpleNamespace(share_cached_feature=lambda _: None)
     processor.processor_fingerprint = "processor"
     processor.trust_mm_content_hashes = False
     processor.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
@@ -941,6 +943,7 @@ def test_kimi_k3_partial_hits_deduplicate_misses_and_preserve_order():
 
 def test_kimi_k3_cancelled_artifact_owner_does_not_fail_joiner():
     processor = object.__new__(KimiK3ImageProcessor)
+    processor._feature_transport = SimpleNamespace(share_cached_feature=lambda _: None)
     processor.processor_fingerprint = "processor"
     processor.trust_mm_content_hashes = False
     processor.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
