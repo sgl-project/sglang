@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from transformers import (
+    BertConfig,
+    CLIPConfig,
     Cohere2Config,
     Gemma2Config,
     Gemma3TextConfig,
@@ -15,6 +17,9 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.arg_groups.model_hook import handle_model_capability_adjustments
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -290,6 +295,116 @@ class TestNemotronLabsDiffusionConfig(CustomTestCase):
             self.assertIsInstance(config, NemotronLabsDiffusionConfig)
             self.assertEqual(config.rope_parameters["rope_type"], "yarn")
             self.assertNotIn("type", config.rope_parameters)
+
+
+class TestBidirectionalEncoderDisablesPrefixReuse(CustomTestCase):
+    """Models that cannot reuse cached prefix K/V or split prefill chunks.
+
+    Covers native encoder-only embedders, bidirectional sequence classifiers,
+    and CLIP (which runs raw SDPA without KV cache). Causal last-token
+    embedders and causal classifiers keep prefix reuse.
+    """
+
+    def _spec(self, architecture: str, *, is_embedding_requested: bool = False):
+        return resolve_embedding_model_spec(
+            [architecture],
+            is_embedding_requested=is_embedding_requested,
+            is_embedding_gemma=False,
+        )
+
+    def test_native_non_prefix_reusable_models_disable_radix_cache_and_chunked_prefill(
+        self,
+    ):
+        for architecture in (
+            "BertModel",
+            "XLMRobertaModel",
+            "Contriever",
+            "Lfm2BidirectionalModel",
+            "CLIPModel",
+            "BertForSequenceClassification",
+            "XLMRobertaForSequenceClassification",
+        ):
+            with self.subTest(architecture=architecture):
+                spec = self._spec(architecture)
+                self.assertTrue(spec.bidirectional_attention, architecture)
+                self.assertTrue(spec.safe_disable_radix_cache, architecture)
+                self.assertTrue(spec.safe_disable_chunked_prefill, architecture)
+
+    def test_causal_pooling_models_keep_prefix_reuse(self):
+        for architecture, is_embedding in (
+            ("LlamaEmbeddingModel", False),
+            ("MistralModel", False),
+            ("LlamaForSequenceClassification", False),
+            ("Qwen3ForSequenceClassification", False),
+            ("LlamaForCausalLM", True),
+        ):
+            with self.subTest(architecture=architecture):
+                spec = self._spec(architecture, is_embedding_requested=is_embedding)
+                self.assertFalse(spec.safe_disable_radix_cache, architecture)
+                self.assertFalse(spec.safe_disable_chunked_prefill, architecture)
+
+    def test_capability_hook_applies_prefix_reuse_policy_to_checkpoints(self):
+        cases = [
+            (
+                BertConfig(
+                    architectures=["BertModel"],
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_attention_heads=2,
+                    num_hidden_layers=1,
+                    vocab_size=128,
+                ),
+                {"chunked_prefill_size": 16},
+                True,
+                -1,
+            ),
+            (
+                BertConfig(
+                    architectures=["BertForSequenceClassification"],
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_attention_heads=2,
+                    num_hidden_layers=1,
+                    vocab_size=128,
+                    num_labels=1,
+                ),
+                {"chunked_prefill_size": 16},
+                True,
+                -1,
+            ),
+            (
+                CLIPConfig(architectures=["CLIPModel"]),
+                {"chunked_prefill_size": 16},
+                True,
+                -1,
+            ),
+            (
+                LlamaConfig(
+                    architectures=["LlamaEmbeddingModel"],
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_attention_heads=2,
+                    num_hidden_layers=1,
+                    vocab_size=128,
+                ),
+                {"chunked_prefill_size": 16},
+                False,
+                16,
+            ),
+        ]
+        for hf_config, extra_args, expect_no_radix, expect_chunk_size in cases:
+            arch = hf_config.architectures[0]
+            with self.subTest(architecture=arch), TemporaryDirectory() as checkpoint:
+                hf_config.save_pretrained(checkpoint)
+                server_args = ServerArgs(
+                    model_path=checkpoint,
+                    attention_backend="torch_native",
+                    **extra_args,
+                )
+                handle_model_capability_adjustments(server_args)
+                cfg = resolving_view(server_args)
+                self.assertEqual(cfg.disable_radix_cache, expect_no_radix, arch)
+                self.assertEqual(cfg.chunked_prefill_size, expect_chunk_size, arch)
 
 
 if __name__ == "__main__":
