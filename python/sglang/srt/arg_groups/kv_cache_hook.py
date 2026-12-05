@@ -362,6 +362,18 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "disaggregation because its physical block-scale layout is not "
                 "implemented by the KV transfer path."
             )
+        if (
+            cfg.disaggregation_mode == "decode"
+            and cfg.disaggregation_decode_enable_radix_cache
+        ):
+            # BLOCK_SCALE state sends every page of the prompt, while KV starts
+            # after the prefix the decode radix cache holds.
+            raise ValueError(
+                "FP4 KV cache does not yet support PD disaggregation with "
+                "--disaggregation-decode-enable-radix-cache: prefill sends the "
+                "block scales of the whole prompt, so the scales of a cached "
+                "prefix would be overwritten while its KV is kept."
+            )
         if uses_sm100_trtllm_nvfp4 and (
             cfg.enable_hierarchical_cache or cfg.enable_lmcache
         ):
