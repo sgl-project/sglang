@@ -1982,7 +1982,7 @@ class TestShardedStorageAttach(CustomTestCase):
                 unittest.mock.patch.object(
                     StorageBackendFactory, "create_backend"
                 ) as create_backend,
-                self.assertRaisesRegex(NotImplementedError, "SWA sidecar pools only"),
+                self.assertRaisesRegex(NotImplementedError, "draft sidecar pools only"),
             ):
                 self._attach(self._controller(0, sidecar=True), storage_backend=backend)
             create_backend.assert_not_called()

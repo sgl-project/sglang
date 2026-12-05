@@ -88,10 +88,9 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
             with self.subTest(backend=backend), self.assertRaises(NotImplementedError):
                 _resolve(hicache_storage_backend=backend)
 
-    def test_unified_refuses_speculative_decoding(self):
-        # Draft layers sit on the host pool's layer axis but outside the grid.
-        with self.assertRaises(NotImplementedError):
-            _resolve(speculative_algorithm="EAGLE")
+    def test_unified_accepts_speculative_decoding(self):
+        args = _resolve(speculative_algorithm="EAGLE")
+        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_unified")
 
     def test_unified_refuses_decode_context_parallelism(self):
         with self.assertRaisesRegex(NotImplementedError, "decode context parallelism"):
@@ -119,6 +118,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
             start_layer=4,
             end_layer=8,
             layer_num=4,
+            target_layer_num=4,
             page_unified_layout=PageUnifiedLayout(
                 page_size=16,
                 layer_num=4,
@@ -349,6 +349,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 host_pool.layout = "page_unified"
                 host_pool.storage_format_tag = None
                 host_pool.layer_num = layer_num
+                host_pool.target_layer_num = layer_num
                 host_pool.end_layer = 4 + layer_num
                 host_pool.head_group_num = 1 if mla else 2
                 host_pool.page_unified_layout = PageUnifiedLayout(
@@ -417,13 +418,13 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 self.assertEqual(config.unified_chunk_spans, expected_spans)
 
     def test_incompatible_host_grids_are_rejected(self):
-        for unsupported in ("missing_geometry", "packed_draft"):
+        for unsupported in ("missing_geometry", "noncontiguous_layers"):
             with self.subTest(unsupported=unsupported):
                 controller = self._controller()
                 if unsupported == "missing_geometry":
                     del controller.storage_host_pool.page_unified_layout
                 else:
-                    controller.storage_host_pool.layer_num += 1
+                    controller.storage_host_pool.target_layer_num += 1
                 with self.assertRaises(NotImplementedError):
                     self._suffixes(controller)
 
@@ -459,6 +460,79 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 return_value=parallel,
             ),
         )
+
+    def test_packed_draft_layers_get_draft_chunks_after_the_target(self):
+        controller = self._controller(grouped=False)
+        host_pool = controller.storage_host_pool
+        host_pool.layer_num = 5
+        host_pool.page_unified_layout = PageUnifiedLayout(
+            page_size=16,
+            layer_num=5,
+            head_num=4,
+            head_group_num=1,
+            head_dim=128,
+            itemsize=1,
+        )
+        spec = SimpleNamespace(
+            speculative_draft_model_path=None, speculative_draft_model_revision=None
+        )
+        with patch("sglang.srt.managers.cache_controller.get_spec", return_value=spec):
+            plan = self._plan(controller)
+        draft_namespace = derive_namespace(
+            model_id="org/model-draft-target",
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+        )
+        self.assertEqual(
+            plan.suffixes[-1], f"{namespace_digest(draft_namespace)}_draft_L0-1_H1"
+        )
+        self.assertEqual(
+            plan.chunk_spans(host_pool.page_unified_layout),
+            [(0, 65536), (65536, 16384)],
+        )
+
+    def test_draft_sidecar_is_keyed_by_the_draft_model(self):
+        spec = SimpleNamespace(
+            speculative_draft_model_path="org/draft",
+            speculative_draft_model_revision="v2",
+        )
+        with patch("sglang.srt.managers.cache_controller.get_spec", return_value=spec):
+            _, sidecar_chunks = self._hybrid_plans(
+                self._hybrid_controller(PoolName.DRAFT)
+            )
+        namespace = derive_namespace(
+            model_id="org/model-draft-org/draft@v2",
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+        )
+        self.assertEqual(
+            sidecar_chunks,
+            ([f"{namespace_digest(namespace)}_draft_L0-4_H1"], [(0, 65536)]),
+        )
+
+    def _plan(self, controller):
+        memory = SimpleNamespace(
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=4,
+            hicache_storage_layer_partition=4,
+        )
+        parallel = SimpleNamespace(attn_tp_rank=1, attn_tp_size=2, pp_rank=1, pp_size=2)
+        with (
+            patch(
+                "sglang.srt.managers.cache_controller.get_memory", return_value=memory
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ),
+        ):
+            return controller._build_unified_plan("org/model", attn_cp_size=1)
 
     def _hybrid_plans(self, controller, *, pp_size=1):
         memory_patch, parallel_patch = self._hybrid_patches(pp_size=pp_size)
@@ -512,7 +586,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
         )
 
     def test_hybrid_unified_rejects_unsupported_sidecars_and_pp(self):
-        with self.assertRaisesRegex(NotImplementedError, "SWA sidecar pools only"):
+        with self.assertRaisesRegex(NotImplementedError, "draft sidecar pools only"):
             self._hybrid_plans(self._hybrid_controller(PoolName.INDEXER))
         with self.assertRaisesRegex(NotImplementedError, "pipeline parallelism"):
             self._hybrid_plans(self._hybrid_controller(), pp_size=2)

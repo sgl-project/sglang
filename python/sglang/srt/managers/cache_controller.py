@@ -22,6 +22,7 @@ from functools import partial
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import (
@@ -58,7 +59,7 @@ from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -87,7 +88,38 @@ def storage_model_name(
 
 
 # Hybrid sidecar pools the unified key scheme can name.
-_UNIFIED_SIDECAR_POOLS = (PoolName.SWA,)
+_UNIFIED_SIDECAR_POOLS = (PoolName.SWA, PoolName.DRAFT, PoolName.DRAFT_SWA)
+_DRAFT_POOLS = (PoolName.DRAFT, PoolName.DRAFT_SWA)
+
+
+def _draft_model_id(model_name: Optional[str]) -> str:
+    """Draft KV depends on the draft weights and on the target's hidden states."""
+    spec = get_spec()
+    draft = spec.speculative_draft_model_path or "target"
+    if spec.speculative_draft_model_revision:
+        draft = f"{draft}@{spec.speculative_draft_model_revision}"
+    return f"{model_name}-draft-{draft}"
+
+
+def _append_packed_draft_chunks(
+    plan: UnifiedKVPlan, *, draft_plan: UnifiedKVPlan, target_layer_num: int
+) -> UnifiedKVPlan:
+    """Name the draft layers packed after a pool's target layers."""
+    # Appending keeps suffixes paired layer-major / head-minor with the ranges.
+    if draft_plan.head_ranges != plan.head_ranges:
+        raise ValueError(
+            f"packed draft head groups {draft_plan.head_ranges} differ from the "
+            f"target's {plan.head_ranges}."
+        )
+    return msgspec.structs.replace(
+        plan,
+        suffixes=plan.suffixes + draft_plan.suffixes,
+        layer_ranges=plan.layer_ranges
+        + [
+            (start + target_layer_num, end + target_layer_num)
+            for start, end in draft_plan.layer_ranges
+        ],
+    )
 
 
 class LayerLoadingEvent:
@@ -1106,7 +1138,7 @@ class HiCacheController:
             )
         if entry.name not in _UNIFIED_SIDECAR_POOLS:
             raise NotImplementedError(
-                "The unified key scheme supports page_unified SWA sidecar pools "
+                "The unified key scheme supports SWA and draft sidecar pools "
                 f"only; got {entry.name}."
             )
 
@@ -1118,7 +1150,7 @@ class HiCacheController:
         plan = self._plan_unified_pool(
             entry.host_pool,
             entry.device_pool,
-            model_name,
+            _draft_model_id(model_name) if entry.name in _DRAFT_POOLS else model_name,
             attn_cp_size,
             hybrid_entry=entry,
             object_tag=str(entry.name),
@@ -1141,19 +1173,14 @@ class HiCacheController:
                 "The unified key scheme requires page_unified KV pools."
             )
         if hybrid_entry is not None:
-            if hybrid_entry.packed_draft_device_pools:
-                raise NotImplementedError(
-                    "The unified key scheme does not support packed draft layers."
-                )
             # A hybrid sub-pool's layer axis is compact and pool-local; its
             # PoolEntry maps model layers onto it.
-            start_layer, end_layer = 0, host_pool.layer_num
+            start_layer, end_layer = 0, host_pool.target_layer_num
         else:
             start_layer, end_layer = host_pool.start_layer, host_pool.end_layer
-            if host_pool.layer_num != end_layer - start_layer:
+            if host_pool.target_layer_num != end_layer - start_layer:
                 raise NotImplementedError(
-                    "The unified key scheme requires contiguous model layers "
-                    "without packed draft layers."
+                    "The unified key scheme requires contiguous model layers."
                 )
         if getattr(host_pool, "dcp_size", 1) > 1:
             raise NotImplementedError(
@@ -1178,6 +1205,31 @@ class HiCacheController:
             layer_partition=memory.hicache_storage_layer_partition,
             object_tag=object_tag,
         )
+        draft_layer_num = host_pool.layer_num - host_pool.target_layer_num
+        if draft_layer_num:
+            plan = _append_packed_draft_chunks(
+                plan,
+                draft_plan=plan_unified_kv(
+                    model_id=_draft_model_id(model_name),
+                    dtype=normalize_dtype(device_pool.dtype),
+                    page_size=self.page_size,
+                    rank_replicated=isinstance(device_pool, MLAKVView),
+                    local_kv_heads=getattr(host_pool, "head_num", 0),
+                    attn_tp_rank=parallel.attn_tp_rank,
+                    attn_tp_size=parallel.attn_tp_size,
+                    attn_cp_size=attn_cp_size,
+                    start_layer=0,
+                    end_layer=draft_layer_num,
+                    is_final_stage=True,
+                    head_group=memory.hicache_storage_head_partition,
+                    object_tag=(
+                        f"{object_tag}_{PoolName.DRAFT}"
+                        if object_tag
+                        else str(PoolName.DRAFT)
+                    ),
+                ),
+                target_layer_num=end_layer - start_layer,
+            )
         logger.info(
             "HiCache unified L3 keys: namespace=%s chunks=%s",
             namespace_digest(plan.namespace),
