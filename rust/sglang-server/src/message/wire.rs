@@ -333,6 +333,22 @@ pub fn fill_preferred_sampling(
     serde_json::from_value(body["sampling_params"].take()).map_err(|e| e.to_string())
 }
 
+/// `use_remaining_context` is protobuf's `"max_new_tokens": null`: drop whatever
+/// limit the fills gave. Runs before `into_requests`, which verifies against it.
+pub fn clear_remaining_context(params: Option<&mut api::SamplingParamsOrList>) {
+    use api::sampling_params_or_list::Value;
+    let clear = |params: &mut api::SamplingParams| {
+        if params.use_remaining_context == Some(true) {
+            params.max_new_tokens = None;
+        }
+    };
+    match params.and_then(|params| params.value.as_mut()) {
+        Some(Value::One(params)) => clear(params),
+        Some(Value::Many(list)) => list.items.iter_mut().for_each(clear),
+        None => {}
+    }
+}
+
 /// Which requests of a `/generate` body sent their own `max_new_tokens`, read
 /// before any launch-time fill: a single (or absent) `sampling_params` object
 /// answers for every item, a list answers per object. Only a value the client
