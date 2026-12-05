@@ -578,6 +578,7 @@ def register_fake_ops(tp_size: int):
         "extend_attention_cpu",
         "gemma_fused_add_rmsnorm_cpu",
         "fused_sigmoid_mul_cpu",
+        "silu_and_mul_clamp_cpu",
         "rotary_embedding_cpu",
         "apply_rotary_pos_emb_cpu",
         "multimodal_rotary_embedding_cpu",
