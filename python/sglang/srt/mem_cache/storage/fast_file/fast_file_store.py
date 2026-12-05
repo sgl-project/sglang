@@ -308,13 +308,18 @@ class HiCacheFastFile(HiCacheFile):
             )
             return None
         per_page = len(ptrs) // page_count
-        return [
-            [
-                self._address_buffer(int(ptrs[i + j]), int(sizes[i + j]))
-                for j in range(per_page)
-            ]
-            for i in range(0, len(ptrs), per_page)
-        ]
+        pages: list[list[memoryview]] = []
+        for i in range(0, len(ptrs), per_page):
+            segments: list[memoryview] = []
+            for j in range(per_page):
+                p, s = ptrs[i + j], sizes[i + j]
+                if isinstance(p, (list, tuple)):
+                    for seg_p, seg_s in zip(p, s, strict=True):
+                        segments.append(self._address_buffer(int(seg_p), int(seg_s)))
+                else:
+                    segments.append(self._address_buffer(int(p), int(s)))
+            pages.append(segments)
+        return pages
 
     @staticmethod
     def _consume_iovecs(buffers: list[memoryview], num_bytes: int) -> None:

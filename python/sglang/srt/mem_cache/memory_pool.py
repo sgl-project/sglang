@@ -2630,6 +2630,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             k=tuple(self.k_scale_buffer),
             v=tuple(self.v_scale_buffer),
             layout=KVScaleLayout.TOKEN,
+            recipe=self.quant_method.name,
         )
 
     def _mha_buffer_info(self) -> MHABufferInfo:
@@ -3423,6 +3424,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self, layer_id: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         local_layer_id = layer_id - self.start_layer
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(local_layer_id)
         if self.k_scale_buffer is None or self.v_scale_buffer is None:
             raise RuntimeError("Raw FP4 KV cache requested from a non-FP4 KV pool.")
         k_scale = self.k_scale_buffer[local_layer_id]

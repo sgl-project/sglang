@@ -310,13 +310,18 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
 
         def copy_direct_all_pf(*, src_ptrs, dst_ptrs, src_indices, dst_indices, **_):
             dst = dst_ptrs[0]
+            self.assertEqual(dst.ndim, 4)
+            self.assertEqual(dst.shape[2], 1)
             for layer_id, src in enumerate(src_ptrs):
-                dst[dst_indices, layer_id] = src[src_indices]
+                dst[dst_indices, layer_id, 0] = src[src_indices]
 
         def copy_direct_one_pf(
             *, src_ptrs, dst_ptrs, src_indices, dst_indices, layer_id, **_
         ):
-            dst_ptrs[0][dst_indices] = src_ptrs[0][src_indices, layer_id]
+            src = src_ptrs[0]
+            self.assertEqual(src.ndim, 4)
+            self.assertEqual(src.shape[2], 1)
+            dst_ptrs[0][dst_indices] = src[src_indices, layer_id, 0]
 
         cases = (
             ("page_first", "kernel"),
@@ -457,6 +462,161 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
                         )
                 finally:
                     host.destroy()
+
+    def test_get_raw_kv_buffer_waits_for_layer_transfer(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        waited = []
+        pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        pool.start_layer = 2
+        pool.layer_transfer_counter = SimpleNamespace(
+            wait_until=lambda lid: waited.append(lid)
+        )
+        pool.k_buffer = [torch.zeros(4, 2, 4, dtype=torch.uint8)]
+        pool.v_buffer = [torch.zeros(4, 2, 4, dtype=torch.uint8)]
+        pool.k_scale_buffer = [torch.zeros(4, 2, 1, dtype=torch.uint8)]
+        pool.v_scale_buffer = [torch.zeros(4, 2, 1, dtype=torch.uint8)]
+        pool.quant_method = SimpleNamespace(scale_buffer_view_dtype=lambda: None)
+
+        pool.get_raw_kv_buffer(2)
+        self.assertEqual(waited, [0])
+
+    def test_storage_format_tag_includes_fp4_recipe(self):
+        import msgspec
+
+        from sglang.srt.mem_cache.device_pool_info import KVScaleBuffers
+
+        info_nv = _make_fp4_buffer_info()
+        info_nv = msgspec.structs.replace(
+            info_nv,
+            scales=KVScaleBuffers(
+                k=info_nv.scales.k,
+                v=info_nv.scales.v,
+                layout=info_nv.scales.layout,
+                recipe="nvfp4",
+            ),
+        )
+        info_mx = msgspec.structs.replace(
+            info_nv,
+            scales=KVScaleBuffers(
+                k=info_nv.scales.k,
+                v=info_nv.scales.v,
+                layout=info_nv.scales.layout,
+                recipe="fp4_mx_block16",
+            ),
+        )
+        host_nv = MHATokenToKVPoolFP4Host(
+            info_nv,
+            1.0,
+            0,
+            PAGE_SIZE,
+            "page_first",
+            pin_memory=False,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=LAYER_NUM,
+        )
+        host_mx = MHATokenToKVPoolFP4Host(
+            info_mx,
+            1.0,
+            0,
+            PAGE_SIZE,
+            "page_first",
+            pin_memory=False,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=LAYER_NUM,
+        )
+        try:
+            self.assertEqual(host_nv.storage_format_tag, "nvfp4")
+            self.assertEqual(host_mx.storage_format_tag, "fp4_mx_block16")
+            self.assertNotEqual(host_nv.storage_format_tag, host_mx.storage_format_tag)
+        finally:
+            host_nv.destroy()
+            host_mx.destroy()
+
+    def test_tma_stage_limit_disables_scale_jit_above_32k(self):
+        from sglang.kernels.ops.kvcache.hicache import TMA_STAGE_BYTES
+        from sglang.srt.mem_cache.pool_host import mha_fp4
+
+        info = _make_fp4_buffer_info()
+        with (
+            mock.patch.object(mha_fp4, "_is_cuda", True),
+            mock.patch.object(
+                mha_fp4, "can_use_hicache_jit_kernel", return_value=True
+            ),
+        ):
+            host = MHATokenToKVPoolFP4Host(
+                info,
+                1.0,
+                0,
+                PAGE_SIZE,
+                "page_first",
+                pin_memory=False,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=LAYER_NUM,
+            )
+            try:
+                self.assertTrue(host.can_use_scale_jit)
+            finally:
+                host.destroy()
+
+            with mock.patch.object(mha_fp4, "TMA_STAGE_BYTES", 1):
+                host_big = MHATokenToKVPoolFP4Host(
+                    info,
+                    1.0,
+                    0,
+                    PAGE_SIZE,
+                    "page_first",
+                    pin_memory=False,
+                    device_capacity_tokens=16,
+                    start_layer=0,
+                    end_layer=LAYER_NUM,
+                )
+                try:
+                    self.assertFalse(host_big.can_use_scale_jit)
+                    self.assertGreater(TMA_STAGE_BYTES, 1)
+                finally:
+                    host_big.destroy()
+
+    def test_fast_file_flattens_segments_and_file_rejects_fp4_host(self):
+        from sglang.srt.mem_cache.hicache_storage import HiCacheFile
+        from sglang.srt.mem_cache.storage.fast_file.fast_file_store import (
+            HiCacheFastFile,
+        )
+
+        info = _make_fp4_buffer_info()
+        host = MHATokenToKVPoolFP4Host(
+            info,
+            1.0,
+            0,
+            PAGE_SIZE,
+            "page_first",
+            pin_memory=False,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=LAYER_NUM,
+        )
+        try:
+            fast = HiCacheFastFile.__new__(HiCacheFastFile)
+            pages = fast._pool_page_buffers(
+                host, torch.arange(PAGE_SIZE, dtype=torch.int64), page_count=1
+            )
+            self.assertEqual(len(pages), 1)
+            self.assertEqual(len(pages[0]), 4)
+
+            file_backend = HiCacheFile.__new__(HiCacheFile)
+            file_backend._unified_chunk_spans = None
+            file_backend._unified_suffixes = None
+            with self.assertRaises(NotImplementedError):
+                file_backend.register_mem_pool_host(host)
+            with self.assertRaises(NotImplementedError):
+                file_backend.register_mem_host_pool_v2(host, "kv")
+        finally:
+            host.destroy()
 
 
 if __name__ == "__main__":

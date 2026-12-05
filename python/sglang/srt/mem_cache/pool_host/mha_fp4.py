@@ -7,6 +7,7 @@ from typing import Sequence
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    TMA_STAGE_BYTES,
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
 )
@@ -148,6 +149,13 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             host_token_capacity=host_token_capacity,
         )
         self._init_scale_buffers(k_scales, v_scales)
+        recipe = buffer_info.scales.recipe if buffer_info.scales is not None else None
+        if recipe:
+            self.storage_format_tag = (
+                f"{self.storage_format_tag}_{recipe}"
+                if self.storage_format_tag
+                else recipe
+            )
 
     def get_size_per_token(self) -> int:
         payload = super().get_size_per_token()
@@ -265,7 +273,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             host_memory_registered=self.pin_memory,
         )
         self.can_use_scale_jit = (_is_cuda or _is_hip) and all(
-            can_use_hicache_jit_kernel(element_size=size)
+            size <= TMA_STAGE_BYTES and can_use_hicache_jit_kernel(element_size=size)
             for size in (self.k_sf_page_bytes, self.v_sf_page_bytes)
         )
         if (
@@ -327,6 +335,15 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             )
         return self._page_ids(host_indices), self._page_ids(device_indices)
 
+    def _device_scale_page_ids(
+        self, host_pages: torch.Tensor, device_pages: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not host_pages.is_cuda:
+            host_pages = host_pages.to(self._transfer_device, non_blocking=True)
+        if not device_pages.is_cuda:
+            device_pages = device_pages.to(self._transfer_device, non_blocking=True)
+        return host_pages, device_pages
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
@@ -367,6 +384,9 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                             page_size=1,
                         )
                 else:
+                    host_pages_dev, device_pages_dev = self._device_scale_page_ids(
+                        host_pages, device_pages
+                    )
                     for src_layers, dst_host, sf_bytes in (
                         (
                             self.k_scale_device_ptrs,
@@ -382,13 +402,16 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                         transfer_kv_all_layer_mla_lf_pf(
                             src_layers=src_layers,
                             dst=dst_host,
-                            src_indices=device_pages,
-                            dst_indices=host_pages,
+                            src_indices=device_pages_dev,
+                            dst_indices=host_pages_dev,
                             item_size=sf_bytes,
                             dst_layout_dim=self.layer_num * sf_bytes,
                             num_layers=self.layer_num,
                         )
             elif self.layout == "layer_first":
+                host_pages_dev, device_pages_dev = self._device_scale_page_ids(
+                    host_pages, device_pages
+                )
                 if self.can_use_scale_jit:
                     for src_ptrs, dst_ptrs, sf_bytes in (
                         (
@@ -404,9 +427,9 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                     ):
                         jit_transfer_hicache_all_layer_mla(
                             ptr_dst=dst_ptrs,
-                            indices_dst=host_pages,
+                            indices_dst=host_pages_dev,
                             ptr_src=src_ptrs,
-                            indices_src=device_pages,
+                            indices_src=device_pages_dev,
                             cache_src_stride_bytes=sf_bytes,
                             cache_dst_stride_bytes=sf_bytes,
                             element_size=sf_bytes,
@@ -427,8 +450,8 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                         transfer_kv_all_layer_mla(
                             src_layers=src_ptrs,
                             dst_layers=dst_ptrs,
-                            src_indices=device_pages,
-                            dst_indices=host_pages,
+                            src_indices=device_pages_dev,
+                            dst_indices=host_pages_dev,
                             item_size=sf_bytes,
                             num_layers=self.layer_num,
                         )
@@ -454,7 +477,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                 ):
                     transfer_kv_all_layer_direct_lf_pf(
                         src_ptrs=src_rows,
-                        dst_ptrs=[dst_host],
+                        dst_ptrs=[dst_host.unsqueeze(-2)],
                         src_indices=device_pages,
                         dst_indices=host_pages,
                         page_size=1,
@@ -507,21 +530,24 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             ),
         )
         if io_backend == "kernel":
+            host_pages_dev, device_pages_dev = self._device_scale_page_ids(
+                host_pages, device_pages
+            )
             for dst_rows, src_host, src_layer, sf_bytes in specs:
                 if self.can_use_scale_jit:
                     jit_transfer_hicache_one_layer_mla(
                         cache_dst=dst_rows,
-                        indices_dst=device_pages,
+                        indices_dst=device_pages_dev,
                         cache_src=src_layer,
-                        indices_src=host_pages,
+                        indices_src=host_pages_dev,
                         element_dim=sf_bytes,
                     )
                 elif self.layout == "page_first":
                     transfer_kv_per_layer_mla_pf_lf(
                         src=src_host,
                         dst=dst_rows,
-                        src_indices=host_pages,
-                        dst_indices=device_pages,
+                        src_indices=host_pages_dev,
+                        dst_indices=device_pages_dev,
                         layer_id=host_layer_id,
                         item_size=sf_bytes,
                         src_layout_dim=self.layer_num * sf_bytes,
@@ -530,8 +556,8 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                     transfer_kv_per_layer_mla(
                         src=src_layer,
                         dst=dst_rows,
-                        src_indices=host_pages,
-                        dst_indices=device_pages,
+                        src_indices=host_pages_dev,
+                        dst_indices=device_pages_dev,
                         item_size=sf_bytes,
                     )
                 else:
@@ -542,7 +568,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             for dst_rows, src_host, src_layer, _ in specs:
                 if self.layout == "page_first_direct":
                     transfer_kv_per_layer_direct_pf_lf(
-                        src_ptrs=[src_host],
+                        src_ptrs=[src_host.unsqueeze(-2)],
                         dst_ptrs=[dst_rows],
                         src_indices=host_pages,
                         dst_indices=device_pages,
