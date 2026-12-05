@@ -537,6 +537,10 @@ def _loading_presharded() -> bool:
     )
 
 
+# FlashInfer's CUTLASS mm_mxfp8 rejects a weight with n or k below this.
+_FLASHINFER_CUTLASS_MXFP8_MIN_DIM = 128
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -862,6 +866,20 @@ class Fp8LinearMethod(LinearMethodBase):
             # Keep parameter object to preserve weight_loader attrs for hot reload.
             layer.weight_scale_inv.requires_grad_(False)
             layer.weight_scale_inv.format_ue8m0 = True
+            if self._mxfp8_below_flashinfer_min(layer):
+                from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                    dequant_mxfp8_2d_to_bf16,
+                )
+
+                # Same weight values the GEMM would read; activations stay unquantized.
+                n, k = layer.weight.shape
+                layer.mxfp8_dequant_weight = dequant_mxfp8_2d_to_bf16(
+                    weight=layer.weight.data,
+                    scale_u8=layer.weight_scale_inv.data.contiguous()
+                    .view(torch.uint8)
+                    .reshape(n, k // 32),
+                )
+                return
             self._process_mxfp8_linear_weight_scale(layer)
             return
         elif (
@@ -1162,6 +1180,12 @@ class Fp8LinearMethod(LinearMethodBase):
             pack_mxfp8_weight_scale_for_deepgemm(scale_u8, n, k),
         )
         return True
+
+    def _mxfp8_below_flashinfer_min(self, layer: Module) -> bool:
+        return (
+            self.mxfp8_dense_backend.is_flashinfer_cutlass()
+            and min(layer.weight.shape) < _FLASHINFER_CUTLASS_MXFP8_MIN_DIM
+        )
 
     def _process_mxfp8_linear_weight_scale(
         self, layer: Module, scale_u8: Optional[torch.Tensor] = None
@@ -1508,6 +1532,17 @@ class Fp8LinearMethod(LinearMethodBase):
 
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
+
+        # Set at load time for a narrow linear only; fused and stacked projections
+        # that prepare their own layer object never carry it.
+        mxfp8_dequant_weight = getattr(layer, "mxfp8_dequant_weight", None)
+        if mxfp8_dequant_weight is not None:
+            if not isinstance(x, torch.Tensor):
+                raise ValueError(
+                    "an MXFP8 linear below FlashInfer's CUTLASS minimum takes an "
+                    "unquantized input"
+                )
+            return F.linear(input=x, weight=mxfp8_dequant_weight.to(x.dtype), bias=bias)
 
         mxfp8_view = self.use_mxfp8 or (
             self.block_fp8_as_mxfp8 and layer.block_fp8_mxfp8_ready
