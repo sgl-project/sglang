@@ -87,8 +87,8 @@ def low_ratio_sources(meta, fb, num_layers=1):
         _low_ratio_compress=lambda layer, x, req, pos, fb: seen.append(
             (x.shape[0], req, pos)
         ),
-        _low_ratio_index_topk=lambda layer, x, q_lora, req, pos, fb: seen.append(
-            (x.shape[0], req, pos)
+        _low_ratio_index_topk=lambda layer, x, q_lora, req, pos, fb, index_q=None: (
+            seen.append((x.shape[0], req, pos))
         ),
     )
     rows = fb.positions.shape[0]
