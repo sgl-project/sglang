@@ -298,9 +298,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         dp_max_num_tokens=8200,
                     )
                     self.assertFalse(mega_moe.should_use_mega_moe(moe, local))
-                    with self.assertRaisesRegex(
-                        AssertionError, "2050 tokens per rank"
-                    ):
+                    with self.assertRaisesRegex(AssertionError, "2050 tokens per rank"):
                         mega_moe.should_use_mega_moe(localized_moe, local)
 
                 # Under attention DP, layer_boundary sparse FFN still slices
