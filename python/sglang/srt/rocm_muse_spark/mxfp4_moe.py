@@ -14,6 +14,7 @@ with input scale before the route-weighted sum, which a combining MoE epilogue c
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 
 import torch
@@ -24,6 +25,8 @@ from sglang.kernels.ops.quantization.mxfp4_quant_rows import mxfp4_quant_rows
 from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import muse_moe_flydsl
 from sglang.srt.utils.device import is_gfx95_supported
+
+logger = logging.getLogger(__name__)
 
 
 def _has_module(name: str) -> bool:
@@ -43,6 +46,13 @@ _HAS_FLYDSL = (
 COMPACT_A4_ENABLED = envs.SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY.get() and _HAS_FLYDSL
 A4W4_ENABLED = envs.SGLANG_ROCM_MUSE_A4W4_MOE.get() and _HAS_FLYDSL
 A4W4_MIN_ROWS = 256
+COMPACT_A4_SPLIT_N = envs.SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N.get() and _HAS_FLYDSL
+if COMPACT_A4_SPLIT_N:
+    from sglang.kernels.ops.moe.mxfp4_compact_a4_moe_split_n import (
+        compact_a4_experts_split_n as compact_a4_verify_experts,
+    )
+else:
+    compact_a4_verify_experts = compact_a4_experts
 
 
 def _is_gfx1250() -> bool:
@@ -82,7 +92,9 @@ __all__ = [
     "A4W4_MIN_ROWS",
     "COMPACT_A4_ENABLED",
     "COMPACT_A4_MAX_ROWS",
+    "compact_a4_verify_experts",
     "prepare_a4w4_weights",
+    "prepare_compact_a4_split_n",
     "quantize_rows",
     "run_a4w4",
     "run_compact_a4",
@@ -118,12 +130,47 @@ def run_compact_a4(
     x, scores, ids, experts, local_start, norm_weight, eps, gain, quantized=None
 ):
     """Compact A4 target-verify experts of this rank, finalized; partial sums before the TP reduction."""
-    y = compact_a4_experts(
+    y = compact_a4_verify_experts(
         x, ids, *_compact_a4_operands(experts), local_start=local_start,
         shuffled=experts.native_dropped, quantized=quantized,
     )  # fmt: skip
     return _finalize_per_slot(
         y, norm_weight, scores, ids, local_start, experts.num_local_experts, eps, gain
+    )
+
+
+def prepare_compact_a4_split_n(moe_layers) -> None:
+    """Compile the split-N compact A4 kernels on this rank before graph capture (SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N).
+
+    Their Triton constexprs are the row count, the rank's first local expert and the shapes, the same for every
+    layer of a rank, so one EP8 layer with preshuffled weights compiles every variant this rank serves."""
+    from sglang.kernels.ops.moe.mxfp4_compact_a4_moe_split_n import (
+        LOCAL_EXPERTS,
+        MAX_FAST_ROWS,
+        MIN_ROWS,
+        warmup,
+    )
+
+    for moe in moe_layers:
+        experts = moe.experts
+        if (
+            experts.native_dropped
+            and experts.num_local_experts == LOCAL_EXPERTS
+            and experts.a4w4_weights is not None
+        ):
+            warmup(
+                *_compact_a4_operands(experts), local_start=int(moe.local_expert_start)
+            )
+            logger.info(
+                "Muse compact A4 split-N experts: %d-%d rows, local_start %d",
+                MIN_ROWS,
+                MAX_FAST_ROWS,
+                int(moe.local_expert_start),
+            )
+            return
+    logger.warning(
+        "SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N needs EP8 layers (32 local experts) with only the a4w4 preshuffled "
+        "weights; none on this rank, so the default compact A4 experts serve every call"
     )
 
 

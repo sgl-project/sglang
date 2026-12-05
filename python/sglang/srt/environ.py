@@ -2669,6 +2669,9 @@ class Envs:
     SGLANG_ROCM_MUSE_JOINT_ROUTER_MAX_ROWS = EnvInt(128)
     SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY = EnvBool(True)
     SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY = EnvBool(True)
+    # EP8 compact A4 verify experts at 16-128 rows (gfx950, 32 local experts, only the a4w4 preshuffled weights kept,
+    # pre-quantized input): narrower N tiles below 56 rows, one gate/up + down launch from 56; bitwise the default.
+    SGLANG_ROCM_MUSE_COMPACT_A4_SPLIT_N = EnvBool(False)
     SGLANG_ROCM_MUSE_A4W4_MOE = EnvBool(True)
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
@@ -2683,6 +2686,10 @@ class Envs:
     # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
     # FlyDSL finalize + aiter two-stage all-reduce).
     SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)
+    # TP8 only, 16-88 rows (between the one-shot form below 16 and the two-stage form from 128, where the unfused
+    # pair runs): a column-split fused finalize + two-shot all-reduce. Bitwise the FlyDSL finalize plus a rank-order
+    # FP32 sum, which is what aiter's two-shot all-reduce computes at these sizes. Needs FINALIZE_AR_PUSH.
+    SGLANG_ROCM_MUSE_FINALIZE_AR_TWOSHOT = EnvBool(False)
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
