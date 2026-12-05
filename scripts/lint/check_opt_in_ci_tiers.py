@@ -14,6 +14,9 @@ that output, finish jobs included, so a skipped run shows no passing finish.
 Only `pr-test-finish`, the required check, runs regardless and fails. The
 slash command handler and pr-states.yml find such runs by the gate's
 `Skip tests` step, so that step's name is checked too.
+
+run-ci-reply.yml writes the result of a re-run label-gated tier into the
+command's reply, so its workflow_run list must name every such workflow.
 """
 
 import glob
@@ -25,6 +28,7 @@ import yaml
 
 TIERS_FILE = "scripts/ci/opt_in_ci_tiers.json"
 PR_GATE = "./.github/workflows/pr-gate.yml"
+REPLY_WORKFLOW = ".github/workflows/run-ci-reply.yml"
 # The required check; it fails when the gate skipped the tests.
 REQUIRED_FINISH = "pr-test-finish"
 # The pr-gate.yml step that runs only when the gate skips the caller's tests.
@@ -73,6 +77,27 @@ def refires_on_labeled(workflow: dict) -> bool:
         if "labeled" in ((triggers.get(event) or {}).get("types") or []):
             return True
     return False
+
+
+def reply_workflow_errors(tiers: dict, workflows: dict) -> list[str]:
+    """Label-gated tier workflows that run-ci-reply.yml does or does not follow."""
+    expected = {
+        workflows[path].get("name")
+        for tier in tiers.values()
+        if tier["label"] is not None
+        for path in tier["workflows"]
+        if path in workflows
+    }
+    triggers = workflows[REPLY_WORKFLOW].get("on", workflows[REPLY_WORKFLOW].get(True))
+    followed = set((triggers.get("workflow_run") or {}).get("workflows") or [])
+    return [
+        f"{REPLY_WORKFLOW}: workflow_run does not list `{name}`, so its "
+        "/run-extra-ci reply never gets the result"
+        for name in sorted(expected - followed)
+    ] + [
+        f"{REPLY_WORKFLOW}: workflow_run lists `{name}`, which is no label-gated tier's workflow"
+        for name in sorted(followed - expected)
+    ]
 
 
 def main() -> int:
@@ -136,6 +161,8 @@ def main() -> int:
             f"{PR_GATE}: no `{GATE_SKIP_STEP}` step, which the slash command "
             "handler and pr-states.yml look for"
         )
+
+    errors += reply_workflow_errors(tiers, workflows)
 
     for path, workflow in workflows.items():
         for job in jobs_ignoring_opt_in(workflow):
