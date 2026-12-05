@@ -259,6 +259,17 @@ def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
         allocator.agree_on_stage_shares(get_parallel().pp_group.cpu_group)
 
 
+def _has_per_token_kv_scales(kv_cache) -> bool:
+    if not isinstance(kv_cache, MHATokenToKVPool):
+        return False
+    from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+
+    # Read the layout the host pool validates; a subclass such as the NPU
+    # ModelSlim pool reports it here, not in _mha_scale_buffers().
+    scales = kv_cache._mha_buffer_info().scales
+    return scales is not None and scales.layout == KVScaleLayout.TOKEN
+
+
 def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     """Resolve the retraction backend onto the config bags and return it.
 
@@ -299,6 +310,9 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
                     and full_tokens_per_layer > 0
                 )
             )
+            # The MHA host pool rejects the TOKEN scale layout (FP4), so those
+            # pools use the cpu_tensor backup.
+            and not _has_per_token_kv_scales(kv_cache)
         )
         schedule = get_schedule()
         priority_preemption = (
