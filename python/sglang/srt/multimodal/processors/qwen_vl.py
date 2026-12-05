@@ -8,7 +8,7 @@ from typing import Any, List, Optional, Union
 
 import torch
 from PIL import Image
-from transformers import BaseImageProcessor
+from transformers import BaseImageProcessor, ProcessorMixin
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
@@ -261,7 +261,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if (
             _is_cuda
             and not self.disable_fast_image_processor
-            and hasattr(_processor, "image_processor")
+            and isinstance(_processor, ProcessorMixin)
         ):
             self._processor = with_exact_gpu_image_preprocess(_processor)
 
