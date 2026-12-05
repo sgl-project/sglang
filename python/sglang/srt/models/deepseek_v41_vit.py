@@ -1,5 +1,6 @@
 """DeepSeek-V4.1 vision tower and aligner."""
 
+import itertools
 from functools import lru_cache
 
 import torch
@@ -9,9 +10,12 @@ from torch import nn
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
+    VisionRope,
     prepare_vision_attention_metadata,
+    vision_rope_from_cos_sin,
 )
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.runtime_context import get_exec
 
 
 def _rms_norm(dim: int) -> RMSNorm:
@@ -19,20 +23,59 @@ def _rms_norm(dim: int) -> RMSNorm:
     return RMSNorm(dim, eps=1e-6, weight_dtype=torch.float32, force_native=True)
 
 
-@lru_cache(8)
-def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
+@lru_cache(4)
+def _axis_cos_sin(size: int, dim: int, theta: float, device: torch.device):
+    """[size, dim] float32: cos then sin of one grid axis's dim // 2 frequencies."""
     inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-    hpos = torch.arange(n_h).unsqueeze(1).expand(n_h, n_w)
-    wpos = torch.arange(n_w).unsqueeze(0).expand(n_h, n_w)
-    freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
-    freqs = freqs.flatten(1)
-    return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
+    freqs = torch.arange(size).unsqueeze(1).float() * inv_freq
+    return torch.cat([freqs.cos(), freqs.sin()], dim=-1).to(device)
 
 
-def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    dtype = x.dtype
-    x1, x2 = x.float().chunk(2, dim=-1)
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
+def get_vision_rope(
+    grids: list[tuple[int, int]], dim: int, theta: float, device: torch.device
+) -> VisionRope:
+    """2D RoPE of the images' patches in raster order: each head's first dim // 2
+    frequencies rotate by the row index, the next dim // 2 by the column index."""
+    # A power of two keeps the cached table count small across image sizes.
+    size = 1 << (max(max(grid) for grid in grids) - 1).bit_length()
+    table = _axis_cos_sin(size, dim, theta, device)
+    hw = torch.cat(
+        [
+            torch.stack(torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij"))
+            .flatten(1)
+            .t()
+            for h, w in grids
+        ]
+    ).to(device, non_blocking=True)
+    # [patches, (h, w), (cos, sin), dim // 2] -> cos and sin, each [patches, (h, w) * dim // 2]
+    cos, sin = table[hw].unflatten(-1, (2, -1)).transpose(1, 2).flatten(2).unbind(1)
+    return vision_rope_from_cos_sin(cos, sin)
+
+
+def max_packed_patches() -> int:
+    deterministic = get_exec().deterministic
+    if (
+        deterministic.enable_deterministic_inference
+        or deterministic.rl_on_policy_target is not None
+    ):
+        # GEMM kernel choice depends on the row count, so packing would make an
+        # image's features depend on the other images in its batch.
+        return 0
+    # Arbitrary: about three and a half of the largest images (9216 patches).
+    return 32768
+
+
+def pack_images(seq_lens: list[int], max_patches: int) -> list[slice]:
+    """Group consecutive images into runs of at most ``max_patches`` patches; an
+    image above the limit runs alone."""
+    packs, start, total = [], 0, 0
+    for i, n in enumerate(seq_lens):
+        if i > start and total + n > max_patches:
+            packs.append(slice(start, i))
+            start, total = i, 0
+        total += n
+    packs.append(slice(start, len(seq_lens)))
+    return packs
 
 
 class PatchEmbed(nn.Module):
@@ -44,12 +87,6 @@ class PatchEmbed(nn.Module):
         return self.proj(x.flatten(1))
 
 
-def apply_vision_rotary(q, k, position_embeddings, x_shape):
-    # The reference pairs the two halves of each head, with FP32 arithmetic.
-    cos, sin = position_embeddings
-    return apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
-
-
 class Attention(VisionAttention):
     def __init__(self, args):
         super().__init__(
@@ -57,26 +94,14 @@ class Attention(VisionAttention):
             num_heads=args.vision_n_heads,
             projection_size=args.vision_dim,
             use_qkv_parallel=True,
+            flatten_batch=True,
             use_data_parallel=True,
-            customized_position_embedding_applier=apply_vision_rotary,
         )
 
     def forward(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        metadata: VisionAttentionMetadata,
+        self, x: torch.Tensor, rope: VisionRope, metadata: VisionAttentionMetadata
     ) -> torch.Tensor:
-        return (
-            super()
-            .forward(
-                x,
-                position_embeddings=(cos, sin),
-                forward_metadata=metadata,
-            )
-            .squeeze(0)
-        )
+        return super().forward(x, rope=rope, forward_metadata=metadata).squeeze(0)
 
 
 class MLP(nn.Module):
@@ -99,18 +124,14 @@ class Block(nn.Module):
         self.mlp = MLP(args)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        metadata: VisionAttentionMetadata,
+        self, x: torch.Tensor, rope: VisionRope, metadata: VisionAttentionMetadata
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, metadata)
+        x = x + self.attn(self.norm1(x), rope, metadata)
         return x + self.mlp(self.norm2(x))
 
 
 class ViT(nn.Module):
-    """DeepSeek ViT: full bidirectional attention over one image with 2D RoPE."""
+    """DeepSeek ViT: full bidirectional attention within each image, with 2D RoPE."""
 
     def __init__(self, args):
         super().__init__()
@@ -120,18 +141,32 @@ class ViT(nn.Module):
         self.blocks = nn.ModuleList([Block(args) for _ in range(args.vision_n_layers)])
         self.norm = _rms_norm(args.vision_dim)
 
-    def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
-        x = self.patch_embed(patches)
-        cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
-        cos, sin = cos.to(x.device), sin.to(x.device)
+    def forward(
+        self, patches: torch.Tensor, grids: list[tuple[int, int]]
+    ) -> torch.Tensor:
+        """Encode the images packed in ``patches``; ``grids`` holds each one's (n_h, n_w)."""
+        return self.forward_prepared(
+            self.patch_embed(patches), self.prepare_inputs(grids, patches.device)
+        )
+
+    def prepare_inputs(
+        self, grids: list[tuple[int, int]], device: torch.device
+    ) -> tuple[VisionRope, VisionAttentionMetadata]:
+        rope = get_vision_rope(grids, self.rope_dim, self.rope_theta, device)
+        seq_lens = [h * w for h, w in grids]
         # Passing the known length avoids device-to-host length discovery per layer.
         metadata = prepare_vision_attention_metadata(
-            torch.tensor([0, x.shape[0]], dtype=torch.int32),
-            x.device,
-            max_seqlen=x.shape[0],
+            torch.tensor([0, *itertools.accumulate(seq_lens)], dtype=torch.int32),
+            device,
+            max_seqlen=max(seq_lens),
         )
+        return rope, metadata
+
+    def forward_prepared(
+        self, x: torch.Tensor, inputs: tuple[VisionRope, VisionAttentionMetadata]
+    ) -> torch.Tensor:
         for block in self.blocks:
-            x = block(x, cos, sin, metadata)
+            x = block(x, *inputs)
         return self.norm(x)
 
 

@@ -211,7 +211,12 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     bcg_tail_kv_store,
     in_replay_tail_graph,
 )
-from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
+from sglang.srt.models.deepseek_v41_vit import (
+    Aligner,
+    ViT,
+    max_packed_patches,
+    pack_images,
+)
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
@@ -5114,26 +5119,36 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
 
-        spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        grids, patches = [], []
         for item in items:
             item.reconstruct(device.index)
-            h, w = int(item.n_vit_h), int(item.n_vit_w)
+            grids.append((int(item.n_vit_h), int(item.n_vit_w)))
             pixels = torch.as_tensor(item.feature, device=device)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            patches = (
+            patches.append(
                 materialize_image_gpu(pixels, plan).to(dtype)
                 if plan is not None
                 else pixels.to(dtype)
             )
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
+        features = []
+        for pack in pack_images([h * w for h, w in grids], max_packed_patches()):
+            x = self.vision(torch.cat(patches[pack]), grids[pack])
+            features += [
+                self.aligner(image, h, w)
+                for image, (h, w) in zip(
+                    x.split([h * w for h, w in grids[pack]]), grids[pack]
+                )
+            ]
+        spans = []
+        r = self.config.vision_downsample_ratio
+        for (h, w), image_features in zip(grids, features):
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
             span = torch.empty(
                 (len(types), self.config.hidden_size), device=device, dtype=dtype
             )
             span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
+            span[types == 1] = image_features.to(dtype)
             span[types == 2] = self.image_newline
             span[types == 3] = self.image_end
             spans.append(span)
