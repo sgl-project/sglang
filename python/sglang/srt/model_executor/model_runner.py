@@ -1650,7 +1650,7 @@ class ModelRunner:
         self.startup_weight_load.start_prefetch()
 
     def finalize_startup_weight_load(self) -> None:
-        """Commit the real weights, then run the post-load barrier.
+        """If startup weights are pending, commit them and run the post-load barrier.
 
         The barrier moves here because ``load_model`` returns with sentinel
         values under overlap, so this is the first point at which "weights are
@@ -1660,7 +1660,8 @@ class ModelRunner:
         a barrier timeout rather than a clean collective abort, which matches
         the existing startup contract for load failures.
         """
-        assert self.startup_weight_load is not None
+        if self.startup_weight_load is None:
+            return
         self.startup_weight_load.finalize()
         dist_barrier_after_load(
             elastic_ep_backend=get_exec().moe.elastic_ep_backend,

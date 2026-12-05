@@ -248,7 +248,7 @@ class ModelStorageManifest:
 
 
 class StartupWeightLoadManager:
-    """Coordinate native CPU staging with capture and post-capture commit."""
+    """Coordinate native CPU staging and deferred checkpoint commit."""
 
     def __init__(
         self,
@@ -541,8 +541,8 @@ class StartupWeightLoadManager:
         self._stop_prefetch()
         self._state = StartupWeightLoadState.READY
         logger.info(
-            "Load weight end. Committed real weights after CUDA graph capture in %.2f s "
-            "(capture overlap window %.2f s, startup overlap total %.2f s)",
+            "Load weight end. Committed real startup weights in %.2f s "
+            "(prefetch lead %.2f s, startup overlap total %.2f s)",
             time.perf_counter() - commit_started_at,
             commit_started_at - self._prefetch_started_at,
             time.perf_counter() - self._created_at,

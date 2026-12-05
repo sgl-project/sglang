@@ -4,7 +4,7 @@ import dataclasses
 import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 from torch import nn
@@ -29,7 +29,7 @@ from sglang.srt.model_executor.model_runner_components.startup_weight_load impor
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -374,6 +374,52 @@ class TestStartupWeightLoadManager(CustomTestCase):
             parallel_state_patch.call_args_list,
             [call(), call(reverse=True)],
         )
+
+    def test_flashinfer_warmup_uses_real_weights(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+        from sglang.srt.model_executor.runner import base_runner
+
+        model = _TiedWeightModel()
+        manager = self._manager(_RecordingLoader(model, []))
+        manager.prepare()
+        manager.start_prefetch()
+        mr = ModelRunner.__new__(ModelRunner)
+        mr.startup_weight_load = manager
+        mr.model = model
+        mr.model_config = _make_model_config()
+        mr.device = "cuda"
+        runner = Mock(model_runner=mr)
+        runner._autotune_buffers.return_value = object(), 1
+        warmed_weights = []
+        runner._flashinfer_autotune.side_effect = lambda **_: warmed_weights.append(
+            model.weight.detach().clone()
+        )
+
+        with (
+            patch.object(base_runner, "attach_flashinfer_managed_autotune_cache"),
+            patch.object(base_runner, "prepare_megakernel"),
+            patch.object(base_runner, "hybrid_gdn_config", return_value=None),
+            patch.object(
+                base_runner, "should_run_flashinfer_autotune", return_value=True
+            ),
+            patch.object(base_runner, "maybe_flashinfer_autotune_extend"),
+            base_runner.envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.override(False),
+            get_parallel().override(tp_rank=0),
+            patch(f"{_STARTUP_MODULE}.monkey_patch_vllm_parallel_state"),
+            patch(f"{_STARTUP_MODULE}.torch.cuda.synchronize"),
+            patch(
+                "sglang.srt.model_executor.model_runner.dist_barrier_after_load"
+            ) as barrier,
+        ):
+            base_runner.BaseRunner._warmup(runner)
+            torch.testing.assert_close(
+                warmed_weights[0], torch.full_like(model.weight, 3)
+            )
+            mr.finalize_startup_weight_load()
+
+        barrier.assert_called_once()
+        self.assertEqual(manager.state, StartupWeightLoadState.READY)
+        self.assertIsNone(mr.startup_weight_load)
 
     def test_finalize_rejects_graph_visible_storage_rebind(self):
         trace = []
