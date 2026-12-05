@@ -152,7 +152,9 @@ async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
         # Setwise scores are nested (one [Ni x num_labels] matrix per item) and
         # this harness sends exactly one item, so the per-candidate row count is
         # len(res.scores[0]), not len(res.scores) (which is always 1 = num items).
-        return time.perf_counter() - t0, len(res.scores[0]) if res.scores else 0
+        elapsed = time.perf_counter() - t0
+        rows = len(res.scores[0]) if res.scores and len(res.scores) == 1 else 0
+        return elapsed, rows
 
     # Warmup (also validates the row count == N).
     for q, it in requests[: args.warmup]:
@@ -171,19 +173,20 @@ async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
     results = await asyncio.gather(*(_guarded(q, it) for q, it in timed))
     wall = time.perf_counter() - wall_start
 
-    latencies_ms = sorted(1000.0 * lat for lat, _ in results)
-    n_req = len(results)
+    latencies_ms = sorted(1000.0 * lat for lat, rows in results if rows == n)
+    completed = len(latencies_ms)
     return {
         "set_size": n,
         "prompt_tokens": prompt_tokens,
-        "requests": n_req,
+        "requests": len(results),
+        "failed_requests": len(results) - completed,
         "concurrency": args.concurrency,
-        "avg_ms": statistics.mean(latencies_ms),
+        "avg_ms": statistics.mean(latencies_ms) if latencies_ms else 0.0,
         "p50_ms": _percentile(latencies_ms, 50),
         "p95_ms": _percentile(latencies_ms, 95),
         "p99_ms": _percentile(latencies_ms, 99),
-        "req_per_s": n_req / wall if wall > 0 else 0.0,
-        "cand_per_s": (n_req * n) / wall if wall > 0 else 0.0,
+        "req_per_s": completed / wall if wall > 0 else 0.0,
+        "cand_per_s": (completed * n) / wall if wall > 0 else 0.0,
     }
 
 
@@ -192,6 +195,7 @@ def _print_table(rows: List[dict]):
         "set_size",
         "prompt_tokens",
         "requests",
+        "failed_requests",
         "avg_ms",
         "p50_ms",
         "p95_ms",
