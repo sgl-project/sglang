@@ -51,6 +51,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
 )
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ring_parallel_world_size,
+)
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     build_shard_plan,
     join_seqs,
@@ -87,6 +90,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
 )
+from sglang.multimodal_gen.runtime.layers.usp import ulysses_exchange_qkv_norm_rope
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -102,6 +109,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
+_is_rocm = current_platform.is_rocm()
 
 _get_qkv_projections = get_qkv_projections
 
@@ -244,6 +252,43 @@ def _defer_gated_residual(
     ):
         return residual, update, gate
     return residual_gate_add(residual, update, gate)
+
+
+def _rocm_lossless() -> bool:
+    # The ROCm Triton Q/K norm + RoPE kernel reorders the RMS reduction, so it
+    # needs the lossless tier.
+    return _is_rocm and not torch.compiler.is_compiling() and request_allows_lossless()
+
+
+def _flux2_rocm_exchange_qkv(
+    attn: USPAttention,
+    segments: list[tuple[torch.Tensor, ...]],
+    norms: tuple[nn.Module, ...],
+    complex_freqs: Optional[torch.Tensor],
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Q/K RMSNorm + RoPE applied inside the Ulysses pack, or None.
+
+    ``segments`` lists ``(q, k, v, q_weight, k_weight)`` per token segment of a
+    batch-1 call; callers check ``_rocm_lossless()`` first and then attend with
+    ``qkv_pre_all_to_all=True``.
+    """
+    if not (
+        complex_freqs is not None
+        and attn.sp_attention_mode == "ulysses"
+        and not attn.skip_sequence_parallel
+        and get_ring_parallel_world_size() == 1
+        and not torch.cuda.is_current_stream_capturing()
+        and not is_in_breakable_cuda_graph()
+        and all(
+            type(norm) is RMSNorm and norm.variance_size_override is None
+            for norm in norms
+        )
+        and len({norm.variance_epsilon for norm in norms}) == 1
+    ):
+        return None
+    return ulysses_exchange_qkv_norm_rope(
+        segments, torch.view_as_real(complex_freqs), norms[0].variance_epsilon
+    )
 
 
 def _can_defer_xpu(
@@ -824,6 +869,7 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
         value = value.unflatten(-1, (self.local_heads, -1))
 
         joint_qkv = None
+        exchanged = None
         sp_txt_pad = 0
         if self.added_kv_proj_dim is not None:
             encoder_query = encoder_query.unflatten(-1, (self.local_heads, -1))
@@ -855,7 +901,39 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                     self.norm_added_q.variance_epsilon,
                 )
 
-            if joint_qkv is None:
+            if (
+                _rocm_lossless()
+                and joint_qkv is None
+                and sp_txt_pad == 0
+                and attn_mask is None
+                and num_replicated_prefix == 0
+                and query.shape[0] == 1
+                and complex_freqs is not None
+            ):
+                exchanged = _flux2_rocm_exchange_qkv(
+                    self.attn,
+                    [
+                        (
+                            encoder_query[0],
+                            encoder_key[0],
+                            encoder_value[0],
+                            self.norm_added_q.weight,
+                            self.norm_added_k.weight,
+                        ),
+                        (
+                            query[0],
+                            key[0],
+                            value[0],
+                            self.norm_q.weight,
+                            self.norm_k.weight,
+                        ),
+                    ],
+                    (self.norm_added_q, self.norm_added_k, self.norm_q, self.norm_k),
+                    complex_freqs[: text_seq_len + query.shape[1]],
+                )
+            if exchanged is not None:
+                pass
+            elif joint_qkv is None:
                 if self.use_fused_qkv_epilogue:
                     query, key, value = [
                         tensor.contiguous() for tensor in (query, key, value)
@@ -926,14 +1004,32 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
-        hidden_states = self.attn(
-            query,
-            key,
-            value,
-            attn_mask=attn_mask,
-            attn_mask_meta=attn_mask_meta,
-            num_replicated_prefix=num_replicated_prefix,
-        )
+        # On ROCm, pass a caller-owned output buffer to opt in to the Triton
+        # head merge, which writes only into a given buffer; without one, the
+        # merge stays on the default path. The joint output is split into
+        # text and image afterwards, so any [B, S_local, H, D] buffer serves.
+        attn_output = None
+        if _is_rocm:
+            attn_output = query.new_empty(
+                (*query.shape[:2], self.local_heads, self.head_dim)
+            )
+        if exchanged is not None:
+            hidden_states = self.attn(
+                *exchanged,
+                attn_mask_meta=attn_mask_meta,
+                qkv_pre_all_to_all=True,
+                output=attn_output,
+            )
+        else:
+            hidden_states = self.attn(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+                output=attn_output,
+            )
 
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
@@ -1113,51 +1209,76 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         if complex_freqs is not None:
             complex_freqs = complex_freqs[: query.shape[1]]
 
-        # Packed QKV/MLP projection views can be normalized and rotated
-        # without materializing contiguous Q/K inputs on the supported path.
-        query, key = _flux2_single_qk_rope(
-            query,
-            key,
-            self.norm_q,
-            self.norm_k,
-            self.head_dim,
-            cos_sin_cache,
-            complex_freqs,
-        )
         # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
-        # writes its columns directly, and the attention kernel writes the
-        # remaining columns itself where it can; the GEMM input is byte-identical.
+        # writes its columns directly, and attention writes the remaining columns
+        # itself where it can (exchange or kernel); the GEMM input is byte-identical.
         packed_input = not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
         attn_dim = self.local_inner_dim
-        gemm_input = None
+        gemm_input = attn_output = None
         if packed_input:
             gemm_input = query.new_empty(
                 (*query.shape[:-2], attn_dim + mlp_hidden_states.shape[-1] // 2)
             )
             self.mlp_act_fn(mlp_hidden_states, out=gemm_input[..., attn_dim:])
-
-        attn_out = None
-        if packed_input and attn_mask is None and attn_mask_meta is None:
-            attn_out = gemm_input[..., :attn_dim].unflatten(
+            attn_output = gemm_input[..., :attn_dim].unflatten(
                 -1, (self.local_heads, self.head_dim)
             )
-            if not self.attn.forward_into(query, key, value, attn_out):
-                attn_out = None
-        if attn_out is None:
+
+        exchanged = None
+        if (
+            _rocm_lossless()
+            and attn_mask is None
+            and num_replicated_prefix == 0
+            and query.shape[0] == 1
+        ):
+            exchanged = _flux2_rocm_exchange_qkv(
+                self.attn,
+                [(query[0], key[0], value[0], self.norm_q.weight, self.norm_k.weight)],
+                (self.norm_q, self.norm_k),
+                complex_freqs,
+            )
+        if exchanged is not None:
             hidden_states = self.attn(
+                *exchanged,
+                attn_mask_meta=attn_mask_meta,
+                qkv_pre_all_to_all=True,
+                output=attn_output,
+            )
+        else:
+            # Packed QKV/MLP projection views can be normalized and rotated
+            # without materializing contiguous Q/K inputs on the supported path.
+            query, key = _flux2_single_qk_rope(
                 query,
                 key,
-                value,
-                attn_mask=attn_mask,
-                attn_mask_meta=attn_mask_meta,
-                num_replicated_prefix=num_replicated_prefix,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                complex_freqs,
             )
-            hidden_states = hidden_states.flatten(2, 3)
-            hidden_states = hidden_states.to(query.dtype)
-            if packed_input:
-                gemm_input[..., :attn_dim].copy_(hidden_states)
+            if (
+                attn_output is not None
+                and attn_mask is None
+                and attn_mask_meta is None
+                and self.attn.forward_into(query, key, value, attn_output)
+            ):
+                hidden_states = attn_output
+            else:
+                hidden_states = self.attn(
+                    query,
+                    key,
+                    value,
+                    attn_mask=attn_mask,
+                    attn_mask_meta=attn_mask_meta,
+                    num_replicated_prefix=num_replicated_prefix,
+                    output=attn_output,
+                )
+        hidden_states = hidden_states.flatten(2, 3)
+        hidden_states = hidden_states.to(query.dtype)
 
         if packed_input:
+            if hidden_states.data_ptr() != gemm_input.data_ptr():
+                gemm_input[..., :attn_dim].copy_(hidden_states)
             hidden_states, _ = self.to_out(gemm_input)
             return hidden_states
 
