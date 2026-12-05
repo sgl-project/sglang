@@ -453,6 +453,8 @@ class Envs:
     # CI and test execution
     # ===================================================================
     SGLANG_IS_IN_CI = EnvBool(False)
+    # Opt-in read-only Hub consumers must fail instead of repairing/downloading.
+    SGLANG_HF_CACHE_READ_ONLY = EnvBool(False)
     SGLANG_IS_IN_CI_AMD = EnvBool(False)
     SGLANG_TEST_MAX_RETRY = EnvInt(None)
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)

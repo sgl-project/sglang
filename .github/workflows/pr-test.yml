@@ -484,6 +484,36 @@ jobs:
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
     secrets: inherit
 
+  # Additive rootless execution of the existing logical suite. Unset/false
+  # leaves existing runners unchanged. This switch is repository-wide, and
+  # enabling it adds this lane to the required finish check. Coordinate rollout
+  # before enabling; per-run max-parallel is not a global pool capacity limit.
+  base-c-test-nvidia-gb300:
+    name: NVIDIA base-c-test-4-gpu-gb300
+    needs: [check-changes, call-gate, wait-for-base-a, wait-for-base-b, sgl-kernel-build-wheels, rust-ext-build-aarch64, sgl-router-build-aarch64]
+    if: >-
+      ${{ vars.ENABLE_NVIDIA_GB300_CI == 'true' &&
+          github.repository == 'sgl-project/sglang' &&
+          (github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch') &&
+          !failure() && !cancelled() &&
+          needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled' &&
+          needs.check-changes.result == 'success' && needs.call-gate.outputs.opted-in != 'false' &&
+          (needs.check-changes.outputs.main_package == 'true' || needs.check-changes.outputs.sgl_kernel == 'true') }}
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: base-c-test-4-gpu-gb300
+      runner_config: 4-gpu-gb300
+      nvidia_gb300: true
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      rust_ext_artifact: ${{ needs.rust-ext-build-aarch64.outputs.artifact_name }}
+      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+      run_timeout_minutes: '150'
+      timeout_per_file: '7200'
+      job_timeout_minutes: '240'
+    # No secret inheritance: read-only shared weights, released kernel wheels.
+
   # List every build and test job: `skipped` passes here, so an omission turns that
   # job's failure into a green run with no tests.
   pr-test-finish:
@@ -514,6 +544,7 @@ jobs:
         base-b-test,
         base-c-test,
         base-c-test-aarch64,
+        base-c-test-nvidia-gb300,
       ]
     if: always()
     runs-on: ubuntu-latest

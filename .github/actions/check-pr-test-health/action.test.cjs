@@ -1,22 +1,31 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { test } = require('node:test');
+const { mock, test } = require('node:test');
+const { checkPrTestHealth } = require('../../scripts/check-pr-test-health.cjs');
 
 const yaml = fs.readFileSync(path.join(__dirname, 'action.yml'), 'utf8');
-const script = yaml.split('        script: |\n')[1]
-  .split('\n').map(line => line.replace(/^          /, '')).join('\n');
 // `require` and GITHUB_WORKSPACE mirror what actions/github-script injects.
 const WORKSPACE = path.join(__dirname, '..', '..', '..');
-const run = new (Object.getPrototypeOf(async function () {}).constructor)(
-  'github', 'context', 'core', 'process', 'require', script,
-);
+const stageYaml = fs.readFileSync(path.join(WORKSPACE, '.github/workflows/_pr-test-stage.yml'), 'utf8');
+const nvidiaStep = stageYaml.split('      - name: Check PR test health (NVIDIA)\n')[1]
+  .split(/\n      - /, 1)[0];
+
+function githubScript(source, indent) {
+  const script = source.split(`${indent}script: |\n`)[1]
+    .split('\n').map(line => line.slice(indent.length + 2)).join('\n');
+  const execute = new (Object.getPrototypeOf(async function () {}).constructor)(
+    'github', 'context', 'core', 'process', 'require', script,
+  );
+  return ({ github, context, core }) => execute(github, context, core, process, require);
+}
 
 async function check({
   snapshot = [], live = [], lint = 'success', event = 'pull_request',
   failedJobNames = ['model-test'], jobs, independentTestJobPrefix = '',
   lintErrors = [], jobErrors = [], quotaWait = () => assert.fail('unexpected quota wait'),
   maxQuotaWaitMinutes = '2', pageSizes = [], warnings = [],
+  skipPrTestHealthCheck = '', run = checkPrTestHealth,
 } = {}) {
   const failures = [];
   let labelReads = 0;
@@ -52,16 +61,60 @@ async function check({
       }));
     },
   };
-  await run(github, {
+  const context = {
     eventName: event, repo: { owner: 'owner', repo: 'repo' }, sha: 'head', runId: 1,
     payload: event === 'pull_request'
       ? { pull_request: { number: 42, head: { sha: 'head' }, labels: labels(snapshot) } }
       : {},
-  }, { info: () => {}, warning: message => warnings.push(message),
-       setFailed: message => failures.push(message) },
-     { env: { GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix,
-       MAX_QUOTA_WAIT_MINUTES: maxQuotaWaitMinutes } }, name => name === 'node:timers/promises' ? { setTimeout: quotaWait } : require(name));
+  };
+  const core = { info: () => {}, warning: message => warnings.push(message),
+    setFailed: message => failures.push(message) };
+  const env = {
+    GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix,
+    MAX_QUOTA_WAIT_MINUTES: maxQuotaWaitMinutes, SKIP_PR_TEST_HEALTH_CHECK: skipPrTestHealthCheck,
+  };
+  const previousEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  const timer = mock.method(require('node:timers/promises'), 'setTimeout', quotaWait);
+  Object.assign(process.env, env);
+  try {
+    await run({ github, context, core });
+  } finally {
+    timer.mock.restore();
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
   return { failures, labelReads, jobReads };
+}
+
+for (const [name, run] of [
+  ['shared module', checkPrTestHealth],
+  ['composite action', githubScript(yaml, '        ')],
+  ['NVIDIA workflow step', githubScript(nvidiaStep, '          ')],
+]) {
+  const failedJobNames = ['base-c-test-2-gpu-gb300 / test (0)'];
+
+  test(`${name}: a completed earlier shard stops the next normal shard`, async () => {
+    const result = await check({ run, failedJobNames });
+    assert.deepEqual(result.failures,
+      ['Fail-fast: skipping — root cause job(s): base-c-test-2-gpu-gb300 / test (0)']);
+  });
+
+  test(`${name}: run_all_tests bypasses the health check through the environment`, async () => {
+    assert.deepEqual(await check({ run, failedJobNames,
+      skipPrTestHealthCheck: 'true', lint: 'failure',
+    }), { failures: [], labelReads: 0, jobReads: 0 });
+  });
+
+  test(`${name}: bypass labels collect sibling failures while still enforcing lint`, async () => {
+    for (const label of ['bypass-fail-fast', 'highest-priority']) {
+      assert.deepEqual(await check({ run, failedJobNames, live: [label] }),
+        { failures: [], labelReads: 1, jobReads: 0 });
+      assert.deepEqual(await check({ run, failedJobNames, live: [label], lint: 'failure' }),
+        { failures: ['Fail-fast: lint check failed'], labelReads: 0, jobReads: 0 });
+    }
+  });
 }
 
 test('a label added after the event bypasses sibling failures on rerun', async () => {

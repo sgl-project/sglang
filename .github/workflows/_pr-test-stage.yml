@@ -70,6 +70,11 @@ on:
         type: string
         default: ''
 
+      nvidia_gb300:
+        description: 'Use the rootless NVIDIA execution profile; other callers retain host execution.'
+        type: boolean
+        default: false
+
       scheduled:
         description: 'The caller is a nightly or weekly workflow, not a per-commit one. Switches on per-file timeouts derived from est_time, the full jit_kernel grids, metrics upload, and serial shards unless dispatched with full_parallel.'
         type: boolean
@@ -104,8 +109,65 @@ env:
   USE_VENV: false
 
 jobs:
+  nvidia-checks:
+    if: inputs.nvidia_gb300
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      runs_on: ${{ steps.nvidia.outputs.runs_on }}
+      container: ${{ steps.nvidia.outputs.container }}
+      max_parallel: ${{ steps.nvidia.outputs.max_parallel }}
+      rdma_devices: ${{ steps.rc.outputs.rdma_devices }}
+    steps:
+      - name: Confirm the approved PR head is still current
+        uses: actions/github-script@v8
+        with:
+          script: |
+            if (context.repo.owner !== 'sgl-project' || context.repo.repo !== 'sglang') {
+              throw new Error('NVIDIA execution is restricted to upstream SGLang');
+            }
+            if (context.eventName === 'workflow_dispatch') return;
+            const payload = context.payload.pull_request;
+            if (!payload || context.eventName !== 'pull_request_target') {
+              throw new Error('Use native PR admission or maintainer branch dispatch');
+            }
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: payload.number});
+            if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' || pr.base.repo.full_name !== 'sgl-project/sglang' || pr.head.sha !== payload.head.sha || !pr.labels.some(label => label.name === 'run-ci')) {
+              throw new Error('PR head or admission state changed; approve and run the current head');
+            }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ fromJson(inputs.caller_inputs).git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+      - uses: ./.github/actions/check-pr-test-health
+      - uses: ./.github/actions/check-maintenance
+      - name: Resolve logical runner configuration on CPU
+        id: rc
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --disable-pip-version-check pyyaml
+          python3 scripts/ci/runner_configs.py 4-gpu-gb300 base-c >> "$GITHUB_OUTPUT"
+      - name: Validate the NVIDIA execution profile
+        id: nvidia
+        env:
+          EXPECTED_HEAD: ${{ (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          LOGICAL_RUNNER: ${{ inputs.runner_config }}
+          SUITE_NAME: ${{ inputs.self_name }}
+          SCHEDULED: ${{ inputs.scheduled }}
+          CALLER_INPUTS: ${{ inputs.caller_inputs }}
+          CHECK_CHANGES: ${{ inputs.check_changes }}
+          PARTITIONS: ${{ inputs.partitions }}
+          RUST_ARTIFACT: ${{ inputs.rust_ext_artifact }}
+          ROUTER_ARTIFACT: ${{ inputs.sgl_router_artifact }}
+          SKIP_PREBUILT_RUST_EXT: ${{ inputs.skip_prebuilt_rust_ext }}
+          EXTRA_PYTEST_PATH: ${{ inputs.extra_pytest_path }}
+          WARMUP_DEEP_GEMM_MODELS: ${{ inputs.warmup_deep_gemm_models }}
+          WARMUP_SERVER_MODELS: ${{ inputs.warmup_server_models }}
+        run: python3 scripts/ci/nvidia_gb300_profile.py >> "$GITHUB_OUTPUT"
+
   run:
-    name: ${{ inputs.self_name }} (${{ matrix.partition }})
+    needs: nvidia-checks
+    name: ${{ inputs.nvidia_gb300 && 'NVIDIA ' || '' }}${{ inputs.self_name }} (${{ matrix.partition }})
     # Runs on schedule / parallel-dispatch / non-failed PR with main_package or sgl_kernel changes.
     # `runner_filter` is matched here rather than in each caller's job `if`: a
     # caller that declares its runners as a matrix cannot, since job-level `if`
@@ -113,6 +175,8 @@ jobs:
     # the input read back null and match every runner_config.
     if: |
       always() &&
+      ((!inputs.nvidia_gb300 && needs.nvidia-checks.result == 'skipped') ||
+       (inputs.nvidia_gb300 && needs.nvidia-checks.result == 'success')) &&
       (fromJson(inputs.caller_inputs).runner_filter == null ||
        fromJson(inputs.caller_inputs).runner_filter == '' ||
        fromJson(inputs.caller_inputs).runner_filter == 'all' ||
@@ -122,7 +186,8 @@ jobs:
     # runs-on resolved from runs_on_map; check-changes already substituted
     # $b200_runner (see runner_configs.py --map). rdma_devices is exported
     # below in a setup step via $GITHUB_ENV.
-    runs-on: ${{ fromJson(fromJson(inputs.check_changes).runs_on_map)[inputs.runner_config] }}
+    runs-on: ${{ inputs.nvidia_gb300 && needs.nvidia-checks.outputs.runs_on || fromJson(fromJson(inputs.check_changes).runs_on_map)[inputs.runner_config] }}
+    container: ${{ inputs.nvidia_gb300 && fromJson(needs.nvidia-checks.outputs.container || '{}') || '' }}
     timeout-minutes: ${{ fromJson(inputs.job_timeout_minutes) }}
     # Only these stages get a secret, so they build the Rust extensions and sgl-router
     # from source: a pull_request_target run can write the default branch's cache.
@@ -131,7 +196,7 @@ jobs:
       PRECISION_STORE_STAGE: ${{ github.event_name != 'pull_request_target' && inputs.scheduled && inputs.runner_config == '8-gpu-h200' }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.scheduled && !fromJson(inputs.caller_inputs).full_parallel) && 1 || fromJson(inputs.partitions)[inputs.self_name].max_parallel }}
+      max-parallel: ${{ inputs.nvidia_gb300 && fromJson(needs.nvidia-checks.outputs.max_parallel || '1') || (inputs.scheduled && !fromJson(inputs.caller_inputs).full_parallel) && 1 || fromJson(inputs.partitions)[inputs.self_name].max_parallel }}
       matrix:
         partition: ${{ fromJson(inputs.partitions)[inputs.self_name].arr }}
     steps:
@@ -146,6 +211,7 @@ jobs:
       # HF_TOKEN reaches only the prefetch action, run from this checkout of the
       # workflow's own commit before any step runs PR code: the tests hold no token.
       - name: Check out the prefetch scripts
+        if: ${{ !inputs.nvidia_gb300 }}
         id: prefetch_scripts
         continue-on-error: true
         uses: actions/checkout@v4
@@ -161,7 +227,7 @@ jobs:
             scripts/ci/utils/prefetch_requirements.txt
 
       - name: Prefetch Hugging Face models
-        if: steps.prefetch_scripts.outcome == 'success'
+        if: ${{ !inputs.nvidia_gb300 && steps.prefetch_scripts.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 30
         uses: ./.ci-prefetch/.github/actions/prefetch-hf-models
@@ -170,6 +236,7 @@ jobs:
           repo-ids: ${{ join(fromJson(fromJson(inputs.check_changes).prefetch_repos || '{}')[inputs.self_name][matrix.partition], ' ') }}
 
       - name: Resolve runner_config
+        if: ${{ !inputs.nvidia_gb300 }}
         id: rc
         env:
           SUITE: ${{ inputs.self_name }}
@@ -186,11 +253,28 @@ jobs:
           python3 scripts/ci/runner_configs.py "$RUNNER_CONFIG" "$stage" >> "$GITHUB_OUTPUT"
 
       - name: Export rdma_devices to job env
-        run: echo "SGLANG_CI_RDMA_ALL_DEVICES=${{ steps.rc.outputs.rdma_devices || '' }}" >> "$GITHUB_ENV"
+        run: echo "SGLANG_CI_RDMA_ALL_DEVICES=${{ steps.rc.outputs.rdma_devices || needs.nvidia-checks.outputs.rdma_devices || '' }}" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/check-pr-test-health
+        if: ${{ !inputs.nvidia_gb300 }}
+
+      # The job-pod workspace cannot resolve repo-local composite actions.
+      # Call the same health logic directly before each shard installs or runs.
+      - name: Check PR test health (NVIDIA)
+        if: inputs.nvidia_gb300
+        uses: actions/github-script@v8
+        env:
+          SKIP_PR_TEST_HEALTH_CHECK: ${{ env.SKIP_PR_TEST_HEALTH_CHECK }}
+          INDEPENDENT_TEST_JOB_PREFIX: ''
+          MAX_QUOTA_WAIT_MINUTES: '2'
+        with:
+          retries: 3
+          script: |
+            const { checkPrTestHealth } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/check-pr-test-health.cjs`);
+            await checkPrTestHealth({ github, context, core });
 
       - uses: ./.github/actions/check-maintenance
+        if: ${{ !inputs.nvidia_gb300 }}
 
       - name: Download artifacts (v4)
         if: ${{ fromJson(inputs.check_changes).sgl_kernel == 'true' && steps.rc.outputs.artifact_version == 'v4' }}
@@ -209,19 +293,69 @@ jobs:
           pattern: wheel-python3.11-cuda*
 
       - uses: ./.github/actions/download-rust-ext
-        if: ${{ !inputs.skip_prebuilt_rust_ext }}
+        if: ${{ !inputs.nvidia_gb300 && !inputs.skip_prebuilt_rust_ext }}
         with:
           artifact_name: ${{ inputs.rust_ext_artifact }}
           from_source: ${{ env.MUSE_SPARK_STAGE == 'true' || env.PRECISION_STORE_STAGE == 'true' }}
 
       # The PD fixture needs two GPUs, so 1-gpu pools never launch the router.
       - uses: ./.github/actions/download-sgl-router
-        if: ${{ !startsWith(inputs.runner_config, '1-gpu') }}
+        if: ${{ !inputs.nvidia_gb300 && !startsWith(inputs.runner_config, '1-gpu') }}
         with:
           artifact_name: ${{ inputs.sgl_router_artifact }}
           from_source: ${{ env.MUSE_SPARK_STAGE == 'true' || env.PRECISION_STORE_STAGE == 'true' }}
 
+      - name: Download native ARM64 Rust extensions
+        id: nvidia-rust
+        if: inputs.nvidia_gb300
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.rust_ext_artifact }}
+          path: python/sglang/srt/
+
+      - name: Download native ARM64 sgl-router
+        id: nvidia-router
+        if: inputs.nvidia_gb300
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.sgl_router_artifact }}
+          path: sgl-router-bin
+
+      - name: Validate native ARM64 artifact delivery
+        if: inputs.nvidia_gb300
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$GITHUB_WORKSPACE/sgl-router-bin/sgl-router"
+          test -f "$binary" && test ! -L "$binary"
+          chmod u+x "$binary"
+          "$binary" --help >/dev/null
+          sha256sum "$binary"
+          {
+            echo "SGLANG_TEST_PD_ROUTER_BINARY=$binary"
+            echo "SGLANG_BUILD_RUST_EXTS=none"
+            echo "SGLANG_RUST_BUILD_MODE=never"
+          } >> "$GITHUB_ENV"
+
+      - name: Install rootless NVIDIA dependencies
+        id: nvidia-install
+        if: inputs.nvidia_gb300
+        timeout-minutes: 60
+        shell: bash
+        env:
+          CUSTOM_BUILD_SGL_KERNEL: 'false'
+          SGLANG_CI_CONTAINER_IMAGE: ${{ fromJson(needs.nvidia-checks.outputs.container).image }}
+          SGLANG_CI_RUST_ARTIFACT: ${{ inputs.rust_ext_artifact }}
+          SGLANG_CI_RUST_ARTIFACT_OUTCOME: ${{ steps.nvidia-rust.outcome }}
+          SGLANG_CI_ROUTER_ARTIFACT: ${{ inputs.sgl_router_artifact }}
+          SGLANG_CI_ROUTER_ARTIFACT_OUTCOME: ${{ steps.nvidia-router.outcome }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/cuda/ci_install_dependency_rootless.sh 2>&1 | tee test/nvidia-gb300-native-install.log
+
       - name: Install dependencies
+        if: ${{ !inputs.nvidia_gb300 }}
         timeout-minutes: ${{ fromJson(steps.rc.outputs.install_timeout) }}
         run: |
           CUSTOM_BUILD_SGL_KERNEL=${{ fromJson(inputs.check_changes).sgl_kernel }} bash ${{ steps.rc.outputs.install }}
@@ -269,11 +403,21 @@ jobs:
             echo "SGLANG_PRECISION_HF_TOKEN=${BASELINE_HF_TOKEN}"
           } >> "$GITHUB_ENV"
 
+      - name: Verify NVIDIA native suite environment
+        if: inputs.nvidia_gb300
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$SGLANG_CI_VENV_PATH/bin/activate"
+          python3 scripts/ci/cuda/rootless_runtime_contract.py before-suite \
+            | tee test/nvidia-gb300-native-before-suite.json
+
       - name: Run test
+        shell: bash
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:
           CONTINUE_ON_ERROR_FLAG: ${{ fromJson(inputs.check_changes).continue_on_error == 'true' && '--continue-on-error' || '' }}
-          RUNNER_LABELS: ${{ fromJson(fromJson(inputs.check_changes).runs_on_map)[inputs.runner_config] }}
+          RUNNER_LABELS: ${{ inputs.nvidia_gb300 && needs.nvidia-checks.outputs.runs_on || fromJson(fromJson(inputs.check_changes).runs_on_map)[inputs.runner_config] }}
           GPU_CONFIG: ${{ inputs.runner_config }}
           HF_MUSE_SPARK_TOKEN: ${{ env.MUSE_SPARK_STAGE == 'true' && secrets.HF_MUSE_SPARK_TOKEN || '' }}
           # Read only by test_runai_model_loader.py (nightly 1-gpu); inert elsewhere.
@@ -281,6 +425,12 @@ jobs:
           # value would reach the runai streamer as a malformed limit.
           RUNAI_STREAMER_MEMORY_LIMIT: 0
         run: |
+          if [ "${{ inputs.nvidia_gb300 }}" = "true" ]; then
+            set -euo pipefail
+            source "$SGLANG_CI_ROOTLESS_WORK_ROOT/env.sh"
+            source "$SGLANG_CI_VENV_PATH/bin/activate"
+            exec > >(tee test/nvidia-gb300-native-suite.log) 2>&1
+          fi
           cd test
           python3 run_suite.py --hw cuda --suite ${{ inputs.self_name }} \
             --auto-partition-id ${{ matrix.partition }} \
@@ -317,10 +467,44 @@ jobs:
 
       # cuda-coredump-tracker.yml signals from these artifacts, keeping the bot token out of the test job.
       - uses: ./.github/actions/upload-cuda-coredumps
-        if: failure()
+        if: ${{ failure() && !inputs.nvidia_gb300 }}
         with:
           artifact-suffix: ${{ matrix.partition }}
 
+      - name: Observe NVIDIA model cache after the native suite
+        if: ${{ always() && inputs.nvidia_gb300 && steps.nvidia-install.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$SGLANG_CI_ROOTLESS_WORK_ROOT/env.sh"
+          source "$SGLANG_CI_VENV_PATH/bin/activate"
+          python3 scripts/ci/cuda/rootless_runtime_contract.py cache-provenance \
+            --output test/nvidia-gb300-native-cache.json
+
+      - name: Upload NVIDIA CI evidence
+        if: ${{ always() && inputs.nvidia_gb300 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvidia-gb300-ci-${{ matrix.partition }}
+          path: |
+            test/nvidia-gb300*.json
+            test/nvidia-gb300*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload NVIDIA CUDA coredumps
+        if: ${{ failure() && inputs.nvidia_gb300 && env.SGLANG_CUDA_COREDUMP_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-coredumps-nvidia-${{ inputs.self_name }}-${{ matrix.partition }}
+          path: ${{ env.SGLANG_CUDA_COREDUMP_DIR }}/${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Cleanup NVIDIA private state
+        if: ${{ always() && inputs.nvidia_gb300 }}
+        run: bash scripts/ci/cuda/ci_cleanup_rootless.sh
+
       - name: Cleanup venv
-        if: always()
+        if: ${{ always() && !inputs.nvidia_gb300 }}
         run: bash scripts/ci/cuda/ci_cleanup_venv.sh
