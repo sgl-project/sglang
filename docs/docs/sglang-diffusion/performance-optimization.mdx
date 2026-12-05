@@ -307,6 +307,11 @@ These techniques can change the denoising path, numerical representation, or gen
       <td style={{padding: "9px 12px"}}>Uses lower-precision transformer weights or activations.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/quantization">Quantization</a></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500}}>Per-step precision</td>
+      <td style={{padding: "9px 12px"}}>A <code>quality="high"</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
+      <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/attention_backends#per-step-precision">Per-step precision</a></td>
+    </tr>
   </tbody>
 </table>
 

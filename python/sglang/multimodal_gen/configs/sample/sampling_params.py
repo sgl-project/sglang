@@ -124,6 +124,97 @@ def resolve_skip_softmax_params(
     return SkipSoftmaxParams(float(threshold), start_step)
 
 
+@dataclass(frozen=True)
+class StepPrecision:
+    """A request's per-step precision: which steps run high, and what switches.
+
+    On the high-precision steps attention runs ``high_precision_attention``
+    (the request's backend when None) and, with ``high_precision_linear``, FP8
+    linears dequantize their weights for a 16-bit GEMM; the other steps run
+    ``low_precision_attention`` (the request's backend when None).
+    """
+
+    first: int
+    last: int
+    steps: frozenset[int]
+    low_precision_attention: str | None
+    high_precision_attention: str | None
+    high_precision_linear: bool
+
+    def is_high_precision(self, step: int, num_steps: int) -> bool:
+        return step < self.first or step >= num_steps - self.last or step in self.steps
+
+
+def _parse_step_set(spec: Any) -> frozenset[int]:
+    """[0, 1, 48] or "0-1,48" -> frozenset({0, 1, 48})."""
+    if isinstance(spec, str):
+        steps = set()
+        for part in filter(None, (p.strip() for p in spec.split(","))):
+            low, _, high = part.partition("-")
+            steps.update(range(int(low), int(high or low) + 1))
+        return frozenset(steps)
+    if isinstance(spec, (list, tuple)) and all(
+        isinstance(s, int) and not isinstance(s, bool) for s in spec
+    ):
+        return frozenset(spec)
+    raise ValueError(
+        "step_precision.high_precision_steps must be {'first': n, 'last': m}, a "
+        f"list of step indices or a range string like '0-1,48-49'; got {spec!r}"
+    )
+
+
+def resolve_step_precision(params: dict[str, Any] | None) -> StepPrecision | None:
+    if params is None:
+        return None
+    if not isinstance(params, dict):
+        raise ValueError(f"step_precision must be a dict, got {params!r}")
+    valid_keys = {
+        "high_precision_steps",
+        "low_precision_attention",
+        "high_precision_attention",
+        "high_precision_linear",
+    }
+    unknown = sorted(set(params) - valid_keys)
+    if unknown:
+        raise ValueError(
+            f"Unknown step_precision keys: {unknown}. Valid keys: {sorted(valid_keys)}."
+        )
+    spec = params.get("high_precision_steps")
+    first = last = 0
+    steps = frozenset()
+    if isinstance(spec, dict):
+        if not spec or set(spec) - {"first", "last"}:
+            raise ValueError(
+                "step_precision.high_precision_steps takes 'first' and/or 'last'"
+            )
+        first, last = spec.get("first", 0), spec.get("last", 0)
+    else:
+        steps = _parse_step_set(spec)
+    if any(
+        isinstance(n, bool) or not isinstance(n, int) or n < 0
+        for n in (first, last, *steps)
+    ):
+        raise ValueError(
+            "step_precision.high_precision_steps holds non-negative step counts "
+            f"and indices, got {spec!r}"
+        )
+    attention = {}
+    for key in ("low_precision_attention", "high_precision_attention"):
+        name = params.get(key)
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"step_precision.{key} must be a backend name")
+        attention[key] = name
+    linear = params.get("high_precision_linear", False)
+    if not isinstance(linear, bool):
+        raise ValueError("step_precision.high_precision_linear must be a bool")
+    if not linear and not any(attention.values()):
+        raise ValueError(
+            "step_precision switches nothing: set low_precision_attention, "
+            "high_precision_attention or high_precision_linear"
+        )
+    return StepPrecision(first, last, steps, high_precision_linear=linear, **attention)
+
+
 def normalize_quality(quality: str) -> str:
     """Return the canonical quality level for ``quality``, resolving aliases."""
     level = QUALITY_ALIASES.get(quality, quality)
@@ -418,14 +509,20 @@ class SamplingParams:
     cache_dit_params: dict[str, Any] | None = None
 
     # Per-request DiT attention backend ("fa", "torch_sdpa", "sage_attn",
-    # "sage_attn_3"; sage is lossy). Incompatible server settings reject the
-    # request; see DenoisingStage._maybe_override_attention_backend.
+    # "sage_attn_3", "fp8_fa_sm120"; the last three are lossy). Incompatible
+    # server settings reject the request; see
+    # DenoisingStage._maybe_override_attention_backend.
     attention_backend_override: str | None = None
 
     # Request-scoped BLASST/Skip-Softmax sparse attention. This is an explicit
     # lossy opt-in; compatible self-attention layers are dispatched through
     # FlashInfer while cross-attention remains on its normal backend.
     skip_softmax_params: dict[str, Any] | None = None
+
+    # Per-step precision for quality="high" (StepPrecision): e.g. the first and
+    # last steps on 16-bit attention and the rest on a quantized backend. None
+    # takes the model's pipeline_config.high_quality_step_precision.
+    step_precision: dict[str, Any] | None = None
 
     # Spectrum parameters
     enable_spectrum: bool = False
@@ -720,6 +817,10 @@ class SamplingParams:
             raise ValueError("allow_dynamic_batching must be a boolean")
 
         resolve_skip_softmax_params(self.skip_softmax_params)
+        if resolve_step_precision(self.step_precision) and self.quality != "high":
+            raise ValueError(
+                "step_precision changes precision per step and needs quality='high'"
+            )
 
         # These are always required to be sane regardless of pipeline.
         if (
@@ -1238,6 +1339,10 @@ class SamplingParams:
         add_argument(
             "--attention-backend-override",
             type=str,
+        )
+        add_argument(
+            "--step-precision",
+            type=json.loads,
         )
         add_argument(
             "--enable-spectrum",
