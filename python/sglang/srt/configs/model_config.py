@@ -1877,6 +1877,30 @@ class ModelConfig:
         if "NanbeigeForCausalLM" in self.hf_config.architectures:
             num_loops = getattr(self.hf_text_config, "num_loops", 1)
             self.num_attention_layers = int(self.num_hidden_layers * int(num_loops))
+        if "OuroForCausalLM" in self.hf_config.architectures:
+            # Ouro is a recurrent-depth model: one shared block stack runs
+            # `total_ut_steps` times and every recurrence iteration owns its own
+            # KV slots (layer_id = ut * num_hidden_layers + layer_id), so the
+            # pool needs the unrolled count. Keep in sync with OuroAttention.
+            total_ut_steps = getattr(self.hf_text_config, "total_ut_steps", 1)
+            self.num_attention_layers = int(
+                self.num_hidden_layers * int(total_ut_steps)
+            )
+        if {"RavenForCausalLM", "ParcaeForCausalLM"} & set(
+            self.hf_config.architectures or []
+        ):
+            # Huginn and Parcae are prelude/core/coda looped, so their unrolled
+            # KV slot count is not a multiple of num_hidden_layers. Parcae's
+            # config omits num_hidden_layers entirely and transformers silently
+            # supplies Llama's default of 32, so nothing here may read it. Keep
+            # in sync with the recurrence layout in models/huginn.py.
+            t = self.hf_text_config
+            self.num_attention_layers = (
+                int(getattr(t, "n_layers_in_prelude", 0))
+                + int(getattr(t, "mean_recurrence", 1))
+                * int(getattr(t, "n_layers_in_recurrent_block", 0))
+                + int(getattr(t, "n_layers_in_coda", 0))
+            )
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)
