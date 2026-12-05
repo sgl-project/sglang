@@ -225,7 +225,8 @@ impl LoadGuard {
         self.token_load
             .output_tokens
             .fetch_add(load.output_tokens, Ordering::Relaxed);
-        self.charged = load;
+        self.charged.input_tokens += load.input_tokens;
+        self.charged.output_tokens += load.output_tokens;
         self
     }
 }
