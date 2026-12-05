@@ -20,6 +20,7 @@
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include <cstdint>
 
@@ -90,7 +91,7 @@ SGL_DEVICE int block_exclusive_sum(int v, int& total, Smem& s) {
 
 // selected entries to slots [0, n) in thread order via emit(slot, i); pad(slot) fills [n, kWidth)
 template <int kWidth, int kThreads, int kN, class Emit, class Pad>
-SGL_DEVICE void compact(const bool (&sel)[kN], Emit emit, Pad pad, Smem& s) {
+SGL_DEVICE int compact(const bool (&sel)[kN], Emit emit, Pad pad, Smem& s) {
   int mine = 0;
 #pragma unroll
   for (int i = 0; i < kN; ++i)
@@ -102,6 +103,7 @@ SGL_DEVICE void compact(const bool (&sel)[kN], Emit emit, Pad pad, Smem& s) {
     if (sel[i]) emit(at++, i);
   for (int e = n + threadIdx.x; e < kWidth; e += kThreads)
     pad(e);
+  return n;
 }
 
 // The rem-th largest nonzero key that `visit` yields across the CTA (0 when rem < 1),
@@ -211,7 +213,8 @@ struct Params {
   const int32_t* __restrict__ global_lens;
   const int32_t* __restrict__ page_table;
   int64_t page_table_stride;
-  int32_t* __restrict__ out_slots;       // [rows, kTopK] widened slots, -1 after
+  int32_t* __restrict__ out_slots;       // [rows, kTopK] selected slots, -1 after
+  int32_t* __restrict__ out_len;         // [rows] valid local slots, if requested
   int32_t* __restrict__ fallback;        // [rows] 1 when the certificate failed
   uint64_t* __restrict__ union_scratch;  // [max_rows, kNumRanks * kTopK] fallback union
   int32_t dcp_rank;
@@ -304,7 +307,7 @@ SGL_DEVICE int local_len(int L, int q) {
 
 // Buffer layout (uint64_t entries): [2 parities][max_rows][kNumRanks * kCandK + kTopK],
 // the candidate block of every rank, then this rank's full local top-k.
-template <int kNumRanks, int kTopK, int kCandK>
+template <int kNumRanks, int kTopK, int kCandK, bool kLocalSlots>
 __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
     merge_kernel(const __grid_constant__ Params p) {
   static_assert(
@@ -404,16 +407,27 @@ __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
   const auto pad = [&](int e) { out[e] = -1; };
   // ---- this rank's keys >= t*, compacted ----
   select_at_least(own, t, sel);
-  compact<kTopK, kThreads>(sel, [&](int e, int i) { out[e] = slot[i]; }, pad, s);
+  if constexpr (kLocalSlots) {
+    // Candidate positions are local_pos * kNumRanks + dcp_rank.
+    // span is a multiple of kNumRanks, so the page mapping preserves ownership.
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      sel[i] &= slot[i] >= 0;
+    }
+    const int n = compact<kTopK, kThreads>(sel, [&](int e, int i) { out[e] = slot[i] / kNumRanks; }, pad, s);
+    if (tid == 0) p.out_len[row] = n;
+  } else {
+    compact<kTopK, kThreads>(sel, [&](int e, int i) { out[e] = slot[i]; }, pad, s);
+  }
   __syncthreads();
   if (tid == 0) p.counters[row] = c + 1;
 }
 
 }  // namespace dcp_topk_merge
 
-template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK>
+template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK, bool kLocalSlots>
 struct DcpTopKMergeKernel {
-  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK>;
+  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK, kLocalSlots>;
 
   /// \brief Merges one batch of decode rows; dcp_topk_merge.py holds the contract.
   static void
@@ -428,7 +442,8 @@ struct DcpTopKMergeKernel {
       tvm::ffi::TensorView out_fallback,
       tvm::ffi::TensorView union_scratch,
       int64_t dcp_rank,
-      int64_t span) {
+      int64_t span,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_len) {
     using namespace host;
 
     auto R = SymbolicSize{"rows"};
@@ -442,6 +457,12 @@ struct DcpTopKMergeKernel {
     TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(global_lens);
     TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
     TensorMatcher({R, kTopK}).with_dtype<int32_t>().with_device(device_).verify(out_slots);
+    int32_t* out_len_ptr = nullptr;
+    if constexpr (kLocalSlots) {
+      const auto lengths = out_len.value();
+      TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(lengths);
+      out_len_ptr = static_cast<int32_t*>(lengths.data_ptr());
+    }
     TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(out_fallback);
     TensorMatcher({M, kNumRanks * kTopK}).with_dtype<int64_t>().with_device(device_).verify(union_scratch);
 
@@ -467,6 +488,7 @@ struct DcpTopKMergeKernel {
         .page_table = static_cast<const int32_t*>(page_table.data_ptr()),
         .page_table_stride = page_table.stride(0),
         .out_slots = static_cast<int32_t*>(out_slots.data_ptr()),
+        .out_len = out_len_ptr,
         .fallback = static_cast<int32_t*>(out_fallback.data_ptr()),
         .union_scratch = static_cast<uint64_t*>(union_scratch.data_ptr()),
         .dcp_rank = static_cast<int32_t>(dcp_rank),
