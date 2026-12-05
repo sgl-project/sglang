@@ -582,6 +582,11 @@ impl Cli {
                 "pressure guards and cache queue gates require --chat-routing legacy; \
                  use --affinity-mode and --affinity-load-* instead"
             );
+            ensure!(
+                !self.affinity.route_by_uncached_tokens,
+                "--route-by-uncached-tokens requires --chat-routing legacy; the default \
+                 routing matches prefill buckets on total input length"
+            );
             if matches!(
                 self.routing.policy,
                 PolicyKind::SessionAware | PolicyKind::CacheAware
@@ -1556,6 +1561,18 @@ mod tests {
         assert_eq!(c.router_inflight_load.stale_request_timeout_secs, 600);
         assert_eq!(c.server.shutdown_drain_secs, 30);
         assert!(c.server.worker_management_auth.is_none());
+    }
+
+    #[test]
+    fn route_by_uncached_tokens_requires_the_legacy_path() {
+        let err = cfg_of("--policy cache_aware --route-by-uncached-tokens")
+            .expect_err("the default buckets match on total input length")
+            .to_string();
+        assert!(
+            err.contains("--route-by-uncached-tokens requires --chat-routing legacy"),
+            "got: {err}"
+        );
+        legacy_cfg_of("--policy cache_aware --route-by-uncached-tokens").unwrap();
     }
 
     #[test]
