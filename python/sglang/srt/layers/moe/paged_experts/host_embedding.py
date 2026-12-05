@@ -124,20 +124,23 @@ def planned_bytes() -> int:
     return vocab * hidden * dtype.itemsize
 
 
-def _why_not(module, shared: set) -> str:
+def _why_not(module, shared: set, reserved: int | None) -> str:
     from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 
-    weight = module.weight
     if type(module.quant_method) is not UnquantizedEmbeddingMethod:
         return "a quantized embedding"
     if module.tp_size != 1:
         return "sharded across GPUs"
+    weight = module.weight
     if not weight.is_cuda or weight.dim() != 2:
         return "no 2D table on the GPU"
     if weight.element_size() not in (2, 4):
         return f"dtype {weight.dtype}"
-    if weight.untyped_storage().data_ptr() in shared:
-        return "its weight is shared with another parameter (e.g. a tied LM head)"
+    if _main_table_stays() or weight.untyped_storage().data_ptr() in shared:
+        return "the LM head is tied or another parameter shares the weight"
+    room = _host_room_bytes() if reserved is None else reserved
+    if weight.nbytes > room:
+        return f"needs {weight.nbytes} pinned bytes, only {room} available"
     return ""
 
 
@@ -186,8 +189,8 @@ def move_input_embeddings_to_host(model: torch.nn.Module) -> List[str]:
         (shared if ptr in seen else seen).add(ptr)
 
     vocab, hidden, _ = _token_table()
-    budgeted = current_model().budget_measured
-    reserved = current_model().embedding_reserved
+    ctx = current_model()
+    reserved = ctx.embedding_reserved if ctx.budget_measured else None
     for name, module in model.named_modules():
         if not isinstance(module, VocabParallelEmbedding) or isinstance(
             module, ParallelLMHead
@@ -200,23 +203,13 @@ def move_input_embeddings_to_host(model: torch.nn.Module) -> List[str]:
                 name,
             )
             continue
-        why = _why_not(module, shared)
-        weight = module.weight
-        nbytes = weight.numel() * weight.element_size()
-        if not why and budgeted and not reserved:
-            why = "no host memory was reserved for it in the experts' budget"
-        if not why and not budgeted:
-            room = _host_room_bytes()
-            if nbytes > room:
-                why = (
-                    f"{nbytes / _GIB:.2f} GiB, the host has {room / _GIB:.2f} GiB left "
-                    "to pin after the experts"
-                )
+        why = _why_not(module, shared, reserved)
         if why:
             logger.info(
                 "Paged experts: the embedding %s stays on the GPU (%s)", name, why
             )
             return []
+        weight = module.weight
         try:
             table = host_table(weight.data)
         except RuntimeError as e:  # e.g. the host cannot pin more memory
@@ -230,10 +223,10 @@ def move_input_embeddings_to_host(model: torch.nn.Module) -> List[str]:
             "Paged experts: input embedding %s (%.2f GiB) read from pinned host memory "
             "(%s)",
             name,
-            nbytes / _GIB,
+            weight.nbytes / _GIB,
             (
                 f"{reserved / _GIB:.2f} GiB reserved in the experts' host budget"
-                if budgeted
+                if reserved is not None
                 else "no expert host budget; it fits what the host has left"
             ),
         )

@@ -1664,17 +1664,39 @@ class TestHostEmbedding(CustomTestCase):
         self.assertEqual(m.lm_head.weight.data_ptr(), head)
         ids = torch.tensor([3, 999, 0], device="cuda")
         self.assertTrue(torch.equal(_lookup(m.embed, ids), rows[ids]))
-        for kw in (dict(tied=True), dict(tp_size=2), dict(method=object())):
+        for kw in (dict(tied=True), dict(tp_size=2)):
             with self.subTest(**{k: str(v) for k, v in kw.items()}):
                 m = _embedding_model(**kw)
                 ptr = m.embed.weight.data_ptr()
                 self.assertEqual(move_input_embeddings_to_host(m), [])
                 self.assertEqual(m.embed.weight.data_ptr(), ptr)
+        # A packed quantizer may register only qweight on the embedding.
+        m = _embedding_model(method=object())
+        m.embed.qweight = m.embed.weight
+        del m.embed.weight
+        self.assertEqual(move_input_embeddings_to_host(m), [])
         m = _embedding_model(tied=True)
         m.lm_head.weight = torch.nn.Parameter(
             m.lm_head.weight.data.clone(), requires_grad=False
         )
         self.assertEqual(move_input_embeddings_to_host(m), ["embed"])
+
+    def test_tied_model_that_uses_the_embedding_directly_as_its_head(self):
+        """A model can pass its input embedding directly to the logits processor,
+        without registering a second parameter that would reveal the tie."""
+        from sglang.srt.layers.moe.paged_experts.host_embedding import (
+            move_input_embeddings_to_host,
+        )
+        from sglang.srt.runtime_context import process_model_config
+
+        m = _embedding_model()
+        del m.lm_head
+        with patch.object(
+            process_model_config().hf_text_config, "tie_word_embeddings", True
+        ):
+            ptr = m.embed.weight.data_ptr()
+            self.assertEqual(move_input_embeddings_to_host(m), [])
+            self.assertEqual(m.embed.weight.data_ptr(), ptr)
 
     def test_other_accelerators_keep_their_tables_and_reserve_nothing(self):
         """The device view needs a device address for pinned host pages (CUDA, and ROCm, which
@@ -1795,7 +1817,8 @@ class TestHostEmbedding(CustomTestCase):
         --paged-experts-host-memory-gb. Control: with the reserve, it moves."""
         from sglang.srt.layers.moe.paged_experts import disk_tier, host_embedding
 
-        for reserved, moved in ((0, []), (1000 * 256 * 4, ["embed"])):
+        nbytes = 1000 * 256 * 4
+        for reserved, moved in ((0, []), (nbytes - 1, []), (nbytes, ["embed"])):
             model_ctx = disk_tier.ModelContext()
             model_ctx.budget_measured, model_ctx.embedding_reserved = True, reserved
             m = _embedding_model()
