@@ -13,9 +13,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
 from sglang.test.scheduler_test_utils import idle_penalty_status_pool
@@ -190,6 +191,72 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 ):
                     scheduler.handle_generate_request(recv_req)
                 self.assertFalse(session._inflight)
+
+    def test_session_create_req_abort_retires_unadmitted_early(self):
+        """A turn aborted inside `Session.create_req` sets `req.to_finish`
+        (not `req.finished_reason`); `_handle_generate_request` must retire it
+        immediately instead of falling through or queuing a dummy prefill."""
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(tp_rank=0),
+        ):
+            scheduler = Scheduler.__new__(Scheduler)
+            scheduler.enable_session_radix_cache = False
+            scheduler.model_config = SimpleNamespace(
+                hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=120
+            )
+            scheduler.disaggregation_mode = DisaggregationMode.NULL
+            scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
+            scheduler.tokenizer = None
+            scheduler.dllm_config = None
+            scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
+            scheduler._record_kv_event_lora_name = MagicMock()
+            scheduler._add_request_to_queue = MagicMock()
+            scheduler.send_abort_output = MagicMock()
+            scheduler.output_streamer = MagicMock()
+            scheduler.tree_cache = MagicMock()
+            scheduler.beam_coordinator = MagicMock()
+            scheduler.hisparse_coordinator = None
+            scheduler.uocr_runtime = None
+            scheduler.penalty_status_pool = idle_penalty_status_pool()
+            scheduler.init_request_retirer()
+            scheduler._create_generation_req = lambda recv_req, **kw: Req(**kw)
+            scheduler.session_controller = SessionController(MagicMock())
+            scheduler.session_controller.open(
+                SimpleNamespace(
+                    session_id="s",
+                    capacity_of_str_len=0,
+                    streaming=False,
+                    timeout=None,
+                )
+            )
+            recv_req = MagicMock(
+                rid="r-invalid-parent",
+                input_ids=array("q", [5, 6, 7]),
+                input_text="",
+                mm_inputs=None,
+                session_id=None,
+                session_params=SimpleNamespace(
+                    id="s",
+                    rid="missing-parent-rid",
+                    offset=None,
+                    replace=False,
+                    drop_previous_output=False,
+                ),
+                sampling_params=SamplingParams(max_new_tokens=8),
+                return_logprob=False,
+                return_hidden_states=False,
+                pp_prefetch_ticketed=False,
+                bootstrap_port=1,
+            )
+            scheduler.handle_generate_request(recv_req)
+
+        scheduler._add_request_to_queue.assert_not_called()
+        scheduler._maybe_namespace_elastic_radix_cache.assert_not_called()
+        scheduler.output_streamer.stream_output.assert_called_once()
+        streamed_reqs = scheduler.output_streamer.stream_output.call_args.args[0]
+        self.assertEqual(len(streamed_reqs), 1)
+        self.assertIsInstance(streamed_reqs[0].finished_reason, FINISH_ABORT)
 
 
 if __name__ == "__main__":

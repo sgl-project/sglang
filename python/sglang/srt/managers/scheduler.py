@@ -3591,11 +3591,10 @@ class Scheduler(
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
-            if isinstance(req.finished_reason, FINISH_ABORT):
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
-                return
 
+            if isinstance(req.to_finish, FINISH_ABORT):
+                self.request_retirer.retire_unadmitted(req)
+                return
         else:
             # Session not found, or session is closing
             if session_id in self.session_controller:
