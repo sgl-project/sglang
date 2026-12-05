@@ -209,7 +209,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     batch.input_ids = original.clone()
                     batch.mm_inputs = [None, MultimodalInputs(mm_items=[])]
                     model = _PreparedModel(
-                        vision=object(),
+                        supports_visual_inputs=True,
                         config=NS(image_token_id=IMAGE_ID),
                         get_input_embeddings=Mock(
                             side_effect=AssertionError(
@@ -266,7 +266,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
             with self.subTest(mm_inputs=mm_inputs):
                 ids = torch.tensor([4, 5, 6])
                 model = NS(
-                    vision=object(),
+                    supports_visual_inputs=True,
                     config=NS(image_token_id=IMAGE_ID),
                     _prepare_mm_embeddings=Mock(),
                 )
@@ -283,7 +283,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
             with self.subTest(mode=mode):
                 ids = torch.tensor([4, IMAGE_ID, 6])
                 model = NS(
-                    vision=object(),
+                    supports_visual_inputs=True,
                     config=NS(image_token_id=IMAGE_ID),
                     _prepare_mm_embeddings=Mock(),
                 )
@@ -324,7 +324,7 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         self.original = self.ids.clone()
         self.embeds = torch.arange(15, dtype=torch.float32).reshape(5, 3)
         self.model = _PreparedModel(
-            vision=object(),
+            supports_visual_inputs=True,
             config=NS(image_token_id=129264),
             _prepare_mm_embeddings=Mock(return_value=self.embeds),
         )

@@ -2959,6 +2959,7 @@ def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
 
 # --language-only builds no encoder for these, so images cannot fall back to local work
 _encoderless_language_only_archs = [
+    "DeepseekV4ForCausalLM",
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
     "MuseSparkForConditionalGeneration",

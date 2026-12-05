@@ -41,7 +41,8 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
 
                 def outer_forward(ids, positions, batch):
                     model = SimpleNamespace(
-                        vision=object(), config=SimpleNamespace(image_token_id=image_id)
+                        supports_visual_inputs=True,
+                        config=SimpleNamespace(image_token_id=image_id),
                     )
                     mapped, _ = (
                         dsv4.DeepseekV4ForCausalLM.prepare_language_model_inputs(
