@@ -286,9 +286,27 @@ class Aligner(nn.Module):
         self.w1 = nn.Linear(in_dim, args.dim)
         self.w2 = nn.Linear(args.dim, args.dim)
 
-    def forward(self, x: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, grids: list[tuple[int, int]]) -> torch.Tensor:
+        """Map packed ViT outputs to one row per r x r patch block, image after image."""
+        return self.w2(F.gelu(self.w1(self._downsample(x, grids))))
+
+    def _downsample(
+        self, x: torch.Tensor, grids: list[tuple[int, int]]
+    ) -> torch.Tensor:
+        """Each r x r block's zero-padded patches, channel-major (F.unfold's order), in one
+        contiguous buffer: on the transposed unfold view w1 runs an unaligned GEMM kernel."""
         r = self.downsample_ratio
-        x = x.view(n_h, n_w, -1).permute(2, 0, 1)
-        x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
-        x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
-        return self.w2(F.gelu(self.w1(x)))
+        blocks = [(-(-h // r), -(-w // r)) for h, w in grids]
+        rows = x.new_empty(sum(bh * bw for bh, bw in blocks), x.shape[-1] * r * r)
+        offset = 0
+        for (h, w), (bh, bw), image in zip(
+            grids, blocks, x.split([h * w for h, w in grids])
+        ):
+            image = image.view(h, w, -1)
+            if h % r or w % r:
+                image = F.pad(image, (0, 0, 0, -w % r, 0, -h % r))
+            rows[offset : offset + bh * bw].view(bh, bw, -1, r, r).copy_(
+                image.view(bh, r, bw, r, -1).permute(0, 2, 4, 1, 3)
+            )
+            offset += bh * bw
+        return rows

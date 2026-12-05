@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1 ViT: the fused kernel paths against the plain-torch path."""
+"""DeepSeek-V4.1 ViT: the fused kernel paths against the plain-torch path, and image packing."""
 
 import unittest
 from contextlib import ExitStack
@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.deepgemm_fused_linear import fused_linear_supported
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -20,6 +21,8 @@ ARGS = SimpleNamespace(
     vision_patch_size=14,
     vision_n_layers=3,
     vision_rope_theta=10000.0,
+    vision_downsample_ratio=3,
+    dim=256,
 )
 
 
@@ -94,6 +97,53 @@ class TestDeepseekV41ViTFused(CustomTestCase):
         self.assertGreater(cosine.min().item(), 0.9999)
         # SiluAndMul rounds once; the torch MLP also rounds silu(gate).
         torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
+
+    def test_packed_images_match_one_image_per_call(self):
+        """Packed images must not attend to each other and each keeps its own 2D RoPE
+        grid. The aligner rows must keep the reference's F.unfold order, including
+        the zero padding of odd grids."""
+        import sglang.srt.models.deepseek_v41_vit as vit_module
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+
+        torch.manual_seed(0)
+        with (
+            set_default_torch_dtype(torch.bfloat16),
+            mock.patch.object(vit_module, "_use_fused_linears", return_value=False),
+        ):
+            vit, aligner = vit_module.ViT(ARGS).cuda(), vit_module.Aligner(ARGS).cuda()
+        for module in (vit, aligner):
+            for name, param in module.named_parameters():
+                if "norm" in name:
+                    param.data.uniform_(0.5, 1.5)
+                else:
+                    param.data.normal_(std=0.02)
+
+        grids = [(12, 11), (7, 9)]
+        sizes = [h * w for h, w in grids]
+        patches = torch.randn(
+            sum(sizes), 3, 14, 14, device="cuda", dtype=torch.bfloat16
+        )
+        with torch.no_grad():
+            features = vit(patches, grids)
+            packed = aligner(features, grids).float()
+            alone = torch.cat(
+                [
+                    aligner(vit(x, [grid]), [grid])
+                    for x, grid in zip(patches.split(sizes), grids)
+                ]
+            ).float()
+            rows = aligner._downsample(features, grids)
+
+        cosine = torch.nn.functional.cosine_similarity(packed, alone, dim=-1)
+        self.assertGreater(cosine.min().item(), 0.9999)
+        torch.testing.assert_close(packed, alone, rtol=2e-2, atol=2e-2)
+
+        r = ARGS.vision_downsample_ratio
+        expected_rows = []
+        for (h, w), x in zip(grids, features.split(sizes)):
+            x = F.pad(x.view(h, w, -1).permute(2, 0, 1), (0, -w % r, 0, -h % r))
+            expected_rows.append(F.unfold(x.unsqueeze(0), r, stride=r)[0].t())
+        self.assertTrue(torch.equal(rows, torch.cat(expected_rows)))
 
 
 if __name__ == "__main__":
