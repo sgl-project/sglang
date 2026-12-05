@@ -215,6 +215,8 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     result["prefill_answers_alone"] = (
         server_args.disaggregation_transfer_backend != "fake"
     )
+    # The strict levels change the tool grammars sgl-router's lowered chat builds.
+    result["tool_strict_level"] = int(envs.SGLANG_TOOL_STRICT_LEVEL.get())
     return result
 
 
