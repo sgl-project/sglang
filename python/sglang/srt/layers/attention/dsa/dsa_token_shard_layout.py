@@ -53,6 +53,7 @@ def plan_dsa_token_shard(
     seq_lens: Sequence[int],
     tp_size: int,
     tp_rank: int,
+    total_rows_floor: int = 0,
 ) -> DsaTokenShardPlan:
     """Plan one rank's slice. ``seq_lens[i]`` is request i's prefix + extend.
 
@@ -60,6 +61,14 @@ def plan_dsa_token_shard(
     boundary and its lengths are recomputed against it. Padding is never in
     ``query_lens``: it lands past the last request, and the operator reads only
     up to the cumulative query lengths (as vLLM-Ascend, ``sfa_cp.py:243-256``).
+
+    ``total_rows_floor``: a lower bound on the batch's padded row count (BCG
+    bucket padding, DP MAX_LEN padding). The rows are cut to cover it too, so
+    a graph replay keeps the plan ON: replay scatters the query into
+    ``ceil(padded_width / tp_size)`` rows per rank, which must equal
+    ``plan.rows`` or the scatter, the indexer shard, and the attention
+    metadata drift apart. The extra rows are the same tail padding the plan
+    always carries, only wider.
     """
     assert tp_size >= 1, f"tp_size must be positive, got {tp_size}"
     assert 0 <= tp_rank < tp_size, f"tp_rank {tp_rank} outside [0, {tp_size})"
@@ -72,7 +81,7 @@ def plan_dsa_token_shard(
     )
 
     num_tokens = sum(extend_seq_lens)
-    rows = -(-num_tokens // tp_size)
+    rows = -(-max(num_tokens, int(total_rows_floor)) // tp_size)
     num_tokens_pad = rows * tp_size
     local_start = tp_rank * rows
     local_end_with_pad = local_start + rows
