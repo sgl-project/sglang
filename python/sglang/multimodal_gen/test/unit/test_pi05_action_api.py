@@ -9,13 +9,14 @@ import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
-from sglang.multimodal_gen.runtime.entrypoints.action import api, protocol
+from sglang.multimodal_gen.runtime.entrypoints.action import api, openpi, protocol
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     action_generation_response,
     action_metadata,
@@ -282,6 +283,7 @@ def test_msgpack_roundtrip_preserves_string_keys_and_numpy_payloads():
 def action_client(monkeypatch):
     app = FastAPI()
     app.include_router(api.router)
+    app.include_router(openpi.router)
     app.state.server_args = _server_args()
     app.state.server_args.attention_backend_config = {}
     app.state.server_args.enable_trace = False
@@ -352,6 +354,48 @@ def test_action_realtime_client_session(action_client):
                 request_id,
             )
             _assert_binary_action(envelope["data"][0]["action"]["values"], state)
+
+
+def test_action_realtime_recovers_from_unsupported_output_format(action_client):
+    payload = _observation("retry", [1.0, 2.0])
+    with action_client.websocket_connect("/v1/actions/realtime") as ws:
+        assert msgpack.unpackb(ws.receive_bytes())["object"] == "action.metadata"
+        ws.send_bytes(msgpack.packb({**payload, "runtime": {"output_format": "csv"}}))
+        error = msgpack.unpackb(ws.receive_bytes())
+        assert error["status_code"] == 400
+        assert "output_format" in error["error"]
+
+        ws.send_bytes(msgpack.packb(payload))
+        result = msgpack.unpackb(ws.receive_bytes())
+        assert result["object"] == "action.generation"
+        assert result["id"] == "retry"
+        _assert_binary_action(result["data"][0]["action"]["values"], [1.0, 2.0])
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/actions/realtime", "/openpi/policy"])
+def test_action_websocket_preserves_fatal_error_behavior(
+    action_client, monkeypatch, endpoint
+):
+    payload = _observation("fatal", [1.0, 2.0])
+    if endpoint == "/v1/actions/realtime":
+
+        async def forward(_req):
+            raise ValueError("scheduler failure")
+
+        monkeypatch.setattr(protocol.async_scheduler_client, "forward", forward)
+        error_message = "scheduler failure"
+    else:
+        payload["runtime"] = {"output_format": "csv"}
+        error_message = "output_format must be"
+
+    with pytest.raises(ValueError, match=error_message):
+        with action_client.websocket_connect(endpoint) as ws:
+            ws.receive_bytes()
+            ws.send_bytes(msgpack.packb(payload))
+            assert error_message in msgpack.unpackb(ws.receive_bytes())["error"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_bytes()
+            assert closed.value.code == 1011
 
 
 def test_action_unsupported_output_format_is_a_client_error(action_client):

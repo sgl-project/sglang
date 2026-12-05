@@ -27,6 +27,10 @@ from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_clien
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
+class ActionInputError(ValueError):
+    """An invalid action request that is safe to retry on the same session."""
+
+
 def pack_numpy_payload(obj):
     if isinstance(obj, (np.ndarray, np.generic)) and obj.dtype.kind in ("V", "O", "c"):
         raise ValueError(f"Unsupported dtype: {obj.dtype}")
@@ -398,7 +402,7 @@ def _build_action_model_sampling_params(
         )
     ).lower()
     if output_format not in ("list", "numpy"):
-        raise ValueError("output_format must be 'list' or 'numpy'")
+        raise ActionInputError("output_format must be 'list' or 'numpy'")
 
     sampling_kwargs = {
         "request_id": payload.get("request_id") or payload.get("id"),

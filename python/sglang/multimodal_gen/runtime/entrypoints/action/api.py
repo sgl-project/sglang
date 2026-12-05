@@ -247,6 +247,7 @@ async def action_realtime_ws(websocket: WebSocket):
         websocket,
         server_args,
         prepare_payload=_prefer_numpy_output,
+        recover_input_errors=True,
         build_response=lambda output: action_generation_response(
             output,
             server_args,
