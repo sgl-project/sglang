@@ -1,0 +1,333 @@
+name: NVIDIA GB300 CI image smoke test
+
+# Temporary validation candidate. Agree activation with an upstream maintainer;
+# the historical probes are disabled_manually. Draft PRs do not start GPU jobs.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: ['.github/workflows/nvidia-gb300-ci-image-smoke.yml']
+
+permissions: {}
+
+# Serializes this workflow only; it does not reserve the whole public GPU pool.
+concurrency:
+  group: nvidia-gb300-ci-image-smoke
+  cancel-in-progress: false
+
+jobs:
+  call-gate:
+    if: github.repository == 'sgl-project/sglang'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: read
+    uses: sgl-project/sglang/.github/workflows/pr-gate.yml@942c6bcdb677ba0b5f679551f37a699b53c27988
+    with:
+      approval-mode: commit
+
+  image-smoke:
+    needs: call-gate
+    if: >-
+      github.repository == 'sgl-project/sglang' &&
+      needs.call-gate.result == 'success' &&
+      needs.call-gate.outputs.opted-in == 'true'
+    permissions: {}
+    runs-on: nvoss-sg-l-gb300-4-a
+    timeout-minutes: 20
+    container:
+      image: lmsysorg/sglang-ci@sha256:a4da453ad9079d9e3aef2ba28d7be883a64f867dd40a3249cf41748566c9aded
+      options: --user 1001
+    env:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      DO_NOT_TRACK: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONNOUSERSITE: '1'
+      PROBE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PROBE_IMAGE: lmsysorg/sglang-ci@sha256:a4da453ad9079d9e3aef2ba28d7be883a64f867dd40a3249cf41748566c9aded
+    steps:
+      - name: Verify published image on four GB300 GPUs
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CI_PYTHON=/opt/sglang-ci-py3.12/bin/python
+          test -x "$CI_PYTHON"
+          unset PYTHONHOME PYTHONPATH
+          export PATH="/opt/sglang-ci-py3.12/bin:$PATH"
+
+          # Match the CI installer's library discovery before starting the probe process.
+          VENV_LIBS="$($CI_PYTHON -IB - <<'PY'
+          import site
+          from pathlib import Path
+
+          packages = Path(site.getsitepackages()[0])
+          paths = sorted((packages / "nvidia").glob("**/lib"))
+          paths.append(packages / "torch/lib")
+          print(":".join(str(path) for path in paths if path.is_dir()))
+          PY
+          )"
+          export LD_LIBRARY_PATH="${VENV_LIBS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+          # The generated workflow embeds image_smoke.py below; no checkout is required.
+
+          "$CI_PYTHON" -IB - <<'PY'
+          """Bounded CI-image checks; no checkout installation or model inference."""
+
+          import ctypes
+          import importlib
+          import importlib.metadata
+          import json
+          import os
+          import platform
+          import shutil
+          import subprocess
+          import sys
+          import sysconfig
+          import tempfile
+          import time
+          from pathlib import Path
+
+          VENV = Path("/opt/sglang-ci-py3.12")
+          HUB = Path("/tmp/huggingface/hub")
+          MODEL = "Qwen/Qwen3-8B"
+          REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
+
+
+          def emit(event, **fields):
+              print(json.dumps({"event": event, **fields}, sort_keys=True), flush=True)
+
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+
+          def validate_identity(uid, system, machine, prefix):
+              require(uid == 1001, f"Expected UID 1001, got {uid}")
+              require((system, machine) == ("Linux", "aarch64"), "Expected Linux ARM64")
+              require(Path(prefix) == VENV, f"Expected installed venv {VENV}, got {prefix}")
+
+
+          def require_read_only_hub(hub):
+              require(hub.is_dir(), f"Missing model cache: {hub}")
+              require(
+                  bool(os.statvfs(hub).f_flag & os.ST_RDONLY),
+                  "Expected a read-only model-cache mount; no write test attempted",
+              )
+
+
+          def private_environment(root):
+              paths = {
+                  "HOME": "home",
+                  "TMPDIR": "tmp",
+                  "XDG_CACHE_HOME": "xdg",
+                  "HF_HOME": "hf",
+                  "HF_DATASETS_CACHE": "datasets",
+                  "HF_MODULES_CACHE": "hf-modules",
+                  "SGLANG_CACHE_DIR": "sglang",
+                  "FLASHINFER_WORKSPACE_BASE": "flashinfer",
+                  "TRITON_CACHE_DIR": "triton",
+                  "TORCHINDUCTOR_CACHE_DIR": "inductor",
+                  "TORCH_EXTENSIONS_DIR": "torch-extensions",
+                  "TVM_FFI_CACHE_DIR": "tvm-ffi",
+                  "CUDA_CACHE_PATH": "cuda",
+                  "NUMBA_CACHE_DIR": "numba",
+              }
+              result = {}
+              for variable, name in paths.items():
+                  path = root / name
+                  path.mkdir(mode=0o700)
+                  result[variable] = str(path)
+              result.update(
+                  HF_HUB_CACHE=str(HUB),
+                  HUGGINGFACE_HUB_CACHE=str(HUB),
+                  HF_HUB_OFFLINE="1",
+                  TRANSFORMERS_OFFLINE="1",
+                  HF_HUB_DISABLE_TELEMETRY="1",
+                  HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
+              )
+              # The installed toolchain roots remain where the image put them.
+              return result
+
+
+          def check_python():
+              require(sys.version_info[:2] == (3, 12), "Expected Python 3.12")
+              require((VENV / ".install-complete").is_file(), "Image install marker is missing")
+              require(hasattr(os, "memfd_create"), "Python lacks os.memfd_create")
+              include = Path(sysconfig.get_path("include"))
+              require((include / "Python.h").is_file(), f"Missing Python.h: {include}")
+              compiler = shutil.which("cc")
+              require(compiler is not None, "C compiler missing")
+              subprocess.run(
+                  [compiler, "-fsyntax-only", "-x", "c", f"-I{include}", "-"],
+                  input="#include <Python.h>\nint main(void) { return 0; }\n",
+                  text=True,
+                  check=True,
+                  timeout=30,
+              )
+              emit("python_headers_pass", python=sys.executable, version=sys.version)
+
+
+          def check_cuda():
+              require(
+                  importlib.metadata.version("nvidia-nccl-cu13") == "2.31.2",
+                  "Expected the image's NCCL 2.31.2 package",
+              )
+              nccl = ctypes.CDLL("libnccl.so.2")
+              nccl_version = ctypes.c_int()
+              status = nccl.ncclGetVersion(ctypes.byref(nccl_version))
+              require(
+                  status == 0 and nccl_version.value == 23102,
+                  f"Expected loaded NCCL 2.31.2; status={status}, version={nccl_version.value}",
+              )
+              emit(
+                  "nccl_runtime_pass",
+                  version=nccl_version.value,
+                  scope="Library loading only; no collective communication test",
+              )
+              import torch
+
+              require(torch.cuda.is_available(), "PyTorch cannot use CUDA")
+              require(torch.cuda.device_count() == 4, "Expected exactly four visible GPUs")
+              for index in range(4):
+                  props = torch.cuda.get_device_properties(index)
+                  require("GB300" in props.name, f"Unexpected GPU: {props.name}")
+                  # Small exact arithmetic exercises allocation, GEMM and synchronization.
+                  with torch.cuda.device(index):
+                      left = torch.ones((256, 256), device=f"cuda:{index}", dtype=torch.float32)
+                      product = left @ left
+                      torch.cuda.synchronize(index)
+                      require(bool((product == 256).all().item()), f"Wrong result on GPU {index}")
+                      del product, left
+                  emit(
+                      "cuda_compute_pass",
+                      device=index,
+                      name=props.name,
+                      capability=[props.major, props.minor],
+                      memory_bytes=props.total_memory,
+                  )
+              emit(
+                  "torch_runtime",
+                  torch=torch.__version__,
+                  cuda=torch.version.cuda,
+                  nccl=list(torch.cuda.nccl.version()),
+              )
+              ctypes.CDLL("libcuda.so.1")
+              # Detect an accidentally selected image-build stub without loading model code.
+              mappings = Path("/proc/self/maps").read_text()
+              driver_paths = sorted(
+                  {
+                      line.split()[-1]
+                      for line in mappings.splitlines()
+                      if "libcuda.so" in line and "/" in line
+                  }
+              )
+              require(driver_paths, "Could not identify loaded CUDA driver library")
+              require(
+                  all("/stubs/" not in p and "/tmp/cuda-stub/" not in p for p in driver_paths),
+                  "CUDA build stub loaded at runtime",
+              )
+              emit("cuda_driver_paths", paths=driver_paths)
+              for module in ("sgl_kernel", "flashinfer", "deep_ep"):
+                  loaded = importlib.import_module(module)
+                  emit("dependency_import_pass", module=module, source=loaded.__file__)
+
+
+          def check_offline_lookup():
+              from transformers import AutoConfig, AutoTokenizer
+
+              config = AutoConfig.from_pretrained(
+                  MODEL, revision=REVISION, local_files_only=True, trust_remote_code=False
+              )
+              tokenizer = AutoTokenizer.from_pretrained(
+                  MODEL, revision=REVISION, local_files_only=True, trust_remote_code=False
+              )
+              require(config.model_type == "qwen3", f"Unexpected model type: {config.model_type}")
+              require(
+                  len(tokenizer.encode("Container smoke test")) > 0, "Tokenizer returned no IDs"
+              )
+              emit(
+                  "offline_lookup_pass",
+                  model=MODEL,
+                  revision=REVISION,
+                  config_class=type(config).__name__,
+                  tokenizer_class=type(tokenizer).__name__,
+                  scope="Config/tokenizer only; no model inference or weight-integrity test",
+              )
+
+
+          def main():
+              started = time.monotonic()
+              validate_identity(os.getuid(), platform.system(), platform.machine(), sys.prefix)
+              require(
+                  all(
+                      "stubs" not in path and "cuda-stub" not in path
+                      for path in os.environ.get("LD_LIBRARY_PATH", "").split(":")
+                  ),
+                  "CUDA build-stub directory remains in runtime LD_LIBRARY_PATH",
+              )
+              for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+                  value = os.environ.get(name)
+                  require(
+                      not value or Path(value) == HUB, f"Unexpected inherited {name}: {value}"
+                  )
+              require_read_only_hub(HUB)
+              emit(
+                  "runtime",
+                  uid=os.getuid(),
+                  gid=os.getgid(),
+                  platform=platform.platform(),
+                  image=os.environ.get("PROBE_IMAGE"),
+                  head=os.environ.get("PROBE_HEAD_SHA"),
+                  workflow_sha=os.environ.get("GITHUB_WORKFLOW_SHA"),
+                  run_id=os.environ.get("GITHUB_RUN_ID"),
+                  attempt=os.environ.get("GITHUB_RUN_ATTEMPT"),
+              )
+              emit("read_only_cache_pass", path=str(HUB), method="statvfs ST_RDONLY")
+              with tempfile.TemporaryDirectory(prefix="sglang-image-smoke-", dir="/tmp") as tmp:
+                  os.environ.update(private_environment(Path(tmp)))
+                  os.chdir(tmp)
+                  emit(
+                      "private_generated_state",
+                      root=tmp,
+                      toolchain_roots={
+                          key: os.environ.get(key)
+                          for key in ("CARGO_HOME", "RUSTUP_HOME", "UV_PYTHON_INSTALL_DIR")
+                      },
+                  )
+                  check_python()
+                  check_cuda()
+                  check_offline_lookup()
+                  versions = {}
+                  for package in ("torch", "transformers", "huggingface-hub", "av", "decord2"):
+                      try:
+                          versions[package] = importlib.metadata.version(package)
+                      except importlib.metadata.PackageNotFoundError:
+                          versions[package] = None
+                  emit(
+                      "image_inventory",
+                      versions=versions,
+                      commands={key: shutil.which(key) for key in ("nvcc", "protoc", "numactl")},
+                  )
+                  os.chdir("/")
+              emit(
+                  "PASS",
+                  elapsed_seconds=round(time.monotonic() - started, 3),
+                  scope="Image environment, per-GPU compute and offline cache lookup only; "
+                  "native checkout installation, distributed communication and model inference remain unvalidated",
+              )
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as exc:
+                  emit("FAIL", error_type=type(exc).__name__, message=str(exc))
+                  raise
+
+          PY
