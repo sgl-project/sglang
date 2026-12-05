@@ -285,6 +285,19 @@ impl ChatFormatter {
         })
     }
 
+    /// Enable the fast encoder for DeepSeek recipe text segments if this
+    /// formatter encodes its own prompts. Returns whether it was enabled.
+    #[cfg(feature = "tokenizer")]
+    pub fn enable_deepseek_fastokens(&mut self) -> Result<bool, String> {
+        match self {
+            Self::DeepSeekV4(Some(tokenizer)) | Self::DeepSeekV41(Some(tokenizer)) => {
+                Arc::make_mut(tokenizer).enable_fastokens()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// The prompt ids of [`Self::render_request`], for formatters that encode
     /// their own prompts: DeepSeek-V4 and V4.1 with their checkpoint tokenizer,
     /// whose plain text never parses as special tokens. `None` for the others.
