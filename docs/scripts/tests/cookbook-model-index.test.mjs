@@ -55,13 +55,10 @@ const fixture = (pages, browse) => {
     navigation: {
       tabs: [{
         tab: "Cookbook",
-        groups: [{
-          group: "Cookbook",
-          pages: [
-            { group: "Diffusion Models", pages: ["cookbook/diffusion/intro", vendor("Acme", "cookbook/diffusion/Acme/Policy"), vendor("Zed", "cookbook/diffusion/Zed/World")] },
-            { group: "Browse", pages: ["cookbook/browse/page"] },
-          ],
-        }],
+        groups: [
+          { group: "Diffusion Models", pages: ["cookbook/diffusion/intro", vendor("Acme", "cookbook/diffusion/Acme/Policy"), vendor("Zed", "cookbook/diffusion/Zed/World")] },
+          { group: "Browse Models", pages: ["cookbook/browse/page"] },
+        ],
       }],
     },
   }));

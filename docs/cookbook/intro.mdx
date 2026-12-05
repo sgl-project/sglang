@@ -13,36 +13,10 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
     page's featured hero reads the same file. */}
 <PopularModels models={popularModels} />
 
-<div className="sgc-anchor-targets" aria-hidden="true">
-  <div id="browse" />
-</div>
+## Guides
 
-## Browse Models
-
-Search and filter every cookbook model by output modality or application.
-
-<CardGroup cols={2}>
-  <Card
-    title="By Modality"
-    mode="card"
-    href="./browse/by-modality"
-    img="/cards/By-Modality-card.png"
-  />
-  <Card
-    title="By Use Case"
-    mode="card"
-    href="./browse/by-use-case"
-    img="/cards/By-Use-Case-card.png"
-  />
-</CardGroup>
-
-<div className="sgc-anchor-targets" aria-hidden="true">
-  <div id="guides" />
-</div>
-
-### By Provider
-
-Jump directly into the provider-grouped model trees for Autoregressive and Diffusion recipes. SGLang Diffusion image, video, audio, and robot action policies are in [Diffusion Models](/cookbook/diffusion/intro).
+SGLang Diffusion covers image, video, audio, and action generation; its recipes,
+robot action policies included, are in [Diffusion Models](/cookbook/diffusion/intro).
 
 <CardGroup cols={2}>
   <Card
@@ -73,5 +47,28 @@ Jump directly into the provider-grouped model trees for Autoregressive and Diffu
     mode="card"
     href="./base/benchmarks/diffusion_model_benchmark"
     img="/cards/Diffusion-benchmark-card.png"
+  />
+</CardGroup>
+
+<div className="sgc-anchor-targets" aria-hidden="true">
+  <div id="browse" />
+</div>
+
+## Browse Models
+
+Search and filter every cookbook model by output modality or application.
+
+<CardGroup cols={2}>
+  <Card
+    title="By Modality"
+    mode="card"
+    href="./browse/by-modality"
+    img="/cards/By-Modality-card.png"
+  />
+  <Card
+    title="By Use Case"
+    mode="card"
+    href="./browse/by-use-case"
+    img="/cards/By-Use-Case-card.png"
   />
 </CardGroup>

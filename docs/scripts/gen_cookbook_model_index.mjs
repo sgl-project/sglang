@@ -285,22 +285,11 @@ const modelPagesFromSidebar = (docsJson) => {
       else collect(page, section, vendor);
     }
   };
-  const isLeafGroup = (node) =>
-    typeof node === "object" && node !== null && (node.pages || []).every((p) => typeof p === "string");
-  const walkSection = (node) => {
-    const groups = (node.pages || []).filter((p) => typeof p !== "string");
-    if (!groups.length) return;
-    if (groups.every(isLeafGroup)) {
-      for (const vendor of groups) collect(vendor, node.group, vendor.group);
-      return;
-    }
-    for (const child of groups) walkSection(child);
-  };
   for (const tab of docsJson.navigation?.tabs || []) {
     if (tab.tab !== COOKBOOK_TAB) continue;
-    for (const top of tab.groups || []) {
-      for (const section of top.pages || []) {
-        if (typeof section !== "string") walkSection(section);
+    for (const section of tab.groups || []) {
+      for (const vendor of section.pages || []) {
+        if (typeof vendor !== "string") collect(vendor, section.group, vendor.group);
       }
     }
   }
