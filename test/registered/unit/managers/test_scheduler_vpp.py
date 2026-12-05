@@ -25,11 +25,13 @@ from sglang.srt.distributed.vpp_policy import (
 )
 from sglang.srt.distributed.vpp_transport import P2PWorkGroup
 from sglang.srt.managers.io_struct import FlushCacheReqInput
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_vpp_core import SchedulingVPPCore
 from sglang.srt.managers.scheduler_vpp_mixin import SchedulerVPPMixin, _snapshot_tensors
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.vpp_stage import execute_vpp_stage
@@ -2099,6 +2101,114 @@ class TestSchedulerVPP(CustomTestCase):
 
 
 class TestNativeVPPAdapter(CustomTestCase):
+    def _window_completion_fixture(self, *, shares_prefixes=False, floor=None):
+        order = []
+        req = SimpleNamespace(
+            rid="chunk",
+            # Planning/result processing may have advanced this mutable field.
+            extend_end=8192,
+            kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=4096),
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            contains_last_prefill_chunk=False,
+            disagg_prefill_chunk_end_by_rid={req.rid: 4096},
+        )
+        full_ids = torch.arange(4096, dtype=torch.int64).reshape(1, -1)
+        freed = []
+        storage = object.__new__(KVStorage)
+        storage.requests = SimpleNamespace(req_to_token=full_ids)
+
+        def free_window(sub_pool, ids, *, start_pos):
+            self.assertIn("copy_ready", order)
+            self.assertFalse(scheduler._pp_vpp_req_retained(req))
+            self.assertEqual(sub_pool, "swa")
+            freed.extend(ids.tolist())
+
+        storage._allocator = SimpleNamespace(
+            page_size=256, free_window_segment=free_window
+        )
+        cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: shares_prefixes,
+            window_retention=lambda row: (("swa", 128, floor),),
+        )
+        event = SimpleNamespace(
+            record=lambda stream: order.append("record"),
+            synchronize=lambda: order.append("copy_ready"),
+        )
+        scheduler = object.__new__(SchedulerVPPMixin)
+        scheduler.__dict__.update(
+            mbs=[batch, None],
+            mb_metadata=[SimpleNamespace(forward_done=object()), None],
+            last_mbs=[None, None],
+            _vpp_forward_batches={0: object()},
+            chunked_reqs=[req],
+            tree_cache=cache,
+            copy_stream_ctx=nullcontext(),
+            copy_stream=_Stream(),
+            schedule_stream=object(),
+            device="cpu",
+            device_module=SimpleNamespace(Event=lambda: event),
+            _pp_prep_batch_result=lambda *args: SimpleNamespace(),
+            _pp_process_batch_result=lambda *args: order.append("processed"),
+        )
+        return scheduler, req, batch, storage, full_ids, freed, order
+
+    def test_completed_chunk_returns_window_room_using_fenced_snapshot(self):
+        """A full window pool must regain room without admitting the next chunk."""
+        scheduler, req, batch, storage, full_ids, freed, order = (
+            self._window_completion_fixture()
+        )
+        original_full_ids = full_ids.clone()
+        with patch("sglang.srt.mem_cache.allocation._storage", return_value=storage):
+            scheduler._pp_vpp_finalize_rank_local_batch(0, [0, None], {})
+        self.assertEqual(freed, list(range(3840)))
+        self.assertEqual(req.kv.get_evicted_seqlen("swa"), 3840)
+        self.assertEqual(req.kv.kv_allocated_len, 4096)
+        torch.testing.assert_close(full_ids, original_full_ids, rtol=0, atol=0)
+        self.assertEqual(order, ["record", "copy_ready", "processed"])
+
+    def test_retained_chunk_waits_for_its_other_batch_before_window_retirement(self):
+        """A second batch reading the same row prevents reuse of its window pages."""
+        scheduler, req, batch, storage, _, freed, _ = self._window_completion_fixture()
+        scheduler.mbs[1] = SimpleNamespace(reqs=[req])
+        with patch("sglang.srt.mem_cache.allocation._storage", return_value=storage):
+            scheduler._pp_vpp_finalize_rank_local_batch(0, [0, 1], {})
+            self.assertEqual(freed, [])
+            self.assertEqual(req.kv.get_evicted_seqlen("swa"), 0)
+            scheduler.mbs[1] = None
+            scheduler._pp_vpp_retire_completed_windows(batch)
+        self.assertEqual(freed, list(range(3840)))
+
+    def test_completed_window_respects_tree_ownership_floor_and_is_idempotent(self):
+        """Prefix-owned and retained pages cannot be freed by chunk completion."""
+        scheduler, req, batch, storage, _, freed, _ = self._window_completion_fixture(
+            shares_prefixes=True, floor=2048
+        )
+        req.kv.cache_protected_len = 1024
+        with patch("sglang.srt.mem_cache.allocation._storage", return_value=storage):
+            scheduler._pp_vpp_finalize_rank_local_batch(0, [0, None], {})
+            scheduler._pp_vpp_retire_completed_windows(batch)
+        self.assertEqual(freed, list(range(1024, 2048)))
+        self.assertEqual(req.kv.get_evicted_seqlen("swa"), 2048)
+
+    def test_finished_or_released_chunk_is_not_retired_again(self):
+        """Final-result/abort cleanup owns pages after a request leaves continuation."""
+        for released in (False, True):
+            with self.subTest(released=released):
+                scheduler, req, _, storage, _, freed, _ = (
+                    self._window_completion_fixture()
+                )
+                if released:
+                    req.kv.req_pool_idx = None
+                else:
+                    scheduler.chunked_reqs.clear()
+                with patch(
+                    "sglang.srt.mem_cache.allocation._storage", return_value=storage
+                ):
+                    scheduler._pp_vpp_finalize_rank_local_batch(0, [0, None], {})
+                self.assertEqual(freed, [])
+
     def test_completion_fences_copy_before_retiring_batch(self):
         order = []
         event = SimpleNamespace(
