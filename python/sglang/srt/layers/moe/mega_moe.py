@@ -56,6 +56,15 @@ def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
     return _is_hip and a2a_backend.is_megamoe()
 
 
+def is_mega_moe_relu2(experts_or_config) -> bool:
+    config = getattr(experts_or_config, "moe_runner_config", experts_or_config)
+    return (
+        config is not None
+        and not getattr(config, "is_gated", True)
+        and getattr(config, "activation", None) == "relu2"
+    )
+
+
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
@@ -106,16 +115,23 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int =
         deep_gemm.set_num_sms(current_num_sms)
 
 
-def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
+def check_mega_moe_shapes(
+    hidden: int, intermediate: int, mma_type: str, *, relu2: bool = False
+) -> None:
     # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
     # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
     # from token TMA loads, so intermediate % 128 suffices, including V4.1
     # Flash's 2304-wide intermediate dimension. The MXFP4 path writes and loads
     # the intermediate SFs MN-major (token-contiguous) as well, so it needs the
-    # same 128 only.
+    # same 128 only. Non-gated ReLU2 requires intermediate % 256.
     # Keep the existing restrictions on the other MMA paths.
     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
-    align = 128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
+    if relu2:
+        align = 256
+    else:
+        align = (
+            128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
+        )
     hidden_align = 16 * scale_group
     if hidden % hidden_align != 0 or intermediate % align != 0:
         raise ValueError(
@@ -381,6 +397,10 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             # A model-owned MoE block that sizes its own buffer.
             buf = module.mega_moe_buffer()
             buffers[id(buf)] = buf
+        elif hasattr(module, "allocate_mega_moe_buffer"):
+            buf = module.allocate_mega_moe_buffer()
+            if buf is not None:
+                buffers[id(buf)] = buf
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -821,7 +841,23 @@ def build_mega_moe_experts_weights(experts) -> None:
     num_groups, n1, packed_k1 = w13.shape
     # Packed E2M1 weights hold two K elements per byte; E4M3 holds one.
     k1 = packed_k1 * (1 if mma_type == "fp8xfp8" else 2)
-    check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
+    is_gated = getattr(experts.moe_runner_config, "is_gated", True)
+    relu2 = is_mega_moe_relu2(experts)
+    if relu2:
+        # lazy: breaks mega_moe <-> ergo_mega_moe import cycle
+        from sglang.srt.layers.moe.ergo_mega_moe import (
+            check_deepgemm_relu2_megamoe_support,
+        )
+
+        check_deepgemm_relu2_megamoe_support()
+        if mma_type not in ("fp8xfp8", "fp8xfp4"):
+            raise ValueError(f"DeepGEMM MegaMoE has no ReLU2 path for {mma_type!r}.")
+    check_mega_moe_shapes(
+        hidden=k1,
+        intermediate=n1 if not is_gated else n1 // 2,
+        mma_type=mma_type,
+        relu2=relu2,
+    )
     _, n2, packed_k2 = w2.shape
     k2 = packed_k2 * (1 if mma_type == "fp8xfp8" else 2)
 
@@ -848,11 +884,14 @@ def build_mega_moe_experts_weights(experts) -> None:
     # the deep-ep path consumes the non-transposed interleaved scale and a
     # swizzle-aware activation kernel. L2 weight is untouched by the mega
     # transform, so the existing `w2_weight.data` is shared directly.
-    gran = 16 if mma_type == "mxf4xmxf4" else 8
-    w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+    if not is_gated:
+        w13_sf_interleaved, w13_interleaved = w13_sf, w13
+    else:
+        gran = 16 if mma_type == "mxf4xmxf4" else 8
+        w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+        w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
     w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
     w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
-    w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
 
     localize = _is_mega_moe_localization_enabled()
     mega_l1, mega_l2 = w13_interleaved, w2
@@ -865,6 +904,9 @@ def build_mega_moe_experts_weights(experts) -> None:
         w13_interleaved, w2 = mega_l1.transpose(0, 1), mega_l2.transpose(0, 1)
         experts._mega_moe_weights_localized = True
 
+    if relu2:
+        # DeepGEMM ReLU2 MegaMoE has no non-mega fallback; drop plain scales.
+        w13_sf_interleaved, w2_sf = w13_sf_utccp, w2_sf_utccp
     experts.w13_weight.data = w13_interleaved
     experts.w2_weight.data = w2
     experts.w13_weight_scale_inv.data = w13_sf_interleaved

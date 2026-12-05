@@ -233,6 +233,9 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "kv_cache_dtype",
                     "reasoning_parser",
                     "tool_call_parser",
+                    "default_chat_template_kwargs",
+                    "enable_strict_thinking",
+                    "grammar_backend",
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
@@ -1628,6 +1631,91 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestErgoServingBundle(CustomTestCase):
+    def test_defaults_and_explicit_overrides(self):
+        from sglang.srt.server_args import ServerArgs
+
+        for control, gb, strict, expected_strict in (
+            (True, None, None, True),
+            (False, None, None, False),
+            (True, "none", None, False),
+            (True, "outlines", None, False),
+            (True, "none", True, True),
+            (True, None, False, False),
+        ):
+            explicit = strict is not None
+            with (
+                self.subTest(control=control, gb=gb, strict=strict),
+                patch(
+                    "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer",
+                    return_value=SimpleNamespace(
+                        control_protocol=object() if control else None
+                    ),
+                ),
+            ):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    ep_size=4,
+                    speculative_algorithm="DSPARK",
+                    speculative_draft_kv_cache_dtype="fp8_e4m3" if explicit else None,
+                    grammar_backend=gb,
+                    **({"enable_strict_thinking": strict} if explicit else {}),
+                )
+                sa.resolve_once()
+                decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                expected = {
+                    "reasoning_parser": "ergo",
+                    "tool_call_parser": "ergo",
+                    "default_chat_template_kwargs": {"thinking": True},
+                    "grammar_backend": gb or "xgrammar",
+                    "enable_strict_thinking": expected_strict,
+                    "moe_runner_backend": "deep_gemm",
+                    "moe_a2a_backend": "deepep_v2",
+                    "speculative_draft_kv_cache_dtype": (
+                        "fp8_e4m3" if explicit else "bf16"
+                    ),
+                }
+                for name, value in expected.items():
+                    self.assertEqual(resolution_result(sa, name), value)
+
+    def test_megamoe_backend_validation(self):
+        from sglang.srt.arg_groups.model_override_base import dspark_dp_a2a_backends
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+        from sglang.srt.server_args import ServerArgs
+
+        self.assertIn("megamoe", dspark_dp_a2a_backends("ErgoForCausalLM"))
+
+        def run(is_sm100: bool, **kwargs):
+            with override_platform(
+                is_cuda=True, is_sm90=not is_sm100, is_sm100=is_sm100
+            ):
+                sa = ServerArgs(model_path="dummy", skip_tokenizer_init=True, **kwargs)
+                sa.resolve_once()
+                return _ergo_overrides(sa, None)
+
+        with self.assertRaisesRegex(ValueError, "Blackwell GPU"):
+            run(False, ep_size=8, moe_a2a_backend="megamoe", quantization="mxfp4")
+        with self.assertRaisesRegex(ValueError, "mxfp4 or mxfp8"):
+            run(True, ep_size=8, moe_a2a_backend="megamoe")
+        with self.assertRaisesRegex(ValueError, "enable-w4a4-mxfp4-megamoe"):
+            run(
+                True,
+                ep_size=8,
+                moe_a2a_backend="megamoe",
+                quantization="mxfp4",
+                enable_w4a4_mxfp4_megamoe=True,
+            )
+        for quant in ("mxfp4", "mxfp8"):
+            with self.subTest(quantization=quant):
+                overrides = run(
+                    True, ep_size=8, moe_a2a_backend="megamoe", quantization=quant
+                )
+                self.assertEqual(overrides["moe_runner_backend"], "deep_gemm")
+                self.assertNotIn("moe_a2a_backend", overrides)
 
 
 if __name__ == "__main__":
