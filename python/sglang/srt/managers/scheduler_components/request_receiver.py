@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import pickle
+import secrets
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -24,6 +25,7 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
+    FlushCacheReqInput,
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -34,10 +36,12 @@ from sglang.srt.managers.mm_utils import (
     has_shm_features,
     unwrap_shm_features,
 )
+from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
 )
+from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,
     SchedulerStageMetricsRecorder,
@@ -59,7 +63,6 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.rust_server.server import RustServer
-    from sglang.srt.server_args import ServerArgs
     from sglang.test.scripted_runtime.scheduler_hook import ScriptedSchedulerHook
     from sglang.test.scripted_runtime.tokenizer_recv_proxy import (
         ScriptedTokenizerRecvProxy,
@@ -68,13 +71,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _shm_consensus_groups(parallel) -> List:
+    """CPU groups whose ranks open the same SHM segments, in collective order."""
+    if parallel.attn_dp_enabled:
+        groups = []
+        if parallel.attn_tp_size > 1:
+            groups.append(parallel.attn_tp_group.cpu_group)
+        if parallel.attn_cp_size > 1:
+            groups.append(parallel.attn_cp_group.cpu_group)
+        return groups
+    if parallel.tp_size > 1:
+        return [parallel.tp_group.cpu_group]
+    return []
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerRequestReceiver:
     recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
     recv_skipper: Any
     input_blocker: Any
     mm_receiver: Any
-    server_args: ServerArgs
     model_config: ModelConfig
     max_recv_per_poll: int
     request_retirer: RequestRetirer
@@ -84,6 +100,7 @@ class SchedulerRequestReceiver:
     rust_server_mode: bool
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    mm_input_validator: Optional[MultimodalInputValidator] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -124,9 +141,17 @@ class SchedulerRequestReceiver:
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs = self._pull_raw_reqs()
+        # Drawn on the first stage's leader, before any other rank sees the requests.
+        if recv_reqs is not None and get_parallel().pp_rank == 0:
+            _draw_filler_seeds(recv_reqs)
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
+
+        # The encoder-disaggregation receiver rebuilds prompts from the text
+        # after the broadcast, so it keeps every request whole.
+        if recv_reqs and self.mm_receiver is None:
+            _drop_tokenized_input_text(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
@@ -268,7 +293,7 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _finalize_shm_features(self, recv_reqs: Optional[List]) -> None:
-        """Materialize SHM features or mark the request failed on every rank."""
+        """Prepare features and reject malformed inputs before model collectives."""
         if not recv_reqs or not self.model_config.is_multimodal:
             return
 
@@ -281,61 +306,60 @@ class SchedulerRequestReceiver:
                 (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
             ):
                 tokenized_reqs.extend(req.batch)
-        if not tokenized_reqs or not has_shm_features(tokenized_reqs):
+        if not tokenized_reqs:
+            return
+        shm = has_shm_features(tokenized_reqs)
+        if not shm and self.mm_input_validator is None:
             return
 
+        # Validation reads broadcast metadata, so every rank reaches the same
+        # verdict; only SHM opening can diverge and needs the rank consensus.
+        groups = _shm_consensus_groups(get_parallel()) if shm else []
+
         # 1. wait until every rank has opened the shared feature segments
-        parallel = get_parallel()
-        if parallel.attn_dp_enabled:
-            if parallel.attn_tp_size > 1:
-                barrier(group=parallel.attn_tp_group.cpu_group)
-            if parallel.attn_cp_size > 1:
-                barrier(group=parallel.attn_cp_group.cpu_group)
-        elif parallel.tp_size > 1:
-            barrier(group=parallel.tp_group.cpu_group)
+        for group in groups:
+            barrier(group=group)
 
         # 2. materialize independently so one bad VLM request does not stop the loop
         failed = torch.zeros(len(tokenized_reqs), dtype=torch.int32)
         for index, req in enumerate(tokenized_reqs):
-            if not has_shm_features([req]):
-                continue
             try:
-                unwrap_shm_features(req)
+                if has_shm_features([req]):
+                    unwrap_shm_features(req)
+                if self.mm_input_validator is not None and isinstance(
+                    req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
+                ):
+                    self.mm_input_validator(req.mm_inputs)
             except Exception:
                 logger.exception(
-                    "Failed to materialize shared-memory multimodal features for rid=%s",
+                    "Failed to prepare multimodal features for rid=%s",
                     req.rid,
                 )
                 discard_shm_features(req)
                 failed[index] = 1
 
         # 3. all ranks reject the same requests before entering model collectives
-        if parallel.attn_dp_enabled:
-            if parallel.attn_tp_size > 1:
-                all_reduce(
-                    failed, op=ReduceOp.MAX, group=parallel.attn_tp_group.cpu_group
-                )
-            if parallel.attn_cp_size > 1:
-                all_reduce(
-                    failed, op=ReduceOp.MAX, group=parallel.attn_cp_group.cpu_group
-                )
-        elif parallel.tp_size > 1:
-            all_reduce(failed, op=ReduceOp.MAX, group=parallel.tp_group.cpu_group)
+        for group in groups:
+            all_reduce(failed, op=ReduceOp.MAX, group=group)
 
         error = MMInputsProcessError(
-            "Failed to materialize shared-memory multimodal features on a scheduler rank."
+            "Failed to prepare multimodal features on a scheduler rank."
         )
         for index, req in enumerate(tokenized_reqs):
             if failed[index].item():
                 discard_shm_features(req)
+                if isinstance(
+                    req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
+                ):
+                    for item in req.mm_inputs.mm_items:
+                        item.release_transport_proxies()
                 req.mm_inputs = error
 
     def _split_work_and_control_reqs(self, recv_reqs: List):
         # An AbortReq arrives behind its request on this DP group's own socket;
         # the work channel keeps that order, the broadcast from global rank 0 does not.
-        work_reqs = [
-            req
-            for req in recv_reqs
+        work_reqs, control_reqs = [], []
+        for req in recv_reqs:
             if isinstance(
                 req,
                 (
@@ -345,23 +369,25 @@ class SchedulerRequestReceiver:
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
                 ),
-            )
-        ]
-        control_reqs = [
-            req
-            for req in recv_reqs
-            if not isinstance(
-                req,
-                (
-                    TokenizedGenerateReqInput,
-                    TokenizedEmbeddingReqInput,
-                    BatchTokenizedGenerateReqInput,
-                    BatchTokenizedEmbeddingReqInput,
-                    AbortReq,
-                ),
-            )
-        ]
+            ) or (isinstance(req, FlushCacheReqInput) and req.pp_probe):
+                work_reqs.append(req)
+            else:
+                control_reqs.append(req)
         return work_reqs, control_reqs
+
+
+def _draw_filler_seeds(recv_reqs: List) -> None:
+    """Give each generate request a filler seed no client can predict or set."""
+    for req in recv_reqs:
+        if isinstance(req, TokenizedGenerateReqInput):
+            tokenized_reqs = [req]
+        elif isinstance(req, BatchTokenizedGenerateReqInput):
+            tokenized_reqs = req.batch
+        else:
+            continue
+        for tokenized_req in tokenized_reqs:
+            # The seeded samplers hash each seed as uint64; any int64 works.
+            tokenized_req.filler_seed = secrets.randbits(63)
 
 
 def _broadcast_via_exchange(
@@ -383,3 +409,17 @@ def _broadcast_via_exchange(
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
     return pickle.loads(data.numpy().tobytes())
+
+
+def _drop_tokenized_input_text(recv_reqs: List) -> None:
+    """Ranks read only the ids of a tokenized text-only request, so its prompt
+    text need not be broadcast."""
+    for req in recv_reqs:
+        if (
+            isinstance(req, TokenizedGenerateReqInput)
+            and req.input_ids is not None
+            and req.mm_inputs is None
+            and not req.need_wait_for_mm_inputs
+            and not req.encoder_urls
+        ):
+            req.input_text = None

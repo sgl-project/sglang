@@ -1,20 +1,23 @@
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from prometheus_client import CollectorRegistry
 from safetensors.torch import save_file
+from torch.multiprocessing.reductions import StorageWeakRef
 
 import sglang.multimodal_gen.runtime.layers.linear as linear
 from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
-    _use_owned_base_snapshot,
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
@@ -27,6 +30,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.peft_adapter import (
     load_peft_config,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
+from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_lora
 from sglang.srt.layers import amx_utils
 from sglang.srt.utils import cpu_has_amx_support
@@ -104,6 +108,102 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
     ]
 
 
+@pytest.fixture
+def file_lora_pipeline():
+    pipeline = _make_pipeline(_make_layer())
+    pipeline._temporarily_disable_offload = lambda **kwargs: nullcontext()
+    pipeline.device = "cpu"
+    pipeline.server_args.lora_path = None
+    pipeline.modules["transformer"].param_names_mapping = {}
+    pipeline.modules["transformer"].lora_param_names_mapping = {}
+    pipeline.server_args.pipeline_config = SimpleNamespace(
+        dit_config=SimpleNamespace(
+            arch_config=SimpleNamespace(
+                param_names_mapping={}, lora_param_names_mapping={}
+            )
+        )
+    )
+    return pipeline
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["unknown_layout", "wrong_target", "missing_B", "offset_only", "missing_target"],
+)
+def test_invalid_lora_switch_keeps_active_weights_and_cache(
+    file_lora_pipeline, tmp_path, invalid
+):
+    pipeline = file_lora_pipeline
+    layer = pipeline.lora_layers["linear"]
+    pipeline.lora_layers_transformer_2 = {"other": _make_layer()}
+    previous = pipeline.lora_adapters["adapter"]
+    # Exercise rollback both when the replacement itself is invalid and when a later adapter is invalid.
+    replacement = str(tmp_path / "new.safetensors")
+    prefix = "unmapped" if invalid == "unknown_layout" else "linear"
+    save_file(
+        {k.replace("linear", prefix) + ".weight": v * 2 for k, v in previous.items()},
+        replacement,
+    )
+    invalid_weights = {
+        "unknown_layout": previous,
+        "wrong_target": {k.replace("linear", "other"): v for k, v in previous.items()},
+        "missing_B": {"linear.lora_A": previous["linear.lora_A"]},
+        "offset_only": {"linear.lora_output_offset": torch.ones(2)},
+        "missing_target": previous,
+    }
+    pipeline.lora_adapters["second"] = invalid_weights[invalid]
+    pipeline.loaded_adapter_paths["second"] = "/second"
+    x = torch.ones(1, 2)
+    with patch(_RANK_PATCH, return_value=0), torch.no_grad():
+        base = layer(x)
+        pipeline.set_lora("adapter", target="transformer", merge_mode="merge")
+        original = layer(x)
+        assert not torch.equal(original, base)
+        with pytest.raises(
+            ValueError, match="no matching A/B pair|critic .*does not exist"
+        ):
+            pipeline.set_lora(
+                ["adapter", "second"],
+                [replacement, None],
+                target=[
+                    "transformer",
+                    "critic" if invalid == "missing_target" else "transformer",
+                ],
+                merge_mode="merge",
+            )
+        assert pipeline.lora_adapters["adapter"] is previous
+        assert pipeline.loaded_adapter_paths["adapter"] == "/adapter"
+        assert "adapter" not in pipeline.loaded_adapter_files
+        assert pipeline.get_lora_status()["active"]["transformer"][0]["nicknames"] == [
+            "adapter"
+        ]
+        torch.testing.assert_close(layer(x), original, rtol=0, atol=0)
+
+
+def test_set_lora_requires_one_applicable_layer_across_selected_components(
+    file_lora_pipeline, tmp_path
+):
+    pipeline = file_lora_pipeline
+    layer = pipeline.lora_layers["linear"]
+    pipeline.lora_layers = {}
+    with patch(_RANK_PATCH, return_value=0):
+        with pytest.raises(ValueError, match="no matching A/B pair on target 'all'"):
+            pipeline.set_lora("adapter")
+        pipeline.lora_layers_transformer_2 = {"linear": layer}
+        pipeline.modules["transformer_2"] = torch.nn.Module()
+        path = str(tmp_path / "partial.safetensors")
+        weights = pipeline.lora_adapters["adapter"] | {
+            "excluded.lora_A": torch.ones(1, 2)
+        }
+        save_file({k + ".weight": v for k, v in weights.items()}, path)
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline.logger.info"
+        ) as info:
+            pipeline.set_lora("adapter", path, target="all", merge_mode="merge")
+        assert any(call.args[-1] == "excluded" for call in info.call_args_list)
+        assert layer.merged
+
+
 @pytest.mark.parametrize("operation", ["set", "merge", "unmerge", "deactivate"])
 @torch.no_grad()
 def test_lora_mutations_preserve_independent_conditioning(operation):
@@ -166,9 +266,7 @@ def test_merge_cache_only_accepts_cpu_backed_weights(tmp_path, monkeypatch):
     )
     assert cache_root() != before
 
-    resident_layer = BaseLayerWithLoRA(
-        torch.nn.Linear(2, 2, bias=False, device="meta"), snapshot_base=False
-    )
+    resident_layer = BaseLayerWithLoRA(torch.nn.Linear(2, 2, bias=False, device="meta"))
     resident_cache = pipeline._merge_cache_for(
         "transformer",
         {"linear": resident_layer},
@@ -179,24 +277,57 @@ def test_merge_cache_only_accepts_cpu_backed_weights(tmp_path, monkeypatch):
     assert resident_cache is None
 
 
-def test_zero_copy_snapshot_is_limited_to_cpu_backed_layers():
-    assert not _use_owned_base_snapshot(False, "cpu")
-    assert not _use_owned_base_snapshot(False, "meta")
-    assert _use_owned_base_snapshot(False, "cuda")
-    assert not _use_owned_base_snapshot(False, "cuda", numel=1)
-    assert _use_owned_base_snapshot(True, "cpu")
+@pytest.mark.parametrize("column_parallel", [False, True])
+def test_dynamic_lora_releases_rebound_base_storage(column_parallel):
+    if column_parallel:
+        group = SimpleNamespace(world_size=1, rank_in_group=0)
+        base = linear.ColumnParallelLinear(4, 4, bias=False, tp_group=group)
+    else:
+        base = torch.nn.Linear(4, 4, bias=False)
+    old_storage = StorageWeakRef(base.weight.untyped_storage())
+    layer = wrap_with_lora_layer(base, lora_rank=1, lora_alpha=1)
+    layer.set_lora_weights(torch.ones(1, 4), torch.ones(4, 1), merge_weights=False)
+    # Offload and IPC can rebind the parameter after the wrapper was installed.
+    base.weight.data = torch.full_like(base.weight, 2)
+    assert layer.cpu_weight is None
+    assert old_storage.expired()
 
-    cpu_layer = wrap_with_lora_layer(
-        torch.nn.Linear(2, 2, bias=False), snapshot_base=False
-    )
-    assert cpu_layer is not None
-    assert cpu_layer._base_is_view
 
-    meta_layer = wrap_with_lora_layer(
-        torch.nn.Linear(2, 2, bias=False, device="meta"), snapshot_base=False
-    )
-    assert meta_layer is not None
-    assert meta_layer._base_is_view
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_set_lora_dynamic_merge_dynamic_roundtrip(device):
+    layer = wrap_with_lora_layer(torch.nn.Linear(2, 2, bias=False, device=device))
+    pipeline = _make_pipeline(layer)
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+    original = layer.weight.detach().clone()
+    x = torch.tensor([[1.0, 2.0]], device=device)
+    pipeline.lora_adapters["adapter"] = {
+        name: tensor.to(device)
+        for name, tensor in pipeline.lora_adapters["adapter"].items()
+    }
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora("adapter", strength=0.5)
+        assert layer.cpu_weight is None
+        expected = x @ original.T + 1.5
+        torch.testing.assert_close(layer(x), expected)
+        pipeline.set_lora("adapter", strength=0.5, merge_mode="merge")
+        assert layer.merged
+        torch.testing.assert_close(layer.cpu_weight, original.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(layer(x), expected)
+        pipeline.set_lora("adapter", strength=0.5, merge_mode="dynamic")
+        assert not layer.merged and layer.cpu_weight is None
+        torch.testing.assert_close(layer.weight, original, rtol=0, atol=0)
+        torch.testing.assert_close(layer(x), expected)
 
 
 def test_quantized_base_uses_dynamic_lora_in_auto_mode():
@@ -434,6 +565,74 @@ def test_merged_lora_still_uses_weight_update_context():
     assert pipeline.is_lora_merged["transformer"]
 
 
+def test_ipc_lora_sync_updates_pipeline_state():
+    """After an IPC LoRA sync, set_lora must reapply and unmerge must restore base."""
+    layer = _make_layer()
+    base_weight = layer.base_layer.weight.detach().clone()
+    pipeline = _make_pipeline(layer)
+    pipeline.server_args.lora_merge_mode = "merge"
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="merge"
+        )
+    synced = [
+        ("linear.lora_A", torch.full((1, 2), 3.0)),
+        ("linear.lora_B", torch.ones(2, 1)),
+    ]
+    ok, message = WeightsUpdater(pipeline).update_weights_from_tensor(
+        {"transformer": synced}, weight_update_mode="lora_merge"
+    )
+    assert ok, message
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="merge"
+        )
+    torch.testing.assert_close(layer.base_layer.weight, base_weight + 1)
+
+    pipeline.unmerge_lora_weights()
+    torch.testing.assert_close(layer.base_layer.weight, base_weight)
+
+
+@pytest.mark.parametrize("merge_mode", ["merge", "dynamic"])
+def test_ipc_lora_sync_reconciles_layers_omitted_from_payload(merge_mode):
+    """A partial IPC sync must disable omitted layers and not leave them merged."""
+    layer, other = _make_layer(), _make_layer()
+    base_weight = other.base_layer.weight.detach().clone()
+    pipeline = _make_pipeline(layer)
+    pipeline.lora_layers["other"] = other
+    pipeline.lora_adapters["adapter"]["other.lora_A"] = torch.ones(1, 2)
+    pipeline.lora_adapters["adapter"]["other.lora_B"] = torch.ones(2, 1)
+    pipeline.server_args.lora_merge_mode = merge_mode
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode=merge_mode
+        )
+    expect_merged = merge_mode == "merge"
+    assert layer.merged == expect_merged and other.merged == expect_merged
+    assert not other.disable_lora
+
+    synced = [
+        ("linear.lora_A", torch.full((1, 2), 3.0)),
+        ("linear.lora_B", torch.ones(2, 1)),
+    ]
+    ok, message = WeightsUpdater(pipeline).update_weights_from_tensor(
+        {"transformer": synced}, weight_update_mode="lora_merge"
+    )
+    assert ok, message
+    assert not other.merged
+    assert other.disable_lora
+    assert not layer.disable_lora
+    torch.testing.assert_close(other.base_layer.weight, base_weight)
+    assert pipeline.is_lora_merged["transformer"] == layer.merged
+
+    pipeline.unmerge_lora_weights()
+    torch.testing.assert_close(other.base_layer.weight, base_weight)
+
+
 def test_repeated_auto_lora_kept_unmerged_is_skipped():
     layer = BaseLayerWithLoRA(torch.nn.Linear(64, 96, bias=False, dtype=torch.bfloat16))
     pipeline = _make_pipeline(layer)
@@ -505,6 +704,43 @@ def test_lora_alpha_override_updates_cached_adapter_scale():
     assert pipeline.loaded_adapter_alphas["adapter"] == 8
     assert layer.lora_rank == 1
     assert layer.lora_alpha == 8
+
+
+def _rank0_download_fails(rank, init_method):
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        pipeline = _make_pipeline(_make_layer())
+        pipeline.server_args.lora_path = None
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline.maybe_download_lora",
+                side_effect=(
+                    OSError("404 org/typo")
+                    if rank == 0
+                    else AssertionError("rank 1 must not download")
+                ),
+            ),
+            pytest.raises(OSError if rank == 0 else RuntimeError, match="404 org/typo"),
+        ):
+            pipeline.load_lora_adapter("org/typo", "typo", rank=rank)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rank0_download_failure_raises_on_every_rank(tmp_path):
+    """A failed rank-0 LoRA download must fail every rank, not hang the others."""
+    mp.spawn(
+        _rank0_download_fails,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        join=True,
+    )
 
 
 def test_fractional_layer_alpha_scales_merged_delta():
@@ -594,13 +830,13 @@ def test_lora_exact_file_url_needs_no_weight_name(tmp_path):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("offloaded", [False, True])
-def test_view_merge_restores_exact_base_after_strength_changes(dtype, offloaded):
+def test_merge_restores_exact_base_after_strength_changes(dtype, offloaded):
     torch.manual_seed(0)
     base = torch.nn.Linear(4, 4, bias=False, dtype=dtype)
+    layer = wrap_with_lora_layer(base, lora_rank=2, lora_alpha=2)
+    assert layer.cpu_weight is None
+    base.weight.data = torch.randn_like(base.weight)
     original = base.weight.detach().clone()
-    layer = wrap_with_lora_layer(base, lora_rank=2, lora_alpha=2, snapshot_base=False)
-    assert layer is not None
-    assert layer._base_is_view
     stored = base.weight.detach()
     if offloaded:
         base._packed_weight_cpu = stored
@@ -608,13 +844,12 @@ def test_view_merge_restores_exact_base_after_strength_changes(dtype, offloaded)
     A = torch.randn(2, 4)
     B = torch.randn(4, 2)
     layer.set_lora_weights(A, B, clear_existing=True, merge_weights=False)
-    assert layer._base_is_view
+    assert layer.cpu_weight is None
     for strength in (1.0, 0.0, 0.5, 1.0):
         layer.set_lora_weights(
             A, B, strength=strength, clear_existing=True, merge_weights=True
         )
         assert layer.merged
-        assert not layer._base_is_view
         torch.testing.assert_close(layer.cpu_weight, original, rtol=0, atol=0)
         if strength == 0:
             torch.testing.assert_close(stored, original, rtol=0, atol=0)
@@ -628,10 +863,11 @@ def test_view_merge_restores_exact_base_after_strength_changes(dtype, offloaded)
 def test_cached_merge_restores_untouched_base_view():
     base = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
     original = base.weight.detach().clone()
-    layer = wrap_with_lora_layer(base, lora_rank=2, lora_alpha=2, snapshot_base=False)
+    layer = wrap_with_lora_layer(base, lora_rank=2, lora_alpha=2)
     layer.set_lora_weights(torch.ones(2, 4), torch.ones(4, 2), merge_weights=False)
-    layer.install_merged_weight(original + 2, base.weight.detach())
-    assert layer._base_is_view
+    base_view = base.weight.detach()
+    layer.install_merged_weight(original + 2, base_view)
+    assert layer.cpu_weight.data_ptr() == base_view.data_ptr()
     torch.testing.assert_close(layer.cpu_weight, original, rtol=0, atol=0)
     layer.unmerge_lora_weights()
     torch.testing.assert_close(base.weight, original, rtol=0, atol=0)

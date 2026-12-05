@@ -29,6 +29,10 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
+from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
@@ -57,6 +61,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import envs, logger
+from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
 @dataclasses.dataclass
@@ -217,12 +222,16 @@ def _forget_parent_executor_wakeups():
 
 
 def _init_cpu_worker(media_url_policy: tuple) -> None:
+    kill_itself_when_parent_died()
     _forget_parent_executor_wakeups()
+    clear_inherited_media_budget()
     # A spawned worker starts from the default media policy, not the server's.
     configure_media_url_security(*media_url_policy)
 
 
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+    causal_media_prefix_models = ()
+    causal_media_prefix_modalities = (Modality.IMAGE,)
     models = []
     # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
     # process shares its GPU with the scheduler).
@@ -272,6 +281,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             media_url_max_file_size_mb=get_mm().media_url_max_file_size_mb,
             media_url_timeout=get_mm().media_url_timeout,
             allow_local_media_files=get_mm().allow_local_media_files,
+            allow_private_media_hosts=get_mm().allow_private_media_hosts,
+            allowed_local_media_paths=get_mm().allowed_local_media_paths,
         )
         MultimodalProcessorMixin._initialize_processor(
             self, hf_config, _processor, processor_config=processor_config
@@ -1384,7 +1395,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             input_ids = tokenizer(
                 base_output.input_text,
                 return_tensors="pt",
-                add_special_tokens=True,
+                add_special_tokens=kwargs.get("add_special_tokens", True),
             ).input_ids.flatten()
             return [], input_ids, {}
 
@@ -1503,7 +1514,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             input_ids = tokenizer(
                 base_output.input_text,
                 return_tensors="pt",
-                add_special_tokens=True,
+                add_special_tokens=kwargs.get("add_special_tokens", True),
             ).input_ids.flatten()
 
         # Add offsets to all items
@@ -1568,8 +1579,21 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             changed |= item.bind_processor_fingerprint(self.processor_fingerprint)
         return changed
 
+    @property
+    def supports_causal_media_prefix(self) -> bool:
+        if not self.causal_media_prefix_models:
+            return False
+        return supports_causal_media_architectures(
+            getattr(self.hf_config, "architectures", None),
+            processor_models=self.causal_media_prefix_models,
+        )
+
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
         """Common frontend boundary, including model-specific processor paths."""
+        output.causal_media_prefix = self.supports_causal_media_prefix and all(
+            item.modality in self.causal_media_prefix_modalities
+            for item in output.mm_items
+        )
         if (
             self._bind_cache_namespaces(output.mm_items)
             and output.padded_input_ids is not None
