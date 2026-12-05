@@ -914,6 +914,17 @@ def _is_dsv4_npu(pool) -> bool:
     return isinstance(pool, DSV4NPUTokenToKVPool)
 
 
+def registers_plain_block_scales(token_to_kv_pool) -> bool:
+    """Whether a plain MHA pool registers its scales as one BLOCK_SCALE entry,
+    sent and checksummed as every page of the prompt."""
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
+
+    return isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
+        type(token_to_kv_pool) is MHATokenToKVPool
+        and token_to_kv_pool.k_scale_buffer is not None
+    )
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
@@ -975,10 +986,7 @@ def _static_state_entries(
             )
         )
 
-    if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
-        type(token_to_kv_pool) is MHATokenToKVPool
-        and token_to_kv_pool.k_scale_buffer is not None
-    ):
+    if registers_plain_block_scales(token_to_kv_pool):
         # Block scales travel with the quantized payload they describe
         # (MXFP8 and the per-token FP4 recipes).
         add(

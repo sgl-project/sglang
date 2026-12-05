@@ -132,6 +132,15 @@ def _state_indices(
             req.kv.req_pool_idx, start_idx:seq_len
         ]
         return _to_page_indices_gpu(kv_full, device_page_size)
+    from sglang.srt.mem_cache.static_kv_storage import registers_plain_block_scales
+
+    if registers_plain_block_scales(pool):
+        # The BLOCK_SCALE payload (_full_kv_pages_payload) sends every page of
+        # the prompt, the decode cached prefix included.
+        kv_full = scheduler.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, :seq_len
+        ]
+        return _to_page_indices_gpu(kv_full, pool.page_size)
     return None
 
 

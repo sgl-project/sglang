@@ -8,10 +8,11 @@ import msgspec
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
+from sglang.srt.disaggregation.checksum import _state_indices
 from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
 from sglang.srt.mem_cache.kv_cache_builder import _has_per_token_kv_scales
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -26,6 +27,7 @@ def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
     get/load_cpu_copy and the PD registration read are set up."""
     pool = object.__new__(MHATokenToKVPool)
     pool.layer_num = LAYERS
+    pool.start_layer = 0
     pool.page_size = PAGE
     pool.use_hnd = False
     pool.cpu_offloading_chunk_size = chunk_size
@@ -145,6 +147,25 @@ class TestRetractionBackupScaleCheck(CustomTestCase):
         # The base scale buffers report TOKEN for this pool; reading them moved
         # NPU ModelSlim decode to cpu_tensor, whose copy drops the K scales.
         self.assertFalse(_has_per_token_kv_scales(_as(_ModelSlimLikePool, _pool())))
+
+
+class TestPDScaleChecks(CustomTestCase):
+    def test_checksum_digests_every_prompt_page_of_block_scales(self):
+        # The BLOCK_SCALE payload sends every page of the prompt, so both peers
+        # must digest those pages, the decode cached prefix included.
+        scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=PAGE),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(32).reshape(1, -1) + 8
+            ),
+        )
+        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+        for cls in (MHATokenToKVPool, MHATokenToKVPoolMXFP8):
+            with self.subTest(pool=cls.__name__):
+                pool = _as(cls, _pool())
+                scheduler.token_to_kv_pool_allocator.get_kvcache = lambda: pool
+                rows = _state_indices(scheduler, req, seq_len=10, start_idx=4)
+                self.assertEqual(rows.tolist(), [2, 3, 4])
 
 
 if __name__ == "__main__":
