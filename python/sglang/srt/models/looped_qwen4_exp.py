@@ -110,7 +110,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         self.cross_pass_mixers = nn.ModuleDict()
         for p in range(1, self.num_passes):
             for lid in self.mixer_layers:
-                self.cross_pass_mixers[f"{p}.{lid}"] = HCCrossPassMixer(
+                self.cross_pass_mixers[f"{p}_{lid}"] = HCCrossPassMixer(
                     self.hc_count, self.hidden_size, rank, eps, delta_rms_match
                 )
 
@@ -128,10 +128,10 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         )
 
     def _validate(self, config) -> None:
-        if not 0 <= self.core_start < self.core_end <= self.num_layers:
+        if not 0 <= self.core_start < self.core_end <= len(self.layers):
             raise ValueError(
                 f"loop core [{self.core_start}, {self.core_end}) must lie within "
-                f"{self.num_layers} layers"
+                f"{len(self.layers)} layers"
             )
         if self.num_passes < 1:
             raise ValueError(f"num_passes must be >= 1, got {self.num_passes}")
@@ -159,7 +159,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         if self.share_cache or pass_idx == 0:
             return layer_id
         core = self.core_end - self.core_start
-        return self.num_layers + (pass_idx - 1) * core + layer_id - self.core_start
+        return len(self.layers) + (pass_idx - 1) * core + layer_id - self.core_start
 
     def forward(
         self,
@@ -178,6 +178,9 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
 
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+        from sglang.srt.layers.layer_boundary.residual.batch import (
+            clear as clear_residual_batch,
+        )
         from sglang.srt.models.qwen4_exp import (
             _commit_ple_batch,
             _MixStreams,
@@ -247,16 +250,21 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         for pass_idx in range(self.num_passes):
             if pass_idx:
                 hidden_states = self.workspace_entries[pass_idx - 1](anchor, m_prev)
-                # A new pass restarts the HC norm chain: the bridges produced a
-                # fresh widened state that no layer has normalized yet.
+                # A bridge returns a new tensor, and a new pass restarts the HC
+                # norm chain: no layer has normalized this state yet, and the
+                # residual stream's object-identity contract must be reset.
                 prepared_norm = None
+                clear_residual_batch(forward_batch)
+                residual_batch.start(forward_batch)
             if pass_idx == 0:
                 m_first = None
             for i in range(self.core_start, self.core_end):
                 if pass_idx and i in self.mixer_layers:
-                    mixer = self.cross_pass_mixers[f"{pass_idx}.{i}"]
+                    mixer = self.cross_pass_mixers[f"{pass_idx}_{i}"]
                     hidden_states = mixer(hidden_states, m_prev)
                     prepared_norm = None
+                    clear_residual_batch(forward_batch)
+                    residual_batch.start(forward_batch)
                 run_layer(i)
             if pass_idx == 0:
                 m_first = hidden_states
@@ -269,6 +277,8 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
                 hidden_states, ref, self.cd_omega, self.hc_count
             )
             prepared_norm = None
+            clear_residual_batch(forward_batch)
+            residual_batch.start(forward_batch)
 
         # Coda: run once.
         for i in range(self.core_end, self.end_layer):
@@ -277,14 +287,22 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         _commit_ple_batch(batch=ple_batch, forward_batch=forward_batch)
 
         hc_hidden_states = hidden_states
-        self.last_hc_hidden_states = hc_hidden_states
         hidden_states = residual_batch.final_norm(
             hidden_states,
             forward_batch,
             _MixStreams(self.hyper_connection_mixer, prepared_norm),
         )
+        # This override replaces Qwen4ExpVLModel.forward, so it must apply that
+        # wrapper's unwrap itself: the caller expects a single tensor, and
+        # last_hc_hidden_states is read afterwards by the CausalLM wrapper.
         if not forward_batch.forward_mode.is_idle():
-            return hidden_states, hc_hidden_states
+            self.last_aux_hidden_states = aux_hidden_states
+            self.last_hc_hidden_states = self._captured_hc_hidden_states(
+                hc_hidden_states, input_ids, forward_batch
+            )
+            if self.layers_to_capture:
+                return hidden_states, self.last_aux_hidden_states
+            return hidden_states
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states
@@ -344,7 +362,7 @@ def _load_sidecar(model: LoopedQwen4ExpModel, adapter: str, num_passes: int) -> 
         put(entry.gm, f"pass.{p}.workspace_entry.gm")
 
         for lid in model.mixer_layers:
-            mixer = model.cross_pass_mixers[f"{p}.{lid}"]
+            mixer = model.cross_pass_mixers[f"{p}_{lid}"]
             put(mixer.norm.weight, f"mixer.{lid}.norm.weight")
             put(mixer.mix_a_t, f"mixer.{lid}.mix_a_t")
             put(mixer.mix_b_t, f"mixer.{lid}.mix_b_t")

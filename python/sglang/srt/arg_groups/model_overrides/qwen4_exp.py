@@ -17,7 +17,10 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 
-@_register_for("Qwen4ExpForConditionalGeneration")
+@_register_for(
+    "Qwen4ExpForConditionalGeneration",
+    "LoopedQwen4ExpForConditionalGeneration",
+)
 def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     """Compressed QSA must own ``page_size`` here,
     so the qwen3_5 hybrid attention-shape policy is restated rather than shared.

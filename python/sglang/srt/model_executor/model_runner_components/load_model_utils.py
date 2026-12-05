@@ -388,7 +388,12 @@ def load_model_with_memory_saver(
 
     if not is_draft_worker:
         architectures = model_config.hf_config.architectures or []
-        is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+        # List membership, not a substring test: a looped subclass such as
+        # LoopedQwen4ExpForConditionalGeneration subclasses the same model and
+        # needs the same PLE offload path, but is a distinct list element.
+        is_qwen4_exp = any(
+            "Qwen4ExpForConditionalGeneration" in arch for arch in architectures
+        )
         ple_offload_embedding = get_exec().offload.ple_offload_embedding
         if ple_offload_embedding and not is_qwen4_exp:
             raise ValueError(
