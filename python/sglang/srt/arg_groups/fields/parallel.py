@@ -257,7 +257,13 @@ class Parallel(msgspec.Struct):
         "experts when they would be replicated), and gathers a layer's full weights "
         "over NVLink just before it runs. Must divide the attention-DP size. Saves "
         "~(1 - 1/N) of those weights per rank (about 53 GB for K3 at attention TP 1, "
-        "N=8) for one layer-weight gather per sharded layer per forward.",
+        "N=8) for one layer-weight gather per sharded layer per forward. Without "
+        "attention DP (pure TP) it shards only the replicated shared experts "
+        "(EP all-to-all MoE, --shared-experts-tp-size 1) over groups of N "
+        "consecutive TP ranks, which must divide the TP size; each rank then runs "
+        "them whole on its own LayerNorm-SP rows. With N equal to the TP size, "
+        "passes outside LayerNorm SP run them TP-sharded on each rank's shard and "
+        "gather nothing.",
     ] = None
     enable_layernorm_sp: A[
         bool,
