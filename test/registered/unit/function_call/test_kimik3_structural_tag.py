@@ -78,6 +78,22 @@ def _tool(name="weather", strict=True):
     )
 
 
+def _single_string_tool(schema):
+    return Tool(
+        type="function",
+        function=Function(
+            name="f",
+            strict=True,
+            parameters={
+                "type": "object",
+                "properties": {"s": schema},
+                "required": ["s"],
+                "additionalProperties": False,
+            },
+        ),
+    )
+
+
 def _argument(key, argument_type, value):
     return (
         f'<|open|>argument key="{key}" type="{argument_type}"<|sep|>'
@@ -193,6 +209,91 @@ def test_strict_schema_rejects_invalid_parameters(arguments):
     grammar = _grammar([_tool()], tool_choice="required")
 
     assert not _accepts(grammar, _tools_section(_call("weather", 1, *arguments)))
+
+
+def _single_string_call(value):
+    return _tools_section(_call("f", 1, _argument("s", "string", value)))
+
+
+def test_strict_string_min_length_rejects_close_marker():
+    grammar = _grammar(
+        [_single_string_tool({"type": "string", "minLength": 20})],
+        tool_choice="required",
+    )
+
+    assert not _accepts(grammar, _single_string_call("a" * 10))
+    assert _accepts(grammar, _single_string_call("a" * 20))
+    assert _accepts(grammar, _single_string_call("a" * 25))
+    # The close marker must not appear inside the value: the server stops
+    # the call at `<|close|>tools<|sep|>`, so it would truncate the call.
+    assert not _accepts(
+        grammar, _single_string_call("a" * 10 + "<|close|>tools<|sep|>" + "b" * 5)
+    )
+    # A `<` that is not the close marker stays allowed once minLength is met.
+    assert _accepts(grammar, _single_string_call("a" * 20 + "<b"))
+
+
+def test_strict_string_min_length_masks_close_token_below_min_length():
+    structural_tag = get_kimik3_structural_tag(
+        [_single_string_tool({"type": "string", "minLength": 20})],
+        tool_choice="required",
+    )
+    matcher = xgr.GrammarMatcher(_TOKEN_COMPILER.compile_structural_tag(structural_tag))
+    prefix = (
+        '<|open|>tools<|sep|><|open|>call tool="f" index="1"<|sep|>'
+        '<|open|>argument key="s" type="string"<|sep|>'
+    )
+    for token_id in _encode_with_close_token(prefix):
+        assert matcher.accept_token(token_id)
+    for _ in range(10):
+        assert matcher.accept_token(ord("a"))
+    bitmask = xgr.allocate_token_bitmask(1, _TOKENIZER_INFO.vocab_size)
+    matcher.fill_next_token_bitmask(bitmask)
+    assert not bool((bitmask[0, _CLOSE_TOKEN_ID // 32] >> (_CLOSE_TOKEN_ID % 32)) & 1)
+    for _ in range(10):
+        assert matcher.accept_token(ord("a"))
+    matcher.fill_next_token_bitmask(bitmask)
+    assert bool((bitmask[0, _CLOSE_TOKEN_ID // 32] >> (_CLOSE_TOKEN_ID % 32)) & 1)
+
+
+def test_strict_string_max_length_rejects_close_marker():
+    grammar = _grammar(
+        [_single_string_tool({"type": "string", "maxLength": 25})],
+        tool_choice="required",
+    )
+
+    assert _accepts(grammar, _single_string_call("a" * 25))
+    assert not _accepts(grammar, _single_string_call("a" * 26))
+    assert not _accepts(grammar, _single_string_call("hi<|close|>tools<|sep|>"))
+
+
+def test_strict_string_min_max_length_bounds():
+    grammar = _grammar(
+        [_single_string_tool({"type": "string", "minLength": 5, "maxLength": 5})],
+        tool_choice="required",
+    )
+
+    assert _accepts(grammar, _single_string_call("abcde"))
+    assert not _accepts(grammar, _single_string_call("abcd"))
+    assert not _accepts(grammar, _single_string_call("abcdef"))
+
+
+def test_strict_string_length_counts_characters():
+    grammar = _grammar(
+        [_single_string_tool({"type": "string", "minLength": 2})],
+        tool_choice="required",
+    )
+
+    assert not _accepts(grammar, _single_string_call("é"))
+    assert _accepts(grammar, _single_string_call("éé"))
+
+    grammar = _grammar(
+        [_single_string_tool({"type": "string", "maxLength": 2})],
+        tool_choice="required",
+    )
+
+    assert _accepts(grammar, _single_string_call("éé"))
+    assert not _accepts(grammar, _single_string_call("ééé"))
 
 
 def test_required_allows_response_prefix_but_requires_tools():
