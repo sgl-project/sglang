@@ -499,7 +499,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Fuse q/k normalization and rope rotary embedding into one "
             "kernel. By default this is enabled on XPU and for Qwen3 attention "
-            "on ROCm, and disabled elsewhere. "
+            "on ROCm, and for BF16 dense Qwen3 on Hopper. "
             "Pass --enable-fused-qk-norm-rope or --no-enable-fused-qk-norm-rope "
             "to force it either way.",
             action=argparse.BooleanOptionalAction,
