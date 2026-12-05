@@ -4,6 +4,37 @@
 
 namespace {
 
+struct ExtendIndexMapping {
+  const int64_t* data;
+  int64_t size;
+  int64_t page_size;
+
+  int64_t operator()(int64_t token) const {
+    if (data == nullptr) {
+      return token;
+    }
+    if (token < 0) {
+      return page_size == 1 && token == -1 ? data[size - 1] : 0;
+    }
+    int64_t page = token / page_size;
+    TORCH_CHECK(page < size, "extend: KV id exceeds index mapping");
+    int64_t physical = data[page];
+    return physical < 0 && page_size > 1 ? 0 : physical * page_size + token % page_size;
+  }
+};
+
+template <typename index_t, int64_t BLOCK_N>
+const index_t*
+extend_block_indices(const index_t* row, int64_t count, ExtendIndexMapping mapping, index_t (&mapped)[BLOCK_N]) {
+  if (mapping.data == nullptr) {
+    return row;
+  }
+  for (int64_t n = 0; n < count; ++n) {
+    mapped[n] = mapping(row[n]);
+  }
+  return mapped;
+}
+
 // [NOTE]: extend attention for CPU
 //   1. BLOCK_M and BLOCK_N tuned for various seq lengths
 //   2. can handle non-contiguous k_extend and v_extend
@@ -34,6 +65,8 @@ void extend_attention_kernel_impl(
     const float* __restrict__ v_buf_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
+    int64_t req_row_stride,
+    ExtendIndexMapping mapping,
     const int64_t* __restrict__ seq_lens,
     const int64_t* __restrict__ encoder_lens,
     const index_t* __restrict__ extend_seq_lens,
@@ -106,6 +139,7 @@ void extend_attention_kernel_impl(
 
     alignas(64) float s_prime[BLOCK_M];
     alignas(64) float m_prime[BLOCK_M];
+    alignas(64) index_t mapped_indices[BLOCK_N];
 
     for (int i = begin; i < end; ++i) {
       // seq_len = prefix + extend
@@ -116,11 +150,10 @@ void extend_attention_kernel_impl(
       int seq_extend_start_loc = extend_start_loc[bs];
 
       int req_pool_id = req_pool_indices[bs];
-      const int64_t req_to_token_row_offset = static_cast<int64_t>(req_pool_id) * max_context_len;
       int kv_offset = (has_encoder_lens && (!is_cross_attn)) ? encoder_lens[bs] : 0;
       TORCH_CHECK(seq_len_prefix >= 0, "prefix len < 0!");
-      TORCH_CHECK(seq_len <= max_context_len, "seq_len out of scope!");
-      TORCH_CHECK(req_pool_id < max_num_reqs, "req_pool_id out of scope!");
+      TORCH_CHECK(kv_offset >= 0 && kv_offset + seq_len <= max_context_len, "seq_len out of scope!");
+      TORCH_CHECK(req_pool_id >= 0 && req_pool_id < max_num_reqs, "req_pool_id out of scope!");
 
       if (is_prefix_skipped) {
         TORCH_CHECK(seq_len_prefix == 0, "extend attention: expect seq_len_prefix to be 0, got ", seq_len_prefix);
@@ -158,6 +191,11 @@ void extend_attention_kernel_impl(
       int kv_end = is_cross_attn ? encoder_lens[bs] : (kv_from_cache ? seq_len_prefix + m + m_size : seq_len_prefix);
       for (int n = kv_start; n < kv_end; n += BLOCK_N) {
         int n_size = std::min(BLOCK_N, kv_end - n);
+        const index_t* indices = extend_block_indices(
+            req_to_token + static_cast<int64_t>(req_pool_id) * req_row_stride + n + kv_offset,
+            n_size,
+            mapping,
+            mapped_indices);
 
         // `n_size` is K in 2nd gemm, pad to TILE_K;
         const int padded_n_size = div_up(n_size, TILE_K) * TILE_K;
@@ -167,7 +205,7 @@ void extend_attention_kernel_impl(
             /*    dst */ Btmp,
             /*    src */ k_buffer + head_kv_id * k_strideH,
             /* src_scale*/ k_buf_scale,
-            /*    ind */ req_to_token + req_to_token_row_offset + n + kv_offset,
+            /*    ind */ indices,
             /*     N  */ n_size,
             /*     K  */ head_size,
             /* ld_src */ k_strideN,
@@ -222,7 +260,7 @@ void extend_attention_kernel_impl(
             /*    dst */ Btmp,
             /*    src */ v_buffer + head_kv_id * v_strideH,
             /* src_scale*/ v_buf_scale,
-            /*    ind */ req_to_token + req_to_token_row_offset + n + kv_offset,
+            /*    ind */ indices,
             /*     K  */ n_size,
             /*     N  */ head_size_v,
             /* ld_src */ v_strideN,
@@ -398,6 +436,8 @@ inline int resize_buffer(at::Tensor& buffer, int num_threads, int head_size, int
         v_buf_scale_ptr,                                                                   \
         req_to_token.data_ptr<index_t>(),                                                  \
         req_pool_indices.data_ptr<int64_t>(),                                              \
+        req_to_token.stride(0),                                                            \
+        mapping,                                                                           \
         seq_lens.data_ptr<int64_t>(),                                                      \
         encoder_lens_t.data_ptr<int64_t>(),                                                \
         extend_seq_lens.data_ptr<index_t>(),                                               \
@@ -475,6 +515,8 @@ void extend_attention_cpu(
     std::optional<at::Tensor> encoder_lens,
     std::optional<at::Tensor> sinks,
     std::optional<at::Tensor> tree_mask,
+    std::optional<at::Tensor> kv_index_mapping,
+    int64_t kv_mapping_page_size,
     bool is_causal = true) {
   TORCH_CHECK(k_extend_opt.has_value() == v_extend_opt.has_value(), "k_extend and v_extend must be given together");
   // A KV-shared layer (Gemma 4) passes no extend K/V - the layer it shares with
@@ -495,6 +537,21 @@ void extend_attention_cpu(
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(v_extend);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(k_buffer);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(v_buffer);
+  CHECK_DIM(2, req_to_token);
+  TORCH_CHECK(req_to_token.stride(1) == 1, "extend: request table columns must be contiguous");
+  CHECK_CONTIGUOUS(req_pool_indices);
+  CHECK_CONTIGUOUS(seq_lens);
+
+  ExtendIndexMapping mapping{nullptr, 0, kv_mapping_page_size};
+  if (kv_index_mapping.has_value()) {
+    const auto& table = kv_index_mapping.value();
+    CHECK_DIM(1, table);
+    CHECK_CONTIGUOUS(table);
+    TORCH_CHECK(table.device().is_cpu() && table.scalar_type() == at::kLong, "extend: mapping must be CPU int64");
+    TORCH_CHECK(table.numel() > 0 && kv_mapping_page_size > 0, "extend: invalid index mapping size");
+    mapping.data = table.data_ptr<int64_t>();
+    mapping.size = table.numel();
+  }
 
   int num_seqs = seq_lens.size(0);
   int max_num_reqs = req_to_token.size(0);
