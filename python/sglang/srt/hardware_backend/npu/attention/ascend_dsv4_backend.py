@@ -4106,6 +4106,11 @@ class DeepseekV4AscendAttnBackend(
                 "DeepSeek-V4.1 prefill graph requires PP=1 (the mHC "
                 "pre-mix hand-off across pipeline stages is not wired)."
             )
+        if self.request_window is not None and self._is_dspark_algorithm:
+            raise ValueError(
+                "NPU V4.1 breakable prefill with encoder SWA replay requires "
+                "DSpark to be disabled."
+            )
         self._validate_v41_candidate_spec()
         return True
 
@@ -5775,11 +5780,7 @@ class DeepseekV4AscendAttnBackend(
             else out_cache_loc
         )
         scatter_indices = None
-        if (
-            self._prefill_graph_tail_bucket_rows is not None
-            # A request window makes the tail run inline, not from the break.
-            and self.request_window is None
-        ):
+        if self._prefill_graph_tail_bucket_rows is not None:
             scatter_indices = self._prefill_graph_tail_scatter_indices(
                 token_indices, int(self._prefill_graph_tail_bucket_rows)
             )
@@ -6139,6 +6140,11 @@ class DeepseekV4AscendAttnBackend(
                 "(dedup + segment tables); breakable prefill graphs are not "
                 "supported for it."
             )
+        if self.request_window is not None:
+            # The workspace layout assumes consecutive query positions.
+            positions = forward_batch.positions
+            positions.copy_(torch.arange(positions.numel(), device=positions.device))
+            forward_batch.out_cache_loc.zero_()
         # The late-layer tail runs from one eager break.  Build its metadata
         # with the bucket-sized scatter buffer captured into the graph, so the
         # replay refresh writes the live tail rows into the same addresses.
@@ -6149,15 +6155,13 @@ class DeepseekV4AscendAttnBackend(
             self._prefill_graph_tail_bucket_rows = None
         # allocate() refreshes the eager metadata in place, so this object is
         # also the one the capture forward reads.
-        return (
-            self._prefill_graph_metadata_cls()
-            .allocate(
-                backend=self,
-                seed=self.forward_metadata,
-                num_tokens=int(forward_batch.positions.shape[0]),
-            )
-            .metadata
+        self._prefill_graph_metadata_cls().allocate(
+            backend=self,
+            seed=self.forward_metadata,
+            num_tokens=int(forward_batch.positions.shape[0]),
         )
+        self._activate_request_window()
+        return self.forward_metadata
 
     @contextmanager
     def breakable_prefill_replay_scope(self):
@@ -6269,6 +6273,7 @@ class DeepseekV4AscendAttnBackend(
             forward_batch=forward_batch,
         )
         self.forward_metadata = capture_metadata
+        self._activate_request_window()
         self.prefill_graph_replay_batch = forward_batch
         self.prefill_graph_prepared_tail = (
             self.tail_forward_metadata if reuse_tail else None

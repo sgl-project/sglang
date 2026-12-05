@@ -314,10 +314,7 @@ class DecoderReplayTail:
         )
 
         if is_npu():
-            return (
-                tail.cp_metadata is None
-                and get_attn_backend().token_to_kv_pool.request_window is None
-            )
+            return tail.cp_metadata is None
         return (
             num_tokens >= envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS.get()
             and tail.cp_metadata is None
@@ -848,6 +845,7 @@ def _tail_layers_in_prefill_graph(
         capture_attention = False
         if (
             not get_flags().dp.capturing_prefill_graph
+            and (not npu_tail or backend.request_window is None)
             and runner.warm
             and tail_layers._can_capture_moe_bound(forward_batch)
             and runner.bucket_rows(max(tail_counts)) is not None

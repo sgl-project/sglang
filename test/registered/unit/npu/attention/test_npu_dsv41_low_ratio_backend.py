@@ -3065,6 +3065,156 @@ class TestV41ExactTailGraph(CustomTestCase):
         self.assertFalse(backend.tail_attention_uses_fixed_metadata)
 
 
+class TestV41PrefillRequestWindow(CustomTestCase):
+    def test_same_bucket_replays_each_requests_window_and_folded_writes(self):
+        """Window-backed replay keeps stable inputs without a paged SWA allocator."""
+        bucket = 256
+        backend = _v41_prefill_backend()
+        spec = NPURequestWindowSpec.create(
+            num_slots=3,
+            layers=1,
+            page_size=128,
+            capacity=128,
+            workspace_rows=512,
+            row_dim=4,
+            row_dtype=torch.float8_e4m3fn,
+        )
+        state_bytes = torch.zeros((1, spec.state_rows, spec.row_dim), dtype=torch.uint8)
+        window = NPURequestWindow(
+            spec,
+            state=state_bytes.view(spec.row_dtype),
+            tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
+            workspace=torch.zeros(
+                (spec.workspace_rows, spec.row_dim), dtype=torch.uint8
+            ).view(spec.row_dtype),
+        )
+        backend.token_to_kv_pool.request_window = window
+        backend.token_to_kv_pool.full_to_swa_index_mapping = None
+        backend.token_to_kv_pool.translate_loc_from_full_to_swa = self.fail
+        controller = NPURequestWindowController(
+            window=window,
+            page_size=128,
+            sliding_window=128,
+            device=torch.device("cpu"),
+            graph_metadata=lambda: {},
+            graph_tokens_per_req=1,
+        )
+
+        def live_batch(rows, prefix, slot, first_loc, cached):
+            batch = _v41_prefill_batch(
+                positions=list(range(prefix, prefix + rows)),
+                out_cache_loc=list(range(first_loc, first_loc + rows)),
+                req_index=slot,
+            )
+            batch.forward_mode = dsv4_backend.ForwardMode.EXTEND
+            batch.extend_seq_lens_cpu = [rows]
+            batch.seq_lens_cpu = torch.tensor([prefix + rows])
+            batch.req_pool_indices_cpu = batch.req_pool_indices
+            batch.encoder_swa_row_floor = (
+                torch.full((rows,), prefix) if cached else None
+            )
+            batch.encoder_swa_compress_rows = (
+                torch.arange(cached, rows) if cached else None
+            )
+            fm = _v41_prefill_seed(
+                num_tokens=rows,
+                extent=rows,
+                prefix=prefix,
+                block_tables=torch.tensor(
+                    [[slot, slot + 1, slot + 2, slot + 3]], dtype=torch.int32
+                ),
+                cycle=slot,
+            )
+            controller.init_forward(fm, batch)
+            backend.forward_metadata = fm
+            for ratio in (1, 2):
+                backend._build_dsv41_ratio_metadata(batch, ratio)
+            return fm, batch
+
+        seed, _ = live_batch(bucket, 0, 0, 0, 0)
+        graph = Dsv41PrefillGraphMetadata.allocate(
+            backend=backend, seed=seed, num_tokens=bucket
+        )
+        bound = graph.window_layout
+        bound_ptrs = tuple(
+            t.data_ptr()
+            for t in (
+                bound.history_src,
+                bound.write_loc,
+                bound.indices,
+                bound.commit_dst,
+                graph.swa_page_table,
+                graph.locs[2],
+            )
+        )
+        for slot, rows, prefix, first_loc, cached in (
+            (1, 169, 0, 128, 0),
+            (2, 144, 192, 384, 128),
+            (2, 24, 336, 528, 0),
+        ):
+            live, batch = live_batch(rows, prefix, slot, first_loc, cached)
+            graph.refresh(backend=backend, live=live, forward_batch=batch)
+            eager = live.request_window_layout
+            self.assertIs(graph.metadata.request_window_layout, bound)
+            self.assertEqual(
+                bound_ptrs,
+                tuple(
+                    t.data_ptr()
+                    for t in (
+                        bound.history_src,
+                        bound.write_loc,
+                        bound.indices,
+                        bound.commit_dst,
+                        graph.swa_page_table,
+                        graph.locs[2],
+                    )
+                ),
+            )
+            torch.testing.assert_close(bound.write_loc[:rows], eager.write_loc)
+            torch.testing.assert_close(bound.indices[:rows], eager.indices)
+            torch.testing.assert_close(bound.history_src, eager.history_src)
+            self.assertTrue((bound.lengths[rows:] == 0).all())
+            self.assertTrue((bound.indices[rows:] == -1).all())
+            self.assertFalse(bound.commit_mask[rows:].any())
+            for ratio in (1, 2):
+                slots = getattr(live, f"c{ratio}_loc")
+                torch.testing.assert_close(graph.locs[ratio][: slots.numel()], slots)
+                self.assertTrue((graph.locs[ratio][slots.numel() :] == -1).all())
+                if cached:
+                    self.assertTrue((graph.locs[ratio][: cached // ratio] == -1).all())
+            controller.activate(graph.metadata)
+            staged = window.buffer(0).view(torch.uint8)
+            if prefix and not cached:
+                self.assertEqual(int(eager.history_valid.sum()), 128)
+                torch.testing.assert_close(
+                    staged[eager.history_loc, 0], eager.history_pos.byte()
+                )
+            staged.index_copy_(
+                0,
+                bound.write_loc.long(),
+                bound.pos.byte()[:, None].expand(-1, spec.row_dim),
+            )
+            window.commit(0)
+            torch.testing.assert_close(
+                window.tags[0, eager.commit_dst], eager.commit_tags
+            )
+            torch.testing.assert_close(
+                state_bytes[0, eager.commit_dst, 0], eager.commit_tags.byte()
+            )
+            self.assertTrue((state_bytes[0, window.zero_row] == 0).all())
+        self.assertTrue((window.tags[0, : spec.capacity] == -1).all())
+        backend.request_window_controller = controller
+        backend.forward_metadata = graph.metadata
+        backend.tail_forward_metadata = live
+        live.late_layer_tail = SimpleNamespace(positions=batch.positions)
+        live.full_out_cache_loc = batch.out_cache_loc
+        saved = backend.enter_late_layer_tail(batch)
+        self.assertIs(window.layout, live.request_window_layout)
+        backend.exit_late_layer_tail(saved, batch)
+        self.assertIs(backend.forward_metadata, graph.metadata)
+        self.assertIs(window.layout, bound)
+
+
 class TestV41PrefillGraphMetadata(unittest.TestCase):
     """The V4.1 contract owns capacity buffers and refreshes them in place."""
 
@@ -3382,6 +3532,8 @@ class TestV41PrefillCapability(unittest.TestCase):
         backend._dsv4_has_low_ratio = low_ratio
         backend._dsv4_is_v41_model = low_ratio
         backend.is_draft_worker = False
+        backend.request_window = None
+        backend._is_dspark_algorithm = False
         backend._dsv41_candidate_source_layer = -1
         return backend
 

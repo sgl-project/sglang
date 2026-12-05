@@ -361,7 +361,12 @@ class TestNPUDecoderTailGraph(CustomTestCase):
                         self._tail_result(rank, num_rows, counts), expected
                     )
 
-    def _tail_result(self, rank, num_rows, counts):
+    def test_request_window_tail_uses_live_break_even_with_exact_rows(self):
+        self.assertEqual(
+            self._tail_result(0, 128, [128, 128], request_window=object()), 2
+        )
+
+    def _tail_result(self, rank, num_rows, counts, *, request_window=None):
         forward_batch = SimpleNamespace(
             input_ids=torch.zeros(num_rows, dtype=torch.int64),
             global_late_layer_num_tokens_cpu=counts,
@@ -369,6 +374,7 @@ class TestNPUDecoderTailGraph(CustomTestCase):
         tail = SimpleNamespace(positions=forward_batch.input_ids, rows=lambda t: t)
         backend = SimpleNamespace(
             forward_metadata=SimpleNamespace(late_layer_tail=tail),
+            request_window=request_window,
             prefill_graph_replay_batch=forward_batch,
             can_capture_prefill_tail_attention=lambda **kwargs: False,
             exit_late_layer_tail=lambda *args: None,

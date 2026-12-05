@@ -52,6 +52,9 @@ if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         ForwardMetadata,
     )
+    from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+        NPUPrefillWindowLayout,
+    )
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 # One request.  Raising this requires the fused indexer / sparse-attention
@@ -471,6 +474,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.cmp_topk_length = {}
         self.index_page_tables = {}
         self.swa_shared_with_full = False
+        self.window_layout: Optional[NPUPrefillWindowLayout] = None
 
     @classmethod
     def allocate_exact_tail(cls, *, backend, live: ForwardMetadata):
@@ -546,11 +550,22 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.live_mask = torch.zeros(num_tokens, dtype=torch.bool, device=device)
         self.positions_token = torch.zeros(num_tokens, **int64)
         self.out_loc_scratch = torch.zeros(num_tokens, **int64)
-        self.swa_loc = torch.zeros(num_tokens, **int64)
 
         window = max(1, int(backend._dsv4_sliding_window_size))
-        self.win_sparse_indices = torch.zeros((num_tokens, 1, window), **int32)
-        self.win_topk_length = torch.zeros((num_tokens, 1), **int32)
+        seed_layout = getattr(seed, "request_window_layout", None)
+        if seed_layout is None:
+            self.swa_loc = torch.zeros(num_tokens, **int64)
+            self.win_sparse_indices = torch.zeros((num_tokens, 1, window), **int32)
+            self.win_topk_length = torch.zeros((num_tokens, 1), **int32)
+        else:
+            self.window_layout = (
+                backend.token_to_kv_pool.request_window.allocate_prefill_graph_layout(
+                    live=seed_layout, num_tokens=num_tokens
+                )
+            )
+            self.swa_loc = self.window_layout.write_loc
+            self.win_sparse_indices = self.window_layout.indices.unsqueeze(1)
+            self.win_topk_length = self.window_layout.lengths.unsqueeze(1)
         # Bounded replay's earliest readable position per row; zero (no floor)
         # for the ordinary path, where every window row has KV.
         self.win_floor = torch.zeros(num_tokens, **int64)
@@ -573,7 +588,10 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self.swa_page_table = self.full_block_table
             self.swa_shared_with_full = True
         else:
-            self.swa_page_table = torch.zeros((max_reqs, page_cols), **int32)
+            swa_cols = page_cols
+            if self.window_layout is not None:
+                swa_cols = max(swa_cols, self.window_layout.group_pages_max)
+            self.swa_page_table = torch.zeros((max_reqs, swa_cols), **int32)
 
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
@@ -635,31 +653,11 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             < self.actual_q_pa[-1].to(torch.int64)
         )
 
-        self.swa_loc.copy_(
-            backend.token_to_kv_pool.translate_loc_from_full_to_swa(
-                self.out_loc_scratch
-            ).to(torch.int64)
-        )
+        if self.window_layout is not None:
+            self._refresh_request_window(backend, live)
+        else:
+            self._refresh_paged_swa(backend, live)
 
-        for ratio in self.ratios:
-            backend._dsv41_fill_ratio_rows(
-                ratio=ratio,
-                positions=self.positions_token,
-                out_loc=self.out_loc_scratch,
-                live_mask=self.live_mask,
-                pos_dst=self.positions[ratio],
-                loc_dst=self.locs[ratio],
-            )
-        # The floor is the bounded-replay lower bound on each window start; the
-        # eager tail sets it, so the captured tail must read the same rows.
-        _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
-        backend._dsv41_fill_window_buffers(
-            positions=self.positions_token,
-            live_mask=self.live_mask,
-            indices=self.win_sparse_indices,
-            lengths=self.win_topk_length,
-            floor=self.win_floor,
-        )
         for ratio in self.ratios:
             backend._dsv41_fill_cmp_lengths(
                 positions=self.positions_token,
@@ -680,6 +678,50 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         )
 
         self._refresh_dispatch_metadata(backend)
+
+    def _refresh_request_window(self, backend, live: ForwardMetadata) -> None:
+        layout = self.window_layout
+        assert layout is not None
+        layout.refresh(live.request_window_layout)
+        self.positions_token.copy_(layout.pos)
+        # The eager plan keeps C2 pair order while skipping writes for folded rows.
+        for ratio in self.ratios:
+            positions = getattr(live, f"positions_cmp_padding_c{ratio}")
+            slots = getattr(live, f"c{ratio}_loc")
+            rows = slots.numel()
+            if rows > self.locs[ratio].numel():
+                raise RuntimeError(
+                    f"V4.1 ratio-{ratio} rows exceed the prefill graph bucket"
+                )
+            self.positions[ratio][:rows].copy_(positions)
+            self.positions[ratio][rows:].zero_()
+            self.locs[ratio][:rows].copy_(slots)
+            self.locs[ratio][rows:].fill_(backend._DSV41_SLOT_SKIP)
+
+    def _refresh_paged_swa(self, backend, live: ForwardMetadata) -> None:
+        self.swa_loc.copy_(
+            backend.token_to_kv_pool.translate_loc_from_full_to_swa(
+                self.out_loc_scratch
+            ).to(torch.int64)
+        )
+        for ratio in self.ratios:
+            backend._dsv41_fill_ratio_rows(
+                ratio=ratio,
+                positions=self.positions_token,
+                out_loc=self.out_loc_scratch,
+                live_mask=self.live_mask,
+                pos_dst=self.positions[ratio],
+                loc_dst=self.locs[ratio],
+            )
+        # The floor is the bounded-replay lower bound on each window start.
+        _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
+        backend._dsv41_fill_window_buffers(
+            positions=self.positions_token,
+            live_mask=self.live_mask,
+            indices=self.win_sparse_indices,
+            lengths=self.win_topk_length,
+            floor=self.win_floor,
+        )
 
     def _refresh_dispatch_metadata(self, backend) -> None:
         """Rebuild the QLI/QSLI/candidate tables from the refreshed buffers."""
@@ -721,15 +763,18 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.live_mask.zero_()
         self.positions_token.zero_()
         self.out_loc_scratch.zero_()
-        self.swa_loc.zero_()
+        if self.window_layout is None:
+            self.swa_loc.zero_()
+            self.win_sparse_indices.fill_(-1)
+            self.win_sparse_indices[:, :, 0] = 0
+            self.win_topk_length.zero_()
+        else:
+            self.window_layout.refresh(None)
         self.win_floor.zero_()
         for ratio in self.ratios:
             self.positions[ratio].zero_()
             self.locs[ratio].fill_(backend._DSV41_SLOT_SKIP)
             self.cmp_topk_length[ratio].zero_()
-        self.win_sparse_indices.fill_(-1)
-        self.win_sparse_indices[:, :, 0] = 0
-        self.win_topk_length.zero_()
         self.full_block_table.zero_()
         if not self.swa_shared_with_full:
             self.swa_page_table.zero_()
@@ -745,6 +790,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
 
         metadata.block_tables = self.full_block_table
         metadata.swa_page_table = self.swa_page_table
+        if self.window_layout is not None:
+            metadata.request_window_layout = self.window_layout
+            metadata.dsv41_window_kv_lens = self.window_layout.kv_lens
         for ratio in self.ratios:
             setattr(metadata, f"positions_cmp_padding_c{ratio}", self.positions[ratio])
             setattr(metadata, f"c{ratio}_loc", self.locs[ratio])

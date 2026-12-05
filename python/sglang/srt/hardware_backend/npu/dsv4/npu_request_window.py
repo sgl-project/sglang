@@ -102,6 +102,48 @@ class NPUWindowLayout(WindowLayout, frozen=True):
             getattr(self, name).copy_(getattr(other, name))
 
 
+class NPUPrefillWindowLayout(NPUWindowLayout, frozen=True):
+    """Fixed graph addresses populated from the current extend's window plan."""
+
+    commit_sink_locs: torch.Tensor
+    commit_chunk_rows: int
+    history_zero_row: int
+
+    def refresh(self, live: NPUWindowLayout | None) -> None:
+        rows = 0 if live is None else live.pos.numel()
+        commits = 0 if live is None else live.commit_src.numel()
+        if rows > self.pos.numel() or commits > self.commit_src.numel():
+            raise RuntimeError("Request-window plan exceeds the prefill graph bucket")
+        self.req[rows:].zero_()
+        self.pos[rows:].zero_()
+        self.indices[rows:].fill_(-1)
+        self.lengths[rows:].zero_()
+        self.commit_mask[rows:].zero_()
+        self.commit_src[commits:].zero_()
+        self.commit_dst[commits:].copy_(self.commit_sink_locs[commits:])
+        self.commit_tags[commits:].fill_(-1)
+        if live is None:
+            self.kv_lens.zero_()
+            self.history_src.fill_(self.history_zero_row)
+            self.history_valid.zero_()
+            self.history_req.zero_()
+            self.history_pos.zero_()
+            return
+        self.req[:rows].copy_(live.req)
+        self.pos[:rows].copy_(live.pos)
+        self.indices[:rows].copy_(live.indices)
+        self.lengths[:rows].copy_(live.lengths)
+        self.commit_mask[:rows].copy_(live.commit_mask)
+        self.history_req.copy_(live.history_req)
+        self.history_pos.copy_(live.history_pos)
+        self.history_valid.copy_(live.history_valid)
+        self.history_src.copy_(live.history_src)
+        self.kv_lens.copy_(live.kv_lens)
+        self.commit_src[:commits].copy_(live.commit_src)
+        self.commit_dst[:commits].copy_(live.commit_dst)
+        self.commit_tags[:commits].copy_(live.commit_tags)
+
+
 class _WindowGeometry(msgspec.Struct, frozen=True):
     starts: torch.Tensor
     counts: torch.Tensor
@@ -413,16 +455,70 @@ class NPURequestWindow(RequestWindow):
             group_pages_max=geometry.max_pages,
         )
 
-    def _scatter_commit(self, layer: int, layout: NPUWindowLayout) -> None:
-        # The layout precomputes the commit addresses once per step; every
-        # layer reuses them.
-        _row_view(self.state[layer]).index_copy_(
-            0,
-            layout.commit_dst,
-            _row_view(self.workspace).index_select(0, layout.commit_src),
+    def allocate_prefill_graph_layout(
+        self, *, live: NPUWindowLayout, num_tokens: int
+    ) -> NPUPrefillWindowLayout:
+        if self.segmented or live.kv_lens.numel() != 1:
+            raise RuntimeError("NPU prefill window graph requires one packed request")
+        history_rows = live.history_loc.numel()
+        workspace_rows = history_rows + num_tokens
+        commit_rows = min(num_tokens, self.capacity)
+        sink_rows = self.page_size - 1
+        if workspace_rows >= self.workspace.shape[0] or sink_rows < 1:
+            raise RuntimeError(
+                "NPU request window has insufficient prefill graph capacity"
+            )
+        sink_locs = (
+            self.sink_row
+            + torch.arange(commit_rows, device=live.commit_dst.device) % sink_rows
         )
-        self.tags[layer].index_copy_(0, layout.commit_dst, layout.commit_tags)
+        return NPUPrefillWindowLayout(
+            req=live.req.new_zeros(num_tokens),
+            pos=live.pos.new_zeros(num_tokens),
+            write_loc=torch.arange(
+                history_rows,
+                workspace_rows,
+                device=live.write_loc.device,
+                dtype=live.write_loc.dtype,
+            ),
+            indices=live.indices.new_full((num_tokens, live.indices.shape[1]), -1),
+            lengths=live.lengths.new_zeros(num_tokens),
+            history_req=live.history_req.clone(),
+            history_pos=live.history_pos.clone(),
+            history_loc=live.history_loc.clone(),
+            history_valid=live.history_valid.clone(),
+            history_src=live.history_src.clone(),
+            commit_mask=live.commit_mask.new_zeros(num_tokens),
+            size=workspace_rows,
+            kv_lens=live.kv_lens.clone(),
+            commit_src=live.commit_src.new_zeros(commit_rows),
+            commit_dst=live.commit_dst.new_empty(commit_rows),
+            commit_tags=live.commit_tags.new_full((commit_rows,), -1),
+            base=live.base.clone(),
+            group_pages=live.group_pages.clone(),
+            group_pages_max=ceil_align(workspace_rows, self.page_size)
+            // self.page_size,
+            commit_sink_locs=sink_locs,
+            commit_chunk_rows=sink_rows,
+            history_zero_row=self.zero_row,
+        )
+
+    def _scatter_commit(self, layer: int, layout: NPUWindowLayout) -> None:
+        if isinstance(layout, NPUPrefillWindowLayout):
+            # Each scatter uses distinct destinations within the reserved sink page.
+            for start in range(0, layout.commit_src.numel(), layout.commit_chunk_rows):
+                rows = slice(start, start + layout.commit_chunk_rows)
+                self._commit_rows(layer, layout, rows)
+        else:
+            self._commit_rows(layer, layout, slice(None))
         self.prepared = None
+
+    def _commit_rows(self, layer: int, layout: NPUWindowLayout, rows: slice) -> None:
+        dst = layout.commit_dst[rows]
+        _row_view(self.state[layer]).index_copy_(
+            0, dst, _row_view(self.workspace).index_select(0, layout.commit_src[rows])
+        )
+        self.tags[layer].index_copy_(0, dst, layout.commit_tags[rows])
 
     def initialize_dummy_history(self) -> None:
         layout = self.layout
@@ -445,7 +541,11 @@ class NPURequestWindow(RequestWindow):
                 self.prepared = layer
                 return self.workspace
             src = layout.history_src.to(torch.int64)
-            if not self.graph_capture and resolve_level() >= InvariantCheckLevel.WARN:
+            if (
+                not self.graph_capture
+                and not isinstance(layout, NPUPrefillWindowLayout)
+                and resolve_level() >= InvariantCheckLevel.WARN
+            ):
                 # A reset slot or a reused ring row must not be read as history;
                 # the tags record the position each row currently holds.
                 expect(
@@ -655,12 +755,16 @@ def request_window_nbytes(
 ) -> int:
     from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
         NPUDSV4KVLayout,
+        use_dsv41_mqsmla_kv_layout,
     )
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-    row_layout = (
-        NPUDSV4KVLayout.V41_SWA_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V41_BF16
-    )
+    if not is_npu_arch35():
+        row_layout = NPUDSV4KVLayout.V41_BF16
+    elif use_dsv41_mqsmla_kv_layout():
+        row_layout = NPUDSV4KVLayout.V41_MQSMLA_SWA_FP8
+    else:
+        row_layout = NPUDSV4KVLayout.V41_SWA_FP8
     # A V4.1 draft worker still uses the V4 sparse-attention op, so its ring
     # rows keep the V4 format; budget them separately from the target window.
     draft_row_layout = (
