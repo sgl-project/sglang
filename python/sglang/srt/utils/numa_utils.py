@@ -480,9 +480,11 @@ def allocate_on_node(node: int, *, strict: bool):
                     applied = name
                     changed = True
                     break
-    if applied is None and node not in _mempolicy_refused_nodes:
-        # Pools are built from many buffers; report a refused policy once.
-        _mempolicy_refused_nodes.add(node)
+    if applied is None and (
+        envs.SGLANG_CRASH_ON_NUMA_BIND_FAILURE.get()
+        or node not in _mempolicy_refused_nodes
+    ):
+        # Deduplicate fallback warnings, but do not suppress a fatal failure.
         _handle_numa_bind_failure(
             node,
             reason=(
@@ -491,6 +493,7 @@ def allocate_on_node(node: int, *, strict: bool):
                 "cpuset.mems); host memory is placed by first touch."
             ),
         )
+        _mempolicy_refused_nodes.add(node)
     try:
         yield applied
     finally:

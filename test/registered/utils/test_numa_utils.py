@@ -395,7 +395,19 @@ class TestAllocateOnNode(unittest.TestCase):
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
     def test_policy_refused_raises_when_crash_enabled(self):
         lib = _FakeLibnuma(refuse={1, 2})
-        with self.assertRaises(RuntimeError):
+        for attempt in range(2):
+            with self.subTest(attempt=attempt), self.assertRaises(RuntimeError):
+                self._run(lib, strict=True)
+
+    def test_refusal_warned_before_crash_mode_still_raises(self):
+        lib = _FakeLibnuma(refuse={1, 2})
+        with patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"}):
+            mode, _ = self._run(lib, strict=True)
+            self.assertIsNone(mode)
+        with (
+            patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"}),
+            self.assertRaises(RuntimeError),
+        ):
             self._run(lib, strict=True)
 
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
