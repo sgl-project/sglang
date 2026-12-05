@@ -12,6 +12,7 @@ import msgspec
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    Derived,
 )
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 from sglang.srt.utils.common import human_readable_int
@@ -21,6 +22,19 @@ class Schedule(msgspec.Struct):
     """Namespace ``schedule``."""
 
     _NS_PATH = "schedule"
+
+    # ---- derived: computed at publish from the leaves below.
+    launches_before_result = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.launches_before_result_of",
+        doc="Whether a request's previous step may still be in flight when it is "
+        "scheduled again (the torch overlap loop), so a finished request may still "
+        "have a forward in flight.",
+    )
+    runs_ahead_of_forwards = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.runs_ahead_of_forwards_of",
+        doc="Whether launched steps may still be in flight while the scheduler "
+        "builds the next batch (the torch overlap and PP loops).",
+    )
 
     # -------------------------------------------------------------------------
     # Memory and scheduling
@@ -175,7 +189,7 @@ class Schedule(msgspec.Struct):
     ] = "length"
     schedule_conservativeness: A[
         float,
-        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently.",
+        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently. With --enable-dp-attention the value is multiplied by 0.3 at startup.",
     ] = 1.0
     page_size: A[
         Optional[int], Arg(help="The number of tokens in a page.", resolvable=True)
@@ -308,6 +322,37 @@ class Schedule(msgspec.Struct):
             "5000; defaults to 5000 if unset."
         ),
     ] = None
+    prefill_delayer_mode: A[
+        str,
+        Arg(
+            help=(
+                "'legacy': delay by slot / queue triggers inside the prefill adder. "
+                "'coalesce': negotiate once a pass after the waiting queue is ranked; "
+                "hold prefill for --prefill-decode-interval passes after any DP rank "
+                "prefilled (while decode exists), then until every rank has prefill "
+                "work and the group's pending tokens fill --prefill-delayer-fill-ratio "
+                "of the chunk, bounded by stall / TTFT / KV-pressure releases. "
+                "In coalesce mode the delayer owns --prefill-decode-interval."
+            ),
+            choices=["legacy", "coalesce"],
+        ),
+    ] = "legacy"
+    prefill_delayer_fill_ratio: A[
+        float,
+        "Coalesce mode: release once pending tokens >= ratio x chunk x prefillable ranks.",
+    ] = 0.9
+    prefill_delayer_stall_ticks: A[
+        int,
+        "Coalesce mode: release after this many passes in which the group's prefill work did not grow.",
+    ] = 10
+    prefill_delayer_ttft_ticks: A[
+        int,
+        "Coalesce mode: release after holding a prefill-ready group this many passes.",
+    ] = 200
+    prefill_delayer_kv_high_watermark: A[
+        float,
+        "Coalesce mode: release at once when any prefillable rank's KV usage reaches this.",
+    ] = 0.9
 
     # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)

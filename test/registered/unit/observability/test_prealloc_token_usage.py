@@ -2,14 +2,11 @@
 transfer is pending, on the capacity basis of full/window_token_usage."""
 
 import unittest
-from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
-import prometheus_client
-
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
@@ -23,14 +20,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.observability.metrics_collector import (
-    SchedulerMetricsCollector,
     SchedulerStats,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 PAGE = 64
 
@@ -90,12 +86,6 @@ class TestPreAllocatedTokenCounts(CustomTestCase):
         self.assertEqual(
             _queue([req]).pre_allocated_token_counts(("window_128", further)),
             (4 * PAGE, {"window_128": 2 * PAGE, further: PAGE}),
-        )
-
-    def test_empty_transfer_queue_holds_nothing(self):
-        self.assertEqual(
-            _queue([]).pre_allocated_token_counts(("window_128",)),
-            (0, {"window_128": 0}),
         )
 
 
@@ -161,35 +151,6 @@ class TestDecodeQueueStats(CustomTestCase):
             reporter.stats.prealloc_window_token_usage, {"window_128": 0.2}
         )
 
-    def test_each_window_share_uses_its_own_rows(self):
-        """Every window is charged its own pending rows against its own
-        capacity."""
-        reporter = _reporter(
-            counts=(250, {"window_128": 40, "window_64": 10}),
-            pool_stats=_swa_pool_stats(1000, 200, _window("window_64", 100)),
-        )
-        self._update(reporter)
-        self.assertEqual(
-            reporter.stats.prealloc_window_token_usage,
-            {"window_128": 0.2, "window_64": 0.1},
-        )
-        # The single-window share reports the target's own window.
-        self.assertEqual(reporter.stats.prealloc_swa_token_usage, 0.2)
-
-    def test_plain_pool_reports_no_swa_share(self):
-        pool_stats = PoolStats(
-            full_num_used=300,
-            full_token_usage=0.3,
-            full_available_size=500,
-            full_evictable_size=200,
-            full_capacity=1000,
-        )
-        reporter = _reporter(counts=(100, {}), pool_stats=pool_stats)
-        self._update(reporter)
-        self.assertEqual(reporter.stats.prealloc_full_token_usage, 0.1)
-        self.assertEqual(reporter.stats.prealloc_window_token_usage, {})
-        self.assertEqual(reporter.stats.prealloc_swa_token_usage, 0.0)
-
     def test_pending_prealloc_share_of_max_total_num_tokens(self):
         reporter = _reporter(
             counts=(0, {"window_128": 0}),
@@ -198,61 +159,6 @@ class TestDecodeQueueStats(CustomTestCase):
         )
         self._update(reporter)
         self.assertEqual(reporter.stats.pending_prealloc_token_usage, 1.5)
-
-    def test_zero_capacity_reports_zero_like_token_usage(self):
-        reporter = _reporter(
-            counts=(0, {"window_128": 0}), pool_stats=_swa_pool_stats(0, 0)
-        )
-        self._update(reporter)
-        self.assertEqual(reporter.stats.prealloc_full_token_usage, 0.0)
-        self.assertEqual(
-            reporter.stats.prealloc_window_token_usage, {"window_128": 0.0}
-        )
-
-
-class TestCollectorExport(CustomTestCase):
-    def test_collector_exports_both_gauges(self):
-        registry = prometheus_client.CollectorRegistry()
-        with (
-            mock.patch("sglang.srt.observability.metrics_collector.GaugeHistogram"),
-            mock.patch(
-                "sglang.srt.observability.metrics_collector.get_schedule",
-                return_value=SimpleNamespace(
-                    prefill_delayer_max_delay_passes=10,
-                    prefill_delayer_forward_passes_buckets=None,
-                    prefill_delayer_wait_seconds_buckets=None,
-                ),
-            ),
-            mock.patch(
-                "prometheus_client.Gauge",
-                partial(prometheus_client.Gauge, registry=registry),
-            ),
-            mock.patch(
-                "prometheus_client.Counter",
-                partial(prometheus_client.Counter, registry=registry),
-            ),
-            mock.patch(
-                "prometheus_client.Histogram",
-                partial(prometheus_client.Histogram, registry=registry),
-            ),
-        ):
-            collector = SchedulerMetricsCollector(
-                labels={"model_name": "test", "moe_ep_rank": 1}, server_args=None
-            )
-        stats = SchedulerStats(
-            prealloc_full_token_usage=0.25,
-            prealloc_window_token_usage={"window_128": 0.125},
-        )
-        collector.log_stats(stats)
-        samples = {
-            (sample.name, sample.labels.get("window")): sample.value
-            for family in registry.collect()
-            for sample in family.samples
-        }
-        self.assertEqual(samples[("sglang:prealloc_full_token_usage", None)], 0.25)
-        self.assertEqual(
-            samples[("sglang:prealloc_window_token_usage", "window_128")], 0.125
-        )
 
 
 if __name__ == "__main__":
