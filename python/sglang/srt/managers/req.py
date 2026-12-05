@@ -516,6 +516,12 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # Device FULL tokens past prefix_len that an SWA replay makes
+        # reusable, and the key they were matched with.
+        self.swa_recompute_hit_length = 0
+        self.swa_recompute_key = None
+        # Replay owed by this request's next forward (SWARecompute), or None.
+        self.swa_recompute = None
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
@@ -1493,6 +1499,8 @@ class Req(ReqDllmMixin):
         self.external_hit_end = None
         self.lock = None
         self.swa_branching_seqlen = None
+        self.swa_recompute_hit_length = 0
+        self.swa_recompute_key = None
         self.extend_end = None
         self.is_retracted = True
         self.retracted_stain = True
