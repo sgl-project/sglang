@@ -1050,9 +1050,34 @@ class TestPrepareServerArgs(CustomTestCase):
                 validate_mega_moe_token_budget(
                     minimax_decode, "MiniMaxM3SparseForCausalLM"
                 )
+            # Explicitly enabled breakable prefill capture on a decode worker
+            # still runs EXTEND through MegaMoE (2048 / 4 = 512 rows/rank).
+            declare_resolution(
+                minimax_decode,
+                "test_minimax_decode_prefill_graph",
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[2048])
+                ),
+            )
+            with (
+                cap.override(256),
+                self.assertRaisesRegex(
+                    ValueError, "largest prefill graph rows on one rank = 512"
+                ),
+            ):
+                validate_mega_moe_token_budget(
+                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                )
+            with cap.override(512):
+                validate_mega_moe_token_budget(
+                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                )
             declare_resolution(
                 minimax_decode,
                 "test_minimax_spec_verify",
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(backend=Backend.DISABLED)
+                ),
                 speculative_algorithm="EAGLE",
                 speculative_num_draft_tokens=4,
             )
