@@ -49,10 +49,80 @@ def _jit_moe_wna16_marlin_module(
     )
 
 
+_EMPTY_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+_MAX_CACHE_C_TMP_SIZE = 8 * 1024 * 1024  # 32 MiB (float32)
+_MAX_CACHED_STREAMS_PER_DEVICE = 4
+_C_TMP_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _can_use_cache(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and compiler.is_compiling():
+        return False
+    return True
+
+
+def _device_index(device: torch.device) -> int:
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
+def _is_stream_capturing(dev_idx: int) -> bool:
+    if torch.cuda.current_device() == dev_idx:
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(dev_idx):
+        return torch.cuda.is_current_stream_capturing()
+
+
+def _get_empty(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if not _can_use_cache(device):
+        return torch.empty(0, device=device, dtype=dtype)
+    dev_idx = _device_index(device)
+    if _is_stream_capturing(dev_idx):
+        return torch.empty(0, device=device, dtype=dtype)
+    key = (dev_idx, dtype)
+    buf = _EMPTY_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(0, device=device, dtype=dtype)
+        _EMPTY_CACHE[key] = buf
+    return buf
+
+
 def _or_empty(
     t: Optional[torch.Tensor], device: torch.device, dtype: torch.dtype
 ) -> torch.Tensor:
-    return t if t is not None else torch.empty(0, device=device, dtype=dtype)
+    return t if t is not None else _get_empty(device, dtype)
+
+
+def _get_c_tmp(device: torch.device, size: int) -> torch.Tensor:
+    if size <= 0:
+        return _get_empty(device, torch.float32)
+    if size > _MAX_CACHE_C_TMP_SIZE or not _can_use_cache(device):
+        return torch.empty(size, dtype=torch.float32, device=device)
+    dev_idx = _device_index(device)
+    # Bypass global cache during CUDA graph capture so graphs own their
+    # pool-scoped scratch (prevents cross-graph aliasing and UAF on clear).
+    if _is_stream_capturing(dev_idx):
+        return torch.empty(size, dtype=torch.float32, device=device)
+    stream_id = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+    key = (dev_idx, stream_id)
+    buf = _C_TMP_CACHE.get(key)
+    if buf is None:
+        dev_streams = sum(1 for d, _ in _C_TMP_CACHE if d == dev_idx)
+        if dev_streams >= _MAX_CACHED_STREAMS_PER_DEVICE:
+            return torch.empty(size, dtype=torch.float32, device=device)
+        buf = torch.empty(size, dtype=torch.float32, device=device)
+        _C_TMP_CACHE[key] = buf
+    elif buf.numel() < size:
+        buf = torch.empty(size, dtype=torch.float32, device=device)
+        _C_TMP_CACHE[key] = buf
+    return buf[:size]
+
+
+def _clear_scratch_cache() -> None:
+    _EMPTY_CACHE.clear()
+    _C_TMP_CACHE.clear()
 
 
 @debug_kernel_api
@@ -164,7 +234,7 @@ def moe_wna16_marlin_gemm(
     if has_act_order:
         a_tmp = torch.empty((size_m * top_k, size_k), dtype=a.dtype, device=device)
     else:
-        a_tmp = torch.empty(0, dtype=a.dtype, device=device)
+        a_tmp = _get_empty(device, a.dtype)
 
     # Allocate c_tmp for fp32 reduce
     if use_fp32_reduce and not use_atomic_add:
@@ -176,9 +246,9 @@ def moe_wna16_marlin_gemm(
         )
         if moe_block_size == 8:
             max_c_tmp_size *= 2
-        c_tmp = torch.empty(max_c_tmp_size, dtype=torch.float32, device=device)
+        c_tmp = _get_c_tmp(device, max_c_tmp_size)
     else:
-        c_tmp = torch.empty(0, dtype=torch.float32, device=device)
+        c_tmp = _get_empty(device, torch.float32)
 
     # Convert Optional tensors to empty tensors
     g_idx_t = _or_empty(g_idx_or_none, device, torch.int32)
