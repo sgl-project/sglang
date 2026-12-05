@@ -64,7 +64,17 @@ _ROCM_GCN_ARCH: str | None = None
 _ROCM_GCN_ARCH_LOCK = threading.Lock()
 
 
+# 0.26 s sequential, 1.8 s with 32 concurrent calls, measured on 8x MI350X;
+# only reached after the PyTorch query already failed.
+_ROCMINFO_TIMEOUT_S = 60
+
+
 def rocm_gcn_arch_name() -> str:
+    """The local GPU's full target ID, e.g. ``gfx942:sramecc+:xnack-``.
+
+    Raises if it cannot be detected. Only a successful result is cached, so a
+    later build retries and every flag it emits comes from the same answer.
+    """
     global _ROCM_GCN_ARCH
     if _ROCM_GCN_ARCH is not None:
         return _ROCM_GCN_ARCH
@@ -80,28 +90,57 @@ def _detect_rocm_gcn_arch_name() -> str:
         return str(torch.cuda.get_device_properties(device).gcnArchName)
     except Exception as error:
         device_error = error
-        try:
-            output = subprocess.check_output(
-                ["rocminfo"],
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=10,
-            )
-        except (OSError, subprocess.SubprocessError) as rocminfo_error:
-            raise RuntimeError(
-                "Cannot detect the ROCm architecture with PyTorch "
-                f"({device_error}) or rocminfo ({rocminfo_error})"
-            ) from rocminfo_error
+    try:
+        output = subprocess.check_output(
+            ["rocminfo"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=_ROCMINFO_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as rocminfo_error:
+        raise RuntimeError(
+            "Cannot detect the ROCm architecture with PyTorch "
+            f"({device_error}) or rocminfo ({rocminfo_error})"
+        ) from rocminfo_error
 
-    match = re.search(r"^\s*Name:\s+(gfx[0-9a-zA-Z]+)\s*$", output, re.MULTILINE)
-    if match is None:
-        raise RuntimeError("rocminfo reported no gfx architecture")
+    # rocminfo honors ROCR_VISIBLE_DEVICES but not HIP_VISIBLE_DEVICES or the
+    # current device, so it cannot say which GPU is ours: every one must agree.
+    targets = sorted(set(_rocminfo_gpu_targets(output)))
+    if len(targets) != 1:
+        found = ", ".join(targets) or "no GPU agent"
+        raise RuntimeError(
+            f"Cannot detect the ROCm architecture: PyTorch failed ({device_error}) "
+            f"and rocminfo reports {found}. Restrict ROCR_VISIBLE_DEVICES to "
+            "GPUs of one target, or fix the PyTorch device query."
+        ) from device_error
     logger.warning(
         "PyTorch ROCm device query failed (%s); using %s from rocminfo.",
         device_error,
-        match.group(1),
+        targets[0],
     )
-    return match.group(1)
+    return targets[0]
+
+
+def _rocminfo_gpu_targets(output: str) -> List[str]:
+    """Each GPU agent's target ID, spelled the way PyTorch's ``gcnArchName`` is.
+
+    An agent lists its own ISA (``amdgcn-amd-amdhsa--gfx950:sramecc+:xnack-``)
+    and may add generic ones (``gfx9-4-generic``); only the one named after the
+    agent carries its target.
+    """
+    targets: List[str] = []
+    agent = None
+    for line in output.splitlines():
+        if match := re.fullmatch(r"\s*Name:\s+(gfx[0-9a-zA-Z]+)\s*", line):
+            agent = match.group(1)
+            targets.append(agent)
+        elif agent is not None and (
+            match := re.fullmatch(r"\s*Name:\s+amdgcn-amd-amdhsa--(\S+)\s*", line)
+        ):
+            if match.group(1).split(":")[0] == agent:
+                targets[-1] = match.group(1)
+                agent = None
+    return targets
 
 
 @functools.lru_cache(maxsize=None)

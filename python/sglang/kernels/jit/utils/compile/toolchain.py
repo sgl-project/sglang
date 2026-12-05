@@ -204,7 +204,9 @@ def tvm_ffi_paths() -> Tuple[Tuple[str, ...], str, str]:
     return includes, str(lib.parent), lib.stem.removeprefix("lib")
 
 
-def target_flags(arch: CompileArch | None = None) -> List[str]:
+def target_flags(
+    arch: CompileArch | None = None, *, with_device: bool = True
+) -> List[str]:
     """The device flags that pin the build to ``arch`` (CUDA; default: this GPU).
 
     Emitted from the architecture sglang already detected, rather than left to
@@ -220,7 +222,8 @@ def target_flags(arch: CompileArch | None = None) -> List[str]:
             )
         return [f"--gpu-architecture={sail_arch}"]
     if is_hip_runtime():
-        return [f"--offload-arch={gpu_arch_name()}"]
+        # The HIP probe can fail where a host-only (c++) build still works.
+        return [f"--offload-arch={gpu_arch_name()}"] if with_device else []
     arch = arch or get_compile_arch()
     target = f"{arch.major}{arch.minor}{arch.suffix}"
     return [f"-gencode=arch=compute_{target},code=sm_{target}"]

@@ -89,7 +89,7 @@ def generate(spec: BuildSpec) -> str:
     )
     cudaflags = _quote_path_flags(
         toolchain.base_cuda_flags()
-        + toolchain.target_flags(spec.compile_arch)
+        + toolchain.target_flags(spec.compile_arch, with_device=with_device)
         + list(spec.cuda_cflags)
         + include_flags
     )

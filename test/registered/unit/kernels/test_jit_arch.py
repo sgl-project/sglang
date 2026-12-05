@@ -1,13 +1,14 @@
 """SAIL's emulated SM numbers must not enable PDL, which is NVIDIA-only."""
 
+import subprocess
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.jit.utils import arch
+from sglang.kernels.jit.utils import arch, common
 from sglang.kernels.jit.utils.compile import toolchain
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -76,6 +77,13 @@ class TestJitTargetFlags(CustomTestCase):
                         arch, "is_sail_runtime", return_value=platform == "sail"
                     )
                 )
+                stack.enter_context(
+                    patch.object(
+                        arch,
+                        "rocm_gcn_arch_name",
+                        return_value="gfx950:sramecc+:xnack-",
+                    )
+                )
                 flags = arch.get_default_target_flags(compile_arch)
                 if platform == "sail":
                     self.assertEqual(flags, [*common_flags, "-DUSE_SAIL=1"])
@@ -85,14 +93,38 @@ class TestJitTargetFlags(CustomTestCase):
                     self.assertIn("-DUSE_ROCM", flags)
                     self.assertNotIn("-DUSE_SAIL=1", flags)
 
-    def test_hip_device_query_failure_uses_rocminfo_for_compile_target(self):
-        """A HIP context failure must not produce an unknown target or wrong FP8 type."""
-        rocminfo_output = """
-          Name:                    AMD EPYC 9575F 64-Core Processor
-          Name:                    gfx942
-            Name:                    amdgcn-amd-amdhsa--gfx942:sramecc+:xnack-
-        """
+
+# A real MI300X lists a generic ISA after the agent's own, and a CPU agent first.
+_ROCMINFO_MI300X = """
+*******
+Agent 1
+*******
+  Name:                    AMD EPYC 9575F 64-Core Processor
+  Device Type:             CPU
+*******
+Agent 2
+*******
+  Name:                    gfx942
+  Marketing Name:          AMD Instinct MI300X
+  Device Type:             GPU
+  ISA Info:
+    ISA 1
+      Name:                    amdgcn-amd-amdhsa--gfx942:sramecc+:xnack-
+    ISA 2
+      Name:                    amdgcn-amd-amdhsa--gfx9-4-generic:sramecc+:xnack-
+"""
+
+
+class TestRocmArchFallback(CustomTestCase):
+    @contextmanager
+    def _failed_device_query(self, rocminfo_results):
+        # Fresh, private arch caches, so neither an earlier test's target nor this
+        # test's synthetic one leaks across tests.
         with (
+            patch.object(common, "_ROCM_GCN_ARCH", None),
+            patch.object(
+                toolchain, "gpu_arch_name", toolchain.gpu_arch_name.__wrapped__
+            ),
             patch.object(toolchain, "is_hip_runtime", return_value=True),
             patch.object(toolchain, "is_sail_runtime", return_value=False),
             patch.object(arch, "is_hip_runtime", return_value=True),
@@ -101,11 +133,32 @@ class TestJitTargetFlags(CustomTestCase):
                 "current_device",
                 side_effect=RuntimeError("HIP context is unavailable"),
             ),
-            patch("subprocess.check_output", return_value=rocminfo_output),
+            patch.object(
+                common.subprocess, "check_output", side_effect=rocminfo_results
+            ) as rocminfo,
         ):
-            self.assertEqual(toolchain.gpu_arch_name.__wrapped__(), "gfx942")
-            self.assertEqual(toolchain.target_flags(), ["--offload-arch=gfx942"])
+            yield rocminfo
+
+    def test_retry_after_failed_probe_pairs_target_with_fp8_format(self):
+        """A HIP device-query failure must not compile for an unknown target, and a
+        failed probe must not leave E4M3 behind for gfx942, whose FP8 is FNUZ."""
+        timeout = subprocess.TimeoutExpired("rocminfo", 60)
+        with self._failed_device_query([timeout, _ROCMINFO_MI300X]) as rocminfo:
+            with self.assertRaisesRegex(RuntimeError, "rocminfo"):
+                arch.get_default_target_flags()
             self.assertIn("-DHIP_FP8_TYPE_FNUZ=1", arch.get_default_target_flags())
+            # Spelled as PyTorch's gcnArchName, so both paths share one cache key.
+            self.assertEqual(
+                toolchain.target_flags(), ["--offload-arch=gfx942:sramecc+:xnack-"]
+            )
+            self.assertEqual(rocminfo.call_count, 2)
+
+    def test_mixed_gpu_targets_are_rejected(self):
+        """rocminfo cannot tell which GPU this process uses, so it must not pick one."""
+        gfx950 = _ROCMINFO_MI300X.replace("gfx942", "gfx950")
+        with self._failed_device_query([_ROCMINFO_MI300X + gfx950]):
+            with self.assertRaisesRegex(RuntimeError, "gfx942.*, gfx950"):
+                toolchain.gpu_arch_name()
 
 
 if __name__ == "__main__":
