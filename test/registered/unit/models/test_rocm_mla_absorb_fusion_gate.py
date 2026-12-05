@@ -146,7 +146,7 @@ class TestGfx1250RopePlacement(_Gfx1250Case):
         """Returns whether core took the fused kernel."""
         calls = []
 
-        def kernel(q_nope, q_pe, k_nope, k_pe, *args, q_out_dtype):
+        def kernel(q_nope, q_pe, k_nope, k_pe, *args, upcast_operand, q_out_dtype):
             calls.append(args)
             return torch.cat([q_nope, q_pe], -1), None, None, k_nope
 
@@ -194,9 +194,9 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
         out_cache_loc = storage[::2]
         calls = []
 
-        def kernel(*args, q_out_dtype):
+        def kernel(*args, upcast_operand, q_out_dtype):
             args[4].fill_(_SENTINEL)
-            calls.append((args, q_out_dtype))
+            calls.append((args, upcast_operand, q_out_dtype))
             return args[0], None, None, args[2]
 
         self.patch_attr(forward_mla_rocm, "fused_qk_rope_cat_and_cache_mla", kernel)
@@ -210,7 +210,7 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
             out_cache_loc,
         )
 
-        ((args, q_out_dtype),) = calls
+        ((args, upcast_operand, q_out_dtype),) = calls
         cache, slot_mapping, kernel_positions, cos, sin, k_scale, is_neox = args[4:]
         self.assertTrue(torch.all(kv_cache == _SENTINEL))
         self.assertTrue(slot_mapping.is_contiguous())
@@ -219,6 +219,7 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
         self.assertIs(k_scale, attn.attn_mqa.k_scale)
         self.assertIs(is_neox, rope.is_neox_style)
         self.assertEqual(q_out_dtype, torch.bfloat16)
+        self.assertIs(upcast_operand, True)
         position = 5
         inv_freq = rope._compute_inv_freq(rope.base)
         for table, expected in ((cos, torch.cos), (sin, torch.sin)):

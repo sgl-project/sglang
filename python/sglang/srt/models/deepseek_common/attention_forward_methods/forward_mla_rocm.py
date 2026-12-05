@@ -510,6 +510,8 @@ def _fused_rope_cat_and_cache(
         sin,
         attn.attn_mqa.k_scale,
         attn.rotary_emb.is_neox_style,
+        # aiter rotates in the cos/sin dtype (bf16 on gfx95); rotate in fp32.
+        upcast_operand=True,
         q_out_dtype=q_out_dtype,
     )
 
@@ -562,6 +564,7 @@ def _dcp_fused_rope_cat_and_cache(
         attn.rotary_emb.is_neox_style,
         # set_mla_kv_buffer casts the fp8 DSA rows without a scale.
         apply_scale=False,
+        upcast_operand=True,
         q_out_dtype=fp8_dtype,
     )
     return q8
