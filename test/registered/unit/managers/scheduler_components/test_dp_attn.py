@@ -320,6 +320,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             prefix_lens=[1, 1],
             return_logprob=False,
             batch_size=lambda: 2,
+            reqs=[],
+            has_bidir_reqs=False,
         )
         vote = dp_attn._local_prefill_cuda_graph_vote(
             local_batch=batch,
@@ -366,6 +368,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                 prefix_lens=[0] * batch_size,
                 return_logprob=False,
                 batch_size=lambda: batch_size,
+                reqs=[],
+                has_bidir_reqs=False,
             )
             return dp_attn._local_prefill_cuda_graph_vote(
                 local_batch=batch,
