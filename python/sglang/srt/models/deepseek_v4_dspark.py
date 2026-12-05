@@ -21,6 +21,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvPro
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
+from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
@@ -504,11 +505,12 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         # Follow lm_head's group choice; attn_tp_group degenerates to size 1
         # under prefill CP while lm_head still shards over the full TP group.
         parallel = get_parallel()
-        shard_group = (
-            parallel.attn_tp_group
-            if getattr(lm_head, "use_attn_tp_group", False)
-            else parallel.tp_group
-        )
+        if isinstance(lm_head, VocabParallelEmbedding) and lm_head.tp_group is not None:
+            shard_group = lm_head.tp_group
+        elif isinstance(lm_head, VocabParallelEmbedding) and lm_head.use_attn_tp_group:
+            shard_group = parallel.attn_tp_group
+        else:
+            shard_group = parallel.tp_group
         shard_group_size = shard_group.world_size
         if shard_group_size != tp_size:
             raise ValueError(
@@ -893,6 +895,17 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
+            vp_group = get_lm_head_vp_group()
+            if (
+                is_dp_attention_enabled()
+                and vp_group is not None
+                and isinstance(lm_head, VocabParallelEmbedding)
+                and lm_head.tp_group is vp_group
+            ):
+                raise ValueError(
+                    "SGLANG_LM_HEAD_VP_SIZE > 1 is not yet supported with DSpark "
+                    "under DP attention."
+                )
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -1068,6 +1081,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
+        vp_group = get_lm_head_vp_group()
+        if (
+            vp_group is not None
+            and isinstance(self.lm_head, VocabParallelEmbedding)
+            and self.lm_head.tp_group is vp_group
+        ):
+            return vp_group.all_gather(local_logits, dim=-1)[
+                ..., : self.lm_head.org_vocab_size
+            ]
         return gather_and_crop_vocab(local_logits, self.lm_head)
 
     def compute_confidence(
