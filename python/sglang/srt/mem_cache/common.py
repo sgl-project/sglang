@@ -271,20 +271,14 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
-        tree_cache.checkpoint(
-            req, up_to=_checkpoint_end(req=req, tree_cache=tree_cache)
-        )
+        up_to = req.extend_end
+        if held_back := tree_cache.checkpoint_holdback_tokens:
+            # The tree's copy of the live window may be a host restore without the
+            # decoder tail's rows (hicache_drops_late_swa_rows); keep it on the request.
+            up_to = max(up_to - held_back, req.kv.cache_protected_len)
+        tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
-
-
-def _checkpoint_end(*, req: Req, tree_cache: BasePrefixCache) -> int:
-    """Under hicache_drops_late_swa_rows, a running request keeps its live window
-    on its own rows: the tree's copy may be a host restore without the tail's."""
-    if not hicache_drops_late_swa_rows():
-        return req.extend_end
-    held_back = tree_cache.window_reprefill_tail_tokens()
-    return max(req.extend_end - held_back, req.kv.cache_protected_len)
 
 
 def evict_from_tree_cache(

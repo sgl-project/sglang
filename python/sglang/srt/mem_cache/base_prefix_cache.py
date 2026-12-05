@@ -492,6 +492,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
+    # Tokens a running request's checkpoint leaves on its own rows.
+    checkpoint_holdback_tokens: int = 0
 
     def init_metrics_collector(self):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled

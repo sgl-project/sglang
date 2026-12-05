@@ -575,12 +575,12 @@ class TestV41KVPoolLayouts(CustomTestCase):
         from sglang.srt.mem_cache.common import checkpoint_kv_cache
 
         tree_cache = MagicMock()
-        tree_cache.window_reprefill_tail_tokens.return_value = 128
-        for hicache, extend_end, protected, up_to in (
-            (True, 256, 0, 128),
-            (True, 300, 256, 256),
-            (False, 256, 0, 256),
+        for held_back, extend_end, protected, up_to in (
+            (128, 256, 0, 128),
+            (128, 300, 256, 256),
+            (0, 256, 0, 256),
         ):
+            tree_cache.checkpoint_holdback_tokens = held_back
             req = SimpleNamespace(
                 rid="r",
                 finished=lambda: False,
@@ -590,17 +590,40 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 kv=SimpleNamespace(cache_protected_len=protected),
             )
             tree_cache.checkpoint.reset_mock()
+            with self.subTest(held_back=held_back, extend_end=extend_end):
+                checkpoint_kv_cache(req, tree_cache)
+            tree_cache.checkpoint.assert_called_once_with(req, up_to=up_to)
+            self.assertEqual(req.prefix_len, extend_end)
+
+    def test_host_tier_without_late_rows_sets_the_checkpoint_holdback(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+
+        for hicache, held_back in ((True, 128), (False, 0)):
+            cache = SimpleNamespace(
+                components={},
+                checkpoint_holdback_tokens=0,
+                window_reprefill_tail_tokens=lambda: 128,
+            )
+            stack = (MagicMock(entry_map={}), MagicMock())
             with (
-                self.subTest(hicache=hicache, extend_end=extend_end),
+                self.subTest(hicache=hicache),
                 get_context().override_server_args(
                     page_size=PAGE_SIZE,
                     enable_decoder_swa_bounded_replay=True,
                     enable_hierarchical_cache=hicache,
                 ),
+                patch.object(
+                    assembler, "build_deepseek_v4_hicache_stack", return_value=stack
+                ),
             ):
-                checkpoint_kv_cache(req, tree_cache)
-            tree_cache.checkpoint.assert_called_once_with(req, up_to=up_to)
-            self.assertEqual(req.prefix_len, extend_end)
+                assembler._DeepSeekV4Strategy().build(
+                    cache=cache,
+                    kvcache=MagicMock(extra_host_regions=lambda: []),
+                    params=SimpleNamespace(),
+                    server_args=None,
+                    load_cache_event=None,
+                )
+                self.assertEqual(cache.checkpoint_holdback_tokens, held_back)
 
     def test_sidecar_draft_is_not_packed_into_target_swa(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import torch
 
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
     MHABufferInfo,
@@ -2204,6 +2205,9 @@ class _DeepSeekV4Strategy(StackStrategy):
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
         )
+        if hicache_drops_late_swa_rows():
+            # The host tier keeps no decoder-tail rows; see checkpoint_kv_cache.
+            cache.checkpoint_holdback_tokens = cache.window_reprefill_tail_tokens()
         # NPU drives C128 as an independent tree component, so adding a KV-derived
         # sidecar would duplicate transfers. Add that sidecar only on GPU.
         # The *_ROPE entries only resolve under unified fp8 kv; entry_map filters
