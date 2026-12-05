@@ -149,7 +149,12 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             host_token_capacity=host_token_capacity,
         )
         self._init_scale_buffers(k_scales, v_scales)
-        recipe = buffer_info.scales.recipe if buffer_info.scales is not None else None
+        recipes = tuple(
+            info.scales.recipe if info.scales is not None else None for info in infos
+        )
+        recipe = recipes[0]
+        if draft_buffer_infos and any(recipes):
+            recipe = "-draft-".join(item or "unknown" for item in recipes)
         if recipe:
             self.storage_format_tag = (
                 f"{self.storage_format_tag}_{recipe}"

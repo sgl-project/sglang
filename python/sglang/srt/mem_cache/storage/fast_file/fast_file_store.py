@@ -267,6 +267,9 @@ class HiCacheFastFile(HiCacheFile):
                 "with rank-aware side-pool keys such as mooncake."
             )
 
+    def _supports_multi_buffer_host_pool(self, host_pool: HostKVCache) -> bool:
+        return self._supports_direct_io(host_pool)
+
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
         if (
             not self._vector_io_supported

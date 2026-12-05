@@ -602,11 +602,34 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         )
         try:
             fast = HiCacheFastFile.__new__(HiCacheFastFile)
+            fast._unified_chunk_spans = None
+            fast._unified_suffixes = None
+            fast._vector_io_supported = True
+            fast._pool_direct_io = {}
+            fast.register_mem_pool_host(host)
+            self.assertTrue(fast._pool_direct_io["kv"])
             pages = fast._pool_page_buffers(
                 host, torch.arange(PAGE_SIZE, dtype=torch.int64), page_count=1
             )
             self.assertEqual(len(pages), 1)
             self.assertEqual(len(pages[0]), 4)
+
+            host_lf = MHATokenToKVPoolFP4Host(
+                info,
+                1.0,
+                0,
+                PAGE_SIZE,
+                "layer_first",
+                pin_memory=False,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=LAYER_NUM,
+            )
+            try:
+                with self.assertRaises(NotImplementedError):
+                    fast.register_mem_pool_host(host_lf)
+            finally:
+                host_lf.destroy()
 
             file_backend = HiCacheFile.__new__(HiCacheFile)
             file_backend._unified_chunk_spans = None
