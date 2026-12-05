@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import json
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -24,6 +26,8 @@ from typing import (
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from huggingface_hub import snapshot_download
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 import sglang.srt.models.deepseek_v2 as deepseek_v2
 from sglang.kernels.ops.attention.dsv4 import (
@@ -142,7 +146,11 @@ from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
     pad_mm_tokens,
 )
-from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.managers.req_types import (
+    MM_PAD_SHIFT_VALUE,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -222,11 +230,16 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
     materialize_image_gpu,
+    prepare_image_gpu,
+    select_cpu_patchify,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_mm,
+    get_model,
     get_parallel,
     get_platform,
 )
@@ -4939,6 +4952,28 @@ def _v41_vision_a2a_supported() -> bool:
     return backend.is_none() or (_is_cuda and backend.is_megamoe())
 
 
+_VISION_WEIGHT_PREFIXES = ("vision.", "aligner.", "image_")
+
+
+def _vision_checkpoint_files() -> List[str]:
+    """Checkpoint shards holding the V4.1 vision tower (2 of 48 for V4.1-Flash)."""
+    model = get_model()
+    folder = model.model_path
+    if not os.path.isdir(folder):
+        folder = snapshot_download(
+            folder, revision=model.revision, allow_patterns=[SAFE_WEIGHTS_INDEX_NAME]
+        )
+    with open(os.path.join(folder, SAFE_WEIGHTS_INDEX_NAME)) as f:
+        weight_map = json.load(f)["weight_map"]
+    return sorted(
+        {
+            file
+            for name, file in weight_map.items()
+            if name.startswith(_VISION_WEIGHT_PREFIXES)
+        }
+    )
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
@@ -4986,12 +5021,16 @@ class DeepseekV4ForCausalLM(
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
-        self.vision = None
-        if (
+        self.encoder_only = config.encoder_only
+        # EPD language-only servers build no tower but still take image
+        # embeddings, from an encoder server.
+        self.supports_visual_inputs = (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
-        ):
+        )
+        self.vision = None
+        if self.supports_visual_inputs and not config.language_only:
             if (
                 get_parallel().pp_group.world_size != 1
                 or not _v41_vision_a2a_supported()
@@ -5007,6 +5046,12 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        if self.encoder_only:
+            self.allow_patterns_overrides = _vision_checkpoint_files()
+            _, self._encoder_patchify = select_cpu_patchify(
+                get_mm().image_processor_backend
+            )
+            return
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5115,6 +5160,46 @@ class DeepseekV4ForCausalLM(
 
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
+
+    def preprocess_mm_for_encoder(
+        self, images, modality, config, *, use_gpu_preprocessing=False
+    ):
+        """One ViT input per image for an EPD encoder, patchified the way the
+        colocated processor does it."""
+        # Encoder-only; keep it off the model import path.
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderPreprocessOutput,
+        )
+
+        if modality != Modality.IMAGE:
+            raise ValueError("DeepSeek-V4.1 encodes images only")
+        items, grids = [], []
+        for image in images:
+            if use_gpu_preprocessing:
+                feature, plan, lh, lw = prepare_image_gpu(image, self.config)
+                metadata = {
+                    "n_vit_h": plan["height"] // plan["patch_size"],
+                    "n_vit_w": plan["width"] // plan["patch_size"],
+                    GPU_PLAN_KEY: plan,
+                }
+            else:
+                feature, h, w, lh, lw = self._encoder_patchify(image, self.config)
+                metadata = {"n_vit_h": h, "n_vit_w": w}
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=feature,
+                    model_specific_data=metadata,
+                )
+            )
+            grids.append([1, lh, lw])
+        return EncoderPreprocessOutput(
+            {
+                "image_grid_thw": torch.tensor(grids),
+                "pixel_values": [item.feature for item in items],
+            },
+            mm_items=items,
+        )
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
@@ -5247,7 +5332,7 @@ class DeepseekV4ForCausalLM(
         model uses image_token_id for Engram masking and visual MoE routing.
         """
         if (
-            getattr(self, "vision", None) is not None
+            self.supports_visual_inputs
             and not forward_batch.forward_mode.is_decode()
             and not forward_batch.forward_mode.is_target_verify()
             and forward_batch.mm_inputs is not None
@@ -5256,7 +5341,7 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        if self.supports_visual_inputs and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5720,6 +5805,17 @@ class DeepseekV4ForCausalLM(
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 
+        if self.encoder_only:
+            for name, weight in weights:
+                name = self.remap_weight_name_to_dpsk_hf_format(name)
+                if name.startswith(_VISION_WEIGHT_PREFIXES):
+                    param = params_dict[name]
+                    getattr(param, "weight_loader", default_weight_loader)(
+                        param, weight
+                    )
+                    loaded_params.add(name)
+            return loaded_params
+
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
@@ -5813,10 +5909,10 @@ class DeepseekV4ForCausalLM(
                     if not is_dsv41:
                         pass
                     elif self.vision is None and name.startswith(
-                        ("vision.", "aligner.", "image_")
+                        _VISION_WEIGHT_PREFIXES
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
+                    elif not self.supports_visual_inputs and name.endswith(
                         ".gate.e_score_correction_bias_vl"
                     ):
                         skip_group = "gate.bias_vl"

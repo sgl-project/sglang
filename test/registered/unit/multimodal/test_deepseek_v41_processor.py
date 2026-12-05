@@ -6,13 +6,17 @@ import io
 import unittest
 from types import SimpleNamespace
 
+import torch
 from PIL import Image
 
+from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
+    num_image_tokens,
     plan_image_grid,
 )
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
 from sglang.srt.parser.deepseek_recipe_renderer import IMAGE_TOKEN, DeepSeekRecipe
 from sglang.srt.runtime_context import publish, reset_context
@@ -167,6 +171,56 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                 f"see {IMAGE_TOKEN} literal {IMAGE_TOKEN}",
                 [ImageData(url=_png("wide"))],
             )
+
+    def test_epd_prefill_rebuilds_the_colocated_layout(self):
+        """From the encoder's grids, an EPD prefill builds the prompt and image
+        offsets the colocated processor builds, and takes the encoder rows in
+        image order."""
+        names = ["tall", "wide", "square"]
+        ids, images = self._prompt(
+            [_image("tall"), _text("one"), _image("wide"), _image("square")]
+        )
+        local = self._process(ids, images)
+        grids = [[1, *plan_image_grid(*SIZES[name], self.config)[:2]] for name in names]
+        rows = sum(num_image_tokens(lh, lw) for _, lh, lw in grids)
+        remote = self.processor.get_validated_mm_data(
+            ids,
+            {Modality.IMAGE: torch.arange(rows).unsqueeze(1)},
+            img_grid_thw=torch.tensor(grids),
+        )
+        self.assertEqual(remote.input_ids, local.input_ids)
+        self.assertEqual(
+            [item.offsets for item in remote.mm_items],
+            [item.offsets for item in local.mm_items],
+        )
+        embedded = torch.cat([item.precomputed_embeddings for item in remote.mm_items])
+        self.assertEqual(embedded.flatten().tolist(), list(range(rows)))
+
+    def test_encoder_patchifies_like_the_colocated_processor(self):
+        """An EPD encoder feeds the ViT the patches and patch grids colocated
+        serving feeds it, so both produce the same embeddings."""
+        names = ["tall", "wide"]
+        ids, images = self._prompt([_image(name) for name in names])
+        local = self._process(ids, images)
+        model = SimpleNamespace(
+            config=self.config, _encoder_patchify=self.processor.cpu_patchify
+        )
+        encoded = DeepseekV4ForCausalLM.preprocess_mm_for_encoder(
+            model,
+            [Image.new("RGB", SIZES[name], (10, 120, 200)) for name in names],
+            Modality.IMAGE,
+            None,
+        )
+        # The encoder server reads the aggregate feature before the items.
+        self.assertEqual(len(encoded["pixel_values"]), len(names))
+        for remote, colocated in zip(encoded.mm_items, local.mm_items):
+            self.assertTrue(torch.equal(remote.feature, colocated.feature))
+            self.assertEqual(remote.model_specific_data, colocated.model_specific_data)
+        for (_, lh, lw), colocated in zip(
+            encoded["image_grid_thw"].tolist(), local.mm_items
+        ):
+            start, end = colocated.offsets[0]
+            self.assertEqual(num_image_tokens(lh, lw), end - start + 1)
 
 
 if __name__ == "__main__":

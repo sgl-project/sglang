@@ -490,6 +490,14 @@ def _get_mm_feature(mm_inputs, modality):
     )
 
 
+def _feature_rows(feature) -> torch.Tensor:
+    """A model's get_*_feature output as [rows, dim]; DeepSeek-V4.1 returns
+    one span per item."""
+    if isinstance(feature, list):
+        feature = torch.cat(feature)
+    return feature.reshape(-1, feature.shape[-1])
+
+
 def _normalize_aux_value(val):
     """Normalize aux values to pickle types compatible with safe_pickle_loads.
 
@@ -1021,9 +1029,7 @@ class MMEncoder:
 
         forward_start = time.perf_counter()
         with torch.inference_mode():
-            new_embeddings = get_feature_fn(mm_items)
-            if new_embeddings.ndim != 2:
-                new_embeddings = new_embeddings.reshape(-1, new_embeddings.shape[-1])
+            new_embeddings = _feature_rows(get_feature_fn(mm_items))
         if encoder_metrics_collector is not None:
             encoder_metrics_collector.observe_model_forward(
                 time.perf_counter() - forward_start, modality=modality.name.lower()
@@ -1760,11 +1766,9 @@ class MMEncoder:
             if mm_embedding is None:
                 forward_start = time.perf_counter()
                 with torch.inference_mode():
-                    mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
+                    mm_embedding = _feature_rows(ctx.get_feature_fn(mm_items))
                     if not keep_on_gpu:
                         mm_embedding = mm_embedding.cpu()
-                if len(mm_embedding.shape) != 2:
-                    mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
                     encoder_metrics_collector.observe_model_forward(
                         time.perf_counter() - forward_start, modality=modality_str
