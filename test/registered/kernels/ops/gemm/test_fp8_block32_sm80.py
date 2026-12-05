@@ -9,7 +9,8 @@ has a tolerance. Bits are then checked to not change with:
 - the other rows of the batch;
 - the number of rows M and the row's place in the batch, among the M that share a
   summation order. The GEMV (M <= 2, K >= 1024) and the split-K GEMM (M <= 48,
-  K >= 4096) sum in other orders on purpose.
+  K >= 4096) sum in other orders on purpose; the in-loop and decode-once GEMMs
+  share one.
   (With FP8 activations the float32 sums are often exact, so rows can match
   across those bounds too, but that depends on the data.)
 Runs on any CUDA GPU from SM80.
@@ -108,8 +109,8 @@ class TestDecode(CustomTestCase):
             self._run(torch.arange(first, first + 64, device=D))
 
 
-def _linear(x, w, s, groups, quant):
-    return k.fp8_block32_linear(x, w, s, groups=groups, quant=quant)
+def _linear(x, w, s, groups, quant, **kw):
+    return k.fp8_block32_linear(x, w, s, groups=groups, quant=quant, **kw)
 
 
 @unittest.skipUnless(_HAS_CUDA, "needs a CUDA GPU, SM80 or newer")
@@ -153,6 +154,18 @@ class TestLinear(CustomTestCase):
                 x = torch.randn(m, k_size, device=D, generator=gen).bfloat16()
                 want = ref_fake_quant(x).float() @ ref_weight(w.view(torch.uint8), s).T
                 self._close(_linear(x, w, s, 1, True), want)
+
+    def test_decode_once_gives_the_same_bits(self):
+        gen = torch.Generator(device=D).manual_seed(3)
+        for name, (n, k_size, groups, quant) in SHAPES.items():
+            w, s = random_weight(n, k_size, gen)
+            for m in (64, 129, 256, 777, 2048, 4120):
+                x = torch.randn(m, groups, k_size, device=D, generator=gen).bfloat16()
+                a, b = (
+                    _linear(x, w, s, groups, quant, decode_once=once)
+                    for once in (False, True)
+                )
+                self.assertTrue(torch.equal(bits(a), bits(b)), (name, m))
 
     def test_same_bits_every_run(self):
         gen = torch.Generator(device=D).manual_seed(4)
