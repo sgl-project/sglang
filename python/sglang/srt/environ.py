@@ -384,7 +384,8 @@ class Envs:
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
     # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
-    # 13 s of startup on K3.1); 0 disables it. Unset: 16384 on Kimi-K3.1, else 0.
+    # 13 s of startup on K3.1); 0 disables it. Unset defaults to 16384 for
+    # Kimi-K3.1 on non-ROCm CUDA devices and 0 elsewhere.
     SGLANG_WARMUP_BF16_GEMM_MAX_M = EnvInt(None)
     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvStr("")
     SGLANG_EXTERNAL_MM_MODEL_ARCH = EnvStr("")
@@ -812,10 +813,6 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
-    # Force delay_sample_func for all overlap decode (not just grammar mode),
-    # allowing CPU result processing to overlap with subsequent forward computation
-    # and reducing the impact of sampling overhead on the critical path.
-    SGLANG_ENABLE_DELAY_SAMPLE = EnvBool(False)
     # Force-enable the WAR (write-after-read) barrier for the overlap and PP schedulers
     # off CUDA (e.g. ROCm); it is always on on CUDA or with --enable-unified-memory.
     SGLANG_ENABLE_WAR_BARRIER = EnvBool(False)
@@ -1179,6 +1176,21 @@ class Envs:
     # DeepSeek-V4.1 DP attention + TP MoE decode on MI355X). Off by default; the
     # DeepSeek-V4.1 MI355X DP-attention recipe sets it.
     SGLANG_AITER_CAPTURE_COPY_IN = EnvBool(False)
+    # MAX_LEN DP gather of the MoE input on HIP: write the local rows straight into the
+    # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
+    # in place of masked_fill on the rows plus the all-gather's own copy-in.
+    SGLANG_HIP_DP_FUSED_PAD_GATHER = EnvBool(False)
+    # MAX_LEN DP gather + aiter MoE runner on HIP: route the gathered pad rows (zero-filled
+    # before the gather) to an expert this rank masks off, so the MoE sort drops them
+    # instead of piling them (bias-only router logits) onto the same few local experts.
+    SGLANG_HIP_DP_MASK_PAD_TOPK = EnvBool(False)
+    # MAX_LEN DP decode on HIP with SGLANG_DP_SHARED_EXPERT_LOCAL: route and MXFP8-quantize
+    # the local rows before the gather, which then carries [fp8 | e8m0 | topk ids | topk
+    # weights] instead of bf16; aiter fused_moe takes the pre-quantized activations.
+    SGLANG_HIP_DP_ROUTED_MXFP8_GATHER = EnvBool(False)
+    # The same routed MXFP8 gather for SUM_LEN (prefill / extend) steps on the variable-length
+    # gatherv path (SGLANG_DP_USE_GATHERV); replaces SGLANG_ENABLE_DP_GATHER_FP8 for routed MoE layers.
+    SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1440,6 +1452,7 @@ class Envs:
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
+    SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================
     # Humming quantization
@@ -1509,13 +1522,17 @@ class Envs:
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
+    # The rest of flashinfer's 4over6 recipe, read by the MoE LoRA NVFP4 quant info.
+    FLASHINFER_NVFP4_4OVER6_ERR_MODE = EnvStr("MAE")
+    FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH = EnvBool(False)
     # Skip-softmax threshold scale factor for TRT-LLM attention (prefill and decode separately).
     # None = standard attention. See https://arxiv.org/abs/2512.12087
     SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
     SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
     # Split TRTLLM-GEN decode attention into sorted, equal-size request groups.
     # One preserves the default single-call path; values above one are useful
-    # for batches whose KV sequence lengths have a large spread.
+    # for batches whose KV sequence lengths have a large spread. Sliding-window
+    # layers always run as one call.
     SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS = EnvInt(1)
     # Split the KV of each (request, KV head) of a full-attention layer across at
     # least this many CTAs in TRTLLM-GEN fixed-q-len decode/verify (not ragged
@@ -1605,6 +1622,19 @@ class Envs:
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
     # Debug: cross-check every DeepGEMM matmul against the Triton kernel.
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST = EnvBool(False)
+    SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
+    SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
+    # Repack MXFP4 experts into the Marlin layout and run BF16 activations; kept
+    # separate from the native W4A4 path.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16 = EnvBool(False)
+    # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
+    # Marlin/VALU mode above.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
+    SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
+    # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
+    # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
+    SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1734,6 +1764,12 @@ class Envs:
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.
     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
+    SGLANG_SAIL_DEEPEP_RECV_HOOK = EnvBool(True)
+    # Toggle for MNNVL FABRIC support in SAIL DeepEP.
+    SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED = EnvBool(True)
+    SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT = EnvInt(1000)
+
+    # NIXL-EP
     SGLANG_NIXL_EP_BF16_DISPATCH = EnvBool(False)
     # Unset, mooncake sends fp8, which cannot feed a deep_gemm runner on BF16 weights.
     SGLANG_MOONCAKE_EP_BF16_DISPATCH = EnvBool(False)
@@ -1837,6 +1873,12 @@ class Envs:
     # same way whatever else shares its batch. Raise it to buy back bandwidth
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
+    # FlashInfer's batch-invariant kernels under the deterministic and
+    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
+    # returns to the previous DeepGEMM/Triton kernels.
+    SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
+    # ROCm: only an explicit value is read; unset means on only for single-node
+    # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -1949,6 +1991,12 @@ class Envs:
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # DFLASH sampled verify on each row's top-k support, all-gathered from the
+    # target's vocab shards instead of the full logits; batches the support
+    # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
+    SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
@@ -2013,12 +2061,18 @@ class Envs:
     # Read by the Rust preprocessing extension (rust/sglang-mm), not by Python:
     # its CPU pool's thread count. None = unset = min(8, CPU cores).
     SGLANG_MM_RS_THREADS = EnvInt(None)
+    # Read by rust/sglang-mm: one request's total media bytes, in MiB.
+    # None = unset = 1280; 0 = no total, only the per-source caps.
+    SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     # Use the fully-vectorized ViT position-embedding interpolation (no per-image
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;
     # set False to fall back to the per-image loop.
     SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED = EnvBool(True)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
+    # Name every media identity of a request in its KV namespace, even those its
+    # padded prompt binds; requests then share KV only with identical media lists.
+    SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # For pre-tokenized (list[int]) multimodal prompts,
@@ -2134,6 +2188,8 @@ class Envs:
     # Encoder pipeline and disaggregation
     # ===================================================================
     SGLANG_ENCODER_GRPC_TIMEOUT_SECS = EnvInt(60)
+    # A Rust language worker accepts the encoder an external router selected.
+    SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF = EnvBool(False)
     # Encoder receiver selection: http|grpc (used by EPD paths).
     SGLANG_ENCODER_MM_RECEIVER_MODE = EnvStr("http")
     SGLANG_ENCODER_RECV_TIMEOUT = EnvFloat(180.0)
@@ -2302,9 +2358,22 @@ class Envs:
     # V4.1 low-ratio decode / target-verify indexer: score with aiter's schedule-free row-group
     # FP4 MQA logits kernel, a request's verify rows sharing each key load.
     SGLANG_HIP_FP4_INDEXER_ROWGROUP = EnvBool(_default_hip)
+    # V4.1 low-ratio prefill indexer (64-slot pages): score with aiter's OPUS MXFP4 MQA logits
+    # kernel (a wave scores several rows of a request on each key tile) instead of the FlyDSL
+    # prefill kernel and its schedule; the scale pools are permuted to its layout per layer.
+    SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL = EnvBool(False)
+    # Debug: also score each OPUS prefill chunk with the FlyDSL kernel and log the max difference
+    # (of the row max) and NaN count inside the rows' windows; the top-k still takes OPUS's logits.
+    SGLANG_DEBUG_FP4_INDEXER_OPUS = EnvBool(False)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # Encoder SWA replay on HIP: fold each hit's replay rows into its extend
+    # instead of running a separate replay forward first.
+    SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY = EnvBool(True)
+    # Encoder SWA replay on HIP: decode and target-verify read and write the
+    # per-request SWA ring in place; only prefill/extend stage it in the workspace.
+    SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
@@ -2515,6 +2584,8 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # Muse Spark Hopper (SM90) kernels; off: the stock paths.
+    SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
@@ -2756,6 +2827,8 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    # Keep the legacy exact "1" check in sync with the simulator bootstrap.
+    SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
     # slot list that replaces the plugin's default. Empty runs the stock paths.
     SGLANG_NVIDIA_MEGAKERNEL_SLOTS = EnvTuple(())
@@ -2886,6 +2959,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."
+    ),
+    "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
+        note="Delayed sampling was removed; it has no replacement."
     ),
 }
 
