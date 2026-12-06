@@ -43,8 +43,9 @@ FP8_MAX = 448.0
 # (M, N, K), N and K multiples of the (128, 128) weight block.
 FP8_BLOCK_SHAPES = [
     (64, 512, 512),
-    (5, 384, 896),
+    (5, 384, 896),  # K % 256 != 0: flashinfer_trtllm runs CUTLASS
     (128, 1024, 1024),
+    (1025, 1024, 1024),  # m * n > 2^20 and M % 4 != 0: padded CUTLASS
 ]
 
 # (M, N, K); K must be a multiple of 256 (flashinfer trtllm mxfp8 requirement).
@@ -139,6 +140,12 @@ def _quantize_mxfp8(w: torch.Tensor, block: int = 32):
     return w_fp8.reshape(n, k), scale_e8m0, w_dequant
 
 
+def _clear_flashinfer_groupwise_backend():
+    getter = getattr(fp8_utils, "_get_flashinfer_groupwise_backend", None)
+    if getter is not None:
+        getter.cache_clear()
+
+
 def _make_linear(quant_config, n: int, k: int):
     return make_tp1_column_parallel_linear(
         quant_config, n, k, skip_block_quant_check=True
@@ -153,6 +160,11 @@ class _LinearBackendCheck(CustomTestCase):
     def _check_backend(self, backend: str, allowed, shapes, build_layer):
         if backend not in allowed:
             self.skipTest(f"{backend} not in SM{get_device_sm()} backend set")
+        # The FlashInfer groupwise backend (trtllm / cutlass) is resolved once
+        # and cached, so without this an earlier test's backend leaks into
+        # this one (e.g. test_flashinfer_trtllm would run CUTLASS).
+        _clear_flashinfer_groupwise_backend()
+        self.addCleanup(_clear_flashinfer_groupwise_backend)
         torch.manual_seed(7)
         for m, n, k in shapes:
             with self.subTest(backend=backend, shape=(m, n, k)):
