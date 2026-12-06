@@ -13,6 +13,9 @@ from sglang.srt.layers.attention.minimax_sparse.base import MiniMaxSparseBaseBac
 from sglang.srt.layers.attention.minimax_sparse.metadata import (
     MiniMaxSparseForwardMetadata,
 )
+from sglang.srt.layers.attention.minimax_sparse_ops.msa_indexer_decode_cp import (
+    make_msa_v1_indexer_decode_cp,
+)
 from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     MSAV1DecodeAttentionPlan,
     MSAV1DecodeIndexerPlan,
@@ -22,7 +25,7 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
 )
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,22 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 dtype=torch.float8_e4m3fn,
                 device=runner.device,
             )
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        graph_config = get_exec().graph.cuda_graph_config
+        decode_max_bs = (
+            (graph_config.decode.max_bs or 0)
+            if graph_config is not None
+            and graph_config.decode.backend != Backend.DISABLED
+            else 0
+        )
+        self._msa_v1_indexer_cp = make_msa_v1_indexer_decode_cp(
+            num_local_index_heads=self._msa_v1_num_index_heads,
+            max_rows=decode_max_bs * (self.speculative_num_draft_tokens or 1),
+            max_pages=self._msa_v1_max_pages(self.max_kv_len),
+            qmul4_available=self._msa_v1_qmul4_available,
+            device=runner.device,
+        )
         self._msa_v1_attention_workspace = None
         self._msa_v1_cuda_graph_plans = {}
         self._msa_v1_cuda_graph_attention_plans = {}
@@ -196,6 +215,13 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
     ):
         return self._forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
 
+    def _msa_v1_max_pages(self, max_seq_len: int) -> int:
+        # The MSA-v1 indexer kernels address at most 8192 pages; the req_to_token row
+        # runs past the model context by one decode step's reach, so a 1M row exceeds it.
+        return min(
+            max(1, (int(max_seq_len) + self.page_size - 1) // self.page_size), 8192
+        )
+
     def _prepare_msa_v1_decode_plan(
         self,
         forward_batch: ForwardBatch,
@@ -209,11 +235,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             if forward_batch.forward_mode.is_target_verify()
             else 1
         )
-        # The MSA-v1 indexer kernels address at most 8192 pages; the req_to_token row
-        # runs past the model context by one decode step's reach, so a 1M row exceeds it.
-        max_pages = min(
-            max(1, (int(max_seq_len) + self.page_size - 1) // self.page_size), 8192
-        )
+        max_pages = self._msa_v1_max_pages(max_seq_len)
         key = (
             forward_batch.forward_mode,
             batch_size,
@@ -244,6 +266,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                     num_index_heads=self._msa_v1_num_index_heads,
                     prefer_qmul4=self._msa_v1_qmul4_available,
                     fp8_fallback_scratch=self._msa_v1_index_fp8_scratch,
+                    indexer_cp=self._msa_v1_indexer_cp,
                 )
                 self._msa_v1_cuda_graph_plans[key] = plan
             attention_plan = self._msa_v1_cuda_graph_attention_plans.get(key)
