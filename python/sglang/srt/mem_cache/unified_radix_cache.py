@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
+    from sglang.srt.mem_cache.l2_transfer import TransferCompletion
     from sglang.srt.mem_cache.pool_host import PoolEntry
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
@@ -259,6 +260,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_events_drained_at: float = float("-inf")
     # The attention groups the drain gathers over, resolved on first use.
     _storage_event_groups: Optional[list] = None
+    # Set by the scheduler: whether a retraction backup returns before its copies end.
+    nonblocking_retraction_backup: bool = False
 
     def __init__(
         self,
@@ -414,6 +417,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # flight, each with its copy's finish event; their host slots are
         # returned once the copy has finished.
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
+        # Finish events of retraction backup copies that may still run.
+        self._backup_copy_events: list = []
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -550,6 +555,10 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        # Backup copies still write theirs.
+        for event in self._backup_copy_events:
+            event.synchronize()
+        self._backup_copy_events = []
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -757,6 +766,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
+            # Restore and backup copies still in flight use the host buffers.
+            for finish_event, _ in self._pending_restore_backups:
+                finish_event.synchronize()
+            for event in self._backup_copy_events:
+                event.synchronize()
             self.host_pool_group.destroy()
 
     @rank_consensus(
@@ -2186,9 +2200,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self, req: Req
     ) -> tuple[torch.Tensor, list[PoolTransfer]]:
         num_tokens = req.seqlen - 1
+        # The transfers own a copy of the row's indices.
         full_indices = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, :num_tokens
-        ].to(torch.int64)
+        ].to(torch.int64, copy=True)
         full_indices = self._pad_retraction_indices(full_indices, self.page_size)
 
         component_transfers: dict[ComponentType, list[PoolTransfer]] = {}
@@ -2199,7 +2214,7 @@ class UnifiedRadixCache(BasePrefixCache):
             window_start = window_start // self.page_size * self.page_size
             window_indices = self.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, window_start:num_tokens
-            ].to(torch.int64)
+            ].to(torch.int64, copy=True)
             storage, sub_pool = component.storage_and_sub_pool()
             swa_indices = storage.window_ids(sub_pool, window_indices)
             # Checked on the device: a host-side check would wait for the GPU.
@@ -2288,19 +2303,108 @@ class UnifiedRadixCache(BasePrefixCache):
             pool_transfers=resolved,
         )
         try:
-            write_host, write_device, write_pools = (
-                self.cache_controller._move_write_operation(operation)
+            copy_events = self._copy_retraction_backup(
+                operation, num_tokens=req.seqlen - 1
             )
-            completion = self.cache_controller.l2_transfer_engine.submit_device_to_host(
-                self.cache_controller._l2_transfers(
-                    write_host, write_device, write_pools
-                )
-            )
-            completion.finish_event.synchronize()
         except Exception:
             self.discard_kv_cache_backup(backup)
             raise
-        return backup
+        return backup._replace(copy_events=copy_events)
+
+    def _copy_retraction_backup(
+        self, operation: CacheOperation, num_tokens: int
+    ) -> tuple:
+        """Copy a backup to the host, only the page the step in flight writes
+        after that step; returns the copies' finish events unless the host waited."""
+        fence = self.cache_controller.write_fence_stream
+        assert fence is not None, "retraction backup has no write fence"
+        earlier, last_page = self._split_last_page(
+            operation, num_tokens=num_tokens, page_size=self.page_size
+        )
+        completions = []
+        try:
+            if earlier is not None:
+                completions.append(self._submit_backup_copy(earlier))
+            if last_page is not None:
+                # The decode step a retraction overtakes may still write this page.
+                # Only this copy waits for the forward stream, and on the GPU, so a
+                # non-blocking backup does not hold up preparing the next step.
+                completions.append(self._submit_backup_copy(last_page, fence))
+            events = tuple(completion.finish_event for completion in completions)
+            if not self.nonblocking_retraction_backup:
+                # Each completion covers only its own copy: wait for each.
+                for event in events:
+                    event.synchronize()
+                return ()
+            # The next step and the reuses behind the forward stream follow the copies.
+            streams = [fence]
+            if self.token_to_kv_pool_allocator.frees_act_at_once:
+                # So do the release's frees, which act on this stream at once.
+                streams.append(device_module.current_stream())
+            for stream in streams:
+                for event in events:
+                    stream.wait_event(event)
+            self._backup_copy_events = [
+                event for event in self._backup_copy_events if not event.query()
+            ]
+            self._backup_copy_events.extend(events)
+            return events
+        except Exception:
+            # The caller frees the host slots: wait for the copies already queued.
+            for completion in completions:
+                completion.finish_event.synchronize()
+            raise
+
+    @staticmethod
+    def _split_last_page(
+        operation: CacheOperation, num_tokens: int, page_size: int
+    ) -> tuple[Optional[CacheOperation], Optional[CacheOperation]]:
+        """Split off the backup's page that the step in flight writes."""
+        # Step N, the step in flight, writes KV from position num_tokens.
+        if num_tokens % page_size == 0:
+            return operation, None
+
+        def take(indices: torch.Tensor, span: slice) -> torch.Tensor:
+            # Each transfer lists whole pages in token order.
+            assert len(indices) % page_size == 0, (
+                "retraction backup is not page aligned"
+            )
+            return indices[span]
+
+        def split(span: slice) -> CacheOperation:
+            return CacheOperation(
+                take(operation.host_indices, span),
+                take(operation.device_indices, span),
+                node_id=-1,
+                pool_transfers=[
+                    replace(
+                        transfer,
+                        host_indices=take(transfer.host_indices, span),
+                        device_indices=take(transfer.device_indices, span),
+                    )
+                    for transfer in operation.pool_transfers or ()
+                ]
+                or None,
+            )
+
+        earlier = (
+            split(slice(None, -page_size))
+            if len(operation.device_indices) > page_size
+            else None
+        )
+        return earlier, split(slice(-page_size, None))
+
+    def _submit_backup_copy(
+        self, operation: CacheOperation, after_stream=None
+    ) -> TransferCompletion:
+        controller = self.cache_controller
+        write_host, write_device, write_pools = controller._move_write_operation(
+            operation
+        )
+        return controller.l2_transfer_engine.submit_device_to_host(
+            controller._l2_transfers(write_host, write_device, write_pools),
+            after_stream=after_stream,
+        )
 
     def restore_kv_cache(self, req: Req, backup: RetractionBackup) -> None:
         self.start_restore_kv_cache(req, backup)
@@ -2330,6 +2434,9 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Host backup has {len(backup.host_indices)} slots, but restore has "
             f"{len(device_indices)}"
         )
+        # The host slots fill with the backup's own copies.
+        for event in backup.copy_events:
+            device_module.current_stream().wait_event(event)
 
         current_by_name = {transfer.name: transfer for transfer in current_transfers}
         saved_by_name = {
@@ -2386,6 +2493,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self._finish_restore(req.kv)
 
     def discard_kv_cache_backup(self, backup: RetractionBackup) -> None:
+        # The next backup takes freed host slots: the copies into them end first.
+        for event in backup.copy_events:
+            event.synchronize()
         self.host_pool_group.free(backup.host_indices)
         self.host_pool_group.release_transfers(backup.pool_transfers)
 
@@ -4760,8 +4870,12 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         cc.start_writing()
         # Without overlap the forward and state copies run on the current stream.
+        # Frees that act at once take effect on the current stream too.
         current_stream = (
-            None if cc.forward_on_fence_stream else device_module.current_stream()
+            None
+            if cc.forward_on_fence_stream
+            and not self.token_to_kv_pool_allocator.frees_act_at_once
+            else device_module.current_stream()
         )
         for ack in cc.ack_write_queue:
             if current_stream is not None:
