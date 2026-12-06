@@ -17,11 +17,12 @@ from sglang.srt.parser.template_detection import (
     detect_tool_call_parser,
     resolve_auto_parsers,
 )
+from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2.0, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class _DummyTokenizer:
@@ -990,10 +991,22 @@ class TestResolveAutoParsers(CustomTestCase):
         self.assertEqual(_declared(args, "tool_call_parser"), "deepseekv32")
 
 
+class TestChatTemplateWithoutTokenizer(CustomTestCase):
+    def test_a_jinja_chat_template_loads_without_a_tokenizer(self):
+        """With --skip-tokenizer-init there is no tokenizer; a Jinja chat
+        template, explicit or a model's default, must not fail the launch."""
+        with tempfile.NamedTemporaryFile("w", suffix=".jinja") as f:
+            f.write("{% for message in messages %}{{ message.content }}{% endfor %}")
+            f.flush()
+            manager = TemplateManager()
+            manager.load_chat_template(
+                SimpleNamespace(tokenizer=None), f.name, model_path="unused"
+            )
+        self.assertEqual(manager.jinja_template_content_format, "string")
+
+
 class TestChatTemplateFromModelConfig(CustomTestCase):
     def _template_name(self, auto_model, model_path):
-        from sglang.srt.parser.template_manager import TemplateManager
-
         tokenizer_manager = Mock(tokenizer=None)
         tokenizer_manager.model_config.hf_config = SimpleNamespace(
             auto_map={"AutoModel": auto_model}

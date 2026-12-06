@@ -1514,6 +1514,8 @@
                   {
                     "group": "NVIDIA",
                     "pages": [
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank",
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Super",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning",
                       "cookbook/autoregressive/NVIDIA/Nemotron3-Ultra",
@@ -1769,6 +1771,7 @@
                     "group": "Robbyant",
                     "pages": [
                       "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
+                      "cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
                       "cookbook/diffusion/LingBot-World/LingBot-World",
                       "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
                     ]

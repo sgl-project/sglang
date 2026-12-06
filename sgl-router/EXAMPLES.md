@@ -65,7 +65,7 @@ Router:
   --model-id zai-org/GLM-5.3-Flash \
   --worker-urls http://127.0.0.1:31000 http://127.0.0.1:32000 \
   --tokenizer-backend fast --tokenizer-l1-cache-mb 4096 \
-  --chat-routing reorg --policy cache_aware --affinity-mode prefer \
+  --policy cache_aware --affinity-mode prefer \
   --cache-affinity-min-match-ratio 0.2 \
   --max-inflight-requests 56 --max-waiting-requests 16 \
   --retry-max-attempts 2 --request-timeout-secs 540 --stream-idle-timeout-secs 300
@@ -112,7 +112,6 @@ set the same value on the router, or the router renders a different prompt.
 | --- | --- |
 | `--tokenizer-backend fast` | Encode with fastokens, decode with HF. Falls back to `hf` (the default) when fastokens cannot load the tokenizer. |
 | `--tokenizer-l1-cache-mb 4096` | Reuse the tokens of an earlier prompt up to its last shared special token, so a multi-turn chat encodes only its new turns. `0` (default) disables it. |
-| `--chat-routing reorg` | The routing path this page describes. Without it, the legacy path runs. |
 | `--policy cache_aware` | Send a request to the engine holding its longest cached prefix, if the hit is at least `--cache-affinity-min-matched-tokens` (default 1024) and `--cache-affinity-min-match-ratio` of the prompt. Otherwise, `power_of_two`. |
 | `--affinity-mode prefer` / `balanced` | What happens when the prefix owner is busy. See [below](#prefer-or-balanced). |
 | `--max-inflight-requests N` | Skip an engine with `N` requests in flight from this router. Counted at dispatch, so it holds under bursts. `--max-in-flight` is an alias. |
