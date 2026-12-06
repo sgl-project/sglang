@@ -5148,7 +5148,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             if self.pp_size > 1:
                 self._commit_pp_linker_offloads()
-            else:
+            # Every rank queues the same offloads in the same step, so all ranks
+            # skip this per-step CPU all-reduce together when none is in flight.
+            elif self.linker.pending_offloads:
                 self._commit_linker_offloads()
             self.linker.check_prefetch_events()
             return
