@@ -491,6 +491,10 @@ def build_eagle_verify_input(
         and draft_tokens.shape == (bs, num_steps)
         and mask_mode == TreeMaskMode.QLEN_ONLY
     ):
+        # Gumbel verify watermarking reads custom_mask even when the attention backend does not.
+        write_mask = fill_mask or (
+            batch.sampling_info is not None and batch.sampling_info.facts.watermark
+        )
         tree_outputs = build_chain_tree(
             draft_input.bonus_tokens,
             draft_tokens,
@@ -500,6 +504,7 @@ def build_eagle_verify_input(
             req_to_token=batch.req_to_token_pool.req_to_token,
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
             and all(x is None for x in batch.multimodal_inputs),
+            write_mask=write_mask,
         )
         prepared_out_cache_loc, prepared_mrope_positions = tree_outputs[6:]
         tree_outputs = tree_outputs[:6]
