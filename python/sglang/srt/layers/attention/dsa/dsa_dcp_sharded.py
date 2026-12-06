@@ -524,7 +524,10 @@ def dcp_local_topk(
 
 
 def dcp_gather_request_rows(
-    local_rows: torch.Tensor, seq_lens_cpu: torch.Tensor
+    local_rows: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    *,
+    metadata=None,
 ) -> torch.Tensor:
     """Prefill: every request's cache rows from all ranks, in position order.
 
@@ -536,7 +539,15 @@ def dcp_gather_request_rows(
     if get_platform().is_gfx95:
         from sglang.srt.layers.attention.dsa import dsa_dcp_sharded_hip
 
-        return dsa_dcp_sharded_hip.dcp_gather_request_rows(local_rows, seq_lens_cpu)
+        return dsa_dcp_sharded_hip.dcp_gather_request_rows(
+            local_rows,
+            seq_lens_cpu,
+            plans=(
+                None
+                if metadata is None
+                else dsa_dcp_sharded_hip.dcp_gather_plans(metadata)
+            ),
+        )
     return all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
 
 
