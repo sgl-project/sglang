@@ -1632,12 +1632,56 @@ class ModelRunner:
         set_global_dwdp_manager(manager)
         manager.setup(self.model)
 
+    def _lora_load_config(self) -> LoadConfig:
+        """Return a checkpoint LoadConfig for LoRA adapters when the base model
+        loaded from a snapshot source (daemon, snapshot_store, or R-Fork)."""
+        import json
+
+        from sglang.srt.configs.load_config import LoadFormat
+
+        cfg = self.load_config
+        snapshot_formats = (
+            LoadFormat.IPC_CACHE,
+            LoadFormat.SNAPSHOT_STORE,
+            LoadFormat.REMOTE_INSTANCE,
+        )
+        if cfg.load_format not in snapshot_formats:
+            return cfg
+        fallback = cfg.fallback_load_format
+        if fallback in snapshot_formats:
+            fallback = LoadFormat.AUTO
+        store_only_keys = (
+            "store",
+            "publish",
+            "fallback_load_format",
+            "store_threads",
+            "store_wait_s",
+        )
+        extra = cfg.model_loader_extra_config
+        if isinstance(extra, dict):
+            extra = {k: v for k, v in extra.items() if k not in store_only_keys}
+        elif isinstance(extra, str) and extra.strip():
+            try:
+                parsed = json.loads(extra)
+                if isinstance(parsed, dict):
+                    extra = {
+                        k: v for k, v in parsed.items() if k not in store_only_keys
+                    }
+            except ValueError:
+                extra = {}
+        return LoadConfig(
+            load_format=fallback,
+            download_dir=cfg.download_dir,
+            model_loader_extra_config=extra,
+            tp_rank=cfg.tp_rank,
+        )
+
     def init_lora_manager(self):
         self.lora_manager = LoRAManager(
             base_model=self.model,
             base_hf_config=self.model_config.hf_config,
             max_loras_per_batch=get_lora().max_loras_per_batch,
-            load_config=self.load_config,
+            load_config=self._lora_load_config(),
             dtype=self.dtype,
             server_args=self.server_args,
             lora_backend=get_lora().lora_backend,

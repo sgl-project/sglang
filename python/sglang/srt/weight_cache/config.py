@@ -320,7 +320,12 @@ def build_load_spec(
         enable_lora = False
     else:
         try:
-            enable_lora = bool(get_lora().enable_lora)
+            lora_bag = get_lora()
+            enable_lora = (
+                bool(lora_bag.enable_lora)
+                if lora_bag.enable_lora is not None
+                else bool(getattr(lora_bag, "lora_paths", None))
+            )
         except ValueError:
             enable_lora = False
 

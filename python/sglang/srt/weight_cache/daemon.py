@@ -1271,19 +1271,26 @@ def launch_weight_cache_daemons(
 
 
 def _prepare_daemon_server_argv(server_argv: list[str]) -> list[str]:
-    """Allow starting a base-model daemon with bare ``--enable-lora`` without
-    requiring ``--lora-paths`` or ``--max-lora-rank`` / ``--lora-target-modules``.
-
-    The daemon loads only the unadapted base weights (in LoRA-compatible layout);
-    each client engine attaches its own adapters independently.
+    """Normalize LoRA flags for a standalone base-model daemon:
+    - If ``--lora-paths`` is passed without ``--enable-lora`` / ``--no-enable-lora``,
+      add ``--enable-lora`` to match engine-side ``check_lora_server_args``.
+    - If bare ``--enable-lora`` is passed without ``--lora-paths``, fill
+      placeholder rank/targets so the daemon loads unadapted base weights in
+      LoRA-compatible layout while each client attaches its own adapters.
     """
     argv = list(server_argv)
     has_enable_lora = any(
         a == "--enable-lora" or a.startswith("--enable-lora=") for a in argv
     )
-    if not has_enable_lora:
-        return argv
+    has_disable_lora = any(
+        a == "--no-enable-lora" or a.lower() == "--enable-lora=false" for a in argv
+    )
     has_paths = any(a == "--lora-paths" or a.startswith("--lora-paths=") for a in argv)
+    if has_paths and not has_enable_lora and not has_disable_lora:
+        argv.append("--enable-lora")
+        has_enable_lora = True
+    if not has_enable_lora or has_disable_lora:
+        return argv
     has_rank = any(
         a == "--max-lora-rank" or a.startswith("--max-lora-rank=") for a in argv
     )
