@@ -307,6 +307,12 @@ class TestQwenVLCpuFallback(CustomTestCase):
                 "torchvision.transforms.functional.resize",
                 side_effect=mock_resize,
             ),
+            # pin_memory needs an accelerator; the CPU runner has none (as in
+            # the Ernie test above).
+            patch(
+                "sglang.srt.multimodal.qwen_vl_media_processing.is_cpu",
+                return_value=True,
+            ),
             patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"),
         ):
             video, meta = self._run(vr, True)
