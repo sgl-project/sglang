@@ -139,6 +139,7 @@ srt_hip = [
   "torch",
   "petit_kernel==0.0.2",
   "wave-lang==3.8.2",
+  "tml-renderers==0.4.2 ; python_version >= '3.11' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
 ]
 
 # Kept in step with srt_hip above by hand; only the two pins below differ.
@@ -149,6 +150,7 @@ srt_hip_rocm724 = [
   "petit_kernel==0.0.2",
   "sglang[monokernels_hip]",
   "sglang[runtime_common]",
+  "tml-renderers==0.4.2 ; python_version >= '3.11' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
   "torch==2.11.0",
   "wave-lang==3.8.2",
 ]
@@ -159,6 +161,7 @@ srt_hip_rocm101 = [
   "compressed-tensors==0.16.0",
   "petit_kernel==0.0.2",
   "sglang[runtime_common]",
+  "tml-renderers==0.4.2 ; python_version >= '3.11' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
   "torch==2.12.0",
   "wave-lang==3.8.2",
 ]
