@@ -30,6 +30,7 @@ from sglang.srt.managers.req_types import (
     MultimodalInputs,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session, SessionController
 from sglang.test.test_utils import CustomTestCase
@@ -231,6 +232,23 @@ class TestSessionTokenShare(CustomTestCase):
         self._decode_and_finish(r2, [9])
         r3 = self._create("r3", [6])
         self.assertEqual(list(r3.origin_input_ids), [4, 5, 9, 6])
+
+    def test_parallel_samples_are_all_refused(self):
+        r1 = self._create("r1", [1, 2, 3])
+        self._decode_and_finish(r1, [7])
+        # A request with n=2 arrives as a max_new_tokens=0 prefix warmup and
+        # two samples, each carrying the request's n.
+        for rid, max_new_tokens in (("warmup", 0), ("s0", 8), ("s1", 8)):
+            recv = _recv(rid, [4, 5], max_new_tokens=max_new_tokens)
+            recv.sampling_params.n = 2
+            with get_parallel().override(tp_rank=0):
+                req = self.session.create_req(recv, tokenizer=None, vocab_size=VOCAB)
+            self.assertIn("parallel sampling", req.to_finish.message)
+            self.assertIsNone(req.session)
+            self.assertFalse(self.session._inflight)
+        # Nothing was appended: the next turn continues from r1.
+        r2 = self._create("r2", [6])
+        self.assertEqual(list(r2.origin_input_ids), [1, 2, 3, 7, 6])
 
     def test_max_new_tokens_overshoot_falls_back(self):
         in1 = list(range(300, 310))
