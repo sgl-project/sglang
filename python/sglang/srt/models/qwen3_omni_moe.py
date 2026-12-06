@@ -127,6 +127,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        max_seqlen: Optional[int] = None,
         **kwargs,
     ) -> torch.Tensor:
         """
@@ -143,6 +144,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
         hidden_states = self.self_attn(
             x=hidden_states,
             cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
         )
         hidden_states = residual + hidden_states
         residual = hidden_states
@@ -322,10 +324,18 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
         if is_npu():
             cu_seqlens = cu_seqlens.to("cpu")
 
+        # Compute the longest chunk once instead of letting every encoder layer
+        # derive it again: each `.item()` on a device tensor forces a device->host
+        # synchronization, so a 32-layer encoder paid one synchronization per
+        # layer (31 redundant ones) for every audio request.
+        seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
+        max_seqlen = int(seq_lens.max().item()) if seq_lens.numel() else 0
+
         for encoder_layer in self.layers:
             layer_outputs = encoder_layer(
                 hidden_states,
                 cu_seqlens,
+                max_seqlen=max_seqlen,
             )
 
             hidden_states = layer_outputs[0]
