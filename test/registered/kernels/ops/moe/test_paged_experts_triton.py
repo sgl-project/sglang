@@ -1,8 +1,8 @@
 """The Triton paged-experts kernels (the only ones on XPU) against the Python references of the
 CUDA kernels' contract (``test_paged_experts_kernels``), through the dispatching wrappers: the
-decide's plan and residency step by step, the gather byte for byte from the pinned store, the
-pre-copy plan in a replayed device graph; and the store's XPU memory: its exact-size pinned
-allocation, the expert cache's reads into it, and pooled slot tables."""
+decide's plan and residency step by step, the gather byte for byte from the pinned store, both in
+a replayed device graph; and the store's XPU memory: its exact-size pinned allocation, the expert
+cache's reads into it, and pooled slot tables."""
 
 import math
 import os
@@ -11,10 +11,7 @@ import unittest
 import test_paged_experts_kernels as reference
 import torch
 
-from sglang.kernels.ops.moe.paged_experts import (
-    paged_experts_decide,
-    paged_experts_precopy_plan,
-)
+from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -190,51 +187,19 @@ class TestGather(CustomTestCase):
 
 
 @unittest.skipUnless(is_xpu(), "the Triton paged-experts kernels serve XPU")
-class TestPrecopyPlanReplayed(CustomTestCase):
-    """The pre-copy plan, its gather, the decide and its gather in one replayed XPU graph, over
-    chained random states, against the reference: plan, residency, counters and slot rows."""
-
-    def _run(self, margin, max_copies, steps=30):
+class TestDecideAndGatherReplayed(CustomTestCase):
+    def test_a_replayed_graph_pages_like_the_reference(self):
+        """The decide and its gather in one replayed XPU graph, over chained random routings:
+        plan, residency and slot rows against the reference, as captured decode runs them."""
         E, K, top_k = reference.E, reference.K, 4
         store, layer = _store_with_tables(
             {"w": ((64,), torch.float32)}, num_experts=E, num_slots=K
         )
-        layer.w.copy_(store.host["w"][:K])
         state, ref = _State(E, K), reference._Reference(K)
-        i32 = dict(dtype=torch.int32, device=DEVICE)
-        logits = torch.zeros(E, dtype=torch.bfloat16, device=DEVICE)
-        src, dst, count = (
-            torch.zeros(K, **i32),
-            torch.zeros(K, **i32),
-            torch.zeros(1, **i32),
-        )
-        last, stamp, counts = (
-            torch.full((K,), -1, **i32),
-            torch.zeros(1, **i32),
-            torch.zeros(4, **i32),
-        )
-        topk = torch.zeros(top_k, **i32)
+        topk = torch.zeros(top_k, dtype=torch.int32, device=DEVICE)
         ones = torch.ones(top_k, device=DEVICE)
-        tally = {"last": [], "stamp": 0, "counts": [0, 0, 0, 0]}
 
         def step():
-            paged_experts_precopy_plan(
-                logits,
-                top_k,
-                margin,
-                max_copies,
-                state.step,
-                state.slot_expert,
-                state.expert_slot,
-                state.slot_lastuse,
-                src,
-                dst,
-                count,
-                last,
-                stamp,
-                counts,
-            )
-            store.gather(src=src, dst=dst, count=count, blocks=32)
             state.decide(topk, ones)
             store.gather(src=state.src, dst=state.dst, count=state.count)
 
@@ -245,48 +210,28 @@ class TestPrecopyPlanReplayed(CustomTestCase):
             if isinstance(getattr(fresh, name), torch.Tensor):
                 getattr(state, name).copy_(getattr(fresh, name))
         layer.w.copy_(store.host["w"][:K])
-        last.fill_(-1), stamp.zero_(), counts.zero_()
         graph = torch.xpu.XPUGraph()
         with torch.xpu.graph(graph):
             step()
         generator = torch.Generator().manual_seed(2)
-        for t in range(steps):
-            vals = (torch.randperm(4 * E, generator=generator)[:E].float() / 16 - 8).to(
-                torch.bfloat16
-            )
-            logits.copy_(vals)
-            lv = vals.float().tolist()
-            predicted = sorted(range(E), key=lambda i: (-lv[i], i))[:top_k]
-            routing = (
-                predicted
-                if t % 2 == 0
-                else torch.randperm(E, generator=generator)[:top_k].tolist()
-            )
+        paged = 0
+        for t in range(30):
+            routing = torch.randperm(E, generator=generator)[:top_k].tolist()
             topk.copy_(torch.tensor(routing, dtype=torch.int32))
-            plan, _ = reference._precopy_ref(ref, lv, top_k, margin, max_copies, tally)
-            ref.decide(routing)
+            plan = ref.decide(routing)
+            paged += len(plan)
             graph.replay()
             torch.xpu.synchronize()
-            got = list(zip(src[: len(plan)].tolist(), dst[: len(plan)].tolist()))
+            n = state.count.item()
+            got = list(zip(state.src[:n].tolist(), state.dst[:n].tolist()))
             self.assertEqual(got, plan, t)
             self.assertEqual(state.slot_expert.tolist(), ref.slot_expert, t)
             self.assertEqual(state.slot_lastuse.tolist(), ref.slot_lastuse, t)
-            self.assertEqual(counts.tolist(), tally["counts"], t)
             rows = layer.w.cpu().view(torch.uint8)  # random bits: some rows hold NaN
             host = store.host["w"].view(torch.uint8)
             for s, e in enumerate(ref.slot_expert):
                 self.assertTrue(torch.equal(rows[s], host[e]), (t, s, e))
-        return tally["counts"]
-
-    def test_margin_zero_two_copies(self):
-        planned, used, wasted, _ = self._run(0.0, 2)
-        self.assertGreater(used, 0)
-        self.assertGreater(wasted, 0)
-
-    def test_a_margin_skips_and_four_copies(self):
-        planned, _, _, skipped = self._run(0.02, 4)
-        self.assertGreater(planned, 0)
-        self.assertGreater(skipped, 0)
+        self.assertGreater(paged, 0)
 
 
 def _mapped_bytes(address: int) -> int:
@@ -315,17 +260,25 @@ class TestExactPinnedStore(CustomTestCase):
         # The driver maps in 2 MiB pages.
         self.assertLessEqual(_mapped_bytes(exact.data_ptr()), self.NBYTES + 2 * 2**20)
 
-    def test_the_allocator_setting_is_restored(self):
+    def test_the_allocator_settings_are_restored(self):
+        """The rounding setting comes back, and the device allocator's other settings (a set
+        resets every one it does not name) survive the store's allocation."""
         from sglang.srt.layers.moe.paged_experts.store import pinned_host
 
         set_settings = torch._C._accelerator_setAllocatorSettings
-        set_settings("pinned_max_round_threshold_mb:4096")
+        set_settings(
+            "max_split_size_mb:256,garbage_collection_threshold:0.6,"
+            "pinned_max_round_threshold_mb:4096"
+        )
         try:
             pinned_host((4096,), torch.uint8)
-            self.assertIn(
+            settings = torch._C._accelerator_getAllocatorSettings().split(",")
+            for setting in (
+                "max_split_size_mb:256",
+                "garbage_collection_threshold:0.6",
                 "pinned_max_round_threshold_mb:4096",
-                torch._C._accelerator_getAllocatorSettings(),
-            )
+            ):
+                self.assertIn(setting, settings)
             after = torch.empty(self.NBYTES, dtype=torch.uint8, pin_memory=True)
             self.assertGreaterEqual(_mapped_bytes(after.data_ptr()), 512 * 2**20)
         finally:

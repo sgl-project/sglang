@@ -5,9 +5,9 @@ sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU
 
 ``_backend`` picks the implementation by device type: the JIT CUDA kernels
 (``moe/paged_experts.cuh``, CUDA and ROCm), the Ascend ones (``paged_experts_npu``), and on
-Intel XPU, the only path there, Triton ports of decide, gather and the pre-copy plan
-(``paged_experts_triton``). The disk tier's kernels (rows_to_slots, tiered_plan, await_rows)
-exist for CUDA only: the tier is refused elsewhere.
+Intel XPU, the only path there, Triton ports of decide and gather (``paged_experts_triton``).
+The pre-copy plan and the disk tier's kernels (rows_to_slots, tiered_plan, await_rows) exist
+for CUDA only: pre-copy and the tier are off or refused elsewhere.
 """
 
 from __future__ import annotations

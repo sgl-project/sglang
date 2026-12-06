@@ -240,7 +240,11 @@ class ExpertSlotSizing:
                 "--mem-fraction-static"
             )
         methods = [layer.quant_method for layer in self.layers]
-        base = [m.num_resident for m in methods]
+        # The smallest K each runner serves (top-k, or above it): the budget starts there.
+        base = [
+            m.contract.round_slots(m.num_resident, m.max_resident, m.num_resident)
+            for m in methods
+        ]
         num_experts = [m.num_experts for m in methods]
         row = [_bytes_per_slot(m) for m in methods]
         for layer, m in zip(self.layers, methods):
@@ -263,10 +267,10 @@ class ExpertSlotSizing:
         spare -= reserve
         if spare < 0:
             logger.warning(
-                "Paged experts: the smallest expert slots (K = top-k) leave %.2f GiB less "
-                "than a %d-token prefill step needs (%.2f GiB); long prompts may run out of "
-                "GPU memory. Lower --chunked-prefill-size or --max-total-tokens, or raise "
-                "--mem-fraction-static",
+                "Paged experts: the smallest expert slots the MoE runner serves (K = top-k "
+                "or above) leave %.2f GiB less than a %d-token prefill step needs "
+                "(%.2f GiB); long prompts may run out of GPU memory. Lower "
+                "--chunked-prefill-size or --max-total-tokens, or raise --mem-fraction-static",
                 -spare / _GIB,
                 tokens,
                 reserve / _GIB,

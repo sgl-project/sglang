@@ -38,6 +38,7 @@ from sglang.srt.layers.moe.paged_experts.residency import (
 from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
     MarlinContract,
+    RunnerContract,
     SglKernelXpuContract,
     TritonContract,
 )
@@ -778,6 +779,42 @@ class TestSizing(CustomTestCase):
             }
         )
 
+    def _sized(self, budget_slots, kv_tokens=10240):
+        """K per layer for two layers built with K = top_k, sized through ``ExpertSlotSizing``
+        against a static budget of ``budget_slots`` slots per layer (each layer's slot bytes)."""
+        built = [
+            _paged_layer(seed=seed, num_resident=TOP_K, top_k=TOP_K, auto_size=True)
+            for seed in range(2)
+        ]
+        layers = [layer for _, layer, _ in built]
+        row = sizing._bytes_per_slot(built[0][0])
+        kvc = SimpleNamespace(
+            mambaish_config=None,
+            post_capture_kv_active=False,
+            model_config=SimpleNamespace(context_len=4096),
+        )
+        at = "sglang.srt.layers.moe.paged_experts.sizing."
+        with (
+            patch(at + "get_schedule", return_value=self._schedule()),
+            patch(at + "get_model", return_value=SimpleNamespace(context_length=None)),
+            patch(
+                at + "get_context",
+                return_value=SimpleNamespace(override=lambda source, **f: None),
+            ),
+            patch(
+                at + "static_budget_bytes",
+                return_value=budget_slots * row * len(layers),
+            ),
+            patch(
+                _METHOD + "runner_config", side_effect=lambda config, num_slots: config
+            ),
+            patch(_METHOD + "runner_of", return_value=_LinearMoE.runner),
+            patch(_METHOD + "_cap_decode_capture_batch_sizes"),
+            patch.object(RunnerContract, "prefill_bytes", return_value=0),
+        ):
+            model = torch.nn.ModuleList(layers)
+            return sizing.ExpertSlotSizing.for_model(model, kvc, 0).size(kv_tokens)
+
     def _sglang_mamba(self, rest_bytes, per_slot, **schedule):
         """SGLang's own Mamba accounting (``KVCacheConfigurator._handle_max_mamba_cache``) on
         a configurator of one GPU without speculative decoding: the bytes it deducts and the
@@ -859,6 +896,20 @@ class TestSizing(CustomTestCase):
                 budget, per_slot, mamba_full_memory_ratio=ratio
             )
             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
+
+    def test_the_budget_starts_at_the_smallest_k_the_runner_serves(self):
+        """A runner that serves no fewer than 8 slots (sgl-kernel-xpu) at top-2: a budget of 5
+        slots per layer warns that the 8 built do not fit, rather than silently overrunning
+        it."""
+        with patch.object(
+            RunnerContract, "round_slots", SglKernelXpuContract.round_slots
+        ):
+            with self.assertLogs(sizing.logger, "WARNING") as logs:
+                ks = self._sized(budget_slots=5)
+            self.assertEqual(ks, [8, 8])
+            self.assertIn("smallest expert slots the MoE runner serves", logs.output[0])
+            ks = self._sized(budget_slots=16)  # grows from 8 to every expert
+            self.assertEqual(ks, [16, 16])
 
     def test_spec_budget_prices_the_max_draft_width(self):
         """With spec decode on, the pool builds intermediate_ssm over
