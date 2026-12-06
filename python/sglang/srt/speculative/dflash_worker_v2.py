@@ -1234,6 +1234,97 @@ class DFlashWorkerV2(BaseSpecWorker):
         torch.cuda.synchronize()
         return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
 
+    def _some_batch_verifies_eagerly(self) -> bool:
+        """Whether a batch within the running limit replays no decode graph for
+        its size (DecodeCudaGraphRunner.can_run_graph) and so verifies eagerly,
+        on a logits matrix of its own. A backend that replays any size without
+        padding is over-counted, on the safe side."""
+        runner = self.model_runner
+        graphs = getattr(runner, "decode_cuda_graph_runner", None)
+        capture_bs = getattr(graphs, "capture_bs", None)
+        max_running_requests = runner.max_running_requests
+        if not capture_bs or max_running_requests is None:
+            return True
+        if graphs.disable_padding:
+            # Without padding, only a captured batch size replays a graph.
+            return not set(range(1, int(max_running_requests) + 1)) <= set(capture_bs)
+        return int(max_running_requests) > max(capture_bs)
+
+    def _verify_logits_shared_output(self, rows: int):
+        """The graph runners' persistent logits buffer when serving's verify
+        rounds sample from it, else None: a round can then make a logits matrix
+        of its own, and the rehearsal keeps one too, as before.
+
+        Checked here: the batch size against the captured graphs, attention DP,
+        a bound plugin runtime, a deferred TP gather and compact ragged verify.
+        The other reasons a verify runs eagerly (DecodeCudaGraphRunner.
+        can_run_graph) do not arise for a DFLASH verify without attention DP."""
+        shared_output = getattr(self.model_runner, "graph_shared_output", None)
+        if shared_output is None or shared_output.max_rows < rows:
+            return None
+        # A bound plugin runtime runs the round itself: where its verify logits
+        # live is its own business.
+        if getattr(self, "_runtime", None) is not None:
+            return None
+        # DP attention can run a verify round eagerly, without the buffer.
+        if get_parallel().attn_dp_enabled or self._some_batch_verifies_eagerly():
+            return None
+        # A deferred TP gather leaves a vocab shard in the graph, and the full
+        # logits are gathered into a new matrix before sampling. Whether it was
+        # deferred is what the capture's forward recorded, not a prediction from
+        # the flags (the LM head's output dtype decides whether the fused softcap
+        # gather runs).
+        lp = getattr(self, "_target_logits_processor", None)
+        if lp is not None and lp.verify_gather_deferred:
+            return None
+        # A shortened compact round scatters the logits into a new strided
+        # (rows, vocab) matrix after replay (ScatterCompactToStrided), and a
+        # round without a ragged layout runs eagerly in that mode.
+        if read_ragged_verify_mode() is RaggedVerifyMode.COMPACT:
+            return None
+        return shared_output
+
+    def _rehearsal_free_bytes(self) -> Tuple[int, int]:
+        """Free device memory, and memory PyTorch holds cached but unused."""
+        free, _ = torch.cuda.mem_get_info(self.device)
+        cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(
+            self.device
+        )
+        return free, cached
+
+    def _sampling_rehearsal_oom(
+        self, bs: int, block_size: int, vocab_size: int, free: Tuple[int, int]
+    ) -> torch.OutOfMemoryError:
+        """The rehearsal's OOM, restated as what it needed and what to change."""
+        gib = 1 << 30
+        matrix_gib = bs * block_size * vocab_size * 4 / gib
+        runner = self.model_runner
+        pool = getattr(runner, "token_to_kv_pool", None)
+        if getattr(pool, "post_capture_active", False):
+            sized = (
+                "Post-capture KV sizing is on, so the KV cache is not allocated "
+                "yet: graph capture itself left too little. Lower "
+                "--max-running-requests."
+            )
+        else:
+            sized = (
+                "The KV cache was sized from --mem-fraction-static="
+                f"{runner.mem_fraction_static} before this pre-warm and left too "
+                "little for it; non-greedy requests at this batch could fail the "
+                "same way under load. Lower --mem-fraction-static or "
+                "--max-running-requests, or, where post-capture KV sizing is "
+                "supported, set SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=1 to size the "
+                "KV cache after the pre-warm."
+            )
+        return torch.OutOfMemoryError(
+            "DFLASH sampling pre-warm ran out of GPU memory rehearsing the "
+            f"{bs}x{block_size}x{vocab_size} verify probabilities (full-vocab "
+            f"fp32 temporaries of {matrix_gib:.2f} GiB each; after CUDA graph "
+            f"capture {free[0] / gib:.2f} GiB was free on the device and "
+            f"{free[1] / gib:.2f} GiB more cached by PyTorch, graph pools "
+            "included). " + sized
+        )
+
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
@@ -1256,6 +1347,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         vocab_size = self.model_config.vocab_size
         bs = self._prewarm_batch_size(block_size)
         device = self.device
+        rows = bs * block_size
+        free_before = self._rehearsal_free_bytes()
+        shared_output = self._verify_logits_shared_output(rows)
+
+        def oom() -> torch.OutOfMemoryError:
+            return self._sampling_rehearsal_oom(bs, block_size, vocab_size, free_before)
 
         sampling_info = SamplingBatchInfo(
             temperatures=torch.ones((bs, 1), dtype=torch.float32, device=device),
@@ -1268,23 +1365,34 @@ class DFlashWorkerV2(BaseSpecWorker):
             vocab_size=vocab_size,
         )
         candidates = torch.zeros((bs, block_size), dtype=torch.int64, device=device)
-        target_logits = torch.zeros(
-            (bs * block_size, vocab_size), dtype=torch.float32, device=device
-        )
+        try:
+            if shared_output is not None:
+                # Serving samples a graph round from this buffer, which is already
+                # resident and already counted: a fresh matrix would make startup
+                # need one more than serving does. Zeroed, so capture leftovers
+                # never reach the sampler.
+                target_logits = shared_output.get_logits_buffer(vocab_size, rows=rows)
+                target_logits.zero_()
+            else:
+                target_logits = torch.zeros(
+                    (rows, vocab_size), dtype=torch.float32, device=device
+                )
 
-        # Size the process-lifetime chain buffers before anything borrows. The
-        # cache is keyed on device index, so pass the resolved device, not "cuda".
-        _get_or_create_chain_verify_buffers(
-            bs=bs, draft_token_num=block_size, device=target_logits.device
-        )
-        # One unborrowed pass, so any workspace a kernel caches for the process
-        # lifetime lands outside graph storage and off the measured peak.
-        with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
-            self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
+            # Size the process-lifetime chain buffers before anything borrows. The
+            # cache is keyed on device index, so pass the resolved device, not "cuda".
+            _get_or_create_chain_verify_buffers(
+                bs=bs, draft_token_num=block_size, device=target_logits.device
             )
+            # One unborrowed pass, so any workspace a kernel caches for the process
+            # lifetime lands outside graph storage and off the measured peak.
+            with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
+                self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+        except torch.OutOfMemoryError as e:
+            raise oom() from e
 
         borrowing = graph_pool_borrow_enabled()
         try:
@@ -1293,9 +1401,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_logits=target_logits,
                 sampling_info=sampling_info,
             )
-        except torch.OutOfMemoryError:
+        except torch.OutOfMemoryError as e:
             if not borrowing:
-                raise
+                raise oom() from e
             reason = (
                 "DFLASH sampling rehearsal exhausted graph-pool memory for the "
                 f"{bs}x{block_size}x{vocab_size} verify probability matrices"
@@ -1306,13 +1414,22 @@ class DFlashWorkerV2(BaseSpecWorker):
                 reason,
             )
             disable_graph_pool_borrow(reason)
-            peak_bytes = self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
-            )
+            try:
+                peak_bytes = self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+            except torch.OutOfMemoryError as retry_error:
+                raise oom() from retry_error
 
-        sampling_input_bytes = target_logits.numel() * target_logits.element_size()
+        # The shared buffer is resident already: only a matrix the round made
+        # itself is held back for it.
+        sampling_input_bytes = (
+            0
+            if shared_output is not None
+            else target_logits.numel() * target_logits.element_size()
+        )
         result = SamplingPrewarmResult(
             sampling_input_bytes=sampling_input_bytes,
             sampling_headroom_bytes=peak_bytes + sampling_input_bytes,

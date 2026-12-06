@@ -583,6 +583,10 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Whether a target-verify forward has returned an ungathered vocab shard
+        # (the graph capture's forward included): the full logits are then
+        # gathered into a new matrix before sampling.
+        self.verify_gather_deferred = False
         # Set before graph capture by a megakernel binding that computes the target-verify
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
@@ -1282,6 +1286,7 @@ class LogitsProcessor(nn.Module):
                 self.defer_verify_gather
                 and logits_metadata.forward_mode.is_target_verify()
             ):
+                self.verify_gather_deferred = True
                 return logits
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
@@ -1293,6 +1298,7 @@ class LogitsProcessor(nn.Module):
                 logits, local_hidden_states, lm_head, logits_metadata
             )
         ):
+            self.verify_gather_deferred = True
             return logits
 
         used_tp_lm_head_all_to_all = False
