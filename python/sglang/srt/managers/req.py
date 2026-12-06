@@ -22,12 +22,16 @@ import re
 import weakref
 from array import array
 from concurrent.futures import Future
-from functools import cached_property
+from functools import cached_property, lru_cache
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import numpy as np
 import torch
+from tokenizers import Tokenizer
+from tokenizers.decoders import ByteLevel
+from tokenizers.models import BPE
+from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
@@ -73,7 +77,8 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import MAX_LEN, SamplingParams
+from sglang.srt.sampling.stop_regex import compile_stop_regex
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -1296,31 +1301,75 @@ class Req(ReqDllmMixin):
 
         return False
 
+    @cached_property
+    def _stop_regex_byte_level(self) -> bool:
+        tokenizer = self.tokenizer
+        return (
+            isinstance(tokenizer, PreTrainedTokenizerFast)
+            and getattr(tokenizer.decode, "__func__", None)
+            is PreTrainedTokenizerFast.decode
+            and getattr(tokenizer._decode, "__func__", None)
+            is PreTrainedTokenizerFast._decode
+            and tokenizer.clean_up_tokenization_spaces is False
+            and type(tokenizer._tokenizer) is Tokenizer
+            and _is_byte_level_tokenizer(tokenizer._tokenizer)
+        )
+
+    def _search_stop_regex(
+        self, pattern: re.Pattern, width: int, old_end: int, end: int
+    ) -> Optional[re.Match]:
+        # Unknown decoders and unbounded patterns require the actual output
+        # start. Stable local decodes alone cannot establish that context.
+        if width >= MAX_LEN or not self._stop_regex_byte_level:
+            return pattern.search(self.tokenizer.decode(self.output_ids[:end]))
+        # A cut UTF-8 character can produce up to three leading replacements.
+        # Keep those outside the match and its real left neighbour.
+        context_len = width + 4
+        num_context_tokens = context_len
+        while True:
+            start = max(0, old_end - num_context_tokens)
+            text = self.tokenizer.decode(self.output_ids[start:end])
+            if start == 0:
+                return pattern.search(text)
+
+            prefix = self.tokenizer.decode(self.output_ids[start:old_end])
+            # ByteLevel can revise only the last replacement character when
+            # appending bytes completes a trailing UTF-8 sequence.
+            stable_len = len(prefix) - int(prefix.endswith("\ufffd"))
+            if stable_len >= context_len:
+                return pattern.search(text, stable_len - width)
+            num_context_tokens *= 2
+
     def _locate_str_stop_finished_len(
         self,
         new_accepted_len: int,
         *,
         stop_str: Optional[str] = None,
-        stop_regex: Optional[str] = None,
+        stop_regex: Optional[re.Pattern] = None,
+        context_width: Optional[int] = None,
         full_window_matched: bool = True,
     ) -> Optional[int]:
         """Map a matched stop string/regex to output_ids length (stop included)."""
 
-        def matched(text: str) -> bool:
-            if stop_str is not None:
-                return stop_str in text
-            return re.search(stop_regex, text) is not None
-
         tail_len = self._stop_match_tail_len(new_accepted_len)
         start = len(self.output_ids) - tail_len
-        token_window = self.output_ids[start:]
+        old_end = len(self.output_ids) - new_accepted_len
 
         # Old prefixes were checked in the previous step.
-        for token_count in range(
-            max(1, len(token_window) - new_accepted_len + 1), len(token_window)
-        ):
-            if matched(self.tokenizer.decode(token_window[:token_count])):
-                return start + token_count
+        for end in range(max(1, old_end + 1), len(self.output_ids)):
+            if context_width is not None:
+                matched = self._search_stop_regex(
+                    pattern=stop_regex, width=context_width, old_end=old_end, end=end
+                )
+            else:
+                text = self.tokenizer.decode(self.output_ids[start:end])
+                matched = (
+                    stop_str in text
+                    if stop_str is not None
+                    else stop_regex.search(text)
+                )
+            if matched:
+                return end
 
         if not full_window_matched:
             return None
@@ -1332,10 +1381,11 @@ class Req(ReqDllmMixin):
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
-            tail_str = self.tail_str(new_accepted_len)
+            tail_str = None
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
+                tail_str = self.tail_str(new_accepted_len)
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
                         self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
@@ -1354,7 +1404,20 @@ class Req(ReqDllmMixin):
                     # scheduler down over one malformed request. Fail that request
                     # instead.
                     try:
-                        matched = re.search(stop_regex_str, tail_str)
+                        pattern, context_width = compile_stop_regex(stop_regex_str)
+                        if context_width is None and not self._stop_regex_byte_level:
+                            context_width = MAX_LEN
+                        if context_width is None:
+                            if tail_str is None:
+                                tail_str = self.tail_str(new_accepted_len)
+                            matched = pattern.search(tail_str)
+                        else:
+                            matched = self._search_stop_regex(
+                                pattern=pattern,
+                                width=context_width,
+                                old_end=len(self.output_ids) - new_accepted_len,
+                                end=len(self.output_ids),
+                            )
                     except (re.error, RecursionError) as e:
                         logger.warning(
                             "req %s: invalid stop_regex %r (%s); aborting the request",
@@ -1370,14 +1433,17 @@ class Req(ReqDllmMixin):
                         break
                     if matched:
                         finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_regex=stop_regex_str
+                            new_accepted_len,
+                            stop_regex=pattern,
+                            context_width=context_width,
                         )
                     elif new_accepted_len > 1:
                         # An end-anchored pattern can match after a token
                         # accepted mid-step but not after the last one.
                         finished_len = self._locate_str_stop_finished_len(
                             new_accepted_len,
-                            stop_regex=stop_regex_str,
+                            stop_regex=pattern,
+                            context_width=context_width,
                             full_window_matched=False,
                         )
                     else:
@@ -1732,3 +1798,13 @@ class Req(ReqDllmMixin):
             f"{self.grammar=}, "
             f"{self.sampling_params=})"
         )
+
+
+@lru_cache(maxsize=16)
+def _is_byte_level_tokenizer(backend: Tokenizer) -> bool:
+    if type(backend.decoder) is not ByteLevel or type(backend.model) is not BPE:
+        return False
+    vocab = backend.get_vocab()
+    # Each valid id must contribute bytes, so a fixed character window also
+    # bounds the number of tokens decoded (including partial UTF-8 characters).
+    return bool(vocab) and all(vocab) and set(vocab.values()) == set(range(len(vocab)))

@@ -810,9 +810,30 @@ class TestRegexMaxLength(CustomTestCase):
         """Test that capturing group '(abc)' gives max length 3 from inner content."""
         self.assertEqual(get_max_seq_length("(abc)"), 3)
 
-    def test_zero_width_assertions_ignored(self):
-        """Test that anchors ^ and $ in '^abc$' add 0, giving max length 3."""
-        self.assertEqual(get_max_seq_length("^abc$"), 3)
+    def test_left_context_assertions_keep_finite_match_widths(self):
+        """Context assertions must not force per-token full-history decoding."""
+        for pattern, bound in (
+            (r"^abc$", 3),
+            (r"\ASTOP", 4),
+            (r"\bSTOP", 4),
+            (r"\BSTOP", 4),
+            (r"(?m:^STOP)", 4),
+            (r"(?:^STOP|END)", 4),
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(get_max_seq_length(pattern), bound)
+
+    def test_end_assertions_and_escaped_anchors_keep_finite_windows(self):
+        """End anchors need no discarded left context; escaped anchors are text."""
+        for pattern, bound in (
+            (r"STOP$", 4),
+            (r"STOP\Z", 4),
+            (r"\^STOP", 5),
+            (r"[\b]STOP", 5),
+            (r"\\bSTOP", 6),
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(get_max_seq_length(pattern), bound)
 
     def test_complex_pattern(self):
         """Test combined pattern '(foo|bar)\\d{2}': branch(3) + repeat(2) = 5."""

@@ -1,4 +1,7 @@
-"""Admission checks for stop patterns matched by CPython on the decode path."""
+"""Admission checks and scan metadata for CPython stop patterns on the decode path."""
+
+import re
+from functools import lru_cache
 
 try:
     import re._parser as sre_parse
@@ -30,6 +33,32 @@ _UNSUPPORTED_OPS = {
     sre_parse.GROUPREF: "backreferences",
     sre_parse.GROUPREF_EXISTS: "conditional groups",
 }
+
+
+@lru_cache(maxsize=512)
+def compile_stop_regex(pattern: str) -> tuple[re.Pattern, int | None]:
+    """Return the pattern and a scan width for left context or unbounded matches."""
+    compiled = re.compile(pattern)
+    parsed = sre_parse.parse(pattern)
+    width = parsed.getwidth()[1]
+    if width == sre_parse.MAXWIDTH:
+        return compiled, width
+    pending = [parsed]
+    while pending:
+        for op, value in pending.pop():
+            if op == sre_parse.AT and value not in (
+                sre_parse.AT_END,
+                sre_parse.AT_END_LINE,
+                sre_parse.AT_END_STRING,
+            ):
+                return compiled, width
+            if op == sre_parse.SUBPATTERN or op in _REPEAT_OPS:
+                pending.append(value[-1])
+            elif op == sre_parse.BRANCH:
+                pending.extend(value[1])
+            elif op == _ATOMIC_GROUP:
+                pending.append(value)
+    return compiled, None
 
 
 def validate_stop_regex(pattern: str) -> sre_parse.SubPattern:
