@@ -5203,6 +5203,9 @@ class DeepseekV4ForCausalLM(
             else:
                 feature, h, w, lh, lw = self._encoder_patchify(image, self.config)
                 metadata = {"n_vit_h": h, "n_vit_w": w}
+            if not feature.is_cuda and torch.cuda.is_available():
+                # Pin here, off the forward thread, for get_image_feature's copy.
+                feature = feature.pin_memory()
             items.append(
                 MultimodalDataItem(
                     modality=Modality.IMAGE,
@@ -5227,7 +5230,12 @@ class DeepseekV4ForCausalLM(
         for item in items:
             item.reconstruct(device.index)
             grids.append((int(item.n_vit_h), int(item.n_vit_w)))
-            pixels = torch.as_tensor(item.feature, device=device)
+            pixels = torch.as_tensor(item.feature)
+            if pixels.device != device:
+                # A blocking copy would wait for kernels already queued.
+                if device.type == "cuda" and not pixels.is_pinned():
+                    pixels = pixels.pin_memory()
+                pixels = pixels.to(device, non_blocking=True)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
             patches.append(
                 materialize_image_gpu(pixels, plan).to(dtype)
