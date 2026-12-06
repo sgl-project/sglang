@@ -12,6 +12,10 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
 )
+from sglang.kernels.ops.kvcache.hicache import (
+    transfer_page_rows,
+    warmup_page_row_transfer,
+)
 from sglang.kernels.ops.kvcache.hisparse import transfer_cache_dsv4_mla
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
     MLA_KVCACHEIO_OPS,
@@ -86,6 +90,54 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+
+
+def _page_row_load_tables(
+    kv_buffer,
+    layout: str,
+    device_layers: list[torch.Tensor],
+    row_bytes: int,
+    pin_memory: bool,
+):
+    """Per-layer ``(host, device)`` row-0 address tables and the host page stride
+    for ``transfer_page_rows``, or None where it cannot serve the pool: off CUDA,
+    unpinned host memory, unpacked device pages, or rows off 128-byte alignment.
+
+    It spreads each page row over a CTA, where the MLA per-layer kernel gives a
+    whole page row to one warp and is latency-bound on these multi-KB rows.
+    """
+    if (
+        not _is_cuda
+        or not pin_memory
+        or not device_layers
+        or layout not in ("layer_first", "page_first")
+    ):
+        return None
+    if any(
+        not t.is_contiguous() or t.stride(0) * t.element_size() != row_bytes
+        for t in device_layers
+    ):
+        return None
+    device = device_layers[0].device
+    num_layers = len(device_layers)
+    if layout == "layer_first":
+        host = make_kernel_ptr_table(kv_buffer, device, host_memory_registered=True)
+        host = host.view(torch.int64)
+        host_stride = row_bytes
+    else:
+        base = make_kernel_ptr_table([kv_buffer], device, host_memory_registered=True)
+        layers = torch.arange(num_layers, device=device, dtype=torch.int64)
+        host = base.view(torch.int64) + layers * row_bytes
+        host_stride = num_layers * row_bytes
+    device_ptrs = [t.data_ptr() for t in device_layers]
+    if any(x % 128 for x in (*host.tolist(), *device_ptrs, host_stride, row_bytes)):
+        return None
+    warmup_page_row_transfer()
+    host = host.view(torch.uint64)
+    dev = torch.tensor(device_ptrs, dtype=torch.uint64, device=device)
+    tables = [(host[i : i + 1], dev[i : i + 1]) for i in range(num_layers)]
+    return tables, host_stride
+
 
 # ---- V4 Compressed KV Host Pools ----
 
@@ -378,6 +430,13 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             if self.data_refs
             else None
         )
+        self.page_row_load = _page_row_load_tables(
+            self.kv_buffer,
+            self.layout,
+            self.device_buffers,
+            self.item_bytes,
+            self.pin_memory,
+        )
         self.can_use_jit = False
         self.can_use_write_back_jit = False
         self._init_write_back_staging_buffers()
@@ -654,7 +713,18 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         host_rows = self._to_page_indices(host_indices)
         device_rows = self._to_page_indices(device_indices)
 
-        if io_backend == "kernel" and self.layout == "layer_first":
+        if io_backend == "kernel" and self.page_row_load is not None:
+            tables, host_stride = self.page_row_load
+            transfer_page_rows(
+                *tables[layer_id],
+                host_rows,
+                device_rows,
+                host_stride=host_stride,
+                device_stride=self.item_bytes,
+                row_bytes=self.item_bytes,
+                load=True,
+            )
+        elif io_backend == "kernel" and self.layout == "layer_first":
             transfer_kv_per_layer_mla(
                 src=self.data_refs[layer_id],
                 dst=self.device_buffers[layer_id],
@@ -920,6 +990,13 @@ class DeepSeekV4StateHostPool(HostKVCache):
             if self.data_refs
             else None
         )
+        self.page_row_load = _page_row_load_tables(
+            self.kv_buffer,
+            self.layout,
+            self.device_page_views,
+            self.state_page_bytes,
+            self.pin_memory,
+        )
         self.can_use_jit = False
         self.can_use_write_back_jit = False
         self._init_write_back_staging_buffers()
@@ -1149,7 +1226,18 @@ class DeepSeekV4StateHostPool(HostKVCache):
             return
         host_rows = self._to_page_indices(host_indices)
         device_rows = self._to_page_indices(device_indices)
-        if io_backend == "kernel" and self.layout == "layer_first":
+        if io_backend == "kernel" and self.page_row_load is not None:
+            tables, host_stride = self.page_row_load
+            transfer_page_rows(
+                *tables[layer_id],
+                host_rows,
+                device_rows,
+                host_stride=host_stride,
+                device_stride=self.state_page_bytes,
+                row_bytes=self.state_page_bytes,
+                load=True,
+            )
+        elif io_backend == "kernel" and self.layout == "layer_first":
             transfer_kv_per_layer_mla(
                 src=self.data_refs[layer_id],
                 dst=self.device_page_views[layer_id],
