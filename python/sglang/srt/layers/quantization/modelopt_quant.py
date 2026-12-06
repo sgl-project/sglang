@@ -2426,6 +2426,53 @@ def _compute_gemm1_alphas(
     return g1_alphas, g1_alphas_up
 
 
+_w13_scale_fold_warned = False
+
+
+def _share_w13_scale(
+    layer: torch.nn.Module,
+    gate_scale: torch.Tensor,
+    up_scale: torch.Tensor,
+    *,
+    up_first: bool,
+) -> torch.Tensor:
+    """Fold w13's halves onto one per-expert scale, the larger of
+    ``gate_scale`` and ``up_scale``, and return it.
+
+    The smaller half's E4M3 block scales absorb the ratio, which is below 1,
+    so none overflows; each takes one more E4M3 rounding, keeps fewer bits
+    below E4M3's normal range, and rounds to zero below its smallest subnormal.
+    An expert whose two scales are equal, zero included, keeps its block
+    scales. ``up_first``: w3's block-scale rows come first.
+    """
+    global _w13_scale_fold_warned
+    shared = torch.maximum(gate_scale, up_scale)
+    untied = gate_scale != up_scale
+    layer._w13_scales_folded = bool(untied.any())
+    if not layer._w13_scales_folded:
+        return shared
+    experts = untied.nonzero().squeeze(1)
+    # Index of the smaller half in each untied expert's block-scale rows.
+    small = ((up_scale[experts] < gate_scale[experts]) ^ up_first).long()
+    ratios = torch.minimum(gate_scale, up_scale)[experts] / shared[experts]
+    if not _w13_scale_fold_warned:
+        _w13_scale_fold_warned = True
+        smallest = (torch.minimum(gate_scale, up_scale) / shared)[untied].min()
+        logger.warning(
+            "w1 and w3 scales differ in %d of this rank's %d experts (the smaller "
+            "down to %.3g of the larger); they are folded onto one GEMM1 scale, "
+            "so the smaller half's E4M3 block scales absorb the ratio.",
+            int(untied.sum()),
+            untied.numel(),
+            smallest.item(),
+        )
+    # Only the smaller halves change, so only they are copied.
+    block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
+    folded = block_scales[experts, small].float() * ratios[:, None, None]
+    block_scales[experts, small] = folded.to(block_scales.dtype)
+    return shared
+
+
 def _worker_device_capability() -> Tuple[int, int]:
     # The GPU this worker runs on, which is not device 0 under --base-gpu-id.
     return get_device_capability(torch.cuda.current_device())
@@ -2462,25 +2509,6 @@ def _check_implicit_cutlass_gated_rows(intermediate_size_per_partition: int) -> 
             "FlashInfer CUTLASS is a pending fix; until it lands, choose a tensor "
             "parallel size, or an expert parallel size equal to it, that gives a "
             "per-rank intermediate size that is a multiple of 64."
-        )
-
-
-def _check_implicit_cutlass_global_scales(w13_weight_scale_2: torch.Tensor) -> None:
-    # The CUTLASS runner reads one alpha per expert for both halves of w13.
-    if w13_weight_scale_2.dim() != 2 or w13_weight_scale_2.shape[1] != 2:
-        return
-    num_differ = int(
-        (w13_weight_scale_2[:, 0] != w13_weight_scale_2[:, 1]).sum().item()
-    )
-    if num_differ:
-        raise ValueError(
-            f"{num_differ} of {w13_weight_scale_2.shape[0]} local experts have "
-            "different w1 and w3 global weight scales, but NVFP4 MoE layers run on "
-            "flashinfer_cutlass here without flashinfer_cutlass being passed for "
-            "this model, and it applies one global weight scale per expert to both "
-            "halves. Passing --moe-runner-backend flashinfer_cutlass "
-            "(--speculative-moe-runner-backend flashinfer_cutlass for a draft "
-            "model) skips this check, but w3 is then scaled by w1's global scale."
         )
 
 
@@ -2824,6 +2852,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
+        # Set when weight prep rescaled w13's E4M3 block scales in place.
+        layer._w13_scales_folded = False
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # The fold's E4M3 rounding has no inverse, so its blocks stay folded.
+        if getattr(layer, "_w13_scales_folded", False):
+            logger.warning_once(
+                "w1 and w3 global scales differ, so weight prep rescaled w13's "
+                "block scales in place and cannot restore them before a weight "
+                "update: experts the update does not rewrite are folded twice. "
+                "Update every expert tensor."
+            )
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (
@@ -2887,13 +2927,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
 
+    def _w3_rows_first(self, w13_interleaved: bool) -> bool:
+        """Whether w3's block-scale rows come first in w13 at weight prep: the
+        de-interleave's order, or where the loader put the w1 and w3 shards.
+
+        Read only where a fold runs: Muse Spark builds its FP4 experts without
+        create_moe_runner, so the method may have no runner config here.
+        """
+        if w13_interleaved:
+            return self.use_flashinfer_trtllm_weight_layout
+        return self.load_up_proj_weight_first
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
-        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
-            _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
-        if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
-            layer, "_w13_deinterleaved", False
-        ):
+        w13_interleaved = getattr(layer, "inference_moe_w13_interleaved", False)
+        if w13_interleaved and not getattr(layer, "_w13_deinterleaved", False):
             up_first = self.use_flashinfer_trtllm_weight_layout
             layer.w13_weight.data = deinterleave_w13(
                 layer.w13_weight.data, up_first=up_first
@@ -2918,8 +2966,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
-            # the gate/up columns to the gate scale here. Other backends keep the
-            # raw scale and split the halves later (see _compute_gemm1_alphas).
+            # the gate/up columns to the gate scale here. FlashInfer CUTLASS and
+            # CuTe DSL fold the halves onto one scale below (_share_w13_scale);
+            # TRT-LLM keeps both (see _compute_gemm1_alphas) and folds them only
+            # under a GEMM1 clamp.
             if layer.moe_runner_config.is_gated:
                 if layer.w13_weight_scale_2.dim() == 1:
                     # Some checkpoints store a shared scale for w1/w3.
@@ -2944,6 +2994,27 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
             prepare_moe_nvfp4_layer_for_marlin(layer)
             return
+
+        w13_weight_scale_2 = layer.w13_weight_scale_2
+        if (
+            layer.moe_runner_config.is_gated
+            and (
+                self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe
+            )
+            and w13_weight_scale_2.dim() == 2
+            and w13_weight_scale_2.shape[1] >= 2
+        ):
+            # These runners take one GEMM1 scale (g1_alphas) for w1 and w3.
+            # Fold before the CuTe DSL interleave, while the halves are contiguous.
+            # The checkpoint's two columns stay as loaded; the alphas carry the
+            # folded scale. A 1-D or single-column scale is already shared
+            # (_compute_gemm1_alphas).
+            w13_weight_scale_2 = _share_w13_scale(
+                layer,
+                w13_weight_scale_2[:, 0],
+                w13_weight_scale_2[:, 1],
+                up_first=self._w3_rows_first(w13_interleaved),
+            )
 
         # Calculate input scales based on strategy
         if self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_trtllm_moe:
@@ -3000,9 +3071,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             w2_input_scale = torch.ones_like(w2_input_scale, dtype=torch.float32)
 
         # Create shared parameters. g1_alphas / g1_alphas_up are the gate (w1)
-        # and up (w3) GEMM1 scales (equal for shared-scale checkpoints).
+        # and up (w3) GEMM1 scales (equal for shared-scale checkpoints and
+        # after the CUTLASS / CuTe DSL fold above).
         g1_alphas, g1_alphas_up = _compute_gemm1_alphas(
-            layer.w13_weight_scale_2,
+            w13_weight_scale_2,
             w13_input_scale,
             layer.moe_runner_config.is_gated,
         )
@@ -3034,21 +3106,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
             if gemm1_clamp_limit is not None:
                 # The kernel clamps both raw halves with one limit, so move both onto
-                # the larger alpha by rescaling the smaller half's E4M3 block scales.
-                untied = layer.g1_alphas != layer.g1_alphas_up
-                if untied.any():
-                    shared_alphas = torch.maximum(layer.g1_alphas, layer.g1_alphas_up)
-                    # Block-scale rows are [up, gate] in the TRT-LLM weight layout.
-                    ratios = torch.stack([layer.g1_alphas_up, layer.g1_alphas], dim=1)
-                    ratios = torch.where(
-                        untied[:, None], ratios / shared_alphas[:, None], 1.0
-                    )
-                    block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
-                    block_scales.copy_(
-                        block_scales.float().mul_(ratios[:, :, None, None])
-                    )
-                    copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
-                    copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)
+                # the larger alpha. Both alphas carry w13_input_scale, so their
+                # ratio is the w1 and w3 weight scales' ratio.
+                shared_alphas = _share_w13_scale(
+                    layer,
+                    layer.g1_alphas,
+                    layer.g1_alphas_up,
+                    up_first=self._w3_rows_first(w13_interleaved),
+                )
+                copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
+                copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)
                 copy_or_rebind_param(
                     layer,
                     "gemm1_clamp_limit",
