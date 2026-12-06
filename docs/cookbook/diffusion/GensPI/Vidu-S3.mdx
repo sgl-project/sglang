@@ -67,6 +67,21 @@ Copy the `id` from the request response and paste it at the prompt. If the serve
 
 ### Measured HTTP latency
 
+The branch at `a541eed9a8c4` includes BBuf's GB300 changes. On SM103, dense projections can retain their integer-valued weights in BF16 and use Tensor Cores. This increases resident weight memory. The comparison below uses `2c11fd6ad568`, which already includes FP32 Q/K head normalization, as the control.
+
+| Variant | Hardware | Warm HTTP, before → after (s) | Service peak, before → after (MB) |
+| --- | --- | ---: | ---: |
+| Editing Mini | 1 × B200 | 5.784 → 5.759 | 23,810 → 23,810 |
+| Avatar Mini | 1 × B200 | 5.764 → 5.768 | 35,898 → 35,898 |
+| Editing Mini | 1 × B300 | 7.274 → 4.926 | 23,810 → 35,816 |
+| Avatar Mini | 1 × B300 | 7.173 → 4.973 | 35,898 → 57,142 |
+| Editing Pro | 4 × B300 | 4.482 → 4.103 | 26,412 → 31,094 |
+| Avatar Pro | 4 × B300 | 4.730 → 3.905 | 31,096 → 40,212 |
+
+Each version ran twice in A/B/B/A order with identical inputs, seed, residency and topology. The median covers six warm requests, including MP4 download. All 96 files and 312 rank/window tensors matched their first native counterparts. The warm ranges overlapped for Editing Mini (1 × B200), Avatar Mini (1 × B200). [Combined runtime](https://github.com/mickqian/sglang/commit/a541eed9a8c4232f5962e0d2990552c1f2e91a34)
+
+#### Q/K head normalization
+
 These measurements compare the indexed RMSNorm runtime `a94790d95c4b` with the Q/K runtime `2c11fd6ad568`. A subsequent change trades extra SM103 weight storage for faster dense projections. Its author measured 36.6 GiB after Editing Mini and 57.4 GiB after Avatar Mini on one GB300. [GB300 results and configuration](https://github.com/mickqian/sglang/pull/19)
 
 Refiner attention normalizes each 128-channel Q and K head and applies its learned weight in FP32. A single kernel now reads the BF16 projection, performs the ordered reduction and writes FP32 in the layout expected by the rotary kernel.
