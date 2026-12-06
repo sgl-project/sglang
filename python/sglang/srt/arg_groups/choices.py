@@ -84,6 +84,13 @@ BUILT_IN_KV_CACHE_DTYPES = (
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
+BUILT_IN_QSA_INDEXER_DTYPES = (
+    "auto",
+    "bfloat16",
+    "fp8_e4m3",
+)
+QSA_INDEXER_DTYPE_CHOICES = list(BUILT_IN_QSA_INDEXER_DTYPES)
+
 ATTENTION_BACKEND_CHOICES = [
     # Common
     "triton",
@@ -309,6 +316,9 @@ add_quantization_method_choices = QUANTIZATION_CHOICES.extend
 
 # Use register_kv_cache_dtype, which also records the value's storage dtype.
 add_kv_cache_dtype_choices = KV_CACHE_DTYPE_CHOICES.extend
+
+# Use register_qsa_indexer_dtype, which also records the value's storage dtype.
+add_qsa_indexer_dtype_choices = QSA_INDEXER_DTYPE_CHOICES.extend
 
 # --- Attention backends ---
 

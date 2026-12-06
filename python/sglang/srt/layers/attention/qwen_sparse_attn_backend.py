@@ -1562,7 +1562,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _supports_fused_kv_pool(pool):
-        if type(pool) in (HybridLinearKVPool, QSATokenToKVPool):
+        if isinstance(pool, (HybridLinearKVPool, QSATokenToKVPool)):
             storage = pool.full_kv_pool
         elif type(pool) is MHATokenToKVPool:
             storage = pool
