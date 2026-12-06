@@ -273,6 +273,7 @@ class DenseAttention(nn.Module):
         pos: EditingPositions,
         *,
         cache_sink: bool,
+        source_kv: KV | None,
     ):
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.cp_group)
@@ -284,31 +285,39 @@ class DenseAttention(nn.Module):
         raw_video = KV(xk, xv)
         xq, xk = apply_rotary(xq, pos.video), apply_rotary(xk, pos.video)
 
-        nqkv = sequence_to_heads(
-            self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
-        )
-        nq, nk, nv = nqkv.unbind(-2)
-        nq = apply_rotary(self.q_layernorm(nq), pos.video)
-        nk = apply_rotary(self.k_layernorm(nk), pos.video)
-        # R1 uses a full-head segment rotation in the activation dtype.
-        nq = apply_rotary(nq, pos.source_segment, low_precision=True)
-        nk = apply_rotary(nk, pos.source_segment, low_precision=True)
-        nv = nv.contiguous()
+        if source_kv is None:
+            nqkv = sequence_to_heads(
+                self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
+            )
+            nq, nk, nv = nqkv.unbind(-2)
+            nq = apply_rotary(self.q_layernorm(nq), pos.video)
+            nk = apply_rotary(self.k_layernorm(nk), pos.video)
+            # R1 uses a full-head segment rotation in the activation dtype.
+            nq = apply_rotary(nq, pos.source_segment, low_precision=True)
+            nk = apply_rotary(nk, pos.source_segment, low_precision=True)
+            nv = nv.contiguous()
+            source_kv = KV(nk, nv)
+            source_out = self.attn(nq[None], nk[None], nv[None])[0]
+            source_out = self.x_proj(
+                heads_to_sequence(source_out, counts, self.cp_group).flatten(1)
+            )
+        else:
+            source_out = None
 
         keys, values = history_parts(history, pos)
-        keys.extend((conditions.reference.key, conditions.caption.key, xk, nk))
-        values.extend((conditions.reference.value, conditions.caption.value, xv, nv))
+        keys.extend(
+            (conditions.reference.key, conditions.caption.key, xk, source_kv.key)
+        )
+        values.extend(
+            (conditions.reference.value, conditions.caption.value, xv, source_kv.value)
+        )
         out = self.attn(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         target_out = self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         )
-        out = self.attn(nq[None], nk[None], nv[None])[0]
-        source_out = self.x_proj(
-            heads_to_sequence(out, counts, self.cp_group).flatten(1)
-        )
         # Sink positions stay fixed; rolling keys are re-rotated after eviction.
         current_video = KV(xk, xv) if cache_sink else raw_video
-        return target_out, source_out, current_video
+        return target_out, source_out, current_video, source_kv
 
 
 class DenseBlock(ViduS3BackboneBlock):
@@ -456,26 +465,32 @@ class DenseBlock(ViduS3BackboneBlock):
         pos,
         *,
         cache_sink: bool,
+        source_kv: KV | None,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
-        vx, nx, video_kv = self.self_attention.forward_editing(
+        vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
             self.norm(target) * xs,
-            self.norm(source) * ns,
+            self.norm(source) * ns if source is not None else None,
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
+            source_kv=source_kv,
         )
         target = target + self.norm(vx) * xg
-        source = source + self.norm(nx) * ng
-        target_in, source_in = self.norm(target) * xms, self.norm(source) * nms
-        target_out, source_out = self.x_mlp(torch.cat((target_in, source_in))).split(
-            (len(target), len(source))
-        )
+        target_in = self.norm(target) * xms
+        if source is None:
+            target_out = self.x_mlp(target_in)
+        else:
+            source = source + self.norm(nx) * ng
+            source_in = self.norm(source) * nms
+            target_out, source_out = self.x_mlp(
+                torch.cat((target_in, source_in))
+            ).split((len(target), len(source)))
+            source = source + self.norm(source_out) * nmg
         target = target + self.norm(target_out) * xmg
-        source = source + self.norm(source_out) * nmg
-        return target, source, video_kv
+        return target, source, video_kv, source_kv
 
 
 class FinalLayer(nn.Module):

@@ -15,6 +15,9 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+    RESIDENT,
+)
 
 
 class ViduS3TransformerLoader(ComponentLoader):
@@ -46,7 +49,12 @@ class ViduS3TransformerLoader(ComponentLoader):
         if component_name == "transformer_2":
             return ViduS3DenseRefiner(**kwargs, cp_group=group)
         if variant == "mini":
-            return ViduS3DenseBackbone(**kwargs, cp_group=group)
+            return ViduS3DenseBackbone(
+                **kwargs,
+                cp_group=group,
+                reuse_editing_source_kv=server_args.residency_mode(component_name)
+                == RESIDENT,
+            )
         return ViduS3MoEBackbone(**kwargs, tp_group=group)
 
 

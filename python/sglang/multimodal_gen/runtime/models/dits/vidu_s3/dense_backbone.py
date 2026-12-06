@@ -64,6 +64,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         kv_cache_max_frames: int | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        reuse_editing_source_kv: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -90,6 +91,12 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
         self.timesteps = tuple(float(t) for t in timesteps)
+        self.reuse_editing_source_kv = (
+            reuse_editing_source_kv
+            and not avatar
+            and gemm_backend == "int8"
+            and len(self.timesteps) > 2
+        )
         if (
             len(self.timesteps) < 2
             or self.timesteps[0] != 0
@@ -545,16 +552,23 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 saved.append(kv)
         return self.final_layer(video, step), saved
 
-    def editing_step(self, video, source, step, pos, cache, *, cache_sink, write):
+    def editing_step(
+        self, video, source, step, pos, cache, *, cache_sink, write, source_cache
+    ):
         video = self.patch_embed(split_sequence(video, self.cp_group))
-        source = self.patch_embed(split_sequence(source, self.cp_group))
+        reuse_source = bool(source_cache)
+        source = (
+            None
+            if reuse_source
+            else self.patch_embed(split_sequence(source, self.cp_group))
+        )
         saved = []
         for i, block in enumerate(self.vidu_blocks):
             conditions, history = (
                 self.static_conditions[i],
                 [part[i] for part in cache],
             )
-            video, source, video_kv = block(
+            video, source, video_kv, source_kv = block(
                 block.forward_editing,
                 video,
                 source,
@@ -563,7 +577,10 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 history,
                 pos,
                 cache_sink=cache_sink,
+                source_kv=source_cache[i] if reuse_source else None,
             )
+            if source_cache is not None and not reuse_source:
+                source_cache.append(source_kv)
             if write:
                 saved.append(video_kv)
         video = gather_sequence(
@@ -572,6 +589,9 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         return self.final_layer(video, step).float(), saved
 
     def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
+        # Source frames attend only to themselves and use modulation at t=0.
+        # Keep their per-layer keys and values for this single denoising window.
+        source_cache: list[KV] | None = [] if self.reuse_editing_source_kv else None
         for step in range(len(self.timesteps) - 1, 0, -1):
             if on_step is not None and step < len(self.timesteps) - 1:
                 on_step()
@@ -584,6 +604,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 cache,
                 cache_sink=cache_sink,
                 write=step == 1,
+                source_cache=source_cache,
             )
             video = video + velocity * (s - t)
         return video, current

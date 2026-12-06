@@ -188,10 +188,42 @@ def test_cancel_between_editing_steps():
         raise RequestCancelledError(["editing"])
 
     model = SimpleNamespace(
-        timesteps=(0.0, 0.75, 1.0), dtype=torch.float32, editing_step=editing_step
+        timesteps=(0.0, 0.75, 1.0),
+        dtype=torch.float32,
+        editing_step=editing_step,
+        reuse_editing_source_kv=True,
     )
     with pytest.raises(RequestCancelledError):
         ViduS3DenseBackbone.editing_denoise(
             model, torch.zeros(1), None, None, (), cache_sink=False, on_step=cancel
         )
     assert evaluated == [2]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_editing_source_cache_is_scoped_to_one_window(reuse):
+    cached_inputs = []
+
+    def editing_step(video, source, step, pos, history, *, source_cache, **kwargs):
+        if source_cache is None:
+            cached_inputs.append(None)
+        elif source_cache:
+            cached_inputs.append(source_cache[0])
+        else:
+            cached_inputs.append(None)
+            source_cache.append(source)
+        return torch.zeros_like(video), ()
+
+    model = SimpleNamespace(
+        timesteps=(0.0, 0.75, 1.0),
+        dtype=torch.float32,
+        editing_step=editing_step,
+        reuse_editing_source_kv=reuse,
+    )
+    for source in ("frame A", "frame B"):
+        ViduS3DenseBackbone.editing_denoise(
+            model, torch.zeros(1), source, None, (), cache_sink=False
+        )
+    assert cached_inputs == (
+        [None, "frame A", None, "frame B"] if reuse else [None] * 4
+    )
