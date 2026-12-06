@@ -90,7 +90,7 @@ def configure_kv_cache_dtype(
     elif server_args_kv_cache_dtype == "int8":
         # Startup checks and the NPU capability admit it for DSA on A2 only.
         kv_cache_dtype = torch.int8
-    elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+    elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
             kv_cache_dtype = torch.float4_e2m1fn_x2
             logger.warning(
