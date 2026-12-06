@@ -41,9 +41,15 @@ class TestNPUMXFP8Fusion(CustomTestCase):
         weight_scale = torch.empty((2, 64, 2), dtype=torch.uint8)
         matmul_out = torch.randn((6, 64), dtype=torch.bfloat16)
 
-        npu_ops = MagicMock()
-        npu_ops.npu_quant_matmul.return_value = matmul_out
-        with patch.object(torch.ops, "npu", npu_ops, create=True):
+        import sglang.srt.hardware_backend.npu.quantization.linear_method_npu as lm_mod
+
+        quant_ops = MagicMock()
+        matmul_ops = MagicMock()
+        matmul_ops.quant_matmul.return_value = matmul_out
+        with (
+            patch.object(lm_mod, "npu_quant_ops", quant_ops),
+            patch.object(lm_mod, "npu_matmul_ops", matmul_ops),
+        ):
             out = npu_w8a8_mxfp8_linear(
                 qx,
                 weight,
@@ -52,10 +58,12 @@ class TestNPUMXFP8Fusion(CustomTestCase):
                 input_scale=xs,
             )
 
-        npu_ops.npu_dynamic_mx_quant.assert_not_called()
-        npu_ops.npu_quant_matmul.assert_called_once()
-        self.assertIs(npu_ops.npu_quant_matmul.call_args.args[0], qx)
-        self.assertIs(npu_ops.npu_quant_matmul.call_args.kwargs["pertoken_scale"], xs)
+        quant_ops.dynamic_mx_quant.assert_not_called()
+        matmul_ops.quant_matmul.assert_called_once()
+        self.assertIs(matmul_ops.quant_matmul.call_args.args[0], qx)
+        self.assertIs(
+            matmul_ops.quant_matmul.call_args.kwargs["pertoken_scale"], xs
+        )
         self.assertEqual(out.shape, (6, 64))
 
     def test_dtype_utils_keeps_tensor_dtype_separate_from_npu_enum(self):
