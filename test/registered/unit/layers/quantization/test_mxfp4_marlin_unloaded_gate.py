@@ -68,16 +68,20 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
         return method, layer
 
     def test_process_weights_after_loading_without_a_loader(self):
-        for tp_size, padded in ((4, 768), (8, 384)):
+        # tp 1/2 are controls: their logical shard width is already whole groups.
+        for tp_size, padded in ((1, None), (2, None), (4, 768), (8, 384), (16, 256)):
             with self.subTest(tp_size=tp_size):
                 method, layer = self._marlin_layer(tp_size)
-                # No loader ran, so the whole-block shard size is unknown and the
-                # logical shard width is not a whole number of quant groups.
                 self.assertFalse(hasattr(layer, "loaded_intermediate_size"))
-                self.assertNotEqual(
-                    layer.intermediate_size_per_partition % MXFP4_BLOCK, 0
-                )
-                self.assertEqual(layer.w13_weight.shape[1] // 2, padded)
+                logical = layer.intermediate_size_per_partition
+                if padded is None:
+                    self.assertEqual(logical % MXFP4_BLOCK, 0)
+                    padded = layer.w13_weight.shape[1] // 2
+                else:
+                    # No loader ran, so the whole-block shard size is unknown and
+                    # the logical shard width is not a whole number of groups.
+                    self.assertNotEqual(logical % MXFP4_BLOCK, 0)
+                    self.assertEqual(layer.w13_weight.shape[1] // 2, padded)
                 # The repack needs CUDA (workspace); this test covers the gate it
                 # runs after, plus the de-interleave that precedes it.
                 with (
@@ -94,25 +98,22 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
     def test_a_loaded_size_still_takes_precedence(self):
         # The whole-block loader writes whole 32-element blocks, so its size is
         # the one the repack pads against when it is known.
+        # The padded width (768) alone would pass, so a rejected 730 shows the
+        # loader-recorded width is the one checked.
         _, layer = self._marlin_layer(4)
-        layer.loaded_intermediate_size = 736
-        self.assertTrue(
-            check_moe_marlin_supports_layer(
-                layer,
-                MXFP4_BLOCK,
-                allow_tile_padding=True,
-                has_w13_bias=True,
-            )
-        )
-        layer.loaded_intermediate_size = 730
-        self.assertFalse(
-            check_moe_marlin_supports_layer(
-                layer,
-                MXFP4_BLOCK,
-                allow_tile_padding=True,
-                has_w13_bias=True,
-            )
-        )
+        for loaded, admitted in ((736, True), (730, False)):
+            with self.subTest(loaded=loaded):
+                layer.loaded_intermediate_size = loaded
+                self.assertEqual(
+                    check_moe_marlin_supports_layer(
+                        layer,
+                        MXFP4_BLOCK,
+                        allow_tile_padding=True,
+                        has_w13_bias=True,
+                        padded_intermediate_size=768,
+                    ),
+                    admitted,
+                )
 
 
 if __name__ == "__main__":
