@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["bs", "num_tokens", "num_padding"])
 def _qsa_graph_layout_kernel(
     # Request-level inputs.
     seq_lens_ptr,  # [bs] base lengths
@@ -39,7 +39,7 @@ def _qsa_graph_layout_kernel(
         # Tail program: dummy rows for the static capacity past the real layout.
         row_start = 0
         for j in range(real_reqs):
-            row_start += tl.load(extend_lens_ptr + j)
+            row_start += tl.load(extend_lens_ptr + j).to(tl.int32)
         for row in range(row_start, num_tokens):
             tl.store(row_seq_lens_ptr + row, 1)
             tl.store(row_prefix_lens_ptr + row, 0)
@@ -51,7 +51,7 @@ def _qsa_graph_layout_kernel(
     eff = 0
     offset = 0
     for j in range(bs):
-        e_j = tl.where(j < real_reqs, tl.load(extend_lens_ptr + j), 0)
+        e_j = tl.where(j < real_reqs, tl.load(extend_lens_ptr + j).to(tl.int32), 0)
         offset += tl.where(j < pid, e_j, 0)
         eff = tl.where(j == pid, e_j, eff)
     base = tl.load(seq_lens_ptr + pid).to(tl.int32)
@@ -66,7 +66,16 @@ def _qsa_graph_layout_kernel(
         tl.store(row_req_pool_ptr + row, req.to(tl.int32))
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "req_to_token_row_stride",
+        "max_pages",
+        "bs",
+        "num_padding",
+        "extend_len",
+        "seq_offset",
+    ]
+)
 def _qsa_graph_row_metadata_kernel(
     # Row layout buffers (filled by the layout kernel).
     row_seq_lens_ptr,
@@ -148,11 +157,13 @@ def _qsa_graph_row_metadata_kernel(
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:
-    """Whether the CUDA fast path can serve this pool/device pair."""
+    """Whether the device fast path can serve this pool/device pair."""
 
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
-    return torch.device(device).type == "cuda" and isinstance(pool, QSATokenToKVPool)
+    return torch.device(device).type in ("cuda", "npu") and isinstance(
+        pool, QSATokenToKVPool
+    )
 
 
 def launch_graph_metadata(
@@ -176,6 +187,7 @@ def launch_graph_metadata(
     row_seq_lens = metadata.sequence_lengths
     row_req_pool = metadata.row_req_pool_indices
     row_prefix_lens = indexer.graph_prefix_lengths
+    launch_kwargs = {} if seq_lens.device.type == "npu" else {"num_warps": 1}
 
     if mode == 2:
         _qsa_graph_layout_kernel[(bs + 1,)](
@@ -192,7 +204,7 @@ def launch_graph_metadata(
             bs,
             num_rows,
             num_padding,
-            num_warps=1,
+            **launch_kwargs,
         )
     _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
         row_seq_lens,
@@ -217,11 +229,11 @@ def launch_graph_metadata(
         extend_len=extend_len,
         seq_offset=seq_offset,
         MODE=mode,
-        num_warps=1,
+        **launch_kwargs,
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["row_stride", "bs", "num_padding"])
 def _qsa_draft_graph_metadata_kernel(
     buffers,
     seq_lens,
@@ -292,6 +304,7 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
     buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
     if bs == 0:
         return
+    launch_kwargs = {} if seq_lens.device.type == "npu" else {"num_warps": 1}
     _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
         buffers,
         seq_lens,
@@ -303,5 +316,5 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         max_pages,
         ratio,
         full_page,
-        num_warps=1,
+        **launch_kwargs,
     )
