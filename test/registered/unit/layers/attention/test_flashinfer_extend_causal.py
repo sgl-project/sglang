@@ -171,9 +171,11 @@ class TestTwoSidedWindowPlan(CustomTestCase):
     def _planner(self, *, allow_bidirectional=True, window=2):
         backend = _backend(allow_bidirectional=allow_bidirectional)
         backend.bidirectional_window_size = window
-        backend.bidirectional_window_wrapper = None
+        # Made at init for models with such layers.
+        backend.bidirectional_window_wrapper = (
+            None if window is None else SimpleNamespace(name="two-sided")
+        )
         backend.dispatch_reason = WrapperDispatch.SLIDING_WINDOW
-        backend.workspace_buffer = "workspace"
         backend.prefill_wrappers_ragged = [
             SimpleNamespace(name="window"),
             SimpleNamespace(name="full"),
@@ -195,20 +197,11 @@ class TestTwoSidedWindowPlan(CustomTestCase):
     def test_long_requests_plan_the_masked_wrapper(self):
         backend, planned = self._planner()
 
-        with mock.patch.object(
-            flashinfer_backend,
-            "BatchPrefillWithRaggedKVCacheWrapper",
-            lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs),
-            create=True,
-        ):
-            wrapper = backend._plan_bidirectional_window(self._batch([3, 6]), True)
-            again = backend._plan_bidirectional_window(self._batch([7]), True)
+        wrapper = backend._plan_bidirectional_window(self._batch([3, 6]), True)
+        again = backend._plan_bidirectional_window(self._batch([7]), True)
 
-        # Created once on first use, as an fa2 wrapper on the shared workspace.
         self.assertIs(wrapper, backend.bidirectional_window_wrapper)
         self.assertIs(again, wrapper)
-        self.assertEqual(wrapper.args, ("workspace", "NHD"))
-        self.assertEqual(wrapper.kwargs, {"backend": "fa2"})
         # Planned with a mask on every use.
         [(planned_wrapper, lens, mask), (_, again_lens, _)] = planned
         self.assertIs(planned_wrapper, wrapper)
@@ -248,18 +241,11 @@ class TestTwoSidedWindowPlan(CustomTestCase):
             with self.subTest(name):
                 self.assertIsNone(backend._plan_bidirectional_window(batch, use_ragged))
                 self.assertEqual(planned, [])
-                self.assertIsNone(backend.bidirectional_window_wrapper)
 
         # A DLLM extend plans even with the generic gate off.
         backend, planned = self._planner(allow_bidirectional=False)
         batch = self._batch([3, 6], ForwardMode.DLLM_EXTEND)
-        with mock.patch.object(
-            flashinfer_backend,
-            "BatchPrefillWithRaggedKVCacheWrapper",
-            lambda *args, **kwargs: SimpleNamespace(),
-            create=True,
-        ):
-            wrapper = backend._plan_bidirectional_window(batch, True)
+        wrapper = backend._plan_bidirectional_window(batch, True)
         self.assertIs(wrapper, backend.bidirectional_window_wrapper)
         self.assertEqual(len(planned), 1)
 
@@ -301,11 +287,12 @@ class TestTwoSidedWindowPlan(CustomTestCase):
 
 class TestTRTLLMBidirectionalWindow(CustomTestCase):
     @staticmethod
-    def _backend(*, fits: bool):
+    def _backend(*, fits: bool, plan=None, allow_bidirectional=True):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-        backend.allow_bidirectional_attention_in_extend = True
+        backend.allow_bidirectional_attention_in_extend = allow_bidirectional
+        backend.bidirectional_window_size = 511
         backend.forward_metadata = trtllm_mha_backend.TRTLLMMHAMetadata(
-            bidirectional_window_fits=fits
+            bidirectional_window_fits=fits, bidirectional_window_wrapper=plan
         )
         return backend
 
@@ -318,9 +305,63 @@ class TestTRTLLMBidirectionalWindow(CustomTestCase):
         self.assertEqual(
             self._backend(fits=True)._extend_mask(layer, _EXTEND), (False, -1)
         )
-        # The kernels have no right window; a longer request stays causal.
+        # The kernels have no right window, so without the two-sided plan a
+        # longer request stays causal.
         self.assertEqual(
             self._backend(fits=False)._extend_mask(layer, _EXTEND), (True, 511)
+        )
+
+    def test_only_window_layers_run_on_the_two_sided_plan(self):
+        """A batch with a request longer than the window ran EmbeddingGemma's
+        local layers causally, so a short prompt's embedding depended on the
+        prompts batched with it."""
+        plan = object()
+        backend = self._backend(fits=False, plan=plan)
+        window = _layer(AttentionType.DECODER_BIDIRECTIONAL, sliding_window_size=511)
+
+        self.assertIs(backend._two_sided_window_plan(window, _EXTEND), plan)
+        for layer in (
+            _layer(AttentionType.DECODER_BIDIRECTIONAL),
+            _layer(AttentionType.DECODER, sliding_window_size=511),
+            _layer(AttentionType.ENCODER_ONLY, sliding_window_size=511),
+        ):
+            with self.subTest(layer=layer):
+                self.assertIsNone(backend._two_sided_window_plan(layer, _EXTEND))
+        for forward_batch in _SPECULATIVE:
+            with self.subTest(forward_batch.forward_mode):
+                self.assertIsNone(backend._two_sided_window_plan(window, forward_batch))
+        self.assertIsNone(
+            self._backend(fits=True)._two_sided_window_plan(window, _EXTEND)
+        )
+
+    def _plan(self, extend_lens, prefix_lens=None, mode=ForwardMode.EXTEND, **kw):
+        backend = self._backend(fits=False, **kw)
+        backend.bidirectional_window_size = 2
+        backend._plan_two_sided_window = lambda forward_batch: (
+            "two-sided",
+            forward_batch.extend_seq_lens_cpu,
+        )
+        metadata = trtllm_mha_backend.TRTLLMMHAMetadata()
+        backend._init_bidirectional_window(
+            metadata,
+            SimpleNamespace(
+                forward_mode=mode,
+                extend_seq_lens_cpu=extend_lens,
+                extend_prefix_lens_cpu=prefix_lens,
+            ),
+        )
+        return metadata.bidirectional_window_fits, metadata.bidirectional_window_wrapper
+
+    def test_batches_past_the_window_plan_the_two_sided_mask(self):
+        self.assertEqual(self._plan([3, 1]), (True, None))
+        self.assertEqual(self._plan([3, 4]), (False, ("two-sided", [3, 4])))
+        # The plan covers extend tokens only, so a cached prefix stays causal.
+        self.assertEqual(self._plan([3, 2], [0, 2]), (False, None))
+        self.assertEqual(self._plan([3, 4], allow_bidirectional=False), (False, None))
+        # A DLLM extend is bidirectional regardless of the gate.
+        self.assertEqual(
+            self._plan([3, 4], mode=ForwardMode.DLLM_EXTEND, allow_bidirectional=False),
+            (False, ("two-sided", [3, 4])),
         )
 
     def test_other_window_layers_keep_their_mask(self):

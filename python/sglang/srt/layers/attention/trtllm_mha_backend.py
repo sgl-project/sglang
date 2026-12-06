@@ -223,6 +223,11 @@ class TRTLLMMHAMetadata:
     # Every request, prefix included, fits in the bidirectional window, so
     # bidirectional window layers attend to all of their keys.
     bidirectional_window_fits: bool = False
+    # Otherwise FlashInfer's plan masked to the window on both sides, which
+    # these layers run on.
+    bidirectional_window_wrapper: Optional[
+        flashinfer.BatchPrefillWithRaggedKVCacheWrapper
+    ] = None
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -1504,11 +1509,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             # (sync-free); for plain prefill these equal the full seq lens.
             metadata.max_seq_len_q = int(max(forward_batch.extend_seq_lens_cpu))
             if self.bidirectional_window_size is not None:
-                metadata.bidirectional_window_fits = _fits_window(
-                    prefix_lens=forward_batch.extend_prefix_lens_cpu,
-                    extend_lens=forward_batch.extend_seq_lens_cpu,
-                    window=self.bidirectional_window_size,
-                )
+                self._init_bidirectional_window(metadata, forward_batch)
             if (
                 forward_batch.forward_mode.is_extend()
                 and forward_batch.spec_info is None
@@ -1591,6 +1592,28 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
 
         self.forward_metadata = metadata
+
+    def _init_bidirectional_window(
+        self, metadata: TRTLLMMHAMetadata, forward_batch: ForwardBatch
+    ) -> None:
+        """Plan how bidirectional sliding-window layers attend in this extend."""
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        metadata.bidirectional_window_fits = _fits_window(
+            prefix_lens=prefix_lens,
+            extend_lens=forward_batch.extend_seq_lens_cpu,
+            window=self.bidirectional_window_size,
+        )
+        # The kernels take a left window only, so once a request outgrows the
+        # window these layers run on FlashInfer's two-sided plan. The plan
+        # covers extend tokens only, so a cached prefix keeps them causal.
+        if (
+            not metadata.bidirectional_window_fits
+            and not any(prefix_lens or ())
+            and self._bidirectional_extend(forward_batch)
+        ):
+            metadata.bidirectional_window_wrapper = self._plan_two_sided_window(
+                forward_batch
+            )
 
     def _init_fmha_v2_batch_pages(
         self, metadata: TRTLLMMHAMetadata, forward_batch: ForwardBatch
@@ -1924,6 +1947,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return False, -1
         return causal, layer.sliding_window_size
 
+    def _two_sided_window_plan(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[flashinfer.BatchPrefillWithRaggedKVCacheWrapper]:
+        """FlashInfer's two-sided window plan, if the layer runs on it."""
+        if (
+            layer.attn_type != AttentionType.DECODER_BIDIRECTIONAL
+            or layer.sliding_window_size != self.bidirectional_window_size
+            or self.forward_metadata.bidirectional_window_wrapper is None
+            or self._extend_is_causal(layer, forward_batch, two_sided_window=True)
+        ):
+            return None
+        return self.forward_metadata.bidirectional_window_wrapper
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1941,9 +1977,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "Native NVFP4 TRT-LLM prefill does not yet support context parallelism."
             )
 
+        # The two-sided plan reads the K/V tensors, which the fused path consumes.
+        two_sided_plan = self._two_sided_window_plan(layer, forward_batch)
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
-        use_fused_fp8_path = self._should_use_fused_fp8_path(
+        use_fused_fp8_path = two_sided_plan is None and self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch
         )
         use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
@@ -1983,6 +2021,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         v,
                         *self._kv_write_scales(layer),
                     )
+
+        if two_sided_plan is not None:
+            # The mask holds the window on both sides of each query.
+            o = two_sided_plan.forward(
+                q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                k.view(-1, layer.tp_k_head_num, layer.head_dim),
+                v.view(-1, layer.tp_v_head_num, layer.head_dim),
+                causal=False,
+                sm_scale=layer.scaling,
+                window_left=-1,
+                logits_soft_cap=layer.logit_cap,
+            )
+            return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
         uses_decode_kernel = (
             forward_batch.forward_mode.is_target_verify()

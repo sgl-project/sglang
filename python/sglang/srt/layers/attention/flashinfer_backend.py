@@ -628,9 +628,14 @@ class FlashInferAttnBackend(AttentionBackend):
 
         # FlashInfer windows are left-only, so a bidirectional sliding-window
         # layer gets a ragged plan masked to the window on both sides. Its
-        # wrapper is created on first use.
+        # wrapper is made here, on this workspace: TRT-LLM swaps in a zeroed
+        # one of its own after this init.
         self.bidirectional_window_size = _bidirectional_window_size(model_runner)
         self.bidirectional_window_wrapper = None
+        if self.bidirectional_window_size is not None and not skip_prefill:
+            self.bidirectional_window_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+                self.workspace_buffer, "NHD", backend="fa2"
+            )
 
         # Create indices updater
         self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
@@ -1600,9 +1605,12 @@ class FlashInferAttnBackend(AttentionBackend):
         if _has_sliding_window(layer) and not two_sided_window:
             # A left-only window would drop the keys after each query.
             return True
+        return not self._bidirectional_extend(forward_batch)
+
+    def _bidirectional_extend(self, forward_batch: ForwardBatch) -> bool:
         # A DLLM extend is one complete, fixed-width canvas, so it stays
         # bidirectional even when the generic gate is off.
-        return not (
+        return (
             self.allow_bidirectional_attention_in_extend
             or forward_batch.forward_mode.is_dllm_extend()
         )
@@ -1617,23 +1625,23 @@ class FlashInferAttnBackend(AttentionBackend):
             self.bidirectional_window_size is None
             or self.dispatch_reason != WrapperDispatch.SLIDING_WINDOW
             or not use_ragged
+            or not self._bidirectional_extend(forward_batch)
         ):
             return None
-        if not (
-            self.allow_bidirectional_attention_in_extend
-            or forward_batch.forward_mode.is_dllm_extend()
-        ):
-            return None
+        wrapper = self._plan_two_sided_window(forward_batch)
+        return self.prefill_wrappers_ragged[1] if wrapper is None else wrapper
+
+    def _plan_two_sided_window(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[BatchPrefillWithRaggedKVCacheWrapper]:
+        """The ragged plan masked to the window on both sides of each query.
+        None when every request fits in the window."""
         extend_lens = forward_batch.extend_seq_lens_cpu
         mask = _two_sided_window_mask(
             extend_lens, self.bidirectional_window_size, forward_batch.seq_lens.device
         )
         if mask is None:
-            return self.prefill_wrappers_ragged[1]
-        if self.bidirectional_window_wrapper is None:
-            self.bidirectional_window_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
-                self.workspace_buffer, "NHD", backend="fa2"
-            )
+            return None
         # Planned with a mask every time: a plan without one keeps the old mask.
         self.indices_updater_prefill.plan_ragged_with_mask(
             self.bidirectional_window_wrapper, extend_lens, mask

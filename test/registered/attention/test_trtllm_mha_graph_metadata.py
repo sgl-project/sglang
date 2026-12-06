@@ -399,16 +399,9 @@ def test_fmha_v2_prefill_copies_only_the_batch_pages(
             assert torch.equal(paged_kv[block, 1], v_pages[page])
 
 
-@pytest.mark.parametrize(
-    "lens,mask",
-    [([2, 4], ("padding", -1)), ([2, 5], ("causal", 3))],
-    ids=["fits_window", "exceeds_window"],
-)
-def test_fmha_v2_prefill_bidirectional_window_mask(
-    make_xqa_backend, monkeypatch, lens, mask
-):
-    """TRT-LLM prefill ran EmbeddingGemma's local layers causally, so on a
-    two-token prompt token 0 never saw token 1, inside the window."""
+def _window_prefill(make_xqa_backend, monkeypatch, lens, attn_types):
+    """Prefill ``lens`` through one window-3 layer per attention type. Returns
+    the TRT-LLM kernel masks, the two-sided plan's runs and its planned masks."""
     backend = make_xqa_backend(None)
     backend.bidirectional_window_size = 3
     backend.allow_bidirectional_attention_in_extend = True
@@ -424,7 +417,7 @@ def test_fmha_v2_prefill_bidirectional_window_mask(
     )
     backend.use_sliding_window_kv_pool = False
     monkeypatch.setattr(trtllm_mha_backend, "is_cp_active", lambda _: False)
-    masks = []
+    masks, runs, planned = [], [], []
 
     def prefill(qkv, **kwargs):
         masks.append((kwargs["mask_mode"], kwargs["window_left"]))
@@ -435,6 +428,16 @@ def test_fmha_v2_prefill_bidirectional_window_mask(
         "flashinfer",
         SimpleNamespace(prefill=SimpleNamespace(trtllm_fmha_v2_prefill=prefill)),
         raising=False,
+    )
+
+    class TwoSidedPlan:
+        def forward(self, q, k, v, **kwargs):
+            runs.append(kwargs)
+            return torch.zeros_like(q)
+
+    backend.bidirectional_window_wrapper = TwoSidedPlan()
+    backend.indices_updater_prefill = SimpleNamespace(
+        plan_ragged_with_mask=lambda wrapper, extend_lens, mask: planned.append(mask)
     )
     fb = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
@@ -449,23 +452,69 @@ def test_fmha_v2_prefill_bidirectional_window_mask(
         iteration_ids=None,
         _attn_output=None,
     )
-    layer = SimpleNamespace(
-        layer_id=0,
-        tp_q_head_num=heads,
-        tp_k_head_num=heads,
-        tp_v_head_num=heads,
-        head_dim=head_dim,
-        scaling=1.0,
-        sliding_window_size=3,
-        attn_type=trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL,
-        is_cross_attention=False,
-    )
     backend.init_forward_metadata(fb)
-    q = torch.zeros(sum(lens), heads * head_dim, dtype=torch.bfloat16)
-    backend.forward_extend(q, None, None, layer, fb, save_kv_cache=False)
+    qkv = torch.zeros(sum(lens), heads * head_dim, dtype=torch.bfloat16)
+    for attn_type in attn_types:
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=heads,
+            tp_k_head_num=heads,
+            tp_v_head_num=heads,
+            head_dim=head_dim,
+            scaling=1.0,
+            logit_cap=0.0,
+            sliding_window_size=3,
+            attn_type=attn_type,
+            is_cross_attention=False,
+        )
+        out = backend.forward_extend(qkv, qkv, qkv, layer, fb, save_kv_cache=False)
+        assert out.shape == qkv.shape
+    return masks, runs, planned
 
-    # The kernels take no right window, so a longer request stays causal.
-    assert masks == [mask]
+
+def test_fmha_v2_prefill_bidirectional_window_fits(make_xqa_backend, monkeypatch):
+    """TRT-LLM prefill ran EmbeddingGemma's local layers causally, so on a
+    two-token prompt token 0 never saw token 1, inside the window."""
+    masks, runs, planned = _window_prefill(
+        make_xqa_backend,
+        monkeypatch,
+        [2, 4],
+        [trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL],
+    )
+
+    # Every key is inside the window, so the kernel needs none.
+    assert masks == [("padding", -1)]
+    assert runs == planned == []
+
+
+def test_prefill_past_the_window_runs_window_layers_two_sided(
+    make_xqa_backend, monkeypatch
+):
+    """A two-token EmbeddingGemma prompt saw its second token when served alone
+    and lost it once a prompt longer than the window joined its batch: the
+    TRT-LLM kernels take a left window only, so that batch ran causally."""
+    masks, runs, planned = _window_prefill(
+        make_xqa_backend,
+        monkeypatch,
+        [2, 5],
+        [
+            trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL,
+            trtllm_mha_backend.AttentionType.DECODER,
+        ],
+    )
+
+    # The local layer runs on FlashInfer's plan masked to both sides...
+    assert runs == [
+        dict(causal=False, sm_scale=1.0, window_left=-1, logits_soft_cap=0.0)
+    ]
+    # ...where the two-token prompt attends as when it runs alone, and tokens 0
+    # and 4 of the other prompt, 4 apart, do not see each other.
+    expected = torch.ones(2 * 2 + 5 * 5, dtype=torch.bool)
+    expected[4 + 0 * 5 + 4] = expected[4 + 4 * 5 + 0] = False
+    [mask] = planned
+    assert torch.equal(mask, expected)
+    # An ordinary window layer of the same batch keeps the TRT-LLM kernel.
+    assert masks == [("causal", 3)]
 
 
 class _LiveBytes(TorchDispatchMode):
