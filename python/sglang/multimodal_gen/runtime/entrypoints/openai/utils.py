@@ -13,10 +13,13 @@ from typing import Any, Generator, List, Literal, Optional, Union
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException
 from pydantic import BaseModel
 from requests.utils import get_environ_proxies, select_proxy
+from starlette.datastructures import UploadFile
 
+from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.lora import normalize_request_lora
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.utils import save_outputs
@@ -39,6 +42,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     log_generation_timer,
 )
 from sglang.multimodal_gen.runtime.utils.trace_wrapper import trace_req
+from sglang.srt.multimodal.media_budget import charge_media_bytes
 from sglang.srt.multimodal.media_io import (
     approved_media_addresses,
     check_remote_media_url,
@@ -243,6 +247,51 @@ def choose_output_image_ext(
     return "jpg"
 
 
+# Upper bound for num_profiled_timesteps when request profiling is enabled;
+# -1 means "all denoising steps". Far above any pipeline's step count, it
+# only guards against absurd schedule values reaching torch.profiler.
+_MAX_PROFILED_TIMESTEPS = 1000
+
+
+def _validate_request_profiling(kwargs: dict[str, Any]) -> None:
+    """Reject per-request profiling unless the server operator opted in.
+
+    A client-supplied ``profile`` makes the worker run ``torch.profiler``
+    and write a uniquely named trace file per request, so an unauthenticated
+    caller could fill the disk (and add large host-memory overhead) with
+    ordinary inference requests. Only network entry points call this; the
+    CLI and Python API still accept ``--profile``.
+    """
+    requested = []
+    for name in ("profile", "profile_all_stages"):
+        value = kwargs.get(name)
+        if value is not None and not isinstance(value, bool):
+            raise _bad_request(f"{name} must be a boolean")
+        if value:
+            requested.append(name)
+    num_steps = kwargs.get("num_profiled_timesteps")
+    if num_steps is not None:
+        requested.append("num_profiled_timesteps")
+    if not requested:
+        return
+    if not envs.SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING:
+        raise _bad_request(
+            "Per-request profiling is disabled on this server "
+            f"({', '.join(requested)}); start the server with "
+            "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING=1 to allow it"
+        )
+    if num_steps is not None and (
+        isinstance(num_steps, bool)
+        or not isinstance(num_steps, int)
+        or num_steps < -1
+        or num_steps > _MAX_PROFILED_TIMESTEPS
+    ):
+        raise _bad_request(
+            "num_profiled_timesteps must be -1 (all steps) or an integer "
+            f"between 0 and {_MAX_PROFILED_TIMESTEPS}"
+        )
+
+
 _MODEL_PATH_FIELDS = ("upscaling_model_path", "frame_interpolation_model_path")
 
 
@@ -257,6 +306,24 @@ def _reject_remote_model_paths(kwargs: dict[str, Any]) -> None:
             raise HTTPException(
                 status_code=400,
                 detail=f"{name} must be a local path or a HuggingFace repo id, not a URL",
+            )
+
+
+def _validate_request_lora(lora: Any, server_args: Any) -> None:
+    """Request LoRA paths name a local file or a HuggingFace repo, never a URL."""
+    try:
+        adapters = normalize_request_lora(lora)
+    except ValueError as exc:
+        raise _bad_request(str(exc)) from exc
+    if adapters is not None and (
+        server_args.disagg_mode or server_args.stage_deployment is not None
+    ):
+        # the stage transfer protocol carries no adapter list
+        raise _bad_request("lora is not supported with disaggregated serving")
+    for adapter in adapters or ():
+        if adapter.path is not None and "://" in adapter.path:
+            raise _bad_request(
+                "lora path must be a local path or a HuggingFace repo id, not a URL"
             )
 
 
@@ -391,7 +458,9 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     _reject_remote_model_paths(kwargs)
+    _validate_request_lora(kwargs.get("lora"), server_args)
     _validate_remote_media_paths(kwargs)
+    _validate_request_profiling(kwargs)
     has_explicit_compression = kwargs.get("output_compression") is not None
 
     # parse "WxH" size string if provided
@@ -527,6 +596,12 @@ async def save_first_input_image(
 async def _save_upload_to_path(
     upload: Union[UploadFile, bytes], target_path: str
 ) -> str:
+    if isinstance(upload, UploadFile):
+        content = bytearray()
+        while chunk := await upload.read(64 * 1024):
+            charge_media_bytes(len(chunk))
+            content.extend(chunk)
+        return save_image_bytes_to_path(content, target_path)
     if isinstance(upload, bytes):
         content = upload
     elif isinstance(upload, (bytearray, memoryview)):
@@ -544,6 +619,7 @@ async def _save_upload_to_path(
             raise TypeError(
                 f"Image upload read() returned {type(content).__name__}, expected bytes"
             )
+    charge_media_bytes(len(content))
     return save_image_bytes_to_path(content, target_path)
 
 
@@ -599,6 +675,7 @@ async def _download_capped_to_temp_file(
         with os.fdopen(fd, "wb") as f:
             total = 0
             async for chunk in response.aiter_raw():
+                charge_media_bytes(len(chunk))
                 total += len(chunk)
                 if max_bytes and total > max_bytes:
                     raise ValueError(too_large)
