@@ -86,6 +86,7 @@ srt_hip = [
   "amd-sglang[runtime_common]",
   "petit_kernel==0.0.2",
   "wave-lang==3.8.2",
+  "tml-renderers==0.4.2 ; python_version >= '3.11' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
 ]
 
 diffusion_hip = [
