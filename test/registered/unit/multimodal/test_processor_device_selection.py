@@ -9,7 +9,7 @@ device has to come from what the worker was handed.
 import asyncio
 import unittest
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -301,6 +301,28 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             events,
             ["enter", ("call", "cuda:0"), ("copy", "cpu"), "exit"],
         )
+
+    def test_video_call_moved_to_cpu_takes_no_cuda_pool(self):
+        """A video request that runs on the CPU must not hold the image path's
+        CUDA pool for its whole call."""
+        processor, calls, _ = _image_processor_stub()
+        processor.video_preprocessing_device = "cpu"
+        pool_devices = []
+
+        @contextmanager
+        def pool(device):
+            pool_devices.append(device)
+            yield
+
+        processor._temporary_fast_processor_cuda_pool = pool
+        with (
+            _gpu_placement(),
+            patch(f"{BASE}.BaseImageProcessor", _ImageProcessor),
+        ):
+            processor.process_mm_data("test", images=["image"], videos=["video"])
+
+        self.assertEqual(calls, ["cpu"])
+        self.assertEqual(pool_devices, ["cpu"])
 
 
 class _ImageProcessor:

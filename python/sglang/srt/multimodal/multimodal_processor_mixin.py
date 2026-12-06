@@ -1,5 +1,7 @@
 import asyncio
 import concurrent.futures
+import threading
+import time
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
@@ -29,6 +31,117 @@ def _tokenizer_of(processor):
     goes through here, so a clone cannot resolve differently from the original.
     """
     return processor.tokenizer if hasattr(processor, "tokenizer") else processor
+
+
+class _FastProcessorCudaPools:
+    """CUDA pools for fast-processor temporaries, reused across calls.
+
+    A pool serves one thread at a time. A device's pools are freed once no call
+    has used that device for `idle_release_s`, and only while no thread is
+    inside a pool.
+    """
+
+    def __init__(self, *, idle_release_s: float):
+        self._idle_release_s = idle_release_s
+        self._lock = threading.Lock()
+        self._idle_pools: dict[torch.device, list] = {}
+        self._last_use_end: dict[torch.device, float] = {}
+        # Devices whose idle pools a failed call could not free because another
+        # call was inside a pool; freed when the last one leaves.
+        self._purge_pending: set[torch.device] = set()
+        self._num_in_use = 0
+        self._check_idle_on_exit = False
+        self._release_timer: Optional[threading.Timer] = None
+
+    @contextmanager
+    def use(self, device: torch.device):
+        if device.index is None:
+            # The timer frees pools on its own thread, where a bare "cuda" is cuda:0.
+            device = torch.device(device.type, torch.cuda.current_device())
+        with self._lock:
+            self._num_in_use += 1
+            pools = self._idle_pools.get(device)
+            pool = pools.pop() if pools else None
+        failed = True
+        try:
+            if pool is None:
+                with torch.cuda.device(device):
+                    pool = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool, device=device):
+                yield
+            failed = False
+        finally:
+            with self._lock:
+                self._num_in_use -= 1
+                self._last_use_end[device] = time.monotonic()
+                stale = {}
+                if failed:
+                    # A failed call, often a GPU OOM retried on CPU, must not
+                    # leave memory cached here while the retry and the
+                    # scheduler run. Free it as a per-call pool would.
+                    stale[device] = [pool]
+                    self._purge_pending.add(device)
+                else:
+                    self._idle_pools.setdefault(device, []).append(pool)
+                pool = None
+                if not self._num_in_use:
+                    if self._check_idle_on_exit:
+                        cutoff = self._last_use_end[device] - self._idle_release_s
+                        self._purge_pending.update(
+                            idle
+                            for idle in self._idle_pools
+                            if self._last_use_end[idle] <= cutoff
+                        )
+                        self._check_idle_on_exit = False
+                    for pending in self._purge_pending:
+                        stale.setdefault(pending, []).extend(
+                            self._idle_pools.pop(pending, [])
+                        )
+                    self._purge_pending.clear()
+                # The traceback keeps this frame; emptying the lists drops the
+                # pools it would otherwise keep alive.
+                _free_pools(stale)
+                if self._release_timer is None and self._idle_pools:
+                    self._start_release_timer(self._idle_release_s)
+
+    def _start_release_timer(self, delay_s: float) -> None:
+        self._release_timer = threading.Timer(delay_s, self._release_if_idle)
+        self._release_timer.daemon = True
+        self._release_timer.start()
+
+    def _release_if_idle(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            expires = {
+                device: self._last_use_end[device] + self._idle_release_s
+                for device in self._idle_pools
+            }
+            if self._num_in_use:
+                self._check_idle_on_exit = any(at <= now for at in expires.values())
+            else:
+                expired = [device for device, at in expires.items() if at <= now]
+                _free_pools(
+                    {device: self._idle_pools.pop(device) for device in expired}
+                )
+                for device in expired:
+                    del expires[device]
+            if not expires:
+                self._release_timer = None
+                return
+            wait_s = min(expires.values()) - now
+            self._start_release_timer(wait_s if wait_s > 0 else self._idle_release_s)
+
+
+def _free_pools(pools_by_device: dict) -> None:
+    for device, pools in pools_by_device.items():
+        # ~MemPool frees the segments; run it on the pool's device, not the
+        # calling thread's.
+        with torch.cuda.device(device):
+            pools.clear()
+
+
+# Arbitrary, as for the diffusion worker's idle allocator-cache release.
+_fast_processor_cuda_pools = _FastProcessorCudaPools(idle_release_s=1.0)
 
 
 class MultimodalProcessorMixin:
@@ -161,7 +274,7 @@ class MultimodalProcessorMixin:
 
     @contextmanager
     def _temporary_fast_processor_cuda_pool(self, device: Optional[str]):
-        """Release fast-processor CUDA temporaries after CPU feature transport."""
+        """Keep fast-processor CUDA temporaries in a pool that is freed when idle."""
         can_release = (
             device is not None
             and torch.device(device).type == "cuda"
@@ -172,9 +285,7 @@ class MultimodalProcessorMixin:
             yield
             return
 
-        with torch.cuda.device(device):
-            pool = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(pool, device=device):
+        with _fast_processor_cuda_pools.use(torch.device(device)):
             yield
 
     def _move_processor_output_to_cpu(self, result):
