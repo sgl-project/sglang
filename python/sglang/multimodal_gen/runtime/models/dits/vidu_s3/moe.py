@@ -12,6 +12,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion import (
+    VIDU_S3_FUSED_OPS,
+    vidu_dense_residual_and_norm,
+    vidu_dense_rms_affine,
+)
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import (
     ExpertRouting,
@@ -565,6 +570,7 @@ class MoEBlock(ViduS3BackboneBlock):
         self.a_adamod = AdaLN(hidden, dtype=torch.bfloat16) if avatar else None
         if avatar:
             self.a_mlp = MLP(hidden, condition_ffn, tp_group)
+        VIDU_S3_FUSED_OPS.mark(self)
 
     def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
         # Each GEMM keeps its single-timestep row shape; tables are runtime activations.
@@ -602,10 +608,47 @@ class MoEBlock(ViduS3BackboneBlock):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
         cs, cg, cms, cmg = self.c_modulation.unbind(0)
+        use_fused = (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+        )
         ref_input = refs
         if pos.references is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
-            ref_input = self.norm(refs) * rs
+            ref_input = (
+                vidu_dense_rms_affine(refs, rs) if use_fused else self.norm(refs) * rs
+            )
+        if use_fused:
+            vx, ax, rx, cx, current = self.self_attention.avatar(
+                vidu_dense_rms_affine(video, xs),
+                vidu_dense_rms_affine(audio, audio_attn_scale),
+                ref_input,
+                vidu_dense_rms_affine(caption, cs) if caption_kv is None else None,
+                pos,
+                history,
+                caption_kv=caption_kv,
+                caption_pending=caption_pending,
+                reference_kv=reference_kv,
+                reference_pending=reference_pending,
+            )
+            if rx is not None:
+                refs, ref_in = vidu_dense_residual_and_norm(rx, rg, refs, rms)
+                counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
+                refs = vidu_dense_rms_affine(self.x_mlp(ref_in, counts), rmg, refs)
+            video, video_in = vidu_dense_residual_and_norm(vx, xg, video, xms)
+            counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
+            video = vidu_dense_rms_affine(self.x_mlp(video_in, counts), xmg, video)
+            audio, audio_in = vidu_dense_residual_and_norm(ax, ag, audio, ams)
+            counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
+            audio = vidu_dense_rms_affine(self.a_mlp(audio_in, counts), amg, audio)
+            if not self.last and caption_kv is None:
+                caption, cap_in = vidu_dense_residual_and_norm(cx, cg, caption, cms)
+                counts = sequence_counts(pos.caption_tokens, self.tp_group)
+                caption = vidu_dense_rms_affine(
+                    self.c_mlp(cap_in, counts), cmg, caption
+                )
+            return video, audio, refs, caption, current
         vx, ax, rx, cx, current = self.self_attention.avatar(
             self.norm(video) * xs,
             self.norm(audio) * audio_attn_scale,
@@ -669,6 +712,40 @@ class MoEBlock(ViduS3BackboneBlock):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         if source is not None:
             ss, sg, sms, smg = self.x_modulation[0].unbind(0)
+        if (
+            self._sgl_vidu_s3_fused_ops_enabled
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+        ):
+            vx, sx, current = self.self_attention.editing(
+                vidu_dense_rms_affine(video, xs),
+                vidu_dense_rms_affine(source, ss) if source is not None else None,
+                conditions,
+                pos,
+                history,
+                cache_sink,
+                workspace=workspace,
+            )
+            counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
+            video, x_in = vidu_dense_residual_and_norm(vx, xg, video, xms)
+            if self.last:
+                video = vidu_dense_rms_affine(self.x_mlp(x_in, counts), xmg, video)
+            elif source is None:
+                x_out = (
+                    self.x_mlp.editing_targets(x_in, counts)
+                    if isinstance(self.x_mlp, MoE)
+                    else self.x_mlp(x_in)
+                )
+                video = vidu_dense_rms_affine(x_out, xmg, video)
+            else:
+                source, s_in = vidu_dense_residual_and_norm(sx, sg, source, sms)
+                paired_counts = tuple(2 * count for count in counts)
+                x_out, s_out = self.x_mlp(torch.cat((x_in, s_in)), paired_counts).split(
+                    (len(video), len(source))
+                )
+                video = vidu_dense_rms_affine(x_out, xmg, video)
+                source = vidu_dense_rms_affine(s_out, smg, source)
+            return video, source, current
         vx, sx, current = self.self_attention.editing(
             self.norm(video) * xs,
             self.norm(source) * ss if source is not None else None,
