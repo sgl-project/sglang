@@ -1,12 +1,22 @@
 import unittest
+from array import array
+from types import SimpleNamespace
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.prefill_delayer import (
     CoalesceParams,
     CoalesceState,
     decide_coalesce,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_policy import SchedulePolicy
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -112,6 +122,23 @@ class TestPrefillDelayerCoalesce(CustomTestCase):
     def test_pending_capped_at_chunk(self):
         _, allow, reason = tick(CoalesceState(), pending=(100000, 0), queue=(9, 9))
         self.assertEqual((allow, reason), (False, "fill_wait"))
+
+    def test_coalesce_pending_tokens_uses_policy_instance(self):
+        req = Req("r1", "", array("q", range(1000)), SamplingParams())
+        req.num_matched_prefix_tokens = 400
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.policy = SchedulePolicy(
+            policy="lpm",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        scheduler.prefill_delayer = SimpleNamespace(_coalesce_params=P)
+        scheduler.waiting_queue = [req]
+        scheduler.chunked_reqs = ()
+
+        self.assertEqual(scheduler._coalesce_pending_tokens(), 600)
 
 
 if __name__ == "__main__":
