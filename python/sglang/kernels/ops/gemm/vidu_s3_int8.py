@@ -142,7 +142,18 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     block_k = max(32, triton.next_power_of_2(group_size))
     block_m, block_n, warps = 16, 64, 4
     if min(m, n) >= 128 and block_k <= 128:
-        block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+        if (
+            m >= 512
+            and group_size in (64, 128)
+            and torch.cuda.get_device_capability(quantized.device) == (10, 3)
+        ):
+            # B300 video projections benefit from more independent output tiles.
+            # Each tile still accumulates the same scaled K groups in order.
+            block_m, block_n = 64, 64
+        else:
+            block_m, block_n, warps = (
+                (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+            )
     grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
