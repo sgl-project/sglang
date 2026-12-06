@@ -9,6 +9,18 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 VIDU_S3_HF_ID = "GensPI/Vidu-S3"
 
 
+def fold_text_encoder(server_args) -> bool:
+    """Shard T5Gemma across a multi-GPU replica unless the user chose otherwise.
+
+    On the CPU the encoder takes seconds per prompt, which dominates a request;
+    folded across the replica it takes tens of milliseconds.
+    """
+    return server_args.num_gpus > 1 and server_args.encoder_parallel in (
+        "auto",
+        "fold",
+    )
+
+
 def is_vidu_s3_model(model_path: str) -> bool:
     if model_path.rstrip("/").casefold() == VIDU_S3_HF_ID.casefold():
         return True

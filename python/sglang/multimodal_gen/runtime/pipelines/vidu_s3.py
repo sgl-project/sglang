@@ -2,7 +2,10 @@
 from pathlib import Path
 from typing import ClassVar
 
-from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    ViduS3PipelineConfig,
+    fold_text_encoder,
+)
 from sglang.multimodal_gen.configs.sample.vidu_s3 import ViduS3SamplingParams
 from sglang.multimodal_gen.runtime.distributed import get_replica_group
 from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
@@ -81,7 +84,7 @@ class ViduS3Pipeline(ComposedPipelineBase):
             refiner=override("transformer_2"),
         )
         conditioning_rank = get_replica_group().rank_in_group == 0
-        text_rank = conditioning_rank or self.server_args.encoder_parallel == "fold"
+        text_rank = conditioning_rank or fold_text_encoder(self.server_args)
         avatar = self.snapshot.task == "avatar" and conditioning_rank
         return {
             "_class_name": self.pipeline_name,
@@ -144,13 +147,13 @@ class ViduS3Pipeline(ComposedPipelineBase):
 
     def create_pipeline_stages(self, server_args):
         avatar = self.snapshot.task == "avatar"
-        fold_text = server_args.encoder_parallel == "fold" and server_args.num_gpus > 1
-        cpu_components = (
-            ("audio_encoder", "audio_vae")
-            if fold_text
-            else ("text_encoder", "audio_encoder", "audio_vae")
+        fold_text = fold_text_encoder(server_args)
+        # Keep these where their loaders place them: the audio encoders on the
+        # GPU, and T5Gemma on the CPU unless it is folded across the replica.
+        pinned_components = ("audio_encoder", "audio_vae") + (
+            () if fold_text else ("text_encoder",)
         )
-        for name in cpu_components:
+        for name in pinned_components:
             if (
                 name in self.modules
                 and server_args.explicit_residency_mode(name) is None
