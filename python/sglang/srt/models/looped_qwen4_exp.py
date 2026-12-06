@@ -29,6 +29,8 @@ import logging
 import os
 
 import torch
+from torch import nn
+
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.looped_qwen4_bridges import (
     HCCrossPassMixer,
@@ -39,7 +41,6 @@ from sglang.srt.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpVLModel,
 )
-from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +82,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         self.mixer_layers = tuple(
             int(x) for x in meta.get("mixer_layers", DEFAULT_MIXER_LAYERS)
         )
-        self.num_passes = int(
-            os.environ.get(ENV_PASSES, meta.get("num_passes", 3))
-        )
+        self.num_passes = int(os.environ.get(ENV_PASSES, meta.get("num_passes", 3)))
         self.cd_omega = float(os.environ.get(ENV_CD_OMEGA, "0.0"))
         # The code default upstream is "prev", but the released 35B JSON and the
         # published scorecard both used "first". Default to the trained value.
@@ -96,9 +95,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         eps = float(getattr(config, "rms_norm_eps", 1e-6))
 
         # One entry per extra pass, at the core_end -> core_start seam.
-        s_hat_mode = os.environ.get(
-            ENV_S_HAT_MODE, meta.get("s_hat_mode", "rms_match")
-        )
+        s_hat_mode = os.environ.get(ENV_S_HAT_MODE, meta.get("s_hat_mode", "rms_match"))
         self.workspace_entries = nn.ModuleList(
             [
                 HCWorkspaceEntry(
@@ -284,7 +281,9 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
             if i + 1 < self.end_layer:
                 next_ple = self.layers[i + 1].ple
                 if next_ple is not None:
-                    next_ple.start_prefetch(batch=ple_batch, forward_batch=forward_batch)
+                    next_ple.start_prefetch(
+                        batch=ple_batch, forward_batch=forward_batch
+                    )
             next_norm = None
             if i + 1 < self.end_layer:
                 next_layer = self.layers[i + 1]

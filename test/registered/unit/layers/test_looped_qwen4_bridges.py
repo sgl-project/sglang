@@ -9,11 +9,15 @@ bridge is a no-op, and LoopCD-Hidden is the identity at omega=0.
 import unittest
 
 import torch
+
 from sglang.srt.layers.looped_qwen4_bridges import (
     HCCrossPassMixer,
     HCWorkspaceEntry,
     apply_loop_cd_hidden,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 HC = 4
 HIDDEN = 2048
@@ -32,13 +36,9 @@ class TestLoopedQwen4Bridges(unittest.TestCase):
         entry = HCWorkspaceEntry(HC, HIDDEN, RANK)
         mixer = HCCrossPassMixer(HC, HIDDEN, RANK)
         for name in ("norm_s.weight", "norm_a.weight", "gs_tanh", "gm"):
-            self.assertEqual(
-                tuple(entry.get_parameter(name).shape), (HC, HIDDEN), name
-            )
+            self.assertEqual(tuple(entry.get_parameter(name).shape), (HC, HIDDEN), name)
         for name in ("norm.weight", "gamma", "one_plus_dkappa"):
-            self.assertEqual(
-                tuple(mixer.get_parameter(name).shape), (HC, HIDDEN), name
-            )
+            self.assertEqual(tuple(mixer.get_parameter(name).shape), (HC, HIDDEN), name)
         # The low-rank factors are pre-transposed by the exporter.
         self.assertEqual(tuple(entry.entry_a_t.shape), (2 * WIDE, RANK))
         self.assertEqual(tuple(entry.entry_b_t.shape), (RANK, WIDE))
