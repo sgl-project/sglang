@@ -410,6 +410,33 @@ def test_avatar_prompt_gap_at_sample_time(end, start, accepted):
             parse_prompt_timeline(prompt, duration=2)
 
 
+@pytest.mark.parametrize(
+    "seconds,explicit,frames",
+    [(2.7, False, 61), (1.0, False, 25), (2.7, True, 25), (0.9, False, None)],
+)
+def test_avatar_length_defaults_to_driving_audio(tmp_path, seconds, explicit, frames):
+    """Without an explicit length, Avatar renders the audio in half-second steps."""
+    portrait = tmp_path / "portrait.png"
+    Image.new("RGB", (64, 64)).save(portrait)
+    audio = tmp_path / "audio.wav"
+    sf.write(audio, np.zeros(round(8000 * seconds)), 8000)
+    sampling = ViduS3SamplingParams(
+        task_type=ModelTaskType.S2V,
+        image_path=str(portrait),
+        audio_path=str(audio),
+        num_frames=25,
+    )
+    request = SimpleNamespace(
+        extra={"explicit_fields": ["num_frames"]} if explicit else {}, prompt="talk"
+    )
+    if frames is None:
+        with pytest.raises(ValueError, match="shorter than one second"):
+            sampling.prepare_video_request_for_queue(request)
+        return
+    sampling.prepare_video_request_for_queue(request)
+    assert sampling.num_frames == frames
+
+
 @pytest.fixture(scope="module")
 def rotated_clip(tmp_path_factory):
     # Three 12-fps frames become six at the model's 24 fps.

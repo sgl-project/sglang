@@ -45,6 +45,28 @@ class ViduS3SamplingParams(SamplingParams):
         )
 
         avatar = self.task_type == ModelTaskType.S2V
+        explicit = req.extra.get("explicit_fields", ())
+        if avatar and "num_frames" not in explicit:
+            # Without an explicit length, render the whole driving audio in the
+            # half-second steps the Avatar timeline uses (at least one second),
+            # counted on the rounded 48 kHz grid the duration check uses.
+            import soundfile as sf
+
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
+                _AUDIO_SAMPLE_RATE,
+            )
+
+            try:
+                info = sf.info(str(Path(self.audio_path).resolve(strict=True)))
+            except (OSError, RuntimeError, TypeError) as exc:
+                raise ValueError("Avatar requires a readable local audio file") from exc
+            samples = round(info.frames * _AUDIO_SAMPLE_RATE / info.samplerate)
+            half_seconds = samples // (_AUDIO_SAMPLE_RATE // 2)
+            if half_seconds < 2:
+                raise ValueError(
+                    "Driving audio is shorter than one second, the Avatar minimum"
+                )
+            self.num_frames = half_seconds * 12 + 1
         duration = (self.num_frames - 1) / 24 if avatar else None
         segments = parse_prompt_timeline(req.prompt, duration)
         if not avatar and len(segments) != 1:
@@ -69,7 +91,7 @@ class ViduS3SamplingParams(SamplingParams):
         # Saved outputs provide their exact count during final validation. Only a
         # memory-only full-clip request needs a complete count before dispatch.
         probe_limit = 1 if self.save_output else None
-        if "num_frames" in req.extra.get("explicit_fields", ()):
+        if "num_frames" in explicit:
             probe_limit = self.num_frames
         for index, path in enumerate(self.reference_images, start=1):
             image_size(path, f"Editing reference image {index}")

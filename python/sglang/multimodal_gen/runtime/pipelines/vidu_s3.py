@@ -121,11 +121,20 @@ class ViduS3Pipeline(ComposedPipelineBase):
                 else ("text_encoder", "google/t5gemma-9b-9b-prefixlm-it")
             )
             path = root / "local" / local
-            return (
-                str(path)
-                if path.is_dir()
-                else prepare_diffusers_component_path_for_loading(hf)
-            )
+            if path.is_dir():
+                return str(path)
+            if module_name == "audio_encoder":
+                # The Hub repo also carries PyTorch and TensorFlow copies of
+                # the same weights; fetch only what Wav2Vec2Model loads.
+                from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+                    maybe_download_model,
+                )
+
+                return maybe_download_model(
+                    hf,
+                    allow_patterns=["*.json", "model.safetensors"],
+                )
+            return prepare_diffusers_component_path_for_loading(hf)
         return str(
             {
                 "vae": root,
