@@ -144,7 +144,7 @@ class NVFP4KVQuantizeUtil:
     (global FP32 + block FP8 E4M3).
 
     Quantize formula:  x_fp4 * block_scale * global_scale = x_bf16
-    - Quantize: ``nvfp4_kv_quantize`` (SM100+), fallback ``fp4_quantize`` (SM90)
+    - Quantize: ``nvfp4_kv_quantize`` (SM100+), pure PyTorch fallback (SM90)
     - Dequantize: ``nvfp4_kv_dequantize`` (SM100+)
     """
 
@@ -155,7 +155,7 @@ class NVFP4KVQuantizeUtil:
         """Quantize BF16/FP16 tensor to NVFP4 format.
 
         Requires SM90+.  Uses ``nvfp4_kv_quantize`` on SM100+ (native PTX),
-        falls back to ``fp4_quantize`` on SM90.
+        falls back to pure PyTorch on SM90.
 
         Args:
             tensor: Input tensor of shape [B, M, N]
@@ -195,19 +195,34 @@ class NVFP4KVQuantizeUtil:
             # nvfp4_kv_quantize takes global_scale directly (not inverted)
             fp4_2d, scales_2d = nvfp4_kv_quantize(tensor_2d, global_scale)
         else:
-            # SM90: fp4_quantize takes inverted global_scale
-            from flashinfer import fp4_quantize
-
-            global_scale_inv = 1.0 / global_scale
-            fp4_2d, scales_2d = fp4_quantize(
-                tensor_2d,
-                global_scale_inv,
-                sf_vec_size=16,
-                sf_use_ue8m0=False,
-                is_sf_swizzled_layout=False,
-                is_sf_8x4_layout=False,
-                enable_pdl=None,
+            # Pure PyTorch fallback for SM90 (flashinfer.fp4_quantize requires SM100+)
+            gs = global_scale.float()
+            blocks = tensor_2d.float().unflatten(-1, (-1, 16))
+            amax = blocks.abs().amax(dim=-1)
+            scales_2d = (
+                (amax / (E2M1_MAX * gs))
+                .clamp(max=torch.finfo(torch.float8_e4m3fn).max)
+                .to(torch.float8_e4m3fn)
             )
+            # Guard blocks whose nonzero amax underflows to a zero E4M3 scale.
+            sf = scales_2d.float()
+            inv_scale = torch.where(sf != 0, 1.0 / (sf * gs), 0.0)
+            scaled = blocks * inv_scale.unsqueeze(-1)
+            abs_vals = scaled.abs()
+            # Round to nearest E2M1 with ties to even (midpoints: 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+            mag = (
+                (abs_vals > 0.25).to(torch.uint8)
+                + (abs_vals >= 0.75)
+                + (abs_vals > 1.25)
+                + (abs_vals >= 1.75)
+                + (abs_vals > 2.5)
+                + (abs_vals >= 3.5)
+                + (abs_vals > 5.0)
+            )
+            codes = (mag | (torch.signbit(scaled).to(torch.uint8) << 3)).reshape(
+                b * m, n
+            )
+            fp4_2d = codes[:, 0::2] | (codes[:, 1::2] << 4)
 
         fp4_data = fp4_2d.view(b, m, fp4_2d.shape[-1])
         block_scales = scales_2d.view(b, m, scales_2d.shape[-1]).view(
