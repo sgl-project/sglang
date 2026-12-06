@@ -35,6 +35,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.model_interfaces import ModelForwardPreparation
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_h import NemotronHForCausalLM
 from sglang.srt.models.parakeet import ProjectedParakeet
@@ -424,7 +425,7 @@ class NemotronH_Nano_Omni_Reasoning_V3(NemotronH_Nano_VL_V2):
     pass
 
 
-class NemotronH_Omni_Reasoning_V3(NemotronH_Nano_VL_V2):
+class NemotronH_Omni_Reasoning_V3(NemotronH_Nano_VL_V2, ModelForwardPreparation):
     packed_modules_mapping = NemotronHForCausalLM.packed_modules_mapping
     _hf_projector_weight_names = {
         "vision_projector.mlp1.norm.": "mlp1.0.",

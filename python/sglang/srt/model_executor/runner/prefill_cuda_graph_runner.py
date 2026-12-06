@@ -105,6 +105,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.model_interfaces import prepare_model_for_forward
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
@@ -401,6 +402,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     + replay mechanics; this runner handles dummy ForwardBatch construction,
     buffer population, attention metadata init, and output slicing.
     """
+
+    _rank_barrier_shapes: frozenset[int] = frozenset()
 
     _use_draft_input_embeds = False
     _fa4_prefill = False
@@ -2075,9 +2078,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prepare_model_for_capture_batch(self, forward_batch: ForwardBatch) -> None:
         # Recapture can follow decode replay, which may change model-owned storage.
-        prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
-        if prepare is not None:
-            prepare(forward_batch)
+        prepare_model_for_forward(self.model_runner.model, forward_batch)
 
     def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
@@ -2732,6 +2733,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_forward_batch, shared_read_ends = self.load_batch(
                 forward_batch, **kwargs
             )
+            # load_batch may reuse a private graph batch from the previous step.
+            static_forward_batch.tail_cuda_graph_replayed = (
+                forward_batch.tail_cuda_graph_replayed
+            )
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
@@ -2773,4 +2778,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
+            forward_batch.tail_cuda_graph_replayed = (
+                static_forward_batch.tail_cuda_graph_replayed
+            )
             return self._finalize_execute_output(output)

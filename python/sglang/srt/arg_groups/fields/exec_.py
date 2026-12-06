@@ -759,6 +759,16 @@ class ExecGraph(msgspec.Struct):
             type_parser=parse_cuda_graph_backend_arg,
         ),
     ] = None
+    enable_decoder_tail_cuda_graph: A[
+        Optional[bool],
+        Arg(
+            help="Control dedicated DeepSeek-V4.1 bounded decoder tail CUDA graphs. "
+            "Defaults on when applicable, independently of --cuda-graph-backend-prefill. "
+            "Explicit enable requires decoder SWA bounded replay. CP graphs are "
+            "prepared at startup; --no-enable-decoder-tail-cuda-graph disables them.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = None
     cuda_graph_max_bs_decode: A[
         Optional[int], "Maximum batch size captured for the decode cuda graph."
     ] = None

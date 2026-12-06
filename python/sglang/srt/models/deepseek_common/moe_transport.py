@@ -4,7 +4,10 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 
-from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
+from sglang.srt.layers.cp.interleave import (
+    InterleaveContextParallelMetadata,
+    attn_cp_interleave_gather,
+)
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     ascend_allgather_row_sizes_for_batch,
@@ -166,6 +169,15 @@ class MoeRowTransport(ComputeTransport):
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
+                cp = forward_batch.attn_cp_metadata
+                if (
+                    isinstance(cp, InterleaveContextParallelMetadata)
+                    and cp.local_index is not None
+                    and cp.moe_local_token_count is forward_batch.num_token_non_padded
+                ):
+                    # Tail graphs own this local count. Attention breaks only
+                    # refresh live rows; never route stale bucket padding.
+                    _mask_dp_pad_rows(hidden_states, forward_batch)
                 hidden_states = attn_cp_interleave_gather(hidden_states)
             else:
                 assert (
