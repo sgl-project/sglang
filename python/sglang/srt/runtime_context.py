@@ -2101,6 +2101,18 @@ def process_model_config():
     return model_config_of(get_server_args())
 
 
+def published_quantization() -> Optional[str]:
+    """The quantization method the launch resolved for the served model
+    (``--quantization`` after resolution), whatever model scope is current.
+
+    ``get_model().quantization`` is the method of the model whose scope is
+    entered; this is for code that needs the launch's answer from inside
+    another model's scope."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(get_server_args(), "quantization")
+
+
 def reports_expert_balancedness() -> bool:
     """Whether the expert-balancedness report is on at all.
 
