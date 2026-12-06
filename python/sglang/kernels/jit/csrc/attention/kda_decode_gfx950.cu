@@ -11,9 +11,13 @@
 // padding slot of the mamba pool: its rows are written as zeros and its state
 // is left untouched.
 
-#include <ATen/hip/HIPContext.h>
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/utils.cuh>
+
 #include <hip/hip_runtime.h>
-#include <torch/extension.h>
+
+namespace sglang {
 
 namespace {
 
@@ -271,46 +275,51 @@ __global__ void __launch_bounds__(kThreads) kda_decode_gfx950_kernel(
 }  // namespace
 
 void kda_decode_gfx950(
-    torch::Tensor f_a,
-    torch::Tensor f_b_weight,
-    torch::Tensor mixed_qkv,
-    torch::Tensor conv_weight,
-    torch::Tensor conv_state,
-    torch::Tensor raw_beta,
-    torch::Tensor A_log,
-    torch::Tensor dt_bias,
-    torch::Tensor state,
-    torch::Tensor state_indices,
-    torch::Tensor output_gate,
-    torch::Tensor norm_weight,
-    torch::Tensor out,
+    tvm::ffi::TensorView f_a,
+    tvm::ffi::TensorView f_b_weight,
+    tvm::ffi::TensorView mixed_qkv,
+    tvm::ffi::TensorView conv_weight,
+    tvm::ffi::TensorView conv_state,
+    tvm::ffi::TensorView raw_beta,
+    tvm::ffi::TensorView A_log,
+    tvm::ffi::TensorView dt_bias,
+    tvm::ffi::TensorView state,
+    tvm::ffi::TensorView state_indices,
+    tvm::ffi::TensorView output_gate,
+    tvm::ffi::TensorView norm_weight,
+    tvm::ffi::TensorView out,
     double lower_bound,
     double norm_eps) {
   const int64_t batch = f_a.size(0);
   if (batch == 0) return;
+  CHECK_HOST(
+      host::is_type<float>(conv_weight.dtype()) && host::is_type<float>(A_log.dtype()) &&
+      host::is_type<float>(dt_bias.dtype()) && host::is_type<float>(state.dtype()))
+      << "conv_weight, A_log, dt_bias, and state must be float32";
+  CHECK_HOST(host::is_type<int32_t>(state_indices.dtype())) << "state_indices must be int32";
   hipLaunchKernelGGL(
       kda_decode_gfx950_kernel,
       dim3(static_cast<unsigned>(batch * kHeads)),
       dim3(kThreads),
       0,
-      at::hip::getCurrentHIPStream(),
+      host::LaunchKernel::resolve_device(f_a.device()),
       reinterpret_cast<const uint16_t*>(f_a.data_ptr()),
       f_a.stride(0),
       reinterpret_cast<const uint16_t*>(f_b_weight.data_ptr()),
       reinterpret_cast<const uint16_t*>(mixed_qkv.data_ptr()),
       mixed_qkv.stride(0),
-      conv_weight.data_ptr<float>(),
+      static_cast<float*>(conv_weight.data_ptr()),
       reinterpret_cast<uint16_t*>(conv_state.data_ptr()),
       conv_state.stride(0),
       conv_state.stride(1),
       conv_state.stride(2),
       reinterpret_cast<const uint16_t*>(raw_beta.data_ptr()),
       raw_beta.stride(1),
-      A_log.data_ptr<float>(),
-      dt_bias.data_ptr<float>(),
-      state.data_ptr<float>(),
+      static_cast<float*>(A_log.data_ptr()),
+      static_cast<float*>(dt_bias.data_ptr()),
+      static_cast<float*>(state.data_ptr()),
       state.stride(0),
-      state_indices.data_ptr<int32_t>(),
+      static_cast<int32_t*>(state_indices.data_ptr()),
       reinterpret_cast<const uint16_t*>(output_gate.data_ptr()),
       output_gate.stride(0),
       reinterpret_cast<const uint16_t*>(norm_weight.data_ptr()),
@@ -320,6 +329,4 @@ void kda_decode_gfx950(
       static_cast<float>(norm_eps));
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("kda_decode_gfx950", &kda_decode_gfx950, "gfx950 Kimi-K3 fused KDA decode");
-}
+}  // namespace sglang

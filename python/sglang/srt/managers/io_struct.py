@@ -1347,6 +1347,12 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Internal PP handoff: the absolute prefix boundary PP0 found in the
+    # external cache; later stages reuse it instead of querying again.
+    external_cache_hit_length: Optional[int] = None
+    # Internal PP handoff: where the part of that boundary PP0 found in the
+    # external store starts; None when the boundary lies on device.
+    external_cache_store_start: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1782,6 +1788,28 @@ class BatchTokenizedEmbeddingReqInput(BaseBatchReq, kw_only=True):
 
     def __iter__(self):
         return iter(self.batch)
+
+
+def tokenized_requests(obj: Any) -> tuple:
+    """The tokenized generation or embedding requests ``obj`` carries: itself,
+    a batch's members, or none for anything else."""
+    if isinstance(obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+        return (obj,)
+    if isinstance(
+        obj, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+    ):
+        return tuple(obj)
+    return ()
+
+
+def num_input_tokens(req: Any) -> int:
+    """A tokenized request's input length: its input ids or, for a generation
+    given as embeddings, its embedding rows."""
+    if req.input_ids is not None:
+        return len(req.input_ids)
+    if isinstance(req, TokenizedGenerateReqInput) and req.input_embeds is not None:
+        return len(req.input_embeds)
+    return 0
 
 
 TokenLogprobValues = Optional[List[Optional[List[Optional[float]]]]]
