@@ -392,9 +392,7 @@ def _run_flashinfer_cutlass(
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
     )[0]
 
-    if quant_info.quant_type in ("bf16", "fp8"):
-        _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
-    return output
+    return _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
 
 
 @register_fused_func("none", "flashinfer_cutlass")
