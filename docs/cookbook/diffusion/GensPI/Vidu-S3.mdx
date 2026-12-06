@@ -224,7 +224,7 @@ Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. S
 
 ### Text encoder placement and precision
 
-On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on CPU by default. With eight CPU threads, its token IDs, masks and ten text hidden states matched the author's standalone CPU encoder for the 30-second example. The first native SGLang implementation and the current implementation produced the same 721-frame MP4 with seed 42.
+On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on CPU by default. With eight CPU threads, its token IDs, masks and ten text hidden states matched the author's standalone CPU encoder running in the same Python and PyTorch environment for the 30-second example. The first native SGLang implementation and the current implementation produced the same 721-frame MP4 with seed 42.
 
 | T5Gemma placement | Text stage | Generation time | Peak GPU memory |
 | --- | ---: | ---: | ---: |
@@ -232,6 +232,10 @@ On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on
 | `--component-residency text_encoder=resident`, B200 | 0.57 s | 94.70 s | 57,448 MB |
 
 Each row is one full generation with BF16 weights and Torch SDPA. Moving the encoder to the GPU changed the video (23.53 dB RGB PSNR against the default) and preserved the decoded audio samples. On the same host, using 16 or 24 CPU threads also changed all ten hidden states. Use the same device and thread count on both sides of a precision comparison.
+
+Across the author's pinned environment (PyTorch 2.11.0) and the native environment (2.14.1), the ten CPU hidden states differed by 5.09% in aggregate relative L2 with eight threads in both runs. Replaying only the pinned CPU hidden states in native Avatar Mini gave 25.34 dB RGB PSNR against the first native output across 721 frames, with the same decoded audio samples.
+
+On one B200, the standalone 2.11 encoder dispatched 42 efficient-attention calls. The standalone 2.14 encoder dispatched 42 cuDNN attention calls for the same inputs. With cuDNN SDPA disabled in the standalone 2.14 process, as it is in the SGLang CUDA worker, all 42 calls used efficient attention. All ten text hidden states then matched both the pinned GPU encoder and the resident SGLang worker byte for byte. Four-GPU pipeline-parallel encoding requires a separate comparison.
 
 Keep the ordered caption batch when checking a text edit. In the same 30-second example, editing one of ten captions at fixed padded width left the other nine text tensors byte-identical. Increasing the padded width changed all nine. Recomputing just the edited row at the original padded width produced a different video from full-batch encoding (31.83 dB RGB PSNR across 721 frames, 23.48 dB for the worst frame). The decoded audio matched exactly. Moving only a time boundary preserved the ordered caption texts. For a six-second request, reusing those texts took 0.002 s in the text stage, versus 30.54 s with forced encoding, and both 145-frame MP4s matched byte for byte.
 
@@ -284,9 +288,12 @@ Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends th
 
 ## 5. Develop without model weights
 
-The Vidu model, loader and request tests generate their own fixtures. From the SGLang checkout, use a Linux environment with the diffusion dependencies and a CUDA build of PyTorch. These tests run with the GPUs hidden and the Hub offline.
+The Vidu model, loader and request tests generate their own fixtures. On x86-64 Linux with uv, Python 3.12, a Rust/Cargo and C/C++ toolchain, and FFmpeg, run the following from the public SGLang checkout. The PyPI install supplies the CUDA build of PyTorch. All 108 tests passed with an empty model cache and all GPUs hidden.
 
 ```bash
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e "python[diffusion]" pytest --prerelease=allow --default-index https://pypi.org/simple
 (
   export HF_HOME="$(mktemp -d)" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
   CUDA_VISIBLE_DEVICES="" python -m pytest -q \
