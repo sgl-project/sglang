@@ -1819,6 +1819,13 @@ async def separate_reasoning_request(
             chat_encoding_spec=chat.chat_encoding_spec,
             adapter=chat.encoding_adapter,
         )
+        if text_parser is None:
+            # 1) Initialize the parser based on the request body
+            parser = ReasoningParser(
+                model_type=obj.reasoning_parser,
+                request=request,
+                tokenizer=get_global_state().tokenizer_manager.tokenizer,
+            )
     except ValueError as error:
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=str(error))
     if text_parser is not None:
@@ -1828,13 +1835,6 @@ async def separate_reasoning_request(
         )
         blocks.append({"type": "text", "text": normal_text})
     else:
-        # 1) Initialize the parser based on the request body
-        parser = ReasoningParser(
-            model_type=obj.reasoning_parser,
-            request=request,
-            tokenizer=get_global_state().tokenizer_manager.tokenizer,
-        )
-
         # 2) Call the non-stream parsing method (non-stream)
         if obj.return_blocks:
             blocks = parser.parse_non_stream_blocks(obj.text)
