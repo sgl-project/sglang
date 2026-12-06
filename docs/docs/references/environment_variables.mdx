@@ -2299,13 +2299,18 @@ MPS and does not read them.
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>8</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENCODER_PIPELINE_DEPTH</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Batches an EPD encoder keeps in flight, so the next batch loads and preprocesses while the last one is on the GPU. Encoders with TP followers or the global embedding cache use <code>1</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>3</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENCODER_PREPROC_WORKERS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of encoder preprocessing workers.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>8</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the EPD encoder's image processor on the GPU. When unset, the encoder uses the GPU for a fast Hugging Face image processor, as colocated serving does, so both produce the same embeddings.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the EPD encoder's image processor on the GPU. When unset, the encoder preprocesses where colocated serving does (the GPU for a fast Hugging Face image processor; DeepSeek-V4.1 decodes and resizes JPEGs on the GPU when nvImageCodec is installed), so both produce the same embeddings. For DeepSeek-V4.1 it also applies to colocated serving: <code>1</code> resizes every image on the GPU, <code>0</code> keeps the CPU path.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>unset</td>
     </tr>
     <tr>

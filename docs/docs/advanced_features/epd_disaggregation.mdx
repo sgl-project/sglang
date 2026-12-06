@@ -31,6 +31,8 @@ When an encoder stops accepting connections, the language-only server drops it a
 
 The encoder preprocesses images where colocated serving does: on the GPU for models with a fast Hugging Face image processor, so EPD and colocated serving produce the same embeddings. Set `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=0` on the encoder to preprocess on the CPU.
 
+The encoder keeps `SGLANG_ENCODER_PIPELINE_DEPTH` batches in flight (default 3): it loads, decodes and preprocesses the next batch while the model forward of the last one runs on a dedicated thread.
+
 ### External encoder selection
 
 By default the language worker chooses the encoder. An external router, such as
@@ -252,6 +254,8 @@ sgl-router \
 #### DeepSeek-V4.1
 
 The encoder loads only the vision tower (two of the checkpoint's 48 shards) and fits on one GPU. The language-only server builds no tower, so images cannot fall back to local encoding.
+
+With `nvidia-nvimgcodec-cu13` installed, DeepSeek-V4.1 decodes JPEGs with nvJPEG and resizes them on the GPU, in colocated serving and on the encoder alike; other formats, `--enable-deterministic-inference` and `--image-processor-backend pil` keep the CPU path.
 
 ```bash Command
 # encoder
