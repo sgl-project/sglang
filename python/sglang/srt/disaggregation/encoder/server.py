@@ -1011,7 +1011,23 @@ class MMEncoder:
             for index in range(len(preprocess_result.grid_thw))
         ]
 
-    def _encode_missing(
+    async def _run_model_forward(
+        self, get_feature_fn, mm_items, *, to_cpu: bool
+    ) -> torch.Tensor:
+        """Run the forward in a worker thread on this device and stream, so the
+        event loop keeps answering /health and taking /encode during a batch."""
+        device_module = torch.get_device_module(self.device)
+        stream = device_module.current_stream()
+
+        def forward() -> torch.Tensor:
+            device_module.set_device(self.gpu_id)
+            with device_module.stream(stream), torch.inference_mode():
+                rows = _feature_rows(get_feature_fn(mm_items))
+                return rows.cpu() if to_cpu else rows
+
+        return await asyncio.to_thread(forward)
+
+    async def _encode_missing(
         self,
         mm_feature,
         preprocess_result: EncoderPreprocessResult,
@@ -1028,8 +1044,9 @@ class MMEncoder:
         )
 
         forward_start = time.perf_counter()
-        with torch.inference_mode():
-            new_embeddings = _feature_rows(get_feature_fn(mm_items))
+        new_embeddings = await self._run_model_forward(
+            get_feature_fn, mm_items, to_cpu=False
+        )
         if encoder_metrics_collector is not None:
             encoder_metrics_collector.observe_model_forward(
                 time.perf_counter() - forward_start, modality=modality.name.lower()
@@ -1643,7 +1660,7 @@ class MMEncoder:
 
         new_slices = []
         if missing_indices:
-            new_slices = self._encode_missing(
+            new_slices = await self._encode_missing(
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 missing_indices,
@@ -1671,7 +1688,7 @@ class MMEncoder:
                 f"Req {ctx.req_id}: All ranks running ViT fallback "
                 f"for {len(fallback_indices)} items."
             )
-            fallback_slices = self._encode_missing(
+            fallback_slices = await self._encode_missing(
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 fallback_indices,
@@ -1750,10 +1767,9 @@ class MMEncoder:
                     modality,
                 )
                 forward_start = time.perf_counter()
-                with torch.inference_mode():
-                    mm_embedding = _feature_rows(ctx.get_feature_fn(mm_items))
-                    if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
+                mm_embedding = await self._run_model_forward(
+                    ctx.get_feature_fn, mm_items, to_cpu=not keep_on_gpu
+                )
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
                     encoder_metrics_collector.observe_model_forward(
                         time.perf_counter() - forward_start, modality=modality_str
@@ -1807,7 +1823,7 @@ class MMEncoder:
         rows = [None if entry is None else entry.embedding for entry in cached]
         missing = [index for index, row in enumerate(rows) if row is None]
         if missing:
-            new_rows = self._encode_missing(
+            new_rows = await self._encode_missing(
                 ctx.mm_feature,
                 ctx.preprocess_result,
                 missing,
