@@ -191,6 +191,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         ]
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+        self.target_embed_and_head_shared = False
+        self._share_target_embed_and_head()
+
+    def _share_target_embed_and_head(self) -> None:
+        if getattr(self, "target_embed_and_head_shared", False):
+            return
+        self.init_lm_head()
+        self.target_embed_and_head_shared = True
 
     @property
     def draft_runners(self) -> List[ModelRunner]:
@@ -216,7 +224,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
-        self.init_lm_head()
+        self._share_target_embed_and_head()
         self._init_boundary_kv_fix_state()
 
     def init_attention_backends(self):

@@ -205,6 +205,48 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
+    def forward_extend_last_token(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        last_index: torch.Tensor,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Write all ``N`` extend K/V rows into KV cache while computing causal
+        attention only for ``last_index`` when supported by the active backend;
+        otherwise run full extend attention and select ``last_index``."""
+        backend = get_attn_backend()
+        if (
+            not is_in_prefill_graph_scope()
+            and padded_extend_real_tokens(q.shape[0], forward_batch) is None
+            and backend.supports_extend_last_token(self, forward_batch)
+        ):
+            if k is not None:
+                assert v is not None
+                k = k.view(
+                    -1,
+                    self.tp_k_head_num,
+                    self.v_head_dim if "k_rope" in kwargs else self.qk_head_dim,
+                )
+                if "k_rope" not in kwargs:
+                    v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
+            q_last = q.index_select(0, last_index)
+            return backend.forward_extend_last_token(
+                q_last,
+                k,
+                v,
+                self,
+                forward_batch,
+                save_kv_cache=save_kv_cache,
+                **kwargs,
+            )
+        return self.forward(
+            q, k, v, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        ).index_select(0, last_index)
+
     @eager_on_graph
     def _eager_attention(
         self,

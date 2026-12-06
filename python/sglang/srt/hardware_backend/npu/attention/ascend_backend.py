@@ -2443,6 +2443,79 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
+    def supports_extend_last_token(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        return (
+            not self.use_mla
+            and not self.is_dllm_model
+            and not self.use_quant_flash_attn
+            and self.use_fia
+            and self._can_use_tnd(layer)
+            and not self._is_swa_layer(layer)
+            and (layer.sliding_window_size is None or layer.sliding_window_size == -1)
+            and not layer.is_cross_attention
+            and self.attn_cp_size == 1
+            and forward_batch.attn_cp_metadata is None
+        )
+
+    def forward_extend_last_token(
+        self,
+        q_last: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        if save_kv_cache and k is not None and v is not None:
+            window_locs = window_write_locs(
+                self.runner_ids, self.forward_metadata.swa_out_cache_loc
+            )
+            self.token_to_kv_pool.set_kv_buffer(
+                layer,
+                KVWriteLoc(forward_batch.out_cache_loc, window_locs=window_locs),
+                k,
+                v,
+            )
+
+        k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+        bs = forward_batch.batch_size
+        query = q_last.reshape(bs, layer.tp_q_head_num, layer.qk_head_dim).contiguous()
+
+        seq_lens_cpu_int = self.forward_metadata.seq_lens_cpu_int
+        if isinstance(seq_lens_cpu_int, torch.Tensor):
+            actual_seq_lengths_kv = seq_lens_cpu_int[:bs].cpu().int().tolist()
+        elif seq_lens_cpu_int is not None:
+            actual_seq_lengths_kv = list(seq_lens_cpu_int)[:bs]
+        else:
+            actual_seq_lengths_kv = forward_batch.seq_lens[:bs].cpu().int().tolist()
+
+        attn_output, _ = torch_npu.npu_fused_infer_attention_score(
+            query=query,
+            key=k_cache.view(
+                -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
+            ),
+            value=v_cache.view(
+                -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
+            ),
+            block_table=self.forward_metadata.block_tables[:bs],
+            block_size=self.page_size,
+            atten_mask=None,
+            input_layout="TND",
+            actual_seq_lengths=list(range(1, bs + 1)),
+            actual_seq_lengths_kv=actual_seq_lengths_kv,
+            num_key_value_heads=layer.tp_k_head_num,
+            num_heads=layer.tp_q_head_num,
+            scale=layer.scaling,
+            sparse_mode=0,
+        )
+        return attn_output.view(bs, layer.tp_q_head_num * layer.v_head_dim)
+
     def forward_extend(
         self,
         q,

@@ -2201,6 +2201,120 @@ class TritonAttnBackend(AttentionBackend):
         )
         return (o, lse) if return_lse else o
 
+    def supports_extend_last_token(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        return (
+            not self.use_mla
+            and self.dllm_attention is None
+            and self.dcp_size == 1
+            and not layer.is_cross_attention
+            and layer.attn_type == AttentionType.DECODER
+            and (layer.sliding_window_size is None or layer.sliding_window_size == -1)
+            and not forward_batch.mha_one_shot
+            and forward_batch.extend_seq_lens is not None
+            and forward_batch.out_cache_loc is not None
+        )
+
+    def forward_extend_last_token(
+        self,
+        q_last: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        sinks: Optional[torch.Tensor] = None,
+        score_mod=None,
+        aux_tensors=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if layer.qk_head_dim != layer.v_head_dim:
+            o = q_last.new_empty(
+                (q_last.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+            )
+        else:
+            o = torch.empty_like(q_last)
+
+        if save_kv_cache and k is not None and v is not None:
+            loc_info = KVWriteLoc.for_batch(
+                forward_batch,
+                window_locs=self._window_write_locs(),
+            )
+            if layer.k_scale is None:
+                self._set_kv_buffer(forward_batch, layer, loc_info, k, v)
+            else:
+                keep = self.is_gfx950_m31_draft and _hip.stores_kv_as_given(self, k)
+                self._set_kv_buffer(
+                    forward_batch,
+                    layer,
+                    loc_info,
+                    k if keep else k.clone(),
+                    v if keep else v.clone(),
+                    layer.k_scale,
+                    layer.v_scale,
+                )
+
+        bs = forward_batch.batch_size
+        extend_seq_lens = forward_batch.extend_seq_lens
+        if forward_batch.extend_start_loc is None:
+            extend_start_loc = torch.cat(
+                [
+                    torch.zeros(1, dtype=torch.int32, device=self.device),
+                    torch.cumsum(extend_seq_lens[:-1], dim=0),
+                ]
+            )
+        else:
+            extend_start_loc = forward_batch.extend_start_loc
+
+        unified_kv_indptr, unified_kv_indices, _ = self.build_unified_kv_indices(
+            self.forward_metadata.kv_indptr,
+            self.forward_metadata.kv_indices,
+            extend_start_loc,
+            extend_seq_lens,
+            forward_batch.out_cache_loc,
+            bs,
+        )
+        qo_indptr_last = torch.arange(
+            0, bs + 1, dtype=torch.int32, device=q_last.device
+        )
+        prefix_lens_last = (forward_batch.seq_lens[:bs] - 1).to(torch.int32)
+        logits_soft_cap = logit_capping_mod(layer.logit_capping_method, layer.logit_cap)
+        if layer.k_scale is not None and layer.v_scale is not None:
+            k_descale = layer.k_scale_float
+            v_descale = layer.v_scale_float
+        else:
+            k_descale = 1.0
+            v_descale = 1.0
+
+        self.extend_attention_fwd_unified(
+            q_last.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+            o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+            self.kv_layers.read(layer.layer_id).key(),
+            self.kv_layers.read(layer.layer_id).value(),
+            k_descale,
+            v_descale,
+            qo_indptr_last,
+            unified_kv_indptr,
+            unified_kv_indices,
+            prefix_lens_last,
+            1,
+            custom_mask=None,
+            mask_indptr=None,
+            sm_scale=layer.scaling,
+            logit_cap=logits_soft_cap,
+            is_causal=True,
+            sliding_window_size=-1,
+            sinks=sinks,
+            window_start_pos=None,
+            xai_temperature_len=layer.xai_temperature_len,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+        )
+        return o
+
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
             return self.dllm_attention.forward_extend(layer, *args, **kwargs)

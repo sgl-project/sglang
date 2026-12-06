@@ -178,11 +178,23 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             if config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
-                self.lm_head = ParallelLMHead(
-                    config.vocab_size,
-                    config.hidden_size,
-                    quant_config=quant_config,
-                    prefix=add_prefix("lm_head", prefix),
+                from sglang.srt.speculative.pp_draft_embedding import (
+                    can_defer_draft_vocab_allocation,
+                    defer_draft_vocab_module,
+                )
+
+                def build_lm_head():
+                    return ParallelLMHead(
+                        config.vocab_size,
+                        config.hidden_size,
+                        quant_config=quant_config,
+                        prefix=add_prefix("lm_head", prefix),
+                    )
+
+                self.lm_head = (
+                    defer_draft_vocab_module(build_lm_head)
+                    if can_defer_draft_vocab_allocation(config)
+                    else build_lm_head()
                 )
 
         self.logits_processor = LogitsProcessor(config)
@@ -383,7 +395,9 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 "model.language_model.embed_tokens.weight",
             ):
                 param_name = "model.embed_tokens.weight"
-                if param_name in params_dict:
+                if param_name in params_dict and not getattr(
+                    params_dict[param_name], "_deferred_draft_vocab", False
+                ):
                     param = params_dict[param_name]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader

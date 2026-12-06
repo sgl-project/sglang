@@ -62,12 +62,25 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             prefix=add_prefix("mtp", prefix),
             is_nextn=True,
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("model.shared_head.head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
+
+        def build_lm_head():
+            return ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("model.shared_head.head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
+
+        from sglang.srt.speculative.pp_draft_embedding import (
+            can_defer_draft_vocab_allocation,
+            defer_draft_vocab_module,
+        )
+
+        self.lm_head = (
+            defer_draft_vocab_module(build_lm_head)
+            if can_defer_draft_vocab_allocation(config)
+            else build_lm_head()
         )
         self.logits_processor = LogitsProcessor(config)
 

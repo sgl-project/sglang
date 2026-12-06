@@ -604,3 +604,90 @@ class DraftBackendFactory:
                 self.draft_model_runner, skip_prefill=False
             ),
         )
+
+
+def single_layer_draft_extend_last_index(
+    forward_batch,
+    num_tokens: int,
+    *,
+    has_aux_capture: bool = False,
+):
+    """Return ``last_index`` (shape ``[batch_size]``) when a single-layer EAGLE/MTP
+    draft model can safely prune post-KV-write extend computation to the last
+    token of each sequence, or ``None`` when full-sequence execution is required.
+    """
+    import torch
+
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.layer_boundary import get_attn_tp_context
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+    from sglang.srt.runtime_context import get_forward, get_parallel
+
+    if has_aux_capture:
+        return None
+    if forward_batch.forward_mode != ForwardMode.EXTEND:
+        return None
+    if getattr(forward_batch, "attn_cp_metadata", None) is not None:
+        return None
+    if forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL:
+        return None
+    if (
+        forward_batch.return_logprob
+        or forward_batch.token_indices_to_pool
+        or forward_batch.multi_item_delimiter_indices
+    ):
+        return None
+    parallel = get_parallel()
+    if (
+        is_dp_attention_enabled()
+        or parallel.pp_size > 1
+        or parallel.attn_cp_size > 1
+        or parallel.dcp_size > 1
+        or get_forward().sp_active
+        or get_attn_tp_context().input_scattered
+    ):
+        return None
+    if (
+        get_is_capture_mode()
+        or is_in_breakable_cuda_graph()
+        or is_in_prefill_graph_scope()
+        or forward_batch.can_run_dp_prefill_cuda_graph
+    ):
+        return None
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if getattr(spec_info, "dsa_seed_topk_capture", None) is not None:
+        return None
+    extend_seq_lens = forward_batch.extend_seq_lens
+    bs = forward_batch.batch_size
+    if (
+        extend_seq_lens is None
+        or bs <= 0
+        or bs >= num_tokens
+        or extend_seq_lens.shape[0] != bs
+    ):
+        return None
+    stream = forward_batch.residual_stream
+    if (
+        stream is None
+        or stream.pending is not None
+        or stream.residual is None
+        or stream.residual.shape[0] != num_tokens
+    ):
+        return None
+    return torch.cumsum(extend_seq_lens.to(torch.int64), dim=0) - 1
+
+
+def prune_residual_stream_to_last_token(forward_batch, last_index) -> None:
+    """Slice ``forward_batch.residual_stream.residual`` to ``last_index`` and
+    mark ``forward_batch.extend_hidden_states_pruned`` for ``LogitsProcessor``."""
+    forward_batch.residual_stream.residual = (
+        forward_batch.residual_stream.residual.index_select(0, last_index).contiguous()
+    )
+    forward_batch.extend_hidden_states_pruned = True

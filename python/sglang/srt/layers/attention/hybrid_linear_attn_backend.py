@@ -1744,6 +1744,33 @@ class HybridLinearAttnBackend(AttentionBackend):
             **kwargs,
         )
 
+    def supports_extend_last_token(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        if not self._is_full_attn(layer):
+            return False
+        return self.full_attn_backend.supports_extend_last_token(layer, forward_batch)
+
+    def forward_extend_last_token(
+        self,
+        q_last: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not self._is_full_attn(layer, kwargs.get("layer_id")):
+            raise NotImplementedError(
+                "forward_extend_last_token is only supported on full-attention layers"
+            )
+        return self.full_attn_backend.forward_extend_last_token(
+            q_last, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        )
+
     def forward_extend(
         self,
         layer: RadixAttention,

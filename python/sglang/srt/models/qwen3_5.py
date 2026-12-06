@@ -1299,6 +1299,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         self.rope_theta, rope_scaling = get_rope_config(config)
         self.partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
         self.layer_id = layer_id
+        self.is_nextn = is_nextn
+        self.is_single_layer_nextn = bool(is_nextn and config.num_hidden_layers == 1)
 
         # If rope_scaling doesn't specify a scaling type, treat as no scaling
         if rope_scaling and not ("rope_type" in rope_scaling or "type" in rope_scaling):
@@ -1620,6 +1622,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        last_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Full attention forward pass."""
         q, k, v, gate = self._prepare_qkv_gate(
@@ -1628,11 +1631,21 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        if last_index is not None:
+            attn_output = self.attn.forward_extend_last_token(
+                q, k, v, forward_batch, last_index
+            )
+            if gate is not None:
+                gate = gate.index_select(0, last_index)
+        else:
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
+            elif attn_output.device.type == "cpu":
+                gate_val = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
+                attn_output = attn_output * torch.sigmoid(gate_val)
             elif not _is_npu:
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
             else:
@@ -1658,12 +1671,33 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        last_index = None
+        if (
+            self.is_single_layer_nextn
+            and not isinstance(hidden_states, tuple)
+            and not forward_batch.forward_mode.is_idle()
+            and hs.shape[0] > 0
+            and not kwargs.get("disable_last_token_prune", False)
+        ):
+            from sglang.srt.speculative.draft_utils import (
+                prune_residual_stream_to_last_token,
+                single_layer_draft_extend_last_index,
+            )
+
+            last_index = single_layer_draft_extend_last_index(
+                forward_batch,
+                hs.shape[0],
+                has_aux_capture=captured_last_layer_outputs is not None,
+            )
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                last_index=last_index,
             )
+            if last_index is not None:
+                prune_residual_stream_to_last_token(forward_batch, last_index)
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
@@ -1782,6 +1816,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
+        self.is_nextn = is_nextn
 
         alt_stream = get_stream("alt") if _is_cuda or _hip_use_alt_stream else None
 
@@ -1863,12 +1898,24 @@ class Qwen3_5ForCausalLM(nn.Module):
         """Embedding sharding hook for models reusing this backbone."""
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
-        return VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            org_num_embeddings=config.vocab_size,
-            enable_tp=not is_dp_attention_enabled(),
-        )
+
+        def build():
+            return VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                org_num_embeddings=config.vocab_size,
+                enable_tp=not is_dp_attention_enabled(),
+            )
+
+        if self.is_nextn:
+            from sglang.srt.speculative.pp_draft_embedding import (
+                can_defer_draft_vocab_allocation,
+                defer_draft_vocab_module,
+            )
+
+            if can_defer_draft_vocab_allocation(config):
+                return defer_draft_vocab_module(build)
+        return build()
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1963,6 +2010,10 @@ class Qwen3_5ForCausalLM(nn.Module):
                     captured_last_layer_outputs=aux_hidden_states
                     if getattr(layer, "_is_layer_to_capture", False)
                     else None,
+                    disable_last_token_prune=(
+                        input_deepstack_embeds is not None
+                        and input_deepstack_embeds.numel() > 0
+                    ),
                 )
 
             # Process deepstack embeddings if provided
