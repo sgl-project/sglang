@@ -88,6 +88,21 @@ def decode_alloc_targets(reqs, *, page_size: int):
     return allocated_lens, target_lens, num_new_tokens
 
 
+def decode_step_new_tokens(reqs, *, page_size: int) -> int:
+    """New KV tokens ``reqs`` require on the next decode step (page-aligned
+    plus beam member rows)."""
+    if not reqs:
+        return 0
+    from sglang.srt.beam_search.batch_tail import num_beam_member_rows
+    from sglang.srt.utils.common import ceil_align
+
+    allocated_lens, target_lens, _ = decode_alloc_targets(reqs, page_size=page_size)
+    return sum(
+        ceil_align(target, page_size) - ceil_align(allocated, page_size)
+        for allocated, target in zip(allocated_lens, target_lens)
+    ) + num_beam_member_rows(reqs)
+
+
 def get_max_decode_ahead(page_size: int) -> int:
     """Upper bound of target - kv_committed_len in decode_alloc_targets."""
     return get_decode_ahead() + page_size - 1
