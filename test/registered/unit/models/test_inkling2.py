@@ -1201,8 +1201,9 @@ def test_sliced_qkvr_gate_by_platform_and_backend(monkeypatch):
     """SM90 slices under the auto and torch BF16 backends only, SM12x keeps its auto-only
     gate, other platforms and batch-invariant mode keep the stacked GEMM; SM90 row
     thresholds of real kvqr shapes."""
-    with _qkvr_target() as (_, attn):
+    with _qkvr_target(d_rel=2) as (_, attn):  # 60 kvqr rows, padded to 64
         sm90 = attn.sm90_sliced_qkvr_min_tokens
+        assert sm90 == attn_mod._sm90_sliced_qkvr_min_tokens(attn.kvqr.weight.numel())
         for facts, backend, want in (
             ({"is_sm90": True}, Bf16GemmBackend.AUTO, sm90),
             ({"is_sm90": True}, Bf16GemmBackend.TORCH, sm90),
