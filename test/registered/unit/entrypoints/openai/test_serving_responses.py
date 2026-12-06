@@ -1182,14 +1182,18 @@ def _harmony_turn_ids(message):
     return get_encoding().render_conversation(Conversation.from_messages([message]))[2:]
 
 
-def _harmony_turn_chunks(output_ids, *, stream, prompt_tokens=5, cached_tokens=0):
-    # A stream delivers cumulative output_ids; a full response delivers one chunk.
+def _harmony_turn_chunks(
+    output_ids, *, stream, prompt_tokens=5, cached_tokens=0, reasoning_tokens=0
+):
+    # A stream delivers cumulative output_ids and counts; a full response, one chunk.
     sizes = range(1, len(output_ids) + 1) if stream else [len(output_ids)]
     for size in sizes:
         chunk = engine_chunk(None, size, finish=size == len(output_ids))
         chunk["output_ids"] = output_ids[:size]
         chunk["meta_info"].update(
-            prompt_tokens=prompt_tokens, cached_tokens=cached_tokens
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=min(size, reasoning_tokens),
         )
         yield chunk
 
@@ -1221,6 +1225,64 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+
+def _analysis_then(message):
+    analysis = Message.from_role_and_content(Role.ASSISTANT, "think").with_channel(
+        "analysis"
+    )
+    # The parser starts inside the prompt's open assistant header.
+    conversation = Conversation.from_messages([analysis, message])
+    return get_encoding().render_conversation(conversation)[2:], len(
+        _harmony_turn_ids(analysis)
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_harmony_context_reports_reasoning_tokens(stream):
+    """Bug regression: Responses usage on harmony models reported
+    reasoning_tokens=0 though the engine counts the analysis tokens."""
+    output_ids, reasoning = _analysis_then(
+        Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel("final")
+    )
+    context = (StreamingHarmonyContext if stream else HarmonyContext)([], {})
+    for chunk in _harmony_turn_chunks(
+        output_ids, stream=stream, reasoning_tokens=reasoning
+    ):
+        context.append_output(chunk)
+
+    assert context.num_reasoning_tokens == reasoning
+    assert context.num_output_tokens == len(output_ids)
+
+
+def test_streaming_harmony_context_sums_reasoning_tokens_across_turns():
+    """The engine restarts its reasoning count with each builtin-tool turn, so
+    usage sums the turns rather than keeping the last one."""
+    call_ids, reasoning = _analysis_then(
+        Message.from_role_and_content(Role.ASSISTANT, "print(1)")
+        .with_channel("commentary")
+        .with_recipient("python")
+    )
+    final_ids, _ = _analysis_then(
+        Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel("final")
+    )
+    tool_output = Message.from_author_and_content(
+        Author.new(Role.TOOL, "python"), "1"
+    ).with_recipient("assistant")
+
+    context = StreamingHarmonyContext([], {})
+    for chunk in _harmony_turn_chunks(
+        call_ids, stream=True, reasoning_tokens=reasoning
+    ):
+        context.append_output(chunk)
+    context.append_output([tool_output])
+    context.render_for_completion()
+    for chunk in _harmony_turn_chunks(
+        final_ids, stream=True, reasoning_tokens=reasoning
+    ):
+        context.append_output(chunk)
+
+    assert context.num_reasoning_tokens == 2 * reasoning
 
 
 if __name__ == "__main__":
