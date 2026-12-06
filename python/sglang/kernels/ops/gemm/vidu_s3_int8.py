@@ -57,6 +57,7 @@ def grouped_matmul(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EXACT_BF16_DOT: tl.constexpr = False,
+    USE_TMA: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -64,16 +65,20 @@ def grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
     for group in range(GROUPS):
         k = group * GROUP_SIZE + lanes
-        a = tl.load(
-            QUANTIZED + rows[:, None] * K + k[None, :],
-            (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE),
-            other=0,
-        )
-        b = tl.load(
-            WEIGHT + columns[None, :] * K + k[:, None],
-            (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE),
-            other=0,
-        )
+        if USE_TMA:
+            a = QUANTIZED.load([tl.program_id(0) * BLOCK_M, group * GROUP_SIZE])
+            b = tl.trans(WEIGHT.load([tl.program_id(1) * BLOCK_N, group * GROUP_SIZE]))
+        else:
+            a = tl.load(
+                QUANTIZED + rows[:, None] * K + k[None, :],
+                (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE),
+                other=0,
+            )
+            b = tl.load(
+                WEIGHT + columns[None, :] * K + k[:, None],
+                (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE),
+                other=0,
+            )
         if EXACT_BF16_DOT:
             # BF16 represents every INT8 exactly. Every integer partial sum has
             # magnitude <= 128 * 128**2 (2**21), so it fits exactly in FP32.
@@ -150,6 +155,7 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     block_m, block_n, warps = 16, 64, 4
     stages = 2
     exact_bf16_dot = False
+    use_tma = False
     if min(m, n) >= 128 and block_k <= 128:
         if (
             m >= 512
@@ -164,6 +170,22 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
                 # in registers and keep the checkpoint and activation buffers INT8.
                 exact_bf16_dot = True
                 block_n, stages = 128, 3
+                # The tensor map requires 16-byte aligned bases and strides.
+                # K is a multiple of the 64- or 128-byte quantization group.
+                if (
+                    not torch.compiler.is_compiling()
+                    and quantized.data_ptr() % 16 == 0
+                    and weight.data_ptr() % 16 == 0
+                    and max(m, n, k) < (1 << 31)
+                ):
+                    from triton.tools.tensor_descriptor import TensorDescriptor
+
+                    use_tma = True
+                    quantized = TensorDescriptor.from_tensor(
+                        quantized, [block_m, group_size]
+                    )
+                    weight = TensorDescriptor.from_tensor(weight, [block_n, group_size])
+                    stages = 4 if group_size == 128 else 3
         else:
             block_m, block_n, warps = (
                 (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
@@ -183,6 +205,7 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
         block_n,
         block_k,
         EXACT_BF16_DOT=exact_bf16_dot,
+        USE_TMA=use_tma,
         num_warps=warps,
         num_stages=stages,
         enable_fp_fusion=False,

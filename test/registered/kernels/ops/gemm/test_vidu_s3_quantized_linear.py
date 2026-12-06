@@ -103,12 +103,22 @@ class TestViduS3QuantizedLinear(CustomTestCase):
                     scale = act_scales[rows, g, None] * weight_scales[cols, g]
                     expected = torch.addcmul(expected, dot, scale.cuda())
                 actual = torch.empty(m, n, device="cuda", dtype=torch.float32)
-                int8_matmul(
-                    a.cuda(), act_scales.cuda(), b.cuda(), weight_scales.cuda(), actual
-                )
-                torch.testing.assert_close(
-                    actual[rows][:, cols], expected, rtol=0, atol=0
-                )
+                activations, weights = a.cuda(), b.cuda()
+                # Contiguous INT8 views may still start at an unaligned byte.
+                # Exercise both the tensor-map and ordinary load paths.
+                unaligned = torch.empty(b.numel() + 1, device="cuda", dtype=b.dtype)
+                unaligned_weights = unaligned[1:].view_as(weights).copy_(weights)
+                for matrix in (weights, unaligned_weights):
+                    int8_matmul(
+                        activations,
+                        act_scales.cuda(),
+                        matrix,
+                        weight_scales.cuda(),
+                        actual,
+                    )
+                    torch.testing.assert_close(
+                        actual[rows][:, cols], expected, rtol=0, atol=0
+                    )
 
     def _check_w8a8(self, m, n):
         gen = torch.Generator().manual_seed(5)
