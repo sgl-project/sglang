@@ -456,6 +456,8 @@ _MPOL_PREFERRED = 1
 _MPOL_BIND = 2
 # Flags get_mempolicy may OR into the returned mode.
 _MPOL_MODE_FLAGS = (1 << 15) | (1 << 14) | (1 << 13)
+# get_mempolicy flag: return the nodes the thread may allocate on.
+_MPOL_F_MEMS_ALLOWED = 1 << 2
 # Node mask width for the mempolicy syscalls: at least the kernel's node count.
 _MEMPOLICY_MAX_NODES = 1024
 _mempolicy_refused_nodes: set = set()
@@ -495,6 +497,23 @@ def gpu_numa_node_for_host_memory(
     return nodes[0] if len(nodes) == 1 else None
 
 
+def _covers_allowed_nodes(libnuma, bind_mask) -> bool:
+    """Whether ``bind_mask`` holds every node this thread may allocate on."""
+    allowed = (ctypes.c_ulong * len(bind_mask))()
+    if (
+        libnuma.get_mempolicy(
+            None,
+            allowed,
+            ctypes.c_ulong(_MEMPOLICY_MAX_NODES),
+            None,
+            ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED),
+        )
+        != 0
+    ):
+        return False
+    return all(a & ~b == 0 for a, b in zip(allowed, bind_mask))
+
+
 @contextmanager
 def allocate_on_node(node: int):
     """Prefer NUMA ``node`` for memory first touched inside the block.
@@ -507,9 +526,11 @@ def allocate_on_node(node: int):
 
     The scope never makes placement stricter or looser than the process's own
     binding: a thread already under MPOL_BIND (``numactl --membind``) keeps it
-    unchanged. Yields the mode in effect, "preferred" or "existing bind", or
-    None when no policy could be set (no libnuma, seccomp without SYS_NICE,
-    node outside cpuset.mems).
+    unchanged, unless the bind covers every node the thread may use, which
+    constrains nothing and would place the buffer on the CPUs' node. Yields the
+    mode in effect, "preferred" or "existing bind", or None when no policy
+    could be set (no libnuma, seccomp without SYS_NICE, node outside
+    cpuset.mems).
     """
     libnuma = get_libnuma()
     applied = None
@@ -528,7 +549,11 @@ def allocate_on_node(node: int):
             )
             == 0
         )
-        if have_saved and saved_mode.value & ~_MPOL_MODE_FLAGS == _MPOL_BIND:
+        if (
+            have_saved
+            and saved_mode.value & ~_MPOL_MODE_FLAGS == _MPOL_BIND
+            and not _covers_allowed_nodes(libnuma, saved_mask)
+        ):
             applied = "existing bind"
         elif have_saved:
             bits = ctypes.sizeof(ctypes.c_ulong) * 8
