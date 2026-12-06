@@ -5,13 +5,12 @@ from unittest import mock
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 BS, GAMMA, VOCAB = 3, 4, 50
 
@@ -45,7 +44,6 @@ class TestGreedyDraftAccept(CustomTestCase):
                 sampling_info=SimpleNamespace(
                     facts=SamplingFacts(),
                 ),
-                route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
                 draft_input=None,
                 gamma=GAMMA,
                 verify_num_draft_tokens=GAMMA + 1,
