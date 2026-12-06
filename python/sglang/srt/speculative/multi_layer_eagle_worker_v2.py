@@ -28,7 +28,6 @@ from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
-from sglang.srt.layers.dp_attention import require_gathered_buffer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -109,6 +108,14 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _eager_draft_extend_prune_logits(cgr) -> bool:
+    """Whether an eager draft-extend fallback keeps only the selected logits
+    rows. The eager counts are already one row per request, so pruning is the
+    default even without a CUDA-graph runner; a captured runner owns the
+    decision whenever it exists (including its explicitly unpruned mode)."""
+    return cgr.prune_draft_extend_logits if cgr is not None else True
 
 
 class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
@@ -969,12 +976,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 + batch_result.accept_lens
                 - 1
             )
-            if self.cuda_graph_runner_for_draft_extend:
-                prune_logits = (
-                    self.cuda_graph_runner_for_draft_extend.prune_draft_extend_logits
-                )
-            else:
-                prune_logits = not require_gathered_buffer()
+            prune_logits = _eager_draft_extend_prune_logits(
+                self.cuda_graph_runner_for_draft_extend
+            )
             if prune_logits:
                 forward_batch.spec_info.select_index = select_index
             # Left unmarked on every platform: each de-tied runner has its own
