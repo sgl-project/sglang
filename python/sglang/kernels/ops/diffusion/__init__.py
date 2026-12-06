@@ -37,6 +37,7 @@ _CPU = frozenset({CapabilityRequirement.CPU})
 _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
 _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
 _HIP = frozenset({CapabilityRequirement.HIP})
+_CUDA_OR_HIP = frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP})
 _CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
 # Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
 _CUDA_SM9X_SM10X = frozenset(
@@ -657,6 +658,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.usp_merge_heads",
+        KernelBackend.TRITON,
+        "layout.usp_relayout_triton:usp_merge_heads_triton",
+        _HIP,
+    ),
+    (
         "diffusion.minimax_h3_vae_temporal_blend_write",
         KernelBackend.JIT,
         "layout.minimax_h3_vae_output_jit:minimax_h3_vae_temporal_blend_write",
@@ -679,6 +686,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.TRITON,
         "layout.ulysses_qkv_triton:pack_qkv_destination_major",
         _CUDA,
+    ),
+    (
+        "diffusion.pack_qkv_norm_rope_destination_major",
+        KernelBackend.TRITON,
+        "layout.ulysses_qkv_triton:pack_qkv_norm_rope_destination_major",
+        _CUDA_OR_HIP,
     ),
     (
         "diffusion.pack_qkv_destination_major",
@@ -979,6 +992,8 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
+    "pack_qkv_norm_rope_destination_major": "layout.ulysses_qkv_triton",
+    "can_use_pack_qkv_norm_rope": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
