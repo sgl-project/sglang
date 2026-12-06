@@ -1005,6 +1005,33 @@ def filter_duplicate_safetensors_files(
     return hf_weights_files
 
 
+def select_indexed_safetensors_shards(
+    weight_files: List[str], hf_folder: str, required_prefix: str, *, index_file: str
+) -> List[str]:
+    """Keep shards with the required weights, in the original load order."""
+    try:
+        with open(os.path.join(hf_folder, index_file)) as f:
+            weight_map = json.load(f)["weight_map"]
+    except FileNotFoundError:
+        return weight_files
+
+    indexed_files = set()
+    required_files = set()
+    for name, shard in weight_map.items():
+        indexed_files.add(shard)
+        if name.startswith(required_prefix):
+            required_files.add(shard)
+    indexed_paths = {os.path.join(hf_folder, shard) for shard in indexed_files}
+    required_paths = {os.path.join(hf_folder, shard) for shard in required_files}
+    if (
+        not required_paths
+        or not required_paths.issubset(weight_files)
+        or not indexed_paths.issuperset(weight_files)
+    ):
+        return weight_files
+    return [path for path in weight_files if path in required_paths]
+
+
 def maybe_add_mtp_safetensors(
     hf_weights_files: List[str], hf_folder: str, index_file: str, hf_config
 ) -> List[str]:
