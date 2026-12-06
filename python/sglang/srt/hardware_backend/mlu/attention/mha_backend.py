@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING
 import torch
 import torch_mlu_ops
 
+from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
     ForwardMetadata,
     build_forward_metadata,
 )
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
-class MLUMHABackend(AttentionBackend):
+class MLUMHABackend(MLUAttentionBackend):
     def __init__(self, model_runner: "ModelRunner") -> None:
         self.device = model_runner.device
         self.page_size = model_runner.page_size
@@ -33,10 +33,6 @@ class MLUMHABackend(AttentionBackend):
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.forward_metadata = None
-
-    def get_cuda_graph_seq_len_fill_value(self) -> int:
-        # Eager DP attention also uses this value when padding requests.
-        return 1
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
         if forward_batch.forward_mode.is_idle():
@@ -69,12 +65,14 @@ class MLUMHABackend(AttentionBackend):
                 k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
                 v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
             )
+        out = forward_batch._attn_output
         if forward_metadata.mixed_prefill_reqs == 0:
             return self._forward_decode(
-                q, layer, forward_metadata, return_lse=return_lse
+                q, layer, forward_metadata, out=out, return_lse=return_lse
             )
         if 0 < forward_metadata.mixed_prefill_reqs < forward_batch.batch_size:
-            out = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+            if out is None:
+                out = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
             split = forward_metadata.mixed_prefill_tokens
             prefill_result = self._forward_prefill(
                 q[:split],
@@ -97,7 +95,7 @@ class MLUMHABackend(AttentionBackend):
                 return out, torch.cat((prefill_result[1], decode_result[1]), dim=0)
             return out
         return self._forward_prefill(
-            q, k, v, layer, forward_metadata, return_lse=return_lse
+            q, k, v, layer, forward_metadata, out=out, return_lse=return_lse
         )
 
     def _forward_prefill(
