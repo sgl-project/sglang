@@ -19,12 +19,15 @@ Usage:
 """
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -52,6 +55,15 @@ EXCLUDED_JOBS = [
 
 # Number of recent scheduled runs to analyze
 SCHEDULED_RUN_LIMIT = 6
+# XPU runs every 3h, so 6 runs is only 18h; 16 runs keeps ~2 days of history
+SCHEDULED_RUN_LIMITS = {"pr-test-xpu.yml": 16}
+
+# Verdict memory: earlier bisect runs' results artifacts are read back, so a failure
+# that keeps failing with the same error keeps its first verdict after its last pass
+# leaves the window.
+BISECT_WORKFLOW_FILE = "ci-auto-bisect.yml"
+BISECT_ARTIFACT_FILE = "bisect_results.json"
+MEMORY_LOOKBACK_RUNS = 10
 
 # git resolves pathspecs against the cwd and the workflow runs this script from
 # scripts/ci_monitor, so every git call runs from the repo root.
@@ -160,6 +172,8 @@ class BisectionResult:
     recommended_fix: str = ""
     raw_response: str = ""
     tokens_used: int = 0
+    # Set when the verdict came from an earlier bisect run with the same error
+    reused_from: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -232,9 +246,10 @@ def fetch_scheduled_runs(
     token: str, workflow_file: str = DEFAULT_WORKFLOW_FILE
 ) -> List[dict]:
     """Fetch recent scheduled runs of workflow_file on main. ~1 API call."""
-    print(f"Fetching {SCHEDULED_RUN_LIMIT} recent scheduled {workflow_file} runs...")
+    limit = SCHEDULED_RUN_LIMITS.get(workflow_file, SCHEDULED_RUN_LIMIT)
+    print(f"Fetching {limit} recent scheduled {workflow_file} runs...")
     url = f"{GITHUB_API}/repos/{REPO}/actions/workflows/{workflow_file}/runs"
-    data = _gh_get(url, token, {"event": "schedule", "per_page": SCHEDULED_RUN_LIMIT})
+    data = _gh_get(url, token, {"event": "schedule", "per_page": limit})
     if not data:
         return []
     runs = data.get("workflow_runs", [])
@@ -1031,6 +1046,112 @@ def load_bisect_skill() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Verdict memory
+# ---------------------------------------------------------------------------
+
+_EXCEPTION_LINE_RE = re.compile(r"\b\w*(?:Error|Exception|Exit|Interrupt)\b:?.*")
+_NOISE_RES = [
+    (re.compile(r"0x[0-9a-fA-F]+"), "0x"),
+    (re.compile(r"/tmp/\S+"), "/tmp/"),
+    (re.compile(r"\d+(?:\.\d+)?"), "N"),
+]
+
+
+def error_fingerprint(error_signature: str) -> str:
+    """Stable hash of an error: its exception lines with numbers, addresses and
+    temp paths masked, so the same failure on a later run hashes the same."""
+    text = _LOG_TIMESTAMP_RE.sub("", _ANSI_ESCAPE_RE.sub("", error_signature or ""))
+    lines = [m.group(0).strip() for m in _EXCEPTION_LINE_RE.finditer(text)]
+    if not lines:
+        lines = [l.strip() for l in text.splitlines() if l.strip()][-5:]
+    core = "\n".join(lines[-3:])
+    for pattern, repl in _NOISE_RES:
+        core = pattern.sub(repl, core)
+    return hashlib.sha1(core.encode()).hexdigest()[:12] if core else ""
+
+
+def failure_key(target: "FailureTarget", error_signature: str) -> str:
+    fp = error_fingerprint(error_signature)
+    return f"{target.job_name}|{target.test_label}|{fp}" if fp else ""
+
+
+def is_reusable(record: dict) -> bool:
+    """Only a confident regression with a culprit is carried forward."""
+    return (
+        record.get("classification") == "code_regression"
+        and bool(record.get("suspected_commit"))
+        and record.get("confidence") in ("high", "medium")
+    )
+
+
+def select_memory(outputs: List[dict], workflow_file: str) -> Dict[str, dict]:
+    """Memory from the newest earlier output for the same scheduled workflow."""
+    for output in outputs:
+        if output.get("workflow_file") == workflow_file:
+            return dict(output.get("memory") or {})
+    return {}
+
+
+def load_previous_memory(token: str, workflow_file: str) -> Dict[str, dict]:
+    """Read back earlier bisect runs' artifacts (newest first). ~2 API calls per run."""
+    url = f"{GITHUB_API}/repos/{REPO}/actions/workflows/{BISECT_WORKFLOW_FILE}/runs"
+    data = _gh_get(url, token, {"status": "success", "per_page": MEMORY_LOOKBACK_RUNS})
+    outputs: List[dict] = []
+    for run in (data or {}).get("workflow_runs", []):
+        if str(run.get("id")) == os.environ.get("GITHUB_RUN_ID"):
+            continue
+        arts = _gh_get(
+            f"{GITHUB_API}/repos/{REPO}/actions/runs/{run['id']}/artifacts", token
+        )
+        for art in (arts or {}).get("artifacts", []):
+            if art.get("expired") or not art.get("name", "").startswith(
+                "ci-auto-bisect"
+            ):
+                continue
+            try:
+                resp = requests.get(
+                    art["archive_download_url"], headers=_gh_headers(token), timeout=60
+                )
+                if resp.status_code != 200:
+                    continue
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
+                    outputs.append(json.loads(z.read(BISECT_ARTIFACT_FILE)))
+            except (
+                requests.RequestException,
+                KeyError,
+                ValueError,
+                zipfile.BadZipFile,
+            ):
+                continue
+        memory = select_memory(outputs, workflow_file)
+        if memory or any(o.get("workflow_file") == workflow_file for o in outputs):
+            print(f"Loaded {len(memory)} remembered verdict(s) from run {run['id']}")
+            return memory
+    print("No earlier verdicts found for this workflow")
+    return {}
+
+
+def memory_record(result: "BisectionResult", previous: Optional[dict] = None) -> dict:
+    t = result.target
+    record = {
+        "classification": result.classification,
+        "confidence": result.confidence,
+        "suspected_commit": result.suspected_commit,
+        "suspected_pr": result.suspected_pr,
+        "evidence_summary": result.evidence_summary,
+        "recommended_fix": result.recommended_fix,
+        "last_pass_sha": t.last_pass_sha,
+        "first_failure_sha": t.first_failure_sha,
+        "first_seen": t.first_failure_date,
+    }
+    if previous:
+        # Keep the original range and date: they came from when the pass was visible
+        for k in ("last_pass_sha", "first_failure_sha", "first_seen"):
+            record[k] = previous.get(k) or record[k]
+    return record
+
+
+# ---------------------------------------------------------------------------
 # Claude API integration
 # ---------------------------------------------------------------------------
 
@@ -1347,6 +1468,8 @@ def run_bisection_analysis(
             "total_failures_analyzed": 0,
             "total_tokens_used": 0,
             "results": [],
+            "workflow_file": workflow_file,
+            "memory": {},
             "summary": {
                 "code_regressions": 0,
                 "flaky_tests": 0,
@@ -1364,6 +1487,9 @@ def run_bisection_analysis(
 
     for i, t in enumerate(targets, 1):
         print(f"  [{i}] {t.test_label} in {t.job_name} (streak: {t.current_streak})")
+
+    previous_memory = load_previous_memory(github_token, workflow_file)
+    memory: Dict[str, dict] = {}
 
     # Process each target
     results: List[BisectionResult] = []
@@ -1393,6 +1519,30 @@ def run_bisection_analysis(
             continue
 
         context = gather_bisection_context(target, github_token, logs_cache)
+        key = failure_key(target, context.error_signature)
+        remembered = previous_memory.get(key) if key else None
+        if remembered and is_reusable(remembered):
+            result = BisectionResult(
+                target=target,
+                classification=remembered["classification"],
+                confidence=remembered["confidence"],
+                suspected_commit=remembered.get("suspected_commit"),
+                suspected_pr=remembered.get("suspected_pr"),
+                evidence_summary=(
+                    f"Same error since {remembered.get('first_seen') or 'an earlier run'}"
+                    f" (range from last pass {remembered.get('last_pass_sha') or 'n/a'})."
+                    f" {remembered.get('evidence_summary', '')}"
+                ),
+                recommended_fix=remembered.get("recommended_fix", ""),
+                reused_from=remembered.get("first_seen", ""),
+            )
+            results.append(result)
+            memory[key] = memory_record(result, remembered)
+            print(
+                f"  Reused earlier verdict: {result.classification}, "
+                f"suspect {result.suspected_commit} (no Claude call)"
+            )
+            continue
 
         if dry_run:
             prompt = build_prompt(context, skill_content)
@@ -1431,6 +1581,8 @@ def run_bisection_analysis(
             tokens_used=tokens,
         )
         results.append(result)
+        if key and is_reusable(memory_record(result)):
+            memory[key] = memory_record(result)
 
         print(f"  Classification: {result.classification} ({result.confidence})")
         if result.suspected_commit:
@@ -1439,6 +1591,13 @@ def run_bisection_analysis(
 
         if i < len(targets):
             time.sleep(1)
+
+    # A job that failed before its tests ran (e.g. infra) says nothing about its
+    # earlier test failures: keep their records for the next run.
+    untested_jobs = {t.job_name for t in targets if t.test_file == "<job-level>"}
+    for key, record in previous_memory.items():
+        if key not in memory and key.split("|", 1)[0] in untested_jobs:
+            memory[key] = record
 
     # Aggregate
     summary = {
@@ -1470,10 +1629,14 @@ def run_bisection_analysis(
                 "evidence_summary": r.evidence_summary,
                 "recommended_fix": r.recommended_fix,
                 "tokens_used": r.tokens_used,
+                "reused_from": r.reused_from,
             }
             for r in results
         ],
         "summary": summary,
+        # Read back by the next run; failures that stopped failing drop out
+        "workflow_file": workflow_file,
+        "memory": memory,
     }
 
     if output_file:

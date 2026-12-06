@@ -216,5 +216,85 @@ class TestGitRange(unittest.TestCase):
             self.assertEqual(bisect._range_specs("b", "c"), ["b~1..c", "b..c"])
 
 
+LORA_ERR = (
+    "2026-12-04T11:12:01.1Z Traceback (most recent call last):\n"
+    '2026-12-04T11:12:01.2Z   File "/sglang-checkout/python/x.py", line {line}\n'
+    "2026-12-04T11:12:01.3Z AttributeError: 'types.SimpleNamespace' object has no "
+    "attribute 'is_lora_marlin' at 0x{addr}\n"
+)
+
+
+class TestVerdictMemory(unittest.TestCase):
+    def test_fingerprint_ignores_run_noise(self):
+        a = bisect.error_fingerprint(LORA_ERR.format(line=120, addr="7f3a"))
+        b = bisect.error_fingerprint(LORA_ERR.format(line=133, addr="55c1"))
+        self.assertTrue(a)
+        self.assertEqual(a, b)
+
+    def test_new_error_gets_new_key(self):
+        target = _target(test_file="test_xpu_fp8_online_moe.py")
+        same = bisect.failure_key(target, LORA_ERR.format(line=1, addr="1"))
+        other = bisect.failure_key(
+            target, "TypeError: f() got an unexpected keyword argument 'track_state'"
+        )
+        self.assertNotEqual(same, other)
+        self.assertTrue(
+            same.startswith("extra-test-1-gpu-xpu|test_xpu_fp8_online_moe.py|")
+        )
+
+    def test_memory_comes_from_same_workflow(self):
+        outputs = [
+            {"workflow_file": "pr-test.yml", "memory": {"nv": {}}},
+            {"results": []},  # artifact from before this change
+            {"workflow_file": "pr-test-xpu.yml", "memory": {"xpu": {}}},
+        ]
+        self.assertEqual(bisect.select_memory(outputs, "pr-test-xpu.yml"), {"xpu": {}})
+        self.assertEqual(bisect.select_memory(outputs, "pr-test.yml"), {"nv": {}})
+        self.assertEqual(bisect.select_memory(outputs[1:2], "pr-test.yml"), {})
+
+    def test_only_confident_culprits_are_reused(self):
+        base = {"classification": "code_regression", "suspected_commit": "cb1e1023d7"}
+        self.assertTrue(bisect.is_reusable({**base, "confidence": "high"}))
+        self.assertFalse(bisect.is_reusable({**base, "confidence": "low"}))
+        self.assertFalse(
+            bisect.is_reusable({**base, "confidence": "high", "suspected_commit": None})
+        )
+        self.assertFalse(
+            bisect.is_reusable(
+                {**base, "confidence": "high", "classification": "flaky_test"}
+            )
+        )
+
+    def test_carried_record_keeps_original_range(self):
+        target = _target(
+            last_pass_sha="", first_failure_sha="later", first_failure_date="d2"
+        )
+        result = bisect.BisectionResult(
+            target=target,
+            classification="code_regression",
+            confidence="high",
+            suspected_commit="cb1e1023d7",
+        )
+        prev = {
+            "last_pass_sha": "abc123",
+            "first_failure_sha": "def456",
+            "first_seen": "d1",
+        }
+        record = bisect.memory_record(result, prev)
+        self.assertEqual(
+            (
+                record["last_pass_sha"],
+                record["first_failure_sha"],
+                record["first_seen"],
+            ),
+            ("abc123", "def456", "d1"),
+        )
+
+    def test_xpu_looks_back_further(self):
+        self.assertGreater(
+            bisect.SCHEDULED_RUN_LIMITS["pr-test-xpu.yml"], bisect.SCHEDULED_RUN_LIMIT
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
