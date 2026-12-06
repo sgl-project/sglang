@@ -13,8 +13,14 @@ register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-la
 
 class TestViduS3QuantizedLinear(CustomTestCase):
     def test_w4a8_planar_sign_magnitude_and_zero_padding(self):
+        # Include partial edge tiles on both the small and large projection paths.
+        for m, n in ((5, 19), (129, 1025)):
+            with self.subTest(m=m, n=n):
+                self._check_w4a8(m, n)
+
+    def _check_w4a8(self, m, n):
         # K=193 exercises both nibble planes and a partial final K128 block.
-        n, k = 19, 193
+        k = 193
         gen = torch.Generator().manual_seed(42)
         w = torch.randint(-7, 8, (n, 256), generator=gen)
         nibble = w.abs() | ((w < 0).int() << 3)
@@ -23,7 +29,7 @@ class TestViduS3QuantizedLinear(CustomTestCase):
         scale = torch.randint(1, 12, (n, 16), generator=gen, dtype=torch.uint8)
         channel = torch.rand(n, generator=gen) / 128
         smooth = torch.rand(256, generator=gen) + 1
-        x = torch.randn(5, k, generator=gen).bfloat16()
+        x = torch.randn(m, k, generator=gen).bfloat16()
         values = x.float() * smooth[:k]
         row = values.abs().amax(1, keepdim=True).clamp_min(1e-8) * (1 / 127)
         qa = (values / row).round().clamp(-127, 127).int()
@@ -35,10 +41,15 @@ class TestViduS3QuantizedLinear(CustomTestCase):
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
     def test_w8a8_independent_scales_per_k_group(self):
+        for m, n in ((7, 13), (513, 129)):
+            with self.subTest(m=m, n=n):
+                self._check_w8a8(m, n)
+
+    def _check_w8a8(self, m, n):
         gen = torch.Generator().manual_seed(5)
-        w = torch.randint(-127, 128, (13, 128), dtype=torch.int8, generator=gen)
-        scales = torch.tensor([1 / 128, 1 / 16]).expand(13, -1).contiguous()
-        x = torch.randint(-127, 128, (7, 128), generator=gen).bfloat16()
+        w = torch.randint(-127, 128, (n, 128), dtype=torch.int8, generator=gen)
+        scales = torch.tensor([1 / 128, 1 / 16]).expand(n, -1).contiguous()
+        x = torch.randint(-127, 128, (m, 128), generator=gen).bfloat16()
         x[:, 0] = 127
         x[:, 64] = 127
         x[:, 64:] *= 0.25
