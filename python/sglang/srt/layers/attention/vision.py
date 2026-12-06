@@ -1345,7 +1345,7 @@ class VisionAttention(nn.Module):
 
         Platform defaults:
         - CUDA (Hopper SM90): "fa3"
-        - CUDA (Blackwell SM100/SM103): "fa4"
+        - CUDA (Blackwell SM100/SM103/SM120/SM121): "fa4"
         - CUDA (other): "triton_attn"
         - Ascend NPU: "ascend_attn"
         - Other platforms: device-specific optimized backend or "sdpa"
@@ -1366,7 +1366,8 @@ class VisionAttention(nn.Module):
             major, _ = get_device_capability()
             if major == 9:
                 backend = "fa3"
-            elif major == 10:
+            elif major in (10, 12):
+                # SM120/SM121 use SGLang's architecture-owned fa4_sm120 kernels.
                 backend = "fa4"
             else:
                 backend = "triton_attn"
