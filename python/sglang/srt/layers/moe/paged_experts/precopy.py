@@ -204,33 +204,69 @@ def _copies_ahead(store) -> bool:
     return type(store).gather is HostExpertStore.gather
 
 
+def _paged_moes_in(layers, method_cls, seen_methods: set[int]) -> list:
+    moes = []
+    for layer in layers:
+        m = getattr(layer, "mlp", None)
+        method = getattr(getattr(m, "experts", None), "quant_method", None)
+        if (
+            isinstance(method, method_cls)
+            and id(method) not in seen_methods
+            and method.device_executor is not None
+            and hasattr(getattr(m, "gate", None), "weight")
+        ):
+            seen_methods.add(id(method))
+            moes.append((m, method))
+    return moes
+
+
+def _moe_layer_stacks(model, method_cls) -> list[list]:
+    """Ordered paged MoE layers per ``nn.ModuleList`` stack, keeping separate stacks isolated
+    so nested multimodal wrappers work without hard-coding paths; falls back to
+    ``model.model.layers`` for non-``nn.Module`` stubs."""
+    stacks = []
+    seen_methods: set[int] = set()
+    modules_fn = getattr(model, "modules", None)
+    if callable(modules_fn):
+        for module in modules_fn():
+            if not isinstance(module, torch.nn.ModuleList):
+                continue
+            moes = _paged_moes_in(module, method_cls, seen_methods)
+            if moes:
+                stacks.append(moes)
+        if stacks:
+            return stacks
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if isinstance(layers, (list, tuple, torch.nn.ModuleList)):
+        moes = _paged_moes_in(layers, method_cls, seen_methods)
+        if moes:
+            return [moes]
+    return []
+
+
 def install(model) -> int:
     """Before the decode graphs are captured (the executors are final): link each paged MoE layer
     with a device executor to the next one whose routing the plan can predict; return how many
     pre-copies there are."""
     from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
 
-    layers = getattr(getattr(model, "model", None), "layers", None) or []
-    moes = []
-    for layer in layers:
-        m = getattr(layer, "mlp", None)
-        method = getattr(getattr(m, "experts", None), "quant_method", None)
-        if (
-            isinstance(method, PagedExpertsMoEMethod)
-            and method.device_executor is not None
-            and hasattr(getattr(m, "gate", None), "weight")
-        ):
-            moes.append((m, method))
-    if moes and any(m.device_executor.precopy_next is not None for _, m in moes):
+    stacks = _moe_layer_stacks(model, PagedExpertsMoEMethod)
+    total_moes = sum(len(stack) for stack in stacks)
+    if any(
+        m.device_executor.precopy_next is not None for stack in stacks for _, m in stack
+    ):
         return len(
             precopies
         )  # linked by an earlier capture (recapture keeps the links)
     del precopies[:]
-    if len(moes) < 2:
+    pairs = [
+        pair for stack in stacks if len(stack) >= 2 for pair in zip(stack, stack[1:])
+    ]
+    if not pairs:
         return 0
     stream = None
     skipped = {}
-    for (_, method), (nxt, nxt_method) in zip(moes, moes[1:]):
+    for (_, method), (nxt, nxt_method) in pairs:
         why = _routing_ok(nxt)
         if why is None and not _copies_ahead(nxt_method.device_executor.store):
             why = "a store that plans its own copies"
@@ -274,6 +310,6 @@ def install(model) -> int:
     logger.info(
         "Paged experts: pre-copy of predicted experts into %d of %d MoE layers",
         len(precopies),
-        len(moes),
+        total_moes,
     )
     return len(precopies)
