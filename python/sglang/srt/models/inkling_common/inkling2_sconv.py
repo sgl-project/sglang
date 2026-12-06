@@ -17,6 +17,7 @@ from sglang.srt.models.inkling_common.sconv import (
     ShortConvolution as InklingShortConvolution,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_hip
 
 
 class ShortConvolution(InklingShortConvolution):
@@ -37,6 +38,9 @@ class ShortConvolution(InklingShortConvolution):
             hidden_size, kernel_size, sconv_type, layer_id=layer_id, tp_rank=tp_rank
         )
         self.tp_size = get_parallel().attn_tp_size if tp_size is None else tp_size
+        # On ROCm, short_convolution's extend kernels (row and tiled) can also apply
+        # the layer's residual update (forward's residual).
+        self.extend_residual = is_hip()
         self.is_dynamic = is_dynamic
         self.n_heads = n_heads
         if is_dynamic:
@@ -80,7 +84,17 @@ class ShortConvolution(InklingShortConvolution):
         assert loaded_weight.shape == param.shape
         param.data.copy_(loaded_weight)
 
-    def forward(self, hidden_states, positions, forward_batch, *, dynamic_input=None):
+    def forward(
+        self,
+        hidden_states,
+        positions,
+        forward_batch,
+        *,
+        dynamic_input=None,
+        residual=None,
+    ):
+        """residual=(attention, partial) (extend with extend_residual only) returns
+        partial + attention + conv, or attention + conv with partial None."""
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_extend()):
             raise NotImplementedError(
@@ -104,6 +118,8 @@ class ShortConvolution(InklingShortConvolution):
             self._prepare_extend_sconv_cache(
                 forward_batch, cache, hidden_states, meta.track_conv_indices
             )
+        assert residual is None or (extend and self.extend_residual)
+        attention, partial = residual if residual is not None else (None, None)
         output = short_convolution(
             hidden_states,
             weight,
@@ -114,6 +130,8 @@ class ShortConvolution(InklingShortConvolution):
             track_mask=forward_batch.mamba_track_mask if decode else None,
             track_indices=meta.track_cache_indices if decode else None,
             window=self._intermediate_window() if verify else None,
+            attention=attention,
+            partial=partial,
         )
         if extend:
             update_sconv_cache(
