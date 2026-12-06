@@ -810,6 +810,45 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
 
         ctx = _resolve_full_loop_context(batch)
 
+        window_count = None if batch.is_warmup else server_args.minimax_h3_window_count
+        if window_count is not None:
+            backend = (server_args.component_attention_backends or {}).get(
+                "transformer", server_args.attention_backend
+            )
+            if (
+                window_count not in (2, 3, 4)
+                or ctx.plan is None
+                or ctx.plan.task != "t2va"
+                or ctx.plan.materials
+                or ctx.keyframe is not None
+                or ctx.is_ref2va
+                or not current_platform.is_npu()
+                or backend != "laser_attn"
+                or (
+                    server_args.num_gpus,
+                    server_args.tp_size,
+                    server_args.ulysses_degree,
+                    server_args.ring_degree,
+                )
+                != (16, 2, 8, 1)
+                or server_args.enable_cfg_parallel
+                or server_args.pipeline_config.uses_subblock_attention(server_args)
+                or server_args.enable_torch_compile
+                or server_args.enable_breakable_cuda_graph
+                or self._cache_dit_requested_for_batch(batch)
+                or self.stochastic_sampling
+                or getattr(self, "dwd_output", False)
+                or getattr(batch, "rollout", False)
+                or batch.sampling_params.enable_spectrum
+                or len(ctx.sigmas["video"]) != 5
+                or len(ctx.sigmas["audio"]) != 5
+                or ctx.audio_t <= 0
+            ):
+                raise ValueError(
+                    "Temporal windowing requires eager dense four-step BF16 Ascend "
+                    "T2VA with LaserAttention, TP2/Ulysses8/Ring1, and Cache-DiT disabled"
+                )
+
         if not (
             current_platform.is_cuda()
             or current_platform.is_hip()
@@ -929,6 +968,55 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 positive,
                 device=device,
             )
+            forward_dit = partial(
+                self._forward_dit,
+                packed_branches={},
+                batch=batch,
+                attn_metadata=attn_metadata,
+                build_vsa_h3_step_metadata=build_vsa_h3_step_metadata,
+                num_steps=len(sigmas_video) - 1,
+            )
+            window_predictor = None
+            if window_count is not None:
+                from sglang.multimodal_gen.runtime.layers.linear import (
+                    LinearBase,
+                    UnquantizedLinearMethod,
+                )
+
+                from ..windowing import prepare_window_predictor
+
+                if (
+                    getattr(model, "hyperflow", None) is not None
+                    or model.final_layer._pdd_heads is not None
+                    or any(
+                        not isinstance(layer.quant_method, UnquantizedLinearMethod)
+                        or layer.params_dtype not in (torch.bfloat16, torch.float32)
+                        for layer in model.modules()
+                        if isinstance(layer, LinearBase)
+                    )
+                ):
+                    raise ValueError(
+                        "Temporal windowing requires native BF16/FP32 linears"
+                    )
+
+                def prepare_branch(branch):
+                    _precompute_refined_prompt_embeds(
+                        model, branch, device=device, shared_conditioning=emb
+                    )
+                    _precompute_rope_cache(model, branch, device=device)
+
+                window_predictor = prepare_window_predictor(
+                    packed=packed,
+                    tags=tags,
+                    text_embeddings=emb["hidden_states"],
+                    latent_shape=(ctx.latent_t, ctx.latent_h, ctx.latent_w),
+                    audio_t=ctx.audio_t,
+                    count=window_count,
+                    sigmas=ctx.sigmas,
+                    device=device,
+                    prepare_branch=prepare_branch,
+                    forward=forward_dit,
+                )
             initial_video, initial_audio = _expand_initial_rows(ctx, positive)
             if model.final_layer._pdd_heads is not None:
                 initial_video, initial_audio = _scale_pdd_initial_noise(
@@ -997,14 +1085,8 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
 
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     model=model,
-                    model_forward=partial(
-                        self._forward_dit,
-                        packed_branches={},
-                        batch=batch,
-                        attn_metadata=attn_metadata,
-                        build_vsa_h3_step_metadata=build_vsa_h3_step_metadata,
-                        num_steps=len(sigmas_video) - 1,
-                    ),
+                    model_forward=forward_dit,
+                    window_predictor=window_predictor,
                     positive=positive,
                     initial_video_rows=initial_video,
                     initial_audio_rows=initial_audio,
