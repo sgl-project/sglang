@@ -457,6 +457,208 @@ class TestV41KVPoolLayouts(CustomTestCase):
             self.assertIs(actual, expected)
         self.assertEqual(len(swa.host_pool.device_buffers), 5)
 
+    def test_host_swa_keeps_early_layers_under_decoder_replay(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+        override = get_context().override_server_args(
+            page_size=PAGE_SIZE,
+            enable_decoder_swa_bounded_replay=True,
+            enable_hierarchical_cache=True,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        # Layer 3 is the last kv-source layer: layers 3 and 4 form the decoder tail.
+        pool = self.make_pool([0, 2, 2, 1, 1], [1, 3], KVLayout.V41)
+        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        self.assertEqual(pool.host_swa_layer_ids(), [0, 1, 2])
+        self.assertEqual(draft.host_swa_layer_ids(), [0, 1])
+        params = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                swa_attn_allocator=SimpleNamespace(
+                    alloc=lambda n: None, free=lambda indices: None
+                )
+            ),
+            mtp_draft_device_pools=(draft,),
+            sidecar_draft_device_pools=(),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        memory = SimpleNamespace(
+            hicache_mem_layout="layer_first",
+            hicache_write_policy="write_through",
+            hicache_io_backend="kernel",
+            hicache_host_memory_mode="cache",
+        )
+
+        def build():
+            with (
+                patch.object(assembler, "get_memory", return_value=memory),
+                patch.object(
+                    assembler, "_deepseek_v4_num_host_pages", return_value=(3, 10, 0)
+                ),
+                patch.object(assembler, "_get_allocator_type", return_value="default"),
+                patch.object(
+                    assembler,
+                    "DeepSeekV4PagedHostPool",
+                    partial(DeepSeekV4PagedHostPool, pin_memory=False),
+                ),
+                patch.object(assembler, "HybridCacheController"),
+                patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
+            ):
+                group, _ = assembler.build_deepseek_v4_hicache_stack(
+                    params=params,
+                    kvcache=pool,
+                    load_cache_event=None,
+                    storage_backend=None,
+                )
+            return group, reserve.call_args.kwargs
+
+        group, _ = build()
+        swa = group.entry_map[PoolName.SWA]
+        # Target transfer layers 0-4, then the two draft layers at 5 and 6.
+        self.assertEqual(
+            [swa.layer_mapper(layer) for layer in range(7)], [0, 1, 2, None, None, 3, 4]
+        )
+        self.assertEqual(
+            swa.host_pool.device_buffers,
+            [*pool.swa_kv_pool.kv_buffer[:3], *draft.swa_kv_pool.kv_buffer],
+        )
+        # The 7-layer page's bytes hold 10 * 7 // 5 of the 5-layer pages.
+        self.assertEqual(swa.host_pool.num_host_pages, 14)
+        self.assertEqual(
+            group.entry_map[PoolName.KV].host_pool.storage_format_tag, "early-swa"
+        )
+
+        # A V4 sidecar draft keeps its own SWA pool on the same page count.
+        sidecar = self.make_pool([0, 0], [], KVLayout.V4)
+        params.mtp_draft_device_pools = ()
+        params.sidecar_draft_device_pools = (sidecar,)
+        group, reserved = build()
+        target_bytes = pool.swa_kv_pool.paged_buffer_info().page_bytes
+        sidecar_page_bytes = sidecar.swa_kv_pool.paged_buffer_info().page_bytes
+        sidecar_bytes = 2 * sidecar_page_bytes
+        self.assertNotEqual(sidecar_bytes, 2 * target_bytes)
+        budget = 10 * (5 * target_bytes + sidecar_bytes)
+        pages = group.entry_map[PoolName.SWA].host_pool.num_host_pages
+        self.assertEqual(pages, budget // (3 * target_bytes + sidecar_bytes))
+        self.assertEqual(
+            reserved["sidecar_draft_swa_layer_bytes"], [pages * sidecar_page_bytes] * 2
+        )
+
+    def test_host_keeps_late_swa_rows_where_nothing_rebuilds_them(self):
+        from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
+
+        replay = dict(
+            enable_decoder_swa_bounded_replay=True, enable_hierarchical_cache=True
+        )
+        for fields, drops in (
+            ({}, True),
+            ({"enable_hierarchical_cache": False}, False),
+            ({"enable_encoder_swa_bounded_replay": True}, False),
+            ({"disaggregation_mode": "decode"}, False),
+        ):
+            with (
+                self.subTest(**fields),
+                get_context().override_server_args(
+                    page_size=PAGE_SIZE, **{**replay, **fields}
+                ),
+            ):
+                self.assertEqual(hicache_drops_late_swa_rows(), drops)
+
+    def test_running_checkpoint_keeps_the_live_window(self):
+        """Fresh prompt pages publish so later decode retirement does not drop
+        them; hold back the live window only when an existing device page would
+        replace it (a host restore lacks the decoder tail's rows)."""
+        from sglang.srt.mem_cache.common import checkpoint_kv_cache
+
+        tree_cache = MagicMock()
+        for held_back, extend_end, protected, existing, up_to in (
+            (128, 256, 0, 0, 256),  # cold 256-token prompt publishes its page
+            (128, 512, 256, 256, 512),  # fresh second page publishes
+            (128, 384, 0, 256, 384),  # existing page ends before live window
+            (128, 256, 0, 256, 128),  # existing page overlaps live window
+            (128, 300, 0, 256, 172),  # existing page reaches into live window
+            (128, 300, 256, 256, 256),  # holdback never drops below protected
+            (128, 512, 256, 512, 384),  # existing second page overlaps window
+            (0, 256, 0, 256, 256),  # no holdback configured
+        ):
+            tree_cache.checkpoint_holdback_tokens = held_back
+            tree_cache.existing_device_prefix_len.return_value = existing
+            req = SimpleNamespace(
+                rid="r",
+                finished=lambda: False,
+                skip_radix_cache_insert=False,
+                extend_end=extend_end,
+                prefix_len=0,
+                kv=SimpleNamespace(cache_protected_len=protected),
+            )
+            tree_cache.checkpoint.reset_mock()
+            with self.subTest(
+                held_back=held_back,
+                extend_end=extend_end,
+                protected=protected,
+                existing=existing,
+            ):
+                checkpoint_kv_cache(req, tree_cache)
+            tree_cache.checkpoint.assert_called_once_with(req, up_to=up_to)
+            self.assertEqual(req.prefix_len, extend_end)
+
+    def test_existing_device_prefix_len_probes_full_device_tree(self):
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.disable = False
+        cache.tree_core = MagicMock(is_eagle=False)
+        cache.tree_core.match_full_device_prefix.return_value = (256, 1, 256)
+        req = SimpleNamespace(
+            full_untruncated_fill_ids=list(range(300)),
+            extra_key=None,
+            cache_salt=None,
+            _user_cache_salt=None,
+            media_prefix_identity=None,
+            cache_key_token_ids=lambda ids: ids,
+        )
+        self.assertEqual(cache.existing_device_prefix_len(req, 256), 256)
+        (key,) = cache.tree_core.match_full_device_prefix.call_args.args
+        self.assertEqual(len(key), 256)
+        self.assertEqual(cache.existing_device_prefix_len(req, 0), 0)
+        cache.disable = True
+        self.assertEqual(cache.existing_device_prefix_len(req, 256), 0)
+
+    def test_host_tier_without_late_rows_sets_the_checkpoint_holdback(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+
+        for hicache, held_back in ((True, 128), (False, 0)):
+            cache = SimpleNamespace(
+                components={},
+                checkpoint_holdback_tokens=0,
+                window_reprefill_tail_tokens=lambda: 128,
+            )
+            stack = (MagicMock(entry_map={}), MagicMock())
+            with (
+                self.subTest(hicache=hicache),
+                get_context().override_server_args(
+                    page_size=PAGE_SIZE,
+                    enable_decoder_swa_bounded_replay=True,
+                    enable_hierarchical_cache=hicache,
+                ),
+                patch.object(
+                    assembler, "build_deepseek_v4_hicache_stack", return_value=stack
+                ),
+            ):
+                assembler._DeepSeekV4Strategy().build(
+                    cache=cache,
+                    kvcache=MagicMock(extra_host_regions=lambda: []),
+                    params=SimpleNamespace(),
+                    server_args=None,
+                    load_cache_event=None,
+                )
+                self.assertEqual(cache.checkpoint_holdback_tokens, held_back)
+
     def test_sidecar_draft_is_not_packed_into_target_swa(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
