@@ -70,7 +70,7 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -885,6 +885,12 @@ class Req(ReqDllmMixin):
         # Report only the prompt prefix so thinking + answer fall into the
         # overallocated range and are reclaimed by release_kv_cache. #22373.
         if get_serving().strip_thinking_cache and self.reasoning_tokens > 0:
+            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+        # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
+        # KV decode computed for output tokens (e.g. written by a verify step with
+        # its own quantization scales) is freed as overallocated, so a later turn
+        # gets prefill's KV for those tokens, as without the decode radix cache.
+        if get_disagg().disaggregation_decode_radix_cache_prompt_only:
             return min(self.kv.kv_committed_len, len(self.origin_input_ids))
         if self.finished_len is None:
             return self.kv.kv_committed_len
