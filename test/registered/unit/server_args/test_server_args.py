@@ -147,7 +147,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 register_cpu_ci(est_time=11, suite="extra-test-cpu-intel")
 
 # Mock get_device() so all tests run on CPU-only CI runners
@@ -375,10 +375,22 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 self.resolve(platform="hopper", env_out=env, **options)
                 self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
 
-    def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
-        """Omitted flags must reach later validators for both ModelOpt formats."""
+    @staticmethod
+    def _write_nvfp4_checkpoint(target, standalone_quant_config=False):
         from sglang.srt.configs.muse_spark import MuseSparkConfig
 
+        quant = {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}
+        config = MuseSparkConfig(architectures=["MuseSparkForConditionalGeneration"])
+        if not standalone_quant_config:
+            config.quantization_config = quant
+        config.save_pretrained(target)
+        if standalone_quant_config:
+            (target / "hf_quant_config.json").write_text(
+                json.dumps({"quantization": quant})
+            )
+
+    def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
+        """Omitted flags must reach later validators for both ModelOpt formats."""
         for platform in ("blackwell", "hopper"):
             for standalone_quant_config in (False, True):
                 with (
@@ -387,21 +399,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     patch.dict(os.environ),
                 ):
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
-                    quant = {
-                        "quant_method": "modelopt",
-                        "quant_algo": "NVFP4",
-                        "group_size": 16,
-                    }
-                    config = MuseSparkConfig(
-                        architectures=["MuseSparkForConditionalGeneration"]
-                    )
-                    if not standalone_quant_config:
-                        config.quantization_config = quant
-                    config.save_pretrained(target)
-                    if standalone_quant_config:
-                        (target / "hf_quant_config.json").write_text(
-                            json.dumps({"quantization": quant})
-                        )
+                    self._write_nvfp4_checkpoint(target, standalone_quant_config)
                     draft.mkdir()
                     (draft / "config.json").write_text(
                         json.dumps(
@@ -473,6 +471,39 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                         self.assertTrue(
                             envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get()
                         )
+
+    def test_expert_lora_takes_precedence_over_the_nvfp4_runner_default(self):
+        """Expert LoRA must claim auto before Muse Spark selects FlashInfer."""
+        with (
+            tempfile.TemporaryDirectory() as model,
+            patch.dict(os.environ),
+            override_platform(
+                is_cuda=True,
+                is_hip=False,
+                is_sm100=True,
+                is_sm90=False,
+                is_blackwell=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=183000,
+            ),
+        ):
+            self._write_nvfp4_checkpoint(Path(model))
+            args = ServerArgs(
+                model_path=model,
+                device="cuda",
+                tp_size=4,
+                ep_size=4,
+                enable_lora=True,
+                lora_backend="triton_v2",
+                max_lora_rank=16,
+                lora_target_modules=["gate_up_proj", "down_proj"],
+            )
+            args.resolve_once()
+            self.assertEqual(
+                resolution_result(args, "moe_runner_backend"), "lora_marlin"
+            )
 
     def test_megamoe_cli_distinguishes_auto_from_explicit_disable(self):
         parser = argparse.ArgumentParser()
@@ -1750,6 +1781,16 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_nvfp4_prefill_kv_dequant_dtype(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_prefill_kv_dequant_dtype_rejects_deterministic_inference(self):
+        """NVFP4 decode is trtllm_mha only; this resolver runs after the
+        deterministic backend check, so it must not switch decode silently."""
+        args = self._make_unrouted_nvfp4_args(
+            enable_deterministic_inference=True, attention_backend="flashinfer"
+        )
+        with self.assertRaisesRegex(ValueError, "deterministic inference"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_rejects_non_nvfp4_storage(self):
         args = ServerArgs(
             model_path="dummy",
@@ -2085,6 +2126,28 @@ class TestLoadBalanceMethod(unittest.TestCase):
             "with --disaggregation-transfer-backend fake",
             str(context.exception),
         )
+
+    def test_pd_decode_radix_cache_prompt_only_needs_the_decode_radix_cache(self):
+        for mode, radix in (("decode", False), ("prefill", False), ("null", False)):
+            server_args = ServerArgs(
+                model_path="dummy",
+                disaggregation_mode=mode,
+                disaggregation_decode_enable_radix_cache=radix,
+                disaggregation_decode_radix_cache_prompt_only=True,
+                disaggregation_transfer_backend="nixl",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "--disaggregation-decode-radix-cache-prompt-only requires"
+            ):
+                handle_pd_disaggregation(server_args)
+
+        server_args = self._load_balance_args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+            disaggregation_transfer_backend="nixl",
+        )
+        self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
 
     def test_pd_decode_radix_cache_allows_mooncake_tcp(self):
         server_args = self._load_balance_args(
@@ -5399,27 +5462,32 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
     def test_hicache_storage_allowlist(self):
         self.assertTrue(kv_shard_storage_backend_supported("file"))
+        self.assertTrue(kv_shard_storage_backend_supported("mooncake"))
         with (
             patch(
                 "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
-                {"file"},
+                {"file", "mooncake"},
             ),
             envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
         ):
             register_kv_shard_storage_backend("dynamic")
-            for backend in (None, "file", "dynamic"):
+            for backend, key_scheme in (
+                (None, "rank-suffix"),
+                ("file", "unified"),
+                ("mooncake", "unified"),
+                ("dynamic", "rank-suffix"),
+            ):
                 with self.subTest(backend=backend):
                     args = self._rounding_args(
                         raw_mem_fraction=0.8, resolved_mem_fraction=0.8
                     )
                     args.enable_hierarchical_cache = True
                     args.hicache_storage_backend = backend
-                    if backend == "file":
-                        args.hicache_host_memory_mode = "cache"
-                        args.hicache_storage_key_scheme = "unified"
+                    args.hicache_host_memory_mode = "cache"
+                    args.hicache_storage_key_scheme = key_scheme
                     handle_kv_cache_sharding(args, 80 * 1024)
 
-        for backend in ("dynamic", "fast_file", "mooncake"):
+        for backend in ("dynamic", "fast_file"):
             with self.subTest(backend=backend):
                 args = self._args(
                     enable_hierarchical_cache=True, hicache_storage_backend=backend
@@ -5427,28 +5495,38 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, backend):
                     handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_requires_unified_keys(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="rank-suffix",
-        )
-        with self.assertRaisesRegex(ValueError, "requires .*key-scheme unified"):
-            handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_requires_unified_keys_and_cache_mode(self):
+        for backend in ("file", "mooncake"):
+            for host_mode, key_scheme, error in (
+                ("cache", "rank-suffix", "requires .*key-scheme unified"),
+                ("buffer_only", "unified", "requires .*host-memory-mode cache"),
+            ):
+                with self.subTest(
+                    backend=backend, host_mode=host_mode, key_scheme=key_scheme
+                ):
+                    args = self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_host_memory_mode=host_mode,
+                        hicache_storage_backend=backend,
+                        hicache_storage_key_scheme=key_scheme,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_rejects_dsa(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="unified",
-        )
-        args._model_config.hf_config = SimpleNamespace(
-            architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
-        )
-        with self.assertRaisesRegex(ValueError, "for DSA models"):
-            handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_rejects_dsa(self):
+        for backend in ("file", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    enable_hierarchical_cache=True,
+                    hicache_host_memory_mode="cache",
+                    hicache_storage_backend=backend,
+                    hicache_storage_key_scheme="unified",
+                )
+                args._model_config.hf_config = SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+                with self.assertRaisesRegex(ValueError, "for DSA models"):
+                    handle_kv_cache_sharding(args)
 
     def test_incompatible_cache_tree_modes_are_rejected(self):
         cases = (

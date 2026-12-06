@@ -48,10 +48,18 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cpp_utils.native_hash import (
+    get_native_hash,
+    get_native_media_hash,
+)
 from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
+)
+from sglang.srt.multimodal.cache.prefix_identity import (
+    EMPTY_MEDIA_PREFIX,
+    MediaPrefixIdentity,
 )
 from sglang.srt.utils.common import ceil_align
 
@@ -69,6 +77,7 @@ class RadixKey:
         "request_cache_salt",
         "is_bigram",
         "limit",
+        "media_identity",
     )
 
     def __init__(
@@ -79,6 +88,7 @@ class RadixKey:
         limit: Optional[int] = None,
         cache_salt: Optional[str] = None,
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        media_identity: Optional[MediaPrefixIdentity] = None,
     ):
         # token ids sequence (raw ints in both modes)
         self.token_ids = token_ids
@@ -97,6 +107,7 @@ class RadixKey:
         # Optional cap on raw tokens: behave as if token_ids were sliced to
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
+        self.media_identity = media_identity or EMPTY_MEDIA_PREFIX
 
     @classmethod
     def from_req(
@@ -117,6 +128,7 @@ class RadixKey:
             limit,
             req.cache_salt,
             req._user_cache_salt,
+            req.media_prefix_identity,
         )
 
     def _raw_len(self) -> int:
@@ -161,6 +173,7 @@ class RadixKey:
         start, stop, step = idx.indices(len(self))
         if step != 1:
             raise ValueError("RadixKey slice step must be 1")
+        stop = max(start, stop)
 
         if self.is_bigram:
             # bigrams [start, stop) span raw tokens [start, stop + 1);
@@ -171,12 +184,16 @@ class RadixKey:
                 self.extra_key,
                 is_bigram=True,
                 cache_salt=self.cache_salt,
+                media_identity=self.media_identity.slice(
+                    start, stop + 1 if stop > start else start
+                ),
                 request_cache_salt=self.request_cache_salt,
             )
         return RadixKey(
             self.token_ids[start:stop],
             self.extra_key,
             cache_salt=self.cache_salt,
+            media_identity=self.media_identity.slice(start, stop),
             request_cache_salt=self.request_cache_salt,
         )
 
@@ -229,6 +246,8 @@ class RadixKey:
         t0, t1 = self.token_ids, other.token_ids
         assert type(t0) is type(t1), (type(t0), type(t1))
         n = min(self._raw_len(), other._raw_len() - offset)
+        if self.media_identity.boundaries or other.media_identity.boundaries:
+            n = self.media_identity.common_prefix(other.media_identity, offset, n)
 
         # Exponential search for the first diverging token: gallop in doubling
         # windows (one C-level slice compare each), then binary-search the window
@@ -282,9 +301,30 @@ class RadixKey:
             plain = (
                 t[offset] if page_size == 1 else tuple(t[offset : offset + page_size])
             )
+        if self.media_identity.boundaries:
+            # retain full identity even when the page starts inside a media span
+            identity = self.media_identity.slice(
+                offset, offset + page_size + int(self.is_bigram)
+            ).boundaries
+            if identity:
+                plain = (plain, identity)
         if self.cache_salt is not None:
             return ((self.extra_key, self.cache_salt), plain)
         return plain if self.extra_key is None else (self.extra_key, plain)
+
+
+@get_native_hash.register(RadixKey)
+def _hash_radix_key(key, prior_digest, page_size=None):
+    if not key.media_identity.boundaries:
+        return get_native_hash.dispatch(object)(key, prior_digest, page_size)
+    return get_native_media_hash(
+        key.raw_token_ids(),
+        len(key),
+        key.is_bigram,
+        key.media_identity.slice(0, key._raw_len()).boundaries,
+        prior_digest,
+        page_size,
+    )
 
 
 class TreeNode:
@@ -319,6 +359,8 @@ class TreeNode:
 
 
 class RadixCache(BasePrefixCache):
+    supports_media_prefix = True
+
     def __init__(self, params: CacheInitParams):
         self.disable = params.disable
         self.req_to_token_pool = params.req_to_token_pool

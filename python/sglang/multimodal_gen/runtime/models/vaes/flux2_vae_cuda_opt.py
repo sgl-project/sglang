@@ -6,7 +6,7 @@ Covers the FLUX.2 VAE (``AutoencoderKLFlux2``) and the generic
 decoder module family (``ResnetBlock2D`` GroupNorm+SiLU chains,
 ``Upsample2D``, single-head mid-block ``Attention``).
 
-All rewrites are mathematically exact re-associations of the original
+The shared fast paths are mathematically exact re-associations of the original
 operators. Wrappers are installed once at VAE load and dispatch on a
 decode-scoped :class:`VaeFastPathGate`: ``quality="lossless"`` and
 ``quality="high"`` run the fast paths, while the ``"exact"`` default runs
@@ -18,6 +18,9 @@ the original module path bit-for-bit.
 - fused upsample: nearest-2x + Conv2d(3x3, p1) == ConvTranspose2d(k4, s2, p1).
 - attention V/proj fold: softmax rows sum to 1, so
   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
+
+The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
+high mode. BF16 probabilities round differently from SDPA.
 
 Install is all-or-nothing and fail-closed.
 """
@@ -324,10 +327,33 @@ def _attn_fast_forward(
         self._sgl_folded_v = folded
     value = F.linear(hs, folded[0], folded[1])
 
-    out = F.scaled_dot_product_attention(
-        query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
-    )
-    out = out.squeeze(1).to(query.dtype)
+    out = None
+    if (
+        self._sgl_wide_attention
+        and self._sgl_gate.high
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and query.shape == (1, 65536, 512)
+        and query.is_cuda
+        and all(
+            t.shape == query.shape
+            and t.device == query.device
+            and t.dtype == torch.bfloat16
+            and t.is_contiguous()
+            for t in (query, key, value)
+        )
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from sglang.kernels.ops.diffusion.attention.flux2_vae import (
+            try_flux2_vae_attention,
+        )
+
+        out = try_flux2_vae_attention(query, key, value)
+    if out is None:
+        out = F.scaled_dot_product_attention(
+            query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
+        ).squeeze(1)
+    out = out.to(query.dtype)
     out = self.to_out[1](out)  # dropout (identity in eval)
 
     # The permuted view has channels_last strides, matching the residual.
@@ -388,7 +414,7 @@ def _decoder_layout_forward(self, *args, **kwargs):
 
 
 def _install_decoder_fast_paths(
-    vae: nn.Module, label: str, *, vectorize_conv_bias: bool = False
+    vae: nn.Module, label: str, *, sm103_decoder: bool = False
 ) -> nn.Module:
     """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
@@ -439,10 +465,11 @@ def _install_decoder_fast_paths(
     n_up = _install_fused_upsample(decoder, Upsample2D, gate)
     for m in attn_modules:
         m._sgl_gate = gate
+        m._sgl_wide_attention = sm103_decoder
         m._sgl_folded_v = None
         m.forward = MethodType(_attn_fast_forward, m)
     n_norm = _install_norm_silu(
-        decoder, ResnetBlock2D, gate, vectorize_conv_bias=vectorize_conv_bias
+        decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
     )
     register_vae_fast_path_gate(vae, gate)
     logger.info(
@@ -475,7 +502,7 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
             register_vae_fast_path_gate(vae.encoder, gate)
             vae.supports_fast_encode = True
     return _install_decoder_fast_paths(
-        vae, "FLUX.2 VAE", vectorize_conv_bias=current_arch().is_sm(10, 3)
+        vae, "FLUX.2 VAE", sm103_decoder=current_arch().is_sm(10, 3)
     )
 
 
