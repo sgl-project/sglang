@@ -235,6 +235,194 @@ def test_fp32_pow2_public_fallback(dtype, group_size):
     assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
 
 
+def _check_fp32_pow2_col_major_tma(x: torch.Tensor, group_size: int):
+    q_ref, s_ref = ref_fp8_fp32_pow2(x, group_size)
+    q, s = sglang_per_token_group_quant_fp8(
+        x,
+        group_size,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+        scale_packed=False,
+    )
+    aligned_m = (x.shape[0] + 3) // 4 * 4
+    assert q.shape == x.shape and q.dtype == fp8_dtype
+    assert s.shape == (x.shape[0], x.shape[1] // group_size)
+    assert s.dtype == torch.float32
+    if x.shape[0] > 0:
+        assert s.stride() == (1, aligned_m)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s.contiguous().view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.parametrize("shape", [(0, 256), (1, 128), (5, 256), (33, 1536)])
+def test_fp32_pow2_col_major_tma(shape, group_size):
+    torch.manual_seed(42 + group_size + shape[0])
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    _check_fp32_pow2_col_major_tma(x, group_size)
+
+
+@pytest.mark.parametrize(
+    "dtype,shape,group_size,offset",
+    [
+        (torch.bfloat16, (5, 256), 128, 8),  # 16B-aligned BF16 view -> v2 fallback
+        (torch.float16, (5, 256), 32, 0),  # FP16 multi-group -> v2 fallback
+        (torch.float16, (5, 128), 128, 0),  # FP16 G==1 (contiguous col-major view)
+    ],
+)
+def test_fp32_pow2_col_major_tma_v2_fallbacks(dtype, shape, group_size, offset):
+    torch.manual_seed(17 + group_size + offset)
+    storage = torch.randn(shape[0] * shape[1] + offset, device="cuda", dtype=dtype)
+    x = storage[offset:].view(shape)
+    if dtype == torch.float16:
+        x[0] = 0.0
+        x[1] = torch.finfo(torch.float16).tiny
+        x[2] = torch.finfo(torch.float16).max
+    _check_fp32_pow2_col_major_tma(x, group_size)
+
+
+@pytest.mark.parametrize(
+    "dtype,offset",
+    [(torch.bfloat16, 0), (torch.bfloat16, 8), (torch.float16, 0)],
+)
+def test_fp32_pow2_col_major_tma_strided_output_q(dtype, offset):
+    torch.manual_seed(23 + offset)
+    storage = torch.randn(5 * 256 + offset, device="cuda", dtype=dtype)
+    x = storage[offset:].view(5, 256)
+    q_buf = torch.full((5, 320), 0x5A, device="cuda", dtype=torch.uint8)
+    q = q_buf[:, :256].view(fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=x.shape,
+        device=x.device,
+        group_size=128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+        scale_packed=False,
+    )
+    q_out, s_out = sglang_per_token_group_quant_fp8(
+        x,
+        128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+        scale_packed=False,
+        output_q=q,
+        output_s=s,
+    )
+    q_ref, s_ref = ref_fp8_fp32_pow2(x, 128)
+    assert q_out is q and s_out is s and s.stride() == (1, 8)
+    assert torch.equal(q.contiguous().view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(
+        q_buf[:, 256:], torch.full((5, 64), 0x5A, device="cuda", dtype=torch.uint8)
+    )
+    assert torch.equal(s.contiguous().view(torch.int32), s_ref.view(torch.int32))
+
+
+def test_fp32_pow2_col_major_tma_rejects_unsupported():
+    x_silu = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError):
+        sglang_per_token_group_quant_fp8(
+            x_silu,
+            128,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+            scale_packed=False,
+            fuse_silu_and_mul=True,
+        )
+
+    x_masked = torch.randn(2, 4, 256, device="cuda", dtype=torch.bfloat16)
+    masked_m = torch.tensor([2, 3], device="cuda", dtype=torch.int32)
+    with pytest.raises(NotImplementedError):
+        sglang_per_token_group_quant_fp8(
+            x_masked,
+            128,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+            scale_packed=False,
+            masked_m=masked_m,
+        )
+
+    for offset in (0, 8):
+        storage = torch.randn(4 * 256 + offset, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(RuntimeError, match="Unsupported group_size 256"):
+            sglang_per_token_group_quant_fp8(
+                storage[offset:].view(4, 256),
+                256,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=True,
+                scale_packed=False,
+            )
+
+
+def test_fp32_pow2_col_major_tma_graph_replay():
+    x = torch.zeros(33, 256, device="cuda", dtype=torch.bfloat16)
+    q = torch.empty_like(x, dtype=fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=x.shape,
+        device=x.device,
+        group_size=128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+        scale_packed=False,
+    )
+
+    def run():
+        sglang_per_token_group_quant_fp8(
+            x,
+            128,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+            scale_packed=False,
+            output_q=q,
+            output_s=s,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for value in (0.0, 1.0, -1.0):
+        x.normal_()
+        x[0, :128] = value
+        graph.replay()
+        q_ref, s_ref = ref_fp8_fp32_pow2(x, 128)
+        assert s.stride() == (1, 36)
+        assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s.contiguous().view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("offset", [0, 8])
+def test_fp32_pow2_col_major_tma_compile(offset):
+    def quantize(x):
+        return sglang_per_token_group_quant_fp8(
+            x,
+            128,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+            scale_packed=False,
+        )
+
+    storage = torch.randn(33 * 256 + offset, device="cuda", dtype=torch.bfloat16)
+    x = storage[offset:].view(33, 256)
+    compiled = torch.compile(quantize, backend="inductor", fullgraph=True, dynamic=True)
+    for value in (0.0, 1.0):
+        x.normal_()
+        x[0, :128] = value
+        q, s = compiled(x)
+        q_ref, s_ref = ref_fp8_fp32_pow2(x, 128)
+        assert s.dtype == torch.float32 and s.stride() == (1, 36)
+        assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s.contiguous().view(torch.int32), s_ref.view(torch.int32))
+
+
 def _decode_packed_exp(s_int32: torch.Tensor, ng: int) -> torch.Tensor:
     """Decode an int32 packed-UE8M0 scale (logical [..., ceil(ng/4)]) to the
     [..., ng] exponent grid, independent of the physical (row/col-major) layout:
