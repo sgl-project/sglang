@@ -22,7 +22,11 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -39,7 +43,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaPrefixIdentity,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import fork_ranks
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
@@ -192,6 +196,200 @@ def _hit_drain_fixture():
     )
     cache.ongoing_prefetch = {}
     return cache
+
+
+class TestSharedStorageRead(CustomTestCase):
+    def setUp(self):
+        self.cache, self.owner = _timeout_fixture(mode="cache")
+        cache = self.cache
+        cache.pp_size = 1
+        cache.tree_components = (ComponentType.FULL,)
+        cache._shared_storage_reads = {}
+        cache._retry_storage_reads = {}
+        cache.tree_core.insert_host = Mock(
+            return_value=SimpleNamespace(
+                host_insert_dropped=False, prefix_len=0, cache_actions=[]
+            )
+        )
+        cache.tree_core.commit_hicache_transfers = Mock()
+        cc = cache.cache_controller
+        for name in (
+            "prefetch_hit_queue",
+            "prefetch_buffer",
+            "ack_prefetch_queue",
+            "ack_backup_queue",
+            "host_mem_release_queue",
+        ):
+            setattr(cc, name, Queue())
+        cc.allocate_storage_hit = Mock(
+            side_effect=lambda op, length, **kwargs: (torch.arange(length), length)
+        )
+        cc.append_host_mem_release = Mock()
+        self.hit(self.owner)
+
+    def hit(self, op):
+        # Supply the same confirmed hash even for distinct request namespaces.
+        op.storage_hit_count = 8
+        op.hash_value = ["a", "b", "c", "d"]
+        self.cache.cache_controller.prefetch_hit_queue.put(op)
+
+    def add(self, rid, **kwargs):
+        handle = CacheRequestHandle(rid, 0)
+        self.cache.prefetch_from_storage(handle, 0, list(range(8)), **kwargs)
+        op = self.cache.ongoing_prefetch[handle].operation
+        self.hit(op)
+        return op
+
+    def drain(self):
+        cc = self.cache.cache_controller
+        self.cache._drain_storage_control_queues_impl(
+            cc.prefetch_hit_queue.qsize(), 0, 0, 0, {}, log_metrics=True
+        )
+        return list(cc.prefetch_buffer.queue)
+
+    def test_waiter_deadline_before_owner_ack(self):
+        self._check_waiter_deadline_accounting(poll_first=True)
+
+    def test_owner_ack_before_waiter_deadline_poll(self):
+        self._check_waiter_deadline_accounting(poll_first=False)
+
+    def _check_waiter_deadline_accounting(self, *, poll_first):
+        """A successful owner ACK must retain a waiter's prior deadline verdict,
+        even when admission has not polled it yet; live waiters remain cache hits.
+        """
+        cache = self.cache
+        cache.enable_storage_metrics = True
+        cache.storage_metrics_collector = Mock()
+        expired = self.add("expired")
+        waiting = self.add("waiting")
+        self.assertEqual(self.drain(), [self.owner])
+        with patch("time.perf_counter", return_value=100.0):
+            self.assertFalse(cache.check_prefetch_progress(expired.handle))
+        with patch("time.perf_counter", return_value=200.0):
+            self.assertFalse(cache.check_prefetch_progress(waiting.handle))
+            cache._vote_prefetch_deadlines()
+        self.assertTrue(expired.deadline_expired)
+        self.assertFalse(waiting.deadline_expired)
+        self.assertFalse(self.owner.deadline_expired)
+        if poll_first:
+            self.assertTrue(cache.check_prefetch_progress(expired.handle))
+            self.assertEqual(set(cache.ongoing_prefetch), {_REQ, waiting.handle})
+
+        cache.cache_controller.ack_prefetch_queue.put(
+            SimpleNamespace(
+                operation=self.owner,
+                completed_tokens=8,
+                pool_hits=None,
+                completed_req=True,
+            )
+        )
+        cache._drain_storage_control_queues_impl(0, 1, 0, 0, {}, log_metrics=True)
+        self.assertTrue(cache.check_prefetch_progress(expired.handle))
+        self.assertTrue(cache.check_prefetch_progress(waiting.handle))
+        self.assertEqual(cache.ongoing_prefetch, {})
+        self.assertEqual(cache._shared_storage_reads, {})
+        self.assertEqual(cache._retry_storage_reads, {})
+        # The owner settles its published hit when admission consumes it.
+        self.assertEqual(cache._storage_prefetch_hit_remaining_by_reqid, {_REQ: 8})
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
+        self.assertEqual(cache.dec_host_lock_ref.call_count, 3)
+        cache.tree_core.insert_host.assert_called_once()
+        unfulfilled = (
+            cache.storage_metrics_collector.log_storage_prefetch_unfulfilled_tokens
+        )
+        self.assertCountEqual(
+            [call.args for call in unfulfilled.call_args_list],
+            [(8, "deadline"), (8, "already_cached")],
+        )
+
+    def test_cancelled_owner_promotes_live_waiter(self):
+        cancelled = self.add("cancelled")
+        next_owner = self.add("next")
+        waiting = self.add("waiting")
+        self.assertEqual(self.drain(), [self.owner])
+        self.assertFalse(self.cache.check_prefetch_progress(next_owner.handle))
+        deadline = self.cache._storage_prefetch_wait[next_owner.handle]
+        self.cache._abandon_attempt(_REQ)
+        self.cache._abandon_attempt(cancelled.handle)
+        self.assertEqual(self.drain(), [self.owner, next_owner])
+        self.assertIs(self.cache._storage_prefetch_wait[next_owner.handle], deadline)
+        self.assertIsNone(waiting.host_indices)
+        next_owner.completed_tokens = 8
+        self.cache._handle_prefetch_result(next_owner)
+        self.assertEqual(self.cache.ongoing_prefetch, {})
+        self.assertEqual(self.cache.cache_controller.prefetch_tokens_occupied, 0)
+
+    def test_incomplete_read_does_not_finish_waiter(self):
+        waiting = self.add("waiting")
+        self.assertEqual(self.drain(), [self.owner])
+        self.owner.completed_tokens = 4
+        self.cache._handle_prefetch_result(self.owner)
+        self.assertEqual(self.drain(), [self.owner, waiting])
+
+    def test_same_hash_in_different_namespaces(self):
+        salt = self.add("salt", cache_salt="tenant")
+        extra = self.add("extra", extra_key="adapter")
+        self.add("same-salt", cache_salt="tenant")
+        self.assertEqual(self.drain(), [self.owner, salt, extra])
+
+    def test_distinct_span_and_request_specific_reads(self):
+        offset = self.add("offset", matched_prefix_tokens=[8, 9])
+        shorter = self.add("shorter")
+        shorter.hash_value = ["b", "d"]
+        shorter.storage_hit_count = 4
+        hinted = self.add("hinted")
+        hinted.storage_read_metadata = {"location": "private"}
+        self.assertEqual(self.drain(), [self.owner, offset, shorter, hinted])
+
+    def test_hybrid_model_keeps_independent_staging(self):
+        other = self.add("other")
+        self.cache.tree_components = (ComponentType.FULL, ComponentType.SWA)
+        self.assertEqual(self.drain(), [self.owner, other])
+
+    def test_sharded_reads_keep_independent_rotation_and_publication(self):
+        """Reads in different KVShard layouts must keep their own host placement."""
+        other = self.add("other")
+        cache = self.cache
+        cc = cache.cache_controller
+        cc.storage_config = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=4,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name=None,
+            kv_sharded_store=True,
+        )
+        cache.tree_core.is_root = lambda node: True
+        cache.tree_core.rotation_base_below = lambda node, key: None
+        cache.token_to_kv_pool_allocator.least_full_class = Mock(side_effect=[1, 2])
+        cc.allocate_storage_hit.side_effect = lambda op, length, **kwargs: (
+            torch.arange(length) + 100 * kwargs["start_owner"],
+            length,
+        )
+        self.assertEqual(self.drain(), [self.owner, other])
+        self.assertEqual(cache._shared_storage_reads, {})
+        for operation, rotation in ((self.owner, 1), (other, 2)):
+            self.assertEqual(
+                cache.ongoing_prefetch[operation.handle].rotation_base, rotation
+            )
+            self.assertEqual(
+                operation.host_indices.tolist(),
+                list(range(100 * rotation, 100 * rotation + 8)),
+            )
+            operation.completed_tokens = 8
+            cache._handle_prefetch_result(operation)
+            args, kwargs = cache.tree_core.insert_host.call_args
+            self.assertEqual(
+                args[2].tolist(), list(range(100 * rotation, 100 * rotation + 8))
+            )
+            self.assertEqual(kwargs["rotation_base"], rotation)
+        self.assertEqual(cache.ongoing_prefetch, {})
+        self.assertEqual(cc.prefetch_tokens_occupied, 0)
 
 
 def _terminated_query(cache, rid, hit_tokens):
