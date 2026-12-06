@@ -1513,10 +1513,15 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
     _handle_iquest_q1_mtp_draft(server_args)
     _fall_back_xpu_draft_attention_for_head_size(server_args)
     if not cfg.speculative_adaptive and cfg.speculative_num_steps is None:
-        assert (
-            cfg.speculative_eagle_topk is None
-            and cfg.speculative_num_draft_tokens is None
-        )
+        if (
+            cfg.speculative_eagle_topk is not None
+            or cfg.speculative_num_draft_tokens is not None
+        ):
+            raise ValueError(
+                "--speculative-eagle-topk and --speculative-num-draft-tokens "
+                "require --speculative-num-steps; set all three, or leave all "
+                "three unset to use auto-tuning."
+            )
 
         steps, topk, draft_tokens = _auto_choose_speculative_params(
             server_args, model_arch
