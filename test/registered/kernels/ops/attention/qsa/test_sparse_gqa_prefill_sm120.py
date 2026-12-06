@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bit-exact parity tests for SM120 sparse GQA prefill vs Triton."""
 
+import sys
+
 import pytest
 import torch
 
@@ -54,3 +56,7 @@ def test_sparse_gqa_prefill_sm120_bit_exact(seqlens: list[int], topk: int):
     assert torch.equal(actual, expected), (
         f"max_diff={(actual - expected).abs().max().item()}"
     )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

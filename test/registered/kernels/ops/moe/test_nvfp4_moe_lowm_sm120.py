@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Accuracy, determinism, and CUDA graph tests for the SM120 NVFP4 Marlin-layout MoE."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -145,3 +146,7 @@ def test_nvfp4_moe_lowm_cuda_graph(layer):
         captured = nvfp4_moe_lowm_sm120(x, ids, weights, w13, s13, g13, w2, s2, g2)
     g.replay()
     assert torch.equal(captured, expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

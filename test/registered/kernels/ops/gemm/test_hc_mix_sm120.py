@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical parity, determinism, and CUDA graph tests for SM120 HC mix."""
 
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -87,3 +89,7 @@ def test_hc_mix_sm120_cuda_graph(rows: int):
     g.replay()
     assert torch.equal(cap_mixed, expected_mixed)
     assert torch.equal(cap_normed, expected_normed)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
