@@ -86,17 +86,26 @@ def _resolve_image_paths(value: Any, base_dir: Path, line_number: int) -> Any:
             "string or list of strings"
         )
 
-    resolved = [
-        item if _is_url(item) else str((base_dir / item).resolve())
-        for item in image_paths
-    ]
+    resolved = []
+    for item in image_paths:
+        if _is_url(item):
+            resolved.append(item)
+            continue
+        image_path = (base_dir / item).resolve()
+        if not image_path.is_file():
+            raise ValueError(
+                f"Manifest line {line_number}: image_paths entry {item!r} is not "
+                f"an existing file: {image_path}"
+            )
+        resolved.append(str(image_path))
     return resolved[0] if return_scalar else resolved
 
 
 def load_request_manifest(path: str | Path) -> LoadedRequestManifest:
     """Load and validate a JSONL request manifest.
 
-    Relative condition-image paths are resolved against the manifest directory.
+    Relative condition-image paths are resolved against the manifest directory,
+    and every local path must be an existing file. URLs are passed through.
     A manifest is authoritative: every non-empty line becomes exactly one request.
     """
     manifest_path = Path(path).expanduser().resolve()
