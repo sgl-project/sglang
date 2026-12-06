@@ -346,9 +346,7 @@ class GDNKernelDispatcher:
         *,
         round_beta_to_input_dtype: bool = False,
     ):
-        """Builds the kernels a resolved ``LinearAttnBackends`` names, one per
-        phase (``select_linear_attn_backends`` decides any substitution); raises
-        on a choice that cannot run here."""
+        """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
             round_beta_to_input_dtype=round_beta_to_input_dtype
         )

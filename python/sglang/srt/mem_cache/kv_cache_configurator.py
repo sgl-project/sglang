@@ -3734,9 +3734,8 @@ class KVCacheConfigurator:
             get_spec().speculative_eagle_topk == 1
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
-            # Only the Triton verify kernel writes the tuples, and only as
-            # the launch's own choice: where it stands in for another verify
-            # kernel, the snapshots stay.
+            # Triton writes tuples only when explicitly chosen; a substituted
+            # verify keeps the snapshots.
             and (
                 backends := model_execution_config(
                     ModelRole.TARGET

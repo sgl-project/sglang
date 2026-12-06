@@ -89,10 +89,7 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
 
     @property
     def runs_gdn_kernels(self) -> bool:
-        """Whether the model's attention backend runs the GDN kernels this
-        resolver chooses: a GDN model, or a registered model whose backend
-        builds the GDN kernel dispatcher. Not a model whose backend the
-        platform replaced with one that builds its own dispatcher."""
+        """Whether the effective backend builds the in-tree GDN dispatcher."""
         if self.family is LinearAttnFamily.GDN:
             return not self.gdn_dispatcher_replaced
         return self.registered_gdn_backend
@@ -165,10 +162,7 @@ def select_linear_attn_backends(
 
 
 def cutedsl_gdn_prefill_supported(capability: Optional[tuple[int, int]]) -> bool:
-    """The CuTe DSL GDN prefill kernel uses tcgen05, which only SM10x has.
-
-    ``capability`` is the CUDA device capability, None off CUDA.
-    """
+    """The CuTe DSL GDN prefill kernel uses tcgen05, which only SM10x has."""
     return capability is not None and capability[0] == 10
 
 
@@ -208,9 +202,7 @@ def _gdn_verify_backend(
     prefill: LinearAttnKernelBackend,
     platform: LinearAttnPlatformFacts,
 ) -> LinearAttnKernelBackend:
-    """Triton, Intel XPU and AITER have their own GDN verify kernels. Any
-    other choice verifies with FlashInfer when the model already runs a
-    FlashInfer GDN kernel that can verify on this device, else with Triton."""
+    """Resolve verify to a FlashInfer kernel that can run, else Triton."""
     # An explicit triton holds even with FlashInfer decode: SM90 FlashInfer
     # verify needs an fp32 SSM state.
     if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
@@ -325,12 +317,8 @@ def _kda_prefill_default(
 def linear_attn_model_facts(
     model_config, *, state_dtype_of: Callable[[], torch.dtype]
 ) -> Optional[LinearAttnModelFacts]:
-    """The facts of a model whose attention backend runs linear-attention
-    kernels chosen by these flags, else None.
-
-    ``state_dtype_of`` answers the dtype of the model's recurrent SSM state; it
-    is called only for a GDN model, the one family whose default depends on it.
-    """
+    """The model facts needed to select linear-attention kernels, else None.
+    ``state_dtype_of`` is called only for a GDN model."""
     from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
     from sglang.srt.configs.dots3 import Dots3Config
     from sglang.srt.configs.hybrid_arch import (
@@ -380,16 +368,9 @@ def linear_attn_model_facts(
 
 
 def backend_builds_gdn_dispatcher(backend_class_name: str) -> bool:
-    """Whether the backend built for ``backend_class_name`` builds
-    ``GDNKernelDispatcher`` from the resolved choice: ``GDNAttnBackend`` itself,
-    or a subclass that keeps its ``_create_kernel_dispatcher``. Such a model
-    gets the GDN substitutions.
-
-    The backend is the platform's replacement for the class when it registered
-    one. A backend that overrides ``_create_kernel_dispatcher``, or a
-    replacement that is not a ``GDNAttnBackend`` class, owns its kernels and the
-    validation of its options, so it is handed the launch's choices as they
-    are."""
+    """Whether the effective backend inherits the in-tree GDN dispatcher.
+    Platform replacements and subclasses overriding ``_create_kernel_dispatcher``
+    own their kernel policy and receive the launch's choices unchanged."""
     from sglang.srt.layers.attention.attention_registry import (
         oot_linear_attention_backend_factory,
     )

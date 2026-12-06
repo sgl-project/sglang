@@ -108,8 +108,7 @@ def _check_runner_linear_attn_facts(runner) -> None:
 
 
 def oot_linear_attention_backend_factory(backend_class_name):
-    """The current platform's replacement for a linear-attention backend
-    class, or None."""
+    """The current platform's replacement for a backend class, or None."""
     from sglang.srt.platforms import current_platform
 
     if not current_platform.is_out_of_tree():
