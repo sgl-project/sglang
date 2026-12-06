@@ -243,6 +243,20 @@ class HiCacheFastFile(HiCacheFile):
             self._pool_direct_io[host_pool_name],
         )
 
+    def _log_key(self, pool_name: str, key: str) -> str:
+        storage_key = super()._log_key(pool_name, key)
+        if pool_name != PoolName.KV:
+            from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+            pools = self.__dict__.get("registered_pools")
+            host_pool = pools.get(pool_name) if pools is not None else None
+            if (
+                isinstance(host_pool, MHATokenToKVPoolFP4Host)
+                and host_pool.storage_format_tag
+            ):
+                return f"{storage_key}.{host_pool.storage_format_tag}"
+        return storage_key
+
     def _check_side_pool(self, host_pool: HostKVCache, host_pool_name) -> None:
         if host_pool_name == PoolName.KV:
             return
@@ -266,6 +280,9 @@ class HiCacheFastFile(HiCacheFile):
                 "pools with a rank-replicated KV namespace at TP > 1; use a backend "
                 "with rank-aware side-pool keys such as mooncake."
             )
+
+    def _supports_multi_buffer_host_pool(self, host_pool: HostKVCache) -> bool:
+        return self._supports_direct_io(host_pool)
 
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
         if (
@@ -308,13 +325,18 @@ class HiCacheFastFile(HiCacheFile):
             )
             return None
         per_page = len(ptrs) // page_count
-        return [
-            [
-                self._address_buffer(int(ptrs[i + j]), int(sizes[i + j]))
-                for j in range(per_page)
-            ]
-            for i in range(0, len(ptrs), per_page)
-        ]
+        pages: list[list[memoryview]] = []
+        for i in range(0, len(ptrs), per_page):
+            segments: list[memoryview] = []
+            for j in range(per_page):
+                p, s = ptrs[i + j], sizes[i + j]
+                if isinstance(p, (list, tuple)):
+                    for seg_p, seg_s in zip(p, s, strict=True):
+                        segments.append(self._address_buffer(int(seg_p), int(seg_s)))
+                else:
+                    segments.append(self._address_buffer(int(p), int(s)))
+            pages.append(segments)
+        return pages
 
     @staticmethod
     def _consume_iovecs(buffers: list[memoryview], num_bytes: int) -> None:

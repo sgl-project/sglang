@@ -539,6 +539,19 @@ class HybridCacheController(BaseHiCacheController):
                 f"Storage backend {storage_backend!r} requires separate host pools. "
                 "Restart with this backend selected to create compatible host pools."
             )
+        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+        for entry in (
+            *self.mem_pool_host.entry_map.values(),
+            *(host_pools or ()),
+        ):
+            if not isinstance(entry.host_pool, MHATokenToKVPoolFP4Host):
+                continue
+            if storage_backend == "file" or (
+                storage_backend == "fast_file"
+                and entry.host_pool.layout == "layer_first"
+            ):
+                raise entry.host_pool._storage_pages_unsupported()
         enable_pp_ticket = (
             self.host_memory_mode == "buffer_only"
             and self.pp_group is not None
