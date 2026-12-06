@@ -169,6 +169,10 @@ class BaseTopkCapturer:
             else None
         )
 
+    # Stream for get_topk's index readback, set by the scheduler when its own
+    # stream may be fenced behind a forward in flight; None reads on the current one.
+    readback_stream: Optional[torch.cuda.Stream] = None
+
     @property
     def has_host_cache(self) -> bool:
         return self.host_cache is not None
@@ -212,12 +216,34 @@ class BaseTopkCapturer:
         if start_len < 0:
             raise ValueError(f"{start_len=} must be non-negative")
         start_len = min(start_len, seqlen - 1)
-        cache_pool_idx = (
+        cache_pool_idx = self._read_indices_to_host(
             req_to_token_pool.req_to_token[req_pool_idx][start_len : seqlen - 1]
-            .cpu()
-            .clone()
         )
         return self.host_cache.buffer[cache_pool_idx]
+
+    def _read_indices_to_host(self, indices: torch.Tensor) -> torch.Tensor:
+        """Copy a finished request's req_to_token entries to the host.
+
+        A synchronous copy waits for everything queued on the stream it is issued
+        on. Under overlap scheduling that is the scheduler's stream, which the WAR
+        barrier has just fenced behind the next forward, so the copy would block
+        until that forward's shared reads (or the whole forward, with the coarse
+        barrier) are done. On readback_stream it waits for nothing.
+
+        No event orders readback_stream after the other streams, and none is
+        needed. Every entry in [start_len, seqlen - 1) was written either on the
+        scheduler's stream ahead of one of the request's forwards (each forward
+        waits for that stream when it launches) or by one of those forwards. The
+        last of them produced the result being processed, so it has completed, and
+        with it all the work it was ordered after. The forward in flight may still
+        include this request, but writes its entries from seqlen - 1 onward only.
+        The row is not freed or reused before get_topk returns: both happen on the
+        scheduler thread. The copy is a read, so it needs no WAR fence of its own.
+        """
+        if self.readback_stream is None or not indices.is_cuda:
+            return indices.cpu().clone()
+        with torch.cuda.stream(self.readback_stream):
+            return indices.cpu()
 
     def on_forward_end(
         self,
