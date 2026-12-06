@@ -11,7 +11,7 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
@@ -141,6 +141,121 @@ def run_fused_mtp(
         cache_steps=cache_steps,
         retrieve_parent_token=retrieve_parent_token,
     )
+
+
+def _make_triton_gdn_dispatcher(architecture):
+    from types import SimpleNamespace
+
+    from transformers import PretrainedConfig
+
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+    from sglang.srt.layers.attention.linear.utils import (
+        LinearAttnBackends,
+        LinearAttnKernelBackend,
+    )
+    from sglang.srt.runtime_context import get_context
+
+    config = PretrainedConfig(architectures=[architecture])
+    backend = GDNAttnBackend.__new__(GDNAttnBackend)
+    backend._model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config)
+    )
+    triton = LinearAttnKernelBackend.TRITON
+    with get_context().override_server_args(
+        enable_linear_replayssm=False, enable_linear_replayssm_spec=False
+    ):
+        return backend._create_kernel_dispatcher(
+            LinearAttnBackends(triton, triton, triton)
+        )
+
+
+@pytest.mark.skipif(
+    not KERNELS_AVAILABLE or not is_cuda(), reason="requires CUDA Triton GDN"
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_qwen4_chain_verify_matches_packed_decode(state_dtype):
+    """Every candidate must match serial decode, including the state we can commit."""
+    kernels = _make_triton_gdn_dispatcher("Qwen4ExpForConditionalGeneration")
+    width, h, hv, kdim, vdim = 3, 16, 32, 128, 128
+    logs, bias, a, b, q, k, v, source, row, starts = _make_tensors(
+        1, width, h, hv, kdim, vdim
+    )
+    state = source.to(state_dtype)
+    decode_state = state.clone()
+    original_state = state.clone()
+    snapshots = state.new_empty(1, width, hv, vdim, kdim)
+    packed = torch.cat([x.reshape(width, -1) for x in (q, k, v)], dim=-1)
+
+    verified = kernels.target_verify(
+        logs,
+        bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        ssm_states=state,
+        cache_indices=row,
+        query_start_loc=starts,
+        intermediate_states_buffer=snapshots,
+        intermediate_state_indices=row,
+        cache_steps=width,
+        retrieve_parent_token=None,
+    )
+    for step in range(width):
+        token = slice(step, step + 1)
+        decoded = kernels.packed_decode(
+            packed[token],
+            a[0, token],
+            b[0, token],
+            A_log=logs,
+            dt_bias=bias,
+            scale=kdim**-0.5,
+            ssm_states=decode_state,
+            cache_indices=row,
+            num_v_heads=hv,
+            head_v_dim=vdim,
+        )
+        torch.testing.assert_close(verified[:, token], decoded, atol=0, rtol=0)
+        torch.testing.assert_close(snapshots[:, step], decode_state, atol=0, rtol=0)
+    torch.testing.assert_close(state, original_state, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not KERNELS_AVAILABLE or not is_cuda(), reason="requires CUDA Triton GDN"
+)
+def test_qwen3_next_chain_verify_keeps_default_precision():
+    """Keep the existing recurrent precision for models sharing the GDN backend."""
+    kernels = _make_triton_gdn_dispatcher("Qwen3NextForCausalLM")
+    width = 3
+    logs, bias, a, b, q, k, v, source, row, starts = _make_tensors(
+        1, width, 16, 32, 128, 128
+    )
+    inputs = logs, bias, q, k, v, a, b
+    state = source.bfloat16()
+    snapshots = state.new_empty(1, width, *state.shape[1:])
+    reference_snapshots = torch.empty_like(snapshots)
+    expected = run_fused_mtp(
+        *inputs,
+        state,
+        row,
+        starts,
+        cache_steps=width,
+        intermediate_states_buffer=reference_snapshots,
+        intermediate_state_indices=row,
+    )
+    actual = kernels.target_verify(
+        *inputs,
+        ssm_states=state,
+        cache_indices=row,
+        query_start_loc=starts,
+        cache_steps=width,
+        intermediate_states_buffer=snapshots,
+        intermediate_state_indices=row,
+        retrieve_parent_token=None,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(snapshots, reference_snapshots, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")

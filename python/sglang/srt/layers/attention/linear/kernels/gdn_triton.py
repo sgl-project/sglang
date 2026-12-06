@@ -87,7 +87,13 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
-    def __init__(self, *, round_beta_to_input_dtype: bool = False):
+    def __init__(
+        self,
+        *,
+        round_beta_to_input_dtype: bool = False,
+        match_packed_verify: bool = False,
+    ):
+        self._match_packed_verify = match_packed_verify
         self._recurrent_kwargs = (
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
         )
@@ -333,6 +339,20 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "k_states_buffer": k_states_buffer,
                 "g_states_buffer": g_states_buffer,
             }
+        precision = self._recurrent_kwargs
+        if (
+            self._match_packed_verify
+            and not tuple_args
+            and retrieve_parent_token is None
+            and b.dtype == torch.bfloat16
+            and ssm_states.dtype in (torch.bfloat16, torch.float32)
+        ):
+            # Packed decode materializes sigmoid(beta) in BF16 and reloads
+            # the persisted recurrent state at each token boundary.
+            precision = {
+                "round_beta_to_input_dtype": True,
+                "round_state_to_bf16": ssm_states.dtype == torch.bfloat16,
+            }
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -347,7 +367,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             softplus_beta=1.0,
             softplus_threshold=20.0,
-            **self._recurrent_kwargs,
+            **precision,
             is_kda=False,
             # target_verify specific parameters
             disable_state_update=True,

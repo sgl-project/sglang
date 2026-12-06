@@ -21,6 +21,7 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
 )
 from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -345,9 +346,13 @@ class GDNKernelDispatcher:
         verify_backend: Optional[LinearAttnKernelBackend] = None,
         *,
         round_beta_to_input_dtype: bool = False,
+        match_packed_verify: bool = False,
     ):
         triton_kernel = TritonGDNKernel(
-            round_beta_to_input_dtype=round_beta_to_input_dtype
+            round_beta_to_input_dtype=round_beta_to_input_dtype,
+            match_packed_verify=match_packed_verify
+            and decode_backend.is_triton()
+            and is_cuda(),
         )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
@@ -667,6 +672,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            match_packed_verify=(
+                is_qwen4_exp(self._model_runner.model_config.hf_config)
+                and not get_exec().mamba.enable_linear_replayssm
+                and not get_exec().mamba.enable_linear_replayssm_spec
+            ),
         )
 
     def __init__(self, model_runner: ModelRunner):
