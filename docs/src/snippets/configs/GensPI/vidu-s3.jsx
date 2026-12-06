@@ -1,10 +1,11 @@
 export const config = {
   github: { cookbookModel: "GensPI/Vidu-S3" },
   modelName: "Vidu S3",
-  supportedHardware: ["b300", "b200", "rtx5090"],
+  supportedHardware: ["b300", "b200", "h200", "rtx5090"],
   hardware: [
     { id: "b300", label: "B300", vram: "288GB", vendor: "blackwell" },
     { id: "b200", label: "B200", vram: "180GB", vendor: "blackwell" },
+    { id: "h200", label: "H200", vram: "141GB", vendor: "hopper" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
   ],
   groupHardware: false,
@@ -35,7 +36,7 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          allowedValues: (s) => s.weights?.endsWith("-pro") ? [4] : [1, 4],
+          allowedValues: (s) => s.weights?.endsWith("-pro") ? (s.hw === "h200" ? [1, 2, 4] : [4]) : [1, 4],
         },
       },
       verifiedRecipes: [
@@ -43,6 +44,8 @@ export const config = {
         { id: "b200-mini", default: true, hw: "b200", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+        { id: "h200-mini", hw: "h200", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+        { id: "h200-pro", hw: "h200", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
       ],
       autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
       validateTopology: (s, t) => {
@@ -65,9 +68,9 @@ export const config = {
         "--model-variant " + s.weights,
         ...(gpus > 1 ? ["--num-gpus " + gpus] : []),
         ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
-        "--attention-backend torch_sdpa", "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
+        "--attention-backend " + (s.hw === "h200" ? "fa" : "torch_sdpa"), "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
-      const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1));
+      const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1) || s.hw === "h200");
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
         builder: { topology: t, topologySummary: gpus + (gpus === 1 ? " GPU" : " GPUs") + " on one host",
