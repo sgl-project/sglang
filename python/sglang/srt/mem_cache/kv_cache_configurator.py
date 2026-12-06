@@ -1816,10 +1816,12 @@ class KVCacheConfigurator:
         max_num_reqs: int,
         req_to_token_row_width: int,
     ) -> ReqToTokenPool:
+        from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
+
         req_to_token_pool = HybridReqToTokenPool(
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
-            mamba_spec_state_size=max_num_reqs,
+            mamba_spec_state_size=max_verify_batch_size(max_num_reqs),
             row_width=req_to_token_row_width,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
