@@ -94,8 +94,8 @@ class HeadManager:
     after expanding images and refusing prompts that the tokenizer manager, the
     scheduler, or the memory reserved for one prefill cannot take."""
 
-    def __init__(self, tokenizer):
-        self.server_args = ServerArgs(model_path="dummy")
+    def __init__(self, tokenizer, **server_args):
+        self.server_args = ServerArgs(model_path="dummy", **server_args)
         publish(self.server_args, role="test")
         self.tokenizer = tokenizer
         self.model_config = SimpleNamespace(
@@ -195,6 +195,21 @@ class TestJointSchemaAnswers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(severity["legend"], {"0": "none", "1": "low", "2": "high"})
         for answer in (team, urgent, severity):
             self.assertNotIn("x_label_mass", answer)
+
+    async def test_custom_labels_reach_the_head_request(self):
+        """Allowed metric labels from the request header ride on the head's request."""
+        manager = HeadManager(
+            self.tokenizer, tokenizer_metrics_allowed_custom_labels=["caller"]
+        )
+        raw_request = SimpleNamespace(
+            headers={"x-custom-labels": '{"caller": "qi", "team": "billing"}'}
+        )
+        response = await _handler(manager).handle_request(
+            SystemOneRequest(**REQUEST), raw_request
+        )
+        self.assertEqual(response.status_code, 200)
+        (sent,) = manager.requests
+        self.assertEqual(sent.custom_labels, {"caller": "qi"})
 
     async def test_url_images_are_read_once_and_forwarded_as_counted(self):
         """An image URL whose content changes between reads must be scored as the

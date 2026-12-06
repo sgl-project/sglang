@@ -1653,6 +1653,24 @@ class TestEmbeddingReqInputGetItem(CustomTestCase):
             [cross_encoder_req[0].priority, cross_encoder_req[1].priority], [3, 3]
         )
 
+    def test_custom_labels_are_preserved(self):
+        """Metric labels must survive the batch split, in both __getitem__ branches."""
+        labels = {"caller": "qi"}
+        req = EmbeddingReqInput(text=["Hello", "World"], custom_labels=labels)
+        req.normalize_batch_and_arguments()
+        self.assertEqual([req[0].custom_labels, req[1].custom_labels], [labels] * 2)
+
+        cross_encoder_req = EmbeddingReqInput(
+            text=[["query 1", "doc 1"], ["query 2", "doc 2"]],
+            is_cross_encoder_request=True,
+            custom_labels=labels,
+        )
+        cross_encoder_req.normalize_batch_and_arguments()
+        self.assertEqual(
+            [cross_encoder_req[0].custom_labels, cross_encoder_req[1].custom_labels],
+            [labels] * 2,
+        )
+
     def test_lora_identity_survives_batch_split(self):
         """Each embedding subrequest must retain its adapter path and resolved ID."""
         cases = (
