@@ -2,6 +2,7 @@
 title: GLM-4.7-Flash
 metatags:
     description: "Deploy GLM-4.7-Flash 30B-A3B MoE model with SGLang - lightweight, efficient inference optimized for single-GPU deployment."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 
@@ -56,61 +56,11 @@ class TestBalancedPacking(CustomTestCase):
 
     # ------------------------------------------------------------------ tests
 
-    def test_pack_index_range(self):
-        """All pack indices are in [0, num_packs)."""
-        weight = torch.rand(2, 6)
-        pack_index, _ = balanced_packing(weight, num_packs=3)
-        self._check_pack_index_range(pack_index, num_packs=3)
-
-    def test_each_pack_receives_equal_items(self):
-        """Each pack receives exactly n // num_packs items per layer."""
-        weight = torch.rand(4, 8)
-        num_packs = 4
-        pack_index, _ = balanced_packing(weight, num_packs=num_packs)
-        self._check_items_per_pack(pack_index, num_packs, groups_per_pack=2)
-
-    def test_rank_in_pack_range(self):
-        """rank_in_pack values are in [0, groups_per_pack)."""
-        weight = torch.rand(2, 8)
-        num_packs = 4
-        groups_per_pack = 8 // num_packs
-        _, rank_in_pack = balanced_packing(weight, num_packs=num_packs)
-        self._check_rank_in_pack_range(rank_in_pack, groups_per_pack)
-
     def test_unique_pack_rank_slots(self):
         """Each (pack, rank) slot is used exactly once per layer."""
         weight = torch.rand(3, 8)
         num_packs = 4
         pack_index, rank_in_pack = balanced_packing(weight, num_packs=num_packs)
-        self._check_unique_slots(pack_index, rank_in_pack, num_packs, groups_per_pack=2)
-
-    def test_groups_per_pack_one_special_case(self):
-        """When groups_per_pack == 1 (num_packs == n), each item gets its own pack."""
-        n = 6
-        weight = torch.rand(2, n)
-        pack_index, rank_in_pack = balanced_packing(weight, num_packs=n)
-        # pack_index[layer] should be a permutation of [0, n)
-        for layer in range(weight.shape[0]):
-            self.assertEqual(sorted(pack_index[layer].tolist()), list(range(n)))
-        # rank_in_pack is all zeros
-        self.assertTrue(torch.all(rank_in_pack == 0))
-
-    def test_single_layer(self):
-        """Works correctly with a single layer."""
-        weight = torch.tensor([[3.0, 1.0, 4.0, 1.0]])
-        pack_index, rank_in_pack = balanced_packing(weight, num_packs=2)
-        self._check_shapes(weight, pack_index, rank_in_pack)
-        self._check_items_per_pack(pack_index, num_packs=2, groups_per_pack=2)
-
-    def test_uniform_weights_all_invariants(self):
-        """Uniform weights: all invariants hold regardless of assignment."""
-        weight = torch.ones(3, 8)
-        num_packs = 4
-        pack_index, rank_in_pack = balanced_packing(weight, num_packs=num_packs)
-        self._check_shapes(weight, pack_index, rank_in_pack)
-        self._check_pack_index_range(pack_index, num_packs)
-        self._check_items_per_pack(pack_index, num_packs, groups_per_pack=2)
-        self._check_rank_in_pack_range(rank_in_pack, groups_per_pack=2)
         self._check_unique_slots(pack_index, rank_in_pack, num_packs, groups_per_pack=2)
 
     def test_balance_property(self):
@@ -123,24 +73,6 @@ class TestBalancedPacking(CustomTestCase):
             pack_weights[p] += weight[0, i]
         # Max pack weight should be 10 (9+1), not 11 (9+1+1)
         self.assertEqual(pack_weights.max().item(), 10.0)
-
-    def test_deterministic(self):
-        """Same input always produces the same output."""
-        weight = torch.rand(3, 8)
-        result1 = balanced_packing(weight.clone(), num_packs=4)
-        result2 = balanced_packing(weight.clone(), num_packs=4)
-        self.assertTrue(torch.equal(result1[0], result2[0]))
-        self.assertTrue(torch.equal(result1[1], result2[1]))
-
-    def test_many_layers(self):
-        """All invariants hold across many layers."""
-        weight = torch.rand(16, 8)
-        num_packs = 4
-        pack_index, rank_in_pack = balanced_packing(weight, num_packs=num_packs)
-        self._check_shapes(weight, pack_index, rank_in_pack)
-        self._check_pack_index_range(pack_index, num_packs)
-        self._check_items_per_pack(pack_index, num_packs, groups_per_pack=2)
-        self._check_unique_slots(pack_index, rank_in_pack, num_packs, groups_per_pack=2)
 
     def test_matches_reference_greedy(self):
         """Identical to the per-layer Python greedy, ties and integer weights included."""

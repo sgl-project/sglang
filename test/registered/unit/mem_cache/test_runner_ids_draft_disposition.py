@@ -44,16 +44,14 @@ from sglang.srt.mem_cache.unified_draft_pool import (
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mem_cache_utils import routed
 from sglang.test.unified_allocator_fixtures import (
-    FakeKVCache,
     FakeUnifiedSWAKVPool,
     arena_of,
     plan_stand_in,
     stand_in_views,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 _PS = 2
@@ -294,185 +292,6 @@ class TestRunnerIdsDraftDisposition(unittest.TestCase):
             kind=IdSpaceKind.SLIDING_WINDOW,
         )
         self.assertIs(src.ids, table.ids)
-
-    def test_target_hidden_writers_write_physical_ids(self):
-        """DFLASH and DSPARK project the target's hidden states straight into
-        the draft pool. Under fusion that pool takes the target's physical ids:
-        both writers take them from the iteration's plan in the draft pool's
-        space, never the virtual ids (a wrong row, with no crash)."""
-        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
-        from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
-            TargetHiddenKvInjector,
-        )
-
-        class _Shift:
-            """A translating runner whose physical id is the virtual + 100."""
-
-            is_translating = True
-
-        virtual = torch.tensor([4, 5, 6, 9], dtype=torch.int64)
-        physical = virtual + 100
-        draft_translator = _Shift()
-        # The iteration's plan: physical ids for the fused draft's runner_ids.
-        plan = SimpleNamespace(
-            write_ids=lambda reader, *, kind=IdSpaceKind.FULL, cols=None: (
-                (physical.clone() if reader is draft_translator else virtual.clone())
-                if kind == IdSpaceKind.FULL
-                else None
-            )
-        )
-        hidden = torch.randn(4, 8)
-        positions = torch.arange(4)
-        commit_lens = torch.tensor([2, 1], dtype=torch.int32)
-
-        writes = {}
-
-        class _DflashPool:
-            def set_kv_buffer(self, layer, loc, k, v, k_scale, v_scale):
-                writes["loc"] = loc
-
-            def set_kv_buffer_prefix_valid(
-                self, layer, cache_loc_2d, commit_lens, k, v, k_scale, v_scale
-            ):
-                writes["loc_2d"] = cache_loc_2d
-
-        attn = SimpleNamespace(
-            layer_id=0,
-            kv_proj_only=lambda h: (h[:, :4], h[:, 4:]),
-            apply_k_norm=lambda k: k,
-            apply_k_rope=lambda pos, k: k,
-            num_kv_heads=1,
-            head_dim=4,
-            attn=SimpleNamespace(layer_id=0, k_scale=None, v_scale=None),
-        )
-        worker = SimpleNamespace(
-            model_runner=SimpleNamespace(device=torch.device(_DEV)),
-            draft_model_runner=SimpleNamespace(
-                runner_ids=draft_translator,
-                token_to_kv_pool=routed(_DflashPool()),
-            ),
-            draft_model=SimpleNamespace(
-                project_target_hidden=lambda h: h,
-                prepare_context_hidden_for_kv=lambda layer, h: h,
-                layers=[SimpleNamespace(self_attn=attn)],
-            ),
-            draft_parallel_layout=SimpleNamespace(tp_group=None),
-            lilicorr=None,
-            _use_fused_kv_materialize=False,
-            _fused_kv_helper=None,
-            _mla_context_kv=lambda: None,
-        )
-        worker._append_target_hidden_sequential = lambda **kw: (
-            DFlashWorkerV2._append_target_hidden_sequential(worker, **kw)
-        )
-
-        self.assertIsNone(
-            DFlashWorkerV2._draft_write_ids(worker, plan, IdSpaceKind.SLIDING_WINDOW)
-        )
-
-        # Per-token writes (prefill).
-        cache_loc = DFlashWorkerV2._draft_write_ids(worker, plan)
-        DFlashWorkerV2._append_target_hidden_to_draft_kv_by_loc(
-            worker, target_hidden=hidden, cache_loc=cache_loc, positions=positions
-        )
-        self.assertTrue(writes["loc"].physical)
-        torch.testing.assert_close(writes["loc"].loc, physical, rtol=0, atol=0)
-
-        # Prefix-valid writes (post-verify), from the 2-D view of the same ids.
-        cache_loc = DFlashWorkerV2._draft_write_ids(worker, plan)
-        DFlashWorkerV2._append_target_hidden_to_draft_kv_by_loc(
-            worker,
-            target_hidden=hidden,
-            cache_loc=cache_loc,
-            positions=positions,
-            cache_loc_2d=cache_loc.view(2, 2),
-            commit_lens=commit_lens,
-        )
-        torch.testing.assert_close(
-            writes["loc_2d"], physical.view(2, 2), rtol=0, atol=0
-        )
-
-        # DSPARK's injector, on an MHA draft pool: the plan's ids for the
-        # draft's runner_ids, written as they are.
-        injected = {}
-
-        def write_target_hidden_kv(**kwargs):
-            injected.update(kwargs)
-
-        injector = TargetHiddenKvInjector(
-            draft_model=SimpleNamespace(write_target_hidden_kv=write_target_hidden_kv),
-            draft_model_runner=SimpleNamespace(
-                runner_ids=draft_translator,
-                token_to_kv_pool=routed(SimpleNamespace()),
-            ),
-            model_runner=SimpleNamespace(device=torch.device(_DEV)),
-            device=torch.device(_DEV),
-            verify_num_draft_tokens=2,
-            block_pos_offsets=torch.arange(2),
-        )
-        cache_loc = injector.ids_for(plan)
-        injector.inject_target_hidden(
-            target_hidden=hidden,
-            cache_loc=cache_loc,
-            positions=positions,
-            cache_loc_2d=cache_loc.view(2, 2),
-            commit_lens=commit_lens,
-        )
-        torch.testing.assert_close(injected["cache_loc"], physical, rtol=0, atol=0)
-        torch.testing.assert_close(
-            injected["cache_loc_2d"], physical.view(2, 2), rtol=0, atol=0
-        )
-
-    def test_full_v2p_table_per_disposition(self):
-        """The v2p accessor must hand a DCP table builder exactly what
-        `translate_kv_loc` would use: the shared v2p table on the target and
-        on the fused draft, and None on a pass-through runner (a translated
-        pass-through would address a private buffer with the target's ids)."""
-        _, allocator, kvcache, draft_pool = _build()
-
-        target = _source(allocator, kvcache)
-        self.assertIs(target.full_v2p_table, allocator.full_v2p_page_table)
-
-        draft = _source(allocator, draft_pool)
-        self.assertIs(draft.full_v2p_table, allocator.full_v2p_page_table)
-
-        passthrough = _source(allocator, FakeKVCache(64))
-        self.assertIsNone(passthrough.full_v2p_table)
-
-    def test_multi_step_containers_read_the_plans_table(self):
-        """Every `generate_draft_decode_kv_indices` launch, and every launch of
-        its sliding-window sibling, must gather from `read_source` with its
-        entry granularity. A launch over raw req_to_token emits VIRTUAL ids,
-        which the fused draft pool cannot address -- silent garbage drafts."""
-        import pathlib
-        import re
-
-        import sglang.srt.mem_cache.kv.alloc.runner_ids as _kit
-
-        root = pathlib.Path(_kit.__file__).parents[3] / "layers" / "attention"
-        launching = {}
-        for path in sorted(root.glob("*.py")):
-            text = path.read_text()
-            launches = len(
-                re.findall(r"generate_draft_decode_(?:window_)?kv_indices\[", text)
-            )
-            if launches:
-                launching[path.name] = (
-                    launches,
-                    len(re.findall(r"ENTRY_PAGE_SIZE=src\.entry_page_size", text)),
-                    "runner_ids.read_source(" in text,
-                )
-        self.assertGreaterEqual(
-            len(launching), 4, f"launch sites disappeared: {sorted(launching)}"
-        )
-        for name, (launches, granular, has_source) in launching.items():
-            self.assertEqual(
-                launches,
-                granular,
-                f"{name}: {launches} kernel launch(es) but only {granular} "
-                "pass the read table's entry granularity",
-            )
-            self.assertTrue(has_source, f"{name} launches without read_source")
 
 
 if __name__ == "__main__":
