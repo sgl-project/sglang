@@ -1430,7 +1430,7 @@ mod tests {
             Some(ToolConstraint::StructuralTag(tag)) if !tag.contains("\"type\": \"star\"")
         ));
 
-        // R3-3: unary forced JSON preserves unknown names and formats every value
+        // Unary forced JSON preserves unknown names and formats every value
         // via Python `json.dumps(..., ensure_ascii=False)` (strings stay quoted).
         let parsed = parse_json_array_tool_calls(
             r#"[{"name":"ok","parameters":{"city":"Paris"}},{"name":"ghost","parameters":"abc"}]"#,
@@ -1447,7 +1447,7 @@ mod tests {
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].function.arguments, "{\"city\": \"Lyon\"}");
 
-        // R2-8: named choice with an unselected unencodable tool name still builds a tag.
+        // Named choice with an unselected unencodable tool name still builds a tag.
         let bad_name = ToolDefinition {
             name: "bad\nname".into(),
             parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
@@ -1464,7 +1464,7 @@ mod tests {
             Some(ToolConstraint::StructuralTag(_))
         ));
 
-        // R3-4: nested reachable `$defs` promoted to root; conflicting `$defs` errors;
+        // Nested reachable `$defs` promoted to root; conflicting `$defs` errors;
         // `required` merges `$defs` only so distinct unused legacy `definitions` do not collide.
         let nested_defs = ToolDefinition {
             name: "nested_defs".into(),
@@ -1522,7 +1522,7 @@ mod tests {
             .is_err()
         );
 
-        // R3-3: incremental JSON stream parser filters unknown tools, emits tool name
+        // Incremental JSON stream parser filters unknown tools, emits tool name
         // before args finish, and reassembles Python `json.dumps` strings byte-for-byte
         // for both compact objects and quoted strings.
         let mut stream_parser = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
@@ -1561,7 +1561,7 @@ mod tests {
             .collect();
         assert_eq!(str_args, "\"abc\"");
 
-        // R5-C: unary matches Python `orjson.loads` (u64 overflow -> f64) + `json.dumps`;
+        // Unary matches Python `orjson.loads` (u64 overflow -> f64) + `json.dumps`;
         // streaming matches Python `json.loads` + `json.dumps` (exact big-int digits).
         let big_json = r#"{"name":"ok","parameters":{"counter":18446744073709551617}}"#;
         let big_unary = parse_json_array_tool_calls(big_json).expect("big int unary");
@@ -1569,7 +1569,7 @@ mod tests {
             big_unary[0].function.arguments,
             "{\"counter\": 1.8446744073709552e+19}"
         );
-        // R6-C: unary forced JSON handles >= 130 nesting levels (orjson accepts up to 1024).
+        // Unary forced JSON handles >= 130 nesting levels (`orjson` accepts up to 1024).
         let nested = format!("{}{}{}", "[".repeat(130), "1", "]".repeat(130));
         let deep_json = format!(r#"[{{"name":"ok","parameters":{{"a":{nested}}}}}]"#);
         let deep_unary = parse_json_array_tool_calls(&deep_json).expect("deep unary");
@@ -1593,7 +1593,7 @@ mod tests {
         }
         assert_eq!(big_args, "{\"counter\": 18446744073709551617}");
 
-        // R4-3: strict `auto` tool with nested `$defs` under `definitions.Holder.$defs`
+        // Strict `auto` tool with nested `$defs` under `definitions.Holder.$defs`
         // resolves in native XML structural tags instead of failing with HTTP 400.
         let strict_nested_defs = ToolDefinition {
             name: "run_code".into(),

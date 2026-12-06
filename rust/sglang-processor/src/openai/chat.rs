@@ -560,22 +560,28 @@ pub fn lower_chat_with_prompt(
         },
         _ => None,
     };
-    let previous_content = match request.messages.last() {
-        Some(last)
-            // Roles are compared lowercased, as Pydantic normalizes them.
-            if request.continue_final_message
-                && last["role"]
-                    .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant")) =>
-        {
-            // Python's reasoning parser raises on null content.
-            if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
-                return Err(Unsupported("invalid_request"));
-            }
-            Some(flatten_text_content(&last["content"]))
-        }
-        _ => None,
-    };
+    // `ReasoningParser`: a continued assistant turn's string content is its
+    // previous content; list-form content stays `None` for non-Beam parsers
+    // (`reasoning_parser.py:2579-2586`, `:107-117`), while Beam's synthetic prefix
+    // fallback flattens text parts when `rendered_prompt` is absent.
+    let continuation_message = request.messages.last().filter(|last| {
+        // Roles are compared lowercased, as Pydantic normalizes them.
+        request.continue_final_message
+            && last["role"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+    });
+    if let Some(last) = continuation_message
+        && last["content"].is_null()
+        && parser.is_some()
+        && request.separate_reasoning
+    {
+        // Python's reasoning parser raises on null content.
+        return Err(Unsupported("invalid_request"));
+    }
+    let previous_content = continuation_message
+        .and_then(|last| last["content"].as_str())
+        .map(str::to_owned);
 
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
@@ -597,13 +603,16 @@ pub fn lower_chat_with_prompt(
         // `configure_response_template_request`: response templates disable spacing.
         sampling.spaces_between_special_tokens = Some(false);
     }
-    let beam_prompt_prefix = rendered_prompt.unwrap_or_else(|| match previous_content.as_deref() {
-        Some(prev) if !prev.is_empty() && reasoning_parser == Some("beam") => {
-            format!("{BEAM_MESSAGE_START_SUFFIX}{CONTENT_OPEN}{prev}")
-        }
-        Some(prev) if !prev.is_empty() => format!("{BEAM_MESSAGE_START_SUFFIX}{prev}"),
-        _ => BEAM_MESSAGE_START_SUFFIX.to_owned(),
-    });
+    let beam_fallback_prev =
+        continuation_message.map(|last| flatten_text_content(&last["content"]));
+    let beam_prompt_prefix =
+        rendered_prompt.unwrap_or_else(|| match beam_fallback_prev.as_deref() {
+            Some(prev) if !prev.is_empty() && reasoning_parser == Some("beam") => {
+                format!("{BEAM_MESSAGE_START_SUFFIX}{CONTENT_OPEN}{prev}")
+            }
+            Some(prev) if !prev.is_empty() => format!("{BEAM_MESSAGE_START_SUFFIX}{prev}"),
+            _ => BEAM_MESSAGE_START_SUFFIX.to_owned(),
+        });
     let beam_starts = beam_starts_message(&beam_prompt_prefix);
     let mut beam_grammar_start: Option<BeamGrammarStart> = None;
     let mut beam_tool_grammar = false;
@@ -2249,8 +2258,8 @@ mod tests {
         assert_eq!(raw["reasoning_effort"], json!("high"));
     }
 
-    /// R2-4.1, R2-5.1, R2-5.2, R2-7: array-part continuation prefix, `root` role,
-    /// message-level `tools` validation, and `AtAnswer` keeping `tool_grammar == false`.
+    /// Array-part continuation prefix, `root` role, message-level `tools` validation,
+    /// and `AtAnswer` keeping `tool_grammar == false`.
     #[test]
     fn beam_continuation_roles_and_json_answer_settlement_flags() {
         let settings = OpenAiSettings {
@@ -2260,7 +2269,7 @@ mod tests {
             enable_response_template_turn_grammar: Some(true),
             ..OpenAiSettings::default()
         };
-        // Array-part continuation populates `previous_content` and clears `require_reasoning`.
+        // Beam array-part continuation builds a flattened fallback prefix and clears `require_reasoning`.
         let cont_body = json!({
             "model": "m",
             "continue_final_message": true,
@@ -2294,7 +2303,7 @@ mod tests {
             &json!({"role": "root", "content": "s", "tools": [{"type": "function", "function": {"name": "f"}}]}),
             true
         ));
-        // R5-B: Pydantic lax booleans accepted; invalid bool strings rejected.
+        // Pydantic lax booleans accepted; invalid bool strings rejected.
         assert!(valid_tool_definition(&json!({
             "type": "function",
             "defer_loading": "yes",
@@ -2335,7 +2344,7 @@ mod tests {
         );
         assert!(resp.beam_settlement.holds_calls());
 
-        // R3-1: `lower_chat_with_prompt` primes Beam tool detection from actual rendered
+        // `lower_chat_with_prompt` primes Beam tool detection from the rendered
         // prompt so `separate_reasoning: false` + continued answer suppresses tool calls.
         let sep_false_cont = json!({
             "model": "m",
@@ -2372,5 +2381,72 @@ mod tests {
         let body: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], literal);
         assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+
+        // Non-Beam parsers (`qwen3`) keep string-only `previous_content`, matching
+        // `reasoning_parser.py:2579-2586`: list-form content with `</think>` does
+        // not clear forced reasoning, while string content does.
+        let qwen_settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            ..OpenAiSettings::default()
+        };
+        let qwen_model = ChatModel {
+            always_thinks: true,
+            ..ChatModel::default()
+        };
+        let qwen_list_body = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "text", "text": "<think>\nx</think>\n\nThe answer"}]}
+            ]
+        });
+        let (_, qwen_list_resp) = lower_chat(
+            &serde_json::to_vec(&qwen_list_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &qwen_settings,
+            &qwen_model,
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let qwen_frame: GenerateResponse = serde_json::from_value(json!({
+            "text": "more</think>done",
+            "meta_info": {"finish_reason": {"type": "stop"}}
+        }))
+        .unwrap();
+        let list_reply: Value =
+            serde_json::from_str(&qwen_list_resp.unary(vec![qwen_frame.clone()]).unwrap().body)
+                .unwrap();
+        assert_eq!(
+            list_reply["choices"][0]["message"]["reasoning_content"],
+            "more"
+        );
+        assert_eq!(list_reply["choices"][0]["message"]["content"], "done");
+
+        let qwen_str_body = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<think>\nx</think>\n\nThe answer"}
+            ]
+        });
+        let (_, qwen_str_resp) = lower_chat(
+            &serde_json::to_vec(&qwen_str_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &qwen_settings,
+            &qwen_model,
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let str_reply: Value =
+            serde_json::from_str(&qwen_str_resp.unary(vec![qwen_frame]).unwrap().body).unwrap();
+        assert!(str_reply["choices"][0]["message"]["reasoning_content"].is_null());
+        assert_eq!(
+            str_reply["choices"][0]["message"]["content"],
+            "more</think>done"
+        );
     }
 }

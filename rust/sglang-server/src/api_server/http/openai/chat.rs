@@ -331,17 +331,8 @@ async fn chat_completions(
                 .as_str()
                 .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
         })
-        .and_then(|message| match &message["content"] {
-            Value::String(text) => Some(text.clone()),
-            Value::Array(parts) => Some(
-                parts
-                    .iter()
-                    .filter_map(|p| (p["type"] == "text").then(|| p["text"].as_str()).flatten())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            _ => None,
-        });
+        .and_then(|message| message["content"].as_str())
+        .map(str::to_owned);
     // recipe parses DeepSeek output from its token ids, in place of both parsers.
     let deepseek = match chat_model.deepseek_output(
         server_reasoning_parser.as_deref(),
@@ -2840,8 +2831,8 @@ mod tests {
         assert_eq!(raw["messages"][1]["role"], "latest_reminder");
         assert!(raw["messages"][1]["tools"].is_array());
 
-        // R4-4 & R5-B: lax Pydantic bool (`strict: 1`) on `latest_reminder.tools` passes
-        // and is excluded from effective tools; malformed values (`[null]` or `"notabool"`) fail.
+        // Lax Pydantic bool (`strict: 1`) on `latest_reminder.tools` passes and is
+        // excluded from effective tools; malformed values (`[null]` or `"notabool"`) fail.
         let lax_valid = serde_json::json!({
             "model": "m",
             "messages": [

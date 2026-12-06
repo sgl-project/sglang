@@ -2245,7 +2245,7 @@ mod tests {
             )
             .is_none()
         );
-        // R3-A: prefix region state preserves open thinking and open tool call regions.
+        // Prefix region state preserves open thinking and open tool call regions.
         assert_eq!(
             beam_prefix_region_state("...<|start|>assistant<|channel|>analysis<|message|>"),
             BeamPrefixState::InThinking
@@ -2279,7 +2279,7 @@ mod tests {
         settle_beam_stop(&cfg, &mut raw, &full, Some("stop"), Some(200012), &tools);
         assert_eq!(raw, "<|channel|>final<|message|>{\"s\":\"<|call|>\"}");
 
-        // R2-7: `AtAnswer` with `tool_grammar: false` does not restore a closer on EOS,
+        // `AtAnswer` with `tool_grammar: false` does not restore a closer on EOS,
         // even when a tool call was left open before the answer.
         let mut at_answer_open = "<|channel|>analysis<|message|>ok<|end|><|start|>assistant to=f<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter>".to_owned();
         let full_at_answer_open = at_answer_open.clone();
@@ -2364,12 +2364,12 @@ mod tests {
         assert_eq!(coerce_xml_value("-01", &mixed), "\"-01\"");
         assert_eq!(coerce_xml_value("１２", &mixed), "\"１２\"");
         assert!(closer_inside_xml_content("<rfl:para", 9, None));
-        // R2-8: name-encoding ValueError in `supports_structural_tag` returns true.
+        // Name-encoding `ValueError` in `supports_structural_tag` returns true.
         assert!(beam_supports_tool_call_structural_tag(&[
             ("ok", None, false),
             ("bad\nname", None, false),
         ]));
-        // R3-6: two-pass ordering returns false whenever ANY explicit strict tool is
+        // Two-pass ordering returns false whenever ANY explicit strict tool is
         // XML-inexpressible, regardless of whether an unencodable name appears earlier.
         let inexpressible = json!({
             "type": "object",

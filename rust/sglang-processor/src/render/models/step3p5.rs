@@ -493,7 +493,7 @@ mod tests {
                 Some(false),
             )
             .unwrap();
-        // R3-5: trailing assistant message stays in `messages` when `add_generation_prompt`
+        // Trailing assistant message stays in `messages` when `add_generation_prompt`
         // is set and `continue_final_message` is false.
         assert_eq!(prompt.as_str(), "user:Hi|assistant:Hello|");
         assert!(prefix.is_empty());

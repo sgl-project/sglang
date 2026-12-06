@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(sr, "plan");
         assert_eq!(sc, "42");
 
-        // R5-A: empty assistant tail after literal `<|start|>assistant` in `rendered_prefix`
+        // Empty assistant tail after literal `<|start|>assistant` in `rendered_prefix`
         // starts a fresh turn and does NOT fall back to `previous_content`.
         let fresh_opts = ReasoningOptions {
             force_reasoning: Some(true),
