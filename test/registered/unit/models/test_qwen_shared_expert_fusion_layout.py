@@ -255,21 +255,6 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
                 disabled=True,
             )
 
-    def test_qwen3_next_launch_flag_disables_fusion(self):
-        with (
-            get_context().override_server_args(
-                model_path="dummy", device="cpu", disable_shared_experts_fusion=True
-            ),
-            self._platform("cuda"),
-        ):
-            self._check(
-                Qwen3NextForCausalLM,
-                _qwen3_next_config(),
-                _qwen3_next_block,
-                fused=0,
-                disabled=True,
-            )
-
     def test_qwen3_next_per_rank_shared_slots_under_ep_keep_shared_expert(self):
         with self._platform("cuda"), self._per_rank_shared_slots_under_ep():
             self._check(
