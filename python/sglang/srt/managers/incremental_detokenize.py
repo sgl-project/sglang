@@ -232,7 +232,12 @@ class DetokenizeState(msgspec.Struct):
                 # commit (token offsets stay so the next iteration retries
                 # with more tokens).
                 printable = find_printable_text(new_text)
-                self.sent_offset = self.decoded_text_len + len(printable)
+                # The printable prefix can be shorter than an earlier step's
+                # (e.g. "" when a fullwidth comma precedes the cut character).
+                # Text already sent stays sent, or the next commit re-sends it.
+                self.sent_offset = max(
+                    self.sent_offset, self.decoded_text_len + len(printable)
+                )
                 return printable[pending:] if pending else printable
 
         # Finished: materialize once, trim the matched stop, emit the tail.
