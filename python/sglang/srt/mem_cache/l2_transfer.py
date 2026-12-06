@@ -92,6 +92,8 @@ class L2TransferEngine:
         ):
             _warn_direct_without_metadata_kernels()
         self.device_to_host_stream = device_module.Stream()
+        # Device-to-host copies that wait for another stream's queued work.
+        self.fenced_device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
         # Index preparation runs here, never queued behind earlier copies: the
         # direct backend reads the device indices back on the host.
@@ -171,10 +173,21 @@ class L2TransferEngine:
             raise
         submission.finish()
 
-    def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
-        with self._submission(
-            transfers, self.device_to_host_stream, "device_to_host"
-        ) as (transfers, completion):
+    def submit_device_to_host(
+        self, transfers: list[L2Transfer], after_stream=None
+    ) -> TransferCompletion:
+        """Copy device rows to host slots, behind ``after_stream`` if given."""
+        stream, transfer_key = self.device_to_host_stream, "device_to_host"
+        if after_stream is not None:
+            # A staged write-back reuses its pool's staging buffer: it keeps one stream.
+            if not any(t.host_pool.can_use_write_back_jit for t in transfers):
+                stream = self.fenced_device_to_host_stream
+                transfer_key = "fenced_device_to_host"
+            stream.wait_stream(after_stream)
+        with self._submission(transfers, stream, transfer_key) as (
+            transfers,
+            completion,
+        ):
             for transfer in transfers:
                 transfer.host_pool.backup_from_device_all_layer_physical(
                     transfer.device_pool,
@@ -286,6 +299,7 @@ class _TransferSubmission:
         own_stream = stream in (
             engine.host_to_device_stream,
             engine.device_to_host_stream,
+            engine.fenced_device_to_host_stream,
         )
         # A caller's stream prepares indices in order with its own copies.
         self._index_stream = engine.index_stream if own_stream else stream
