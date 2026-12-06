@@ -343,6 +343,32 @@ def test_avatar_queued_canvas_and_timeline(tmp_path, start):
         sampling.prepare_video_request_for_queue(request)
 
 
+@pytest.mark.parametrize(
+    ("end", "start", "accepted"),
+    [
+        (0.125, 0.375, True),  # Both edges fall between sampled times.
+        (0.25, 0.5, True),  # The next prompt owns the sample at its start.
+        (0.5, 0.75, False),  # The previous prompt excludes its end.
+        (0.25, 1.25, False),  # The gap spans two samples.
+        (1.75, 2.5, True),  # The last sampled time of a 2 s clip is 1.5 s.
+        (1.5, 2.5, False),
+    ],
+)
+def test_avatar_prompt_gap_at_sample_time(end, start, accepted):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.timeline import (
+        parse_prompt_timeline,
+    )
+
+    prompt = [[0, end, "A"], [start, 3, "B"]]
+    if accepted:
+        segments = parse_prompt_timeline(prompt, duration=2)
+        assert segments[0].end == end
+        assert [s.start for s in segments] == ([0, start] if start < 2 else [0])
+    else:
+        with pytest.raises(ValueError, match="without gaps"):
+            parse_prompt_timeline(prompt, duration=2)
+
+
 @pytest.fixture(scope="module")
 def rotated_clip(tmp_path_factory):
     # Three 12-fps frames become six at the model's 24 fps.

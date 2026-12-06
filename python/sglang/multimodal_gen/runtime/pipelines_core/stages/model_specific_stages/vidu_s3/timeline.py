@@ -104,9 +104,14 @@ def _validate(
                 f"prompt timeline item {index} overlaps the previous segment"
             )
         if segment.start > previous_end + 1e-6:
-            if duration is None or previous_end < duration:
+            # Avatar samples the head at zero and the body every half-second.
+            # An interval ending at a sample excludes it; the next start includes it.
+            if duration is None or (
+                previous_end < duration
+                and math.ceil(previous_end * 2) / 2 < min(segment.start, duration)
+            ):
                 raise ValueError(
-                    "Vidu S3 prompt timeline must cover the clip without gaps"
+                    "Vidu S3 prompt timeline must cover sampled times without gaps"
                 )
         elif segment.start != previous_end:
             # The backbone selects captions using exact half-open intervals.
