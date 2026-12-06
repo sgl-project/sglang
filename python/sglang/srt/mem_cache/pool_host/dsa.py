@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_storage_page_align,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.pool_host.jit_kernels import dsa_indexer_host_jit_rows
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
@@ -201,8 +202,13 @@ class DSAIndexerPoolHost(HostKVCache):
         self.init_kv_buffer()
         # Each index page is one row for the transfer kernels, so the row size
         # is the page stride, not a per-token size.
+        self._jit_rows = dsa_indexer_host_jit_rows(
+            page_stride_bytes=self.indexer_page_stride_size
+            * self.indexer_dtype.itemsize,
+        )
         self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            element_size=self.indexer_page_stride_size * self.indexer_dtype.itemsize,
+            page_size=self._jit_rows.page_size,
+            element_size=self._jit_rows.row_bytes,
         )
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
@@ -321,7 +327,7 @@ class DSAIndexerPoolHost(HostKVCache):
             return
 
         self.can_use_write_back_jit = _is_cuda and can_use_write_back_jit_kernel(
-            element_size=self.indexer_page_stride_size * self.indexer_dtype.itemsize,
+            element_size=self._jit_rows.write_back_row_bytes[0],
         )
         staging_page_capacity = min(
             self.indexer_page_num, _WRITE_BACK_STAGING_PAGE_CHUNK
