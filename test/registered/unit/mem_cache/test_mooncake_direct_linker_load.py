@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MAX_RANGES_PER_READ,
     MooncakeDirectLinker,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
@@ -147,6 +148,36 @@ class TestGroupedLoad(CustomTestCase):
         # Groups of two layers carry two ranges per key; keys split over two threads.
         self.assertTrue(all(len(call) <= 2 for call in store.calls))
         self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3, 4])
+
+    def test_large_batch_caps_and_wave_aligns_ranges_per_read(self):
+        store = FakeStore()
+        linker = make_linker(
+            store,
+            num_layers=8,
+            layer_group=8,
+            threads=4,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        keys = [f"k{i}" for i in range(2500)]
+        index = load(linker, [[transfer(PoolName.KV, keys)]])
+        self.assertTrue(linker.layer_done_counter.finish(index))
+        max_keys = MAX_RANGES_PER_READ // 8
+        self.assertEqual(len(store.calls), 8)
+        self.assertTrue(all(len(call) <= max_keys for call in store.calls))
+        self.assertCountEqual(
+            [len(call) for call in store.calls],
+            [312, 313, 312, 313, 312, 313, 312, 313],
+        )
+        self.assertEqual(len(store.ranges), len(keys) * 8)
+        self.assertEqual(linker.layer_done_counter.order, list(range(8)))
+
+        with patch(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MAX_RANGES_PER_READ",
+            3,
+        ):
+            reads = linker._range_get_reads(PoolName.KV, ["a", "b"], [0, 1], range(8))
+        self.assertEqual([read[1] for read in reads], [["a"], ["b"]])
 
     def test_layers_complete_in_order_when_later_groups_finish_first(self):
         store = FakeStore(delay=lambda keys: 0.05 if keys == ["k0"] else 0)
