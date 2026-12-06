@@ -56,6 +56,7 @@ from sglang.srt.models.gemma4_causal import (
     Gemma4TextModel,
     load_tied_lm_head,
     pp_filter_load_weight,
+    reported_layer_range,
 )
 from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
@@ -275,6 +276,14 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         self.capture_aux_hidden_states = False
 
         self.post_init()
+
+    @property
+    def start_layer(self) -> int:
+        return reported_layer_range(self.language_model)[0]
+
+    @property
+    def end_layer(self) -> int:
+        return reported_layer_range(self.language_model)[1]
 
     @property
     def model(self):
