@@ -7,8 +7,8 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import (
@@ -1846,6 +1847,53 @@ class UnifiedLRUListBoundedRefreshTest(
             c, root, window_size=0, should_include=lambda _n: True
         )
         self.assertEqual(self._lru_order(lru), before)
+
+
+class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=128,
+        enable_mamba_extra_buffer=True,
+        hybrid_cache_checkpoints_level=2,
+        kv_size=1024,
+    )
+
+    def _checkpoint(self, cache, req, end):
+        req.kv.mamba_last_track_seqlen = end
+        cache.checkpoint(req, up_to=end)
+        return req.last_node
+
+    def _finish_session(self, cache, allocator, pool, base, output_len):
+        prompt = list(range(base, base + 192))
+        output = list(range(base + 500, base + 500 + output_len))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        self._checkpoint(cache, req, 128)
+        self._checkpoint(cache, req, len(prompt))
+        req.kv.mamba_last_track_seqlen = len(prompt) + len(output)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+        return prompt + output
+
+    def test_finished_request_end_outranks_its_prompt_end(self):
+        """Under window pressure a finished request's continuation must outlive
+        its prompt end, which it ranks ahead of once the request moves past it."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        histories = [
+            self._finish_session(cache, allocator, pool, base, 128)
+            for base in (10000, 20000)
+        ]
+
+        cache.evict_for_alloc(
+            KVDemand(window_tokens={name: cache.window_available_size(name) + 64})
+        )
+        for history in histories:
+            hit = match_prefix(cache, history + [3000])
+            self.assertEqual(hit.device_prefix_len, len(history))
+        cache.sanity_check()
 
 
 class TestUnifiedMambaLRUMatchRefresh(

@@ -60,6 +60,7 @@ def _shard(weight, scale, bounds, rank, world):
         row_start=lo,
         rows=hi - lo,
         host_table=None,
+        _offload_backend=None,
         peer=None,
         staged_by_scheduler=False,
         _sort_host_reads=False,
