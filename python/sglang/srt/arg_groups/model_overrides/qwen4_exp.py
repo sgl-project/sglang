@@ -94,4 +94,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."
         )
+    # A smaller Mamba state pool than the 0.9 fallback leaves the rest to KV, so
+    # multi-turn prefixes stay resident. Yields to an explicit value.
+    if cfg.max_mamba_cache_size is None and cfg.mamba_full_memory_ratio is None:
+        overrides["mamba_full_memory_ratio"] = 0.4
     return overrides
