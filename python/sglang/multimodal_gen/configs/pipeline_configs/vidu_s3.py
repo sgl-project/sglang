@@ -79,8 +79,8 @@ class ViduS3PipelineConfig(PipelineConfig):
             raise ValueError(
                 "Vidu S3 Pro is exported with four tensor-parallel weight slices"
             )
-        if server_args.num_gpus not in (1, 4):
-            raise ValueError("Vidu S3 Mini supports one or four GPUs")
+        if server_args.num_gpus not in (1, 2, 4):
+            raise ValueError("Vidu S3 Mini supports one, two, or four GPUs")
 
     def get_model_deployment_config(self):
         from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (

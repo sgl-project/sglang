@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+from functools import lru_cache
+
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
 
-def marked_video(frames: torch.Tensor) -> torch.Tensor:
-    """Apply the Vidu output mark after the last frame has been used for feedback."""
-    width, height = frames.size(-1), frames.size(-2)
-    size = max(18, width // 32)
+@lru_cache(maxsize=16)
+def _watermark_alpha_cpu(size: int) -> torch.Tensor:
     try:
         font = ImageFont.truetype("DejaVuSans.ttf", size=size)
     except OSError:
@@ -17,11 +17,20 @@ def marked_video(frames: torch.Tensor) -> torch.Tensor:
     mask = Image.new("L", (right - left + 1, bottom - top + 1))
     draw = ImageDraw.Draw(mask)
     draw.text((-left, -top), text, font=font, fill=255)
-    alpha = (
-        torch.from_numpy(np.array(mask))
-        .to(device=frames.device, dtype=torch.float32)
-        .div_(255)
-    )
+    return torch.from_numpy(np.array(mask, copy=True)).to(dtype=torch.float32).div_(255)
+
+
+@lru_cache(maxsize=16)
+def _watermark_alpha(size: int, device_str: str) -> torch.Tensor:
+    alpha = _watermark_alpha_cpu(size)
+    return alpha if device_str == "cpu" else alpha.to(device=device_str)
+
+
+def marked_video(frames: torch.Tensor) -> torch.Tensor:
+    """Apply the Vidu output mark after the last frame has been used for feedback."""
+    width, height = frames.size(-1), frames.size(-2)
+    size = max(18, width // 32)
+    alpha = _watermark_alpha(size, str(frames.device))
     pixels = frames.mul_(0.5).add_(0.5).clamp_(0, 1)
     h, w = alpha.shape
     h, w = min(h, height - 1), min(w, width - 1)

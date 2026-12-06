@@ -5,6 +5,7 @@ import os
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     cached_vae_call,
@@ -209,23 +210,32 @@ class ViduS3VisualEncodingStage(PipelineStage):
             )
         ]
 
-    def _encode(self, pixels, *, image):
+    def _encode(self, pixels, *, image, batch_tiles: bool = False):
         def compute():
             with self.use_declared_component(component_name="vae", module=self.vae):
-                return self.vae.encode(pixels, image=image)
+                return self.vae.encode(
+                    pixels,
+                    image=image,
+                    use_cache=False,
+                    batch_tiles=batch_tiles,
+                )
 
         return cached_vae_call(
             self.vae,
             "vidu_s3_encode",
-            (pixels, image),
+            (pixels, image, batch_tiles),
             compute,
             group=get_replica_group(),
         )
 
     def forward(self, batch, server_args):
-        batch.latents = self._encode(batch.extra.pop("source"), image=self.avatar)
+        batch_tiles = quality_allows(batch.quality, "lossless")
+        batch.latents = self._encode(
+            batch.extra.pop("source"), image=self.avatar, batch_tiles=batch_tiles
+        )
         batch.extra["reference_latents"] = [
-            self._encode(ref, image=True) for ref in batch.extra.pop("references")
+            self._encode(ref, image=True, batch_tiles=batch_tiles)
+            for ref in batch.extra.pop("references")
         ]
         self.finish_unused_declared_component(component_name="vae", module=self.vae)
         return batch
