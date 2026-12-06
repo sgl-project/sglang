@@ -434,18 +434,41 @@ class LRUFileEvictor:
                 self.file_path,
             )
             return False
-        # Credit reclaimed bytes instead of re-probing statvfs per victim;
-        # the final probe below catches filesystems that free space lazily.
-        free = fs[1]
+        minimum = self.min_free_bytes + value_bytes
+        if fs[1] >= minimum:
+            fs = self._fs_stats()
+            return fs is not None and fs[1] >= minimum
+
+        last_free = fs[1]
+        estimated_base = last_free
+        verified = None
+
+        def needs_eviction(reclaimed: int) -> bool:
+            nonlocal estimated_base, last_free, verified
+            if estimated_base + reclaimed < minimum:
+                return True
+            # A tracked size can overstate the space freed by unlink.
+            current = self._fs_stats()
+            if current is None:
+                verified = False
+                return False
+            if current[1] >= minimum:
+                verified = True
+                return False
+            if current[1] <= last_free:
+                verified = False
+                return False
+            last_free = current[1]
+            estimated_base = last_free - reclaimed
+            return True
+
         before_entries = len(self._lru)
-        self._evict_while(
-            lambda reclaimed: (free + reclaimed) - value_bytes < self.min_free_bytes
-        )
+        self._evict_while(needs_eviction)
         self._foreground_evicted_entries += before_entries - len(self._lru)
+        if verified is not None:
+            return verified
         fs = self._fs_stats()
-        if fs is None:
-            return False
-        return fs[1] - value_bytes >= self.min_free_bytes
+        return fs is not None and fs[1] >= minimum
 
     def _scan_existing_files(self, *, track_entries: bool) -> None:
         """Remove stale temp files and optionally seed the LRU (oldest first)."""
