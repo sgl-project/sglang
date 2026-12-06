@@ -87,19 +87,17 @@ def _resolve_deferred_spatial_shape(
             for material in plan.materials
             if material.material_chain == "image.target_canvas"
         ]
-        if len(candidates) not in {1, 2}:
-            raise ValueError(
-                f"fl2va requires one or two keyframe materials, got {len(candidates)}"
-            )
+        if not candidates:
+            raise ValueError("fl2va requires at least one keyframe material")
         for material in candidates:
-            if material.frame_index not in {0, -1}:
+            if material.frame_index is None or material.frame_index < -1:
                 raise ValueError(
-                    "fl2va deferred geometry requires semantic frame_index 0 or "
-                    f"-1, got {material.frame_index!r} for "
+                    "fl2va deferred geometry requires semantic frame_index -1 or "
+                    f"non-negative, got {material.frame_index!r} for "
                     f"conditions[{material.condition_index}]"
                 )
         # Select by semantic time, not request/material iteration order. The
-        # last-frame sentinel sorts after the first-frame anchor.
+        # last-frame sentinel sorts after every other keyframe.
         source = min(
             candidates,
             key=lambda material: (
@@ -109,7 +107,7 @@ def _resolve_deferred_spatial_shape(
             ),
         )
         geometry_source = (
-            "first_keyframe" if source.frame_index == 0 else "last_keyframe"
+            "last_keyframe" if source.frame_index == -1 else "first_keyframe"
         )
     else:
         raise ValueError(f"task {plan.task!r} has unsupported deferred target geometry")
