@@ -525,6 +525,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
         params = cls._cache_params()
         start, end = get_pp_indices(cls.TOTAL_LAYERS, pp_rank, pp_size)
         fake = SimpleNamespace(
+            _mamba2_spec_replay_enabled=False,
             mambaish_config=SimpleNamespace(mamba2_cache_params=params),
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
@@ -604,6 +605,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         from sglang.srt.runtime_context import get_schedule
 
         fake = SimpleNamespace(
+            _mamba2_spec_replay_enabled=False,
             mambaish_config=SimpleNamespace(
                 mamba2_cache_params=SimpleNamespace(
                     layers=[0, 1, 2, 3], mamba_cache_per_req=4 << 20
