@@ -401,23 +401,30 @@ def test_routed_scaling_opt_out():
 
 def test_weight_updates_rejected_per_model():
     # The mark sits on the model the config built, so a pipeline stage without
-    # MoE layers rejects too, while a draft that registers the target's lm_head
-    # (DSpark) does not.
-    class Target(torch.nn.Module):
+    # MoE layers rejects too. A draft that registers the target's lm_head
+    # (DSpark) does not, nor does one that builds its layers without the config
+    # (LongCat NextN with `mtp` in `disable_quant_module`).
+    class Stage(torch.nn.Module):
         def __init__(self, config, quant_config):
             super().__init__()
+            if config.drops_quant_config:
+                quant_config = None
+            self.proj = torch.nn.Linear(4, 4)
+            self.proj.quant_method = quant_config and W4AFp8MoEMethod(quant_config)
             self.lm_head = torch.nn.Linear(4, 4)
 
-    def build(backend):
+    def build(backend, drops_quant_config=False):
         with (
-            patch.object(loader, "get_model_architecture", return_value=(Target, "")),
+            patch.object(loader, "get_model_architecture", return_value=(Stage, "")),
             patch(
                 "sglang.srt.layers.moe.utils.get_moe_runner_backend",
                 return_value=backend,
             ),
         ):
             return loader._initialize_model(
-                SimpleNamespace(hf_config=None),
+                SimpleNamespace(
+                    hf_config=SimpleNamespace(drops_quant_config=drops_quant_config)
+                ),
                 SimpleNamespace(draft_model_idx=None),
                 W4AFp8Config(),
             )
@@ -430,6 +437,10 @@ def test_weight_updates_rejected_per_model():
     draft = torch.nn.Module()
     draft.lm_head = target.lm_head
     assert _unsupported_derived_weight_cache_error(draft) is None
+    unquantized_draft = build(
+        MoeRunnerBackend.FLASHINFER_CUTLASS, drops_quant_config=True
+    )
+    assert _unsupported_derived_weight_cache_error(unquantized_draft) is None
 
 
 def test_single_local_expert_scales_stay_put():

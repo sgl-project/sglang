@@ -369,9 +369,14 @@ def _initialize_model(
     model = model_class(**kwargs)
     check_stage_producers(model)
     # Mark the model the config built, not its layers: another model, such as a
-    # draft, may register some of those layers as its own.
+    # draft, may register some of those layers as its own. A model that dropped
+    # the config (LongCat NextN with `mtp` unquantized) built no layer from it.
     reason = getattr(quant_config, "derived_weight_cache_error", None)
-    if reason is not None:
+    if reason is not None and any(
+        getattr(getattr(module, "quant_method", None), "quant_config", None)
+        is quant_config
+        for module in model.modules()
+    ):
         model._derived_weight_cache_error = reason
     return model
 
