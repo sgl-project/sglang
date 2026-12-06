@@ -25,6 +25,7 @@ from sglang.srt.elastic_ep.topology import (
     physical_ep_rank_to_dp_rank,
 )
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
@@ -447,7 +448,12 @@ def ascend_allgather_row_sizes_for_batch(
             return getattr(metadata, "per_rank_actual_token", None)
         return None
 
-    if parallel.attn_cp_size != 1 or parallel.attn_dp_size == 1:
+    if parallel.attn_cp_size != 1:
+        return None
+    # A single DP replica still publishes its padded prefill total before TP slices it.
+    if parallel.attn_dp_size == 1 and (
+        not use_tp_attn_a2a_scatter or forward_batch.forward_mode != ForwardMode.EXTEND
+    ):
         return None
     dp_rows = forward_batch.global_num_tokens_padded_cpu
     if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:

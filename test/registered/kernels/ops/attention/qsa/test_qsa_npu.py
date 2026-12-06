@@ -165,6 +165,60 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
     )
 
 
+def test_qsa_verify_ring_preserves_previous_key():
+    from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
+    from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots
+
+    def rows(*shape):
+        return torch.empty(shape, dtype=torch.int32, device="npu")
+
+    # Four verify rows for request 1, then four padding rows.
+    indexer = SimpleNamespace(
+        compress_ratio=4,
+        graph_compressed_page_table=rows(8, 2),
+        graph_compressed_lengths=rows(8),
+        graph_write_locs=rows(8),
+        graph_prefix_lengths=rows(8),
+        decode_logical_positions=rows(8),
+        pending_ring_slots=rows(8),
+        graph_ring_group_locs=rows(8, 4),
+    )
+    metadata = SimpleNamespace(
+        indexer_metadata=indexer, sequence_lengths=rows(8), row_req_pool_indices=rows(8)
+    )
+    requests = torch.tensor([1, 0], device="npu", dtype=torch.int32)
+    table = torch.arange(512, device="npu", dtype=torch.int32).view(2, 256)
+    launch_graph_metadata(
+        mode=1,  # target verify
+        bs=2,
+        num_rows=8,
+        seq_lens=torch.tensor([101, 0], device="npu", dtype=torch.int32),
+        req_pool_indices=requests,
+        extend_lens=None,
+        extend_len=4,
+        num_padding=1,
+        metadata=metadata,
+        req_to_token=table,
+        pool=SimpleNamespace(qsa_compressed_page_size=32, qsa_ring_size=8),
+    )
+
+    # Store 101..104 together. The group ending at 103 must still read key 100.
+    ring = torch.full((16,), -1, device="npu")
+    ring[8 + 100 % 8] = 100
+    ring[indexer.pending_ring_slots[:4].long()] = torch.arange(101, 105, device="npu")
+    members = indexer.graph_ring_group_locs[2].long()
+    assert ring[members].tolist() == [100, 101, 102, 103]
+    assert indexer.pending_ring_slots[4:].tolist() == [0] * 4
+    eager = build_group_ring_slots(
+        req_pool_indices=requests,
+        sequence_ids=requests.new_zeros(1),
+        group_end_positions=requests.new_tensor([103]),
+        compress_ratio=4,
+        ring_size=8,
+    )
+    torch.testing.assert_close(members, eager[0])
+
+
 @pytest.mark.parametrize(
     "mode,batch_size,heads",
     [
@@ -193,6 +247,7 @@ def test_qsa_graph_request_updates(mode, batch_size, heads, runtime_context):
     index_q = torch.ones(rows, 4, 128, device="npu", dtype=k.dtype)
     pool = SimpleNamespace(
         qsa_compress_ratio=4,
+        qsa_ring_size=4,
         qsa_block_topk=512,
         qsa_index_kv_heads=1,
         qsa_index_head_dim=128,

@@ -179,6 +179,13 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        self._mc2_mask = None
+        if self.moe_ascend_ops_config.decode == "low_latency" and self._mc2_capacity > 0:
+            # All decode graph sizes take a slice of the same true/false table.
+            self._mc2_mask = (
+                torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
+            )
         # Resolved once per layer: the symmetric EP buffer identity is the
         # process group and the model geometry is fixed at load time.
         self._mega_moe_symm_buffer: Any = None
@@ -332,7 +339,7 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
-        pad_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        pad_bs = self._mc2_capacity
         if pad_bs and num_tokens > pad_bs:
             raise ValueError(
                 f"ascend_ops decode got {num_tokens} tokens on this rank but "
@@ -450,29 +457,16 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states.new_zeros((padded_bs, hidden_states.shape[1])),
                 topk_ids.new_zeros((padded_bs, topk_ids.shape[1])),
                 topk_weights.new_zeros((padded_bs, topk_weights.shape[1])),
-                torch.zeros(padded_bs, dtype=torch.bool, device=hidden_states.device),
-                0,
             )
-        padded_x, padded_ids, padded_weights, mask, filled = bufs
+            self._pad_buffers[key] = bufs
+        padded_x, padded_ids, padded_weights = bufs
 
+        # MC2 dispatch and combine use the mask to skip the unused rows.
         padded_x[:num_tokens] = hidden_states
         padded_ids[:num_tokens] = topk_ids
         padded_weights[:num_tokens] = topk_weights
 
-        mask[:num_tokens] = True
-        if filled > num_tokens:
-            padded_x[num_tokens:filled] = 0
-            padded_ids[num_tokens:filled] = 0
-            padded_weights[num_tokens:filled] = 0
-            mask[num_tokens:filled] = False
-
-        self._pad_buffers[key] = (
-            padded_x,
-            padded_ids,
-            padded_weights,
-            mask,
-            num_tokens,
-        )
+        mask = self._mc2_mask.narrow(0, padded_bs - num_tokens, padded_bs)
         return padded_x, padded_ids, padded_weights, mask
 
     def _combine_mc2(
