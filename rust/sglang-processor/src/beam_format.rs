@@ -290,7 +290,7 @@ pub(crate) enum BeamPrefixState {
     Outside,
     InThinking,
     InContent,
-    InToolCall { tool_name: String },
+    InToolCall { tool_name: String, body: String },
 }
 
 /// The assistant-turn suffix of `prefix` after the last `<|start|>assistant` anchor.
@@ -304,11 +304,23 @@ pub(crate) fn beam_assistant_tail(prefix: &str) -> &str {
 /// Which Beam region `prefix` leaves open after the last `<|start|>assistant`.
 pub(crate) fn beam_prefix_region_state(prefix: &str) -> BeamPrefixState {
     let empty = HashMap::new();
-    let (state, _, _, _) = scan_beam_regions(prefix, "", &empty, false);
+    beam_prefix_region_state_with_keys(prefix, &empty, false)
+}
+
+/// Like [`beam_prefix_region_state`], honoring constrained JSON-parameter closer shielding.
+pub(crate) fn beam_prefix_region_state_with_keys(
+    prefix: &str,
+    json_keys: &HashMap<String, HashSet<String>>,
+    constrained: bool,
+) -> BeamPrefixState {
+    let (state, tail, _, _) = scan_beam_regions(prefix, "", json_keys, constrained);
     match state {
         RawRegionState::InContent => BeamPrefixState::InContent,
         RawRegionState::InThinking => BeamPrefixState::InThinking,
-        RawRegionState::InToolCall { tool_name } => BeamPrefixState::InToolCall { tool_name },
+        RawRegionState::InToolCall { tool_name } => BeamPrefixState::InToolCall {
+            tool_name,
+            body: tail,
+        },
         RawRegionState::Outside => BeamPrefixState::Outside,
     }
 }
@@ -2240,10 +2252,11 @@ mod tests {
         );
         assert_eq!(
             beam_prefix_region_state(
-                "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>"
+                "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"cmd\">\npwd"
             ),
             BeamPrefixState::InToolCall {
-                tool_name: "bash".to_owned()
+                tool_name: "bash".to_owned(),
+                body: "<rfl:parameter name=\"cmd\">\npwd".to_owned(),
             }
         );
     }

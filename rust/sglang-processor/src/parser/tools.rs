@@ -363,179 +363,30 @@ fn forward_unknown_tools() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-fn scan_json_value_slice(text: &str, mut pos: usize) -> Option<(&str, usize)> {
-    let bytes = text.as_bytes();
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    let start = pos;
-    let &first = bytes.get(pos)?;
-    match first {
-        b'"' => {
-            pos += 1;
-            let mut escape = false;
-            while pos < bytes.len() {
-                let b = bytes[pos];
-                pos += 1;
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    return Some((&text[start..pos], pos));
-                }
-            }
-            None
-        }
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            let mut in_string = false;
-            let mut escape = false;
-            while pos < bytes.len() {
-                let b = bytes[pos];
-                pos += 1;
-                if in_string {
-                    if escape {
-                        escape = false;
-                    } else if b == b'\\' {
-                        escape = true;
-                    } else if b == b'"' {
-                        in_string = false;
-                    }
-                } else {
-                    match b {
-                        b'"' => in_string = true,
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                return Some((&text[start..pos], pos));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            None
-        }
-        _ => {
-            while pos < bytes.len()
-                && !matches!(
-                    bytes[pos],
-                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-                )
-            {
-                pos += 1;
-            }
-            (pos > start).then_some((&text[start..pos], pos))
-        }
-    }
-}
-
-/// Extract `(name, raw_params_json)` pairs from a forced JSON tool object or array
-/// without decoding parameter numbers through `serde_json::Value` (preserving arbitrary-
-/// precision integers > `u64::MAX`, matching Python `json.loads` / `json.dumps`).
-fn extract_raw_tool_calls(text: &str) -> Option<Vec<(String, Option<&str>)>> {
-    let bytes = text.as_bytes();
-    let skip_ws = |mut p: usize| {
-        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-            p += 1;
-        }
-        p
-    };
-    let parse_object = |mut pos: usize| -> Option<((String, Option<&str>), usize)> {
-        if *bytes.get(pos)? != b'{' {
-            return None;
-        }
-        pos = skip_ws(pos + 1);
-        let mut name: Option<String> = None;
-        let mut parameters: Option<&str> = None;
-        let mut arguments: Option<&str> = None;
-        if *bytes.get(pos)? == b'}' {
-            return None;
-        }
-        loop {
-            let (key_raw, next) = scan_json_value_slice(text, pos)?;
-            let key = serde_json::from_str::<String>(key_raw).ok()?;
-            pos = skip_ws(next);
-            if *bytes.get(pos)? != b':' {
-                return None;
-            }
-            let (val_raw, next) = scan_json_value_slice(text, pos + 1)?;
-            match key.as_str() {
-                "name" => name = Some(serde_json::from_str::<String>(val_raw).ok()?),
-                "parameters" => parameters = Some(val_raw),
-                "arguments" => arguments = Some(val_raw),
-                _ => {
-                    python_json_reencode(val_raw)?;
-                }
-            }
-            pos = skip_ws(next);
-            match *bytes.get(pos)? {
-                b',' => pos = skip_ws(pos + 1),
-                b'}' => {
-                    pos += 1;
-                    break;
-                }
-                _ => return None,
-            }
-        }
-        Some(((name?, parameters.or(arguments)), pos))
-    };
-
-    let mut pos = skip_ws(0);
-    let &first = bytes.get(pos)?;
-    let mut calls = Vec::new();
-    match first {
-        b'{' => {
-            let (call, next) = parse_object(pos)?;
-            pos = skip_ws(next);
-            if pos != bytes.len() {
-                return None;
-            }
-            calls.push(call);
-        }
-        b'[' => {
-            pos = skip_ws(pos + 1);
-            if *bytes.get(pos)? == b']' {
-                pos = skip_ws(pos + 1);
-                return (pos == bytes.len()).then_some(calls);
-            }
-            loop {
-                let (call, next) = parse_object(pos)?;
-                calls.push(call);
-                pos = skip_ws(next);
-                match *bytes.get(pos)? {
-                    b',' => pos = skip_ws(pos + 1),
-                    b']' => {
-                        pos = skip_ws(pos + 1);
-                        break;
-                    }
-                    _ => return None,
-                }
-            }
-            if pos != bytes.len() {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    Some(calls)
-}
-
 /// Parse a generic forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
 /// `[{"name": ..., "parameters": ...}]`) when `required`/named falls back from native
 /// structural tags to `json_schema` (`entrypoints/openai/serving_chat.py:3365-3409`).
-/// Preserves unknown tool names, arbitrary-precision integers, and Python
-/// `json.dumps(..., ensure_ascii=False)` formatting (including quoted JSON strings).
+/// Preserves unknown tool names and matches Python's unary `orjson.loads` + `json.dumps`
+/// path (including 64-bit integer -> float overflow and quoted JSON strings).
 pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> {
-    let raw_calls = extract_raw_tool_calls(text.trim())?;
-    let mut calls = Vec::with_capacity(raw_calls.len());
-    for (name, params_raw) in raw_calls {
-        let arguments = match params_raw {
-            Some(raw) => python_json_reencode(raw)?,
-            None => "{}".to_owned(),
-        };
+    let parsed = serde_json::from_str::<Value>(text.trim()).ok()?;
+    let items = match parsed {
+        Value::Array(items) => items,
+        Value::Object(obj) if obj.get("name").and_then(Value::as_str).is_some() => {
+            vec![Value::Object(obj)]
+        }
+        _ => return None,
+    };
+    let mut calls = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object()?;
+        let name = obj.get("name")?.as_str()?.to_owned();
+        let params = obj
+            .get("parameters")
+            .or_else(|| obj.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let arguments = python_json(&params, false);
         calls.push(ToolCallResponse {
             id: tool_call_id(),
             tp: ToolCallType::Function,
@@ -1726,12 +1577,13 @@ mod tests {
             .collect();
         assert_eq!(str_args, "\"abc\"");
 
-        // R4-2: arbitrary-precision integers > u64::MAX keep exact digits in unary and streaming.
+        // R5-C: unary matches Python `orjson.loads` (u64 overflow -> f64) + `json.dumps`;
+        // streaming matches Python `json.loads` + `json.dumps` (exact big-int digits).
         let big_json = r#"{"name":"ok","parameters":{"counter":18446744073709551617}}"#;
         let big_unary = parse_json_array_tool_calls(big_json).expect("big int unary");
         assert_eq!(
             big_unary[0].function.arguments,
-            "{\"counter\": 18446744073709551617}"
+            "{\"counter\": 1.8446744073709552e+19}"
         );
         let mut big_stream = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
         let mut big_args = String::new();

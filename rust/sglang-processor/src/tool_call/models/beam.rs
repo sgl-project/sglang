@@ -6,10 +6,10 @@ use serde_json::Value;
 
 use crate::beam_format::{
     BeamPrefixState, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, beam_json_param_keys,
-    beam_prefix_region_state, closer_prefix_at_eof, coerce_xml_value, find_beam_tool_closer,
-    find_earliest_literal, find_tool_opener, hoist_json_schema_defs, longest_literal_prefix_hold,
-    parse_xml_parameters_with_json_keys, partial_tool_opener_len, resolve_property_schema,
-    schema_types,
+    beam_prefix_region_state_with_keys, closer_prefix_at_eof, coerce_xml_value,
+    find_beam_tool_closer, find_earliest_literal, find_tool_opener, hoist_json_schema_defs,
+    longest_literal_prefix_hold, parse_xml_parameters_with_json_keys, partial_tool_opener_len,
+    resolve_property_schema, schema_types,
 };
 use crate::py::python_dict;
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
@@ -76,23 +76,23 @@ impl BeamToolDetector {
             .is_some_and(|v| {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             });
-        let prefix_state = if constrained && !prefix.is_empty() {
-            beam_prefix_region_state(prefix)
+        let prefix_state = if !prefix.is_empty() {
+            beam_prefix_region_state_with_keys(prefix, &json_keys, constrained)
         } else {
             BeamPrefixState::Outside
         };
         let (state, ended_at_answer) = match &prefix_state {
-            BeamPrefixState::InContent => (ToolState::Outside, true),
-            BeamPrefixState::InThinking => (ToolState::InThinking, false),
-            BeamPrefixState::InToolCall { tool_name } => (
+            BeamPrefixState::InContent if constrained => (ToolState::Outside, true),
+            BeamPrefixState::InThinking if constrained => (ToolState::InThinking, false),
+            BeamPrefixState::InToolCall { tool_name, body } => (
                 ToolState::InCall {
                     name: tool_name.clone(),
-                    body: String::new(),
+                    body: body.clone(),
                     name_streamed: false,
                 },
                 false,
             ),
-            BeamPrefixState::Outside => (ToolState::Outside, false),
+            _ => (ToolState::Outside, false),
         };
         Self {
             known_tools,
@@ -358,6 +358,9 @@ impl BeamToolDetector {
 
 impl ToolDetector for BeamToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
+        if matches!(self.prefix_state, BeamPrefixState::InToolCall { .. }) {
+            return true;
+        }
         if !self.constrained {
             return find_tool_opener(text).is_some();
         }
@@ -404,17 +407,17 @@ impl ToolDetector for BeamToolDetector {
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
         let (state, ended_at_answer) = match &self.prefix_state {
-            BeamPrefixState::InContent => (ToolState::Outside, true),
-            BeamPrefixState::InThinking => (ToolState::InThinking, false),
-            BeamPrefixState::InToolCall { tool_name } => (
+            BeamPrefixState::InContent if self.constrained => (ToolState::Outside, true),
+            BeamPrefixState::InThinking if self.constrained => (ToolState::InThinking, false),
+            BeamPrefixState::InToolCall { tool_name, body } => (
                 ToolState::InCall {
                     name: tool_name.clone(),
-                    body: String::new(),
+                    body: body.clone(),
                     name_streamed: false,
                 },
                 false,
             ),
-            BeamPrefixState::Outside => (ToolState::Outside, false),
+            _ => (ToolState::Outside, false),
         };
         let mut detector = Self {
             known_tools: self.known_tools.clone(),
@@ -541,5 +544,47 @@ mod tests {
         let (sn, sc) = stream_det.parse_stream(literal, true);
         assert_eq!(sn, literal);
         assert!(sc.is_empty());
+    }
+
+    #[test]
+    fn prefix_open_tool_call_preserves_body_across_prompt_and_output() {
+        // Completed parameter in prefix + `<|call|>` in output (unconstrained & constrained).
+        let completed_prefix = "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>\
+<rfl:parameter name=\"cmd\">\npwd\n</rfl:parameter>";
+        for constrained in [false, true] {
+            let det =
+                BeamToolDetector::new_with_prefix(&bash_tool(), constrained, completed_prefix);
+            assert!(det.has_tool_call("<|call|>"));
+            let (normal, calls) = det.parse_non_stream("<|call|>");
+            assert!(normal.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "bash");
+            assert_eq!(calls[0].parameters, "{\"cmd\": \"pwd\"}");
+
+            let mut sdet =
+                BeamToolDetector::new_with_prefix(&bash_tool(), constrained, completed_prefix);
+            let (sn, sc) = sdet.parse_stream("<|call|>", true);
+            assert!(sn.is_empty());
+            assert_eq!(sc.len(), 1);
+            assert_eq!(sc[0].name, "bash");
+            assert_eq!(sc[0].parameters, "{\"cmd\": \"pwd\"}");
+        }
+
+        // Parameter split across prompt (`pre`) and output (`fix`).
+        let split_prefix = "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>\
+<rfl:parameter name=\"cmd\">\npre";
+        let suffix = "fix\n</rfl:parameter><|call|>";
+        let det = BeamToolDetector::new_with_prefix(&bash_tool(), false, split_prefix);
+        let (_, calls) = det.parse_non_stream(suffix);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].parameters, "{\"cmd\": \"prefix\"}");
+
+        let mut sdet = BeamToolDetector::new_with_prefix(&bash_tool(), true, split_prefix);
+        let (_, sc1) = sdet.parse_stream("fix\n</rfl:parameter>", false);
+        assert!(sc1.is_empty());
+        let (_, sc2) = sdet.parse_stream("<|call|>", true);
+        assert_eq!(sc2.len(), 1);
+        assert_eq!(sc2[0].name, "bash");
+        assert_eq!(sc2[0].parameters, "{\"cmd\": \"prefix\"}");
     }
 }

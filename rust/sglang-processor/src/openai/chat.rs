@@ -1155,21 +1155,34 @@ fn valid_tool_call(call: &Value) -> bool {
             })
 }
 
+/// Pydantic v2 lax `bool` (`render/models/pydantic_dump.rs:pydantic_bool`).
+fn is_pydantic_bool(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(n) => matches!(n.as_f64(), Some(0.0 | 1.0)),
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "1" | "off" | "on" | "f" | "t" | "false" | "true" | "n" | "y" | "no" | "yes"
+        ),
+        _ => false,
+    }
+}
+
 /// `protocol.py:Tool`: `type` defaults to `"function"` (non-null string) and `function.name` is required.
 pub fn valid_tool_definition(tool: &Value) -> bool {
     let Some(tool) = tool.as_object() else {
         return false;
     };
     tool.get("type").is_none_or(Value::is_string)
-        && optional(tool, "defer_loading", Value::is_boolean)
+        && optional(tool, "defer_loading", is_pydantic_bool)
         && tool
             .get("function")
             .and_then(Value::as_object)
             .is_some_and(|function| {
                 function.get("name").is_some_and(Value::is_string)
                     && optional(function, "description", Value::is_string)
-                    && optional(function, "strict", Value::is_boolean)
-                    && optional(function, "defer_loading", Value::is_boolean)
+                    && optional(function, "strict", is_pydantic_bool)
+                    && optional(function, "defer_loading", is_pydantic_bool)
             })
 }
 
@@ -2281,6 +2294,16 @@ mod tests {
             &json!({"role": "root", "content": "s", "tools": [{"type": "function", "function": {"name": "f"}}]}),
             true
         ));
+        // R5-B: Pydantic lax booleans accepted; invalid bool strings rejected.
+        assert!(valid_tool_definition(&json!({
+            "type": "function",
+            "defer_loading": "yes",
+            "function": {"name": "f", "strict": 1, "defer_loading": 0}
+        })));
+        assert!(!valid_tool_definition(&json!({
+            "type": "function",
+            "function": {"name": "f", "strict": "notabool"}
+        })));
 
         // JSON-answer + tools keeps `tool_grammar == false` and `grammar_start == AtAnswer`.
         let json_answer_body = json!({

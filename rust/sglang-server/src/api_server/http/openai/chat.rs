@@ -2848,14 +2848,30 @@ mod tests {
         assert_eq!(raw["messages"][1]["role"], "latest_reminder");
         assert!(raw["messages"][1]["tools"].is_array());
 
-        // R4-4: malformed `latest_reminder.tools` is rejected before stripping.
-        let invalid = serde_json::json!({
+        // R4-4 & R5-B: lax Pydantic bool (`strict: 1`) on `latest_reminder.tools` passes
+        // and is excluded from effective tools; malformed values (`[null]` or `"notabool"`) fail.
+        let lax_valid = serde_json::json!({
             "model": "m",
             "messages": [
-                {"role": "latest_reminder", "content": "note", "tools": [null]},
+                {"role": "latest_reminder", "content": "note", "tools": [{"type": "function", "function": {"name": "f", "strict": 1}}]},
                 {"role": "user", "content": "hi"}
             ]
         });
-        assert!(super::normalize_for_dynamo(&invalid).is_err());
+        let lax_norm = super::normalize_for_dynamo(&lax_valid).unwrap();
+        assert!(lax_norm["messages"][0].get("tools").is_none());
+
+        for bad_tools in [
+            serde_json::json!([null]),
+            serde_json::json!([{"type": "function", "function": {"name": "f", "strict": "notabool"}}]),
+        ] {
+            let invalid = serde_json::json!({
+                "model": "m",
+                "messages": [
+                    {"role": "latest_reminder", "content": "note", "tools": bad_tools},
+                    {"role": "user", "content": "hi"}
+                ]
+            });
+            assert!(super::normalize_for_dynamo(&invalid).is_err());
+        }
     }
 }

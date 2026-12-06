@@ -57,19 +57,19 @@ impl BeamThinkDetector {
             open_reasoning: String::new(),
         };
         if options.beam_grammar_start != Some(BeamGrammarStart::FromStart) {
-            let primed = options
-                .rendered_prefix
-                .as_deref()
-                .map(beam_assistant_tail)
-                .filter(|tail| !tail.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    options
-                        .previous_content
-                        .as_deref()
-                        .filter(|prev| !prev.is_empty())
-                        .map(|prev| format!("{CONTENT_OPEN}{prev}"))
-                });
+            // Trust `rendered_prefix` even when its assistant tail is empty (e.g., an
+            // assistant message ending in literal `<|start|>assistant` starts a fresh turn).
+            let primed = match options.rendered_prefix.as_deref() {
+                Some(prefix) => {
+                    let tail = beam_assistant_tail(prefix);
+                    (!tail.is_empty()).then(|| tail.to_owned())
+                }
+                None => options
+                    .previous_content
+                    .as_deref()
+                    .filter(|prev| !prev.is_empty())
+                    .map(|prev| format!("{CONTENT_OPEN}{prev}")),
+            };
             if let Some(primed) = primed {
                 let _ = detector.push(&primed);
                 detector.prefix_tail = detector.buf.len();
@@ -455,5 +455,22 @@ mod tests {
         sc.push_str(&c3);
         assert_eq!(sr, "plan");
         assert_eq!(sc, "42");
+
+        // R5-A: empty assistant tail after literal `<|start|>assistant` in `rendered_prefix`
+        // starts a fresh turn and does NOT fall back to `previous_content`.
+        let fresh_opts = ReasoningOptions {
+            force_reasoning: Some(true),
+            previous_content: Some("literal <|start|>assistant".into()),
+            rendered_prefix: Some(format!(
+                "...<|start|>assistant{CONTENT_OPEN}literal <|start|>assistant"
+            )),
+            ..Default::default()
+        };
+        let mut fresh_det = BeamThinkDetector::new(&fresh_opts);
+        let (fr, fc) = fresh_det.parse(&format!(
+            "{THINK_OPEN}plan<|end|><|start|>assistant{CONTENT_OPEN}42"
+        ));
+        assert_eq!(fr, "plan");
+        assert_eq!(fc, "42");
     }
 }
