@@ -7,10 +7,7 @@ import torch
 
 from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 from sglang.srt.distributed import get_pp_indices
-from sglang.srt.models.qwen3_5 import (
-    Qwen3_5MoeForConditionalGeneration,
-    _refreshes_rope_cos_sin,
-)
+from sglang.srt.models.qwen3_5 import _refreshes_rope_cos_sin
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -30,17 +27,6 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
         with torch.no_grad():
             model.model.embed_tokens.weight.fill_(torch.nan)
         return model
-
-    @staticmethod
-    def _get_num_fused_shared_experts(layers, start_layer, end_layer):
-        model = SimpleNamespace(
-            model=SimpleNamespace(
-                layers=layers,
-                start_layer=start_layer,
-                end_layer=end_layer,
-            )
-        )
-        return Qwen3_5MoeForConditionalGeneration._get_num_fused_shared_experts(model)
 
     def test_mtp_loads_vl_target_embedding_for_last_pp_stage(self):
         model = self._make_mtp_weight_loader_stub()

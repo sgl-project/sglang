@@ -27,6 +27,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -84,11 +85,10 @@ class Qwen3NextForCausalLMMTP(Qwen3NextForCausalLM):
         )
         self.logits_processor = LogitsProcessor(config)
         # Mirror Qwen3NextForCausalLM.__init__'s shared-expert fusion setup so
-        # the inherited load_weights() can find the attribute on the MTP path.
-        # We compute it from the actual MTP MoE layer (1 layer with is_nextn=True),
-        # not hardcode it — when the layer's MoE pre-fuses the shared expert,
-        # load_weights must remap mlp.shared_expert.* into the fused slot.
-        self.num_fused_shared_experts = self._get_num_fused_shared_experts()
+        # the inherited load_weights() can find the attribute on the MTP path:
+        # when the layer's MoE fuses the shared expert, load_weights must remap
+        # mlp.shared_expert.* into the fused slot.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         if self.num_fused_shared_experts > 1:
             raise ValueError(
                 "Qwen3-Next MTP shared expert fusion currently supports exactly one "

@@ -813,7 +813,10 @@ def resolve_shared_experts_config(
     model_class, hf_config, quant_config
 ) -> SharedExpertsConfig:
     """Resolve a model layout before construction; fusion requires both hooks.
-    ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``."""
+    ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``.
+    A class whose MoE blocks append the fused shared columns themselves says so
+    with ``shared_experts_appended_by_layer``; its routers then write none, and
+    Waterfill (which appends them in the router) stays off."""
     disabled = get_exec().moe.disable_shared_experts_fusion
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
@@ -828,10 +831,16 @@ def resolve_shared_experts_config(
         num_fused = 0
     else:
         num_fused = count_fusable(hf_config)
+    appended_by_layer = bool(
+        getattr(model_class, "shared_experts_appended_by_layer", False)
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
-        use_waterfill=num_fused > 0 and get_exec().moe.enable_waterfill,
+        use_waterfill=(
+            num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
+        ),
+        appended_by_layer=appended_by_layer,
     )
 
 

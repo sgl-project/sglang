@@ -2529,11 +2529,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if prepare is not None:
             prepare(model_runner)
 
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen4ExpVLModel.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen4ExpVLModel.num_fusable_shared_experts(hf_config)
 
     def __init__(
         self,
