@@ -403,6 +403,33 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+def _kv_cache_dtype_label(cfg: Any, model_config) -> str:
+    """The KV cache label the model runner will resolve. Under "auto", a
+    checkpoint whose quant config declares an FP8 KV cache gets fp8_e4m3."""
+    if cfg.kv_cache_dtype != "auto" or model_config.quantization is None:
+        return cfg.kv_cache_dtype
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+    from sglang.srt.model_loader.loader import built_quant_config
+
+    quant_config = built_quant_config(
+        model_config,
+        LoadConfig(
+            download_dir=cfg.download_dir,
+            model_loader_extra_config=cfg.model_loader_extra_config,
+        ),
+    )
+    label, _ = configure_kv_cache_dtype(
+        server_args_kv_cache_dtype="auto",
+        quant_config=quant_config,
+        model_dtype=model_config.dtype,
+        is_draft_worker=False,
+        is_dflash=False,
+        speculative_draft_attention_backend=None,
+    )
+    return label
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -417,7 +444,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             handles the model's head dims, otherwise use triton.
     2. Models with MLA Architecture and using FA3
         2.1 We will use FA3 backend on hopper, or Triton with an fp8_e4m3 KV
-            cache when no phase backend or prefill CP is set.
+            cache (set by --kv-cache-dtype or declared by the checkpoint)
+            when no phase backend or prefill CP is set.
         2.2 We will use Flashinfer backend on blackwell.
         2.3 Otherwise, we will use triton backend.
     """
@@ -483,10 +511,10 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             # and a backend set for only one phase keep FA3: Triton has no
             # prefill CP path, and one explicit phase should not move the other.
             if (
-                cfg.kv_cache_dtype == "fp8_e4m3"
-                and not cfg.enable_prefill_cp
+                not cfg.enable_prefill_cp
                 and cfg.prefill_attention_backend is None
                 and cfg.decode_attention_backend is None
+                and _kv_cache_dtype_label(cfg, model_config) == "fp8_e4m3"
             ):
                 return "triton"
             return "fa3"

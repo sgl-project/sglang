@@ -15,6 +15,8 @@ from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
@@ -1756,34 +1758,90 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
 
 class TestHopperDefaultMlaBackendFp8Kv(CustomTestCase):
     """Hopper MLA leaves fa3, which casts the whole FP8 latent pool to BF16
-    every forward, for triton when the KV cache is fp8_e4m3."""
+    every forward, for triton when the KV cache is fp8_e4m3, whether
+    --kv-cache-dtype sets it or the checkpoint declares it under auto."""
 
-    def _default(self, kv_cache_dtype, **overrides):
+    def _default(
+        self,
+        kv_cache_dtype,
+        quant_config=None,
+        hopper=True,
+        **overrides,
+    ):
         fields = dict(
             kv_cache_dtype=kv_cache_dtype,
             enable_prefill_cp=False,
             prefill_attention_backend=None,
             decode_attention_backend=None,
+            download_dir=None,
+            model_loader_extra_config={},
         )
         fields.update(overrides)
         server_args = SimpleNamespace(**fields)
-        with override_platform(
-            is_sail=False,
-            is_hopper_with_cuda_12_3=True,
-            is_sm100=False,
-            is_hip=False,
-            has_flashinfer=True,
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV2ForCausalLM"]),
+            quantization=None if quant_config is None else quant_config.get_name(),
+            dtype=torch.bfloat16,
+        )
+        with (
+            override_platform(
+                is_sail=False,
+                is_hopper_with_cuda_12_3=hopper,
+                is_sm100=not hopper,
+                is_hip=False,
+                has_flashinfer=True,
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.built_quant_config",
+                return_value=quant_config,
+            ),
         ):
             return base_module.get_default_attn_backend(
-                server_args,
-                use_mla_backend=True,
-                model_config=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=["DeepseekV2ForCausalLM"])
-                ),
+                server_args, use_mla_backend=True, model_config=model_config
             )
+
+    @staticmethod
+    def _fp8_checkpoint(kv_cache_quant_algo):
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+        config = {"quant_method": "fp8", "activation_scheme": "dynamic"}
+        if kv_cache_quant_algo is not None:
+            config["kv_cache_quant_algo"] = kv_cache_quant_algo
+        return Fp8Config.from_config(config)
+
+    @staticmethod
+    def _compressed_tensors_fp8_kv_checkpoint():
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+
+        fp8 = {"num_bits": 8, "type": "float", "symmetric": True}
+        return CompressedTensorsConfig.from_config(
+            {
+                "format": "float-quantized",
+                "quant_method": "compressed-tensors",
+                "ignore": [],
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": dict(fp8, strategy="channel", dynamic=False),
+                        "input_activations": dict(fp8, strategy="token", dynamic=True),
+                    }
+                },
+                "kv_cache_scheme": dict(fp8, strategy="tensor", dynamic=False),
+            }
+        )
 
     def test_fp8_e4m3_kv_uses_triton(self):
         self.assertEqual(self._default("fp8_e4m3"), "triton")
+
+    def test_checkpoint_declared_fp8_kv_uses_triton(self):
+        for quant_config in (
+            self._fp8_checkpoint("FP8"),
+            self._compressed_tensors_fp8_kv_checkpoint(),
+        ):
+            with self.subTest(quant_config=quant_config.get_name()):
+                self.assertEqual(self._default("auto", quant_config), "triton")
 
     def test_other_kv_dtypes_keep_fa3(self):
         # fp8_e5m2 still returns fa3 here; _attention_backend_fa3_fp8_fallback
@@ -1791,6 +1849,16 @@ class TestHopperDefaultMlaBackendFp8Kv(CustomTestCase):
         for kv_cache_dtype in ("auto", "bf16", "fp8_e5m2"):
             with self.subTest(kv_cache_dtype=kv_cache_dtype):
                 self.assertEqual(self._default(kv_cache_dtype), "fa3")
+
+    def test_checkpoint_without_fp8_kv_keeps_fa3(self):
+        self.assertEqual(self._default("auto", self._fp8_checkpoint(None)), "fa3")
+
+    def test_explicit_kv_dtype_overrides_checkpoint(self):
+        for kv_cache_dtype in ("bf16", "fp8_e5m2"):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype):
+                self.assertEqual(
+                    self._default(kv_cache_dtype, self._fp8_checkpoint("FP8")), "fa3"
+                )
 
     def test_prefill_cp_keeps_fa3(self):
         self.assertEqual(self._default("fp8_e4m3", enable_prefill_cp=True), "fa3")
@@ -1800,6 +1868,17 @@ class TestHopperDefaultMlaBackendFp8Kv(CustomTestCase):
             with self.subTest(field=field):
                 self.assertEqual(
                     self._default("fp8_e4m3", **{field: "flashmla"}), "fa3"
+                )
+
+    def test_blackwell_keeps_flashinfer(self):
+        for kv_cache_dtype, quant_config in (
+            ("fp8_e4m3", None),
+            ("auto", self._fp8_checkpoint("FP8")),
+        ):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype):
+                self.assertEqual(
+                    self._default(kv_cache_dtype, quant_config, hopper=False),
+                    "flashinfer",
                 )
 
 
