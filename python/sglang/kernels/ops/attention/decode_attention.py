@@ -92,12 +92,16 @@ def _head_tiles_first(batch: int, head_tiles: int, core_count: int) -> bool:
     launch ``batch`` blocks apart, so once the batch nears the SM count each tile
     refetches that KV from DRAM; with the tiles adjacent they share it through L2.
     """
-    # Measured with 2, 4 and 8 head tiles at batch 32-256: from 2/3 of the SM count up
-    # L40S gains up to 2.5x and A100 up to 1.17x, below it L40S loses up to 12%; H200
-    # gains nothing, so SM8x only. ROTATE_BATCH needs batch on axis 0; HIP is not SM8x.
-    return (
-        head_tiles > 1 and batch * 3 >= core_count * 2 and current_arch().is_sm(major=8)
-    )
+    if head_tiles < 2 or not current_arch().is_sm(major=8):
+        return False
+    # Measured on L40S (142 SMs) and A100 (108 SMs) at batch 32-256: with 4 and 8 head
+    # tiles every shape gains from 2/3 of the SM count up (L40S up to 2.5x, A100 up to
+    # 1.17x); two tiles still lose 1-3% at 1k context until about 9/10. Below these
+    # L40S loses up to 12%. H200 gains nothing, so SM8x only, which also keeps HIP out:
+    # ROTATE_BATCH needs batch on axis 0.
+    if head_tiles == 2:
+        return batch * 10 >= core_count * 9
+    return batch * 3 >= core_count * 2
 
 
 # gfx950 wants 32 where the HIP path otherwise takes 16. That is the model it was picked
