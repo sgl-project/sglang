@@ -1365,9 +1365,22 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
             ;; \
           *rocm72*) \
             echo "[Triton] ROCm 7.2: installing pinned wheels from ${TRITON_INDEX_URL}"; \
-            pip uninstall -y triton-rocm || true && \
-            PIP_NO_CACHE_DIR=1 pip install --extra-index-url ${TRITON_INDEX_URL} \
-                "triton==${TRITON_VERSION}" "triton-kernels==${TRITON_KERNELS_VERSION}"; \
+            pip uninstall -y triton-rocm || true; \
+            # When pypi.amd.com fails to serve an index page, pip logs that only
+            # at debug level and falls back to PyPI's unrelated triton-kernels
+            # 0.1.0 ("No matching distribution found"). Retry, and print pip's
+            # debug line so the HTTP error shows in the build log.
+            for attempt in 1 2 3; do \
+              PIP_NO_CACHE_DIR=1 pip install --log /tmp/pip-triton.log \
+                  --extra-index-url ${TRITON_INDEX_URL} \
+                  "triton==${TRITON_VERSION}" "triton-kernels==${TRITON_KERNELS_VERSION}" \
+                && break; \
+              grep -h "Could not fetch URL" /tmp/pip-triton.log || true; \
+              if [ "${attempt}" = 3 ]; then exit 1; fi; \
+              echo "[Triton] install attempt ${attempt} failed; retrying in $((attempt * 30))s"; \
+              sleep $((attempt * 30)); \
+            done; \
+            rm -f /tmp/pip-triton.log; \
             ;; \
         esac \
      && python3 -c "import torch; from importlib.metadata import version; v = version('triton'); k = version('triton-kernels'); assert torch.version.hip is not None, torch.__version__; print(f'[Triton] ROCm Torch {torch.__version__}, Triton {v}, triton-kernels {k}')"; \
