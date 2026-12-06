@@ -43,6 +43,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+
+# a module import: it imports this package back, so its names resolve at call time
+from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -1665,19 +1668,32 @@ class USPAttention(nn.Module):
         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
 
         The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
-        fewer of them on the wire; None when the backend offers no format.
+        fewer of them on the wire. A request that opted into FP8 exchanges
+        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
+        None when neither applies.
         """
         if (
-            not envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
-            or torch.compiler.is_compiling()
+            torch.compiler.is_compiling()
             or get_request_skip_softmax_params() is not None
         ):
             return None
+        qkv_format = None
         # duck-typed impls that are not AttentionImpl subclasses offer no format
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
-        if offer is None:
-            return None
-        qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        world = get_ulysses_parallel_world_size()
+        if (
+            qkv_format is None
+            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
+        ):
+            metadata = get_forward_context().attn_metadata
+            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                world,
+                q.shape[-1],
+            )
         if qkv_format is None:
             return None
         return ulysses_attention_in_format(qkv_format, q, k, v)
