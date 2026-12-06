@@ -148,6 +148,43 @@ def test_synthetic_warmup_rejected_before_building_request(variant, mode, resolu
     config.validate_server_args(args)
 
 
+@pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
+@pytest.mark.parametrize("num_gpus", [1, 2, 4])
+def test_mini_accepts_one_two_or_four_gpus(variant, num_gpus):
+    args = SimpleNamespace(
+        model_variant=variant,
+        warmup_mode="off",
+        warmup_resolutions=None,
+        nnodes=1,
+        dp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
+        ring_degree=1,
+        encoder_parallel=None,
+        num_gpus=num_gpus,
+        tp_size=None,
+    )
+    ViduS3PipelineConfig().validate_server_args(args)
+
+
+def test_mini_rejects_unsupported_gpu_count():
+    args = SimpleNamespace(
+        model_variant="editing-mini",
+        warmup_mode="off",
+        warmup_resolutions=None,
+        nnodes=1,
+        dp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
+        ring_degree=1,
+        encoder_parallel=None,
+        num_gpus=3,
+        tp_size=None,
+    )
+    with pytest.raises(ValueError, match="one, two, or four"):
+        ViduS3PipelineConfig().validate_server_args(args)
+
+
 def test_vidu_repo_requires_the_publisher_id():
     assert is_registered_diffusion_model_path("GensPI/Vidu-S3")
     assert not is_registered_diffusion_model_path("other/Vidu-S3")
