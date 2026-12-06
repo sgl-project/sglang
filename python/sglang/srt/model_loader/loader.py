@@ -4416,13 +4416,14 @@ def get_model_loader(
             "Same model path for both training and inference."
         )
 
-        # Set quantization to FP8 for native SGLang support
+        # The model config resolved the method from this load format
+        # (ModelConfig(load_format=...)); the loader only checks it.
         if model_config and not model_config.quantization:
-            logger.info(
-                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
-                "Model will be loaded with FP8 infrastructure"
+            raise ValueError(
+                "load_format=flash_rl builds the model with FP8, but its model "
+                "config resolved no quantization method; build the ModelConfig "
+                "with load_format='flash_rl'."
             )
-            model_config.quantization = "fp8"
 
         return QuantizedRLModelLoader(load_config)
 

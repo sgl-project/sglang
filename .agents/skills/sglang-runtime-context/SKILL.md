@@ -183,9 +183,10 @@ bag to override at all.
   adjustment"), the MoE runner and all-to-all choices
   (`get_model().moe_backends`) and the quantization method the model is built
   with (`get_model().quantization`: the method `ModelConfig` resolved, which a
-  scope binds over the launch's `--quantization`; code on a draft that asks how
-  the target is quantized calls `target_model_quantization()`), one
-  `ModelExecutionConfig` per role. Who selects
+  scope binds over the launch's `--quantization`; a load format that quantizes
+  the checkpoint itself, such as `flash_rl`, is part of that resolution, and code
+  on a draft that asks how the target is quantized calls
+  `target_model_quantization()`), one `ModelExecutionConfig` per role. Who selects
   them: a runner's `ModelRunner.model_context()` for everything it loads, builds,
   captures and executes; `model_role_scope(role)` / `draft_model_scope()` for
   code without a runner in hand (a speculative worker building its draft, or
