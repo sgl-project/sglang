@@ -7,7 +7,11 @@ import torch
 from sglang.srt.constants import is_health_check_request
 from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    MHATokenToKVPoolMXFP8,
+    MiniMaxSparseKVPool,
+)
 
 NestedInts = Sequence[int] | Sequence[Sequence[int]]
 
@@ -142,6 +146,28 @@ def _state_indices(
         ]
         return _to_page_indices_gpu(kv_full, pool.page_size)
     return None
+
+
+def reject_mxfp8_checksum_with_decode_radix(
+    pool,
+    *,
+    disaggregation_mode: str,
+    decode_radix_cache: bool,
+    pd_role_switch: bool,
+) -> None:
+    """Refuse a plain MXFP8 pool whose checksum can meet a decode radix hit.
+    A prefill worker counts when a role switch can flip it to decode."""
+    decode_radix_reachable = decode_radix_cache and (
+        disaggregation_mode == "decode"
+        or (disaggregation_mode == "prefill" and pd_role_switch)
+    )
+    if isinstance(pool, MHATokenToKVPoolMXFP8) and decode_radix_reachable:
+        raise ValueError(
+            "MXFP8 KV cache with --disaggregation-enable-kv-checksum does not "
+            "support --disaggregation-decode-enable-radix-cache, also reachable "
+            "through --enable-pd-role-switch: prefill resends the block scales "
+            "of a cached prefix, and the checksum cannot detect the overwrite."
+        )
 
 
 class KvChecksumComputer:

@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.checksum import (
     _state_indices,
     is_health_check_req,
     page_indices_for_request,
+    reject_mxfp8_checksum_with_decode_radix,
 )
 from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
@@ -29,6 +30,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
@@ -227,6 +230,45 @@ class TestKvChecksumStateIndices(unittest.TestCase):
                 result = _state_indices(scheduler, req, seq_len=32, start_idx=0)
                 self.assertEqual(result.tolist(), [slots[1]])
                 allocator.state_ids.assert_called_once_with("mamba")
+
+
+class TestKvChecksumDecodeRadixGuard(unittest.TestCase):
+    def test_plain_mxfp8_checksum_rejects_reachable_decode_radix(self):
+        # Prefill resends a cached prefix's block scales and both peers digest
+        # them, so only a plain MXFP8 pool that can meet a decode radix hit fails.
+        mxfp8 = Mock(spec=MHATokenToKVPoolMXFP8)
+        swa = Mock(spec=SWAKVPool)
+        cases = (
+            (mxfp8, "decode", True, False, True),
+            (mxfp8, "prefill", True, True, True),
+            (mxfp8, "decode", False, False, False),
+            (mxfp8, "prefill", True, False, False),
+            (swa, "decode", True, False, False),
+            (swa, "prefill", True, True, False),
+        )
+        for pool, mode, radix, role_switch, rejected in cases:
+            with self.subTest(
+                pool=type(pool).__name__,
+                mode=mode,
+                radix=radix,
+                role_switch=role_switch,
+            ):
+
+                def check():
+                    reject_mxfp8_checksum_with_decode_radix(
+                        pool,
+                        disaggregation_mode=mode,
+                        decode_radix_cache=radix,
+                        pd_role_switch=role_switch,
+                    )
+
+                if rejected:
+                    with self.assertRaisesRegex(
+                        ValueError, "disaggregation-decode-enable-radix-cache"
+                    ):
+                        check()
+                else:
+                    check()
 
 
 class TestKvChecksumHealthCheck(unittest.TestCase):

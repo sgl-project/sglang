@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
     page_indices_for_request,
+    reject_mxfp8_checksum_with_decode_radix,
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
@@ -379,6 +380,12 @@ class PrefillBootstrapQueue:
         ).set_network_waiter(_send_waiter(self.scheduler))
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
+            reject_mxfp8_checksum_with_decode_radix(
+                self.token_to_kv_pool,
+                disaggregation_mode=get_disagg().disaggregation_mode,
+                decode_radix_cache=get_disagg().disaggregation_decode_enable_radix_cache,
+                pd_role_switch=get_disagg().enable_pd_role_switch,
+            )
             kv_args = self.kv_manager.kv_args
             self.kv_checksum_signature = kv_layout_signature(kv_args)
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
