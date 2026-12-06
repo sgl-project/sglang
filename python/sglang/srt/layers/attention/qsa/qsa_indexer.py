@@ -322,6 +322,8 @@ class QSAIndexer(MultiPlatformOp):
         is_extend = metadata.compress_member_rows is not None
         if not state_stored:
             if state_slots is None:
+                state_slots = getattr(metadata, "pending_ring_slots", None)
+            if state_slots is None:
                 state_slots = self._pending_ring_slots(
                     metadata, logical_positions, is_extend
                 )
@@ -341,36 +343,64 @@ class QSAIndexer(MultiPlatformOp):
                 "QSA metadata is missing the precomputed write plan; the "
                 "sparse-attention backend derives it from the batch lengths"
             )
-        if metadata.write_locs.numel() == 0:
+        has_chunk_writes = metadata.write_locs.numel() > 0
+        has_ring_writes = (
+            is_extend
+            and getattr(metadata, "ring_write_locs", None) is not None
+            and metadata.ring_write_locs.numel() > 0
+            and metadata.compress_group_ring_locs is not None
+        )
+        if not has_chunk_writes and not has_ring_writes:
             return
-        group_end_positions = metadata.compress_group_positions.long()
-        compressed_locs = metadata.write_locs
-        if is_extend:
-            # Extend chunks are group-aligned; each planned group lies in this forward,
-            # so read its members from the packed chunk tensors.
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
+        if has_chunk_writes:
+            group_end_positions = metadata.compress_group_positions.long()
+            compressed_locs = metadata.write_locs
+            if is_extend:
+                # Extend chunks are group-aligned; each planned group lies in this forward,
+                # so read its members from the packed chunk tensors.
+                member_rows = metadata.compress_member_rows.long()
+                group_locs = member_rows[:, None] + torch.arange(
+                    self.compress_ratio, device=member_rows.device, dtype=torch.long
+                )
+                source_keys = token_k
+                group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
+                source_rope = metadata.extend_rope_matrix
+                if source_rope is None:
+                    source_rope = build_rope_position_matrix(
+                        rope_positions, token_k.shape[0]
+                    )
+            else:
+                # Paged eager rows (speculative fallback) complete at most one
+                # group each; its members are exactly the pending ring window.
+                group_locs = metadata.compress_group_ring_locs
+                if group_locs is None:
+                    group_locs = self._group_ring_slots(
+                        metadata,
+                        group_end_positions,
+                        metadata.compress_sequence_ids.long(),
+                    )
+                source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
+                source_rope = pool.qsa_rope_position_buffer
+            self._compress_and_store_groups(
+                pool, group_locs, compressed_locs, source_keys, source_rope
             )
-            source_keys = token_k
-            group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
-            source_rope = metadata.extend_rope_matrix
-            if source_rope is None:
-                source_rope = build_rope_position_matrix(
-                    rope_positions, token_k.shape[0]
-                )
-        else:
-            # Paged eager rows (speculative fallback) complete at most one
-            # group each; its members are exactly the pending ring window.
-            group_locs = metadata.compress_group_ring_locs
-            if group_locs is None:
-                group_locs = self._group_ring_slots(
-                    metadata,
-                    group_end_positions,
-                    metadata.compress_sequence_ids.long(),
-                )
-            source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
-            source_rope = pool.qsa_rope_position_buffer
+        if has_ring_writes:
+            self._compress_and_store_groups(
+                pool,
+                metadata.compress_group_ring_locs,
+                metadata.ring_write_locs,
+                pool.get_qsa_key_state_buffer(self.layer_id),
+                pool.qsa_rope_position_buffer,
+            )
+
+    def _compress_and_store_groups(
+        self,
+        pool,
+        group_locs: torch.Tensor,
+        compressed_locs: torch.Tensor,
+        source_keys: torch.Tensor,
+        source_rope: torch.Tensor,
+    ) -> None:
         if self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
