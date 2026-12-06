@@ -4652,6 +4652,12 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
+                    kv_layout=token_to_kv_pool.get_swa_key_layout(),
+                    extra_kv_layout=(
+                        None
+                        if extra_k_cache is None
+                        else token_to_kv_pool.get_extra_key_layout(layer_id)
+                    ),
                 )[0]
             else:
                 if _is_xpu:

@@ -13,6 +13,7 @@ stride (nope_dim + rope_dim*2) per token, and scales are stored in a
 separate region at the end of each page.
 """
 
+import inspect
 import logging
 import math
 from functools import lru_cache
@@ -22,6 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 
@@ -297,10 +299,117 @@ def flashinfer_dsv4_decode_supports_num_heads(num_heads: int, num_tokens: int) -
     return num_tokens <= decode_max_tokens and num_heads in supported_heads
 
 
+@lru_cache(maxsize=1)
+def flashinfer_supports_dsv41_kv() -> bool:
+    """Whether the installed FlashInfer decodes the V4.1 records (``ue8m0_g32``
+    main cache, optional V41_FP4 extra cache) in its SM120 sparse MLA."""
+    try:
+        from flashinfer.mla._sparse_mla_sm120 import _sparse_mla_sm120_paged_attention
+    except (AttributeError, ImportError):
+        return False
+    return (
+        "extra_fp4" in inspect.signature(_sparse_mla_sm120_paged_attention).parameters
+    )
+
+
+def _flashinfer_dsv41_scale_format(kv_layout: KVLayout) -> str:
+    return "ue8m0_g32_inline" if kv_layout.is_interleaved else "ue8m0_g32"
+
+
+def _flash_mla_flashinfer_dsv41(
+    q,
+    k_cache,
+    indices,
+    topk_length,
+    attn_sink,
+    head_dim_v,
+    softmax_scale,
+    extra_k_cache,
+    extra_indices,
+    extra_topk_length,
+    kv_layout: KVLayout,
+    extra_kv_layout: Optional[KVLayout],
+):
+    """V4.1 records read in place: FlashInfer takes the pool's page size and
+    padded page stride, so no page split is needed."""
+    from flashinfer.mla._sparse_mla_sm120 import (
+        _DECODE_MAX_TOKENS as _FI_DECODE_MAX_TOKENS,
+    )
+    from flashinfer.mla._sparse_mla_sm120 import (
+        _sparse_mla_sm120_paged_attention,
+    )
+    from flashinfer.mla._sparse_mla_sm120._api import _decode_dsv4_num_splits
+    from flashinfer.mla._sparse_mla_sm120._policy import (
+        _MODEL_TYPE_DSV4_1,
+        _decode_scratch_heads,
+    )
+
+    q2 = q.squeeze(1) if q.ndim == 4 else q
+    num_tokens, num_heads, _ = q2.shape
+    dev = q2.device
+    idx = indices.squeeze(1) if indices.dim() == 3 else indices
+    kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
+    extra_idx = None
+    extra_kv_u8 = None
+    if extra_k_cache is not None:
+        extra_kv_u8 = (
+            extra_k_cache.view(torch.uint8)
+            if extra_k_cache.dtype != torch.uint8
+            else extra_k_cache
+        )
+        extra_idx = (
+            extra_indices.squeeze(1) if extra_indices.dim() == 3 else extra_indices
+        )
+    output = torch.empty(
+        num_tokens, num_heads, head_dim_v, dtype=torch.bfloat16, device=dev
+    )
+    out_lse = torch.empty(num_tokens, num_heads, dtype=torch.float32, device=dev)
+    mid_out = mid_lse = None
+    if num_tokens <= _FI_DECODE_MAX_TOKENS:
+        num_splits = _decode_dsv4_num_splits(
+            idx.shape[-1],
+            extra_idx.shape[-1] if extra_idx is not None else 0,
+            model_type=_MODEL_TYPE_DSV4_1,
+        )
+        scratch_heads = _decode_scratch_heads(num_heads)
+        mid_out = torch.empty(
+            num_tokens,
+            scratch_heads,
+            num_splits,
+            head_dim_v,
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        mid_lse = torch.empty(
+            num_tokens, scratch_heads, num_splits, dtype=torch.float32, device=dev
+        )
+    _sparse_mla_sm120_paged_attention(
+        q2,
+        kv_u8,
+        idx,
+        output,
+        out_lse,
+        softmax_scale,
+        d_v=head_dim_v,
+        kv_scale_format=_flashinfer_dsv41_scale_format(kv_layout),
+        topk_length=topk_length,
+        attn_sink=attn_sink,
+        extra_kv_cache=extra_kv_u8,
+        extra_indices=extra_idx,
+        extra_topk_length=extra_topk_length,
+        mid_out=mid_out,
+        mid_lse=mid_lse,
+        extra_fp4=extra_kv_layout is not None and extra_kv_layout.is_fp4,
+    )
+    return (output.unsqueeze(1), None)
+
+
 def flash_mla_with_kvcache_sm120(**kwargs):
     """SM120 FlashMLA sparse decode entry point.
 
     Dispatches to FlashInfer (default if available), Triton, or PyTorch fallback.
+    ``kv_layout`` / ``extra_kv_layout`` name the caches' page formats; the V4.1
+    layouts are read by FlashInfer only.
     """
     q = kwargs["q"]
     k_cache = kwargs["k_cache"]
@@ -314,6 +423,27 @@ def flash_mla_with_kvcache_sm120(**kwargs):
     extra_k_cache = kwargs.get("extra_k_cache")
     extra_indices = kwargs.get("extra_indices_in_kvcache")
     extra_topk_length = kwargs.get("extra_topk_length")
+    kv_layout = kwargs.get("kv_layout", KVLayout.V4)
+    extra_kv_layout = kwargs.get("extra_kv_layout")
+
+    if kv_layout is not KVLayout.V4:
+        assert _sm120_default_backend == "flashinfer", (
+            f"the {kv_layout.value} KV layout on SM120 is read by FlashInfer only"
+        )
+        return _flash_mla_flashinfer_dsv41(
+            q=q,
+            k_cache=k_cache,
+            indices=indices,
+            topk_length=topk_length,
+            attn_sink=attn_sink,
+            head_dim_v=head_dim_v,
+            softmax_scale=softmax_scale,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices,
+            extra_topk_length=extra_topk_length,
+            kv_layout=kv_layout,
+            extra_kv_layout=extra_kv_layout,
+        )
 
     if _sm120_default_backend == "flashinfer":
         if q.shape[0] > SM120_DECODE_MAX_TOKENS:
