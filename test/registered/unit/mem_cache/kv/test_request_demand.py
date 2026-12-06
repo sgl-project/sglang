@@ -29,7 +29,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 PAGE = 128
 WINDOW = 4096
@@ -147,7 +147,6 @@ def _retired_peak(
         req_to_token_pool=cache.req_to_token_pool,
         token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
         forward_mode=ForwardMode.EXTEND,
-        enable_overlap=overlap,
     )
     allocated = peak = 0
     with (
@@ -155,7 +154,9 @@ def _retired_peak(
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
         patch(
             "sglang.srt.managers.schedule_batch.get_schedule",
-            return_value=SimpleNamespace(chunked_prefill_size=chunk),
+            return_value=SimpleNamespace(
+                chunked_prefill_size=chunk, launches_before_result=overlap
+            ),
         ),
     ):
         branching = (
