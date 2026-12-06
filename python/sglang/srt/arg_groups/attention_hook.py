@@ -226,6 +226,12 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "TRTLLM FMHAv2 prefill on SM120 does not support "
                 "fp8_e4m3 KV cache or skip-softmax."
             )
+        if get_platform().is_sm100 and cfg.kv_cache_dtype == "fp8_e5m2":
+            # trtllm-gen FMHA rejects E5M2 K/V at the first forward.
+            raise ValueError(
+                "TRTLLM MHA backend on SM100 does not support fp8_e5m2 KV cache; "
+                "use --kv-cache-dtype fp8_e4m3 or another attention backend."
+            )
         if decode_backend == "trtllm_mha" and not (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
         ):
