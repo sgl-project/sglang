@@ -2,6 +2,7 @@
 determinism (two ROCm Triton miscompilations showed up only as nondeterminism); its experts on
 AITER's fused MoE: the load-time MXFP4 requantization and the output against an FP32 reference."""
 
+import os
 import sys
 from types import SimpleNamespace
 
@@ -907,6 +908,48 @@ def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
         state=state, gate_cap=GATE_CAP, up_cap=UP_CAP
     )
     assert configs.keys() == _ALL_32.keys()
+
+
+@_needs_gfx950
+@pytest.mark.parametrize("fp8", [False, True])
+def test_intree_table_keeps_block_m_32_for_inkling2_small_decode(
+    monkeypatch, tmp_path, fp8
+):
+    """With the in-tree fused-MoE rows installed, AITER's own resolver picks, for every decode bucket of
+    Inkling-2-Small at TP8, a two-stage config that reads the fused front's input (block_m 32, pre-quantized MX);
+    a row tuned again with another tile or mode would silently turn the front off."""
+    pytest.importorskip("aiter")
+    import aiter.fused_moe as fused_moe
+    from aiter import dtypes
+
+    from sglang.srt.models.inkling_common import inkling2_moe_aiter
+    from sglang.srt.utils.aiter_tuned_tables import TABLES, install_intree_table
+
+    table = next(t for t in TABLES if t.env == "AITER_CONFIG_FMOE")
+    if table.env in os.environ:
+        monkeypatch.setenv(table.env, os.environ[table.env])
+    else:
+        monkeypatch.delenv(table.env, raising=False)
+    monkeypatch.setattr(fused_moe, "cfg_2stages", None)
+    fused_moe.get_2stage_cfgs.cache_clear()
+    install_intree_table(table, table.csv_paths(), out_dir=str(tmp_path))
+    # one EP8 rank of Inkling-2-Small: 48 local experts, hidden 4608, intermediate 2304 (FP4 packs two per byte)
+    pack = 1 if fp8 else 2
+    state = SimpleNamespace(
+        w13=torch.empty(48, 2 * 2304, 4608 // pack, device="meta"),
+        w2=torch.empty(48, 4608, 2304 // pack, device="meta"),
+        gate_mode="interleave" if fp8 else "separated",
+        quant_dtype=dtypes.fp8 if fp8 else dtypes.fp4x2,
+    )
+    try:
+        configs = inkling2_moe_aiter.decode_configs(
+            state=state, gate_cap=GATE_CAP, up_cap=UP_CAP
+        )
+    finally:
+        fused_moe.get_2stage_cfgs.cache_clear()
+    assert configs.keys() == _ALL_32.keys()
+    for bucket, config in configs.items():
+        assert inkling2_moe_aiter._front_fits(config, 32), (bucket, config)
 
 
 if __name__ == "__main__":
