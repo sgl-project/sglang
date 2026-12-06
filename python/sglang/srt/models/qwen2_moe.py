@@ -195,8 +195,7 @@ def qwen_shared_experts_fusion_disable_reason(
     *,
     fuses_on_cuda: bool,
 ) -> Optional[str]:
-    """Why a Qwen-style checkpoint cannot fuse its shared expert on a platform
-    where the family fuses, or None."""
+    """Why a Qwen checkpoint cannot fuse on this platform, or None."""
     if not _qwen_fuses_on_this_platform(fuses_on_cuda):
         return None
     if can_fuse_shared_expert(config, quant_config):
@@ -207,8 +206,7 @@ def qwen_shared_experts_fusion_disable_reason(
 def num_fusable_qwen_shared_experts(
     config: PretrainedConfig, *, fuses_on_cuda: bool
 ) -> int:
-    """How many shared experts a Qwen-style MoE block fuses, when the gate
-    above admits the checkpoint."""
+    """The number of shared experts a Qwen MoE block fuses."""
     if not _qwen_fuses_on_this_platform(fuses_on_cuda):
         return 0
     num_shared_experts = get_num_shared_experts(config)

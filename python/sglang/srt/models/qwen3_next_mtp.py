@@ -85,10 +85,7 @@ class Qwen3NextForCausalLMMTP(Qwen3NextForCausalLM):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
-        # Mirror Qwen3NextForCausalLM.__init__'s shared-expert fusion setup so
-        # the inherited load_weights() can find the attribute on the MTP path:
-        # when the layer's MoE fuses the shared expert, load_weights must remap
-        # mlp.shared_expert.* into the fused slot.
+        # The inherited loader remaps shared-expert weights into this fused slot.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         if self.num_fused_shared_experts > 1:
             raise ValueError(

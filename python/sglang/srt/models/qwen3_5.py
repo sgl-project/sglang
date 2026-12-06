@@ -214,8 +214,6 @@ _GDN_FUSED_QKVZBA_RATIOS = (
 
 
 def _disable_shared_experts_fusion() -> bool:
-    # Read lazily, from the layout the model's fusion gate resolved before its
-    # layers build (``_qwen3_5_shared_experts_fusion_disable_reason``).
     return is_shared_experts_fusion_disabled()
 
 
@@ -2996,14 +2994,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
-
-    On ROCm an MXFP4 checkpoint cannot fuse, and the model still wants the
-    #25885 multi-streaming path. The CuTe DSL all-reduce fusion's deferred
-    finalize needs the shared expert as a separate, gated local contribution;
-    it cannot consume a shared slot fused into routed MoE. Asked once per model
-    role, before the model is built, so it resolves the text config itself --
-    it is handed whichever config the entry class takes.
-    """
+    ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
+    Accepts either the entry config or its text config."""
     text_config = getattr(hf_config, "text_config", hf_config)
     if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
         return None

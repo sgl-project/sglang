@@ -22,9 +22,7 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
 
     @property
     def num_captured_shared_columns(self) -> int:
-        """Shared columns in a captured routed-experts row: the router's, or
-        the ones Waterfill appends. None when the MoE block appends them after
-        the capture."""
+        """Shared columns captured after the routed ids; zero if appended later."""
         return 0 if self.appended_by_layer else self.num_fused_shared_experts
 
 

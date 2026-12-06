@@ -811,11 +811,9 @@ def shared_experts_fusion_reads_quant_config(model_class) -> bool:
 def resolve_shared_experts_config(
     model_class, hf_config, quant_config
 ) -> SharedExpertsConfig:
-    """Resolve a model layout before construction; fusion requires both hooks.
-    ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``.
-    A class whose MoE blocks append the fused shared columns themselves says so
-    with ``shared_experts_appended_by_layer``; its routers then write none, and
-    Waterfill (which appends them in the router) stays off."""
+    """Resolve the model's shared-expert layout before construction.
+    Class hooks decide fusion and layer-appended columns; ``quant_config`` is
+    read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
