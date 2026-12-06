@@ -136,6 +136,8 @@ def test_offline_video(tmp_path, variant, assets):
             "generate",
             "--model-path",
             os.environ.get("MODEL_PATH", "GensPI/Vidu-S3"),
+            "--revision",
+            "21b5036cd7c5d8834fab0d92f737c15ac1de0ccd",
             "--model-variant",
             variant,
             "--num-gpus",

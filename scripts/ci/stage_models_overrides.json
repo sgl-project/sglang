@@ -3,7 +3,9 @@
   "by_suite": {
     "base-b-diffusion-test-4-gpu-b200": [
       "GensPI/Vidu-S3",
+      "Wan-AI/Wan2.2-TI2V-5B",
       "black-forest-labs/FLUX.2-dev",
+      "facebook/wav2vec2-base-960h",
       "google/t5gemma-9b-9b-prefixlm-it",
       "ideogram-ai/ideogram-4-fp8"
     ]

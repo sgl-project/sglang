@@ -1,8 +1,9 @@
 {
   "_comment": "Read by prefetch_hf_models.py from the workflow's own commit, never from a PR. It downloads every loadable file of a repo at main unless the repo's entry here names `revisions` (instead of main), `patterns` (the only files to fetch), or `skip` (why it is never prefetched).",
   "repos": {
-    "GensPI/Vidu-S3": {"patterns": ["model_index.json", "avatar-*/backbone/quantized/*", "editing-*/backbone/quantized/*", "refiner/*/quantized/*", "lightvae/decoder.safetensors", "audio_vae/config.json", "audio_vae/model.safetensors"]},
+    "GensPI/Vidu-S3": {"revisions": ["21b5036cd7c5d8834fab0d92f737c15ac1de0ccd"], "patterns": ["model_index.json", "avatar-*/backbone/quantized/*", "editing-*/backbone/quantized/*", "refiner/*/quantized/*", "lightvae/decoder.safetensors", "audio_vae/config.json", "audio_vae/model.safetensors"]},
     "Qwen/Qwen2-1.5B-Instruct-GGUF": {"patterns": ["qwen2-1_5b-instruct-q4_k_m.gguf"]},
+    "Wan-AI/Wan2.2-TI2V-5B": {"patterns": ["Wan2.2_VAE.pth"]},
     "baidu/Unlimited-OCR": {"revisions": ["07dea832e22aefee32ad281d4b80551282e1c168"]},
     "baidu/Unlimited-OCR-2": {"revisions": ["5632329a32e103d5f1add270681e0f5c1233c6e4"]},
     "meta-models/Muse-Spark-Open-816B-A42B-NVFP4": {"skip": "its stage downloads it with HF_MUSE_SPARK_TOKEN, never on PR runs"},
