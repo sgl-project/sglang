@@ -141,6 +141,26 @@ class TestHybridLinearPool(PoolPatcherHelper, CustomTestCase):
             ):
                 install_canary(model_runner=runner)
 
+    def test_install_rejects_hierarchical_cache(self):
+        """Hybrid canary rows do not participate in HiCache backup/load."""
+        runner = SimpleNamespace(token_to_kv_pool=self.pool)
+        with (
+            patch(
+                "sglang.srt.kv_canary.api.CanaryConfig.from_env",
+                return_value=self.config,
+            ),
+            patch(
+                "sglang.srt.kv_canary.api.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.kv_canary.api.get_memory",
+                return_value=SimpleNamespace(enable_hierarchical_cache=True),
+            ),
+            self.assertRaisesRegex(ValueError, "unsupported with hierarchical cache"),
+        ):
+            install_canary(model_runner=runner)
+
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
     def test_real_kv_sources_above_4_raises(self):

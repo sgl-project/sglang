@@ -22,6 +22,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_memory,
     get_parallel,
     get_spec,
 )
@@ -59,11 +60,17 @@ def install_canary(
 
     pool = model_runner.token_to_kv_pool
     disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode != "null" and isinstance(pool, HybridLinearKVPool):
-        raise ValueError(
-            "kv-canary: HybridLinearKVPool is unsupported with prefill/decode "
-            "disaggregation"
-        )
+    if isinstance(pool, HybridLinearKVPool):
+        if disaggregation_mode != "null":
+            raise ValueError(
+                "kv-canary: HybridLinearKVPool is unsupported with prefill/decode "
+                "disaggregation"
+            )
+        if get_memory().enable_hierarchical_cache:
+            raise ValueError(
+                "kv-canary: HybridLinearKVPool is unsupported with hierarchical "
+                "cache (--enable-hierarchical-cache)"
+            )
 
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
