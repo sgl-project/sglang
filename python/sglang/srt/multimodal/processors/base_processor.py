@@ -61,6 +61,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import envs, logger
+from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
@@ -232,7 +233,13 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
 def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
     # Every served vision tower casts pixel values to its patch-embed dtype,
     # the model dtype, before any arithmetic, so casting earlier is bit-identical.
-    return model_dtype if model_dtype in (torch.bfloat16, torch.float16) else None
+    if model_dtype not in (torch.bfloat16, torch.float16):
+        return None
+    # Below sm80 the runner builds the model in fp16 whatever the config says
+    # (legacy_gpu_dtype), so the configured dtype is not what the tower sees.
+    if is_cuda() and get_device_sm() < 80:
+        return None
+    return model_dtype
 
 
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
@@ -268,10 +275,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     ):
         self.server_args = server_args
         self.transport_mode = transport_mode
-        if self.pixel_values_in_model_dtype:
-            self._pixel_values_dtype = _pixel_values_transport_dtype(
-                kwargs.get("model_dtype")
-            )
         self._feature_transport = MultimodalFeatureTransport(
             get_mm().mm_feature_transport,
             base_gpu_id=server_args.base_gpu_id,
@@ -375,6 +378,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             # Generic attributes that could apply to multiple modalities
             # "precomputed_embeddings" - handled specially as it can be any modality
         }
+
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where this processor opts in."""
+        if self.pixel_values_in_model_dtype:
+            self._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
 
     @property
     def keep_mm_features_on_device(self) -> bool:

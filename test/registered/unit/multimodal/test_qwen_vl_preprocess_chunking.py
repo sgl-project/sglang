@@ -15,7 +15,7 @@ from sglang.srt.managers import multimodal_processor
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors import qwen_vl
+from sglang.srt.multimodal.processors import base_processor, qwen_vl
 from sglang.srt.multimodal.processors.base_processor import (
     _pixel_values_transport_dtype,
 )
@@ -181,24 +181,39 @@ class TestPixelValuesTransportDtype(CustomTestCase):
             )
             self.assertIs(item.feature, pixels)
 
-    def test_get_mm_processor_forwards_model_dtype(self):
-        """Without the model dtype the processor silently keeps sending fp32."""
-        captured = {}
+    def test_pre_sm80_gpu_keeps_fp32_pixels(self):
+        """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
+        rounded to bf16 first would reach the vision tower with other bits."""
+        with patch.object(base_processor, "is_cuda", return_value=True):
+            with patch.object(base_processor, "get_device_sm", return_value=75):
+                for dtype in (torch.bfloat16, torch.float16):
+                    self.assertIsNone(_pixel_values_transport_dtype(dtype))
+            with patch.object(base_processor, "get_device_sm", return_value=80):
+                self.assertIs(
+                    _pixel_values_transport_dtype(torch.bfloat16), torch.bfloat16
+                )
 
-        def fake_cls(*args, **kwargs):
-            captured.update(kwargs)
+    def test_get_mm_processor_binds_model_dtype_after_construction(self):
+        """A processor whose constructor takes no extra keyword arguments still
+        builds, and without the model dtype it silently keeps sending fp32."""
+
+        class ExplicitConstructor(QwenVLImageProcessor):
+            def __init__(self, hf_config, server_args, _processor, transport_mode):
+                pass
 
         with patch.object(
-            multimodal_processor, "get_mm_processor_cls", return_value=fake_cls
+            multimodal_processor,
+            "get_mm_processor_cls",
+            return_value=ExplicitConstructor,
         ):
-            multimodal_processor.get_mm_processor(
+            proc = multimodal_processor.get_mm_processor(
                 hf_config=None,
                 server_args=None,
                 processor=None,
                 transport_mode=None,
                 model_config=SimpleNamespace(dtype=torch.bfloat16),
             )
-        self.assertIs(captured["model_dtype"], torch.bfloat16)
+        self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":
