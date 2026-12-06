@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+from sglang.srt.mem_cache.pool_host.jit_kernels import mha_host_jit_rows
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
@@ -151,11 +152,16 @@ def prepare_mha_write_back_staging(
     ):
         return None
     head_num = buffer_info.head_num
+    jit_rows = mha_host_jit_rows(
+        head_num=head_num,
+        head_dim=buffer_info.head_dim,
+        v_head_dim=buffer_info.v_head_dim,
+        itemsize=buffer_info.dtype.itemsize,
+        page_size=page_size,
+    )
     if not all(
-        can_use_write_back_jit_kernel(
-            element_size=head_num * dim * buffer_info.dtype.itemsize
-        )
-        for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
+        can_use_write_back_jit_kernel(element_size=row)
+        for row in jit_rows.write_back_row_bytes
     ):
         return None
     page_num = write_back_staging_page_chunk(
@@ -322,13 +328,20 @@ class MHATokenToKVPoolHost(HostKVCache):
     def _initialize_transfer_views(self, buffer_info, write_back_staging) -> None:
         self.element_dim = self.head_num * self.head_dim
         self._init_device_row_stride((*self.device_k_buffers, *self.device_v_buffers))
+        jit_rows = mha_host_jit_rows(
+            head_num=self.head_num,
+            head_dim=self.head_dim,
+            v_head_dim=self.v_head_dim,
+            itemsize=self.dtype.itemsize,
+            page_size=self.page_size,
+        )
         # The JIT HiCache kernels also build with hipcc (ROCm): the PTX-only
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
         # write-back kernel has a ROCm path, so enable them on HIP too. This
         # keeps the ROCm write-back path consistent with CUDA.
         self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size,
-            element_size=self.element_dim * self.dtype.itemsize,
+            page_size=jit_rows.page_size,
+            element_size=jit_rows.row_bytes,
         )
 
         if self.layout == "page_unified":
