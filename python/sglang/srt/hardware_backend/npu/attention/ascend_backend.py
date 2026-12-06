@@ -2950,6 +2950,66 @@ class AscendAttnBackend(AttentionBackend):
                             slopes=slopes,
                             is_extend=True,
                         )
+                elif (
+                    causal
+                    and not self.use_alibi
+                    and forward_batch.encoder_lens is None
+                    and layer.logit_cap == 0
+                    and not getattr(self, "use_native_sdpa", False)
+                    and not self._is_swa_layer(layer)
+                    and layer.qk_head_dim == layer.v_head_dim
+                    and layer.qk_head_dim <= 512
+                    and q.dtype in (torch.bfloat16, torch.float16)
+                ):
+                    from itertools import accumulate
+
+                    if (
+                        not hasattr(self, "_fa_tnd_mask")
+                        or self._fa_tnd_mask.device != q.device
+                    ):
+                        self._fa_tnd_mask = torch.triu(
+                            torch.ones(
+                                (2048, 2048), dtype=torch.bool, device=q.device
+                            ),
+                            diagonal=1,
+                        )
+                    q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                    q_lens = self.forward_metadata.extend_seq_lens_cpu_int.tolist()
+                    kv_lens = self.forward_metadata.seq_lens_cpu_int.tolist()
+                    if q_lens == kv_lens:
+                        k_all = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+                        v_all = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+                    else:
+                        req_indices = forward_batch.req_pool_indices.tolist()
+                        kv_token_idx = torch.cat(
+                            [
+                                self.req_to_token_pool.req_to_token[r_idx, :kv_l]
+                                for r_idx, kv_l in zip(req_indices, kv_lens)
+                            ]
+                        )
+                        k_all = k_cache.view(
+                            -1, layer.tp_k_head_num, layer.qk_head_dim
+                        )[kv_token_idx]
+                        v_all = v_cache.view(
+                            -1, layer.tp_v_head_num, layer.v_head_dim
+                        )[kv_token_idx]
+                    if k_all.dtype != q_.dtype:
+                        k_all = k_all.to(q_.dtype)
+                        v_all = v_all.to(q_.dtype)
+                    cu_q = list(accumulate(q_lens))
+                    cu_kv = list(accumulate(kv_lens))
+                    attn_output = torch_npu.npu_fusion_attention(
+                        q_,
+                        k_all,
+                        v_all,
+                        head_num=layer.tp_q_head_num,
+                        input_layout="TND",
+                        atten_mask=self._fa_tnd_mask,
+                        scale=layer.scaling,
+                        sparse_mode=3,
+                        actual_seq_qlen=cu_q,
+                        actual_seq_kvlen=cu_kv,
+                    )[0].view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
                     if layer.qk_head_dim != layer.v_head_dim:
                         attn_output = q.new_empty(
