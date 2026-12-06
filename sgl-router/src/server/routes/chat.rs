@@ -361,11 +361,13 @@ impl<'a> ModelRouting<'a> {
     }
 
     fn needs_request_tokens(&self, ctx: &AppContext) -> bool {
+        // `--dp-aware` places the prompt on the rank holding its prefix under either path.
+        let dp_aware = ctx.config.model.dp_aware;
         match self {
-            Self::Legacy(policy) => policy.needs_request_tokens() || ctx.config.model.dp_aware,
-            // The same predicate gates `--no-tokenizer` at startup,
-            // so a load-only bucket skips the body parse.
-            Self::Reorg(resolver) => resolver.needs_request_tokens(),
+            Self::Legacy(policy) => policy.needs_request_tokens() || dp_aware,
+            // The resolver's predicate also gates `--no-tokenizer` at startup,
+            // so a load-only bucket without `--dp-aware` skips the body parse.
+            Self::Reorg(resolver) => resolver.needs_request_tokens() || dp_aware,
         }
     }
 

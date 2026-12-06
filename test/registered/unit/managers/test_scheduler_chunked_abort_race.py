@@ -19,10 +19,10 @@ import threading  # noqa: E402
 
 from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
-    AckTarget,
     CommonKVManager,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
