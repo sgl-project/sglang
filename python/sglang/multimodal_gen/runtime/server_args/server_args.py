@@ -404,6 +404,9 @@ class ServerArgs(DisaggServerArgsMixin):
     quantization: str | None = None
     # Layer name patterns to skip during online quantization
     quantization_ignored_layers: list[str] | None = None
+    # Ordered "<layer-pattern>=<format>" rules routing named layers to a format
+    # other than --quantization. See runtime/layers/quantization/mixed_precision.
+    quantization_overrides: list[str] | None = None
 
     # can restrict layers to adapt, e.g. ["q_proj"]
     # Will adapt only q, k, v, o by default.
@@ -471,6 +474,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # values so the exact tier's speed is unchanged.
     allow_cudnn_tf32: bool = True
     allow_bf16_reduced_precision_reduction: bool = True
+    enable_vae_conv3d_winograd: bool | None = None
     # Breakable CUDA graph (BCG): capture the DiT forward as CUDA-graph
     # segments split at attention modules (SP all-to-all / dynamic attention
     # stay eager). Mutually exclusive with --enable-torch-compile and
@@ -2282,6 +2286,7 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{', '.join(sorted(missing_quantization))}"
             )
         self.component_quantization_ignored_layers = normalized_ignored_layers
+        self._normalize_quantization_overrides()
 
         # Convert string disagg_role to enum (from CLI/config)
         if isinstance(self.disagg_role, str):
@@ -2725,6 +2730,14 @@ class ServerArgs(DisaggServerArgsMixin):
             help="Offload components during the torch.compile warmup (the DiT layerwise) so max-autotune fits on tighter-memory GPUs, then restore the configured residency for serving. Skipped when the DiT is already layerwise-offloaded, or under cache-dit / FSDP.",
         )
         parser.add_argument(
+            "--enable-vae-conv3d-winograd",
+            action=StoreBoolean,
+            default=ServerArgs.enable_vae_conv3d_winograd,
+            help="Allow Winograd Conv3D for high-quality-tier requests on eligible "
+            "Wan2.2 and Cosmos3 BF16 decoders. Auto on single-GPU FastWan 5B "
+            "on Hopper with at least 128 GiB outside memory mode; set false to disable.",
+        )
+        parser.add_argument(
             "--allow-cudnn-tf32",
             action=StoreBoolean,
             default=ServerArgs.allow_cudnn_tf32,
@@ -3134,6 +3147,25 @@ class ServerArgs(DisaggServerArgsMixin):
                 "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
                 "layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
+            ),
+        )
+        parser.add_argument(
+            "--quantization-overrides",
+            type=str,
+            nargs="+",
+            default=ServerArgs.quantization_overrides,
+            help=(
+                "Run named layers in a different online format than "
+                "--quantization selects, as '<layer-pattern>=<format>' entries. "
+                "A pattern without a glob character matches on dotted path "
+                "boundaries, like --quantization-ignored-layers; one holding "
+                "'*', '?' or '[' is matched as a glob against the whole layer "
+                "prefix. Entries are tried in order and the first match wins, "
+                "so a specific rule placed before a broader one overrides it. "
+                "Both sides must be online formats "
+                "(fp8/mxfp4/convrot_int8), since a pre-quantized checkpoint "
+                "fixes each tensor's format on disk. "
+                "Example: --quantization-overrides blocks.0=fp8 '*.ffn.fc_out=fp8'"
             ),
         )
 
@@ -3794,6 +3826,36 @@ class ServerArgs(DisaggServerArgsMixin):
             alias_suffix=None,
             expand_values=False,
         )
+
+    def _normalize_quantization_overrides(self) -> None:
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            MIXED_PRECISION_FORMATS,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+            parse_precision_rules,
+        )
+
+        if not self.quantization_overrides:
+            self.quantization_overrides = None
+            return
+        entries = [entry.strip() for entry in self.quantization_overrides]
+        if not all(entries):
+            raise ValueError("--quantization-overrides entries cannot be empty")
+        if self.quantization is None:
+            raise ValueError(
+                "--quantization-overrides routes layers away from the format "
+                "--quantization selects, so --quantization must name an online "
+                "format: " + ", ".join(sorted(MIXED_PRECISION_FORMATS))
+            )
+        if self.quantization not in MIXED_PRECISION_FORMATS:
+            raise ValueError(
+                f"--quantization {self.quantization} does not support per-layer "
+                "overrides; supported formats are "
+                + ", ".join(sorted(MIXED_PRECISION_FORMATS))
+            )
+        # Reject malformed rules here, before any component starts to load.
+        parse_precision_rules(entries, supported_formats=MIXED_PRECISION_FORMATS)
+        self.quantization_overrides = entries
 
     @staticmethod
     def _extract_component_quantization_ignored_layers(
