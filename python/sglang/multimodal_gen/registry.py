@@ -49,6 +49,7 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     is_sensenova_u1_adapter_only_model,
     is_sensenova_u1_model,
 )
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -557,6 +558,23 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
+def _infer_diffusers_task_type(model_path: str) -> Optional[ModelTaskType]:
+    """Infer a video task type from the diffusers pipeline class name."""
+    try:
+        name = maybe_download_model_index(model_path).get("_class_name") or ""
+    except Exception:
+        return None
+    name = name.lower()
+    if "imagetovideo" in name or "stablevideodiffusion" in name:
+        task_type = ModelTaskType.I2V
+    elif "video" in name or "animat" in name:
+        task_type = ModelTaskType.T2V
+    else:
+        return None
+    logger.info("Using task_type=%s for diffusers pipeline '%s'", task_type.name, name)
+    return task_type
+
+
 def _get_diffusers_model_info(
     model_path: Optional[str] = None,
     model_id: Optional[str] = None,
@@ -598,6 +616,12 @@ def _get_diffusers_model_info(
                 logger.debug(
                     "Inherited task_type=%s from native config for diffusers backend",
                     native_task_type.name,
+                )
+        else:
+            inferred = _infer_diffusers_task_type(model_path)
+            if inferred is not None:
+                pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
+                    inferred, DiffusersGenericPipelineConfig
                 )
 
     return ModelInfo(
