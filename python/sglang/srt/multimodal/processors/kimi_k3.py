@@ -12,6 +12,7 @@ import asyncio
 import functools
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -29,13 +30,10 @@ from sglang.srt.multimodal.cache import resolve_multimodal_item_hash, snapshot_m
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
-)
-from sglang.srt.multimodal.kimi_k3_image_processing import (
-    fill_transparent_bg as _fill_transparent_bg,
-)
-from sglang.srt.multimodal.kimi_k3_image_processing import (
-    normalization_tensors,
+    composite_transparent_bg,
+    k3_source_hwc,
     to_chw_uint8,
+    to_pil_image,
 )
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
@@ -65,12 +63,20 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     _gpu_preprocess_images,
     _grid_thw_from_resize_config,
     navit_resize_config,
+    normalization_lut,
 )
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+
+# Pillow releases the GIL while resizing; one worker per frame of a temporal chunk.
+_FRAME_RESIZE_POOL = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="sglang-k3-frame-resize"
+)
+_LUT_CHANNELS = torch.arange(3).view(1, 3, 1, 1)
 
 
 def _encode_k3_special_tokens(tokenizer, text: str) -> list[int]:
@@ -219,6 +225,45 @@ def _k3_video_prompt_ids(
     return output + _encode_k3_special_tokens(tokenizer, "<|media_end|>")
 
 
+def _resize_frame_into(
+    canvas: np.ndarray, frame: np.ndarray, size: tuple[int, int]
+) -> None:
+    resized = Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC)
+    canvas[: size[1], : size[0]] = np.asarray(resized)
+
+
+def _host_preprocess_frames(
+    frames: np.ndarray, resize_config: dict, *, lut: torch.Tensor, patch_size: int
+) -> torch.Tensor:
+    """Preprocess NHWC uint8 RGB frames as the checkpoint does images, on the host."""
+    count = len(frames)
+    height, width = resize_config["new_height"], resize_config["new_width"]
+    canvas_height = height + resize_config["pad_height"]
+    canvas_width = width + resize_config["pad_width"]
+    # torch zero-fills (and faults in) the canvas on its intra-op threads.
+    padded = torch.zeros((count, canvas_height, canvas_width, 3), dtype=torch.uint8)
+    canvas = padded.numpy()
+    if frames.shape[1:3] == (height, width):
+        canvas[:, :height, :width] = frames
+    else:
+        resize = functools.partial(_resize_frame_into, size=(width, height))
+        list(_FRAME_RESIZE_POOL.map(resize, canvas, frames))
+    patches = (
+        padded.view(
+            count,
+            canvas_height // patch_size,
+            patch_size,
+            canvas_width // patch_size,
+            patch_size,
+            3,
+        )
+        .permute(0, 1, 3, 5, 2, 4)
+        .reshape(-1, 3, patch_size, patch_size)
+    )
+    # Normalize after patchifying so the gather writes the output layout directly.
+    return lut[_LUT_CHANNELS, patches.long()]
+
+
 def _preprocess_k3_video(
     video: VideoDecoderWrapper, media_proc_cfg: dict, config: KimiK3PreprocessConfig
 ) -> tuple[tuple[int, int], list[str], int, list]:
@@ -226,23 +271,16 @@ def _preprocess_k3_video(
     indices, resize_config = _plan_k3_video(
         len(video), video.avg_fps, width, height, media_proc_cfg, config
     )
-    image_scale, image_bias = normalization_tensors(
-        config.image_mean, config.image_std, "cpu"
-    )
+    lut = normalization_lut(config.image_mean, config.image_std)
+    _, grid_h, grid_w = _grid_thw_from_resize_config(resize_config, config.patch_size)
     chunk_size = media_proc_cfg["temporal_merge_kernel_size"]
     timestamps, chunks = [], []
     for start in range(0, len(indices), chunk_size):
         chunk = indices[start : start + chunk_size]
-        frames = torch.as_tensor(video.get_frames_at(chunk)).permute(0, 3, 1, 2)
-        pixel_values, grids = _gpu_preprocess_images(
-            list(frames),
-            [resize_config] * len(chunk),
-            image_scale,
-            image_bias,
-            config.patch_size,
-            to_chw=lambda frame: frame,
+        frames = np.asarray(video.get_frames_at(chunk))
+        pixel_values = _host_preprocess_frames(
+            frames, resize_config, lut=lut, patch_size=config.patch_size
         )
-        _, grid_h, grid_w = grids[0].tolist()
         timestamps.append(_format_k3_timestamp(chunk[0], video.avg_fps))
         chunks.append((pixel_values, (len(chunk), grid_h, grid_w)))
     return (width, height), timestamps, resize_config["num_tokens"], chunks
@@ -277,18 +315,6 @@ def _splice_k3_media(
         output += span_ids
         items += span_items
     return output, items
-
-
-def _k3_to_cuda_chw(image: Union[torch.Tensor, Image.Image]) -> torch.Tensor:
-    if isinstance(image, Image.Image):
-        return to_chw_uint8(image, device="cuda")
-
-    image = image.cuda()
-    if image.dim() == 2:
-        image = image.unsqueeze(0)
-    if image.shape[0] == 1:
-        image = image.repeat(3, 1, 1)
-    return image
 
 
 class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
@@ -330,7 +356,8 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
     def __call__(self, text=None, images=None, **kwargs):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
-        if images and torch.cuda.is_available():
+        # device="cpu" is the base processor's retry after a GPU OOM.
+        if images and is_cuda() and kwargs.get("device") != "cpu":
             return self._gpu_call(text, images, original_input_ids)
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
@@ -358,20 +385,7 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             input_text, resize_configs, original_input_ids, image_sizes
         )
 
-        image_scale, image_bias = self._get_gpu_norm_tensors()
-        # Shared source-compatible batched pipeline (same as K2.5): RGBA
-        # inputs land in their own source-shape groups, and the
-        # transparent-background compositing runs on each resized batch
-        # before patchify -- identical order to the previous per-image path.
-        pixel_values, grid_thws = _gpu_preprocess_images(
-            images,
-            resize_configs,
-            image_scale,
-            image_bias,
-            self._patch_size,
-            to_chw=_k3_to_cuda_chw,
-            post_resize=lambda x: _fill_transparent_bg(x, self._transparent_bg_config),
-        )
+        pixel_values, grid_thws = self._gpu_preprocess(images, resize_configs)
 
         return {
             "input_ids": input_ids,
@@ -379,12 +393,42 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             "image_grid_thw": grid_thws,
         }
 
+    def _gpu_preprocess(self, images, resize_configs):
+        return _gpu_preprocess_images(
+            images,
+            resize_configs,
+            image_mean=self._image_mean,
+            image_std=self._image_std,
+            patch_size=self._patch_size,
+            to_hwc=k3_source_hwc,
+            composite=functools.partial(
+                composite_transparent_bg, bg_config=self._transparent_bg_config
+            ),
+        )
+
     def _cpu_call(self, text, images, original_input_ids=None, **kwargs):
         """HF fallback with the same K3 media framing as the GPU path."""
         input_text = text[0] if isinstance(text, list) else text
         if not images:
             return self._hf_processor(text=[input_text], **kwargs)
 
+        out, image_token_counts, image_sizes = self._run_checkpoint_processor(
+            input_text, images, **kwargs
+        )
+        out["input_ids"] = self._prepare_input_ids(
+            input_text,
+            [{"num_tokens": count} for count in image_token_counts],
+            original_input_ids,
+            image_sizes,
+        )
+        return out
+
+    def _run_checkpoint_processor(self, input_text, images, **kwargs):
+        # A GPU-decoded image reaches here when a GPU OOM is retried on CPU.
+        images = [
+            to_pil_image(image) if isinstance(image, torch.Tensor) else image
+            for image in images
+        ]
         image_sizes = [_get_image_dimensions(image) for image in images]
         image_token_counts = [
             self._hf_processor.media_processor.media_tokens_calculator(
@@ -400,16 +444,18 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         )
         kwargs["medias"] = [{"type": "image", "image": image} for image in images]
         out = self._hf_processor(text=[expanded_text], **kwargs)
-        out["input_ids"] = self._prepare_input_ids(
-            input_text,
-            [{"num_tokens": count} for count in image_token_counts],
-            original_input_ids,
-            image_sizes,
-        )
         grid_thws = out.pop("grid_thws", None)
         if grid_thws is not None:
             out["image_grid_thw"] = grid_thws
-        return out
+        return out, image_token_counts, image_sizes
+
+    def _checkpoint_preprocess(self, images):
+        # The checkpoint processor takes a prompt with the images; the features
+        # do not depend on it, and its tokens are discarded.
+        out, _, _ = self._run_checkpoint_processor(
+            self._image_token * len(images), images
+        )
+        return out["pixel_values"], out["image_grid_thw"]
 
     def prepare_deferred(self, text, images, original_input_ids=None):
         input_text = text[0] if isinstance(text, list) else text
@@ -456,26 +502,15 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        if images and torch.cuda.is_available():
-            image_scale, image_bias = self._get_gpu_norm_tensors()
-            pixel_values, grid_thws = _gpu_preprocess_images(
-                images,
-                resize_configs,
-                image_scale,
-                image_bias,
-                self._patch_size,
-                to_chw=_k3_to_cuda_chw,
-                post_resize=lambda x: _fill_transparent_bg(
-                    x, self._transparent_bg_config
-                ),
+        if images and is_cuda():
+            pixel_values, grid_thws = retry_on_cpu_after_gpu_oom(
+                lambda: self._gpu_preprocess(images, resize_configs),
+                lambda: self._checkpoint_preprocess(images),
+                device="cuda",
+                what=f"Kimi-K3 preprocessing of {len(images)} image(s)",
             )
         else:
-            # The checkpoint CPU processor couples prompt composition with media
-            # preprocessing. A synthetic prompt keeps that API but is discarded;
-            # image features and grids are independent of its text.
-            output = self._cpu_call(self._image_token * len(images), images)
-            pixel_values = output["pixel_values"]
-            grid_thws = output["image_grid_thw"]
+            pixel_values, grid_thws = self._checkpoint_preprocess(images)
 
         grids = [tuple(int(value) for value in grid) for grid in grid_thws.tolist()]
         patch_counts = [math.prod(grid) for grid in grids]
@@ -614,7 +649,7 @@ class KimiK3ImageProcessor(
             )
             item = MultimodalDataItem(
                 modality=Modality.IMAGE,
-                feature=to_chw_uint8(image),
+                feature=to_chw_uint8(image, resize_config),
                 offsets=[offset],
                 model_specific_data={
                     "image_grid_thw": torch.tensor([grid_thw], dtype=torch.int64),
@@ -698,7 +733,7 @@ class KimiK3ImageProcessor(
                 config.fixed_output_tokens,
             )
             grid_thw = _grid_thw_from_resize_config(resize_config, config.patch_size)
-            feature = to_chw_uint8(image).cpu().contiguous()
+            feature = to_chw_uint8(image, resize_config).cpu().contiguous()
             artifacts[index] = self._make_artifact(
                 content_digest=entry.content_digest,
                 artifact_key=entry.artifact_key,

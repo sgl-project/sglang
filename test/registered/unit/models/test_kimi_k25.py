@@ -17,7 +17,6 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from PIL import Image
 
 from sglang.srt.configs.kimi_k3 import KimiK3Config, KimiK31Config
@@ -61,6 +60,7 @@ from sglang.srt.multimodal.processors.kimi_common import (
     kimi_image_identity,
 )
 from sglang.srt.multimodal.processors.kimi_k3 import (
+    KimiK3GPUProcessorWrapper,
     KimiK3ImageProcessor,
     _expand_k3_image_prompt_text,
     _expand_k3_image_prompt_token_ids,
@@ -69,8 +69,6 @@ from sglang.srt.multimodal.processors.kimi_k3 import (
 from sglang.srt.multimodal.processors.kimi_k25 import (
     KimiGPUProcessorWrapper,
     _expand_image_token_ids,
-    _resize_bicubic_if_needed,
-    _resize_images_by_source_shape,
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -114,90 +112,6 @@ def _image_item(feature, grid_thw):
         feature=feature,
         model_specific_data={"image_grid_thw": torch.tensor(grid_thw)},
     )
-
-
-@pytest.mark.parametrize(
-    "source_budget,target,expected_batches",
-    [
-        (2**30, (16, 12), [3, 1]),
-        (23040, (16, 12), [2, 1, 1]),
-        (23040, (24, 18), [3, 1]),
-    ],
-)
-def test_kimi_gpu_preprocess_batches_only_source_compatible_images(
-    monkeypatch, source_budget, target, expected_batches
-):
-    monkeypatch.setattr(
-        "sglang.srt.multimodal.processors.kimi_k25._RESIZE_SOURCE_BATCH_BYTES",
-        source_budget,
-    )
-    torch.manual_seed(0)
-    indexed_images = [
-        (0, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
-        (1, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
-        (2, torch.randint(0, 256, (3, 28, 20), dtype=torch.uint8)),
-        (3, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
-    ]
-    expected = [
-        _resize_bicubic_if_needed(image.unsqueeze(0), *target)
-        for _, image in indexed_images
-    ]
-    real_interpolate = F.interpolate
-    input_shapes = []
-
-    def record_interpolate(image, *args, **kwargs):
-        input_shapes.append(tuple(image.shape))
-        return real_interpolate(image, *args, **kwargs)
-
-    with patch(
-        "sglang.srt.multimodal.processors.kimi_k25.F.interpolate",
-        side_effect=record_interpolate,
-    ):
-        actual = _resize_images_by_source_shape(indexed_images, *target)
-
-    assert [shape[0] for shape in input_shapes] == expected_batches
-    assert all(shape[1:] == (3, 32, 24) for shape in input_shapes[:-1])
-    assert input_shapes[-1][1:] == (3, 28, 20)
-    assert len(actual) == len(expected)
-    for result, reference in zip(actual, expected):
-        torch.testing.assert_close(result, reference)
-
-
-def test_kimi_resize_tracks_the_checkpoint_processors_pil_bicubic():
-    # Plain F.interpolate skips PIL's implicit antialiasing on downscale and
-    # drifts far outside 8-bit rounding; photo-like content, not pure noise.
-    rng = np.random.default_rng(0)
-    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
-    plane = np.clip(
-        128
-        + 90 * np.sin(xx / 40) * np.cos(yy / 55)
-        + 40 * ((xx // 37 + yy // 41) % 2)
-        + rng.normal(0, 6, (512, 512)),
-        0,
-        255,
-    )
-    array = np.stack([plane, np.roll(plane, 7, 0), np.roll(plane, 13, 1)], -1).astype(
-        np.uint8
-    )
-    pil = torch.from_numpy(
-        np.asarray(Image.fromarray(array).resize((252, 252), Image.BICUBIC)).astype(
-            np.float32
-        )
-    ).permute(2, 0, 1)
-    source = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0)
-
-    resized = _resize_bicubic_if_needed(source, 252, 252)
-
-    assert resized.shape == (1, 3, 252, 252)
-    torch.testing.assert_close(resized, resized.round())
-    assert resized.min() >= 0.0 and resized.max() <= 255.0
-    # Within a couple of 8-bit levels of PIL; the non-antialiased resize is off
-    # by an order of magnitude more, which is the regression this guards.
-    assert (resized[0] - pil).abs().max() <= 4.0
-    naive = F.interpolate(
-        source.float(), size=(252, 252), mode="bicubic", align_corners=False
-    )
-    assert (naive[0] - pil).abs().max() > 20.0
 
 
 def test_kimi_expands_one_placeholder_per_image_from_existing_ids():
@@ -257,6 +171,34 @@ def test_kimi_cpu_fallback_keeps_the_request_tokens():
     )
 
     # Not the [99, 99, 99] the HF processor returned.
+    assert out["input_ids"].flatten().tolist() == [1, 7, 7, 7, 2]
+
+
+def test_kimi_cpu_device_runs_the_checkpoint_processor_on_a_gpu_host():
+    """A retry with device="cpu" takes the checkpoint processor, with GPU-decoded pixels as PIL."""
+    hf_processor = Mock()
+    hf_processor.media_processor.media_tokens_calculator = Mock(return_value=3)
+    hf_processor.return_value = {"input_ids": torch.tensor([[99, 99, 99]])}
+    wrapper = KimiGPUProcessorWrapper.__new__(KimiGPUProcessorWrapper)
+    wrapper._hf_processor = hf_processor
+    wrapper._image_token = "<|media_pad|>"
+    wrapper._image_token_id = 7
+    image = torch.arange(3 * 4 * 2, dtype=torch.uint8).reshape(3, 4, 2)
+
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_k25.is_cuda", return_value=True),
+        patch.object(wrapper, "_gpu_call", side_effect=AssertionError("GPU path")),
+    ):
+        out = wrapper(
+            text=["a<|media_pad|>b"],
+            images=[image],
+            sglang_original_input_ids=[1, 7, 2],
+            device="cpu",
+        )
+
+    (media,) = hf_processor.call_args.kwargs["medias"]
+    assert isinstance(media["image"], Image.Image)
+    assert np.array_equal(np.array(media["image"]), image.permute(1, 2, 0).numpy())
     assert out["input_ids"].flatten().tolist() == [1, 7, 7, 7, 2]
 
 
@@ -414,6 +356,75 @@ def _k3_preprocess_config(
         image_std=(0.5, 0.5, 0.5),
         transparent_bg_config=None,
     )
+
+
+class _CheckpointProcessor(_HFProcessor):
+    """The checkpoint processor's CPU entry point, recording what it is given."""
+
+    def __init__(self):
+        super().__init__()
+        self.medias = []
+        self.media_processor.media_tokens_calculator = lambda media: 8
+
+    def __call__(self, text, medias, **kwargs):
+        self.medias.append(medias)
+        return {
+            "input_ids": torch.tensor([[0]]),
+            "pixel_values": torch.ones(8, 588),
+            "grid_thws": torch.tensor([[1, 2, 4]]),
+        }
+
+
+def _k3_wrapper():
+    hf = _CheckpointProcessor()
+    wrapper = KimiK3GPUProcessorWrapper(
+        hf,
+        image_token="<|media_pad|>",
+        image_token_id=99,
+        config=_k3_preprocess_config(),
+    )
+    return wrapper, hf
+
+
+def test_kimi_k3_gpu_oom_redoes_the_images_on_the_checkpoint_processor():
+    """A GPU OOM in K3's own preprocessing (the preprocess-cache path, and
+    images in video requests) failed the request; it must redo the batch on
+    the checkpoint CPU processor, from host copies of the decoded pixels."""
+    wrapper, hf = _k3_wrapper()
+    decoded = torch.randint(0, 256, (3, 56, 28), dtype=torch.uint8)
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True),
+        patch.object(
+            wrapper,
+            "_gpu_preprocess",
+            side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory"),
+        ),
+    ):
+        features, sizes, _, grids = wrapper.prepare_image_features([decoded])
+
+    ((media,),) = hf.medias
+    assert isinstance(media["image"], Image.Image)
+    assert np.array_equal(np.asarray(media["image"]), decoded.permute(1, 2, 0).numpy())
+    assert sizes == [(28, 56)] and grids == [(1, 2, 4)]
+    assert features[0].shape == (8, 588)
+
+
+def test_kimi_k3_cpu_device_runs_the_checkpoint_processor_on_a_gpu_host():
+    """A retry with device="cpu" takes the checkpoint processor, not the GPU path."""
+    wrapper, hf = _k3_wrapper()
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_k3.is_cuda", return_value=True),
+        patch.object(wrapper, "_gpu_call", side_effect=AssertionError("GPU path")),
+    ):
+        out = wrapper(
+            text=["a<|media_pad|>b"],
+            images=[torch.zeros(3, 56, 28, dtype=torch.uint8)],
+            sglang_original_input_ids=[1, 99, 2],
+            device="cpu",
+        )
+
+    assert len(hf.medias) == 1
+    assert out["image_grid_thw"].tolist() == [[1, 2, 4]]
 
 
 def test_kimi_k3_expands_image_placeholders_with_original_dimensions():
