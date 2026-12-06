@@ -1,7 +1,8 @@
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import orjson
 import pytest
@@ -26,6 +27,7 @@ from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.context import (
+    ConversationContext,
     HarmonyContext,
     SimpleContext,
     StreamingHarmonyContext,
@@ -42,6 +44,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -53,6 +56,7 @@ from sglang.srt.runtime_context import (
     publish,
     reset_context,
 )
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
@@ -1221,6 +1225,175 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+
+class _BuiltinToolTurns(ConversationContext):
+    """Stands in for a harmony context: every turn asks for ``turn_tokens``
+    output tokens and, unless the engine cuts it short, the first
+    ``tool_turns`` turns end in a built-in tool call."""
+
+    def __init__(self, *, turn_tokens, tool_turns):
+        self.turn_tokens = turn_tokens
+        self.tool_turns = tool_turns
+        self.turns = 0
+        self.tool_calls = 0
+        self.num_output_tokens = 0
+        self.finish_reason = None
+
+    def append_output(self, output):
+        if isinstance(output, dict):
+            self.turns += 1
+            self.num_output_tokens += output["meta_info"]["completion_tokens"]
+            self.finish_reason = output["meta_info"]["finish_reason"]
+
+    def need_builtin_tool_call(self):
+        return self.turns <= self.tool_turns and self.finish_reason["type"] == "stop"
+
+    async def call_tool(self):
+        self.tool_calls += 1
+        return []
+
+    def render_for_completion(self):
+        return [0] * 100
+
+
+def _run_builtin_tool_turns(max_output_tokens, *, turn_tokens, tool_turns):
+    serving = make_serving()
+    serving.tokenizer_manager.preferred_sampling_params = None
+    context = _BuiltinToolTurns(turn_tokens=turn_tokens, tool_turns=tool_turns)
+    budgets = []
+
+    async def generate_request(adapted_request, raw_request=None):
+        # The engine stops a turn at its max_new_tokens with a length finish.
+        budget = adapted_request.sampling_params["max_new_tokens"]
+        budgets.append(budget)
+        tokens = turn_tokens if budget is None else min(turn_tokens, budget)
+        reason = "stop" if tokens == turn_tokens else "length"
+        yield {
+            "meta_info": {
+                "completion_tokens": tokens,
+                "finish_reason": {"type": reason},
+            }
+        }
+
+    serving.tokenizer_manager.generate_request = generate_request
+    sampling_params = {"max_new_tokens": max_output_tokens}
+    adapted_request = GenerateReqInput(
+        input_ids=[0] * 10, sampling_params=sampling_params
+    )
+
+    async def drain():
+        async for _ in serving._generate_with_builtin_tools(
+            "resp_1", None, adapted_request, sampling_params, context
+        ):
+            pass
+
+    asyncio.run(drain())
+    status = OpenAIServingResponses._status_from_finish_reason(context.finish_reason)
+    return budgets, context, status
+
+
+@pytest.mark.parametrize(
+    "max_output_tokens, budgets, output_tokens, tool_calls, status",
+    [
+        # The second turn may only spend what the first left of the cap.
+        (100, [100, 40], 100, 1, "incomplete"),
+        # The tool runs at the cap, but there is no second generation turn.
+        (60, [60], 60, 1, "incomplete"),
+        (1000, [1000, 940, 880], 180, 2, "completed"),
+    ],
+)
+def test_builtin_tool_turns_share_max_output_tokens(
+    max_output_tokens, budgets, output_tokens, tool_calls, status
+):
+    """max_output_tokens caps the output of a whole response with built-in
+    tool calls, not of its first turn; a cap used up at a tool call ends the
+    response incomplete, as a capped response without tools does."""
+    sent, context, got_status = _run_builtin_tool_turns(
+        max_output_tokens, turn_tokens=60, tool_turns=2
+    )
+
+    assert sent == budgets
+    assert context.num_output_tokens == output_tokens
+    assert context.tool_calls == tool_calls
+    assert got_status == status
+
+
+def test_builtin_tool_turns_without_max_output_tokens_use_remaining_context():
+    sent, context, status = _run_builtin_tool_turns(None, turn_tokens=60, tool_turns=2)
+
+    # 4096 max_req_len minus the 100-token rendered prompt.
+    assert sent == [None, 3996, 3996]
+    assert context.num_output_tokens == 180
+    assert status == "completed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("remaining", [0, 1], ids=["exhausted", "below-server-min"])
+def test_harmony_tool_completes_before_budget_ends_response(
+    response_serving, stream, remaining
+):
+    """A search at the cap still runs, and an unaffordable next turn does not 400."""
+    serving = response_serving(harmony=True)
+    manager = serving.tokenizer_manager
+    manager.preferred_sampling_params = {"min_new_tokens": 2}
+    search = AsyncMock(return_value=Mock(content=[Mock(text="Sunny.")]))
+
+    @asynccontextmanager
+    async def browser_session():
+        yield Mock(call_tool=search)
+
+    serving.supports_browsing = True
+    serving.tool_server = Mock()
+    serving.tool_server.get_tool_session.return_value = browser_session()
+    serving.tool_server.get_tool_description.return_value = None
+    call_ids = _harmony_turn_ids(
+        Message.from_role_and_content(Role.ASSISTANT, '{"query":"weather today"}')
+        .with_channel("commentary")
+        .with_recipient("browser.search")
+    )
+    request = ResponsesRequest(
+        model="x",
+        input="Search for the weather.",
+        tools=[{"type": "web_search_preview"}],
+        max_output_tokens=len(call_ids) + remaining,
+        stream=stream,
+        store=False,
+    )
+    budgets = []
+
+    async def generate(adapted_request, raw_request):
+        params = {
+            **manager.preferred_sampling_params,
+            **adapted_request.sampling_params,
+        }
+        budgets.append(params["max_new_tokens"])
+        SamplingParams(**params).verify(vocab_size=200_000)
+        assert len(budgets) == 1, "Generation continued without enough output budget"
+        for chunk in _harmony_turn_chunks(call_ids, stream=stream):
+            yield chunk
+
+    manager.generate_request = generate
+
+    async def run():
+        response = await serving.create_responses(request)
+        if stream:
+            events = event_payloads([event async for event in response])
+            types = [event["type"] for event in events]
+            assert "response.web_search_call.completed" in types
+            assert types[-1] == "response.incomplete"
+            return ResponsesResponse.model_validate(events[-1]["response"])
+        return response
+
+    response = asyncio.run(run())
+    assert isinstance(response, ResponsesResponse), response.body
+    assert response.status == "incomplete"
+    assert response.incomplete_details == {"reason": "max_output_tokens"}
+    assert [(item.type, item.status) for item in response.output] == [
+        ("web_search_call", "completed")
+    ]
+    search.assert_awaited_once_with("search", {"query": "weather today"})
+    assert budgets == [request.max_output_tokens]
 
 
 if __name__ == "__main__":
