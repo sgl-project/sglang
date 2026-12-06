@@ -2,6 +2,7 @@
 Unit tests for the OpenAIServingEmbedding class from serving_embedding.py.
 """
 
+import asyncio
 import base64
 import importlib
 import importlib.abc
@@ -69,7 +70,9 @@ class _MockTokenizerManager:
         self.model_config.is_multimodal = False
         self.server_args = Mock()
         self.server_args.enable_cache_report = False
+        self.request_logger = Mock(log_requests=False)
         self.model_path = "test-model"
+        self.served_model_name = "test-model"
 
         # Mock tokenizer
         self.tokenizer = Mock()
@@ -79,7 +82,7 @@ class _MockTokenizerManager:
         self.tokenizer.bos_token_id = 1
 
         # Mock generate_request method for embeddings
-        async def mock_generate_embedding():
+        async def mock_generate_embedding(*_):
             yield {
                 "embedding": [0.1, 0.2, 0.3, 0.4, 0.5] * 20,  # 100-dim embedding
                 "meta_info": {
@@ -88,7 +91,7 @@ class _MockTokenizerManager:
                 },
             }
 
-        self.generate_request = Mock(return_value=mock_generate_embedding())
+        self.generate_request = Mock(side_effect=mock_generate_embedding)
 
 
 # Mock TemplateManager for embedding tests
@@ -345,7 +348,7 @@ class ServingEmbeddingTestCase(unittest.TestCase):
     def test_base64_embedding_response_uses_little_endian_float32(self):
         response = self.serving_embedding._build_embedding_response(
             [{"embedding": [0.25, -1.5], "meta_info": {"prompt_tokens": 2}}],
-            encoding_format="base64",
+            self.basic_req.model_copy(update={"encoding_format": "base64"}),
         )
 
         encoded_embedding = response.data[0].embedding
@@ -354,6 +357,19 @@ class ServingEmbeddingTestCase(unittest.TestCase):
             struct.unpack("<2f", base64.b64decode(encoded_embedding)), (0.25, -1.5)
         )
         self.assertEqual(response.usage.prompt_tokens, 2)
+
+    def test_response_model_matches_request(self):
+        """The response echoes the requested model, never the checkpoint path."""
+        self.tokenizer_manager.model_path = "/data/models/bge-m3"
+        self.tokenizer_manager.served_model_name = "bge-m3"
+
+        for model in ("bge-m3", "bge-m3:my-adapter"):
+            with self.subTest(model=model):
+                request = EmbeddingRequest(model=model, input="hello")
+                response = asyncio.run(
+                    self.serving_embedding.handle_request(request, self.request)
+                )
+                self.assertEqual(response.model, model)
 
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(

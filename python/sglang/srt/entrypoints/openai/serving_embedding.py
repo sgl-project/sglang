@@ -262,8 +262,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
         if not isinstance(ret, list):
             ret = [ret]
 
-        response = self._build_embedding_response(ret, request.encoding_format)
-        return response
+        return self._build_embedding_response(ret, request)
 
     @staticmethod
     def _serialize_embedding(
@@ -279,7 +278,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
         return base64.b64encode(encoded).decode("ascii")
 
     def _build_embedding_response(
-        self, ret: List[Dict[str, Any]], encoding_format: str = "float"
+        self, ret: List[Dict[str, Any]], request: EmbeddingRequest
     ) -> EmbeddingResponse:
         """Build the embedding response"""
         embedding_objects = []
@@ -289,7 +288,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
             embedding_objects.append(
                 EmbeddingObject(
                     embedding=self._serialize_embedding(
-                        ret_item["embedding"], encoding_format
+                        ret_item["embedding"], request.encoding_format
                     ),
                     index=idx,
                 )
@@ -300,7 +299,7 @@ class OpenAIServingEmbedding(OpenAIServingBase):
 
         return EmbeddingResponse(
             data=embedding_objects,
-            model=self.tokenizer_manager.model_path,
+            model=request.model,
             usage=UsageInfo(
                 prompt_tokens=prompt_tokens,
                 total_tokens=prompt_tokens,
