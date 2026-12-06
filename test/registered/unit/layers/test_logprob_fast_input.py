@@ -9,6 +9,7 @@ top-k indices, across chunk splits and heterogeneous per-sequence params.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -359,6 +360,82 @@ class TestFastInputLogprobs(CustomTestCase):
             got_max + got_log_sum,
             rtol=1e-4,
             atol=1e-4,
+        )
+
+    def _require_npu(self):
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError:
+            self.skipTest("requires torch_npu")
+        if not torch.npu.is_available():
+            self.skipTest("requires an NPU")
+        from torch_npu.contrib import transfer_to_npu  # noqa: F401
+
+    def _npu_batch(self, batch):
+        (
+            pruned_states,
+            sample_indices,
+            input_logprob_indices,
+            token_to_seq_idx,
+            metadata,
+        ) = batch
+        metadata = SimpleNamespace(**vars(metadata))
+        metadata.extend_input_logprob_token_ids_gpu = (
+            metadata.extend_input_logprob_token_ids_gpu.npu()
+        )
+        return (
+            pruned_states.npu(),
+            sample_indices.npu(),
+            input_logprob_indices.npu(),
+            token_to_seq_idx,
+            metadata,
+        )
+
+    def test_npu_normalizer_avoids_triton_dispatch(self):
+        self._require_npu()
+        logits = torch.randn((8, 1024), device="npu", dtype=torch.float16)
+        self.assertEqual(logits.device.type, "npu")
+        self.assertTrue(logits.is_cuda)
+        with patch(
+            "sglang.srt.layers.logsumexp.row_logsumexp",
+            side_effect=AssertionError("row_logsumexp selected on NPU"),
+        ) as row_logsumexp:
+            row_max, row_log_sum = compute_row_log_normalizer(logits)
+        row_logsumexp.assert_not_called()
+
+        logits_fp32 = logits.float()
+        ref_max = logits_fp32.amax(dim=-1)
+        ref_log_sum = torch.logsumexp(logits_fp32 - ref_max[:, None], dim=-1)
+        torch.testing.assert_close(row_max, ref_max)
+        torch.testing.assert_close(row_log_sum, ref_log_sum)
+
+    def test_npu_forward_skips_graph_pool_borrow(self):
+        self._require_npu()
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        batch = self._npu_batch(_build_batch([(4, 1), (3, 0)], torch.float32))
+        with patch.object(
+            InputLogprobProcessor, "_can_borrow_logprob_memory", return_value=False
+        ) as can_borrow:
+            _run(proc, batch, False, None)
+        can_borrow.assert_not_called()
+
+    def test_npu_forward_avoids_fused_topk(self):
+        self._require_npu()
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        cpu_batch = _build_batch([(4, 1)], torch.float16)
+        batch = self._npu_batch(cpu_batch)
+        with patch(
+            "sglang.srt.layers.logsumexp.row_logsumexp_topk",
+            side_effect=AssertionError("fused row_logsumexp_topk selected on NPU"),
+        ) as fused_topk:
+            got, _ = _run(proc, batch, True, None)
+        fused_topk.assert_not_called()
+        ref, _ = _run(InputLogprobProcessor(vocab_size=VOCAB), cpu_batch, True, None)
+        torch.testing.assert_close(
+            got.token_logprobs.float().cpu(),
+            ref.token_logprobs.float(),
+            rtol=1e-3,
+            atol=1e-3,
         )
 
 
