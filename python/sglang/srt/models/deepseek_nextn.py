@@ -301,6 +301,10 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     def get_hf_to_sglang_mapper(cls, config) -> WeightsMapper:
         return cls.hf_to_sglang_mapper
 
+    @property
+    def required_weight_prefix(self) -> Optional[str]:
+        return self._initialize_nextn_conf(is_nextn=True).nextn_layer_prefix + "."
+
     def _resolve_nextn_quant_config(self, config, quant_config):
         if quant_config is None or quant_config.get_name() != "quark":
             return quant_config

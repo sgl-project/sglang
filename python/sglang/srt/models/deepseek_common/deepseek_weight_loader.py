@@ -396,7 +396,7 @@ class DeepseekV2WeightLoaderMixin:
                         nextn_layer_prefix=layer_prefix,
                         nextn_spec_weight_names=spec_weight_names,
                     ):
-                        if not name.startswith(layer_prefix):
+                        if not name.startswith(layer_prefix + "."):
                             continue
 
                         # Use shared head and embed weights from target model
