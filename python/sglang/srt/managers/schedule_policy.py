@@ -1090,6 +1090,21 @@ def deterministic_cuts_on_grid(tree_cache: Optional[BasePrefixCache]) -> bool:
     )
 
 
+def mamba_branch_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
+    """Checkpoint grid used to keep chunk cuts aligned ahead of a request's
+    `mamba_branching_seqlen`, or 1 when mamba extra-buffer caching is off."""
+    ctx = get_context()
+    page_size = getattr(tree_cache, "page_size", None)
+    if not (
+        isinstance(page_size, int)
+        and page_size > 0
+        and ctx.is_config_namespace_published("exec")
+        and get_exec().mamba.enable_mamba_extra_buffer
+    ):
+        return 1
+    return mamba_checkpoint_grid(page_size)
+
+
 def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> bool:
     """Whether a prefill retires window rows only behind the state checkpoints
     its chunks take, so no chunk but a prompt's last may be cut below the grid."""
@@ -1133,6 +1148,7 @@ class PrefillAdder:
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
             tree_cache
         )
+        self.mamba_branch_grid = mamba_branch_chunk_grid(tree_cache)
         # Whether every cut must land on that grid, never below it.
         self.strict_chunk_grid = (
             self.windows_retire_behind_checkpoints
@@ -1402,6 +1418,52 @@ class PrefillAdder:
             return limit
         grid = self.mamba_chunk_grid
         return max(limit // grid * grid, min(grid, remaining))
+
+    def align_branch_chunk_tokens(
+        self,
+        req: Req,
+        prefix_len: int,
+        extend_len: int,
+        *,
+        allow_new_split: bool,
+        align_size: Optional[int] = None,
+    ) -> int:
+        """Keep chunk cuts before `req.mamba_branching_seqlen` aligned so the
+        chunk covering the fork point starts on a `mamba_checkpoint_grid`
+        offset from the fork and can capture the fork-point Mamba checkpoint.
+        """
+        branch = req.mamba_branching_seqlen
+        grid = getattr(self, "mamba_branch_grid", 1)
+        if branch is None or prefix_len >= branch or grid <= 1 or extend_len <= 0:
+            return extend_len
+        # A branch checkpoint is optional. Respect the kernel and caller's
+        # chunk-length alignment whenever moving the cut to help the cache.
+        length_grid = align_size or 1
+        if self.strict_chunk_grid:
+            length_grid = math.lcm(length_grid, self.mamba_chunk_grid)
+        end = prefix_len + extend_len
+        if end < branch:
+            cut_limit = extend_len
+        elif allow_new_split and (branch - prefix_len) % grid:
+            cut_limit = branch - grid - prefix_len
+        else:
+            return extend_len
+        # Solve cut_len % length_grid == 0 and
+        # cut_len % grid == (branch - prefix_len) % grid. Rounding the distance
+        # from the branch modulo the LCM would discard valid aligned cuts.
+        common = math.gcd(grid, length_grid)
+        distance = branch - prefix_len
+        if distance % common:
+            return extend_len
+        modulus = grid // common
+        residue = (
+            distance // common * pow(length_grid // common, -1, modulus) % modulus
+        ) * length_grid
+        step = math.lcm(grid, length_grid)
+        cut_len = cut_limit - (cut_limit - residue) % step
+        if 0 < cut_len < extend_len and cut_len % length_grid == 0:
+            return cut_len
+        return extend_len
 
     @capacity_decision
     def budget_state(self):
@@ -1841,6 +1903,17 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        if self.dllm_config is None and not self.kv_shard_granule:
+            branch_len = self.align_branch_chunk_tokens(
+                req,
+                req.prefix_len,
+                new_len,
+                allow_new_split=True,
+                align_size=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
+            )
+            if branch_len < new_len:
+                new_len = branch_len
+                truncated = True
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return req
@@ -2432,6 +2505,24 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+
+        if (
+            self.dllm_config is None
+            and not self.kv_shard_granule
+            and self.rem_chunk_tokens is not None
+        ):
+            branch_len = self.align_branch_chunk_tokens(
+                req,
+                prefix_len,
+                extend_len,
+                allow_new_split=is_chunked or not has_chunked_req,
+                align_size=truncation_align_size,
+            )
+            if branch_len < extend_len:
+                extend_len = branch_len
+                is_chunked = True
+                max_new_tokens = 0
+                tile_tokens = extend_len
 
         if (
             self.dllm_config is None
