@@ -979,6 +979,70 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             projected_states_ba, _ = self.in_proj_ba(hs_bf16)
         return projected_states_qkvz, projected_states_ba
 
+    def _fused_npu_gdn_norm_act(self) -> Optional[str]:
+        """Return gate activation name when self.norm can be fused into NPU GDN kernels."""
+        norm_act = getattr(self.norm, "activation", "silu")
+        if (
+            self.norm.group_size is None
+            and getattr(self.norm, "norm_before_gate", True)
+            and norm_act in ("silu", "swish", "sigmoid")
+            and self.head_v_dim == 128
+        ):
+            return norm_act
+        return None
+
+    def _can_use_npu_fused_gdn_rmsnorm(
+        self,
+        forward_batch: ForwardBatch,
+        projected_states_qkvz: torch.Tensor,
+        projected_states_ba: torch.Tensor,
+    ) -> Optional[Tuple[str, Optional[str]]]:
+        if not (
+            _is_npu
+            and isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_ba, torch.Tensor)
+            and projected_states_qkvz.is_contiguous()
+            and projected_states_ba.is_contiguous()
+        ):
+            return None
+        fused_norm_act = self._fused_npu_gdn_norm_act()
+        from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
+            tilelang_fused_gdn_decode_enabled,
+            tilelang_fused_gdn_prefill_enabled,
+            tilelang_fused_gdn_verify_enabled,
+        )
+
+        if (
+            forward_batch.forward_mode.is_decode()
+            and self.conv_kernel_size == 4
+            and tilelang_fused_gdn_decode_enabled()
+        ):
+            return ("decode", fused_norm_act)
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and self.conv_kernel_size == 4
+            and tilelang_fused_gdn_verify_enabled()
+        ):
+            return ("verify", fused_norm_act)
+        if (
+            forward_batch.forward_mode.is_prefill()
+            and not forward_batch.forward_mode.is_target_verify()
+            and fused_norm_act is not None
+            and tilelang_fused_gdn_prefill_enabled()
+            and (
+                forward_batch.global_num_token_non_padded_cpu is None
+                or forward_batch.global_num_token_non_padded_cpu
+                == projected_states_qkvz.shape[0]
+            )
+        ):
+            from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                is_in_prefill_graph_scope,
+            )
+
+            if not is_in_prefill_graph_scope():
+                return ("prefill", fused_norm_act)
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1011,6 +1075,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
+        npu_fused_gdn_mode = (
+            None
+            if use_fused_proj_conv
+            else self._can_use_npu_fused_gdn_rmsnorm(
+                forward_batch, projected_states_qkvz, projected_states_ba
+            )
+        )
         if use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.
@@ -1018,6 +1089,37 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             z = None
             b = projected_states_ba
             a = projected_states_ba
+        elif npu_fused_gdn_mode is not None:
+            fused_kind, fused_norm_act = npu_fused_gdn_mode
+            if fused_kind == "prefill":
+                qkv_dim = (self.key_dim * 2 + self.value_dim) // self.attn_tp_size
+                nv_tp = self.num_v_heads // self.attn_tp_size
+                mixed_qkv = (
+                    projected_states_qkvz[:, :qkv_dim].contiguous(),
+                    projected_states_qkvz,
+                    self.norm.weight,
+                    self.norm.eps,
+                    fused_norm_act,
+                )
+                z = None
+                b = projected_states_ba[:, :nv_tp].contiguous()
+                a = projected_states_ba[:, nv_tp:].contiguous()
+            else:
+                # Ascend 950 TileLang fused 3-in-1 GDN decode / verify+RMSNorm consumes
+                # contiguous (qkvz, ba) directly and applies optional gated RMSNorm in-kernel.
+                if fused_norm_act is not None:
+                    mixed_qkv = (
+                        projected_states_qkvz,
+                        projected_states_ba,
+                        self.norm.weight,
+                        self.norm.eps,
+                        fused_norm_act,
+                    )
+                else:
+                    mixed_qkv = (projected_states_qkvz, projected_states_ba)
+                z = None
+                b = projected_states_ba
+                a = projected_states_ba
         elif use_fused_contiguous_unpack:
             if _is_cpu:
                 num_k_heads_tp = self.num_k_heads // self.attn_tp_size
@@ -1067,8 +1169,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     "Fused GDN projection/Conv1D backend must return (core_attn_out, z)"
                 )
             core_attn_out, z = attn_result
+        elif _is_npu and isinstance(attn_result, tuple) and len(attn_result) == 2:
+            from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
+                NPU_FUSED_GDN_RMSNORM_SENTINEL,
+            )
+
+            if attn_result[1] == NPU_FUSED_GDN_RMSNORM_SENTINEL:
+                output, _ = self.out_proj(attn_result[0])
+                return output
+            core_attn_out = attn_result
         else:
             core_attn_out = attn_result
+        if z is None and npu_fused_gdn_mode is not None:
+            qkv_dim = (self.key_dim * 2 + self.value_dim) // self.attn_tp_size
+            z = projected_states_qkvz[:, qkv_dim:].reshape(
+                projected_states_qkvz.shape[0], -1, self.head_v_dim
+            )
         assert z is not None
 
         z_shape_og = z.shape
