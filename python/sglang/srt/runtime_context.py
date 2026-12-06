@@ -2102,12 +2102,8 @@ def process_model_config():
 
 
 def published_quantization() -> Optional[str]:
-    """The quantization method the launch resolved for the served model
-    (``--quantization`` after resolution), whatever model scope is current.
-
-    ``get_model().quantization`` is the method of the model whose scope is
-    entered; this is for code that needs the launch's answer from inside
-    another model's scope."""
+    """The launch's resolved quantization method, independent of model scope.
+    Unlike ``get_model().quantization``, this never answers for a draft."""
     from sglang.srt.arg_groups.overrides import resolution_result
 
     return resolution_result(get_server_args(), "quantization")
