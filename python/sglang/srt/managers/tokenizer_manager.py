@@ -39,6 +39,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    ContextManager,
     Dict,
     Iterable,
     List,
@@ -143,7 +144,11 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     unwrap_object_fields_from_pickle,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.load_snapshot import (
+    PushedToRanks,
+    create_load_snapshot_reader,
+    pushed_counts_path,
+)
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
@@ -221,7 +226,10 @@ from sglang.srt.sampling.custom_logit_processor import (
     supports_sampling_mask,
 )
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    validate_custom_params,
+)
 from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
 from sglang.srt.server_args import (
     PortArgs,
@@ -656,28 +664,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
-    _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    # The generation requests this process sends toward each DP rank's
+    # scheduler (None in a tokenizer worker, whose MultiTokenizerRouter
+    # counts them), and every sender's counts, from which /v1/loads reports
+    # what each snapshot has not received; set with the IPC channels, and
+    # both left None under elastic EP (see ``PushedToRanks``).
+    pushed_to_ranks: Optional[PushedToRanks] = None
+    all_pushed_to_ranks: Optional[PushedToRanks] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
-
-    def _notify_engine_state_changed(self) -> None:
-        callback = self._engine_state_changed_callback
-        if callback is None:
-            return
-        try:
-            callback()
-        except Exception:
-            logger.exception("Engine-state change callback failed")
 
     def _set_engine_state_field(self, name: str, value: Any) -> None:
         if value == getattr(self, name, None):
             return
         setattr(self, name, value)
-        self._notify_engine_state_changed()
-
-    def set_engine_state_changed_callback(self, callback: Callable[[], None]) -> None:
-        self._engine_state_changed_callback = callback
 
     @property
     def server_status(self):
@@ -900,16 +901,41 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             port_args,
             caller="TokenizerManager",
         )
+        num_dp_ranks = get_parallel().num_dp_ranks
+        if get_exec().moe.elastic_ep_backend is not None:
+            # A rank's scheduler can rejoin and count from 0 again.
+            logger.info(
+                "Elastic EP: /v1/loads reports num_unreceived_reqs and "
+                "num_unreceived_uncached_tokens as 0"
+            )
+        elif self.tokenizer_ipc_name is None:
+            self.pushed_to_ranks = PushedToRanks(num_dp_ranks)
+            self.all_pushed_to_ranks = self.pushed_to_ranks
+        else:
+            # The MultiTokenizerRouter counts what it relays for every worker.
+            self.all_pushed_to_ranks = PushedToRanks.shared(
+                pushed_counts_path(port_args.instance_id), num_dp_ranks, create=False
+            )
 
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        return sock_send(self.send_to_scheduler, obj)
+        with self._counted_send(obj):
+            return sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        await async_sock_send(self.send_to_scheduler, obj)
+        with self._counted_send(obj):
+            await async_sock_send(self.send_to_scheduler, obj)
+
+    def _counted_send(self, obj: Any) -> ContextManager[None]:
+        """Count the generation requests ``obj`` carries in ``pushed_to_ranks``
+        around their send (``PushedToRanks.sending``), when this process
+        counts them."""
+        if self.pushed_to_ranks is None:
+            return nullcontext()
+        return self.pushed_to_ranks.sending(obj)
 
     def init_running_status(self):
         # Request states
@@ -2014,6 +2040,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # The forward indexes the prompt's hidden states with these positions;
         # an empty list or an out-of-range position crashes it.
         indices = obj.token_indices_to_pool
+        delimiters = obj.multi_item_delimiter_indices
+        if indices is not None or delimiters is not None:
+            session_params = (
+                obj.session_params if isinstance(obj, GenerateReqInput) else None
+            )
+            session_id = (
+                session_params.get("id")
+                if isinstance(session_params, dict)
+                else (
+                    session_params.id
+                    if isinstance(session_params, SessionParams)
+                    else None
+                )
+            )
+            if session_id is not None:
+                raise ValueError(
+                    "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                    "are not supported with sessions."
+                )
         if indices is None:
             return
         # Only a prompt-only request reads these positions; any other request
@@ -2077,6 +2122,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs["watermark"] = obj.watermark
         if isinstance(obj, GenerateReqInput) and obj.max_thinking_tokens is not None:
             sampling_kwargs = dict(sampling_kwargs)
+            # Checked before the merge: dict() would turn [] into {} and a list of
+            # pairs into an object, so verify() would never see the original value.
+            validate_custom_params(sampling_kwargs.get("custom_params"))
             custom_params = dict(sampling_kwargs.get("custom_params") or {})
             custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
