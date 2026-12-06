@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -18,6 +20,20 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 
 from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
 from .media import _image, _video
+
+
+def _cpu_encoder_slots() -> int:
+    """CPU encoders that fit this worker's CPUs at its intra-op thread count.
+
+    Source stages run on the main rank only, so the other ranks leave their
+    CPUs idle meanwhile.
+    """
+    cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count() or 1
+    )
+    return max(1, cpus // torch.get_num_threads())
 
 
 class _ViduS3SourceStage(PipelineStage):
@@ -116,6 +132,7 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
                 self.modules["audio_vae"],
                 self.modules["audio_encoder"],
                 torch.device("cpu"),
+                max_workers=_cpu_encoder_slots(),
             )
         batch.extra["audio_ref"], batch.extra["speech_cond"] = audio_features.split(
             (64, 768), dim=1

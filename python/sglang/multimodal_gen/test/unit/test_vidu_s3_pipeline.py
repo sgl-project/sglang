@@ -397,3 +397,40 @@ def test_vae_encode_rank_pixels_with_halo_and_padding(
     torch.testing.assert_close(
         actual, normalized[..., ::16, ::16].to(encode_dtype).float(), rtol=0, atol=0
     )
+
+
+def test_concurrent_avatar_audio_encoders_keep_serial_bits():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
+        _build_avatar_audio,
+    )
+
+    torch.manual_seed(0)
+
+    class AudioVAE(torch.nn.Module):
+        sample_rate, downsampling_ratio = 48000, 960
+
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv1d(2, 64, 960, stride=960)
+
+        @torch.inference_mode()
+        def encode(self, audio):
+            return self.conv(audio)
+
+    class Speech(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv1d(1, 768, 960, stride=960)
+
+        @torch.inference_mode()
+        def forward(self, audio):
+            return self.conv(audio.mean(1, keepdim=True)).transpose(1, 2)
+
+    vae, speech = AudioVAE(), Speech()
+    wave = torch.rand(1, 2, 96000) * 2 - 1
+    serial = _build_avatar_audio(wave, 2.0, vae, speech, torch.device("cpu"))
+    concurrent = _build_avatar_audio(
+        wave, 2.0, vae, speech, torch.device("cpu"), max_workers=4
+    )
+    assert serial.shape == (1, 832, 108)
+    assert torch.equal(serial, concurrent)
