@@ -33,6 +33,10 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     can_install_spatial_shard_parallel_decode,
     should_run_spatial_shard_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -100,21 +104,44 @@ class PerChannelRMSNorm(nn.Module):
         super().__init__()
         self.channel_dim = channel_dim
         self.eps = eps
+        self.fast_path_gate: VaeFastPathGate | None = None
 
     def forward(
-        self, x: torch.Tensor, channel_dim: Optional[int] = None
+        self,
+        x: torch.Tensor,
+        channel_dim: Optional[int] = None,
+        *,
+        activation: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Apply RMS normalization along the configured dimension.
         """
         if channel_dim is None:
             channel_dim = self.channel_dim
+        if (
+            self.fast_path_gate is not None
+            and self.fast_path_gate.enabled
+            and (type(activation) is nn.SiLU or activation is F.silu)
+            and channel_dim == 1
+            and x.ndim == 5
+            and x.numel() > 0
+            and 0 < x.shape[1] <= 2048
+            and x.is_cuda
+            and torch.version.hip is None
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.diffusion import pixel_norm_silu_kda
+
+            return pixel_norm_silu_kda(x, self.eps)
         # Compute mean of squared values along `channel_dim`, keep dimensions for
         # broadcasting. The override has to reach the reduction, not just the local.
         mean_sq = torch.mean(x**2, dim=channel_dim, keepdim=True)
         # Normalize by the root-mean-square (RMS).
         rms = torch.sqrt(mean_sq + self.eps)
-        return x / rms
+        out = x / rms
+        return activation(out) if activation is not None else out
 
 
 def _norm_chain_conv_dtype(x: torch.Tensor) -> Optional[torch.dtype]:
@@ -370,7 +397,43 @@ class LTX2VideoCausalConv3d(nn.Module):
                     return self._conv_bias_residual(
                         padded, use_channels_last_pad, residual
                     )
-            hidden_states = F.silu(norm(hidden_states))
+            if type(norm) is PerChannelRMSNorm:
+                hidden_states = norm(hidden_states, activation=F.silu)
+            else:
+                hidden_states = F.silu(norm(hidden_states))
+
+        if (
+            use_channels_last_pad
+            and conv_cache is None
+            and hidden_states.is_cuda
+            and torch.version.hip is None
+            and hidden_states.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and type(self.conv) is nn.Conv3d
+            and self.conv.padding_mode == "reflect"
+        ):
+            from sglang.kernels.ops.diffusion import replicate_reflect_pad3d
+
+            left, right = (
+                (time_kernel_size - 1, 0)
+                if causal
+                else ((time_kernel_size - 1) // 2,) * 2
+            )
+            _, height_pad, width_pad = self.conv.padding
+            hidden_states = replicate_reflect_pad3d(
+                hidden_states, left, right, height_pad, width_pad
+            )
+            out = F.conv3d(
+                hidden_states,
+                self.conv.weight,
+                self.conv.bias,
+                self.conv.stride,
+                0,
+                self.conv.dilation,
+                self.conv.groups,
+            )
+            return out if residual is None else out + residual
 
         if causal:
             left, right = time_kernel_size - 1, 0
@@ -1930,6 +1993,12 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
                 upsample_type=upsample_type,
                 spatial_padding_mode=decoder_spatial_padding_mode,
             )
+
+        gate = VaeFastPathGate()
+        for module in self.decoder.modules():
+            if isinstance(module, PerChannelRMSNorm):
+                module.fast_path_gate = gate
+        register_vae_fast_path_gate(self, gate)
 
         latents_mean = torch.zeros((latent_channels,), requires_grad=False)
         latents_std = torch.ones((latent_channels,), requires_grad=False)
