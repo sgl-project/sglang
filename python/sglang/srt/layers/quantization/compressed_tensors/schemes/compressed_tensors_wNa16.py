@@ -288,9 +288,42 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
         weight = (codes - (1 << (num_bits - 1))).to(scale.dtype)
         return weight * scale.repeat_interleave(group_size, dim=1)
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        """Undo the Marlin repack so checkpoint-format weights can be reloaded."""
+        shapes = getattr(layer, "_compressed_tensors_original_shapes", None)
+        if shapes:
+            for name, shape in shapes.items():
+                param = getattr(layer, name, None)
+                if param is None or tuple(param.shape) == shape:
+                    continue
+                numel = 1
+                for dim in shape:
+                    numel *= dim
+                flat = param.data.reshape(-1)
+                if flat.numel() >= numel:
+                    param.data = flat[:numel].view(shape)
+                else:
+                    param.data = torch.empty(
+                        shape, dtype=param.dtype, device=param.device
+                    )
+        layer.wna16_repacked = False
+        for attr in ("marlin_size_n_padded", "g_idx_sort_indices", "workspace"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
     # Checkpoints are serialized in compressed-tensors format, which is
     # different from the format the kernel may want. Handle repacking here.
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer._compressed_tensors_original_shapes = {
+            name: tuple(getattr(layer, name).shape)
+            for name in (
+                "weight_packed",
+                "weight_scale",
+                "weight_zero_point",
+                "weight_g_idx",
+            )
+            if getattr(layer, name, None) is not None
+        }
         layer.wna16_repacked = True
         # Default names since marlin requires empty parameters for these,
         # TODO: remove this requirement from marlin (allow optional tensors)
