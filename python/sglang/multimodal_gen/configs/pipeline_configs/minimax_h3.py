@@ -85,8 +85,15 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
     output_audio_channels: int | None = 2
     output_av_drift_tolerance_s: float | None = 0.25
 
+    def accepts_audio_input(self) -> bool:
+        return True
+
+    @property
+    def requires_audio_output(self) -> bool:
+        return True
+
     def supports_disaggregation(self) -> bool:
-        return False
+        return True
 
     @staticmethod
     def add_pipeline_cli_args(parser: argparse.ArgumentParser) -> None:
