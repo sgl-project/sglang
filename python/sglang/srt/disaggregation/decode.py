@@ -36,6 +36,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
 )
@@ -227,6 +228,18 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     req.host_hit_length = 0
 
 
+class ResidentRowLifecycle(Protocol):
+    """Device row bindings for requests admitted to a decode batch."""
+
+    def available(self) -> int: ...
+
+    def admit(self, req_ids: List[int]) -> None: ...
+
+    def release(self, req_id: int) -> None: ...
+
+    def clear(self) -> None: ...
+
+
 class DecodeReqToTokenPool:
     """
     The difference of DecodeReqToTokenPool and ReqToTokenPool is that
@@ -241,6 +254,7 @@ class DecodeReqToTokenPool:
 
     # Mirrors ReqToTokenPool.register_on_alloc_rows.
     _on_alloc_rows: Optional[Callable[[List[int]], None]] = None
+    resident_row_lifecycle: Optional[ResidentRowLifecycle] = None
     # No recurrent state (`ReqToTokenPool.mamba_pool`, `ReqToTokenPool.state`).
     holds_state_slots = False
     state = None
@@ -329,10 +343,14 @@ class DecodeReqToTokenPool:
 
     def free(self, req: Req):
         assert req.kv.holds_kv, "request must have req_pool_idx"
+        if self.resident_row_lifecycle is not None:
+            self.resident_row_lifecycle.release(req.kv.req_pool_idx)
         self.free_slots.append(req.kv.req_pool_idx)
         req.kv.req_pool_idx = None
 
     def clear(self):
+        if self.resident_row_lifecycle is not None:
+            self.resident_row_lifecycle.clear()
         self.free_slots = list(range(1, self._alloc_size))
         # req_generation must stay monotonic; see ReqToTokenPool.clear().
 
@@ -499,6 +517,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+
+    # Destinations published, and those starting past a cached prefix
+    # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
+    # them (decode_prefix_reuse), so a test can tell decode prefix reuse happened.
+    published_destinations: int = 0
+    prefix_destinations: int = 0
+    prefix_destination_tokens: int = 0
 
     def __init__(
         self,
@@ -2206,6 +2231,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_page_size = self.token_to_kv_pool.page_size
             return kv_to_page_indices(kv_indices_full, device_page_size)
 
+        def _block_scale_suffix_payload():
+            # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
+            # keeps the block scales of its own pages; only the pages past
+            # decode_prefix_len receive scales.
+            return suffix_page_indices(
+                self.req_to_token_pool.req_to_token,
+                decode_req.req.kv.req_pool_idx,
+                total_prefix_len,
+                seq_len,
+                self.token_to_kv_pool.page_size,
+            )
+
         def _minimax_payload():
             return minimax_index_transfer_pages(
                 self.req_to_token_pool.req_to_token[
@@ -2292,7 +2329,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _full_kv_pages_payload,
+            StateType.BLOCK_SCALE: _block_scale_suffix_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
@@ -2340,6 +2377,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     "Mooncake backend"
                 )
         metadata_kwargs = {"decode_prefix_len": total_prefix_len}
+        self.published_destinations += 1
+        if total_prefix_len > 0:
+            self.prefix_destinations += 1
+            self.prefix_destination_tokens += total_prefix_len
         if device_page_indices is not None:
             metadata_kwargs["device_kv_indices"] = device_page_indices
 
@@ -4264,6 +4305,16 @@ class SchedulerDisaggregationDecodeMixin:
             )
             new_prebuilt_batch.filter_batch()
             if not new_prebuilt_batch.is_empty():
+                lifecycle = getattr(
+                    self.req_to_token_pool, "resident_row_lifecycle", None
+                )
+                if lifecycle is not None:
+                    row_ids = [req.kv.req_pool_idx for req in new_prebuilt_batch.reqs]
+                    if self.enable_overlap:
+                        with self.forward_stream_ctx:
+                            lifecycle.admit(row_ids)
+                    else:
+                        lifecycle.admit(row_ids)
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
                     if self.enable_hisparse:
@@ -4455,13 +4506,20 @@ class SchedulerDisaggregationDecodeMixin:
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
 
         num_not_used_batch = batch_size - curr_batch_size
+        if num_not_used_batch <= 0:
+            return None
+        lifecycle = getattr(self.req_to_token_pool, "resident_row_lifecycle", None)
+        if lifecycle is not None:
+            # P/D may finish receiving KV while all resident rows are in use.
+            num_not_used_batch = min(num_not_used_batch, lifecycle.available())
+            if num_not_used_batch <= 0:
+                return None
 
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
         for req in self.waiting_queue:
-            # we can only add at least `num_not_used_batch` new batch to the running queue;
-            # a request restored from host memory waits until its copy has finished
+            # A request restored from host memory waits until its copy has finished.
             if len(can_run_list) < num_not_used_batch and (
                 not host_restore
                 or req.kv.restore_done_event is None
