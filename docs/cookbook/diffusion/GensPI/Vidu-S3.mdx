@@ -41,14 +41,18 @@ echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_promp
 
 <Deployment config={config} />
 
-The following warm HTTP timings include generation, MP4 encoding and retrieval for one client on the server host. Each server used resident weights, the native quantized checkpoint, PyTorch SDPA and a fixed synthetic input at 24 fps. The first request after each restart was excluded.
+The following HTTP timings include generation, MP4 encoding and retrieval by one client on the server host. The servers used resident weights, the native quantized checkpoint, PyTorch SDPA, fixed synthetic inputs and seed 42. Each warm median covers six requests across two fresh servers in an A/B/B/A comparison. The first request after each restart is reported separately.
 
-| Variant | Hardware | Output | Warm median | Timed requests |
-| --- | --- | --- | ---: | ---: |
-| Editing Mini | 1 × B300 | 832×1248, 24 frames | 4.89 s | 6 |
-| Editing Pro | 4 × B300, NVLink | 832×1248, 48 frames | 9.92 s | 6 |
+| Variant | Hardware | Output (W×H at 24 fps) | Previous warm | Current warm | First request on two fresh servers |
+| --- | --- | --- | ---: | ---: | ---: |
+| Editing Mini | 1 × B300 | 832×1248, 24 frames | 4.88 s | 4.48 s | 20.81 s, 9.13 s |
+| Editing Pro | 4 × B300, NVLink | 832×1248, 48 frames | 5.49 s | 5.29 s | 11.95 s, 11.55 s |
+| Avatar Mini | 1 × B300 | 768×1376, 49 frames | 8.46 s | 7.86 s | 11.31 s, 11.31 s |
+| Avatar Pro | 4 × B300, NVLink | 768×1376, 49 frames | 5.04 s | 4.84 s | 10.90 s, 11.30 s |
 
-On B300, the W8A8 kernel keeps weights and activations in INT8 storage and uses an exact group dot on BF16 Tensor Cores. In paired runs this reduced Editing Mini latency from 7.10 s to 4.89 s and Editing Pro latency from 10.52 s to 9.92 s. Every response matched the first native MP4 for its workload. The first request on the two candidate Mini servers took 20.41 s and 9.13 s.
+The previous version used ordinary loads for INT8 projections. The current B300 kernel loads aligned tiles with TMA and computes exact group dots on BF16 Tensor Cores. All 64 responses in this comparison reproduced the first native MP4 for their workload.
+
+The Pro backbone also uses packed W4A8 expert and dense projections. Each K128 partial dot is converted back to INT32 before accumulating across tiles. In a separate comparison on the same workloads, this reduced warm Editing Pro latency from 9.92 s to 5.49 s and Avatar Pro latency from 7.86 s to 5.05 s. All 32 responses matched their first native outputs.
 
 The resident INT8 Editing Mini backbone reuses the current source frame’s attention keys and values during its denoising steps. On the single-B300 workload above, reuse reduced warm latency from 7.90 s to 7.30 s and increased reported peak memory from 24,472 MB to 24,698 MB. Offloaded backbones recompute the source features.
 
