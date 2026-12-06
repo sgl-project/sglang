@@ -236,6 +236,28 @@ class QSAIndexer(MultiPlatformOp):
             q = q.to(pool.qsa_compressed_dtype)
         return q if query_slice is None else q[query_slice], token_k, False
 
+    def update_decode_keys(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor, metadata
+    ) -> None:
+        logical_positions = metadata.decode_logical_positions
+        assert logical_positions is not None
+        rows = logical_positions.numel()
+        hidden_states = hidden_states[:rows]
+        positions = positions[..., :rows]
+        q_width = self.index_n_heads * self.index_head_dim
+        if isinstance(self.index_qk_proj.quant_method, UnquantizedLinearMethod):
+            token_k = F.linear(hidden_states, self.index_qk_proj.weight[q_width:])
+        else:
+            qk, _ = self.index_qk_proj(hidden_states)
+            token_k = qk[:, q_width:]
+        self.update_key_state_and_compress(
+            token_k.view(rows, self.index_kv_heads, self.index_head_dim),
+            logical_positions,
+            positions,
+            metadata,
+            state_slots=metadata.pending_ring_slots,
+        )
+
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
     ) -> torch.Tensor:

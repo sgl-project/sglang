@@ -175,6 +175,30 @@ class TestBeamGroup(CustomTestCase):
         defaults.update(kwargs)
         return BeamGroup(**defaults)
 
+    def test_device_history_follows_winner_through_reparented_rows(self):
+        group = self._make_group(stop_token_ids=[], device_history=True, num_return=1)
+        group.advance(
+            run_select([0.0], [[-0.1, -0.2, -2, -3]], [[1, 2, 3, 4]], set(), 2)
+        )
+        group.advance(
+            run_select(
+                [-0.1, -0.2],
+                [[-3, -4, -5, -6], [-0.3, -0.4, -2, -3]],
+                [[5, 6, 7, 8], [9, 10, 11, 12]],
+                set(),
+                2,
+            )
+        )
+        group.advance_final(
+            select_final_topk(
+                group.frontier_cum_logprobs,
+                T([[-7, -8], [-0.1, -9]], torch.float32),
+                T([[13, 14], [15, 16]], torch.int64),
+                2,
+            )
+        )
+        self.assertEqual([x.tokens for x in group.finalize()], [[2, 10, 15]])
+
     def test_lifecycle_eos_and_length_finish(self):
         group = self._make_group()
 

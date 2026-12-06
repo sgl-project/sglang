@@ -489,6 +489,10 @@ def _make_plan(
         decode_lens,
         output,
     )
+    if k_buffer.shape[-1] != v_buffer.shape[-1]:
+        raise ValueError(
+            "Split-KV beam attention requires matching K/V head dimensions"
+        )
     if q.stride(2) != 1 or k_buffer.stride(2) != 1 or v_buffer.stride(2) != 1:
         raise ValueError("Q and K/V buffers must be contiguous along head_dim")
     if output.stride(2) != 1:

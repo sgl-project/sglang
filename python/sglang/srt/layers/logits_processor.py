@@ -624,6 +624,8 @@ class LogitsProcessor(nn.Module):
         self._aux_hidden_states_checked = False
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         self.beam_trie_output_head: Optional[BeamTrieOutputHead] = None
+        self.beam_trie_vocab_size = self.vocab_size
+        self.beam_trie_prescale_softcap: Optional[float] = None
 
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(

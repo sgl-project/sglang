@@ -387,6 +387,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
         self.shard_softcap = None
         if self.use_fp32_lm_head:
             self.shard_softcap = self.final_logit_softcapping
+            self.beam_trie_prescale_softcap = self.shard_softcap
             self.final_logit_softcapping = None
             self._logits_gatherer = _Fp32AsBf16Gather(self._logits_gatherer)
 
