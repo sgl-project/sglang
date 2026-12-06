@@ -178,9 +178,11 @@ class MRotaryEmbedding(RotaryEmbedding):
                 self.cos_sin_cache.device != query.device
                 or self.cos_sin_cache.dtype != query.dtype
             ):
-                self.cos_sin_cache = self.cos_sin_cache.to(
-                    query.device, dtype=query.dtype
-                )
+                self.cos_sin_cache = self._cast_cos_sin_cache(query)
+
+    def _casts_cos_sin_cache(self) -> bool:
+        # forward_cuda casts the cache for every query.
+        return True
 
     def forward_native(
         self,
