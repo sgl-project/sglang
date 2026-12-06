@@ -379,12 +379,19 @@ class Model(msgspec.Struct):
     ] = None
     remote_instance_weight_loader_backend: A[
         Literal["transfer_engine", "nccl", "modelexpress", "nixl"],
-        "The backend for loading weights from remote instance. Can be 'transfer_engine', 'nccl', 'modelexpress', or 'nixl'. Default is 'nccl'. 'nixl' reads only the snapshot a seed publishes (a seed started with --remote-instance-weight-loader-start-seed-via-transfer-engine and SGLANG_WEIGHT_CACHE_PEER_NIXL=1, with NIXL installed).",
+        "The backend for loading weights from remote instance. Can be 'transfer_engine', 'nccl', 'modelexpress', or 'nixl'. Default is 'nccl'. 'nixl' reads only the snapshot a seed publishes (a seed started with --remote-instance-weight-loader-seed-transports nixl, or the legacy --remote-instance-weight-loader-start-seed-via-transfer-engine with SGLANG_WEIGHT_CACHE_PEER_NIXL=1, and NIXL installed).",
     ] = "nccl"
     remote_instance_weight_loader_start_seed_via_transfer_engine: A[
         bool,
         "Start seed server via transfer engine backend for remote instance weight loader.",
     ] = False
+    remote_instance_weight_loader_seed_transports: A[
+        Optional[List[str]],
+        Arg(
+            help="Transports a seed engine publishes its weight snapshot over for R-Fork (any combination of 'transfer_engine', 'nccl', 'nixl'). Selecting 'nccl' or 'nixl' alone does not require Mooncake TransferEngine.",
+            nargs="+",
+        ),
+    ] = None
     engine_info_bootstrap_port: A[
         int,
         "Port for the engine info bootstrap server. Default is 6789. Must be set explicitly when running multiple instances on the same node.",

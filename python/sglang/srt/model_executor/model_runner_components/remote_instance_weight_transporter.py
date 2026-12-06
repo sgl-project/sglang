@@ -58,13 +58,16 @@ class RemoteInstanceWeightTransporter:
     def maybe_register_and_publish_weight_info(
         self, *, snapshot_published: bool = False
     ) -> None:
+        from sglang.srt.weight_cache.peer import seed_transports
+
         if (
             remote_instance_transfer_engine_enabled()
-            # Only a seed lists its parameters for forks. A fork that copied its
-            # seed parameter by parameter arrives here with what it registered
-            # for that (weight_info); one that installed its seed's snapshot
-            # registered nothing, and has nothing to offer.
-            and get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+            # Only a seed exporting over transfer_engine lists its parameters
+            # for legacy forks. A fork that copied its seed parameter by
+            # parameter arrives here with what it registered for that
+            # (weight_info); one that installed its seed's snapshot registered
+            # nothing, and has nothing to offer.
+            and "transfer_engine" in seed_transports(get_model())
             # ModelExpress owns TransferEngine memory registration and metadata
             # publishing for backend=modelexpress. Re-registering here would
             # overlap the same weight buffers.

@@ -1680,6 +1680,7 @@ class TestPeerDispatch(CustomTestCase):
                         dwdp_size=settings["dwdp"],
                         pp_size=settings["pp"],
                         dp_size=settings["dp"],
+                        dp_rank=settings.get("dp_rank", 0),
                     ),
                 ),
                 mock.patch(
@@ -1693,6 +1694,11 @@ class TestPeerDispatch(CustomTestCase):
                 )
 
         self.assertEqual(answer(), (True, None))
+        # PP > 1 and DP > 1 (replica 0) now publish; non-zero DP replicas do not
+        # double-publish into the shared PeerRegistry, while forks still read.
+        self.assertEqual(answer(pp=2), (True, None))
+        self.assertEqual(answer(dp=2, dp_rank=0), (True, None))
+        self.assertEqual(answer(dp=2, dp_rank=1), (False, None))
         # Not a seed: nothing to publish, whatever a fork may read.
         self.assertEqual(answer(seed=False), (False, None))
         # Neither a seed's publication nor a fork's read of one.
@@ -1702,8 +1708,6 @@ class TestPeerDispatch(CustomTestCase):
             ({"speculative": "EAGLE"}, "speculative"),
             ({"elastic": "mooncake"}, "elastic"),
             ({"dwdp": 2}, "--dwdp-size"),
-            ({"pp": 2}, "--pp-size"),
-            ({"dp": 2}, "--dp-size"),
             ({"cpu_offload_gb": 4}, "offload"),
             ({"offload_group_size": 2}, "offload"),
             ({"encoder_only": True}, "encoder-only"),
@@ -1712,6 +1716,178 @@ class TestPeerDispatch(CustomTestCase):
                 publishes, conflict = answer(**changed)
                 self.assertFalse(publishes)
                 self.assertIn(named, conflict)
+
+    def test_seed_transports_decouple_nccl_and_nixl_from_mooncake(self):
+        # NCCL-only seed publishes without requiring a Mooncake TransferEngine.
+        nccl_cfg = SimpleNamespace(
+            remote_instance_weight_loader_start_seed_via_transfer_engine=False,
+            remote_instance_weight_loader_seed_transports=["nccl"],
+        )
+        self.assertEqual(peer.seed_transports(nccl_cfg), frozenset({"nccl"}))
+        self.assertTrue(peer.is_peer_seed(nccl_cfg))
+
+        registry = PeerRegistry()
+        transport = PeerTransport(
+            None, "", registry, transports=frozenset({"nccl"})
+        )
+        storage = torch.arange(8, dtype=torch.uint8)
+        source = transport.publish(storages={"w": storage})
+        self.assertEqual(source["backend"], "nccl")
+        self.assertEqual(source["transports"], ["nccl"])
+        self.assertNotIn("regions", source)
+        self.assertTrue(transport.holds_memory)
+
+        # A fork over transfer_engine refuses an NCCL-only seed snapshot.
+        manifest = SnapshotManifest(
+            version="v1",
+            spec_digest="d",
+            storages={"w": StorageMeta(nbytes=8, device="cpu")},
+            load_diff=b"",
+            policy_digest=b"",
+            attestation=b"",
+            source=source,
+        )
+        te_reader = PeerTransport(object(), "fork:1", registry)
+        with self.assertRaisesRegex(RuntimeError, "not a snapshot this peer"):
+            te_reader._plan(manifest)
+
+    def test_nccl_link_and_weight_exporter_route_pp_gt_1_by_shard_rank(self):
+        from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+            WeightExporter,
+        )
+
+        ports = [29510, 29511, 29512, 29513]
+        # PP=2, TP=2 -> 4 shards: (pp=1, tp=1) is shard_rank 3 -> port 29513.
+        link_r0 = peer.NcclLink(
+            LoadConfig(
+                tp_rank=0,
+                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+                remote_instance_weight_loader_send_weights_group_ports=ports,
+            ),
+            gpu_id=0,
+            pp_rank=0,
+            pp_size=2,
+            tp_size=2,
+            dp_size=1,
+        )
+        link_r3 = peer.NcclLink(
+            LoadConfig(
+                tp_rank=1,
+                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+                remote_instance_weight_loader_send_weights_group_ports=ports,
+            ),
+            gpu_id=3,
+            pp_rank=1,
+            pp_size=2,
+            tp_size=2,
+            dp_size=1,
+        )
+        self.assertEqual(link_r0._shard_rank, 0)
+        self.assertEqual(link_r3._shard_rank, 3)
+
+        exporter = WeightExporter(
+            tp_rank=1,
+            tp_size=2,
+            pp_rank=1,
+            pp_size=2,
+            gpu_id=3,
+            get_model_path=lambda: "/m",
+            get_model=lambda: nn.Module(),
+        )
+        self.assertEqual(exporter._ports_of_this_rank("29510,29511,29512,29513"), ("29513", ""))
+
+        # Multi-node PP>1 over NCCL fails fast instead of hanging 300s on rendezvous.
+        link_multinode = peer.NcclLink(
+            LoadConfig(
+                tp_rank=0,
+                remote_instance_weight_loader_seed_instance_ip="10.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+                remote_instance_weight_loader_send_weights_group_ports=[29510, 29511],
+            ),
+            gpu_id=0,
+            pp_rank=1,
+            pp_size=2,
+            tp_size=1,
+            dp_size=1,
+            nnodes=2,
+        )
+        registry = PeerRegistry()
+        manifest = SnapshotManifest(
+            version="v1",
+            spec_digest="d",
+            storages={"w": StorageMeta(nbytes=8, device="cpu")},
+            load_diff=b"",
+            policy_digest=b"",
+            attestation=b"",
+            source={"kind": "peer", "format": 1, "backend": "nccl", "transports": ["nccl"]},
+        )
+        nccl_reader = PeerTransport(None, "", registry, link=link_multinode)
+        with self.assertRaisesRegex(ValueError, "multi-node --pp-size > 1"):
+            nccl_reader._plan(manifest)
+
+        # Single-node fork reading a 2-node PP>1 seed over NCCL also fails fast.
+        link_single = peer.NcclLink(
+            LoadConfig(
+                tp_rank=0,
+                remote_instance_weight_loader_seed_instance_ip="10.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+                remote_instance_weight_loader_send_weights_group_ports=[29510, 29511],
+            ),
+            gpu_id=0,
+            pp_rank=1,
+            pp_size=2,
+            tp_size=1,
+            dp_size=1,
+            nnodes=1,
+        )
+        manifest_2node_seed = SnapshotManifest(
+            version="v1",
+            spec_digest="d",
+            storages={"w": StorageMeta(nbytes=8, device="cpu")},
+            load_diff=b"",
+            policy_digest=b"",
+            attestation=b"",
+            source={
+                "kind": "peer",
+                "format": 1,
+                "backend": "nccl",
+                "transports": ["nccl"],
+                "nnodes": 2,
+            },
+        )
+        nccl_reader_single = PeerTransport(None, "", registry, link=link_single)
+        with self.assertRaisesRegex(ValueError, "multi-node --pp-size > 1"):
+            nccl_reader_single._plan(manifest_2node_seed)
+        self.assertIsNone(exporter._ports_of_this_rank("29510,29511")[0])
+
+        # Replicated DP (dp_size > 1) is rejected for NCCL forks with guidance.
+        link_dp = peer.NcclLink(
+            LoadConfig(
+                tp_rank=0,
+                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+                remote_instance_weight_loader_send_weights_group_ports=[29510],
+            ),
+            gpu_id=0,
+            pp_rank=0,
+            pp_size=1,
+            tp_size=1,
+            dp_size=2,
+        )
+        reader = PeerTransport(None, "", PeerRegistry(), link=link_dp)
+        manifest = SnapshotManifest(
+            version="v1",
+            spec_digest="d",
+            storages={"w": StorageMeta(nbytes=8, device="cpu")},
+            load_diff=b"",
+            policy_digest=b"",
+            attestation=b"",
+            source={"kind": peer.SOURCE_KIND, "format": peer.SOURCE_FORMAT, "backend": "nccl", "transports": ["nccl"]},
+        )
+        with self.assertRaisesRegex(ValueError, "replicated --dp-size > 1"):
+            reader._plan(manifest)
 
     def test_an_elastic_ep_joiner_looks_up_alone(self):
         # Its peers are serving: they enter no startup vote.

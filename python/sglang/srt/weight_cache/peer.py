@@ -96,6 +96,47 @@ _HTTP_TIMEOUT_S = 10.0
 _STAGING_BYTES = 4 << 30
 # The fork's questions, as the seed's HTTP server passes them on.
 FORK_ACTIONS = frozenset({"lookup", "lease", "release"})
+VALID_SEED_TRANSPORTS = frozenset({"transfer_engine", "nccl", "nixl"})
+
+
+def seed_transports(server_args: Any = None) -> frozenset[str]:
+    """Transports over which this engine publishes peer snapshots as a seed.
+
+    Reads ``--remote-instance-weight-loader-seed-transports`` and the legacy
+    ``--remote-instance-weight-loader-start-seed-via-transfer-engine`` switch
+    (plus ``SGLANG_WEIGHT_CACHE_PEER_NIXL`` when the legacy switch is on).
+    Returns an empty frozenset when the engine is not a seed.
+    """
+    from sglang.srt.environ import envs
+
+    if server_args is not None:
+        cfg = server_args
+    else:
+        from sglang.srt.runtime_context import get_model
+
+        try:
+            cfg = get_model()
+        except ValueError:
+            return frozenset()
+
+    enabled: set[str] = set()
+    explicit = getattr(cfg, "remote_instance_weight_loader_seed_transports", None)
+    if explicit:
+        enabled.update(
+            str(t).strip().lower() for t in explicit if str(t).strip().lower() in VALID_SEED_TRANSPORTS
+        )
+    if getattr(
+        cfg, "remote_instance_weight_loader_start_seed_via_transfer_engine", False
+    ):
+        enabled.update(("transfer_engine", "nccl"))
+        if envs.SGLANG_WEIGHT_CACHE_PEER_NIXL.get():
+            enabled.add("nixl")
+    return frozenset(enabled)
+
+
+def is_peer_seed(server_args: Any = None) -> bool:
+    """Whether this engine is configured to publish peer weight snapshots."""
+    return bool(seed_transports(server_args))
 
 
 class PeerRegistry:
@@ -506,9 +547,13 @@ class PeerTransport(WeightTransport):
         extra_source: Optional[Callable[[], Dict[str, Any]]] = None,
         link: Optional[NcclLink] = None,
         nixl: bool = False,
+        transports: Optional[frozenset[str]] = None,
     ):
         self._engine, self._session, self._registry = engine, session, registry
         self._nixl = nixl  # reader: reads the seed's regions over NIXL
+        # Owner: which peer transports to publish over. None preserves the
+        # legacy default (Mooncake TransferEngine + NCCL + opt-in NIXL env).
+        self._seed_transports = transports
         self._nixl_registered: List[Any] = []  # owner: its NIXL registrations
         # Reader over NCCL: its lease and storages once every rank was admitted,
         # and the transfer id the ranks agreed on (admit).
@@ -527,8 +572,8 @@ class PeerTransport(WeightTransport):
 
     @property
     def holds_memory(self) -> bool:
-        """Owner: whether storages of this rank are registered for readers."""
-        return bool(self._registered)
+        """Owner: whether storages of this rank are registered or kept for readers."""
+        return bool(self._registered or self._nixl_registered or self._kept)
 
     @property
     def zero_copy(self) -> bool:
@@ -553,56 +598,98 @@ class PeerTransport(WeightTransport):
         storages: Dict[str, torch.Tensor],
         metas: Optional[Dict[str, StorageMeta]] = None,
     ) -> Dict[str, Any]:
-        engine = self._require_engine()
+        from sglang.srt.environ import envs
+
+        transports = self._seed_transports
+        if transports is None:
+            transports = frozenset(
+                {"transfer_engine", "nccl"}
+                | ({"nixl"} if envs.SGLANG_WEIGHT_CACHE_PEER_NIXL.get() else set())
+            )
+        if not transports:
+            raise RuntimeError("No peer seed transport enabled")
+        use_te = "transfer_engine" in transports
+        use_nixl = "nixl" in transports
+        use_nccl = "nccl" in transports
+
         tic = time.perf_counter()
         regions: Dict[str, int] = {}
-        for name, storage in storages.items():
-            address = storage.data_ptr() if storage.numel() else 0
-            if address:
-                code = engine.register_memory(address, storage.numel())
-                if code != 0:
-                    raise RuntimeError(
-                        f"storage {name}: the TransferEngine could not register "
-                        f"{storage.numel()} bytes (error {code})"
-                    )
-                self._registered.append(address)
-            regions[name] = address
+        if use_te:
+            engine = self._require_engine()
+            for name, storage in storages.items():
+                address = storage.data_ptr() if storage.numel() else 0
+                if address:
+                    code = engine.register_memory(address, storage.numel())
+                    if code != 0:
+                        raise RuntimeError(
+                            f"storage {name}: the TransferEngine could not register "
+                            f"{storage.numel()} bytes (error {code})"
+                        )
+                    self._registered.append(address)
+                regions[name] = address
         self._kept = dict(storages)
-        over_nixl = self._publish_nixl(storages)
+        over_nixl = (
+            self._publish_nixl(storages, required=not (use_te or use_nccl))
+            if use_nixl
+            else None
+        )
+        enabled = [
+            name
+            for name, on in (
+                ("transfer_engine", use_te),
+                ("nccl", use_nccl),
+                ("nixl", over_nixl is not None),
+            )
+            if on
+        ]
+        backend = (
+            _BACKEND
+            if use_te
+            else ("nixl" if over_nixl is not None else "nccl")
+        )
         logger.info(
-            "[weight_cache] peer: registered %d storages (%d bytes)%s in %.1fs",
-            len(self._registered),
+            "[weight_cache] peer: published %d storages (%d bytes) over %s in %.1fs",
+            len(storages),
             sum(t.numel() for t in storages.values()),
-            " for the transfer engine and NIXL" if over_nixl else "",
+            ", ".join(enabled),
             time.perf_counter() - tic,
         )
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            seed_nnodes = int(getattr(get_parallel(), "nnodes", 1))
+        except (ValueError, RuntimeError):
+            seed_nnodes = 1
         return {
             "kind": SOURCE_KIND,
             "format": SOURCE_FORMAT,
-            "backend": _BACKEND,
-            "session": self._session,
-            "regions": regions,
+            "backend": backend,
+            "transports": enabled,
+            "nnodes": seed_nnodes,
+            **({"session": self._session, "regions": regions} if use_te else {}),
             **({"nixl": over_nixl} if over_nixl else {}),
             **(self._extra_source() if self._extra_source is not None else {}),
         }
 
-    def _publish_nixl(self, storages: Dict[str, torch.Tensor]) -> Optional[Dict]:
-        """Owner: registers the same storages with this process's NIXL agent,
-        so that a fork may read them over NIXL as well, and returns what such
-        a fork needs (the agent's metadata, each storage's address and device),
-        or None where NIXL is not installed or failed: NIXL is one more way to
-        read this seed, and the transfer engine's publication stands without it
-        (a fork over NIXL then says that the seed published no NIXL regions).
-        Only with SGLANG_WEIGHT_CACHE_PEER_NIXL: registering costs time."""
-        from sglang.srt.environ import envs
-
-        if not envs.SGLANG_WEIGHT_CACHE_PEER_NIXL.get():
-            return None
+    def _publish_nixl(
+        self, storages: Dict[str, torch.Tensor], *, required: bool = False
+    ) -> Optional[Dict]:
+        """Owner: registers the published storages with this process's NIXL
+        agent. Raises if ``required`` (NIXL is the only enabled seed transport);
+        otherwise logs a warning so transfer_engine/nccl publication stands."""
         try:
             agent, name = _nixl_agent()
-        except ImportError:
+        except ImportError as e:
+            if required:
+                raise RuntimeError(
+                    "NIXL seed transport requested but NIXL is not installed"
+                ) from e
             return None
-        except Exception:
+        except Exception as e:
+            if required:
+                raise RuntimeError(
+                    f"NIXL seed transport requested but NIXL could not start: {e!r}"
+                ) from e
             logger.warning(
                 "[weight_cache] peer: NIXL is installed but could not start: "
                 "forks cannot read this seed over NIXL",
@@ -632,13 +719,17 @@ class PeerTransport(WeightTransport):
                     regions[key] = [t.data_ptr(), _nixl_device(t)]
             # Read after registering: the metadata names what this agent registered.
             metadata = agent.get_agent_metadata()
-        except Exception:
+        except Exception as e:
+            self._deregister_nixl()
+            if required:
+                raise RuntimeError(
+                    f"NIXL seed transport could not register storages: {e!r}"
+                ) from e
             logger.warning(
                 "[weight_cache] peer: could not register the published storages "
                 "with NIXL: forks cannot read this seed over NIXL",
                 exc_info=True,
             )
-            self._deregister_nixl()
             return None
         return {
             "agent": name,
@@ -725,26 +816,44 @@ class PeerTransport(WeightTransport):
         if (
             source.get("kind") != SOURCE_KIND
             or source.get("format") != SOURCE_FORMAT
-            # Over NCCL the seed sends what it published, however it did.
-            or (not over_nccl and source.get("backend") != _BACKEND)
         ):
             raise RuntimeError(
                 f"not a snapshot this peer transport reads: kind "
-                f"{source.get('kind')!r}, format {source.get('format')!r}, "
-                f"backend {source.get('backend')!r}"
+                f"{source.get('kind')!r}, format {source.get('format')!r}"
             )
         if any(meta.nbytes < 0 for meta in manifest.storages.values()):
             raise RuntimeError("a storage of the seed's snapshot has no size")
+        published_transports = source.get("transports")
         if over_nccl:
+            if (
+                isinstance(published_transports, list)
+                and "nccl" not in published_transports
+            ):
+                raise RuntimeError(
+                    "the seed did not enable NCCL transport in "
+                    "--remote-instance-weight-loader-seed-transports"
+                )
+            if self._link._dp_size > 1:
+                raise ValueError(
+                    "--remote-instance-weight-loader-backend nccl does not "
+                    "support replicated --dp-size > 1; use transfer_engine or nixl"
+                )
+            seed_nnodes = int(source.get("nnodes", 1))
+            if (self._link._nnodes > 1 or seed_nnodes > 1) and self._link._pp_size > 1:
+                raise ValueError(
+                    "--remote-instance-weight-loader-backend nccl does not "
+                    "support multi-node --pp-size > 1 (non-head stage ranks "
+                    "cannot bind the seed head address); use transfer_engine or nixl"
+                )
             ports = self._link._ports
             if (
                 not ports
-                or self._link._tp_rank >= len(ports)
+                or self._link._shard_rank >= len(ports)
                 or len(set(ports)) != len(ports)
             ):
                 raise ValueError(
                     f"invalid --remote-instance-weight-loader-send-weights-group-ports "
-                    f"{ports!r} for TP rank {self._link._tp_rank}"
+                    f"{ports!r} for shard rank {self._link._shard_rank}"
                 )
             return "nccl", None
         if self._nixl:
@@ -752,8 +861,9 @@ class PeerTransport(WeightTransport):
             if not isinstance(nixl_info, dict):
                 raise RuntimeError(
                     "the seed published no NIXL regions: start it with "
-                    "SGLANG_WEIGHT_CACHE_PEER_NIXL=1 and NIXL installed, or read "
-                    "it over transfer_engine or nccl"
+                    "--remote-instance-weight-loader-seed-transports nixl "
+                    "(or SGLANG_WEIGHT_CACHE_PEER_NIXL=1) and NIXL installed, "
+                    "or read it over transfer_engine or nccl"
                 )
             regions = nixl_info.get("regions")
             wanted = {name for name, meta in manifest.storages.items() if meta.nbytes}
@@ -762,6 +872,12 @@ class PeerTransport(WeightTransport):
                     "the seed's NIXL regions are not the manifest's storages"
                 )
             return "nixl", nixl_info
+        if source.get("backend") != _BACKEND:
+            raise RuntimeError(
+                f"not a snapshot this peer transport reads: kind "
+                f"{source.get('kind')!r}, format {source.get('format')!r}, "
+                f"backend {source.get('backend')!r}"
+            )
         engine = self._require_engine()
         regions, session = source.get("regions"), source.get("session")
         if not isinstance(regions, dict) or set(regions) != set(manifest.storages):
@@ -1105,11 +1221,22 @@ def _post_while_starting(request: Callable[..., None], *args: Any, **kwargs: Any
 
 class NcclLink:
     """A fork rank's side of an NCCL transfer: the group of two it shares with
-    the seed rank of its TP rank (the seed's rank is rank 0 and sends), named
-    for the transfer, and the two requests that have the seed build its side
-    and send. The fork's TP rank 0 makes them for every rank."""
+    the seed rank of its (pp_rank, tp_rank) shard (the seed's rank is rank 0
+    and sends), named for the transfer, and the two requests that have the seed
+    build its side and send. Shard rank 0 (pp_rank == 0 and tp_rank == 0) makes
+    them for every rank."""
 
-    def __init__(self, load_config: LoadConfig, *, gpu_id: int):
+    def __init__(
+        self,
+        load_config: LoadConfig,
+        *,
+        gpu_id: int,
+        pp_rank: Optional[int] = None,
+        pp_size: Optional[int] = None,
+        tp_size: Optional[int] = None,
+        dp_size: Optional[int] = None,
+        nnodes: Optional[int] = None,
+    ):
         self._seed_ip = load_config.remote_instance_weight_loader_seed_instance_ip
         self._seed_port = (
             load_config.remote_instance_weight_loader_seed_instance_service_port
@@ -1117,6 +1244,44 @@ class NcclLink:
         self._ports = load_config.remote_instance_weight_loader_send_weights_group_ports
         self._tp_rank = load_config.tp_rank
         self._gpu_id = gpu_id
+        if (
+            pp_rank is None
+            or pp_size is None
+            or tp_size is None
+            or dp_size is None
+            or nnodes is None
+        ):
+            from sglang.srt.runtime_context import get_parallel
+
+            try:
+                parallel = get_parallel()
+                if pp_rank is None:
+                    pp_rank = int(parallel.pp_rank)
+                if pp_size is None:
+                    pp_size = int(parallel.pp_size)
+                if tp_size is None:
+                    tp_size = int(parallel.tp_size)
+                if dp_size is None:
+                    dp_size = int(parallel.dp_size)
+                if nnodes is None:
+                    nnodes = int(getattr(parallel, "nnodes", 1))
+            except (ValueError, RuntimeError):
+                pp_rank = 0 if pp_rank is None else pp_rank
+                pp_size = 1 if pp_size is None else pp_size
+                tp_size = (
+                    (len(self._ports) if self._ports else 1)
+                    if tp_size is None
+                    else tp_size
+                )
+                dp_size = 1 if dp_size is None else dp_size
+                nnodes = 1 if nnodes is None else nnodes
+        self._pp_rank = int(pp_rank)
+        self._pp_size = int(pp_size)
+        self._tp_size = int(tp_size)
+        self._dp_size = int(dp_size)
+        self._nnodes = int(nnodes)
+        self._shard_rank = self._pp_rank * self._tp_size + self._tp_rank
+        self._total_ranks = self._tp_size * self._pp_size
 
     def start_group(
         self, requests_: _Requests, client_id: str, *, until_up: bool = False
@@ -1128,7 +1293,7 @@ class NcclLink:
             trigger_init_weights_send_group_for_remote_instance_request as ask,
         )
 
-        if self._tp_rank == 0:
+        if self._shard_rank == 0:
             args = (self._seed_ip, self._seed_port, self._ports, client_id)
             if until_up:
                 requests_.start(_post_while_starting, ask, *args)
@@ -1143,7 +1308,7 @@ class NcclLink:
         from sglang.srt.utils import init_custom_process_group
         from sglang.srt.utils.device import is_npu
 
-        port = self._ports[self._tp_rank]
+        port = self._ports[self._shard_rank]
         if device.type == "cuda":
             torch.cuda.set_device(device)
         group = None
@@ -1154,7 +1319,7 @@ class NcclLink:
                 timeout=datetime.timedelta(seconds=_NCCL_JOIN_S),
                 world_size=2,
                 rank=1,
-                group_name=f"send_weights_{transfer_id}_{port}_{self._tp_rank}",
+                group_name=f"send_weights_{transfer_id}_{port}_{self._shard_rank}",
                 device_id=torch.device(device.type, self._gpu_id),
             )
             torch.distributed.barrier(group=group)
@@ -1166,7 +1331,7 @@ class NcclLink:
                 except Exception:
                     pass
             raise RuntimeError(
-                f"could not join the seed's NCCL group of rank {self._tp_rank}: {e!r}"
+                f"could not join the seed's NCCL group of rank {self._shard_rank}: {e!r}"
             ) from e
 
     def receive(
@@ -1200,7 +1365,7 @@ class NcclLink:
                 ) from e
             raise
         try:
-            if self._tp_rank == 0:
+            if self._shard_rank == 0:
                 asked.start(
                     trigger_transferring_weights_request,
                     self._seed_ip,
@@ -1484,9 +1649,27 @@ class PeerSnapshotLoader(SnapshotLoader):
                 "load: read it over transfer_engine or nccl, or load the checkpoint."
             )
         self._check_layout(model_config=model_config, device_config=device_config)
+        if not self._over_nccl and _launch_pp_size() > 1:
+            # Legacy transfer_engine bootstrap metadata is keyed by tp_rank
+            # only, so PP > 1 stages overwrite each other; require a snapshot hit.
+            raise ValueError(
+                "--remote-instance-weight-loader-backend transfer_engine reads a "
+                "seed the old way only with --pp-size 1 (PP > 1 requires a "
+                "snapshot hit)"
+            )
         if self._over_nccl and ask_for_groups:
+            from sglang.srt.runtime_context import get_parallel
             from sglang.srt.utils.network import NetworkAddress
 
+            try:
+                dp_size = int(get_parallel().dp_size)
+            except (ValueError, RuntimeError):
+                dp_size = 1
+            if dp_size > 1:
+                raise ValueError(
+                    "--remote-instance-weight-loader-backend nccl does not "
+                    "support replicated --dp-size > 1; use transfer_engine or nixl"
+                )
             if _launch_pp_size() > 1:
                 # Each stage's first TP rank would ask for the same groups.
                 raise ValueError(
@@ -1563,8 +1746,13 @@ class PeerSnapshotLoader(SnapshotLoader):
                 "wire": None if spec is None else _wire(spec),
             }
 
+        transports = seed_transports() or None
         self._published_through = PeerTransport(
-            self._engine, self._session, self._registry, extra_source=extra
+            self._engine,
+            self._session,
+            self._registry,
+            extra_source=extra,
+            transports=transports,
         )
         return self._published_through
 

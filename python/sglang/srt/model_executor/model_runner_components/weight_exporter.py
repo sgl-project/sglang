@@ -31,10 +31,20 @@ class WeightExporter:
     gpu_id: int
     get_model_path: Callable[[], str]
     get_model: Callable[[], Any]
+    pp_rank: int = 0
+    pp_size: int = 1
     # What loaded the model: it holds the weight snapshot this rank publishes.
     get_loader: Optional[Callable[[], Any]] = None
     _weights_send_group: dict = field(default_factory=dict)
     _send_group_since: dict = field(default_factory=dict)  # name -> monotonic time
+
+    @property
+    def _shard_rank(self) -> int:
+        return self.pp_rank * self.tp_size + self.tp_rank
+
+    @property
+    def _total_ranks(self) -> int:
+        return self.tp_size * self.pp_size
 
     def _weight_export_unsupported_reason(self) -> Optional[str]:
         for module in self.get_model().modules():
@@ -49,14 +59,15 @@ class WeightExporter:
 
     def _ports_of_this_rank(self, ports: str) -> tuple[Optional[str], str]:
         """This rank's port of a request's ``ports``, or None and why: a fork
-        of another TP size must be refused, not crash this engine."""
+        of another TP*PP size must be refused, not crash this engine."""
         ports_list = ports.split(",")
-        if len(ports_list) != self.tp_size:
+        if len(ports_list) != self._total_ranks:
             return None, (
-                f"Expected {self.tp_size} ports, one per TP rank of this engine, "
-                f"but got {len(ports_list)}: the fork must have this engine's TP size."
+                f"Expected {self._total_ranks} ports, one per (PP*TP) rank of "
+                f"this engine, but got {len(ports_list)}: the fork must have "
+                f"this engine's TP and PP size."
             )
-        return ports_list[self.tp_rank], ""
+        return ports_list[self._shard_rank], ""
 
     def _drop_send_group(self, name: str, why: str) -> None:
         group = self._weights_send_group.pop(name, None)
@@ -104,7 +115,7 @@ class WeightExporter:
         if group_port is None:
             logger.error(reason)
             return False, reason
-        group_name = f"{group_name}_{group_port}_{self.tp_rank}"
+        group_name = f"{group_name}_{group_port}_{self._shard_rank}"
         backend = "hccl" if backend == "nccl" and is_npu() else backend
         # A group whose fork never asked for the weights (it died, or gave up),
         # and an earlier group of this name, are given back first: a fork that
@@ -174,7 +185,7 @@ class WeightExporter:
         if group_port is None:
             logger.error(reason)
             return False, reason
-        group_name = f"{group_name}_{group_port}_{self.tp_rank}"
+        group_name = f"{group_name}_{group_port}_{self._shard_rank}"
 
         send_group = self._weights_send_group.get(group_name)
         if send_group is None:

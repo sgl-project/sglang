@@ -261,6 +261,28 @@ def handle_load_format(server_args: Any):
             ),
         )
 
+    seed_transports = getattr(cfg, "remote_instance_weight_loader_seed_transports", None)
+    if seed_transports is not None:
+        from sglang.srt.weight_cache.peer import VALID_SEED_TRANSPORTS
+
+        normalized = [str(t).strip().lower() for t in seed_transports]
+        invalid = [t for t in normalized if t not in VALID_SEED_TRANSPORTS]
+        if not normalized or invalid:
+            raise ValueError(
+                f"Invalid --remote-instance-weight-loader-seed-transports "
+                f"{seed_transports!r}: expected one or more of "
+                f"{sorted(VALID_SEED_TRANSPORTS)}."
+            )
+        if "transfer_engine" in normalized and not validate_transfer_engine(
+            server_args
+        ):
+            normalized = [t for t in normalized if t != "transfer_engine"]
+        declare_resolution(
+            server_args,
+            "_handle_load_format",
+            remote_instance_weight_loader_seed_transports=normalized or None,
+        )
+
     # "ipc_cache" is an internal-only load format: ModelRunner sets it
     # automatically when the weight cache is enabled, and it is not a public
     # --load-format choice. Setting it directly is always wrong (no daemon is

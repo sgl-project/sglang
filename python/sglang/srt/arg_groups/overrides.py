@@ -256,6 +256,9 @@ def remote_instance_transfer_engine_of(cfg: Any, load_format: Any = None) -> boo
     input is a ``model`` leaf, so the published ``model`` bag answers it."""
     if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
         return True
+    seed_transports = getattr(cfg, "remote_instance_weight_loader_seed_transports", None)
+    if seed_transports and "transfer_engine" in seed_transports:
+        return True
     if (load_format or cfg.load_format) != "remote_instance":
         return False
     backend = cfg.remote_instance_weight_loader_backend

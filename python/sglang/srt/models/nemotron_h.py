@@ -226,13 +226,12 @@ def _latent_proj_fuses_shared_add(projection: nn.Module) -> bool:
 def _publishes_weight_storage() -> bool:
     # Transfer-engine seeds and ModelExpress instances publish parameter
     # addresses for remote readers right after weight loading.
+    from sglang.srt.weight_cache.peer import seed_transports
+
     model_config = get_model()
-    return (
-        model_config.remote_instance_weight_loader_start_seed_via_transfer_engine
-        or (
-            model_config.load_format == "remote_instance"
-            and model_config.remote_instance_weight_loader_backend == "modelexpress"
-        )
+    return "transfer_engine" in seed_transports(model_config) or (
+        model_config.load_format == "remote_instance"
+        and model_config.remote_instance_weight_loader_backend == "modelexpress"
     )
 
 

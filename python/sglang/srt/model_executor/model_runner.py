@@ -712,6 +712,8 @@ class ModelRunner:
         self.weight_exporter = WeightExporter(
             tp_rank=get_parallel().tp_rank,
             tp_size=get_parallel().tp_size,
+            pp_rank=get_parallel().pp_rank,
+            pp_size=get_parallel().pp_size,
             gpu_id=self.gpu_id,
             get_model_path=lambda: self.model_config.model_path,
             get_model=lambda: self.model,

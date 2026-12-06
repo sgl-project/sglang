@@ -1253,11 +1253,10 @@ class Engine(EngineScoreMixin, EngineBase):
             logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
             # Start the engine info bootstrap server if per-rank info is needed.
+            from sglang.srt.weight_cache.peer import is_peer_seed
+
             engine_info_bootstrap_server = None
-            if (
-                get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
-                and get_parallel().node_rank == 0
-            ):
+            if is_peer_seed() and get_parallel().node_rank == 0:
                 bootstrap_port = get_model().engine_info_bootstrap_port
                 if not is_port_available(bootstrap_port):
                     raise RuntimeError(

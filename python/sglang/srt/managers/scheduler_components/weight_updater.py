@@ -377,19 +377,41 @@ class SchedulerWeightUpdaterManager:
             if isinstance(loader := getattr(runner, "loader", None), SnapshotLoader)
             and loader.published_version is not None
         ]
-        # Pipeline stages take a control request one after the other: a gather
-        # here would not reach the other stages. Their owners keep publishing,
-        # and write_rejection refuses the write on every stage.
-        if not publishing or get_parallel().pp_size > 1:
+        # Pipeline stages take a control request one after the other, and under
+        # local control broadcast each DP-attention shard runs it in its own
+        # step: a gather here would not reach every publishing rank. Keep
+        # publishing so write_rejection refuses writes uniformly on every rank.
+        from sglang.srt.distributed.communication_op import is_control_broadcast_local
+
+        if not publishing or get_parallel().pp_size > 1 or is_control_broadcast_local():
             return
         for loader in publishing:
             withdraw_before_write(loader, gather=control_request_all_gather_object)
+
+    @staticmethod
+    def _replicated_peer_seed_rejection(op: str) -> Optional[str]:
+        """Under replicated DP (dp_size > 1), only replica 0 publishes into the
+        shared PeerRegistry and replicas have no cross-replica gather during
+        control requests: refuse in-place writes uniformly on every replica so
+        replica 1 can never update while replica 0 refuses."""
+        from sglang.srt.weight_cache.peer import is_peer_seed
+
+        if get_parallel().dp_size > 1 and is_peer_seed():
+            return (
+                f"[weight_cache] {op} is not supported on a replicated-DP "
+                "(--dp-size > 1) R-Fork seed: replicas cannot coordinate a "
+                "snapshot withdrawal across independent DP groups."
+            )
+        return None
 
     def _update_rejection(self, op: str) -> Optional[str]:
         """Why ``op`` may not update the selected runners' weights, or None.
 
         Rank-uniform, and asked before any side effect, so that every rank
         answers the request instead of raising."""
+        dp_seed_err = self._replicated_peer_seed_rejection(op)
+        if dp_seed_err is not None:
+            return dp_seed_err
         self._withdraw_published(self._select_runners())
         for _, runner in self._select_runners():
             rejection = runner.weight_updater.load_rejection(op)
@@ -404,6 +426,9 @@ class SchedulerWeightUpdaterManager:
             write_rejection,
         )
 
+        dp_seed_err = self._replicated_peer_seed_rejection(op)
+        if dp_seed_err is not None:
+            return dp_seed_err
         mode = get_model().weight_cache_mode
         if mode != "off":
             # load_model_with_memory_saver drops the weights' CPU backup for the
@@ -436,6 +461,9 @@ class SchedulerWeightUpdaterManager:
         )
         from sglang.srt.weight_cache.snapshot_loader import write_rejection
 
+        dp_seed_err = self._replicated_peer_seed_rejection("begin_weight_update")
+        if dp_seed_err is not None:
+            return BeginWeightUpdateReqOutput(success=False, message=dp_seed_err)
         runners = self._select_runners(recv_req.selector)
         self._withdraw_published(runners)
         # Restoring packed weights already mutates storage. Check every runner

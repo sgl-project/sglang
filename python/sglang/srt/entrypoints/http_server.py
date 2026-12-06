@@ -1441,10 +1441,12 @@ def _weight_snapshot_registry(action: str, fields: dict):
     seed, passed on to the registry in the engine process (weight_cache/peer.py).
     An engine that is not a seed keeps none and publishes nothing: it answers
     so itself, and never for another engine whose registry its port would reach."""
-    from sglang.srt.weight_cache.peer import PEER_PROTOCOL
+    from sglang.srt.weight_cache.peer import PEER_PROTOCOL, is_peer_seed
 
     server_args = _global_state.tokenizer_manager.server_args
-    if not server_args.remote_instance_weight_loader_start_seed_via_transfer_engine:
+    # Consult the published runtime context (post-resolution) first so a seed
+    # transport disabled during resolution is never proxied.
+    if not is_peer_seed():
         return ORJSONResponse(
             {
                 "protocol": PEER_PROTOCOL,

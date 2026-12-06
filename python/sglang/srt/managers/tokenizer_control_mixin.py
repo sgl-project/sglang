@@ -595,14 +595,19 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
-        # TODO: support DP
-        assert get_parallel().num_dp_ranks == 1, (
-            "init_weights_send_group_for_remote_instance requires a single DP rank"
-        )
-        result = (
+        if get_parallel().dp_size > 1:
+            return (
+                False,
+                "init_weights_send_group_for_remote_instance over NCCL does not "
+                "support replicated --dp-size > 1; use transfer_engine or nixl.",
+            )
+        results = (
             await self.init_weights_send_group_for_remote_instance_communicator(obj)
-        )[0]
-        return result.success, result.message
+        )
+        for result in results:
+            if not result.success:
+                return False, result.message
+        return results[0].success, results[0].message
 
     async def send_weights_to_remote_instance(
         self: TokenizerManager,
@@ -610,12 +615,17 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
-        # TODO: support DP
-        assert get_parallel().num_dp_ranks == 1, (
-            "send_weights_to_remote_instance requires a single DP rank"
-        )
-        result = (await self.send_weights_to_remote_instance_communicator(obj))[0]
-        return result.success, result.message
+        if get_parallel().dp_size > 1:
+            return (
+                False,
+                "send_weights_to_remote_instance over NCCL does not support "
+                "replicated --dp-size > 1; use transfer_engine or nixl.",
+            )
+        results = await self.send_weights_to_remote_instance_communicator(obj)
+        for result in results:
+            if not result.success:
+                return False, result.message
+        return results[0].success, results[0].message
 
     async def update_weights_from_tensor(
         self: TokenizerManager,

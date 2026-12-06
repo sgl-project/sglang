@@ -333,23 +333,25 @@ def build_load_config(
 
 
 def publishes_to_peers() -> bool:
-    """Whether this engine, started as a seed over the transfer engine, publishes
-    its checkpoint load to forks as a snapshot (#50943 B5). A seed whose launch
-    settings a snapshot does not take stays the seed it was: forks copy its
-    parameters."""
-    # Nothing else is read for an engine that is not a seed.
-    return bool(
-        get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
-        and peer_snapshot_conflict() is None
-    )
+    """Whether this engine, started as a seed, publishes its checkpoint load to
+    forks as a snapshot (#50943 B5). Under replicated DP (dp_size > 1), only
+    replica 0 (dp_rank in (None, 0)) publishes into the shared PeerRegistry so
+    replicas do not collide on the same group tag."""
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.weight_cache.peer import is_peer_seed
+
+    if not is_peer_seed(get_model()) or peer_snapshot_conflict() is not None:
+        return False
+    parallel = get_parallel()
+    if parallel.dp_size > 1 and getattr(parallel, "dp_rank", None) not in (None, 0):
+        return False
+    return True
 
 
 def peer_snapshot_conflict() -> Optional[str]:
     """The launch setting, if any, under which an engine neither publishes its
-    load to forks as a snapshot nor reads a seed's: the ones the launcher
-    refuses a snapshot store with, and the layouts whose ranks cannot agree on
-    a withdrawal (pipeline stages and data-parallel replicas take a control
-    request apart from each other). Such an engine seeds and forks the old way."""
+    load to forks as a snapshot nor reads a seed's. Such an engine seeds and
+    forks the old way."""
     from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
 
     model, parallel = get_model(), get_parallel()
@@ -359,8 +361,6 @@ def peer_snapshot_conflict() -> Optional[str]:
         "speculative decoding": get_spec().speculative_algorithm is not None,
         "elastic EP": get_exec().moe.elastic_ep_backend is not None,
         "--dwdp-size": parallel.dwdp_size > 1,
-        "--pp-size": parallel.pp_size > 1,
-        "--dp-size": parallel.dp_size > 1,
         "--cpu-offload-gb or --offload-group-size": (
             bool(get_exec().offload.cpu_offload_gb)
             or get_exec().offload.offload_group_size > 0
