@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 from typing import List, Optional, Sequence, Union
 
 import torch
@@ -135,6 +136,51 @@ def _state_indices(
     return None
 
 
+# The shortest piece an item is read as; the kernel reads each piece on its own thread.
+_MIN_PIECE_BYTES = 2048
+
+
+def _pieces(item_len: int) -> int:
+    """Equal 16-byte-aligned pieces of at least _MIN_PIECE_BYTES an item is read as."""
+    return max(
+        (
+            p
+            for p in range(2, item_len // _MIN_PIECE_BYTES + 1)
+            if item_len % p == 0 and (item_len // p) % 16 == 0
+        ),
+        default=1,
+    )
+
+
+class _ItemTable:
+    """Buffers read at the same indices, each item as equal pieces in byte order.
+    A buffer with fewer pieces pads with empty ones, the Adler-32 identity."""
+
+    def __init__(self, ptrs: Sequence[int], item_lens: Sequence[int], device):
+        pieces = [_pieces(n) for n in item_lens]
+        width = max(pieces, default=1)
+        offsets, lens = [], []
+        for base, n, p in zip(ptrs, item_lens, pieces):
+            # Empty pieces point at their item's start, a valid address.
+            offsets.append(
+                [base + j * (n // p) for j in range(p)] + [base] * (width - p)
+            )
+            lens.append([n // p] * p + [0] * (width - p))
+        shape = (len(ptrs), 1, width)
+        # Built on the host and uploaded with blocking copies.
+        self._ptrs = torch.tensor(offsets, dtype=torch.int64, device=device).view(shape)
+        self._lens = torch.tensor(lens, dtype=torch.int32, device=device).view(shape)
+        self._strides = torch.tensor(item_lens, dtype=torch.int64, device=device)
+
+    def items(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each buffer's pieces at ``indices``: by buffer, then row, then piece."""
+        ptrs = indices.reshape(-1).to(torch.int64)[None, :, None]
+        ptrs = ptrs * self._strides[:, None, None]
+        ptrs = ptrs + self._ptrs
+        lens = self._lens.expand(-1, indices.numel(), -1)
+        return ptrs.reshape(-1), lens.reshape(-1)
+
+
 class KvChecksumComputer:
     def __init__(
         self,
@@ -157,6 +203,41 @@ class KvChecksumComputer:
         ]
         assert len(self._state_data_ptrs) == len(self._state_item_lens)
         assert self._kv_data_ptrs or self._state_data_ptrs
+        # The KV pages' table, then each state entry's table once a compute reads them.
+        self._tables: Optional[List[_ItemTable]] = None
+        # Every state buffer in one table, for one state tensor indexing them all, once a compute reads it.
+        self._state_table: Optional[_ItemTable] = None
+        # CUDA and ROCm only: on NPU, init_npu_backend (srt/hardware_backend/npu/utils.py) makes torch.cuda.is_available() false.
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            self._tables = [
+                _ItemTable(self._kv_data_ptrs, self._kv_item_lens, self._device)
+            ]
+            if len(self._state_entry_sizes) == 1:
+                # A single entry's table serves both forms.
+                self._state_table = _ItemTable(
+                    self._state_data_ptrs, self._state_item_lens, self._device
+                )
+                self._tables.append(self._state_table)
+
+    def _one_state_table(self) -> _ItemTable:
+        """The table over every state buffer, built at the first compute that reads it."""
+        if self._state_table is None:
+            self._state_table = _ItemTable(
+                self._state_data_ptrs, self._state_item_lens, self._device
+            )
+        return self._state_table
+
+    def _entry_tables(self) -> List[_ItemTable]:
+        """The KV table, then each state entry's table, built at the first compute that reads them."""
+        if len(self._tables) == 1 and self._state_entry_sizes:
+            ends = list(itertools.accumulate(self._state_entry_sizes, initial=0))
+            self._tables += [
+                _ItemTable(
+                    self._state_data_ptrs[a:b], self._state_item_lens[a:b], self._device
+                )
+                for a, b in zip(ends, ends[1:])
+            ]
+        return self._tables
 
     @classmethod
     def for_kv_args(cls, kv_args, device: torch.device) -> KvChecksumComputer:
@@ -189,11 +270,7 @@ class KvChecksumComputer:
         assert (
             expected_device in ("cuda", "npu") and kv_page_indices_gpu.is_contiguous()
         )
-        all_ptrs = list(self._kv_data_ptrs)
-        all_lens = list(self._kv_item_lens)
-        all_indices: List[torch.Tensor] = [kv_page_indices_gpu] * len(
-            self._kv_data_ptrs
-        )
+        per_entry: List[torch.Tensor] = []
         if self._state_data_ptrs:
             assert state_indices_gpu is not None
             if isinstance(state_indices_gpu, torch.Tensor):
@@ -201,13 +278,33 @@ class KvChecksumComputer:
             else:
                 per_entry = list(state_indices_gpu)
                 assert len(per_entry) == len(self._state_entry_sizes)
-            for indices, size in zip(per_entry, self._state_entry_sizes):
+            for indices in per_entry:
                 assert (
                     indices.device.type == expected_device and indices.is_contiguous()
                 )
-                all_indices += [indices] * size
-            all_ptrs += self._state_data_ptrs
-            all_lens += self._state_item_lens
+        # Indices on another device keep the per-buffer path below.
+        if self._tables is not None and expected_device == "cuda":
+            from sglang.kernels.ops.memory.adler32 import adler32_items_checksum
+
+            if self._state_data_ptrs and isinstance(state_indices_gpu, torch.Tensor):
+                # The same items in the same order as each entry's own table reads them.
+                pairs = [
+                    (self._tables[0], kv_page_indices_gpu),
+                    (self._one_state_table(), state_indices_gpu),
+                ]
+            else:
+                pairs = zip(self._entry_tables(), [kv_page_indices_gpu, *per_entry])
+            parts = [table.items(indices) for table, indices in pairs]
+            return adler32_items_checksum(
+                torch.cat([p for p, _ in parts]), torch.cat([n for _, n in parts])
+            )
+        all_ptrs = list(self._kv_data_ptrs) + self._state_data_ptrs
+        all_lens = list(self._kv_item_lens) + self._state_item_lens
+        all_indices: List[torch.Tensor] = [kv_page_indices_gpu] * len(
+            self._kv_data_ptrs
+        )
+        for indices, size in zip(per_entry, self._state_entry_sizes):
+            all_indices += [indices] * size
         if expected_device == "npu":
             from sgl_kernel_npu.operators.mem_cache import adler32_strided_checksum
         else:
