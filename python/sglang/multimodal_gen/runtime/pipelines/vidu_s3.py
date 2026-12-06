@@ -85,7 +85,9 @@ class ViduS3Pipeline(ComposedPipelineBase):
         )
         conditioning_rank = get_replica_group().rank_in_group == 0
         text_rank = conditioning_rank or fold_text_encoder(self.server_args)
-        avatar = self.snapshot.task == "avatar" and conditioning_rank
+        # The small audio encoders run on every rank so the audio stage needs
+        # no broadcast of the request (and its realtime session state).
+        avatar = self.snapshot.task == "avatar"
         return {
             "_class_name": self.pipeline_name,
             "_diffusers_version": None,

@@ -150,6 +150,12 @@ class ViduS3TextEncodingStage(_ViduS3SourceStage):
 class ViduS3AudioEncodingStage(_ViduS3SourceStage):
     component_names = ("audio_vae", "audio_encoder")
 
+    @property
+    def parallelism_type(self):
+        # Every rank holds the audio encoders and computes the same features,
+        # which avoids pickling the request to the other ranks each chunk.
+        return StageParallelismType.REPLICATED
+
     def forward(self, batch, server_args):
         if getattr(batch, "session", None) is not None:
             return self._forward_realtime(batch)

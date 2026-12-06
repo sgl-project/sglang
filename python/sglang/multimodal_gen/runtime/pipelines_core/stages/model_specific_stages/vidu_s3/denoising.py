@@ -194,7 +194,9 @@ class ViduS3RefineDecodeStage(PipelineStage):
             state.latent_start += window.size(2)
         batch.num_frames = frames.size(2)
         return OutputBatch(
-            output=marked_video(frames).cpu() if output_rank else None,
+            # The raw-frame transport converts to RGB24 on this device, so
+            # only uint8 frames cross to the host.
+            output=marked_video(frames) if output_rank else None,
             fps=24,
             metrics=batch.metrics,
         )
