@@ -133,6 +133,7 @@ class ExaoneMoESparseMoEBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -272,7 +273,7 @@ class ExaoneMoESparseMoEBlock(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
+        if self.moe_a2a_backend.is_deepep() or self.moe_a2a_backend.is_ascend_ops():
             return self._forward_deepep(hidden_states, forward_batch)
 
         if (

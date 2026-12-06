@@ -1006,6 +1006,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         assert self.store.is_exist(warmup_key) == 1
         assert self.store.get(warmup_key) == warmup_value
 
+        # A master older than the client fails batch_probe_key with RPC_FAIL,
+        # which lookups would read as misses.
+        self.use_probe_key = hasattr(self.store, "batch_probe_key")
+        if self.use_probe_key and self.store.batch_probe_key([warmup_key]) != [1]:
+            logger.warning(
+                "The Mooncake master does not serve batch_probe_key; upgrade it "
+                "to match the client. Lookups lease every page until then."
+            )
+            self.use_probe_key = False
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
@@ -1187,8 +1197,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return layout
 
     def _get_hybrid_page_component_keys(
-        self, page_keys: List[str], transfer: PoolTransfer
+        self,
+        page_keys: List[str],
+        transfer: PoolTransfer,
+        pool_suffix: Optional[str] = None,
     ) -> Tuple[List[str], int]:
+        # pool_suffix addresses a direct-linker entry on another PP stage.
         if self.unified_suffixes is not None:
             # Rank-suffixed sidecar keys would break the topology-free contract.
             raise NotImplementedError(
@@ -1202,9 +1216,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
-            pool_suffix = getattr(self, "pool_suffixes", {}).get(
-                transfer.name, self.mla_suffix
-            )
+            if pool_suffix is None:
+                pool_suffix = getattr(self, "pool_suffixes", {}).get(
+                    transfer.name, self.mla_suffix
+                )
             suffix = f"_{pool_suffix}_{object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
@@ -1339,7 +1354,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
         probe: bool = True,
     ) -> PoolTransferResult:
-        probe = probe and hasattr(self.store, "batch_probe_key")
+        probe = probe and self.use_probe_key
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
             # usable prefix is determined entirely by required sidecar objects.

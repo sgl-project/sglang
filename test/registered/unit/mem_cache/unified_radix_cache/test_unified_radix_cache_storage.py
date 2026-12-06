@@ -50,6 +50,10 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     UnifiedRadixCache,
     _OngoingPrefetch,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -104,6 +108,86 @@ register_amd_ci(est_time=28, suite="base-b-test-1-gpu-small-amd")
 
 # About 0.15 s on a 2 GHz GPU, far longer than any admission step.
 GPU_STALL_CYCLES = 300_000_000
+
+
+class TestMediaPrefixHiCacheRoundtrip(UnifiedRadixCacheStorageFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=4,
+        components=(ComponentType.FULL,),
+        kv_size=64,
+        max_context_len=64,
+    )
+
+    def test_media_identity_survives_storage_and_buffer_load_back(self):
+        """Changing media invalidates its suffix even after a real L3 roundtrip."""
+        tokens = array("q", [7] * 32)
+        first = MediaCacheSpan(8, 9, b"a" * 32)
+        identity = MediaPrefixIdentity.from_spans([first])
+        appended = MediaPrefixIdentity.from_spans(
+            [first, MediaCacheSpan(24, 25, b"b" * 32)]
+        )
+        changed = MediaPrefixIdentity.from_spans(
+            [MediaCacheSpan(8, 9, b"a" * 31 + b"b")]
+        )
+        key = RadixKey(tokens, media_identity=identity)
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                storage_dir = self._make_storage_dir()
+                producer, allocator, _ = build_fixture(
+                    self.cfg, tree_core_backend=backend, enable_media_prefix=True
+                )
+                self._init_buffer_hicache(producer, storage_dir)
+                value = allocator.alloc(len(key))
+                self.assertIsNotNone(value)
+                producer.insert(InsertParams(key=key, value=value))
+                leaf = producer.match_prefix(
+                    MatchPrefixParams(key=key)
+                ).last_device_node
+                indices = producer.path_device_indices(leaf)
+                self._fill_full_kv(allocator, indices, marker=7)
+                expected = self._snapshot_full_kv(allocator, indices)
+                self._buffer_backup_and_wait(producer, leaf)
+
+                consumer, consumer_allocator, _ = build_fixture(
+                    self.cfg, tree_core_backend=backend, enable_media_prefix=True
+                )
+                self._init_buffer_hicache(consumer, storage_dir)
+                root = consumer.root_node_handle()
+                # unchanged token IDs deliberately collide; only full media
+                # history distinguishes these stored prefixes
+                for media, expected_hit in (
+                    (identity, 32),
+                    (appended, 24),
+                    (changed, 8),
+                ):
+                    self.assertEqual(
+                        consumer.query_storage_hit_length(
+                            root, tokens, media_identity=media
+                        ),
+                        expected_hit,
+                    )
+                request = CacheRequestHandle(f"media-storage-{backend}", 0)
+                consumer.prefetch_from_storage(
+                    request, root, tokens, media_identity=identity
+                )
+                self._run_prefetch_to_completion(consumer, request)
+                for media, expected_hit in (
+                    (identity, 32),
+                    (appended, 24),
+                    (changed, 8),
+                ):
+                    match = consumer.match_prefix(
+                        MatchPrefixParams(key=RadixKey(tokens, media_identity=media))
+                    )
+                    self.assertEqual(match.device_prefix_len, expected_hit)
+                match = consumer.match_prefix(MatchPrefixParams(key=key))
+                actual = self._snapshot_full_kv(
+                    consumer_allocator,
+                    consumer.path_device_indices(match.last_device_node),
+                )
+                for loaded, original in zip(actual, expected, strict=True):
+                    self.assertTrue(torch.equal(loaded, original))
+                self.assertEqual(consumer.cache_controller.prefetch_tokens_occupied, 0)
 
 
 class TestUnifiedRadixCacheEagleHiCacheStorageKey(
@@ -164,6 +248,7 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(
                 pool_transfers,
                 assume_stored=False,
                 *,
+                media_identity=MediaPrefixIdentity(),
                 storage_read_metadata=None,
             ):
                 self.prefetch_args = (

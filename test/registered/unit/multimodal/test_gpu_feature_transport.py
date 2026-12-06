@@ -11,7 +11,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestCudaVmmFeatureTransport(unittest.TestCase):
@@ -360,6 +360,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             check_pending=MagicMock(return_value=False)
         )
         scheduler.external_corpus_manager = None
+        scheduler.enable_unified_cache_external_linker = False
 
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):

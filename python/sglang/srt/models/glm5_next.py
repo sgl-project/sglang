@@ -1436,6 +1436,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
@@ -1686,7 +1687,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         backend = get_moe_runner_backend()
         return (
             (backend.is_flashinfer_trtllm() or backend.is_flashinfer_trtllm_routed())
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and not is_dp_attention_enabled()
         )
 

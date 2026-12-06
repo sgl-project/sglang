@@ -2494,11 +2494,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
-        self._lora_marlin = moe_runner_backend.is_lora_marlin()
-        if moe_runner_backend.is_lora() and not self._lora_marlin:
-            raise ValueError(
-                "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
-            )
         capability = _worker_device_capability() if is_cuda() else None
         if capability is not None and (
             moe_runner_backend.is_auto() or moe_runner_backend.is_lora()
@@ -2747,7 +2742,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_flashinfer_cutedsl()
             or moe_runner_backend.is_marlin()
-            or moe_runner_backend.is_lora_marlin()
+            or moe_runner_backend.is_lora()
         )
         if skip_swizzled_blockscales:
             layer.w13_blockscale_swizzled = None
@@ -2917,6 +2912,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         moe_runner_backend = self._moe_runner_backend
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
+        elif moe_runner_backend.is_lora():
+            # lora_cutedsl reads the canonical weights and all scales as loaded.
+            return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
             # Marlin supports only a single shared w1/w3 weight scale, so collapse

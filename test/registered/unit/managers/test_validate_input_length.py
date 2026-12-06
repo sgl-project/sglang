@@ -17,7 +17,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.utils import validate_input_length  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _req(num_tokens):

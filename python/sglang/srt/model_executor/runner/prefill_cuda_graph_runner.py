@@ -81,6 +81,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -175,6 +176,7 @@ from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_forward,
     get_memory,
     get_parallel,
     get_schedule,
@@ -184,6 +186,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
+    is_mlu,
     is_npu,
 )
 from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
@@ -847,6 +850,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # Captured shapes whose graphs hold breaks that capture behind
         # TP-group barriers (note_rank_barrier_in_prefill_graph).
         self._rank_barrier_shapes: frozenset[int] = frozenset()
+        # Replays need the unscattered scope only when eager extends scatter.
+        self._input_scattered_configured = input_scattered_configured()
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
         self.capture()
@@ -1603,12 +1608,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if replace_embeds is not None:
             return False
-        # Off CUDA, BCG takes the MHA companion, whose prefix path is
+        # Off CUDA and MLU, BCG takes the MHA companion, whose prefix path is
         # uncapturable. DSA is exempt: it stays on sparse MLA under BCG.
         if (
             self.prefill_backend_name == Backend.BREAKABLE
             and self.has_mha_companion_layers
-            and not is_cuda()
+            and not (is_cuda() or is_mlu())
             and prefix_lens is not None
             and any(prefix_lens)
             and not self._attn_backend_is_dsa
@@ -2407,7 +2412,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if (
             self._is_breakable_backend
             and self.has_mha_companion_layers
-            and not is_cuda()
+            and not (is_cuda() or is_mlu())
         ):
             self._restore_mha_capture_state(static_forward_batch)
 
@@ -2715,6 +2720,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self.backend.replay_session(),
             self._rank_barrier_scope(
                 self._every_rank_reaches_rank_barrier(forward_batch)
+            ),
+            # The body was captured outside maybe_input_scattered; keep the
+            # replay's eager embedding unscattered to match it.
+            (
+                get_forward().scoped(prefill_graph_replay=True)
+                if self._input_scattered_configured
+                else nullcontext()
             ),
         ):
             static_forward_batch, shared_read_ends = self.load_batch(

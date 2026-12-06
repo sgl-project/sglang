@@ -8,11 +8,16 @@ import torch
 from diffusers.models.embeddings import Timesteps
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    is_plain_layer_norm,
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
+)
+from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
+    try_anima_gated_resnorm,
 )
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
@@ -53,6 +58,9 @@ logger = init_logger(__name__)
 
 
 _ANIMA_LN_MOD = BitExactFusionGate("Anima LayerNorm modulation", per_signature=True)
+_ANIMA_RESNORM = BitExactFusionGate(
+    "Anima gated residual LayerNorm", per_signature=True
+)
 _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
 
 
@@ -314,6 +322,55 @@ class AnimaFeedForward(nn.Module):
         return self.net[2](x)[0]
 
 
+def _residual_then_norm(norm, residual, update, gate, embedded_timestep, temb, values):
+    def eager():
+        result = _anima_residual_add(residual, update, gate)
+        kwargs = {} if values is None else {"values": values}
+        x, next_gate = norm(result, embedded_timestep, temb, **kwargs)
+        return x, result, next_gate
+
+    # Cached modulations are available on resident eager CFG passes. Preserve
+    # module calls when a wrapper or hook observes either normalization.
+    if (
+        values is None
+        or torch.compiler.is_compiling()
+        or is_in_breakable_cuda_graph()
+        or torch.is_grad_enabled()
+        or norm.training
+        or not current_arch().is_sm(10, 3)
+        or type(norm) is not AnimaAdaLayerNorm
+        or not is_plain_layer_norm(norm.norm, 2048)
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or any(
+            "forward" in vars(module)
+            or module._forward_pre_hooks
+            or module._forward_hooks
+            for module in (norm, norm.norm)
+        )
+    ):
+        return eager()
+    shift, scale, next_gate = values
+    sig = (residual.device, residual.shape, norm.norm.eps)
+    if not _ANIMA_RESNORM.can_attempt(sig):
+        return eager()
+    try:
+        pair = try_anima_gated_resnorm(
+            residual, update, gate, scale, shift, norm.norm.eps
+        )
+    except Exception as exc:
+        _ANIMA_RESNORM.on_exception(exc, logger=logger)
+        return eager()
+    if pair is None:
+        return eager()
+    out = (*pair, next_gate)
+    if _ANIMA_RESNORM.is_verified(sig):
+        return out
+    return _ANIMA_RESNORM.accept_or_fallback(
+        out, eager(), sig=sig, equal=tensors_equal, logger=logger
+    )
+
+
 class AnimaTransformerBlock(nn.Module):
     def __init__(self, config, quant_config, prefix):
         super().__init__()
@@ -337,16 +394,24 @@ class AnimaTransformerBlock(nn.Module):
     ):
         kw = {} if modulations is None else {"values": modulations[0]}
         x, gate = self.norm1(hidden_states, embedded_timestep, temb, **kw)
-        hidden_states = _anima_residual_add(
-            hidden_states, self.attn1(x, rope=rope, attn_mask_meta=attn_mask_meta), gate
+        x, hidden_states, gate = _residual_then_norm(
+            self.norm2,
+            hidden_states,
+            self.attn1(x, rope=rope, attn_mask_meta=attn_mask_meta),
+            gate,
+            embedded_timestep,
+            temb,
+            None if modulations is None else modulations[1],
         )
-        kw = {} if modulations is None else {"values": modulations[1]}
-        x, gate = self.norm2(hidden_states, embedded_timestep, temb, **kw)
-        hidden_states = _anima_residual_add(
-            hidden_states, self.attn2(x, context=encoder_hidden_states), gate
+        x, hidden_states, gate = _residual_then_norm(
+            self.norm3,
+            hidden_states,
+            self.attn2(x, context=encoder_hidden_states),
+            gate,
+            embedded_timestep,
+            temb,
+            None if modulations is None else modulations[2],
         )
-        kw = {} if modulations is None else {"values": modulations[2]}
-        x, gate = self.norm3(hidden_states, embedded_timestep, temb, **kw)
         return _anima_residual_add(hidden_states, self.ff(x), gate)
 
 

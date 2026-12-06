@@ -21,6 +21,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import PushedToRanks
 from sglang.srt.managers.mm_utils import ShmPointerMMData
 from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
 from sglang.srt.managers.req_types import (
@@ -730,6 +731,7 @@ def test_router_failed_forward_releases_received_features(
         router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
         router.receive_from_worker = receiver
         router.send_to_scheduler = scheduler_sender
+        router.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
         try:
             pointer = ShmPointerMMData(torch.ones(16))
             handles.append(pointer)
@@ -746,6 +748,8 @@ def test_router_failed_forward_releases_received_features(
                 await asyncio.wait_for(io_struct.async_sock_send(worker, packet), 5)
                 with pytest.raises(zmq.Again):
                     await asyncio.wait_for(router.router_worker_obj(), 5)
+            # Never forwarded: not counted as sent either.
+            assert router.pushed_to_ranks.get(0) == (0, 0)
             assert handles
             assert all(not os.path.exists(f"/dev/shm/{p.shm_name}") for p in handles)
         finally:

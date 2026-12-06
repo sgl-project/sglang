@@ -693,10 +693,12 @@ class DeepseekV2MoE(nn.Module):
         reduce_results: bool = True,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
         self.moe_ep_size = get_parallel().moe_ep_size
+        self.moe_runner_backend = get_moe_runner_backend()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_shared_experts = config.n_shared_experts
         self._deferred_finalize_max_tokens = (
@@ -1074,7 +1076,7 @@ class DeepseekV2MoE(nn.Module):
         return (
             _enable_pcg_dsv2_dual_stream
             and (is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph())
-            and get_moe_runner_backend().is_flashinfer_trtllm()
+            and self.moe_runner_backend.is_flashinfer_trtllm()
             and self.alt_stream is not None
             and self.num_fused_shared_experts == 0
             and hidden_states.shape[0] > 0
@@ -1699,7 +1701,9 @@ class DeepseekV2MoE(nn.Module):
                 dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
             ):
                 combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
+                    compute_overlap_args(
+                        dispatch_output, self.alt_stream, self.moe_runner_backend
+                    )
                 )
                 dispatcher.set_overlap_args(
                     combine_overlap_args=combine_overlap_args,
@@ -1738,7 +1742,9 @@ class DeepseekV2MoE(nn.Module):
                 dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
             ):
                 combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
+                    compute_overlap_args(
+                        dispatch_output, self.alt_stream, self.moe_runner_backend
+                    )
                 )
                 dispatcher.set_overlap_args(
                     combine_overlap_args=combine_overlap_args,
@@ -1792,7 +1798,9 @@ class DeepseekV2MoE(nn.Module):
                 dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
             ):
                 combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
+                    compute_overlap_args(
+                        dispatch_output, self.alt_stream, self.moe_runner_backend
+                    )
                 )
                 dispatcher.set_overlap_args(
                     combine_overlap_args=combine_overlap_args,
@@ -2001,7 +2009,7 @@ class DeepseekV2MoE(nn.Module):
             return False, "no routed_quant_stream"
         if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
             return False, "a2a MoE or SBO shared-expert fusion"
-        if not get_moe_runner_backend().is_flashinfer_mxfp4():
+        if not self.moe_runner_backend.is_flashinfer_mxfp4():
             return False, "MoE runner backend not flashinfer_mxfp4"
         experts = self.experts
         if not isinstance(experts, FusedMoE):
@@ -2111,7 +2119,7 @@ class DeepseekV2MoE(nn.Module):
     def op_output(self, state):
         final_hidden_states = state.pop("hidden_states_after_combine")
 
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             num_tokens = state.pop("num_tokens")
             final_hidden_states = final_hidden_states[:num_tokens]
 
@@ -2764,6 +2772,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         build_stages: bool = True,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.hidden_size = config.hidden_size
         self.config = config
         if hasattr(config, "rope_parameters"):
@@ -3079,7 +3088,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         state.hidden_states_after_comm_pre_attn = self.attn_boundary.prepare(
             hidden_states, forward_batch
         )
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(
             dict(
@@ -3536,9 +3545,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None.
 
-        Evaluated by the loader once per runner, before any layer is built (see
-        ``resolve_shared_experts_config``), so it takes the config and
-        quantization it is asked about rather than reading an instance.
+        Evaluated once per model role, before the model is built (see
+        ``resolve_shared_experts_config``), under the MoE choices that role's
+        layers are built with, so it takes the config and quantization it is
+        asked about rather than reading an instance.
         """
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified

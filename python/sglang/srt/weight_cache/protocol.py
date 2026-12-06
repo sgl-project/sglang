@@ -55,6 +55,8 @@ class CacheConfig(msgspec.Struct):
     device_capability: str  # local compute capability, e.g. "8.0" ("" if N/A)
     torch_version: str  # torch.__version__ of the process that built the weights
 
+    moe_runner_backend: str = ""
+
     def matches(self, other: "CacheConfig") -> bool:
         """Check if two configs are compatible for weight sharing."""
         return self == other
@@ -223,7 +225,7 @@ def check_protocol_version(version: Any) -> None:
     )
 
 
-def handshake_with_daemon(sock) -> None:
+def handshake_with_daemon(sock) -> Optional[str]:
     """Check the daemon's protocol before any config or weight request."""
     send_msg(sock, {"type": "handshake", "protocol_version": PROTOCOL_VERSION})
     response = recv_msg(sock)
@@ -234,6 +236,10 @@ def handshake_with_daemon(sock) -> None:
         raise RuntimeError(
             f"Weight cache handshake failed: {response.get('message', response)}"
         )
+    transport = response.get("transport_backend")
+    if transport is not None and not isinstance(transport, str):
+        raise RuntimeError("Invalid weight cache handshake transport.")
+    return transport
 
 
 def send_msg(sock, obj: Any) -> None:

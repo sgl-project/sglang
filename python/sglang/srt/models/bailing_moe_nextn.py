@@ -80,7 +80,6 @@ class BailingMoEModelNextN(nn.Module):
         self.end_layer = 1
         self.total_num_layers = 1
         self.vocab_size = config.vocab_size
-        config.for_nextn_model = True
 
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             logger.debug(

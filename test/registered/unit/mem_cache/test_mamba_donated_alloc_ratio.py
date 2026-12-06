@@ -41,7 +41,7 @@ from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 N = 4  # concurrent distinct-prefix requests
 
@@ -449,7 +449,6 @@ class TestMambaDonationCheckpointIntegration(CustomTestCase):
         from sglang.srt.managers.scheduler import Scheduler
 
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.disaggregation_mode = None
         scheduler.tree_cache = cache
         scheduler.stash_chunked_request(req)
 

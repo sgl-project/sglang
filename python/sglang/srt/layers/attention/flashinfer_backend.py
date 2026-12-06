@@ -176,6 +176,7 @@ class PrefillMetadata:
     multi_item_params: Optional[MultiItemScoringParams] = None
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
+    ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -616,10 +617,35 @@ class FlashInferAttnBackend(AttentionBackend):
             )
 
         # Create indices updater
+        self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
+        if (
+            not skip_prefill
+            and fmha_backend == "cutlass"
+            and self.is_dllm_model
+            and not self.use_paged
+            and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+        ):
+            # CUTLASS replanning replaces captured buffers; keep it for eager prefill.
+            self.dllm_graph_ragged_wrappers = [
+                BatchPrefillWithRaggedKVCacheWrapper(
+                    self.workspace_buffer, "NHD", backend="fa2"
+                )
+                for _ in range(self.num_wrappers)
+            ]
+
         if not skip_prefill:
             self.indices_updater_prefill = FlashInferIndicesUpdaterPrefill(
                 model_runner, self
             )  # for verify
+            self.dllm_graph_indices_updater_prefill = self.indices_updater_prefill
+            if self.dllm_graph_ragged_wrappers is not self.prefill_wrappers_ragged:
+                self.dllm_graph_indices_updater_prefill = (
+                    FlashInferIndicesUpdaterPrefill(
+                        model_runner,
+                        self,
+                        ragged_wrappers=self.dllm_graph_ragged_wrappers,
+                    )
+                )
         self.indices_updater_decode = FlashInferIndicesUpdaterDecode(model_runner, self)
 
         # Other metadata
@@ -930,7 +956,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_dllm_extend():
-            self.indices_updater_prefill.update(
+            self.dllm_graph_indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
@@ -1491,7 +1517,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
                 self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
-                prefill_wrappers, forward_mode.is_dllm_extend(), False
+                prefill_wrappers,
+                forward_mode.is_dllm_extend() and not self.use_paged,
+                False,
+                ragged_wrappers=(
+                    self.dllm_graph_ragged_wrappers
+                    if forward_mode.is_dllm_extend()
+                    else None
+                ),
             )
         elif forward_mode.is_draft_extend_v2():
             # Draft-extend: causal paged prefill over the full sequence (no mask).
@@ -1650,7 +1683,10 @@ class FlashInferAttnBackend(AttentionBackend):
             if not self.is_dllm_model and layer.attn_type == AttentionType.ENCODER_ONLY:
                 save_kv_cache = False
 
-            prefill_wrapper_ragged = self.prefill_wrappers_ragged[wrapper_idx]
+            ragged_wrappers = (
+                self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
+            )
+            prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
             if self.forward_metadata.extend_no_prefix:
                 # NOTE: FlashInfer currently has limitations with head_dim = 32 or other dimensions
                 # The FlashInfer head_dim limitation itself is tracked here:
@@ -2093,7 +2129,13 @@ class FlashInferIndicesUpdaterDecode:
 
 
 class FlashInferIndicesUpdaterPrefill:
-    def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
+    def __init__(
+        self,
+        model_runner: ModelRunner,
+        attn_backend: FlashInferAttnBackend,
+        *,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+    ):
         # Parse Constants
         # Plan with the max per-layer head count: FlashInfer bakes num_qo_heads
         # into the plan, and layers running more heads than planned are
@@ -2116,7 +2158,11 @@ class FlashInferIndicesUpdaterPrefill:
         self.qo_indptr = attn_backend.qo_indptr
         self._swa_kv_pool = attn_backend._swa_kv_pool
         self._swa_space = attn_backend._swa_space
-        self.prefill_wrappers_ragged = attn_backend.prefill_wrappers_ragged
+        self.prefill_wrappers_ragged = (
+            attn_backend.prefill_wrappers_ragged
+            if ragged_wrappers is None
+            else ragged_wrappers
+        )
 
         # Dispatch the update function
         if self.attn_backend.dispatch_reason == WrapperDispatch.SLIDING_WINDOW:

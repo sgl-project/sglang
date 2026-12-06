@@ -13,6 +13,11 @@ metatags:
     href="/cookbook/autoregressive/Amazon/Ergo"
   />
   <Card
+    title="Answer.AI"
+    mode="card"
+    href="/cookbook/autoregressive/AnswerAI/ModernBERT"
+  />
+  <Card
     title="Reflection"
     mode="card"
     href="/cookbook/autoregressive/Reflection/Beam-1_0"
@@ -57,7 +62,7 @@ metatags:
   <Card
     title="Qwen"
     mode="card"
-    href="/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next"
+    href="/cookbook/autoregressive/Qwen/Qwen4-35B-A3B"
     img="/cards/logos/qwen.png"
   />
   <Card

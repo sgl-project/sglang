@@ -14,6 +14,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -56,7 +57,6 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
     @staticmethod
     def create(
         *,
-        model: torch.nn.Module,
         model_config: ModelConfig,
         num_tokens: int,
         max_running_requests: int,
@@ -66,9 +66,8 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
     ) -> Optional["RoutedExpertsCapturer"]:
         if not get_exec().features.enable_return_routed_experts:
             return None
-        # The loader attaches this to every entry model, including wrappers.
-        # Size from the owner, independent of which runner is currently active.
-        num_fused_shared_experts = model.shared_experts_config.num_fused_shared_experts
+        # Created inside the served model's scope: its own layout.
+        num_fused_shared_experts = get_num_fused_shared_experts()
         return RoutedExpertsCapturer(
             model_config,
             num_tokens=num_tokens,

@@ -507,7 +507,6 @@ sgl-router \
     --no-tokenizer \
     --worker-urls "http://${PREFILL_IP}:8810" "http://${DECODE_IP}:8811" \
     --host "$ROUTER_HOST_IP" --port 8000 \
-    --policy round_robin \
     --request-timeout-secs 7200 \
     --stale-request-timeout-secs 7200
 ```

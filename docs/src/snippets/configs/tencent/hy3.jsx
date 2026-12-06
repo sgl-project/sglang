@@ -216,8 +216,7 @@ sgl-eval run aime26 \\
   --model-id {{MODEL_NAME}} \\
   --no-tokenizer \\
   --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
-  --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --policy round_robin`,
+  --host 0.0.0.0 --port {{ROUTER_PORT}}`,
       },
     },
 

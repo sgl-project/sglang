@@ -42,7 +42,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_musa, is_npu, is_xpu
+from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
+_is_mlu = is_mlu()
 
 __all__ = [
     "eager_on_graph",
@@ -119,7 +120,7 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
     # use the portable device API. On NVIDIA, keep querying the CUDA runtime
     # directly via cuda-python because torch.cuda.is_current_stream_capturing()
     # has proven unreliable there.
-    if is_npu() or is_hip() or is_musa() or _is_xpu:
+    if is_npu() or is_hip() or is_musa() or _is_xpu or _is_mlu:
         with get_device_module().stream(stream):
             return get_device_module().is_current_stream_capturing()
     return (
@@ -129,6 +130,8 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
 
 
 def _device_graph_cls():
+    if _is_mlu:
+        return torch.mlu.MLUGraph
     if is_npu():
         return torch.npu.NPUGraph
     if _is_xpu:
@@ -535,7 +538,7 @@ class BreakableCUDAGraphCapture:
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
+            warnings.filterwarnings("ignore", message=r"The (CUDA|MLU) Graph is empty")
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)

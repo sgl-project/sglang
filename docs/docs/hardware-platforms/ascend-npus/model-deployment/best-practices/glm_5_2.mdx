@@ -203,8 +203,7 @@ sgl-router \
     --host 127.0.0.1 \
     --port 6688 \
     --request-timeout-secs 1800 \
-    --stale-request-timeout-secs 1800 \
-    --policy round_robin
+    --stale-request-timeout-secs 1800
 ```
 
 #### Benchmark

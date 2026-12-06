@@ -115,7 +115,7 @@ def _require_block_routing_simulated_experts_compatibility() -> None:
         )
 
 
-def _require_block_routing_runner_compatibility(experts, top_k: int) -> None:
+def _require_block_routing_runner_compatibility(experts) -> None:
     backend = experts.runner_backend
     if backend is None:
         # Direct standard/local-ID kernels consume the block router's materialized output.
@@ -512,6 +512,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         self.tp_size = get_parallel().tp_size
@@ -657,7 +658,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             routing_method_type=self.experts.routing_method_type,
         )
         if self.use_block_routing:
-            _require_block_routing_runner_compatibility(self.experts, self.top_k)
+            _require_block_routing_runner_compatibility(self.experts)
         # shared expert
         if config.num_shared_experts is not None:
             if hasattr(config, "moe_shared_expert_intermediate_size"):
@@ -686,8 +687,8 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if (
-            not get_moe_a2a_backend().is_deepep()
-            and not get_moe_a2a_backend().is_ascend_ops()
+            not self.moe_a2a_backend.is_deepep()
+            and not self.moe_a2a_backend.is_ascend_ops()
         ):
             return self.forward_normal(hidden_states)
         else:

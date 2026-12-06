@@ -3,19 +3,22 @@ from array import array
 from unittest.mock import patch
 
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
+    CacheAwarePolicy,
     SchedulePolicy,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **kwargs):
@@ -28,6 +31,41 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestSchedulePolicyMediaIdentity(CustomTestCase):
+    def test_in_batch_prefix_uses_complete_media_identity_and_caller_salt(self):
+        policy = SchedulePolicy(
+            policy="lpm",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        waiting = []
+        for rid, digest, salt in (
+            ("first", b"a" * 32, "tenant"),
+            ("duplicate", b"a" * 32, "tenant"),
+            ("different-image", b"b" * 32, "tenant"),
+            ("other-tenant", b"a" * 32, "other"),
+        ):
+            item = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 4)])
+            item.set_identity(digest)
+            # A deliberately shared one-token placeholder must not collapse two
+            # distinct media histories or the plain text that follows them.
+            req = _make_req(rid, "", [1, 2, 3, 4, 1000001] + [5] * 63, cache_salt=salt)
+            req.media_prefix_enabled = True
+            req.extend_image_inputs(
+                MultimodalInputs(mm_items=[item], causal_media_prefix=True)
+            )
+            waiting.append(req)
+        self.assertEqual(
+            policy._compute_prefix_matches(waiting, CacheAwarePolicy.LPM), {"duplicate"}
+        )
+        self.assertEqual(
+            [req.rid for req in policy.calc_priority(waiting)],
+            ["first", "different-image", "other-tenant", "duplicate"],
+        )
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):
@@ -161,6 +199,42 @@ class TestShortestPrefillFirst(CustomTestCase):
         with patch.object(self.policy, "_compute_prefix_matches", return_value=set()):
             queue = self.policy.calc_priority(queue)
         self.assertEqual([req.rid for req in queue], ["cached", "short", "long"])
+
+    def _rank_three_times(self, req, matched_tokens, probes_external_store):
+        probes = []
+
+        def match(r, tree_cache, token_ids=None, *, probe_external=True, **kwargs):
+            probes.append(probe_external)
+            r.num_matched_prefix_tokens = matched_tokens[len(probes) - 1]
+
+        with (
+            patch(
+                "sglang.srt.managers.schedule_policy.match_kv_cache", side_effect=match
+            ),
+            patch.object(
+                self.policy.tree_cache,
+                "probes_external_store",
+                return_value=probes_external_store,
+            ),
+        ):
+            for _ in matched_tokens:
+                self.policy._compute_prefix_matches(
+                    [req], CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+                )
+        return probes
+
+    def test_ranking_looks_up_the_external_store_once(self):
+        req = self.make_req("a", 64)
+        probes = self._rank_three_times(req, [48, 16, 16], True)
+        self.assertEqual(probes, [True, False, False])
+        self.assertEqual(req.num_matched_prefix_tokens, 48)
+        req.reset_for_retract()
+        self.assertIsNone(req.external_hit_end)
+
+    def test_ranking_without_an_external_store_uses_the_latest_match(self):
+        req = self.make_req("a", 64)
+        self._rank_three_times(req, [48, 16, 16], False)
+        self.assertEqual(req.num_matched_prefix_tokens, 16)
 
     def test_equal_work_uses_arrival_time(self):
         older = self.make_req("z", 32, arrived=1)

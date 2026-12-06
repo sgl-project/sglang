@@ -278,7 +278,6 @@ export const config = {
   --no-tokenizer \\
   --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --policy round_robin \\
   --request-timeout-secs 6900 \\
   --stream-idle-timeout-secs 6900 \\
   --stale-request-timeout-secs 6900 \\

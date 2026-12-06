@@ -569,6 +569,37 @@ class AttnResidual:
             self.write(prefix, rows)
         return normed, prefix
 
+    def forward_all_reduce(
+        self,
+        hidden_states: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor],
+        score_proj: ReplicatedLinear,
+        score_norm: RMSNorm,
+        out_norm: RMSNorm,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Fuse o_proj's TP all-reduce, the pending prefix add and aggregation
+        over every row (no bank write)."""
+        if self.written_on_slice:
+            raise RuntimeError(
+                "a read of every row after a write of this rank's slice of "
+                "them would aggregate stale snapshots"
+            )
+        nvb = self.num_valid_blocks
+        if nvb == 0 or self.block_residual.shape[0] != hidden_states.shape[0]:
+            return None
+        assert score_norm.variance_epsilon == out_norm.variance_epsilon
+        from sglang.srt.layers.communication import k3_ar_fusion
+
+        return k3_ar_fusion.attn_res_all_reduce(
+            hidden_states,
+            prefix_sum,
+            self.block_residual,
+            get_cw(score_proj, score_norm, dtype=torch.bfloat16),
+            out_norm.weight,
+            nvb,
+            score_norm.variance_epsilon,
+        )
+
     def forward_sp_all_gather(
         self,
         hidden_states: torch.Tensor,

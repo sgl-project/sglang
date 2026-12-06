@@ -77,7 +77,7 @@ from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixture
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import FAMILY_OF
 
-register_cpu_ci(est_time=18, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -235,16 +235,43 @@ def _cache_for_wrapper(**kwargs):
 
 
 class TestMooncakePrefetch(CustomTestCase):
+    def test_lookup_runs_on_dedicated_worker(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.load_mode = "prefetch"
+        linker.lookup_queue = Queue()
+        linker.lookup = MagicMock(return_value=[1, 3])
+        linker.lookup_thread = threading.Thread(target=linker.lookup_thread_func)
+        linker.lookup_thread.start()
+
+        def stop():
+            linker.lookup_queue.put(None)
+            linker.lookup_thread.join(5)
+            assert not linker.lookup_thread.is_alive()
+
+        self.addCleanup(stop)
+
+        future = linker.submit_lookup(
+            "rid", [PoolTransfer(name=PoolName.KV, keys=["page"])]
+        )
+
+        assert future is not None
+        assert future.result(timeout=5) == [1, 3]
+        linker.lookup.assert_called_once()
+
     def _linker(self, read):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.load_mode = "prefetch"
+        linker.staging = None
         linker.num_layers = 2
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
         linker.pending_loads, linker.broadcast_loads = {}, {}
-        linker.load_queue, linker.offload_queue, linker.offload_results = (
-            Queue() for _ in range(3)
-        )
+        (
+            linker.lookup_queue,
+            linker.load_queue,
+            linker.offload_queue,
+            linker.offload_results,
+        ) = (Queue() for _ in range(4))
         buffers = [torch.zeros((8, 2), dtype=torch.uint8) for _ in range(2)]
         pool = DevicePoolEntry(
             name=PoolName.KV,
@@ -356,6 +383,124 @@ class TestMooncakePrefetch(CustomTestCase):
                 assert not torch.any(buffers[1])
 
 
+class _StagedLayerPool:
+    def __init__(self, rows, row_bytes, mapped_layers):
+        self.row = row_bytes
+        self.mapped = mapped_layers
+        self.layers = {
+            layer: torch.zeros(rows * row_bytes, dtype=torch.uint8, device="cuda")
+            for layer in mapped_layers
+        }
+
+    def prepare_locations(self, host_indices):
+        return list(host_indices)
+
+    def get_prepared_layers_range_meta(self, locations, layers):
+        layers = [layer for layer in layers if layer in self.mapped]
+        ptrs = [
+            [self.layers[layer].data_ptr() + row * self.row for layer in layers]
+            for row in locations
+        ]
+        offsets = [[i * self.row for i in range(len(layers))] for _ in locations]
+        return ptrs, [[self.row] * len(layers) for _ in locations], offsets
+
+
+class _StagedObjectStore:
+    def __init__(self, objects, staging):
+        self.objects = objects
+        self.staging = staging
+        self.calls = []
+        self.open_sessions = set()
+
+    def batch_get_session_start(self, keys):
+        self.open_sessions.update(keys)
+        return [0] * len(keys)
+
+    def batch_get_session_end(self, keys):
+        self.open_sessions.difference_update(keys)
+
+    def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
+        self.calls.append(len(keys))
+        for key, (ptr,), (size,), (offset,) in zip(keys, ptrs, sizes, offsets):
+            assert key in self.open_sessions
+            start = ptr - self.staging.data_ptr()
+            self.staging[start : start + size] = self.objects[key][
+                offset : offset + size
+            ]
+        return [sum(s) for s in sizes]
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestStagedLoad(CustomTestCase):
+    def setUp(self):
+        self.rows = [5, 0, 3, 6, 1, 4, 2]
+        self.pools = {
+            PoolName.KV: _StagedLayerPool(
+                rows=8, row_bytes=40, mapped_layers=[0, 1, 2]
+            ),
+            PoolName.INDEXER: _StagedLayerPool(
+                rows=8, row_bytes=24, mapped_layers=[0, 2]
+            ),
+        }
+        self.keys = {
+            name: [f"{name.value}{i}" for i in range(7)] for name in self.pools
+        }
+        self.objects = {
+            key: torch.randint(
+                0,
+                256,
+                (len(pool.mapped) * pool.row,),
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            for name, pool in self.pools.items()
+            for key in self.keys[name]
+        }
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.num_layers = 3
+        linker.device = torch.cuda.current_device()
+        linker.load_stream = torch.cuda.Stream()
+        linker.staging = torch.zeros(3 * 128, dtype=torch.uint8, device="cuda")
+        self.store = _StagedObjectStore(self.objects, linker.staging)
+        linker.storage = SimpleNamespace(
+            store=self.store,
+            _get_hybrid_page_component_keys=lambda keys, transfer: (keys, None),
+            _tag_keys=lambda keys: keys,
+        )
+        linker.pools = self.pools
+        linker.load_layer_group = 1
+        linker.layer_done_counter = LayerWiseLoadCounter(3)
+        self.linker = linker
+        self.transfers = [
+            PoolTransfer(name=name, keys=self.keys[name], host_indices=self.rows)
+            for name in self.pools
+        ]
+
+    def assert_rows_landed(self):
+        self.assertGreater(len(self.store.calls), 1)
+        self.assertFalse(self.store.open_sessions)
+        for name, pool in self.pools.items():
+            for key, row in zip(self.keys[name], self.rows):
+                for i, layer in enumerate(pool.mapped):
+                    self.assertTrue(
+                        torch.equal(
+                            pool.layers[layer][row * pool.row : (row + 1) * pool.row],
+                            self.objects[key][i * pool.row : (i + 1) * pool.row],
+                        ),
+                        (key, layer),
+                    )
+
+    def test_layer_wise_chunks_mixing_pools_land_every_row(self):
+        index = self.linker.layer_done_counter.update_producer()
+        self.linker.load_layer_wise(index, [self.transfers])
+        self.assertTrue(self.linker.layer_done_counter.finish(index))
+        self.assert_rows_landed()
+
+    def test_prefetch_lands_every_row_and_closes_sessions(self):
+        self.assertTrue(self.linker.load_all_layers(self.transfers))
+        self.assert_rows_landed()
+
+
 class TestLinkerDevicePrefetch(CustomTestCase):
     def _fixture(
         self,
@@ -366,6 +511,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         session=False,
         metrics=None,
         load_mode="prefetch",
+        async_lookup=True,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -387,13 +533,22 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
+        if async_lookup:
+            backend.prefetch_async_lookup = True
+        backend.lookup_futures = []
         backend.prefetch_futures = []
+
+        def submit_lookup(rid, transfers):
+            future = Future()
+            backend.lookup_futures.append(future)
+            return future
 
         def submit(transfers):
             future = Future()
             backend.prefetch_futures.append(future)
             return future
 
+        backend.submit_lookup = MagicMock(side_effect=submit_lookup)
         backend.prefetch = MagicMock(side_effect=submit)
         backend.lookup = MagicMock(wraps=backend.lookup)
         backend.restorable = list(range(1, 6 // cfg.page_size + 1))
@@ -412,6 +567,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             lambda: [
                 f.set_result(False) for f in backend.prefetch_futures if not f.done()
             ]
+        )
+        self.addCleanup(
+            lambda: [f.set_result([]) for f in backend.lookup_futures if not f.done()]
         )
         return cache, backend, self._request(), allocator
 
@@ -449,8 +607,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 free + cache.mamba_evictable_size() + cache.mamba_protected_size() == 20
             )
 
-    def _enqueue(self, cache, req):
+    def _enqueue(self, cache, req, *, complete_lookup=True):
         # Exercise the real scheduler hook without simulating its entire loop.
+        backend = cache.linker.cache_linker
+        submitted = len(backend.lookup_futures)
         scheduler = SimpleNamespace(
             enable_unified_cache_external_linker=True,
             enable_hicache_storage=False,
@@ -458,6 +618,27 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+        if complete_lookup and len(backend.lookup_futures) > submitted:
+            backend.lookup_futures[-1].set_result(list(backend.restorable))
+            cache.linker.check_prefetch_events()
+
+    def test_prefetch_lookup_is_non_blocking_and_allocates_only_after_hit(self):
+        cache, backend, req, allocator = self._fixture()
+        available = allocator.available_size()
+
+        self._enqueue(cache, req, complete_lookup=False)
+
+        assert len(backend.lookup_futures) == 1
+        assert not backend.lookup.called
+        assert not backend.prefetch_futures
+        assert allocator.available_size() == available
+        assert not cache.check_prefetch_progress(req.cache_request_handle)
+
+        backend.lookup_futures[0].set_result(list(backend.restorable))
+        cache.linker.check_prefetch_events()
+
+        assert len(backend.prefetch_futures) == 1
+        assert allocator.available_size() == available - 6
 
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
@@ -495,6 +676,22 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert match.host_hit_length == hit_tokens
                 assert not hit_tokens or hit_tokens // 2 in leased
                 assert reduced == reduced_sizes
+
+    def test_prefetch_starts_load_immediately_with_default_sync_lookup(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=False)
+        available = allocator.available_size()
+
+        self._enqueue(cache, req, complete_lookup=False)
+
+        assert backend.lookup.call_count == 1
+        assert not backend.lookup_futures
+        assert len(backend.prefetch_futures) == 1
+        assert allocator.available_size() == available - 6
+
+        backend.prefetch_futures[0].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        assert self._match(cache, req).device_prefix_len == 6
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
@@ -736,9 +933,13 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
     ):
-        for unavailable in ("miss", "refusal", "capacity"):
-            with self.subTest(unavailable=unavailable):
-                cache, backend, req, allocator = self._fixture()
+        for async_lookup, unavailable in product(
+            (False, True), ("miss", "refusal", "capacity")
+        ):
+            with self.subTest(async_lookup=async_lookup, unavailable=unavailable):
+                cache, backend, req, allocator = self._fixture(
+                    async_lookup=async_lookup
+                )
                 occupied = allocator.alloc(28) if unavailable == "capacity" else None
                 if unavailable == "miss":
                     backend.restorable = []
@@ -755,7 +956,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 backend.restorable = [1, 2, 3]
                 self._enqueue(cache, req)
                 self._enqueue(cache, req)
-                assert backend.lookup.call_count == 2
+                lookup = backend.submit_lookup if async_lookup else backend.lookup
+                assert lookup.call_count == 2
                 assert len(backend.prefetch_futures) == 1
                 backend.prefetch_futures[-1].set_result(True)
                 cache.check_hicache_events()
@@ -1162,6 +1364,35 @@ class TestUnifiedCacheLinkerPythonBackend(
         match = consumer.match_prefix(MatchPrefixParams(key=key, req=req))
         self.assertEqual(match.host_hit_length, len(tokens))
         consumer.linker.release_request(req.cache_request_handle)
+
+    def test_pp_published_boundary_loads_only_the_probed_store_range(self):
+        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
+        self.cfg = cfg
+        stored_keys = defaultdict(set)
+        producer, producer_allocator, producer_req_pool = build_fixture(cfg)
+        producer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        producer.init_cache_linker(producer_linker)
+        tokens = list(range(1, 9))
+        self._insert(producer, producer_allocator, producer_req_pool, tokens)
+        producer_linker.complete_next_offload(True)
+        producer.check_hicache_events()
+
+        consumer, _, consumer_req_pool = build_fixture(cfg)
+        consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        consumer.init_cache_linker(consumer_linker)
+        consumer.pp_size, consumer.pp_rank = 2, 1
+        key = RadixKey(array("q", tokens))
+        for store_start, host_hit_length in ((None, 0), (4, 0), (0, len(tokens))):
+            req = self._make_req(consumer_req_pool)
+            req.external_cache_hit_length = len(tokens)
+            req.external_cache_store_start = store_start
+            match = consumer.match_prefix(MatchPrefixParams(key=key, req=req))
+            self.assertEqual(match.device_prefix_len, 0)
+            self.assertEqual(match.host_hit_length, host_hit_length)
+            self.assertEqual(consumer.linker.has_hit(req.rid), bool(host_hit_length))
+            self.assertEqual(req.pp_linker_verdict_end, 0)
+            consumer.linker.release_request(req.cache_request_handle)
+        self.assertEqual(consumer_linker.lookup_calls, [])
 
     def test_failed_split_offload_retries_and_reset_releases_locks(self):
         cfg = CacheConfig(page_size=1, kv_size=64, max_context_len=64)
@@ -1985,7 +2216,9 @@ def test_reset_quiesces_backend_before_releasing_pending_locks():
 def test_check_hicache_events_commits_common_rank_results():
     committed = []
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
     cache.linker = SimpleNamespace(
+        pending_offloads=[object()] * 3,
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
         commit_completed_offloads=committed.append,
@@ -2008,6 +2241,26 @@ def test_check_hicache_events_commits_common_rank_results():
     cache.check_hicache_events()
 
     assert committed == [[False]]
+
+
+def test_check_hicache_events_skips_the_reduction_without_pending_offloads():
+    """The per-step CPU all-reduce costs every decode step when idle."""
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
+    prefetch_checks = []
+    cache.linker = SimpleNamespace(
+        pending_offloads=[],
+        check_prefetch_events=lambda: prefetch_checks.append(True),
+    )
+
+    def fail_reduce(value, op):
+        raise AssertionError("no offload is in flight on any rank")
+
+    cache._all_reduce_attn_groups = fail_reduce
+
+    cache.check_hicache_events()
+
+    assert prefetch_checks == [True]
 
 
 @pytest.mark.parametrize("swa_stored", [True, False])

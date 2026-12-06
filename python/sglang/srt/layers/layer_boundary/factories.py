@@ -17,7 +17,6 @@ from sglang.srt.layers.layer_boundary.adapters.overlap import (
     resolve_exit_rows,
     tbo_exit_rows,
 )
-from sglang.srt.layers.layer_boundary.boundary import _cp_moves
 from sglang.srt.layers.layer_boundary.construction import _bind_stage
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
@@ -31,15 +30,16 @@ from sglang.srt.layers.layer_boundary.contracts import (
 )
 from sglang.srt.layers.layer_boundary.facts import facts_of
 from sglang.srt.layers.layer_boundary.layout import (
+    CpTransportPolicy,
     Layout,
     SumGroup,
     TokenAxis,
-    _cp_gathers_over_attn_cp,
     _prefill_cp_shards_tokens,
     batches_are_unpadded,
     input_scattered_configured,
     is_dense_ffn_fully_dp,
     moe_gathers_over_moe_cp,
+    resolve_cp_transport_policy,
     token_axis_sizes,
 )
 from sglang.srt.layers.layer_boundary.output import OutputTransform, SumImplementation
@@ -56,19 +56,22 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
 from sglang.srt.layers.layer_boundary.row_transport import RowTransport
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.moe import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.layers.moe.utils import bound_moe_backends
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
 
-def _reject_unsupported_cp_moe(moe_on_local_rows: bool, cp_shards: bool) -> None:
+def _reject_unsupported_cp_moe(
+    moe_on_local_rows: bool, cp_shards: bool, cp_policy: CpTransportPolicy
+) -> None:
     """A MoE layer under attention CP whose tokens the steps cannot bring
     to it: under a prefill CP, one dispatched per DP shard under attention DP
     and GQA CP, and one on the TP group whose data-parallel groups are the CP
     ranks under DSA or MLA CP; and under attention DP, one on the TP group
     whose data-parallel groups are the CP ranks."""
     parallel = get_parallel()
-    gqa = not _cp_gathers_over_attn_cp()
+    gqa = cp_policy is CpTransportPolicy.MOE_CP_PADDED
     if moe_on_local_rows:
         if cp_shards and gqa and parallel.attn_dp_size > 1:
             raise NotImplementedError(
@@ -133,6 +136,7 @@ def _resolve_ffn(
     variant,
     *,
     sparse,
+    cp_policy,
     terminal=False,
     output_transform=None,
     read=NORM_READOUT,
@@ -148,7 +152,13 @@ def _resolve_ffn(
             "dense FFN rows support local compute, the attention TP group or the "
             "full TP group"
         )
-    strategy = get_exec().comm.boundary_reduction
+    # The model's own value; the process-wide one when no model is selected.
+    bound = bound_moe_backends()
+    strategy = (
+        get_exec().comm.boundary_reduction
+        if bound is None
+        else bound.boundary_reduction
+    )
     if strategy not in ("ar", "rs", "rsv", "rs+rsv"):
         raise ValueError(
             "boundary_reduction must be resolved before model construction"
@@ -176,7 +186,7 @@ def _resolve_ffn(
         sparse
         and parallel.attn_cp_size > 1
         and parallel.moe_dp_size == parallel.attn_cp_size
-        and not _cp_gathers_over_attn_cp()
+        and cp_policy is CpTransportPolicy.MOE_CP_PADDED
     )
     # Over attention TP, short of the full TP group: the FFN owes only the
     # attention-TP sum, and nothing moves over DP.
@@ -224,7 +234,7 @@ def _resolve_ffn(
             residual,
             returned,
         )
-    if cp_shards and _cp_moves().reduce_scatter is not None:
+    if cp_shards and cp_policy.return_sum is not None:
         may_leave = variant is not BatchVariant.CONTEXT_PARALLEL
         may_scatter = True
     elif cp_shards or parallel.attn_dp_size > 1:
@@ -580,7 +590,7 @@ def declare_ffn(
     )
 
 
-def _reject_unsupported(stage):
+def _reject_unsupported(stage, cp_policy):
     """Reject a stage whose declared capabilities this parallel configuration
     cannot bind, naming the combination. The rejections that depend on the
     rows of one edge are made where that edge binds (``_bind_stage``)."""
@@ -589,7 +599,7 @@ def _reject_unsupported(stage):
         # CP-TP group sharing is the MoE-CP gather MHC has been run with.
         if (
             stage.sparse
-            and moe_gathers_over_moe_cp()
+            and moe_gathers_over_moe_cp(cp_policy)
             and not parallel.enable_cp_tp_group_sharing
         ):
             raise NotImplementedError(
@@ -605,6 +615,7 @@ def _reject_unsupported(stage):
         _reject_unsupported_cp_moe(
             _ffn_on_rank_rows(stage.sparse, stage.dense_tp_size),
             _prefill_cp_shards_tokens(),
+            cp_policy,
         )
 
 
@@ -666,11 +677,13 @@ def _custom_sum(stage, variant, group):
     return stage.sum_impl if group is not None and get_parallel().tp_size > 1 else None
 
 
-def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
+def _resolve_stage(
+    stage, variant, arrival, following=None, *, cp_policy, final_read=None
+):
     """``stage``'s data flow for ``variant``, given what arrives at its entry
     and the stage after it (None when it ends the stack or a branch)."""
     axes, attention, local, full = _row_layouts(variant)
-    _reject_unsupported(stage)
+    _reject_unsupported(stage, cp_policy)
     if stage.row_transport is not None:
         if (
             stage.sum_impl is not None
@@ -708,6 +721,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
         declaration, residual, returned = _resolve_ffn(
             variant,
             sparse=stage.sparse,
+            cp_policy=cp_policy,
             terminal=stage.terminal,
             output_transform=stage.output_transform,
             read=stage.read,
@@ -860,7 +874,7 @@ def _arrival(producer, flow, variant):
     )
 
 
-def _entry_edge(stage, flow, variant):
+def _entry_edge(stage, flow, variant, cp_policy):
     """The edge into ``stage`` as its entry binds it."""
     arrival = flow.arrival
     joins = (
@@ -877,10 +891,11 @@ def _entry_edge(stage, flow, variant):
         residual_joins_sum=joins,
         arriving_plain_add=arrival.plain_add,
         arrives_written=arrival.written,
+        cp_policy=cp_policy if variant is BatchVariant.CONTEXT_PARALLEL else None,
     )
 
 
-def _exit_edge(stage, flow, entry):
+def _exit_edge(stage, flow, entry, variant, cp_policy):
     """The edge out of ``stage`` as its exit binds it. An attention that always
     leaves its sum has no exit: its edge is its consumer's entry edge, when
     there is a consumer."""
@@ -890,12 +905,23 @@ def _exit_edge(stage, flow, entry):
     ):
         return entry
     return EdgeContract(
-        flow.contract.output, InputContract(flow.returned), flow.during, flow.returned
+        flow.contract.output,
+        InputContract(flow.returned),
+        flow.during,
+        flow.returned,
+        cp_policy=cp_policy if variant is BatchVariant.CONTEXT_PARALLEL else None,
     )
 
 
 def _connect_line(
-    line, origins, *, before=None, after=None, arrivals=None, final_read=None
+    line,
+    origins,
+    *,
+    before=None,
+    after=None,
+    arrivals=None,
+    final_read=None,
+    ends_line=False,
 ):
     """The connections along a chain of stages, each resolved once per batch
     variant: into ``line[0]``, between each two, and out of ``line[-1]`` to
@@ -904,7 +930,11 @@ def _connect_line(
     (a stage on the previous rank, or None for the stack input) hands on; that
     rank's own entry is taken as the stack input's. An error resolving a stage
     names the append at ``origins[i]`` that declared ``line[i]``, or the one
-    next to the neighbouring rank's stage."""
+    next to the neighbouring rank's stage.
+
+    At a stack endpoint, a final always-partial attention must leave the
+    residual on attention rows for the final read or handoff. Other variants
+    have no bound path when ``ends_line`` is set."""
     # The global dense-TP default may be overridden by every FFN declaration.
     # Odd row counts need a separate path only when some connected FFN would
     # otherwise slice them over attention TP. Keep neighbours in this decision:
@@ -926,6 +956,8 @@ def _connect_line(
         if variant is not BatchVariant.UNPADDED or needs_unpadded
     )
 
+    cp_policy = resolve_cp_transport_policy()
+
     def resolve(position, stage, arrivals, following=None):
         try:
             return {
@@ -934,6 +966,7 @@ def _connect_line(
                     v,
                     arrivals[v],
                     following,
+                    cp_policy=cp_policy,
                     final_read=final_read if stage.terminal else None,
                 )
                 for v in variants
@@ -966,10 +999,16 @@ def _connect_line(
         flow = resolve(position, stage, arrivals, following)
         flows.append(flow)
         arrivals = {v: _arrival(stage, flow[v], v) for v in variants}
+    if ends_line and _finishes_directly(line[-1]):
+        kept = tuple(v for v in variants if flows[-1][v].during == _row_layouts(v)[1])
+        if kept != variants:
+            variants = kept
+            flows = [{v: flow[v] for v in variants} for flow in flows]
+            arrivals = {v: arrivals[v] for v in variants}
     if after is not None:
         flows.append(resolve(len(line) - 1, after, arrivals))
     entries = [
-        {v: _entry_edge(stage, flow[v], v) for v in variants}
+        {v: _entry_edge(stage, flow[v], v, cp_policy) for v in variants}
         for stage, flow in zip([*line, after], flows)
     ]
     connections = [StageConnection(before, line[0], {}, entries[0])]
@@ -981,7 +1020,9 @@ def _connect_line(
                 stage,
                 consumer,
                 {
-                    v: _exit_edge(stage, flows[position][v], following.get(v))
+                    v: _exit_edge(
+                        stage, flows[position][v], following.get(v), v, cp_policy
+                    )
                     for v in variants
                 },
                 following,
@@ -1192,24 +1233,87 @@ def _return_before_trailing_attention(line):
     is where the FFN before them returned it: no exit moves it after them.
     That FFN returns it on the attention's rows, as one that ends the stack or
     hands off does, instead of on its own rows."""
+    line = list(line)
     trailing = False
-    for append in reversed(line):
-        declarations = append.declarations
-        for index in reversed(range(len(declarations))):
-            declaration = declarations[index]
-            if (
-                declaration.kind is StageKind.ATTENTION
-                and declaration.reduction is ProducerReduction.ALWAYS_PARTIAL
-            ):
-                trailing = True
-                continue
-            if (
-                trailing
-                and declaration.kind is StageKind.FFN
-                and _ffn_on_rank_rows(declaration.sparse, declaration.dense_tp_size)
-            ):
-                declarations[index] = replace(declaration, exit_rows=ExitRows.ATTENTION)
-            return
+    for index in reversed(range(len(line))):
+        declaration = line[index]
+        if (
+            declaration.kind is StageKind.ATTENTION
+            and declaration.reduction is ProducerReduction.ALWAYS_PARTIAL
+        ):
+            trailing = True
+            continue
+        if (
+            trailing
+            and declaration.kind is StageKind.FFN
+            and _ffn_on_rank_rows(declaration.sparse, declaration.dense_tp_size)
+        ):
+            line[index] = replace(declaration, exit_rows=ExitRows.ATTENTION)
+        break
+    return line
+
+
+def connect_layer_line(declarations, origins, *, previous, following, final_read=None):
+    """Resolve stack topology without changing the supplied declarations.
+
+    Connection i owns stage i as its consumer; the last connection leaves the
+    stack for the following pipeline rank or the final read.
+    """
+    line = list(declarations)
+    if following is not None:
+        # The last stage hands off to the next rank.
+        line[-1] = _handed_off(line[-1])
+    line = _return_before_trailing_attention(line)
+    if following is None:
+        # Without a stage on a later rank, the last one ends the model's stack,
+        # read by the final read.
+        line[-1] = _ended(replace(line[-1], terminal=True), final_read)
+    producer = facts_of(_handed_off(previous))
+    chained = []
+    for declaration in line:
+        chained.append(replace(declaration, previous=producer, prepared_from=None))
+        producer = facts_of(chained[-1])
+    return _connect_line(
+        chained,
+        origins,
+        before=chained[0].previous,
+        after=following,
+        final_read=final_read if following is None else None,
+        ends_line=True,
+    )
+
+
+def _finishes_directly(stage):
+    """An attention that always leaves its sum: it has no exit, so the
+    residual stays on the rows it ran with."""
+    return (
+        stage.kind is StageKind.ATTENTION
+        and stage.reduction is ProducerReduction.ALWAYS_PARTIAL
+    )
+
+
+def connect_prepared_line(declarations, origins, *, source_incoming):
+    """Resolve a branch from its bound source's already-read input.
+
+    Branches neither hand off nor end the stack. Supplied declarations stay
+    unchanged; the incoming connection owns the source's bound declaration.
+    """
+    source_declaration = source_incoming.consumer
+    chained = []
+    for declaration in declarations:
+        chained.append(
+            replace(
+                declaration,
+                previous=facts_of(chained[-1]) if chained else None,
+                prepared_from=None if chained else facts_of(source_declaration),
+            )
+        )
+    try:
+        arrivals = _fork_input(source_incoming)
+    except Exception as error:
+        _note_origin(error, origins[0])
+        raise
+    return _connect_line(chained, origins, before=source_declaration, arrivals=arrivals)
 
 
 def _bind_stack(appends, *, previous, following, final_read=None):
@@ -1222,39 +1326,22 @@ def _bind_stack(appends, *, previous, following, final_read=None):
     then starts from the incoming connection of the stage it branches from.
     """
     line = [a for a in appends if a.prepared_from is None]
-    if following is not None:
-        # The last stage hands off to the next rank.
-        line[-1].declarations[-1] = _handed_off(line[-1].declarations[-1])
-    _return_before_trailing_attention(line)
-    if following is None:
-        # Without a stage on a later rank, the last one ends the model's stack,
-        # read by the final read.
-        line[-1].declarations[-1] = _ended(
-            replace(line[-1].declarations[-1], terminal=True), final_read
-        )
     stages = [
         (append, index) for append in line for index in range(len(append.bindings))
     ]
     bound = {id(append): [None] * len(append.bindings) for append in appends}
-    # A returned declaration's stage as bound, for the branches that start from it.
+    # The incoming connection of a returned declaration's stage as bound, for
+    # the branches that start from it.
     sources = {}
-    producer = facts_of(_handed_off(previous))
-    chained = []
-    for append, index in stages:
-        chained.append(
-            replace(append.declarations[index], previous=producer, prepared_from=None)
-        )
-        producer = facts_of(chained[-1])
-    connections = _connect_line(
-        chained,
+    connections = connect_layer_line(
+        [append.declarations[index] for append, index in stages],
         [append.origin for append, _ in stages],
-        before=chained[0].previous,
-        after=following,
-        final_read=final_read if following is None else None,
+        previous=previous,
+        following=following,
+        final_read=final_read,
     )
     _bind_line(
         stages,
-        chained,
         connections,
         bound,
         sources,
@@ -1263,35 +1350,19 @@ def _bind_stack(appends, *, previous, following, final_read=None):
     for append in appends:
         if append.prepared_from is None:
             continue
-        source = sources.get(id(append.prepared_from))
-        if source is None:
+        source_incoming = sources.get(id(append.prepared_from))
+        if source_incoming is None:
             raise ValueError(
                 "prepared_from must be the declaration of a stage appended "
                 f"earlier to the same layer stack (at {append.origin})"
             )
-        source_declaration, source_incoming = source
-        branch = [(append, index) for index in range(len(append.bindings))]
-        chained = []
-        for index, declaration in enumerate(append.declarations):
-            chained.append(
-                replace(
-                    declaration,
-                    previous=facts_of(chained[-1]) if chained else None,
-                    prepared_from=None if chained else facts_of(source_declaration),
-                )
-            )
-        try:
-            arrivals = _fork_input(source_incoming)
-        except Exception as error:
-            _note_origin(error, append.origin)
-            raise
-        connections = _connect_line(
-            chained,
-            [append.origin] * len(chained),
-            before=source_declaration,
-            arrivals=arrivals,
+        connections = connect_prepared_line(
+            append.declarations,
+            [append.origin] * len(append.declarations),
+            source_incoming=source_incoming,
         )
-        _bind_line(branch, chained, connections, bound, sources)
+        branch = [(append, index) for index in range(len(append.bindings))]
+        _bind_line(branch, connections, bound, sources)
     bound = [tuple(bound[id(append)]) for append in appends]
     _check_declared_gathers(appends, bound, remote_producer=previous is not None)
     for append, boundaries in zip(appends, bound):
@@ -1300,26 +1371,27 @@ def _bind_stack(appends, *, previous, following, final_read=None):
             returned.declaration = boundary.declaration
 
 
-def _bind_line(stages, chained, connections, bound, sources, *, final_read=None):
-    """Bind a chain of stages from its connections, ``connections[i]`` into
-    ``chained[i]`` and ``connections[i + 1]`` out of it. An attention that
-    always leaves its sum binds after the FFN that follows it in the same
-    append, so the attention's entry keeps the residual that FFN's capture
-    needs."""
-    last = len(chained) - 1
-    boundaries = [None] * len(chained)
+def _bind_line(stages, connections, bound, sources, *, final_read=None):
+    """Bind a chain of stages from its connections: stage ``i`` is
+    ``connections[i].consumer``, entered through ``connections[i]`` and left
+    through ``connections[i + 1]``. An attention that always leaves its sum
+    binds after the FFN that follows it in the same append, so the
+    attention's entry keeps the residual that FFN's capture needs."""
+    last = len(stages) - 1
+    boundaries = [None] * len(stages)
 
     def bind(position):
         append, index = stages[position]
         norm, options = append.bindings[index]
+        declaration = connections[position].consumer
         consumer = None
         if position < last and stages[position + 1][0] is append:
-            consumer = chained[position + 1]
-            if _carries_capture(chained[position], consumer):
+            consumer = connections[position + 1].consumer
+            if _carries_capture(declaration, consumer):
                 bind(position + 1)
         try:
             boundary = _bind_stage(
-                chained[position],
+                declaration,
                 norm,
                 connections[position],
                 connections[position + 1],
@@ -1328,8 +1400,7 @@ def _bind_line(stages, chained, connections, bound, sources, *, final_read=None)
                 and connections[position + 1].consumer is not None,
                 capture_preserves_residual=(
                     _preserves_residual(boundaries[position + 1])
-                    if consumer is not None
-                    and _carries_capture(chained[position], consumer)
+                    if consumer is not None and _carries_capture(declaration, consumer)
                     else None
                 ),
                 **options,
@@ -1339,12 +1410,9 @@ def _bind_line(stages, chained, connections, bound, sources, *, final_read=None)
             raise
         boundaries[position] = boundary
         bound[id(append)][index] = boundary
-        sources[id(append.boundaries[index].declaration)] = (
-            boundary.declaration,
-            connections[position],
-        )
+        sources[id(append.boundaries[index].declaration)] = connections[position]
 
-    for position in range(len(chained)):
+    for position in range(len(stages)):
         if boundaries[position] is None:
             bind(position)
 
