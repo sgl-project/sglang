@@ -22,6 +22,7 @@ from sglang.kernels.ops.diffusion import (
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
     MINIMAX_H3_NORM_MODULATE,
+    MINIMAX_H3_XPU_QKNORM_ROPE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
@@ -72,6 +73,7 @@ _ADAPTER_SAFE_FUSIONS = {
     LINGBOT_VIDEO_GATED_RESIDUAL: "residual update, no linear",
     HELIOS_GATED_RESIDUAL: "residual update, no linear",
     MINIMAX_H3_NORM_MODULATE: "norm and modulation, no linear",
+    MINIMAX_H3_XPU_QKNORM_ROPE: "runs on the projections' outputs",
     SANA_VIDEO_LINEAR_ATTENTION: "runs on the projections' outputs",
     SANA_VIDEO2_SOFTMAX_ATTENTION: "runs on the projections' outputs",
 }
