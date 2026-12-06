@@ -367,6 +367,11 @@ class DenoisingStage(PipelineStage):
     # running request, or None
     _step_precision: tuple | None = None
 
+    def default_workload_iterations(
+        self, batch: Req, num_inference_steps: int
+    ) -> int | None:
+        return num_inference_steps
+
     @property
     def role_affinity(self):
         return RoleType.DENOISER
