@@ -294,6 +294,24 @@ def _gather_qsa_compressed_keys_kernel(
     tl.store(output + rows[:, None] * ROW + cols[None, :], keys, mask=valid[:, None])
 
 
+def torch_gather_qsa_compressed_keys(
+    compressed: torch.Tensor,
+    token_slot_table: torch.Tensor,
+    cu_blocks: torch.Tensor,
+    compress_ratio: int,
+) -> torch.Tensor:
+    """Torch reference for the packed compressed-key gather."""
+
+    device = cu_blocks.device
+    starts = cu_blocks[:-1].long()
+    sequences = torch.repeat_interleave(
+        torch.arange(starts.numel(), device=device), cu_blocks.long().diff()
+    )
+    blocks = torch.arange(sequences.numel(), device=device) - starts[sequences]
+    first = token_slot_table[sequences, blocks * compress_ratio].long()
+    return compressed[first // compress_ratio]
+
+
 def gather_qsa_compressed_keys(
     compressed: torch.Tensor,
     token_slot_table: torch.Tensor,
@@ -305,6 +323,10 @@ def gather_qsa_compressed_keys(
     """Every sequence's complete compressed keys, packed in sequence order, in
     one launch: rows ``cu_blocks[i]:cu_blocks[i + 1]`` are sequence ``i``'s
     blocks. ``total_blocks``/``max_blocks`` are host ints."""
+    if compressed.device.type == "cpu":
+        return torch_gather_qsa_compressed_keys(
+            compressed, token_slot_table, cu_blocks, compress_ratio
+        )
     heads, dim = compressed.shape[1:]
     output = compressed.new_empty((total_blocks, heads, dim))
     if total_blocks == 0:
@@ -438,6 +460,7 @@ __all__ = [
     "expand_qsa_block_indices",
     "gather_qsa_compressed_keys",
     "torch_expand_qsa_block_indices",
+    "torch_gather_qsa_compressed_keys",
     "triton_expand_qsa_block_indices",
     "qsa_fast_topk",
     "qsa_sparse_attention",
