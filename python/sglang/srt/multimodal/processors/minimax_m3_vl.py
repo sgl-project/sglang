@@ -2,9 +2,10 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 """HF processor classes live in sglang.srt.configs.minimax_vl_processor to avoid circular imports with model classes."""
 
+import asyncio
 import itertools
 import math
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -199,28 +200,6 @@ def _compute_sampled_frame_indices(
             indices = [indices[int(i * step)] for i in range(max_frames - 1)]
             indices.append(last)
     return indices
-
-
-async def get_video_tensor(
-    vr,
-    image_factor: int,
-    max_size: Tuple[int, int],
-    fps: Optional[float] = None,
-    frame_max_size: Optional[int] = None,
-    max_frames: Optional[int] = None,
-    resize_fn=None,
-    max_long_side_pixel: Optional[int] = None,
-) -> Tuple[torch.Tensor, dict]:
-    return sample_video_frames(
-        vr,
-        image_factor=image_factor,
-        max_size=max_size,
-        fps=fps,
-        frame_max_size=frame_max_size,
-        max_frames=max_frames,
-        resize_fn=resize_fn,
-        max_long_side_pixel=max_long_side_pixel,
-    )
 
 
 def sample_video_frames(
@@ -509,6 +488,56 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             max_pixels=self.image_config.get("max_pixels"),
         )
 
+    def _resize_loaded_media(
+        self, *, images: list, videos: list, image_data: list, video_data: list
+    ) -> Tuple[list, bool, list, Optional[list]]:
+        # Precomputed inputs keep their own processing unless they ask for a resize.
+        images_resized = bool(images) and (
+            all(isinstance(image, Image.Image) for image in images)
+            or any(_max_long_side_pixel(item) is not None for item in image_data or [])
+        )
+        if images_resized:
+            images = self._resize_images_for_request(images, image_data)
+        video_metadata = None
+        if videos:
+            videos, video_metadata = self._sample_videos(videos, video_data)
+        return images, images_resized, videos, video_metadata
+
+    def _sample_videos(self, videos: list, video_data: list) -> Tuple[list, list]:
+        image_factor, max_size = self._video_resize_config()
+        video_items = video_data or []
+        if len(video_items) != len(videos):
+            if any(
+                _video_fps(item) is not None or _max_long_side_pixel(item) is not None
+                for item in video_items
+            ):
+                raise ValueError(
+                    f"per-video options need one loaded video per video item, "
+                    f"got {len(videos)} videos for {len(video_items)} items"
+                )
+            video_items = [None] * len(videos)
+        sampled = []
+        for video, item in zip(videos, video_items):
+            fps = _check_video_fps(_video_fps(item))
+            sampled.append(
+                sample_video_frames(
+                    video,
+                    image_factor=image_factor,
+                    max_size=max_size,
+                    fps=self.video_fps if fps is None else fps,
+                    frame_max_size=self.video_frame_max_size,
+                    max_frames=self.video_max_frames,
+                    resize_fn=getattr(
+                        self._processor.video_processor, "resize_frames", None
+                    ),
+                    max_long_side_pixel=_check_max_long_side_pixel(
+                        _max_long_side_pixel(item), image_factor
+                    ),
+                )
+            )
+        frames, metadata = map(list, zip(*sampled))
+        return frames, metadata
+
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
@@ -659,53 +688,24 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             multimodal_tokens=self.mm_tokens,
         )
 
-        images_resized = False
-        # Precomputed inputs keep their own processing unless they ask for a resize.
-        if base_output.images and (
-            all(isinstance(image, Image.Image) for image in base_output.images)
-            or any(_max_long_side_pixel(item) is not None for item in image_data or [])
-        ):
-            base_output.images = self._resize_images_for_request(
-                base_output.images, image_data
+        images_resized, video_metadata = False, None
+        if base_output.images or base_output.videos:
+            # Per-image CPU work; on the event loop it stalls every other request.
+            (
+                base_output.images,
+                images_resized,
+                base_output.videos,
+                video_metadata,
+            ) = await asyncio.get_running_loop().run_in_executor(
+                self.io_executor,
+                partial(
+                    self._resize_loaded_media,
+                    images=base_output.images,
+                    videos=base_output.videos,
+                    image_data=image_data,
+                    video_data=video_data,
+                ),
             )
-            images_resized = True
-
-        video_metadata = None
-        if base_output.videos:
-            image_factor, max_size = self._video_resize_config()
-            video_items = video_data or []
-            if len(video_items) != len(base_output.videos):
-                if any(
-                    _video_fps(item) is not None
-                    or _max_long_side_pixel(item) is not None
-                    for item in video_items
-                ):
-                    raise ValueError(
-                        f"per-video options need one loaded video per video item, "
-                        f"got {len(base_output.videos)} videos for "
-                        f"{len(video_items)} items"
-                    )
-                video_items = [None] * len(base_output.videos)
-            videos_processed = []
-            for video, item in zip(base_output.videos, video_items):
-                fps = _check_video_fps(_video_fps(item))
-                videos_processed.append(
-                    await get_video_tensor(
-                        video,
-                        image_factor=image_factor,
-                        max_size=max_size,
-                        fps=self.video_fps if fps is None else fps,
-                        frame_max_size=self.video_frame_max_size,
-                        max_frames=self.video_max_frames,
-                        resize_fn=getattr(
-                            self._processor.video_processor, "resize_frames", None
-                        ),
-                        max_long_side_pixel=_check_max_long_side_pixel(
-                            _max_long_side_pixel(item), image_factor
-                        ),
-                    )
-                )
-            base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
             base_output=base_output,

@@ -5,6 +5,7 @@ import base64
 import io
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -112,7 +113,9 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
 
     def test_tokenized_prompt_counts_placeholders_by_id(self):
         """Text that spells the image token is not an image placeholder: the prompt
-        keeps it, and each image expands at its own placeholder in order."""
+        keeps it, and each image expands at its own placeholder in order. A
+        request's images are patchified in one worker call; one call per image
+        put the request behind every other request's work for each image."""
         literal = f"literal {IMAGE_TOKEN}"
         tool = {"function": {"name": "create_ticket", "parameters": {"type": "object"}}}
         for names, content, tools in (
@@ -134,7 +137,11 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             with self.subTest(names=names, tools=bool(tools)):
                 ids, images = self._prompt(content, tools)
                 self.assertEqual(ids.count(self.image_token_id), len(names))
-                output = self._process(ids, images)
+                with patch.object(
+                    asyncio, "to_thread", wraps=asyncio.to_thread
+                ) as to_thread:
+                    output = self._process(ids, images)
+                self.assertEqual(to_thread.call_count, 1)
                 expected_ids, expected_offsets, expected_grids = [], [], []
                 expanded = iter(self._expanded(name) for name in names)
                 for token_id in ids:

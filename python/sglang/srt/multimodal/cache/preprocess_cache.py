@@ -194,6 +194,19 @@ class MultimodalPreprocessCache(Generic[K, V]):
             self.hits += 1
             return entry.value
 
+    def can_resolve(self, key: K, predicate: Callable[[V], bool]) -> bool:
+        """Whether a lookup would now hit or join an in-flight miss.
+
+        Advisory for worker threads deciding whether to decode: it neither
+        touches the LRU order nor records a hit or miss.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and predicate(entry.value):
+                return True
+            inflight = self._inflight.get(key)
+            return inflight is not None and inflight[1] == self._generation
+
     def put(
         self,
         key: K,

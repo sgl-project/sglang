@@ -1,6 +1,7 @@
 """M3.1 media resize, per-request limits, and token expansion."""
 
 import asyncio
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,6 +12,7 @@ from PIL import Image
 from transformers import MiniMaxM3VLImageProcessor, ProcessorMixin
 
 from sglang.srt.models.minimax_vl_common import _stack_pixel_values
+from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
@@ -97,20 +99,23 @@ class _ProcessorCase(CustomTestCase):
         processor.process_and_combine_mm_data_async = AsyncMock(
             return_value=([], [1, 2, 3], {})
         )
+        processor.io_executor = MediaThreadPool(max_workers=1)
+        self.addCleanup(processor.io_executor.shutdown)
         self.processor = processor
 
-    def run_processor(self, images=(), image_data=None, videos=(), video_data=None):
+    def request(self, images=(), image_data=None, videos=(), video_data=None):
         self.processor.load_mm_data = AsyncMock(
             return_value=SimpleNamespace(images=list(images), videos=list(videos))
         )
-        asyncio.run(
-            self.processor.process_mm_data_async(
-                image_data=image_data,
-                audio_data=None,
-                input_text="prompt",
-                request_obj=SimpleNamespace(video_data=video_data),
-            )
+        return self.processor.process_mm_data_async(
+            image_data=image_data,
+            audio_data=None,
+            input_text="prompt",
+            request_obj=SimpleNamespace(video_data=video_data),
         )
+
+    def run_processor(self, images=(), image_data=None, videos=(), video_data=None):
+        asyncio.run(self.request(images, image_data, videos, video_data))
         call = self.processor.process_and_combine_mm_data_async.call_args
         return call.kwargs["base_output"], call.kwargs
 
@@ -209,6 +214,48 @@ class TestVideoLimits(_ProcessorCase):
                     )
                 ],
             )
+
+
+class TestMediaWorkOffTheEventLoop(_ProcessorCase):
+    def test_resize_and_frame_decode_leave_the_event_loop_free(self):
+        """Resizing images and decoding video frames ran on the tokenizer's event
+        loop, so every other request waited for them."""
+        resize = self.processor._resize_images_for_request
+        decoder = FakeDecoder(30, 10.0, 56, 56)
+        decode = decoder.get_frames_as_tensor.side_effect
+
+        def image_request(blocking):
+            self.processor._resize_images_for_request = blocking
+            return self.request([_image(64, 48)], [ImageData(url="a")])
+
+        def video_request(blocking):
+            decoder.get_frames_as_tensor.side_effect = blocking
+            return self.request(videos=[decoder], video_data=["v"])
+
+        for name, media_work, request in (
+            ("image", resize, image_request),
+            ("video", decode, video_request),
+        ):
+            with self.subTest(name):
+                loop_ran = threading.Event()
+
+                async def main():
+                    loop = asyncio.get_running_loop()
+                    started = asyncio.Event()
+
+                    def blocking(*args):
+                        loop.call_soon_threadsafe(started.set)
+                        if not loop_ran.wait(timeout=10):
+                            raise AssertionError("media work blocked the event loop")
+                        return media_work(*args)
+
+                    async def other_request():
+                        await started.wait()
+                        loop_ran.set()
+
+                    await asyncio.gather(request(blocking), other_request())
+
+                asyncio.run(main())
 
 
 class TestMiniMaxM31Processor(CustomTestCase):

@@ -41,7 +41,7 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.media_budget import decoding_admitted_media, wait_for_all
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     load_image,
@@ -94,6 +94,14 @@ class MediaArtifactInput:
     modality: Modality
     # the original media input that has been loaded and decoded (e.g., PIL.Image)
     media: Any
+
+
+def _matches_identity(value: Any, key: str, content_digest: str) -> bool:
+    return (
+        isinstance(value, MediaArtifact)
+        and value.artifact_key == key
+        and value.content_digest == content_digest
+    )
 
 
 class MediaArtifactCacheMixin:
@@ -267,11 +275,7 @@ class MediaArtifactCacheMixin:
         """
         artifact = self.mm_preprocess_cache.get_if_present(
             key,
-            lambda value: (
-                isinstance(value, MediaArtifact)
-                and value.artifact_key == key
-                and value.content_digest == content_digest
-            ),
+            lambda value: _matches_identity(value, key, content_digest),
             evict_on_reject=True,
         )
         if artifact is not None:
@@ -282,6 +286,45 @@ class MediaArtifactCacheMixin:
             if not self.artifact_usable(artifact, allow_featureless=allow_featureless):
                 return None
         return artifact
+
+    def _snapshot_and_decode(
+        self,
+        *,
+        source: Any,
+        modality: Modality,
+        caller_hash: Optional[str],
+        allow_featureless: Optional[bool] = None,
+    ) -> tuple[MediaSnapshot, Any]:
+        """Snapshot one input and decode it in the same worker call.
+
+        With ``allow_featureless`` set, the decode is skipped when the cache
+        already holds or is computing a usable artifact for it. That check is
+        advisory; the caller's lookup decides.
+        """
+        snapshot = self.snapshot_media_source(source, modality)
+        if caller_hash is not None and caller_hash != snapshot.content_digest:
+            return snapshot, None  # rejected by the caller
+        if allow_featureless is not None:
+            key = self._artifact_key(snapshot.content_digest, source, modality=modality)
+            if self.mm_preprocess_cache.can_resolve(
+                key,
+                lambda value: (
+                    _matches_identity(value, key, snapshot.content_digest)
+                    and self.artifact_usable(value, allow_featureless=allow_featureless)
+                ),
+            ):
+                return snapshot, None
+        return snapshot, self.decode_media_snapshot(snapshot, modality)
+
+    @staticmethod
+    def _check_caller_hash(
+        index: int, caller_hash: Optional[str], snapshot: MediaSnapshot
+    ) -> None:
+        if caller_hash is not None and caller_hash != snapshot.content_digest:
+            raise ValueError(
+                f"content hash mismatch for media_data[{index}]: "
+                f"expected {caller_hash}, got {snapshot.content_digest}"
+            )
 
     async def prepare_media_artifacts(
         self,
@@ -349,21 +392,23 @@ class MediaArtifactCacheMixin:
                     continue
             load_indices.append(index)
 
-        # 2. read cache: build artifact key from media snapshot then try reading cache
-        snapshot_futures = {
+        # 2. read cache: snapshot each input, decoding likely misses in the same
+        # worker call, then look up the artifact key built from the snapshot
+        load_futures = {
             index: self.io_executor.submit(
-                self.snapshot_media_source, media_data[index], modality
+                self._snapshot_and_decode,
+                source=media_data[index],
+                modality=modality,
+                caller_hash=content_hashes[index],
+                allow_featureless=featureless_hit_mask[index],
             )
             for index in load_indices
         }
-        for index, future in snapshot_futures.items():
-            snapshot = await asyncio.wrap_future(future)
-            caller_hash = content_hashes[index]
-            if caller_hash is not None and caller_hash != snapshot.content_digest:
-                raise ValueError(
-                    f"content hash mismatch for media_data[{index}]: "
-                    f"expected {caller_hash}, got {snapshot.content_digest}"
-                )
+        await wait_for_all(list(load_futures.values()))
+        decoded: list[Any] = [None] * media_count
+        for index, future in load_futures.items():
+            snapshot, decoded[index] = future.result()
+            self._check_caller_hash(index, content_hashes[index], snapshot)
             snapshots[index] = snapshot
             key = self._artifact_key(
                 snapshot.content_digest, media_data[index], modality=modality
@@ -414,6 +459,7 @@ class MediaArtifactCacheMixin:
                     misses_to_compute,
                     first_index_by_key,
                     snapshots,
+                    decoded,
                     previous_metadata,
                     resolved_by_key,
                     modality,
@@ -458,27 +504,20 @@ class MediaArtifactCacheMixin:
             )
         content_hashes = [parse_content_hash(value) for value in content_hashes]
 
-        snapshot_futures = [
-            self.io_executor.submit(self.snapshot_media_source, source, modality)
-            for source in media_data
+        load_futures = [
+            self.io_executor.submit(
+                self._snapshot_and_decode,
+                source=source,
+                modality=modality,
+                caller_hash=caller_hash,
+            )
+            for source, caller_hash in zip(media_data, content_hashes)
         ]
-        snapshots = []
-        for index, future in enumerate(snapshot_futures):
-            snapshot = await asyncio.wrap_future(future)
-            caller_hash = content_hashes[index]
-            if caller_hash is not None and caller_hash != snapshot.content_digest:
-                raise ValueError(
-                    f"content hash mismatch for media_data[{index}]: "
-                    f"expected {caller_hash}, got {snapshot.content_digest}"
-                )
-            snapshots.append(snapshot)
-
-        decode_futures = [
-            self.io_executor.submit(self.decode_media_snapshot, snapshot, modality)
-            for snapshot in snapshots
-        ]
+        await wait_for_all(load_futures)
         entries = []
-        for source, snapshot, future in zip(media_data, snapshots, decode_futures):
+        for index, (source, future) in enumerate(zip(media_data, load_futures)):
+            snapshot, media = future.result()
+            self._check_caller_hash(index, content_hashes[index], snapshot)
             entries.append(
                 MediaArtifactInput(
                     content_digest=snapshot.content_digest,
@@ -486,7 +525,7 @@ class MediaArtifactCacheMixin:
                         snapshot.content_digest, source, modality=modality
                     ),
                     modality=modality,
-                    media=await asyncio.wrap_future(future),
+                    media=media,
                 )
             )
 
@@ -504,6 +543,7 @@ class MediaArtifactCacheMixin:
         misses_to_compute: Sequence[CacheMiss[str, MediaArtifact]],
         first_index_by_key: Mapping[str, int],
         snapshots: Sequence[Optional[MediaSnapshot]],
+        decoded: Sequence[Any],
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
@@ -515,16 +555,24 @@ class MediaArtifactCacheMixin:
         CPU cache. The two values differ when a CUDA feature must not be cached.
         """
         try:
-            # 1. decode (load media) each unique miss
+            # 1. decode the unique misses the snapshot pass did not decode
+            indices = [first_index_by_key[missed.key] for missed in misses_to_compute]
+            late_decodes = {
+                index: self.io_executor.submit(
+                    self.decode_media_snapshot, snapshots[index], modality
+                )
+                for index in indices
+                if decoded[index] is None
+            }
+            await wait_for_all(list(late_decodes.values()))
             missed_media = []
-            for missed in misses_to_compute:
-                index = first_index_by_key[missed.key]
+            for missed, index in zip(misses_to_compute, indices):
                 snapshot = snapshots[index]
                 assert snapshot is not None
-                media = await asyncio.wrap_future(
-                    self.io_executor.submit(
-                        self.decode_media_snapshot, snapshot, modality
-                    )
+                media = (
+                    late_decodes[index].result()
+                    if index in late_decodes
+                    else decoded[index]
                 )
                 missed_media.append(
                     MediaArtifactInput(
