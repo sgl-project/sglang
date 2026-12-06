@@ -34,7 +34,9 @@ class BuddyAllocator:
 
         # Free lists indexed by order: order 0 = min_block_size, order 1 = 2*min_block_size, ...
         self._max_order = self._size_to_order(self._pool_size)
-        self._free_lists: list[dict[int, None]] = [{} for _ in range(self._max_order + 1)]
+        self._free_lists: list[dict[int, None]] = [
+            {} for _ in range(self._max_order + 1)
+        ]
 
         self._blocks: dict[int, Block] = {}
 

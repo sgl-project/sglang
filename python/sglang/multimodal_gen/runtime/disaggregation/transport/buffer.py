@@ -6,7 +6,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
-import math
 import torch
 
 from sglang.multimodal_gen.runtime.disaggregation.transport.allocator import (
@@ -141,7 +140,9 @@ class TransferTensorBuffer:
         stream: torch.Stream | None = None,
     ) -> torch.Tensor:
         """Read a tensor from the pool slot. Returns a clone on target device."""
-        nbytes = math.prod(shape) * dtype.itemsize
+        nbytes = dtype.itemsize
+        for s in shape:
+            nbytes *= s
 
         raw = self._pool[
             handle.offset + byte_offset : handle.offset + byte_offset + nbytes

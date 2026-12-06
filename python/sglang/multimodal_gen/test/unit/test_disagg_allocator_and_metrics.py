@@ -59,6 +59,13 @@ def test_transfer_tensor_buffer_read_write_roundtrip():
 
     out = buf.read_tensor(handle, shape=[4, 6], dtype=torch.float32, byte_offset=16)
     assert torch.equal(out, src)
+
+    fp16 = torch.arange(12, dtype=torch.float16).reshape(2, 3, 2)
+    assert buf.write_tensor(handle, fp16, byte_offset=128) == 24
+    fp16_out = buf.read_tensor(
+        handle, shape=[2, 3, 2], dtype=torch.float16, byte_offset=128
+    )
+    assert torch.equal(fp16_out, fp16)
     assert buf.free(handle) is True
 
 
