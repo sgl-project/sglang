@@ -16,8 +16,8 @@ use crate::node::{NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx};
 use crate::unified_lru_list::CostPriority;
 use crate::unified_tree_core::{
     CacheActions, CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer,
-    IncLockRefResult, InsertParams, InsertResult, LRURefreshPhase, MatchPrefixParams, MatchResult,
-    PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
+    IncLockRefResult, InsertCommitParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
+    MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
 };
 
 /// Mamba component driver; owns the Mamba device/host value slots.
@@ -422,7 +422,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
         is_new_leaf: bool,
-        params: &InsertParams<'_, K>,
+        params: &InsertCommitParams<'_>,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
@@ -436,14 +436,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 return;
             }
         } else if params.mamba_value.is_none()
-            && let Some(host_value) = params.mamba_host_value.as_ref()
+            && let Some(host_value) = params.mamba_host_value
         {
             self.commit_host_only_checkpoint(tree_core, node_id, host_value, result, cache_actions);
             return;
         }
         let mamba_value = params
             .mamba_value
-            .as_ref()
             .expect("mamba insert requires a donated mamba_value");
 
         if is_new_leaf {
