@@ -46,6 +46,11 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_cuda
+
+_is_cuda = is_cuda()
+if _is_cuda:
+    from sglang.kernels.ops.attention.gemma4_audio import gemma4_audio_local_attention
 
 # SSCP convolution constants (no longer in config.json, never varied across models)
 _SSCP_INPUT_FEAT_SIZE = 128
@@ -147,29 +152,29 @@ class Gemma4AudioRelativePositionEmbedding(nn.Module):
         )
         return term_bd_shifted
 
-    def forward(self, queries: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
-        batch_size, num_query_blocks, query_block_size, num_heads, head_dim = (
-            queries.shape
-        )
-        _, _, key_context_size, _, _ = keys.shape
-
+    def project_positions(self, device, dtype) -> torch.Tensor:
         pos_indices = torch.arange(
-            self.max_backward, -self.max_forward - 1, -1, device=queries.device
+            self.max_backward, -self.max_forward - 1, -1, device=device
         ).unsqueeze(0)
         max_span_plus_1 = pos_indices.shape[1]
 
-        sin_emb_timing_signal = self._get_timing_signal_1d_pos(
-            pos_indices, dtype=queries.dtype
-        )
+        sin_emb_timing_signal = self._get_timing_signal_1d_pos(pos_indices, dtype=dtype)
         # pos_proj is a ColumnParallelLinear (no implicit dtype promotion);
         # project in weight dtype, then cast back to queries' dtype for the matmuls.
         projected_sin_emb, _ = self.pos_proj(
             sin_emb_timing_signal.to(self.pos_proj.weight.dtype)
         )
-        projected_sin_emb = projected_sin_emb.to(queries.dtype)
-        sin_emb = projected_sin_emb.reshape(
-            1, max_span_plus_1, self.num_heads, self.head_dim
-        ).squeeze(0)
+        return projected_sin_emb.to(dtype).reshape(
+            max_span_plus_1, self.num_heads, self.head_dim
+        )
+
+    def forward(self, queries: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+        batch_size, num_query_blocks, query_block_size, num_heads, head_dim = (
+            queries.shape
+        )
+        _, _, key_context_size, _, _ = keys.shape
+        sin_emb = self.project_positions(queries.device, queries.dtype)
+        max_span_plus_1 = sin_emb.shape[0]
 
         queries_p = queries.permute(0, 3, 1, 2, 4)
         keys_p_t = keys.permute(0, 3, 1, 4, 2)
@@ -256,6 +261,15 @@ class Gemma4AudioAttention(nn.Module):
             torch.tensor(self.attention_logits_soft_cap).float(),
             persistent=False,
         )
+        self._use_fused_local_attention = (
+            _is_cuda
+            and tp_size == 1
+            and torch.cuda.get_device_capability()[0] >= 8
+            and self.head_dim == 128
+            and self.chunk_size == 12
+            and self.max_past_horizon == 12
+            and self.max_future_horizon == 0
+        )
 
     # ------ block / context helpers (identical to Gemma3n) ------------------
 
@@ -298,6 +312,29 @@ class Gemma4AudioAttention(nn.Module):
         causal_valid_mask: torch.BoolTensor,
     ) -> torch.Tensor:
         q, k, v = self.qkv(x)
+        if (
+            self._use_fused_local_attention
+            and q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            return gemma4_audio_local_attention(
+                q,
+                k,
+                v,
+                self.relative_position_embedding.project_positions(
+                    q.device, torch.float32
+                ),
+                F.softplus(self.per_dim_scale),
+                mask,
+                causal_valid_mask,
+                self.softcap,
+                chunk_size=self.chunk_size,
+                left_context=self.max_past_horizon,
+                right_context=self.max_future_horizon,
+                q_scale=self.q_scale,
+                k_scale=self.k_scale,
+                invalid_logits=self.config.attention_invalid_logits_value,
+            )
         qkv_shape = (*x.shape[:-1], self.num_heads, self.head_dim)
         query_states = q.float().reshape(qkv_shape).contiguous()
         key_states = k.float().reshape(qkv_shape).contiguous()
