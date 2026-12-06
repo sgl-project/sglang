@@ -358,7 +358,9 @@ def test_dsv4_native_page_unified(kind, dtype):
             )
 
     device_indices = _page_indices([2, 4], PAGE_SIZE).to(DEVICE)
-    host_indices = _page_indices([1, 3], PAGE_SIZE).to(DEVICE)
+    # Staged write-back reads destination indices on the CPU.
+    host_index_device = "cpu" if host.can_use_write_back_jit else DEVICE
+    host_indices = _page_indices([1, 3], PAGE_SIZE).to(host_index_device)
     host.backup_from_device_all_layer(None, host_indices, device_indices, "kernel")
     torch.cuda.synchronize()
     stored = [host.get_data_page(page * PAGE_SIZE).clone() for page in (1, 3)]
