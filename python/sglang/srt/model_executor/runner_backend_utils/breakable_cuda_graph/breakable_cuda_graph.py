@@ -428,9 +428,6 @@ class BreakableCUDAGraphCapture:
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
         segment_graph_factory: Optional[Callable[[], Any]] = None,
     ):
-        """``segment_graph_factory``: makes the graph object each segment is
-        captured into on the plain path (default ``torch.cuda.CUDAGraph``); an
-        integration that persists the segments passes its own graph class."""
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
         )
@@ -450,6 +447,7 @@ class BreakableCUDAGraphCapture:
         self._current_graph = None
         self._current_graph_needs_instantiate = False
         self._arc_capture_ctx = None
+        # Makes each segment's graph on the plain path; None: the device graph class.
         self._segment_graph_factory = segment_graph_factory
 
     def __enter__(self):

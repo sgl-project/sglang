@@ -381,8 +381,9 @@ def handle_cuda_graph_persistence(server_args: Any):
     unpersisted = _unpersisted_feature(cfg)
     if unpersisted is not None:
         logger.warning(
-            f"--cuda-graph-persistence does not support {unpersisted}; "
-            "persistence is disabled and the server initializes natively."
+            "--cuda-graph-persistence does not support %s; "
+            "persistence is disabled and the server initializes natively.",
+            unpersisted,
         )
         _drop_cuda_graph_persistence(server_args)
         return
@@ -392,7 +393,6 @@ def handle_cuda_graph_persistence(server_args: Any):
 
 
 def _unpersisted_feature(cfg: Any) -> Optional[str]:
-    # Not captured through Foundry, or holding state it does not restore.
     if cfg.enable_unified_memory:
         return "--enable-unified-memory"
     if cfg.is_embedding:

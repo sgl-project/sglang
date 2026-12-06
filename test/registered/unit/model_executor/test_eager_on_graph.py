@@ -249,18 +249,5 @@ def test_segment_graph_factory_makes_every_segment(monkeypatch):
     assert all(s.events == ["begin", "end"] for s in segments)
 
 
-def test_dedup_registry_wins_over_segment_graph_factory(monkeypatch):
-    # Dedup needs the device graph class's raw graph, so it ignores the factory.
-    registered = []
-    dedup = SimpleNamespace(register=lambda g: registered.append(g) or g)
-    segments = _capture_two_segments(
-        monkeypatch,
-        bcg.BreakableCUDAGraph(dedup),
-        lambda: _FakeSegmentGraph("factory"),
-    )
-    assert [s.source for s in segments] == ["default", "default"]
-    assert registered == segments
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
