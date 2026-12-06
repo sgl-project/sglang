@@ -47,6 +47,7 @@ jobs:
       changes_exist: ${{ steps.filter.outputs.main_package == 'true' || steps.filter.outputs.multimodal_gen == 'true' || steps.xpu-tests.outputs.changed == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       main_package: ${{ steps.filter.outputs.main_package == 'true' || steps.xpu-tests.outputs.changed == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
+      xpu_sensitive: ${{ steps.xpu-sensitive.outputs.sensitive == 'true' }}
     steps:
       # Trusted code only: under pull_request_target github.sha is the base branch. On a PR
       # event dorny/paths-filter lists the changed files through the API.
@@ -79,6 +80,9 @@ jobs:
             # per-commit register_xpu_ci is also picked up by the next step.
             registered_tests:
               - "test/registered/**/*.py"
+            xpu_candidates:
+              - "python/sglang/**/*.py"
+              - "python/pyproject_xpu.toml"
             main_package:
               - "python/sglang/!(multimodal_gen|kernels|cli|test)/**/!(*.md)"
               - "python/sglang/test/*.py"
@@ -150,13 +154,23 @@ jobs:
           XPU_TESTS_ROOT: ${{ github.event_name == 'pull_request_target' && format('{0}/pr-head', github.workspace) || '' }}
         run: echo "changed=$(python3 scripts/ci/xpu/detect_xpu_test_changes.py)" >> "$GITHUB_OUTPUT"
 
+      # PRs touching shared code with an XPU branch run XPU CI without run-ci-xpu-extra.
+      # The script reads only the base checkout, never PR code.
+      - name: Detect XPU-sensitive changes
+        id: xpu-sensitive
+        if: steps.filter.outputs.xpu_candidates == 'true' && github.event_name == 'pull_request_target'
+        env:
+          CHANGED_FILES: ${{ steps.filter.outputs.xpu_candidates_files }}
+        run: echo "sensitive=$(python3 scripts/ci/xpu/detect_xpu_sensitive_changes.py)" >> "$GITHUB_OUTPUT"
+
   # ==================== PR Gate ==================== #
   pr-gate:
     needs: check-changes
     if: needs.check-changes.outputs.changes_exist == 'true'
     uses: ./.github/workflows/pr-gate.yml
     with:
-      require-label: run-ci-xpu-extra
+      # Not `cond && '' || x`: an empty string is falsy, so that form always yields x.
+      require-label: ${{ needs.check-changes.outputs.xpu_sensitive != 'true' && 'run-ci-xpu-extra' || '' }}
       approval-mode: commit
     secrets: inherit
 
