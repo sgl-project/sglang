@@ -18,7 +18,17 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import (
+    BitExactFusionGate,
+    tensors_equal,
+)
 from sglang.multimodal_gen.configs.models.dits.praxis import PraxisArchConfig
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+_GATED_ATTN_QK_GATE = BitExactFusionGate("Praxis GatedAttention RoPE+Fp32RMSNorm")
+_ACTION_EXPERT_QK_GATE = BitExactFusionGate("Praxis ActionExpert RoPE+RMSNorm")
 
 # One compiled callable for the process; each new sequence length compiles once more.
 _compiled_flex_attention = torch.compile(flex_attention)
@@ -174,17 +184,51 @@ class GatedAttention(nn.Module):
         self.k_norm = Fp32RMSNorm(head_dim)
         self.out_proj = nn.Linear(self.num_heads * head_dim, dim)
 
+    def _eager_qk(self, q: Tensor, k: Tensor, rope: Tensor) -> tuple[Tensor, Tensor]:
+        b, s, _ = q.shape
+        qh = q.reshape(b, s, -1, self.head_dim).permute(0, 2, 1, 3)
+        kh = k.reshape(b, s, -1, self.head_dim).permute(0, 2, 1, 3)
+        return (
+            self.q_norm(apply_rope(qh, rope)),
+            self.k_norm(apply_rope(kh, rope)),
+        )
+
+    def _prepare_qk(self, q: Tensor, k: Tensor, rope: Tensor) -> tuple[Tensor, Tensor]:
+        if (
+            self.head_dim == 128
+            and self.q_norm.eps == self.k_norm.eps
+            and _GATED_ATTN_QK_GATE.can_attempt_once()
+        ):
+            from sglang.kernels.ops.diffusion import (
+                can_use_praxis_qk_rope_rmsnorm,
+                praxis_qk_rope_rmsnorm,
+            )
+
+            if can_use_praxis_qk_rope_rmsnorm(
+                q, k, rope, self.q_norm.weight, self.k_norm.weight
+            ):
+                return _GATED_ATTN_QK_GATE.run(
+                    lambda: praxis_qk_rope_rmsnorm(
+                        q,
+                        k,
+                        rope,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        eps=self.q_norm.eps,
+                    ),
+                    lambda: self._eager_qk(q, k, rope),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+        return self._eager_qk(q, k, rope)
+
     def forward(self, x: Tensor, *, rope: Tensor, mask: Tensor | BlockMask) -> Tensor:
         b, s, _ = x.shape
         q, k, v = self.in_proj(x)
         gate = self.gate_proj(x).sigmoid().permute(0, 2, 1).reshape(b, -1, s, 1)
-
-        def heads(t: Tensor) -> Tensor:
-            return t.reshape(b, s, -1, self.head_dim).permute(0, 2, 1, 3)
-
-        q = self.q_norm(apply_rope(heads(q), rope))
-        k = self.k_norm(apply_rope(heads(k), rope))
-        out = self._attend(q, k, heads(v), mask)
+        q, k = self._prepare_qk(q, k, rope)
+        v = v.reshape(b, s, -1, self.head_dim).permute(0, 2, 1, 3)
+        out = self._attend(q, k, v, mask)
         return self.out_proj((out * gate).permute(0, 2, 1, 3).reshape(b, s, -1))
 
     def _attend(
@@ -631,6 +675,26 @@ class ActionExpertBlock(nn.Module):
         self.mlp_in = nn.Linear(dim, 2 * 4 * dim)
         self.mlp_out = nn.Linear(4 * dim, dim)
 
+    def _eager_qk_tensor(self, t: Tensor, table: Tensor) -> Tensor:
+        b, s, _ = t.shape
+        th = t.view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        return rms_norm(apply_rope(th, table))
+
+    def _prepare_qk_tensor(self, t: Tensor, table: Tensor) -> Tensor:
+        if self.head_dim == 64 and _ACTION_EXPERT_QK_GATE.can_attempt_once():
+            from sglang.kernels.ops.diffusion import (
+                can_use_praxis_rope_rmsnorm,
+                praxis_rope_rmsnorm,
+            )
+
+            if can_use_praxis_rope_rmsnorm(t, table):
+                return _ACTION_EXPERT_QK_GATE.run(
+                    lambda: praxis_rope_rmsnorm(t, table),
+                    lambda: self._eager_qk_tensor(t, table),
+                    logger=logger,
+                )
+        return self._eager_qk_tensor(t, table)
+
     def forward(
         self,
         x: Tensor,
@@ -644,15 +708,10 @@ class ActionExpertBlock(nn.Module):
         b, q_len, _ = x.shape
         h = self.adaln_attn(x, cond)
         k, v = self.to_kv(kv_source if self.is_cross else h).chunk(2, dim=-1)
-
-        def split(t: Tensor) -> Tensor:
-            return t.view(b, t.shape[1], self.num_heads, self.head_dim).transpose(1, 2)
-
-        q = rms_norm(apply_rope(split(self.to_q(h)), q_table))
-        k = rms_norm(apply_rope(split(k), k_table))
-        attn = F.scaled_dot_product_attention(
-            q, k, split(v), attn_mask=mask[None, None]
-        )
+        q = self._prepare_qk_tensor(self.to_q(h), q_table)
+        k = self._prepare_qk_tensor(k, k_table)
+        v = v.view(b, v.shape[1], self.num_heads, self.head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[None, None])
         x = x + self.to_out(attn.transpose(1, 2).reshape(b, q_len, -1))
         return x + self.mlp_out(geglu(self.mlp_in(self.adaln_mlp(x, cond))))
 
