@@ -24,7 +24,12 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
     DispatchOutputFormat,
 )
-from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
+from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
+    StandardTopKOutputLocalMapped,
+    TopKOutput,
+    TopKOutputChecker,
+)
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
@@ -147,6 +152,7 @@ class StandardDispatcher(BaseDispatcher):
         )
         self.moe_ep_rank = get_parallel().moe_ep_rank
         self.local_expert_mapping = None
+        self._default_local_expert_mapping: Optional[torch.Tensor] = None
         self.expert_mask_gpu = None
 
     @property
@@ -162,7 +168,7 @@ class StandardDispatcher(BaseDispatcher):
 
     def prebuild(self) -> None:
         if self.prebuild_pending:
-            self.local_expert_mapping = self._build_local_expert_mapping()
+            self._ensure_local_expert_mapping()
 
     def _build_local_expert_mapping(self) -> torch.Tensor:
         # Global expert id -> local slot, -1 for experts held elsewhere;
@@ -178,9 +184,22 @@ class StandardDispatcher(BaseDispatcher):
                 routed,
                 routed + self.num_local_shared_experts,
                 dtype=torch.int32,
-                device="cpu",
+                device=device,
             )
         return mapping
+
+    def _ensure_local_expert_mapping(self) -> None:
+        if self.local_expert_mapping is None:
+            self._default_local_expert_mapping = None
+        if (
+            self.moe_ep_size <= 1
+            or self.skip_local_expert_mapping
+            or self.local_expert_mapping is not None
+        ):
+            return
+        mapping = self._build_local_expert_mapping()
+        self._default_local_expert_mapping = mapping
+        self.local_expert_mapping = mapping
 
     def dispatch(
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
@@ -250,13 +269,29 @@ class StandardDispatcher(BaseDispatcher):
         else:
             hidden_states_scale = None
 
-        if (
-            self.moe_ep_size > 1
-            and not self.skip_local_expert_mapping
-            and TopKOutputChecker.format_is_standard(topk_output)
-            and self.local_expert_mapping is None
-        ):
-            self.local_expert_mapping = self._build_local_expert_mapping()
+        if TopKOutputChecker.format_is_standard(topk_output):
+            self._ensure_local_expert_mapping()
+
+        has_custom_mapping = (
+            self.local_expert_mapping is not None
+            and self.local_expert_mapping is not self._default_local_expert_mapping
+        )
+        if isinstance(topk_output, StandardTopKOutputLocalMapped):
+            if has_custom_mapping:
+                raise ValueError(
+                    "StandardDispatcher received StandardTopKOutputLocalMapped with a "
+                    "custom local_expert_mapping; set "
+                    "TopKConfig.use_custom_local_expert_mapping=True so the router "
+                    "preserves global expert IDs."
+                )
+            if not self.skip_local_expert_mapping and not self.use_aiter_moe_runner:
+                if _MASK_DP_PAD_MOE and is_dp_max_padding():
+                    mask_dp_pad_moe_topk_ids(topk_output.topk_ids)
+                return StandardDispatchOutput(
+                    hidden_states=hidden_states,
+                    hidden_states_scale=hidden_states_scale,
+                    topk_output=topk_output,
+                )
 
         if self.local_expert_mapping is not None and not self.skip_local_expert_mapping:
             if self.use_aiter_moe_runner and self.expert_mask_gpu is None:
