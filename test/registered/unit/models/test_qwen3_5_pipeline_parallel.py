@@ -74,6 +74,52 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
             ],
         )
 
+    def test_qwen4_exp_mtp_constructor_sets_what_the_inherited_loader_reads(self):
+        """Qwen4-Exp MTP has its own constructor and inherits the Qwen3.5 MTP
+        loader, which reads the fused count the constructor resolved."""
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.models import qwen4_exp_mtp
+        from sglang.srt.runtime_context import get_context, get_model, get_parallel
+
+        config = SimpleNamespace(
+            hidden_size=8,
+            hc_count=2,
+            vocab_size=16,
+            num_experts=4,
+            rms_norm_eps=1e-6,
+        )
+        for fused in (0, 1):
+            with (
+                self.subTest(num_fused_shared_experts=fused),
+                get_context().override_server_args(model_path="dummy", device="cpu"),
+                get_parallel().override(
+                    pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+                    enable_dp_lm_head=False,
+                ),
+                get_model().override(
+                    shared_experts=SharedExpertsConfig(
+                        num_fused_shared_experts=fused, appended_by_layer=True
+                    )
+                ),
+                patch.object(
+                    qwen4_exp_mtp, "Qwen4ExpModel", lambda *a, **k: torch.nn.Module()
+                ),
+                patch.object(
+                    qwen4_exp_mtp, "ParallelLMHead", lambda *a, **k: torch.nn.Module()
+                ),
+                patch.object(
+                    qwen4_exp_mtp, "LogitsProcessor", lambda *a, **k: torch.nn.Module()
+                ),
+                patch.object(
+                    qwen4_exp_mtp.Qwen4ExpForCausalLMMTP,
+                    "_init_mtp_input_fusion",
+                    lambda self, config: None,
+                ),
+            ):
+                model = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP(config)
+                self.assertEqual(model.num_fused_shared_experts, fused)
+                self.assertEqual(model.load_weights([]), set())
+
     def test_mtp_leaves_standalone_shared_expert_out_of_routed_slots(self):
         self.assertEqual(
             self._load_shared_expert_into_stub(num_fused_shared_experts=0), []
