@@ -295,6 +295,7 @@ class QSAIndexer(MultiPlatformOp):
             logical_positions=logical_positions,
             compress_ratio=self.compress_ratio,
             is_extend=is_extend,
+            ring_size=getattr(metadata.token_to_kv_pool, "qsa_pending_ring_size", None),
         )
 
     def _group_ring_slots(
@@ -305,6 +306,7 @@ class QSAIndexer(MultiPlatformOp):
             group_end_positions=group_end_positions,
             sequence_ids=sequence_ids,
             compress_ratio=self.compress_ratio,
+            ring_size=getattr(metadata.token_to_kv_pool, "qsa_pending_ring_size", None),
         )
 
     def update_key_state_and_compress(
