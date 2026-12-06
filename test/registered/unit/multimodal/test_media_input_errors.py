@@ -1,3 +1,5 @@
+import base64
+import binascii
 import io
 import os
 import tempfile
@@ -221,6 +223,48 @@ class TestImageDecodeErrors(CustomTestCase):
         ):
             processor.decode_media_snapshot(snapshot, Modality.IMAGE)
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+
+
+class TestInlineBase64Media(CustomTestCase):
+    def setUp(self):
+        self.raw = _image_bytes("WEBP", size=(256, 256))
+        self.encoded = pybase64.b64encode(self.raw).decode()
+
+    def test_wrapped_or_unpadded_base64_decodes(self):
+        """Line-wrapped, whitespace-padded or unpadded base64 media must decode
+        to the original bytes instead of failing as invalid base64."""
+        self.assertTrue(self.encoded.endswith("="))
+        lf_wrapped = base64.encodebytes(self.raw).decode()
+        crlf_wrapped = "".join(
+            self.encoded[i : i + 64] + "\r\n" for i in range(0, len(self.encoded), 64)
+        )
+        variants = {
+            "lf": lf_wrapped,
+            "crlf": crlf_wrapped,
+            "spaces": f"  {self.encoded}\t ",
+            "unpadded": self.encoded.rstrip("="),
+        }
+        for name, variant in variants.items():
+            for fn, prefix in (
+                (get_image_bytes, "data:image/webp;base64,"),
+                (get_image_bytes, ""),
+                (get_video_bytes, "data:video/mp4;base64,"),
+            ):
+                with self.subTest(variant=name, fn=fn, prefix=prefix):
+                    self.assertEqual(fn(prefix + variant), self.raw)
+        image, _ = load_image(
+            "data:image/webp;base64," + lf_wrapped, gpu_image_decode=False
+        )
+        self.assertEqual(image.size, (256, 256))
+
+    def test_other_non_base64_characters_stay_invalid(self):
+        """Only ASCII whitespace and missing padding are forgiven; any other
+        non-base64 character must still be rejected as invalid base64."""
+        mid = len(self.encoded) // 2
+        for junk in ("*", "-", "%2B"):
+            payload = self.encoded[:mid] + junk + self.encoded[mid:]
+            with self.subTest(junk=junk), self.assertRaises(binascii.Error):
+                get_image_bytes("data:image/webp;base64," + payload)
 
 
 if __name__ == "__main__":
