@@ -45,8 +45,10 @@ The following warm HTTP timings include generation, MP4 encoding and retrieval f
 
 | Variant | Hardware | Output | Warm median | Timed requests |
 | --- | --- | --- | ---: | ---: |
-| Editing Mini | 1 × B300 | 832×1248, 24 frames | 7.30 s | 6 |
-| Editing Pro | 4 × B300, NVLink | 832×1248, 48 frames | 10.92 s | 6 |
+| Editing Mini | 1 × B300 | 832×1248, 24 frames | 4.89 s | 6 |
+| Editing Pro | 4 × B300, NVLink | 832×1248, 48 frames | 9.92 s | 6 |
+
+On B300, the W8A8 kernel keeps weights and activations in INT8 storage and uses an exact group dot on BF16 Tensor Cores. In paired runs this reduced Editing Mini latency from 7.10 s to 4.89 s and Editing Pro latency from 10.52 s to 9.92 s. Every response matched the first native MP4 for its workload. The first request on the two candidate Mini servers took 20.41 s and 9.13 s.
 
 The resident INT8 Editing Mini backbone reuses the current source frame’s attention keys and values during its denoising steps. On the single-B300 workload above, reuse reduced warm latency from 7.90 s to 7.30 s and increased reported peak memory from 24,472 MB to 24,698 MB. Offloaded backbones recompute the source features.
 
