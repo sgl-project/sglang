@@ -177,6 +177,34 @@ class TestResizeRGB(CustomTestCase):
                         expected = torchvision_reference(array, *target, filter=filter)
                         self.assertTrue(torch.equal(output.cpu(), expected))
 
+    def test_torchvision_reference_keeps_22_bit_weights_on_extreme_downscales(self):
+        """Past ~256x downscaling torch's uint8 weights reach 22 bits; a 21-bit cap differs."""
+        rng = np.random.default_rng(57)
+        for source, target in (
+            ((7168, 4), (28, 4)),
+            ((4, 9000), (4, 35)),
+            ((9000, 3), (35, 3)),
+        ):
+            edge = np.zeros((*source, 3), dtype=np.uint8)
+            if source[0] > source[1]:
+                edge[source[0] // 2 :] = 255
+            else:
+                edge[:, source[1] // 2 :] = 255
+            random = rng.integers(0, 256, (*source, 3), dtype=np.uint8)
+            for filter in ("bicubic", "bilinear"):
+                for pattern, array in (("edge", edge), ("random", random)):
+                    with self.subTest(
+                        filter=filter, source=source, target=target, pattern=pattern
+                    ):
+                        output = resize_rgb(
+                            torch.from_numpy(array).cuda(),
+                            *target,
+                            filter=filter,
+                            reference="torchvision",
+                        )
+                        expected = torchvision_reference(array, *target, filter=filter)
+                        self.assertTrue(torch.equal(output.cpu(), expected))
+
     def test_optional_fusions_match_resize_then_crop_and_normalize(self):
         """Crop uses full-resize coordinates; normalization is channel-specific."""
         rng = np.random.default_rng(139)

@@ -18,6 +18,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     collect_model_override_declarations,
@@ -1628,6 +1629,97 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestBeamMoeRunnerDefaults(CustomTestCase):
+    @staticmethod
+    def _overrides(
+        *,
+        moe_runner_backend="auto",
+        moe_a2a_backend="none",
+        kv_cache_dtype="auto",
+        enable_deterministic_inference=False,
+        rl_on_policy_target=None,
+        **platform,
+    ):
+        args = SimpleNamespace(
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            kv_cache_dtype=kv_cache_dtype,
+            enable_deterministic_inference=enable_deterministic_inference,
+            rl_on_policy_target=rl_on_policy_target,
+            quantization=None,
+            moe_runner_backend=moe_runner_backend,
+            moe_a2a_backend=moe_a2a_backend,
+        )
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        )
+        facts = {"is_sm90": False, "is_sm100": False, "is_sm120": False}
+        facts.update(platform)
+        with override_platform(**facts):
+            return beam_module._beam_overrides(args, hf_config)
+
+    def test_nvfp4_runner_follows_the_architecture(self):
+        from sglang.srt.models.beam import get_beam_supported_moe_runners
+
+        for platform, runner in (
+            ({"is_sm100": True}, "flashinfer_trtllm"),
+            ({"is_sm120": True}, "flashinfer_cutlass"),
+        ):
+            with self.subTest(platform=platform):
+                overrides = self._overrides(**platform)
+                self.assertEqual(overrides["moe_runner_backend"], runner)
+                self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+                with override_platform(is_sm120=platform.get("is_sm120", False)):
+                    self.assertIn(runner, get_beam_supported_moe_runners("nvfp4"))
+
+    def test_nvfp4_runner_is_left_alone_elsewhere_or_when_explicit(self):
+        self.assertNotIn("moe_runner_backend", self._overrides(is_sm90=True))
+        self.assertNotIn(
+            "moe_runner_backend",
+            self._overrides(is_sm120=True, moe_runner_backend="triton"),
+        )
+        self.assertNotIn(
+            "moe_runner_backend",
+            self._overrides(is_sm100=True, moe_a2a_backend="flashinfer_megamoe"),
+        )
+
+    def test_sm120_fp8_kv_cache_prefills_on_flashinfer(self):
+        overrides = self._overrides(is_sm120=True, kv_cache_dtype="fp8_e4m3")
+        self.assertNotIn("attention_backend", overrides)
+        self.assertEqual(overrides["prefill_attention_backend"], "flashinfer")
+        self.assertEqual(overrides["decode_attention_backend"], "trtllm_mha")
+        # Only SM120's FMHA-v2 prefill rejects an FP8 KV cache.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="fp8_e4m3")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+
+    def test_deterministic_inference_leaves_attention_to_its_resolver(self):
+        # --rl-on-policy-target enables deterministic inference after model
+        # overrides run, so Beam must treat it the same way.
+        for platform in ({"is_sm90": True}, {"is_sm100": True}, {"is_sm120": True}):
+            for flag in (
+                {"enable_deterministic_inference": True},
+                {"rl_on_policy_target": "fsdp"},
+            ):
+                with self.subTest(platform=platform, flag=flag):
+                    overrides = self._overrides(
+                        kv_cache_dtype="fp8_e4m3", **flag, **platform
+                    )
+                    for field in (
+                        "attention_backend",
+                        "prefill_attention_backend",
+                        "decode_attention_backend",
+                    ):
+                        self.assertNotIn(field, overrides)
+
+    def test_sm120_nvfp4_kv_cache_points_to_fp8(self):
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype fp8_e4m3"):
+            self._overrides(is_sm120=True, kv_cache_dtype="nvfp4")
+        # SM100 reads an NVFP4 KV cache natively in trtllm_mha.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="nvfp4")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
 if __name__ == "__main__":

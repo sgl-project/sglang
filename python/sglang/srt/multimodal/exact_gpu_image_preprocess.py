@@ -22,6 +22,9 @@ from typing import Callable, Optional
 import msgspec
 import torch
 from torchvision.transforms.v2.functional import InterpolationMode
+from torchvision.transforms.v2.functional._geometry import (
+    _do_native_uint8_resize_on_cpu,
+)
 from transformers.image_processing_utils import BatchFeature
 from transformers.image_utils import PILImageResampling, pil_torch_interpolation_mapping
 from transformers.models.glm4v import image_processing_glm4v as glm4v
@@ -38,6 +41,9 @@ _FILTERS = {
     InterpolationMode.BILINEAR: "bilinear",
 }
 _MAX_INDEX = 2**31 - 1
+# On x86 without AVX2, or with ATEN_CPU_CAPABILITY=default, torchvision resizes
+# uint8 bilinear through float32 on the CPU, which the kernel does not reproduce.
+_NATIVE_UINT8_BILINEAR = _do_native_uint8_resize_on_cpu(InterpolationMode.BILINEAR)
 
 
 class _Canvas(msgspec.Struct, frozen=True):
@@ -63,8 +69,11 @@ def _filter_for(resample) -> Optional[str]:
 def _cpu_fallback_reason(
     images: list[torch.Tensor], kwargs: dict, *, reads_size: bool
 ) -> Optional[str]:
-    if _filter_for(kwargs.get("resample")) is None:
+    filter = _filter_for(kwargs.get("resample"))
+    if filter is None:
         return f"resample={kwargs.get('resample')!r} has no exact GPU kernel"
+    if filter == "bilinear" and not _NATIVE_UINT8_BILINEAR:
+        return "torchvision resizes uint8 bilinear in float32 on this CPU"
     if not kwargs.get("do_resize"):
         return "do_resize=False"
     size = kwargs.get("size")

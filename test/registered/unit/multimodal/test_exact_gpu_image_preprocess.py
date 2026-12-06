@@ -1,6 +1,9 @@
 """Exact CUDA image preprocessing must reproduce each HF processor's CPU output."""
 
 import copy
+import os
+import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
 
@@ -103,6 +106,31 @@ def _images() -> dict:
     }
 
 
+_FLOAT_BILINEAR_CHECK = """
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from PIL import Image
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
+
+assert torch.backends.cpu.get_cpu_capability() == "DEFAULT"
+image = Image.fromarray(
+    np.random.default_rng(5).integers(0, 256, (333, 457, 3), dtype=np.uint8)
+)
+processor = SimpleNamespace(image_processor=Qwen2VLImageProcessor())
+exact = with_exact_gpu_image_preprocess(processor).image_processor
+options = dict(return_tensors="pt", resample=Image.Resampling.BILINEAR)
+expected = Qwen2VLImageProcessor()([image], device="cpu", **options)
+actual = exact([image], device="cuda", **options)
+assert torch.equal(expected["pixel_values"], actual["pixel_values"].cpu())
+"""
+
+
 class TestExactGpuImagePreprocess(CustomTestCase):
     def _assert_same_features(self, expected, actual):
         self.assertTrue(
@@ -148,6 +176,17 @@ class TestExactGpuImagePreprocess(CustomTestCase):
                     self._assert_same_features(
                         reference([image], device="cpu", **options), actual
                     )
+
+    def test_bilinear_matches_a_cpu_that_resizes_it_in_float(self):
+        """With ATEN_CPU_CAPABILITY=default, torchvision's CPU bilinear runs in float32."""
+        result = subprocess.run(
+            [sys.executable, "-c", _FLOAT_BILINEAR_CHECK],
+            env={**os.environ, "ATEN_CPU_CAPABILITY": "default"},
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-3000:])
 
     def test_only_a_private_copy_of_the_hf_class_is_replaced(self):
         for name, (hf_class, config) in _CONFIGS.items():
