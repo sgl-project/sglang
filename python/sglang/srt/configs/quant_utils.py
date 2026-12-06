@@ -86,7 +86,11 @@ def has_fp8_weights_in_checkpoint(model_path: str) -> bool:
             with _open("model.safetensors.index.json") as f:
                 weight_map = json.loads(f.read()).get("weight_map", {})
             expert_files = sorted(
-                {v for k, v in weight_map.items() if "experts" in k and "weight" in k}
+                {
+                    v
+                    for k, v in weight_map.items()
+                    if "experts" in k and k.endswith(".weight")
+                }
             )
             shard_file = (
                 expert_files[0]
@@ -107,7 +111,8 @@ def has_fp8_weights_in_checkpoint(model_path: str) -> bool:
         for key, meta in header.items():
             if key == "__metadata__":
                 continue
-            if "experts" in key and "weight" in key:
+            # FP32 weight_scale_inv tensors can precede their FP8 weights.
+            if "experts" in key and key.endswith(".weight"):
                 return meta.get("dtype") == "F8_E4M3"
         return False
     except Exception:
