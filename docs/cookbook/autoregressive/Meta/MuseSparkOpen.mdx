@@ -450,76 +450,823 @@ python3 -m dynamo.sglang \
 
 ### MI355X deployment measured with SemiAnalysis InferenceX
 
-DFlash V2 on MI355X, measured in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) at concurrency 1–40: TP8·EP8 with the AMD monokernels at low concurrency, TP4·EP4 with HiCache at high concurrency.
+DFlash2 on MI355X with the MXFP4 checkpoint, measured with SemiAnalysis InferenceX's AgentX client at concurrency 1–58: TP8·EP8 with the AMD monokernel at low concurrency, TP8·EP8 at medium concurrency, TP4·EP4 with HiCache at high concurrency. Each concurrency has its own command below, the one measured at that concurrency; the numbers are InferenceX's 3600 s AgentX window with host memory capped at the InferenceX CI job allocation (3,229 GB for an 8-GPU server, 1,614 GB for a 4-GPU server), one run per concurrency.
 
-- **Container image.** `lmsysorg/sglang-rocm:muse-spark-open-mi355-1106`.
-- **Monokernels.** At low concurrency, add the monokernel flags below.
-- **HiCache.** At high concurrency, add the TP4 HiCache flags below instead. `--hicache-size` is the host tier in GB per rank, so 310 GB needs about 1.24 TB of host memory across the four ranks.
-- **SWA slot reuse.** The HiCache flags set `SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1`, which frees SWA KV slots that have left the sliding window, so the SWA pool no longer saturates above concurrency 40 and throughput keeps scaling to concurrency 58. They also set `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`, which avoids `HSA_STATUS_ERROR_OUT_OF_RESOURCES` on the TP4 ranks. The InferenceX points through concurrency 40 ran without these two variables; [InferenceX #5193](https://github.com/SemiAnalysisAI/InferenceX/pull/5193) adds the concurrency 58 point with them.
+- **Measured build.** Image `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261129@sha256:e905450bfd3d4021c1fb7174f5de10c0be99392ab4c21ac9b3f2078a2d9c2cf3` (the SGLang main nightly of 2026-11-29: SGLang `b39770b1a55f`, sgl-amd-mono `48b650ef3c79`), with the SGLang and sgl-amd-mono changes listed under *Switches* applied on top. Use a nightly that contains those changes.
+- **Checkpoints.** `amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4` at revision `c7bc74fd64371315a091bc15f9723882eead0dc1`, with the DFlash2 draft `RadixArk/Muse-Spark-Open-DFlash2` served as shipped (BF16), 8 draft tokens, FP8 KV cache.
+- **Acceptance.** The throughput and latency columns were measured with InferenceX's synthetic acceptance length of 4.05 (InferenceX golden AL via `SGLANG_SIMULATE_ACC_LEN=4.05`, `SGLANG_SIMULATE_ACC_METHOD=match-expected`, `SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token`), which is not part of these commands. The GSM8K and acceptance-length columns come from a second server per concurrency with the same command and natural acceptance: GSM8K is lm-eval strict-match on all 1,319 questions at the row's concurrency, and the acceptance length is InferenceX's acceptance check (SPEED-Bench coding prompts, concurrency 64).
+- **Metrics.** As InferenceX defines them: *P90 tok/s/user* is InferenceX's P90 interactivity, 1 / the P90 inter-token latency of the streamed output; *tok/s/GPU* is InferenceX's throughput per GPU, (input + output tokens) / benchmark window / GPUs, where input counts every prompt token including prefix-cache hits, so on these long agentic prompts it is far above the output tokens per GPU; *P90 TTFT* is the 90th-percentile time to first token.
+- **HiCache.** `--hicache-size` is the host tier in GB per rank: 310 GB × 4 ranks is 1,240 GB of host memory per TP4 server; the measured unreclaimable host memory (anon + shared memory) of a TP4 HiCache server peaked at 1,379 GB.
+- **SWA slot reuse.** `SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS` frees SWA KV slots that have left the sliding window, so the SWA pool no longer saturates above concurrency 40 (on by default in SGLang main). The concurrency 58 command sets it, together with `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`, which avoids `HSA_STATUS_ERROR_OUT_OF_RESOURCES` on the TP4 ranks; these are the settings of the concurrency 58 point in [InferenceX #5193](https://github.com/SemiAnalysisAI/InferenceX/pull/5193). The concurrency 16–28 commands turn it off: in a 45-prompt long-context check on MI355X (an earlier nightly, facts placed in an earlier 16k-token chunk), 11 answers were wrong with it on and none with it off.
+- **Left out.** InferenceX's synthetic-acceptance settings (`SGLANG_SIMULATE_ACC_*`) and harness-only variables (`HF_HUB_OFFLINE`, `PYTHONNOUSERSITE`, `HSA_DISABLE_COREDUMP_ON_EXCEPTION`) are not part of a production launch.
+- **Map and table files.** The commands read them from the installed SGLang package, so they work for a pip install or any checkout:
 
+```bash
+MAPS=$(python3 -c "import os, sglang; print(os.path.join(os.path.dirname(sglang.__file__), 'srt/rocm_muse_spark/maps'))")
+```
+
+  `muse_ep8_verify_map.json` is the expert placement for TP8·EP8 (concurrency 20 and 24), `muse_ep4_verify_map.json` for TP4·EP4 (concurrency 28, 36–48), and `muse_tp4_verify_fp8_table.json` is the FP8 GEMM table for TP4 (concurrency 28 and 40). A missing or malformed file stops the server at startup. A map is a per-layer permutation of the 256 experts, so an EP8 map also loads at EP4, but its placement was balanced for eight ranks: use the map for your EP size.
+
+#### Switches
+
+The commands use these variables beyond the image defaults. Each command is the one measured at its concurrency, so neighbouring commands differ where the measured launches differ.
+
+| Variable | What it does | Default | Values | Set at concurrency | Added by |
+|---|---|---|---|---|---|
+| `MUSE_MOE_BACKEND=flydsl` | FlyDSL kernels for the MoE experts | `auto` | `auto`, `flydsl`, `tlx` | all | in main |
+| `SGLANG_USE_AITER`, `SGLANG_USE_AITER_UNIFIED_ATTN` | AITER kernels and its unified attention | 0 | 0, 1 | all | in main |
+| `SGLANG_TIMEOUT_KEEP_ALIVE=900`, `SGLANG_WARMUP_TIMEOUT=1800` | HTTP keep-alive and warmup timeouts (s), long enough for the first long-context request | 5, none | seconds | all | in main |
+| `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY` | DFlash decode's small device copies in one kernel | 0 | 0, 1 | 1, 6, 7, 10, 16–28, 36–48 | in main |
+| `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS` | skips the replay-time copies of verify inputs already staged (bit-identical) | 0 | 0, 1 | 1, 6, 7, 10, 16–28, 36–48 | in main |
+| `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION` | keeps `--mem-fraction-static` as given; without it AITER scales it by 0.85 for contexts above 8k | 0 | 0, 1 | 16–58 | in main |
+| `SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` | the Python radix-tree core, as measured at these points | `rust` | `rust`, `python` | 16–28, 40 | in main |
+| `SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS` | see *SWA slot reuse* | 1 | 0, 1 | 16–28 (0), 58 (1) | in main |
+| `SGLANG_ROCM_MUSE_KV_HEAD_MAJOR` | head-major KV cache for the full and SWA pools; faster monokernel steps (1–2 sequences), other verify steps fall back to the unified attention | 0 | 0, 1 | 1, 6, 7, 10 | [#52086](https://github.com/sgl-project/sglang/pull/52086) |
+| `SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS` | warps of the fused norm + residual kernel for steps up to 512 tokens | 0 (tuned config) | 0 or a warp count | 16–28, 36–48 (16) | [#52816](https://github.com/sgl-project/sglang/pull/52816) |
+| `SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR` | SWA verify attention: interior chunks without masking, two waves per EU | 0 | 0, 1 | 16–28, 36–48 | [#52816](https://github.com/sgl-project/sglang/pull/52816) |
+| `SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS`, `SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS` | rows of the QKV + gate projection run on the weight-streaming GEMM (min at least 1, max at most 32; max 0 = off) | 1, 0 | 1–32 | 16–28, 36–48 (17, 32) | [#52816](https://github.com/sgl-project/sglang/pull/52816) |
+| `SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE` | preshuffled FP8 GEMM for the prefill-width Ulysses QKV / O projections | 0 | 0, 1 | 16–28, 36–48 | [#52812](https://github.com/sgl-project/sglang/pull/52812) |
+| `SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE` | preshuffled FP8 GEMM for verify-width QKV and the MoE unpooler; ignored with a warning without `SGLANG_ROCM_MUSE_DENSE_FP8` (on by default) | 0 | 0, 1 | 16–28, 40 | SGLang change, not in main as of 2026-12-01 |
+| `SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE_TABLE` | extra launches for that GEMM, `{"NxK": {"rows": [8 ints]}}` | none | a JSON file | 28, 40 (`$MAPS/muse_tp4_verify_fp8_table.json`) | SGLang change, not in main as of 2026-12-01 |
+| `SGLANG_ROCM_MUSE_EXPERT_MAP` | static placement of the experts across EP ranks from a map file | none (checkpoint order) | a JSON file | 20, 24 (EP8 map), 28, 36–48 (EP4 map) | SGLang change, not in main as of 2026-12-01 |
+| `SGLANG_ROCM_MUSE_VERIFY_BALANCED_MIN_SEQS` | smallest batch on the balanced split-KV verify plan | 0 (built-in threshold) | 0 or 1 to the request limit; other values are rejected | 16 (4) | SGLang change, not in main as of 2026-12-01 |
+| `PYTORCH_HIP_ALLOC_CONF`, `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True`, as in InferenceX's concurrency 58 point | unset | allocator options | 58 | PyTorch |
+| `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0` | see *SWA slot reuse* | ROCm default | 0, 1 | 58 | ROCm |
+
+The SGLang changes not yet in main also include stream-ordered buffers in the pipelined Ulysses all-to-alls, the sharded greedy verify argmax folded into the accept launch, MoE tiles for EP4 verify batches, tuned BF16 GEMM rows for TP4 verify, and an sgl-amd-mono pin that brings the BF16 experts for layers 0 and 61 and faster DFlash2 draft TP sums; they add no switch, and the commands need them for the measured speed. Commands differ between neighbouring concurrencies only where the measured launches differ: concurrency 4 and 32 are the launches measured there without the variables their neighbours add, concurrency 36, 38 and 48 do not set the verify FP8 GEMM, and only concurrency 16 sets the balanced split-KV threshold.
+
+| Concurrency | Layout | P90 tok/s/user | tok/s/GPU | P90 TTFT (s) | GSM8K | Acceptance length |
+|---|---|---|---|---|---|---|
+| 1 | TP8·EP8, monokernel | 661.8 | 3,775 | 1.11 | 0.978 | 4.12 |
+| 4 | TP8·EP8, monokernel | 683.0 | 4,647 | 3.06 | 0.976 | 4.14 |
+| 6 | TP8·EP8, monokernel | 698.4 | 6,009 | 4.63 | 0.977 | 4.11 |
+| 7 | TP8·EP8, monokernel | 538.7 | 6,848 | 1.47 | 0.976 | 4.07 |
+| 10 | TP8·EP8, monokernel | 525.0 | 9,557 | 2.59 | 0.976 | 4.13 |
+| 16 | TP8·EP8 | 278.9 | 13,951 | 1.73 | 0.979 | 4.07 |
+| 20 | TP8·EP8 | 246.1 | 17,902 | 1.94 | 0.974 | 4.12 |
+| 24 | TP8·EP8 | 240.6 | 21,862 | 2.59 | 0.976 | 4.14 |
+| 28 | TP4·EP4 + HiCache 310 GB/rank | 146.4 | 40,347 | 3.54 | 0.976 | 4.10 |
+| 32 | TP4·EP4 + HiCache 310 GB/rank | 125.2 | 41,494 | 3.65 | 0.976 | 4.13 |
+| 36 | TP4·EP4 + HiCache 310 GB/rank | 101.9 | 47,925 | 2.53 | 0.976 | 4.12 |
+| 38 | TP4·EP4 + HiCache 310 GB/rank | 112.7 | 46,397 | 3.47 | 0.977 | 4.15 |
+| 40 | TP4·EP4 + HiCache 310 GB/rank | 106.9 | 49,643 | 3.65 | 0.979 | 4.13 |
+| 48 | TP4·EP4 + HiCache 310 GB/rank | 81.3 | 50,014 | 3.51 | 0.975 | 4.10 |
+| 58 | TP4·EP4 + HiCache 310 GB/rank | 58.6 | 61,196 | 3.91 | 0.976 | 4.11 |
+
+<AccordionGroup>
+  <Accordion title="TP8·EP8, monokernel · 8 GPUs · concurrency 1 · 661.8 tok/s/user P90 · 3,775 tok/s/GPU">
 ```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_KV_HEAD_MAJOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
 SGLANG_USE_AITER=1 \
 SGLANG_USE_AITER_UNIFIED_ATTN=1 \
-MUSE_MOE_BACKEND=flydsl \
+SGLANG_WARMUP_TIMEOUT=1800 \
 python -m sglang.launch_server \
   --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
-  --tp-size 8 \
-  --ep-size 8 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
   --attention-backend aiter \
-  --page-size 16 \
+  --cuda-graph-max-bs-decode 1 \
+  --enable-amd-monokernel \
+  --enable-metrics \
   --kv-cache-dtype fp8_e4m3 \
+  --max-running-requests 1 \
   --mem-fraction-static 0.85 \
-  --max-running-requests 128 \
-  --swa-full-tokens-ratio 0.2 \
+  --page-size 16 \
   --prefill-decode-interval 20 \
-  --scheduler-recv-interval 20 \
-  --tokenizer-worker-num 4 \
-  --speculative-algorithm DFLASH \
-  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
-  --speculative-draft-attention-backend triton \
-  --speculative-num-draft-tokens 8 \
-  --speculative-draft-window-size 2048 \
+  --random-seed 42 \
   --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 50 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
   --tool-call-parser muse \
   --watchdog-timeout 1800 \
   --host 0.0.0.0 \
   --port 30000
 ```
-
-```bash Monokernels (low concurrency)
+  </Accordion>
+  <Accordion title="TP8·EP8, monokernel · 8 GPUs · concurrency 4 · 683.0 tok/s/user P90 · 4,647 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --cuda-graph-max-bs-decode 1 \
   --enable-amd-monokernel \
-  --max-running-requests 2 \
-  --cuda-graph-max-bs-decode 2 \
-  --prefill-decode-interval 64 \
-  --swa-full-tokens-ratio 0.3 \
-  --schedule-policy shortest-prefill-first \
-  --stream-interval 40
-```
-
-```bash HiCache (high concurrency)
-PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
-SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1 \
-HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 \
-  --tp-size 4 \
-  --ep-size 4 \
-  --page-size 128 \
-  --mem-fraction-static 0.86 \
-  --chunked-prefill-size 16384 \
-  --max-prefill-tokens 16384 \
-  --prefill-decode-interval 24 \
-  --max-running-requests 80 \
-  --cuda-graph-max-bs-decode 80 \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-running-requests 1 \
+  --mem-fraction-static 0.85 \
+  --page-size 16 \
+  --prefill-decode-interval 20 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 50 \
   --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP8·EP8, monokernel · 8 GPUs · concurrency 6 · 698.4 tok/s/user P90 · 6,009 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_KV_HEAD_MAJOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --cuda-graph-max-bs-decode 1 \
+  --enable-amd-monokernel \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-running-requests 1 \
+  --mem-fraction-static 0.85 \
+  --page-size 16 \
+  --prefill-decode-interval 20 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 50 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP8·EP8, monokernel · 8 GPUs · concurrency 7 · 538.7 tok/s/user P90 · 6,848 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_KV_HEAD_MAJOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --cuda-graph-max-bs-decode 2 \
+  --enable-amd-monokernel \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-running-requests 2 \
+  --mem-fraction-static 0.85 \
+  --page-size 16 \
+  --prefill-decode-interval 64 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
   --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 40 \
+  --swa-full-tokens-ratio 0.3 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP8·EP8, monokernel · 8 GPUs · concurrency 10 · 525.0 tok/s/user P90 · 9,557 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_KV_HEAD_MAJOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --cuda-graph-max-bs-decode 2 \
+  --enable-amd-monokernel \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-running-requests 2 \
+  --mem-fraction-static 0.85 \
+  --page-size 16 \
+  --prefill-decode-interval 64 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 40 \
+  --swa-full-tokens-ratio 0.3 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP8·EP8 · 8 GPUs · concurrency 16 · 278.9 tok/s/user P90 · 13,951 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=0 \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_BALANCED_MIN_SEQS=4 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --chunked-prefill-size 32512 \
+  --cuda-graph-max-bs-decode 8 \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 32512 \
+  --max-running-requests 8 \
+  --mem-fraction-static 0.88 \
+  --min-free-slots-delay 4 \
+  --page-size 16 \
+  --prefill-decode-interval 64 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy fcfs \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
   --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP8·EP8 · 8 GPUs · concurrency 20 · 246.1 tok/s/user P90 · 17,902 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=0 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep8_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --chunked-prefill-size 32512 \
+  --cuda-graph-max-bs-decode 10 \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 32512 \
+  --max-running-requests 10 \
+  --mem-fraction-static 0.88 \
+  --min-free-slots-delay 4 \
+  --page-size 16 \
+  --prefill-decode-interval 96 \
+  --prefill-decode-interval-min-bs 4 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy fcfs \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP8·EP8 · 8 GPUs · concurrency 24 · 240.6 tok/s/user P90 · 21,862 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=0 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep8_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --attention-backend aiter \
+  --chunked-prefill-size 32512 \
+  --cuda-graph-max-bs-decode 10 \
+  --enable-metrics \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 32512 \
+  --max-running-requests 10 \
+  --mem-fraction-static 0.88 \
+  --min-free-slots-delay 4 \
+  --page-size 16 \
+  --prefill-decode-interval 64 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy fcfs \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 28 · 146.4 tok/s/user P90 · 40,347 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=0 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep4_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE_TABLE=$MAPS/muse_tp4_verify_fp8_table.json \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 56 \
   --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
   --hicache-size 310 \
   --hicache-write-policy write_through \
-  --hicache-io-backend kernel \
-  --hicache-mem-layout page_first
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 56 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 96 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 1 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.3 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
 ```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 32 · 125.2 tok/s/user P90 · 41,494 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 72 \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --hicache-size 310 \
+  --hicache-write-policy write_through \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 72 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 72 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 36 · 101.9 tok/s/user P90 · 47,925 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep4_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 72 \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --hicache-size 310 \
+  --hicache-write-policy write_through \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 72 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 40 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 38 · 112.7 tok/s/user P90 · 46,397 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep4_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 80 \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --hicache-size 310 \
+  --hicache-write-policy write_through \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 80 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 64 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 40 · 106.9 tok/s/user P90 · 49,643 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep4_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_VERIFY_FP8_PRESHUFFLE_TABLE=$MAPS/muse_tp4_verify_fp8_table.json \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 80 \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --hicache-size 310 \
+  --hicache-write-policy write_through \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 80 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 72 \
+  --prefill-decode-interval-min-bs 10 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 48 · 81.3 tok/s/user P90 · 50,014 tok/s/GPU">
+```bash Command
+MUSE_MOE_BACKEND=flydsl \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1 \
+SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 \
+SGLANG_ROCM_MUSE_EXPERT_MAP=$MAPS/muse_ep4_verify_map.json \
+SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS=16 \
+SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE=1 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS=32 \
+SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS=17 \
+SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 80 \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --hicache-size 310 \
+  --hicache-write-policy write_through \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 80 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 36 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --scheduler-recv-interval 20 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+  <Accordion title="TP4·EP4 + HiCache 310 GB/rank · 4 GPUs · concurrency 58 · 58.6 tok/s/user P90 · 61,196 tok/s/GPU">
+```bash Command
+HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 \
+MUSE_MOE_BACKEND=flydsl \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
+SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
+SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_USE_AITER=1 \
+SGLANG_USE_AITER_UNIFIED_ATTN=1 \
+SGLANG_WARMUP_TIMEOUT=1800 \
+python -m sglang.launch_server \
+  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --attention-backend aiter \
+  --chunked-prefill-size 16384 \
+  --cuda-graph-max-bs-decode 80 \
+  --enable-hierarchical-cache \
+  --enable-metrics \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --hicache-size 310 \
+  --hicache-write-policy write_through \
+  --kv-cache-dtype fp8_e4m3 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 80 \
+  --mem-fraction-static 0.86 \
+  --page-size 128 \
+  --prefill-decode-interval 24 \
+  --random-seed 42 \
+  --reasoning-parser muse \
+  --revision c7bc74fd64371315a091bc15f9723882eead0dc1 \
+  --schedule-policy shortest-prefill-first \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-attention-backend triton \
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-window-size 2048 \
+  --speculative-num-draft-tokens 8 \
+  --stream-interval 20 \
+  --swa-full-tokens-ratio 0.2 \
+  --tokenizer-worker-num 4 \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+  </Accordion>
+</AccordionGroup>
 
 ### TPU v7 deployment measured with SemiAnalysis InferenceX
 
