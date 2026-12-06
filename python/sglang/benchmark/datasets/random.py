@@ -82,6 +82,18 @@ def sample_random_requests(
         for i in range(num_prompts):
             input_lens[i] = max(1, input_lens[i] - num_special_tokens)
 
+    def make_request(input_ids: List[int], completion_len: int) -> DatasetRow:
+        if return_text:
+            prompt = tokenizer.decode(input_ids)
+            # Re-encoding text can add special tokens or change token boundaries.
+            prompt_len = len(tokenizer.encode(prompt))
+        else:
+            prompt = input_ids
+            prompt_len = len(input_ids)
+        return DatasetRow(
+            prompt=prompt, prompt_len=prompt_len, output_len=completion_len
+        )
+
     if random_sample:
         # Sample token ids from ShareGPT and repeat/truncate them to satisfy the input_lens
 
@@ -120,36 +132,19 @@ def sample_random_requests(
             else:
                 ratio = (input_lens[i] + prompt_len - 1) // prompt_len
                 input_ids = (prompt_token_ids * ratio)[: input_lens[i]]
-            input_content = input_ids
-            if return_text:
-                input_content = tokenizer.decode(input_content)
-            input_requests.append(
-                DatasetRow(
-                    prompt=input_content,
-                    prompt_len=input_lens[i],
-                    output_len=output_lens[i],
-                )
-            )
+            input_requests.append(make_request(input_ids, output_lens[i]))
     else:
         # Sample token ids from random integers. This can cause some NaN issues.
         offsets = np.random.randint(0, tokenizer.vocab_size, size=num_prompts)
         input_requests = []
         for i in range(num_prompts):
             # Use int() to convert numpy.int64 to native Python int for JSON serialization
-            input_content = [
+            input_ids = [
                 int((offsets[i] + i + j) % tokenizer.vocab_size)
                 for j in range(input_lens[i])
             ]
-            if return_text:
-                input_content = tokenizer.decode(input_content)
-            input_requests.append(
-                DatasetRow(
-                    prompt=input_content,
-                    prompt_len=input_lens[i],
-                    output_len=output_lens[i],
-                )
-            )
+            input_requests.append(make_request(input_ids, output_lens[i]))
 
-    print(f"#Input tokens: {np.sum(input_lens)}")
-    print(f"#Output tokens: {np.sum(output_lens)}")
+    print(f"#Input tokens: {sum(row.prompt_len for row in input_requests)}")
+    print(f"#Output tokens: {sum(row.output_len for row in input_requests)}")
     return input_requests
