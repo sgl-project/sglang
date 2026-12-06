@@ -1063,8 +1063,12 @@ class HiCacheController:
             # consecutively in key order.
             layout = self.storage_host_pool.page_unified_layout
             unified_chunk_spans = unified_plan.chunk_spans(layout)
+            # Sidecars register after the storage threads start; plan them
+            # now so an unplannable one fails the attach before any state.
             for entry in self._unified_sidecar_entries():
-                self._check_unified_sidecar(entry)
+                self._unified_sidecar_chunks(
+                    entry, model_name=model_name, attn_cp_size=attn_cp_size
+                )
 
         return HiCacheStorageConfig(
             tp_rank=tp_rank,
@@ -1176,6 +1180,9 @@ class HiCacheController:
             # A hybrid sub-pool's layer axis is compact and pool-local; its
             # PoolEntry maps model layers onto it.
             start_layer, end_layer = 0, host_pool.target_layer_num
+            if hybrid_entry.name in _DRAFT_POOLS:
+                # Depths packed into a draft pool are more layers of that draft.
+                end_layer = host_pool.layer_num
         else:
             start_layer, end_layer = host_pool.start_layer, host_pool.end_layer
             if host_pool.target_layer_num != end_layer - start_layer:
@@ -1209,7 +1216,7 @@ class HiCacheController:
             is_final_stage=parallel.pp_rank == parallel.pp_size - 1,
             object_tag=object_tag,
         )
-        draft_layer_num = host_pool.layer_num - host_pool.target_layer_num
+        draft_layer_num = host_pool.layer_num - (end_layer - start_layer)
         if draft_layer_num:
             plan = _append_packed_draft_chunks(
                 plan,
