@@ -61,10 +61,8 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     moe_backends: Optional[MoeBackends] = None
     # The model's shared-expert layout, decided under those MoE choices.
     shared_experts: Optional[SharedExpertsConfig] = None
-    # The quantization method the model is built with (``ModelConfig``'s
-    # resolved method, None for an unquantized model). A model scope binds it
-    # as ``get_model().quantization``; every rank reads it for every role,
-    # including a draft built on one pipeline stage only.
+    # This model's resolved quantization method, bound as
+    # ``get_model().quantization`` in its scope (None when unquantized).
     quantization: Optional[str] = None
 
 
@@ -79,9 +77,7 @@ def resolve_model_execution_configs(
     from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
     if use_mlx():
-        # MLX workers load and quantize the model natively: there is no
-        # PyTorch quant config or kernel choice to resolve, and the method is
-        # the one the launch names for the role.
+        # MLX quantizes natively; record the launch's method for each role.
         return MappingProxyType(
             {
                 role: ModelExecutionConfig(
@@ -246,10 +242,8 @@ def draft_moe_backend_names() -> tuple[str, str]:
 
 
 def target_model_quantization() -> Optional[str]:
-    """The served model's quantization method, for code working on its draft
-    that asks how the target is quantized. Without an installed entry (tools
-    and tests that resolve no table), the launch's ``--quantization``: never
-    the method a model scope has bound, which may be the draft's."""
+    """The target's resolved quantization method, even in a draft scope.
+    Without an installed entry, use the launch's resolved ``--quantization``."""
     from sglang.srt.runtime_context import published_quantization
 
     entry = model_execution_config(ModelRole.TARGET)
