@@ -2388,8 +2388,7 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--minimax-h3-chunk-count",
             type=int,
-            choices=(2, 3, 4),
-            help="Enable experimental MiniMax H3 T2VA with 2, 3 or 4 sequential latent chunks.",
+            help="Number of sequential latent chunks for experimental MiniMax H3 T2VA (2 or more).",
         )
         parser.add_argument(
             "--minimax-h3-adaln-cache-path",

@@ -50,22 +50,28 @@ class ContinuationWindow:
     overlap: int
 
 
-def plan_continuation_windows(
-    total: int, window: int, overlap: int
-) -> list[ContinuationWindow]:
-    if any(
-        type(v) is not int or v < 5 or v % 17 != 5 for v in (total, window, overlap)
-    ):
-        raise ValueError("Latent continuation requires integer 17n+5 AV frame grids")
-    if not 107 <= window <= 345 or overlap >= window:
-        raise ValueError("Continuation window must be 107..345 and exceed overlap")
-    stop = min(total, window)
-    result = [ContinuationWindow(0, stop, 0)]
-    while stop < total:
-        start = stop - overlap
-        stop = min(total, start + window)
-        result.append(ContinuationWindow(start, stop, overlap))
-    return result
+def plan_continuation_windows(total: int, count: int) -> list[ContinuationWindow]:
+    if total < 5 or (total - 5) % 17:
+        raise ValueError("Latent chunking requires a 17n+5 video frame grid")
+    units = (total - 5) // 17
+    if not 2 <= count <= units:
+        raise ValueError(
+            f"Cannot split {total} frames into {count} latent chunks with new AV content"
+        )
+
+    # Keep 22 frames of guide where possible. At the densest split, retain
+    # the five-frame guide and use every aligned unit for new content.
+    overlap = 22 if units > count else 5
+    core_units, wider = divmod((total - overlap) // 17, count)
+    windows = []
+    start = 0
+    for index in range(count):
+        core = 17 * (core_units + (index < wider))
+        windows.append(
+            ContinuationWindow(start, start + core + overlap, overlap if index else 0)
+        )
+        start += core
+    return windows
 
 
 def run_latent_continuation(stage, batch, server_args):
@@ -124,12 +130,9 @@ def run_latent_continuation(stage, batch, server_args):
         raise ValueError(
             "Latent continuation requires the verified four-update AV schedule"
         )
-    window_frames = {2: 192, 3: 141, 4: 107}.get(server_args.minimax_h3_chunk_count)
-    if window_frames is None or plan.shape["frame_count"] != 362:
-        raise ValueError(
-            "Latent chunking requires 2, 3 or 4 chunks on the 362-frame grid"
-        )
-    windows = plan_continuation_windows(362, window_frames, 22)
+    windows = plan_continuation_windows(
+        plan.shape["frame_count"], server_args.minimax_h3_chunk_count
+    )
     if ctx.audio_t != _audio_t(
         windows[-1].stop
     ) or ctx.latent_t != minimax_h3_video_latent_t(windows[-1].stop):
