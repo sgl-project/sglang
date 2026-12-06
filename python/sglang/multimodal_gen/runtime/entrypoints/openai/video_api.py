@@ -452,6 +452,7 @@ async def create_video(
     reference_url: Optional[str] = Form(None),
     video_reference: Optional[UploadFile] = File(None),
     audio_reference: Optional[UploadFile] = File(None),
+    reference_image_files: Optional[list[UploadFile]] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
@@ -518,6 +519,27 @@ async def create_video(
         )
         try:
             if is_multipart:
+                if reference_image_files:
+                    if "reference_images" not in get_declared_request_extra_fields(
+                        sampling_params_cls, "video"
+                    ):
+                        raise ValueError(
+                            "The selected model does not accept ordered reference images"
+                        )
+                    if (
+                        input_reference
+                        or reference_url
+                        or extra_from_form.get("reference_images") is not None
+                    ):
+                        raise ValueError(
+                            "Supply reference_image_files as the only image references"
+                        )
+                    extra_from_form["reference_images"] = [
+                        await save_first_input_image(
+                            image, f"{request_id}_ref_{index}", uploads_dir
+                        )
+                        for index, image in enumerate(reference_image_files)
+                    ]
                 if audio_reference is not None:
                     if "audio_path" not in get_declared_request_extra_fields(
                         sampling_params_cls, "video"

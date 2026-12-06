@@ -10,6 +10,9 @@
     "class_type": "LoadImage",
     "inputs": {
       "image": "editing_example_ref_img.png"
+    },
+    "_meta": {
+      "title": "First reference (subject)"
     }
   },
   "3": {
@@ -41,6 +44,10 @@
       "video": [
         "3",
         0
+      ],
+      "reference_image_2": [
+        "6",
+        0
       ]
     }
   },
@@ -54,6 +61,15 @@
       "filename_prefix": "video/Vidu_S3_Editing",
       "format": "auto",
       "codec": "auto"
+    }
+  },
+  "6": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "editing_example_background.png"
+    },
+    "_meta": {
+      "title": "Second reference (background)"
     }
   }
 }

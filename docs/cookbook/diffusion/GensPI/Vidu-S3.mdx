@@ -32,6 +32,7 @@ ffmpeg -v error -f lavfi -i 'testsrc2=size=128x192:rate=24:duration=2' \
   -map 0:v -frames:v 1 "$ASSETS/editing_example_ref_img.png" \
   -map 0:v -vf scale=90:160 -frames:v 1 "$ASSETS/avatar_example_image.png" \
   -map 1:a "$ASSETS/avatar_example_audio.wav"
+ffmpeg -v error -i "$ASSETS/editing_example_ref_img.png" -vf hflip -frames:v 1 "$ASSETS/editing_example_background.png"
 echo 'Change the colors of the moving shapes.' > "$ASSETS/editing_example_prompt.txt"
 echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_prompt.json"
 ```
@@ -138,6 +139,6 @@ Install the `ComfyUI_SGLDiffusion` custom nodes from the same SGLang checkout as
 | Workflow | Inputs | Example output |
 | --- | --- | --- |
 | `vidu_s3_avatar.json` | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
-| `vidu_s3_editing.json` | **Load Video** for the source clip and **Load Image** for the reference | 832×1248, 48 frames at 24 fps |
+| `vidu_s3_editing.json` | **Load Video** for the source and two **Load Image** nodes for the ordered references | 832×1248, 48 frames at 24 fps |
 
-Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. For Editing with two ordered reference images, use the offline command in section 3.
+Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. Connect the subject to `image` and the background to `reference_image_2`. Disconnect the second image for single-reference Editing. A direct HTTP client can post both images, in order, as repeated `reference_image_files` multipart parts alongside `video_reference`.

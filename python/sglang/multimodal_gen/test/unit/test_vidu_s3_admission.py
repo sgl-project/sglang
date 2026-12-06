@@ -205,6 +205,46 @@ def test_avatar_multipart_saves_portrait_and_soundtrack(
     assert not queued
 
 
+@pytest.mark.parametrize(
+    "http_client", [(ViduS3PipelineConfig, ViduS3SamplingParams)], indirect=True
+)
+def test_editing_multipart_preserves_reference_order(
+    http_client, monkeypatch, tmp_path, rotated_clip
+):
+    client, queued, _ = http_client
+    video_api.get_global_server_args().input_save_path = str(tmp_path)
+    monkeypatch.setattr(
+        SamplingParams,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: ViduS3SamplingParams()),
+    )
+    refs = []
+    for color in ("red", "blue"):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), color).save(buf, format="PNG")
+        refs.append(buf.getvalue())
+    files = [
+        ("reference_image_files", ("image.png", data, "image/png")) for data in refs
+    ]
+    data = {
+        "prompt": "edit",
+        "num_frames": "6",
+        "size": "128x128",
+        "video_path": rotated_clip,
+    }
+    response = client.post("/v1/videos", data=data, files=files)
+    assert response.status_code == 200, response.text
+    assert [Path(path).read_bytes() for path in queued.pop().reference_images] == refs
+    response = client.post(
+        "/v1/videos",
+        data=data,
+        files=[*files, ("input_reference", ("extra.png", refs[0], "image/png"))],
+    )
+    assert response.status_code == 400
+    assert "only image references" in response.json()["detail"]
+    assert not queued
+
+
 @pytest.mark.parametrize("start", [0.5000005, 0.4999995])
 def test_avatar_queued_canvas_and_timeline(tmp_path, start):
     """The backbone switches prompts at 0.5 s using exact half-open intervals."""

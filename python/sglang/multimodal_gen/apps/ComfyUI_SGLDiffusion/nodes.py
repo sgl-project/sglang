@@ -518,6 +518,10 @@ class SGLDiffusionGenerateVideo:
                     "VIDEO",
                     {"tooltip": "source clip for video-to-video"},
                 ),
+                "reference_image_2": (
+                    "IMAGE",
+                    {"tooltip": "Second ordered reference for video editing"},
+                ),
                 "audio": (
                     "AUDIO",
                     {"tooltip": "Driving soundtrack for speech-to-video models"},
@@ -634,6 +638,7 @@ class SGLDiffusionGenerateVideo:
         video=None,
         enhance_prompt: bool = False,
         audio=None,
+        reference_image_2=None,
     ):
         """Generate video using SGLang Diffusion API."""
         if not positive_prompt:
@@ -664,9 +669,16 @@ class SGLDiffusionGenerateVideo:
             request_params["enable_teacache"] = True
         if num_frames is not None:
             request_params["num_frames"] = num_frames
-        if image is not None:
-            # If the image is empty, use the size of the image to generate the video
-            if audio is None and is_empty_image(image):
+        if reference_image_2 is not None:
+            if image is None:
+                raise ValueError("Connect the first reference to the image input")
+            request_params["reference_image_paths"] = [
+                get_image_path(image),
+                get_image_path(reference_image_2),
+            ]
+        elif image is not None:
+            # An unconditioned workflow can use a solid image to specify the canvas.
+            if video is None and audio is None and is_empty_image(image):
                 width, height = image.shape[2], image.shape[1]
                 size = f"{width}x{height}"
                 request_params["size"] = size
