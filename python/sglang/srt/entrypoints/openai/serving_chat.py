@@ -46,6 +46,7 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
+from sglang.srt.configs.deepseek_ocr import is_unlimited_svg_config
 from sglang.srt.entrypoints.openai import (
     chat_encoding,
     chat_encoding_adapters,
@@ -487,6 +488,10 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         self._doc_splitter = ChatDocSplitter.for_model(
             self, handle_window=super().handle_request
+        )
+        self._inline_image_placeholders = (
+            self._doc_splitter is not None
+            or is_unlimited_svg_config(self.tokenizer_manager.model_config.hf_config)
         )
 
     def _probe_prompt_text_round_trip(self) -> bool:
@@ -2366,8 +2371,8 @@ class OpenAIServingChat(OpenAIServingBase):
         conv = generate_chat_conv(
             request,
             self.template_manager.chat_template_name,
-            # Unlimited-OCR v2 prompts place "<PAGE><image>" per page in the text.
-            inline_image_placeholders=self._doc_splitter is not None,
+            # Unlimited-OCR v2 and Unlimited-SVG prompts carry "<image>" in the text.
+            inline_image_placeholders=self._inline_image_placeholders,
         )
 
         # If we should continue the final assistant message, adjust the conversation.
