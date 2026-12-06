@@ -117,7 +117,9 @@ def _worker_tp_sp_topology(
         )
         assert tp_sp.world_size == tp_degree * sp_degree
 
-        if tp_degree > 1 and sp_degree > 1 and cfg_degree == 1:
+        if world_size == 1:
+            assert tp_sp is ps.get_world_group()
+        elif tp_degree > 1 and sp_degree > 1 and cfg_degree == 1:
             assert tp_sp is ps.get_replica_group()
         elif tp_degree == 1 and sp_degree > 1:
             assert tp_sp is ps.get_sp_group()
@@ -386,6 +388,7 @@ def _configure_cpu_mp_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("world_size", "tp_degree", "sp_degree", "cfg_degree"),
     [
+        (1, 1, 1, 1),
         (16, 2, 4, 2),
         (8, 2, 4, 1),
         (8, 1, 4, 2),
