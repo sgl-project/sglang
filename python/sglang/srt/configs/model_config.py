@@ -498,8 +498,7 @@ def is_qwen4_exp(config) -> bool:
     # takes the same Qwen4-Exp paths as the base architecture.
     arch = _hf_arch(config)
     return arch is not None and (
-        "Qwen4ExpForConditionalGeneration" in arch
-        or "Qwen4ExpForCausalLMMTP" in arch
+        "Qwen4ExpForConditionalGeneration" in arch or "Qwen4ExpForCausalLMMTP" in arch
     )
 
 
