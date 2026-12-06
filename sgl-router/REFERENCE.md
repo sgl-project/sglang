@@ -848,6 +848,9 @@ engine validates sampling support. Replies are typed `GenerateStreamItem` frames
 or item errors. With `stream=false`, the router collects the engine result before
 returning it through the same server-streaming RPC.
 
+Cache-aware routing keys prefix matches by the request's `cache_salt` and
+`lora_path`, as for HTTP `/generate`.
+
 The router adds its request ID, PD bootstrap fields, DP placement, and missing
 sampling defaults directly to the protobuf request. Text is tokenized once and
 forwarded as token IDs unless input-ID forwarding is disabled, no tokenizer is
