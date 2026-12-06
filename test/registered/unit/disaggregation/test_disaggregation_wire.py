@@ -3,6 +3,7 @@ import ctypes
 import dataclasses
 import os
 import threading
+import typing
 import unittest
 from collections import defaultdict, deque
 from types import SimpleNamespace
@@ -16,7 +17,11 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.header import TransportId, WireCodec
-from sglang.srt.disaggregation.common.messages import StagingReq
+from sglang.srt.disaggregation.common.messages import (
+    AbortNotification,
+    KvStatus,
+    StagingReq,
+)
 from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
@@ -44,7 +49,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
-from sglang.srt.disaggregation.mooncake.wire.tv1 import MooncakeExport
+from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -2640,10 +2645,108 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                         tv1_info.dst_device_kv_indices.tolist(),
                     )
 
+    def test_hv1_bytes_are_pinned(self):
+        """The exact frames hv1/tv1 puts on the wire, which a round trip alone
+        does not catch a change to when both of its ends move together."""
+        manager = self._manager()
+        manager._peer_sessions = {("10.0.0.2", 7000): "10.0.0.2:16000"}
+        frames = {
+            "REGISTER": manager.build_registration_frames(version=self.HV1_TV1),
+            "TRANSFER": manager.build_transfer_frames(
+                version=self.HV1_TV1,
+                bootstrap_room=2**63 - 5,
+                required_dst_info_num=2,
+                kv_indices=np.array([3, 4, 5], dtype=np.int32),
+                aux_index=7,
+                state_indices=[[9], [1, 2]],
+                decode_prefix_len=128,
+                is_dummy=False,
+                device_kv_indices=np.array([8], dtype=np.int32),
+            ),
+            "KV_STATUS": manager.wire_codec.encode(
+                KvStatus(room=42, status=0, prefill_rank=3, failure_reason="boom"),
+                version=self.HV1_TV1,
+            ),
+        }
+        # Header: marker, Header Ver 1, Mooncake, Msg Type, Transport Ver 1,
+        # Reserved; then the msgpack body, then one frame per blob.
+        expected = {
+            "REGISTER": [
+                "ff 01 01 01 0001 0000"
+                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " 924040 9140 91920810 91920102 920001 91920001 01 00 c2 00 c3"
+                " 00 920001",
+                "92 ae31302e302e302e323a3136303030"
+                " 95 cd1000 cd2000 cd3000 cd4000 cd5000",
+            ],
+            "TRANSFER": [
+                "ff 01 01 02 0001 0000"
+                " 9a cf7ffffffffffffffb a831302e302e302e32 cd1b58 02 c2 00 07"
+                " 920102 cc80 03",
+                "03000000 04000000 05000000",
+                "09000000",
+                "01000000 02000000",
+                "08000000",
+            ],
+            "KV_STATUS": ["ff 01 01 03 0001 0000 94 2a 00 03 a4626f6f6d"],
+        }
+        for name, sent in frames.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    [bytes(frame).hex() for frame in sent],
+                    [bytes.fromhex(frame).hex() for frame in expected[name]],
+                )
+                self.assertIsNotNone(
+                    manager._parse_decode_inbound(sent)
+                    if name == "KV_STATUS"
+                    else manager._parse_prefill_inbound(sent)
+                )
+
+    def test_malformed_message_is_dropped(self):
+        """An hv1 frame that fails to decode is dropped and the control thread
+        keeps serving. msgspec before 0.23 raises UnicodeDecodeError, not
+        DecodeError, for a str field that is not UTF-8."""
+        manager = self._manager()
+        # An ABORT whose decode_ip is the lone byte 0xEB, which is not UTF-8.
+        bad = [bytes.fromhex("ff 01 01 04 0001 0000 94 01 a1eb cd1b58 c0")]
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        with self.assertRaises(ValueError):
+            manager._parse_prefill_inbound(bad)
+
+        inbox = [bad, good]
+
+        def recv():
+            if inbox:
+                return inbox.pop(0)
+            manager._stopped = True
+            return None
+
+        handled = []
+        manager._stopped = False
+        with self.assertLogs("sglang.srt.disaggregation.mooncake.conn", level="ERROR"):
+            manager._serve_control_messages(
+                recv, manager._parse_prefill_inbound, handled.append
+            )
+        self.assertEqual(handled, [AbortNotification(room=2)])
+
     def test_tv1_schema_is_frozen(self):
         """Mooncake's Transport Ver 1 (tv1) is on the wire: a field added, moved,
         retyped or given a new default in a struct it uses changes what
         deployed peers send and parse. Change it with a new Transport Ver."""
+
+        def type_name(kind):
+            # Built from the type's parts, not str(), which renders
+            # Optional[X] as "X | None" from Python 3.14.
+            args = typing.get_args(kind)
+            if not args:
+                return kind.__name__
+            if type(None) in args:
+                (inner,) = [arg for arg in args if arg is not type(None)]
+                return f"Optional[{type_name(inner)}]"
+            assert typing.get_origin(kind) is list, f"no frozen spelling for {kind}"
+            return f"List[{', '.join(type_name(arg) for arg in args)}]"
 
         def describe(struct):
             config = struct.__struct_config__
@@ -2651,9 +2754,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             assert config.omit_defaults
             lines = []
             for field in msgspec.structs.fields(struct):
-                kind = field.type
-                name = kind.__name__ if isinstance(kind, type) else str(kind)
-                line = f"{field.name}: {name.replace('typing.', '')}"
+                line = f"{field.name}: {type_name(field.type)}"
                 if field.default is not msgspec.NODEFAULT:
                     line += f" = {field.default!r}"
                 elif field.default_factory is not msgspec.NODEFAULT:

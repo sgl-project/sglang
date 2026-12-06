@@ -49,7 +49,9 @@ class MsgType(enum.IntEnum):
     BOOTSTRAP = 0x0B
 
 
-def is_hv1(frame0: bytes) -> bool:
+def has_wire_header(frame0: bytes) -> bool:
+    """Whether frame 0 starts with the marker byte every Header Ver >= 1
+    carries; a legacy frame 0 never does."""
     return len(frame0) > 0 and frame0[0] == WIRE_MARKER
 
 
@@ -93,7 +95,8 @@ class WireCodec:
         # a body is only sent in a version whose Transport Ver defines it.
         self._headers: Dict[Tuple[Type[msgspec.Struct], WireVersion], bytes] = {}
         # Decode's one lookup: every header this codec accepts, less the
-        # marker byte (is_hv1 checks it), to its version and body decoder.
+        # marker byte (has_wire_header checks it), to its version and body
+        # decoder.
         # A header that passes every check in _reject is exactly one of these.
         self._by_header: Dict[bytes, Tuple[WireVersion, msgspec.msgpack.Decoder]] = {}
         for (msg_type, transport_ver), body in bodies.items():
@@ -125,7 +128,9 @@ class WireCodec:
         return [header + self._encoder.encode(body), *blobs]
 
     def decode(self, frames: Sequence[bytes]) -> Inbound:
-        """Raises WireError or msgspec.DecodeError on a message to drop."""
+        """Raises ValueError on a message to drop: WireError, msgspec.DecodeError,
+        or the UnicodeDecodeError msgspec before 0.23 raises for a str field
+        that is not UTF-8."""
         frame0 = frames[0]
         entry = self._by_header.get(frame0[1:HEADER_SIZE])
         if entry is None:

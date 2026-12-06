@@ -46,7 +46,7 @@ from sglang.srt.disaggregation.common.header import (
     MsgType,
     TransportId,
     WireCodec,
-    is_hv1,
+    has_wire_header,
     peek_msg_type,
 )
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
@@ -62,7 +62,6 @@ from sglang.srt.disaggregation.common.messages import (
     StagingRsp,
     Watermark,
     WireChunkReady,
-    WireError,
     WireStagingReq,
     WireStagingRsp,
     WireWatermark,
@@ -969,11 +968,11 @@ class CommonKVManager(BaseKVManager):
     def encode_to_decode(self, body, *, host: str, port: int) -> List[bytes]:
         return self.encode_shared(body, version=self.peer_wire_version(host, port))
 
-    def decode_hv1(self, frames: List[bytes]) -> Optional[Inbound]:
+    def decode_versioned(self, frames: List[bytes]) -> Optional[Inbound]:
         """An hv1 message, or None after logging why it is dropped."""
         try:
             return self.wire_codec.decode(frames)
-        except (WireError, msgspec.DecodeError) as e:
+        except ValueError as e:
             logger.error("Dropping a PD control message: %s", e)
             return None
 
@@ -1124,8 +1123,8 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if is_hv1(msg[0]):
-            return self._handle_hv1_bootstrap_message(msg)
+        if has_wire_header(msg[0]):
+            return self._handle_versioned_bootstrap_message(msg)
         if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
             return False
         try:
@@ -1144,10 +1143,10 @@ class CommonKVManager(BaseKVManager):
         self._fail_bootstrap_room(room)
         return False
 
-    def _handle_hv1_bootstrap_message(self, msg: List[bytes]) -> bool:
+    def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
         if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
             return False
-        inbound = self.decode_hv1(msg)
+        inbound = self.decode_versioned(msg)
         if inbound is None:
             return True
         body = inbound.body

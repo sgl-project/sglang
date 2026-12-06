@@ -36,20 +36,20 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
-TRANS_VERSION = 1
+TRANSPORT_VER = 1
 
 BODIES = {
-    (MsgType.REGISTER, TRANS_VERSION): WireRegister,
-    (MsgType.TRANSFER, TRANS_VERSION): WireTransfer,
-    (MsgType.KV_STATUS, TRANS_VERSION): KvStatus,
-    (MsgType.ABORT, TRANS_VERSION): AbortNotification,
-    (MsgType.ABORT_ACK, TRANS_VERSION): AbortAck,
-    (MsgType.CHUNK_READY, TRANS_VERSION): WireChunkReady,
-    (MsgType.STAGING_REQ, TRANS_VERSION): WireStagingReq,
-    (MsgType.STAGING_RSP, TRANS_VERSION): WireStagingRsp,
-    (MsgType.WATERMARK, TRANS_VERSION): WireWatermark,
-    (MsgType.AUX_DATA, TRANS_VERSION): WireAuxData,
-    (MsgType.BOOTSTRAP, TRANS_VERSION): Bootstrap,
+    (MsgType.REGISTER, TRANSPORT_VER): WireRegister,
+    (MsgType.TRANSFER, TRANSPORT_VER): WireTransfer,
+    (MsgType.KV_STATUS, TRANSPORT_VER): KvStatus,
+    (MsgType.ABORT, TRANSPORT_VER): AbortNotification,
+    (MsgType.ABORT_ACK, TRANSPORT_VER): AbortAck,
+    (MsgType.CHUNK_READY, TRANSPORT_VER): WireChunkReady,
+    (MsgType.STAGING_REQ, TRANSPORT_VER): WireStagingReq,
+    (MsgType.STAGING_RSP, TRANSPORT_VER): WireStagingRsp,
+    (MsgType.WATERMARK, TRANSPORT_VER): WireWatermark,
+    (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    (MsgType.BOOTSTRAP, TRANSPORT_VER): Bootstrap,
 }
 
 
@@ -79,7 +79,7 @@ def encode_export(export: MooncakeExport) -> bytes:
 def decode_export(buf: bytes) -> MooncakeExport:
     try:
         return _export_decoder.decode(buf)
-    except msgspec.DecodeError as e:
+    except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
 
