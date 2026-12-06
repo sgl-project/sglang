@@ -11,7 +11,8 @@ import sglang.srt.models.deepseek_v4 as deepseek_v4
 from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
-from sglang.srt.runtime_context import reset_context
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
+from sglang.srt.runtime_context import get_spec, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import publish
@@ -45,6 +46,15 @@ class _RotaryEmbeddingStub(_ModuleStub):
 
 
 class TestDeepseekV4RoPEPolicy(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        # page_size is resolved by the model overrides before the model is
+        # built; DeepSeek-V4 serves with 64-token pages.
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", page_size=64), role="test"
+        )
+
     @staticmethod
     def _config(compress_ratio):
         return SimpleNamespace(
@@ -116,7 +126,7 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
             beta_slow=1,
         )
 
-        torch.testing.assert_close(layer.freqs_cis, expected)
+        torch.testing.assert_close(layer.freqs_cis[:128], expected)
         self.assertIsNone(layer.rotary_emb.rope_scaling)
         self.assertIsNone(layer.compressor)
         self.assertIsNone(layer.indexer)
@@ -135,7 +145,9 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
                     beta_slow=1,
                 )
 
-                torch.testing.assert_close(layer.freqs_cis, expected_compressed)
+                torch.testing.assert_close(
+                    layer.freqs_cis[:128], expected_compressed
+                )
                 self.assertIs(layer.compressor.freqs_cis, layer.freqs_cis)
                 self.assertIs(layer.compressor.rotary_emb, layer.rotary_emb)
                 self.assertEqual(
@@ -144,6 +156,34 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
                 if compress_ratio == 4:
                     self.assertIs(layer.indexer.freqs_cis, layer.compressor.freqs_cis)
                     self.assertIs(layer.indexer.rotary_emb, layer.compressor.rotary_emb)
+
+    def test_rope_table_covers_decode_ahead_past_max_positions(self):
+        """Decode (and speculative verify) addresses positions past
+        max_position_embeddings; the table must be as long as the req_to_token
+        row, and the extra rows must not change the rows below it."""
+        cases = {
+            "no_spec": {},
+            "spec": dict(
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+            ),
+        }
+        for name, spec in cases.items():
+            with self.subTest(name), get_spec().override(**spec):
+                expected_rows = get_req_to_token_row_width(128)
+                self.assertGreater(expected_rows, 128)
+                for compress_ratio in (0, 4):
+                    layer = self._make_layer(compress_ratio)
+                    self.assertEqual(layer.freqs_cis.shape[0], expected_rows)
+                    self.assertEqual(layer.rope_kwargs["seqlen"], expected_rows)
+                    exact = precompute_freqs_cis(**{**layer.rope_kwargs, "seqlen": 128})
+                    torch.testing.assert_close(layer.freqs_cis[:128], exact)
+            if spec:
+                with get_spec().override(**spec):
+                    # 2 x num_draft_tokens decode-ahead for a speculative step
+                    self.assertGreaterEqual(get_req_to_token_row_width(128), 128 + 8)
 
 
 class TestDeepseekV41IndexSourceLayerMove(CustomTestCase):
