@@ -123,19 +123,30 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self.assertIs(backend._capture_inputs[ShapeKey(size=4)], inputs)
 
     def test_adapter_fallback_captures_natively(self):
+        """Foundry may run the capture before it falls back; the native capture
+        must not reuse the output buffer that abandoned capture allocated."""
         backend = _make_backend()
+        abandoned = []
+
+        def capture_one_breakable(*, shape_key, capture):
+            capture(segment_graph_factory=mock.Mock())
+            abandoned.append(backend._shared_output_buffer)
+            return None
+
         foundry = SimpleNamespace(
-            enabled=True, capture_one_breakable=mock.Mock(return_value=None)
+            enabled=True, capture_one_breakable=capture_one_breakable
         )
         forward = mock.Mock(side_effect=lambda: torch.ones((4, 2)))
         self._capture(backend, foundry, ShapeKey(size=4), forward)
 
-        foundry.capture_one_breakable.assert_called_once()
-        # Two warm-ups plus the native capture with the default segment graphs.
-        self.assertEqual(forward.call_count, 3)
+        # The abandoned capture, then two warm-ups plus the native capture with
+        # the default segment graphs.
+        self.assertEqual(forward.call_count, 4)
         self.assertEqual(backend._device_module.synchronize.call_count, 2)
-        self.assertEqual(len(_FakeSegmentCapture.calls), 1)
-        self.assertIsNone(_FakeSegmentCapture.calls[0]["segment_graph_factory"])
+        self.assertEqual(len(_FakeSegmentCapture.calls), 2)
+        self.assertIsNone(_FakeSegmentCapture.calls[1]["segment_graph_factory"])
+        self.assertIsNotNone(abandoned[0])
+        self.assertIsNot(backend._shared_output_buffer, abandoned[0])
         self.assertEqual(backend._outputs[ShapeKey(size=4)].shape, (4, 2))
 
 
