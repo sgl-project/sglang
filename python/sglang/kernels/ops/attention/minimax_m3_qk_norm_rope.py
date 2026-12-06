@@ -1064,7 +1064,14 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_kernel(
     )
 
 
-@triton.jit
+# The token count changes with every batch, and a two-batch-overlap child slices
+# positions and cache slots at its first token, which can be odd. They only feed
+# the row mask and per-row index loads, so they are not specialized on: every
+# batch with the same num_warps shares one compiled variant.
+@triton.jit(
+    do_not_specialize=["num_tokens"],
+    do_not_specialize_on_alignment=["positions_ptr", "loc_ptr"],
+)
 def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
     q_ptr,
     k_ptr,
