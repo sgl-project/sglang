@@ -303,6 +303,9 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
 
 
 class Envs:
+    # Opt in to full-window unified-attention semantics on aiter.
+    SGLANG_AITER_FULL_SLIDING_WINDOW = EnvBool(False)
+
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
     #   section; add a new one only when no current section is a clear fit.
