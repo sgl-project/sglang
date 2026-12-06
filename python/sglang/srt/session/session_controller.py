@@ -307,6 +307,7 @@ class Session:
 
         if last_req is not None:
             new_req.multimodal_inputs = last_req.multimodal_inputs
+            new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
             if not abort and not session_params.offset:

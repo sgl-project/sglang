@@ -18,6 +18,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     collect_model_override_declarations,
@@ -95,6 +96,86 @@ class TestBoundaryParallelismResolution(CustomTestCase):
                     resolving_view(cfg).enable_attn_tp_input_scattered,
                     model_type == "deepseek_v3",
                 )
+
+
+class TestV4BoundaryReduction(CustomTestCase):
+    def test_auto_preserves_v4_defaults_without_changing_other_families(self):
+        from sglang.srt.arg_groups.boundary_reduction import model_boundary_reduction
+
+        for fixed_rs in (False, True):
+            v4_default = "rs+rsv" if fixed_rs else "rsv"
+            cases = [
+                (SimpleNamespace(model_type="deepseek_v4"), v4_default),
+                (SimpleNamespace(model_type="deepseek_v41"), v4_default),
+                (
+                    SimpleNamespace(
+                        text_config=SimpleNamespace(model_type="deepseek_v41")
+                    ),
+                    v4_default,
+                ),
+                (SimpleNamespace(model_type="qwen3"), "ar"),
+                (SimpleNamespace(model_type="deepseek_v3"), "rs+rsv"),
+            ]
+            with envs.SGLANG_DP_USE_REDUCE_SCATTER.override(fixed_rs):
+                for config, expected in cases:
+                    with self.subTest(fixed_rs=fixed_rs, config=config):
+                        self.assertEqual(model_boundary_reduction(config), expected)
+
+    def test_explicit_policy_and_independent_draft_defaults(self):
+        from sglang.srt.arg_groups import boundary_reduction as reduction
+
+        view = SimpleNamespace(
+            model_path="target",
+            speculative_draft_model_path="draft",
+            speculative_algorithm="STANDALONE",
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+            speculative_draft_model_revision=None,
+            json_model_override_args="{}",
+            boundary_reduction="auto",
+        )
+        for fixed_rs in (False, True):
+            v4_default = "rs+rsv" if fixed_rs else "rsv"
+            for target_type, draft_type, defaults in (
+                ("deepseek_v4", "qwen3", (v4_default, "ar")),
+                ("qwen3", "deepseek_v41", ("ar", v4_default)),
+            ):
+                with (
+                    envs.SGLANG_DP_USE_REDUCE_SCATTER.override(fixed_rs),
+                    patch.object(
+                        reduction,
+                        "model_config_of",
+                        return_value=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type=target_type)
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.hf_transformers.get_config",
+                        return_value=SimpleNamespace(model_type=draft_type),
+                    ),
+                ):
+                    for requested in ("auto", "ar", "rs", "rsv", "rs+rsv"):
+                        view.boundary_reduction = requested
+                        with self.subTest(
+                            fixed_rs=fixed_rs, target=target_type, requested=requested
+                        ):
+                            resolved = reduction.resolve_boundary_reduction(view)
+                            self.assertEqual(
+                                (
+                                    resolved["boundary_reduction"],
+                                    resolved["speculative_boundary_reduction"],
+                                ),
+                                defaults
+                                if requested == "auto"
+                                else (requested, requested),
+                            )
+                    view.boundary_reduction = "auto"
+                    view.speculative_draft_model_path = view.model_path
+                    resolved = reduction.resolve_boundary_reduction(view)
+                    self.assertEqual(
+                        resolved["speculative_boundary_reduction"], defaults[0]
+                    )
+                    view.speculative_draft_model_path = "draft"
 
 
 class TestModelOverridableWhitelist(CustomTestCase):
@@ -1548,6 +1629,129 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestNemotron35RerankerPlatformOverride(CustomTestCase):
+    def test_rocm_guard_is_registered_and_scoped_to_the_supported_layout(self):
+        """Reject ROCm instead of silently returning causal reranker scores."""
+        from transformers import Mistral3Config
+
+        config = Mistral3Config(
+            architectures=["Mistral3ForSequenceClassification"],
+            text_config={
+                "model_type": "ministral3",
+                "is_causal": False,
+                "pooling": "avg",
+            },
+            vision_config={"model_type": "pixtral"},
+            is_causal=False,
+            pooling="avg",
+            num_labels=1,
+        )
+        args = SimpleNamespace()
+        architecture = "Mistral3ForSequenceClassification"
+        with override_platform(is_cuda=True, is_hip=False):
+            self.assertEqual(
+                collect_model_override_declarations(architecture, args, config), []
+            )
+        with override_platform(is_cuda=False, is_hip=True):
+            with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
+                collect_model_override_declarations(architecture, args, config)
+            config.pooling = "last"
+            self.assertEqual(
+                collect_model_override_declarations(architecture, args, config), []
+            )
+
+
+class TestBeamMoeRunnerDefaults(CustomTestCase):
+    @staticmethod
+    def _overrides(
+        *,
+        moe_runner_backend="auto",
+        moe_a2a_backend="none",
+        kv_cache_dtype="auto",
+        enable_deterministic_inference=False,
+        rl_on_policy_target=None,
+        **platform,
+    ):
+        args = SimpleNamespace(
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            kv_cache_dtype=kv_cache_dtype,
+            enable_deterministic_inference=enable_deterministic_inference,
+            rl_on_policy_target=rl_on_policy_target,
+            quantization=None,
+            moe_runner_backend=moe_runner_backend,
+            moe_a2a_backend=moe_a2a_backend,
+        )
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        )
+        facts = {"is_sm90": False, "is_sm100": False, "is_sm120": False}
+        facts.update(platform)
+        with override_platform(**facts):
+            return beam_module._beam_overrides(args, hf_config)
+
+    def test_nvfp4_runner_follows_the_architecture(self):
+        from sglang.srt.models.beam import get_beam_supported_moe_runners
+
+        for platform, runner in (
+            ({"is_sm100": True}, "flashinfer_trtllm"),
+            ({"is_sm120": True}, "flashinfer_cutlass"),
+        ):
+            with self.subTest(platform=platform):
+                overrides = self._overrides(**platform)
+                self.assertEqual(overrides["moe_runner_backend"], runner)
+                self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+                with override_platform(is_sm120=platform.get("is_sm120", False)):
+                    self.assertIn(runner, get_beam_supported_moe_runners("nvfp4"))
+
+    def test_nvfp4_runner_is_left_alone_elsewhere_or_when_explicit(self):
+        self.assertNotIn("moe_runner_backend", self._overrides(is_sm90=True))
+        self.assertNotIn(
+            "moe_runner_backend",
+            self._overrides(is_sm120=True, moe_runner_backend="triton"),
+        )
+        self.assertNotIn(
+            "moe_runner_backend",
+            self._overrides(is_sm100=True, moe_a2a_backend="flashinfer_megamoe"),
+        )
+
+    def test_sm120_fp8_kv_cache_prefills_on_flashinfer(self):
+        overrides = self._overrides(is_sm120=True, kv_cache_dtype="fp8_e4m3")
+        self.assertNotIn("attention_backend", overrides)
+        self.assertEqual(overrides["prefill_attention_backend"], "flashinfer")
+        self.assertEqual(overrides["decode_attention_backend"], "trtllm_mha")
+        # Only SM120's FMHA-v2 prefill rejects an FP8 KV cache.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="fp8_e4m3")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+
+    def test_deterministic_inference_leaves_attention_to_its_resolver(self):
+        # --rl-on-policy-target enables deterministic inference after model
+        # overrides run, so Beam must treat it the same way.
+        for platform in ({"is_sm90": True}, {"is_sm100": True}, {"is_sm120": True}):
+            for flag in (
+                {"enable_deterministic_inference": True},
+                {"rl_on_policy_target": "fsdp"},
+            ):
+                with self.subTest(platform=platform, flag=flag):
+                    overrides = self._overrides(
+                        kv_cache_dtype="fp8_e4m3", **flag, **platform
+                    )
+                    for field in (
+                        "attention_backend",
+                        "prefill_attention_backend",
+                        "decode_attention_backend",
+                    ):
+                        self.assertNotIn(field, overrides)
+
+    def test_sm120_nvfp4_kv_cache_points_to_fp8(self):
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype fp8_e4m3"):
+            self._overrides(is_sm120=True, kv_cache_dtype="nvfp4")
+        # SM100 reads an NVFP4 KV cache natively in trtllm_mha.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="nvfp4")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
 if __name__ == "__main__":
