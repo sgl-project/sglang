@@ -20,6 +20,7 @@ from torch import nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig
 from sglang.multimodal_gen.runtime.layers.quantization import (
+    MIXED_PRECISION_FORMATS,
     ONLINE_QUANTIZATIONS,
     QuantizationConfig,
 )
@@ -35,6 +36,11 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_conf
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
     _patch_nunchaku_scales,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    parse_precision_rules,
+    quant_sub_configs,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     GGUFRuntimeLayout,
@@ -186,7 +192,10 @@ class TransformerQuantLoadSpec:
 
     @property
     def is_convrot_int8(self) -> bool:
-        return isinstance(self.quant_config, ConvRotInt8Config)
+        configs = quant_sub_configs(self.quant_config)
+        return bool(configs) and all(
+            isinstance(config, ConvRotInt8Config) for config in configs
+        )
 
     @property
     def is_serialized_convrot_int8(self) -> bool:
@@ -863,6 +872,13 @@ def _needs_device_weight_postprocess(
     quant_config: Optional[QuantizationConfig],
 ) -> bool:
     """Return whether post-load weight processing needs CUDA/NPU tensors."""
+    return any(
+        _config_needs_device_weight_postprocess(config)
+        for config in quant_sub_configs(quant_config)
+    )
+
+
+def _config_needs_device_weight_postprocess(quant_config: QuantizationConfig) -> bool:
     quant_name = _get_quant_config_name(quant_config)
     if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8", "nvfp4"):
         return True
@@ -936,6 +952,7 @@ def _resolve_weight_override_quantization(
     safetensors_list: list[str],
     reverse_param_names_mapping: dict,
     quant_ignore_remap: dict,
+    param_names_mapping: Optional[dict] = None,
 ) -> tuple[Optional[QuantizationConfig], bool]:
     """Resolve declarations carried by the materialized replacement weight set."""
     component_model_path = os.path.dirname(safetensors_list[0])
@@ -949,6 +966,7 @@ def _resolve_weight_override_quantization(
     declaration = config_spec.config if config_spec is not None else None
     header_quant_config = None
     detected_quantized_tensors = False
+    tensor_dtypes: dict[str, str] = {}
 
     for safetensors_file in safetensors_list:
         metadata = get_metadata_from_safetensors_file(safetensors_file) or {}
@@ -986,14 +1004,16 @@ def _resolve_weight_override_quantization(
 
         with safe_open(safetensors_file, framework="pt", device="cpu") as checkpoint:
             for key in checkpoint.keys():
+                tensor_dtypes[key] = checkpoint.get_slice(key).get_dtype()
                 if key.endswith((".weight_scale", ".input_scale", ".comfy_quant")):
                     detected_quantized_tensors = True
-                    break
-                if key.endswith(".weight") and checkpoint.get_slice(
-                    key
-                ).get_dtype() in ("F8_E4M3", "I8", "U8"):
+                if key.endswith(".weight") and tensor_dtypes[key] in (
+                    "F8_E4M3",
+                    "F8_E5M2",
+                    "I8",
+                    "U8",
+                ):
                     detected_quantized_tensors = True
-                    break
 
     if declaration is not None:
         if "quant_method" not in declaration:
@@ -1027,6 +1047,21 @@ def _resolve_weight_override_quantization(
                 "Detected LightX2V Qwen-Image rowwise FP8 checkpoint (%d layers)",
                 len(description_config.fp8_layers),
             )
+    if description_config is None and detected_quantized_tensors:
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+            build_comfy_legacy_fp8_config,
+        )
+
+        description_config = build_comfy_legacy_fp8_config(
+            tensor_dtypes, param_names_mapping or {}
+        )
+        if description_config is not None:
+            marker = next(iter(description_config.layer_markers.values()))
+            logger.info(
+                "Detected ComfyUI %s checkpoint (%d FP8 layers)",
+                "fp8_scaled" if marker["_legacy_scale"] else "fp8_e4m3fn",
+                len(description_config.layer_markers),
+            )
     return (
         description_config,
         detected_quantized_tensors or description_config is not None,
@@ -1043,6 +1078,19 @@ def _resolve_quant_config_from_transformer_override(
     return get_quant_config(
         override_hf_config,
         os.path.dirname(override_config_path),
+    )
+
+
+def _build_mixed_precision_config(*, server_args: ServerArgs) -> QuantizationConfig:
+    """Build the per-layer routing config from --quantization-overrides."""
+    rules = parse_precision_rules(
+        server_args.quantization_overrides,
+        supported_formats=MIXED_PRECISION_FORMATS,
+    )
+    return MixedPrecisionConfig(
+        base_format=server_args.quantization,
+        rules=rules,
+        ignored_layers=server_args.quantization_ignored_layers,
     )
 
 
@@ -1078,6 +1126,7 @@ def _resolve_quant_config(
             safetensors_list,
             reverse_param_names_mapping_dict,
             quant_ignore_remap_dict,
+            arch_config.param_names_mapping,
         )
 
     # priority: explicit --quantization flag (e.g. mxfp8, mxfp4_npu, modelslim)
@@ -1106,6 +1155,11 @@ def _resolve_quant_config(
                 "such as owner/repo:Q4_K_M)."
             )
 
+        if (
+            server_args.quantization in MIXED_PRECISION_FORMATS
+            and server_args.quantization_overrides
+        ):
+            return _build_mixed_precision_config(server_args=server_args)
         # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
         # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
         # weights load in source dtype and are quantized in
