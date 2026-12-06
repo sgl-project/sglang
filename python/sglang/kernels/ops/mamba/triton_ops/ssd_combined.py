@@ -92,12 +92,16 @@ def _mamba_chunk_scan_combined_fwd(
         B = B.contiguous()
     if C.stride(-1) != 1:
         C = C.contiguous()
-    if (
-        x.stride(-1) != 1 and x.stride(1) != 1
+    # Ascend NPU MTE 2D loads require aligned row strides; a seqlen-major
+    # transposed view has stride_x_hdim == seqlen which is unaligned whenever
+    # seqlen is not a multiple of 32 bytes.
+    is_npu_device = x.device.type == "npu"
+    if x.stride(-1) != 1 and (
+        is_npu_device or x.stride(1) != 1
     ):  # Either M or K dimension should be contiguous
         x = x.contiguous()
     if (
-        z is not None and z.stride(-1) != 1 and z.stride(1) != 1
+        z is not None and z.stride(-1) != 1 and (is_npu_device or z.stride(1) != 1)
     ):  # Either M or K dimension should be contiguous
         z = z.contiguous()
     if D is not None and D.stride(-1) != 1:
