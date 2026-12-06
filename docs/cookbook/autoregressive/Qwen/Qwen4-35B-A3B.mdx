@@ -17,13 +17,13 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 
 <Tab title="Python (source)">
 
-Qwen4 support is not in an SGLang release yet. Install from the pull-request branch:
+For the day-zero source build, check out the [Qwen4 support PR](https://github.com/sgl-project/sglang/pull/55182).
 
 ```bash Command
 git clone https://github.com/sgl-project/sglang.git
 cd sglang
-git fetch origin pull/<PR_NUMBER>/head:qwen4
-git checkout qwen4
+git fetch origin refs/pull/55182/head
+git checkout --detach FETCH_HEAD
 pip install --upgrade pip
 pip install -e "python"
 ```
@@ -56,7 +56,7 @@ Use the PPU image `egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-
 
 </Accordion>
 
-Pick your hardware, checkpoint precision, and strategy to generate a single-node launch command. NVIDIA, AMD, and Zhenwu PPU recipes cover the BF16 and FP8 checkpoints (Zhenwu PPU FP8 is currently unverified), and NVFP4 recipes cover data-center Blackwell, DGX Spark, and the RTX cards. **Strategy** selects speculative decoding: **None**, **MTP** (the in-checkpoint multi-token-prediction head), or **DFlash2** (block-diffusion draft `RadixArk/Qwen4-35B-A3B-Dflash2`). With **NVFP4**, the [RTX PRO 6000 recipes](#nvfp4-on-rtx-pro-6000) keep all weights on the GPU, and the [desktop RTX 5090 recipes](#nvfp4-on-rtx-5090) keep all experts on the GPU while offloading only the PLE table to host RAM.
+Pick your hardware, checkpoint precision, and strategy to generate a single-node launch command. NVIDIA, AMD, and Zhenwu PPU recipes cover the BF16 and FP8 checkpoints (on PPU, FP8 is available on M890 only), and NVFP4 recipes cover data-center Blackwell, DGX Spark, and the RTX cards. **Strategy** selects speculative decoding: **None**, **MTP** (the in-checkpoint multi-token-prediction head), or **DFlash2** (block-diffusion draft `RadixArk/Qwen4-35B-A3B-Dflash2`). With **NVFP4**, the [RTX PRO 6000 recipes](#nvfp4-on-rtx-pro-6000) keep all weights on the GPU, and the [desktop RTX 5090 recipes](#nvfp4-on-rtx-5090) keep all experts on the GPU while offloading only the PLE table to host RAM.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/Qwen/qwen4.jsx";
@@ -149,9 +149,10 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 ### 2.4 Zhenwu PPU (M890 / 810E)
 
-- **Container & SAIL environment.** Run inside `egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1` on a host with a prepared [SAIL environment](/docs/hardware-platforms/sail). Both M890 and 810E share the same single-device (`--tp-size 1`) launch command for `Qwen/Qwen4-35B-A3B` (BF16) and `Qwen/Qwen4-35B-A3B-FP8` (FP8, currently unverified).
+- **Container & SAIL environment.** Run inside `egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1` on a host with a prepared [SAIL environment](/docs/hardware-platforms/sail). Use single-device serving (`--tp-size 1`) for `Qwen/Qwen4-35B-A3B` (BF16) on either device or `Qwen/Qwen4-35B-A3B-FP8` (FP8) on M890.
 - **Runtime environment & backends.** `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0` and `SGLANG_SAIL_PLA_CUDA=1` configure the SAIL runtime; `--attention-backend fa3` selects the attention backend and `--reasoning-parser auto` enables reasoning parsing.
 - **Speculative decoding.** The recipe ships with the **MTP** strategy only, using the in-checkpoint MTP head through `--speculative-algorithm NEXTN` (3 steps / top-k 1 / 4 draft tokens).
+- **FP8 validation.** The M890 recipe is verified. The 810E FP8 option is disabled pending verification.
 - **Accuracy.** Verified on `Qwen/Qwen4-35B-A3B` (BF16) with GSM8K 5-shot at temperature 0: **96.51%** on both M890 and 810E.
 
 <a id="nvfp4-on-rtx-pro-6000" />
@@ -233,7 +234,7 @@ End-to-end output throughput divides 10,240 generated tokens by total elapsed ti
 
 ### 2.8 Paged experts on a 16 GB GPU (Experimental)
 
-In the **Local Devices** row, select **16 GB GPU (Experimental)** to get the NVFP4 MTP command. The target is one NVIDIA GPU with 16 GB of VRAM and a system with 64 GB of host RAM. The FP8 QSA indexer in this command requires CUDA SM90, SM100, or SM120. The installation also needs Marlin for NVFP4 experts and FlashInfer for GDN prefill and decode. Validation on a physical 16 GB GPU is pending.
+In the **Local Devices** row of the [Deployment](#deployment) panel, select **16 GB GPU (Experimental)** to get the NVFP4 MTP command. The target is one NVIDIA GPU with 16 GB of VRAM and a system with 64 GB of host RAM. The FP8 QSA indexer in this command requires CUDA SM90, SM100, or SM120. The installation also needs Marlin for NVFP4 experts and FlashInfer for GDN prefill and decode. Validation on a physical 16 GB GPU is pending.
 
 The command keeps 30 of 256 routed experts per layer on the GPU. The backing store for the experts has a 24 GiB host RAM budget. The PLE embedding, the rest of the server, and the OS also use host RAM. One request can use up to 16,384 tokens of KV cache. NEXTN `3/1/4` can route four verification positions to as many as 32 distinct experts per layer. Disabling the decode CUDA graph lets SGLang load them in multiple passes through the 30 GPU slots.
 
@@ -247,7 +248,7 @@ The `model` argument in the examples below is the BF16 repo id. Each precision i
 
 ### 3.1 Reasoning
 
-Qwen4-35B-A3B **thinks by default** (`reasoning_effort=high`, `preserve_thinking` on). Launch with `--trust-remote-code` and `--reasoning-parser qwen4` (toggle **Reasoning Parser** in the **Parsers** card of the [Playground above](#playground)) to separate thinking into `reasoning_content`; `--reasoning-parser auto` resolves to the same parser for Qwen4 checkpoints.
+Qwen4-35B-A3B **thinks by default** (`reasoning_effort=high`, `preserve_thinking` on). Launch with `--trust-remote-code` and `--reasoning-parser auto` (toggle **Reasoning Parser** in the **Parsers** card of the [Playground above](#playground)) to separate thinking into `reasoning_content`; explicit `--reasoning-parser qwen4` resolves to the same dedicated Qwen4 parser.
 
 **Why `qwen4` and not `qwen3` / `qwen3-thinking`.** Qwen4-35B-A3B needs its own parser:
 
@@ -362,7 +363,7 @@ Pending update...
 
 ### 3.2 Tool Calling
 
-Launch with `--tool-call-parser qwen4` alongside `--reasoning-parser qwen4` and `--trust-remote-code` (toggle **Tool Call Parser** in the **Parsers** card of the [Playground above](#playground)) to surface structured tool calls via `message.tool_calls`; `--tool-call-parser auto` resolves to the same parser for Qwen4 checkpoints.
+Launch with `--tool-call-parser auto` alongside `--reasoning-parser auto` and `--trust-remote-code` (toggle **Tool Call Parser** in the **Parsers** card of the [Playground above](#playground)) to surface structured tool calls via `message.tool_calls`; explicit `--tool-call-parser qwen4` resolves to the same dedicated Qwen4 parser.
 
 The dedicated `qwen4` tool-call parser reads Qwen4's native XML call format:
 
