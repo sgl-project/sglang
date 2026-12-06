@@ -69,7 +69,9 @@ class Llama32Detector(BaseFormatDetector):
             try:
                 obj, end = decoder.raw_decode(action_text[idx:])
                 all_actions.append(obj)
-                idx += end + len(self.tool_call_separator)
+                idx += end
+                if action_text.startswith(self.tool_call_separator, idx):
+                    idx += len(self.tool_call_separator)
                 safe_idx = idx
             except json.JSONDecodeError:
                 # Try Python dict conversion as fallback
@@ -91,7 +93,9 @@ class Llama32Detector(BaseFormatDetector):
                         if json_version != potential_dict:
                             obj, _ = decoder.raw_decode(json_version)
                             all_actions.append(obj)
-                            idx = dict_end + len(self.tool_call_separator)
+                            idx = dict_end
+                            if action_text.startswith(self.tool_call_separator, idx):
+                                idx += len(self.tool_call_separator)
                             safe_idx = idx
                             continue
                 except:

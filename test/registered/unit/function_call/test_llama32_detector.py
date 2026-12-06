@@ -100,6 +100,13 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get_weather")
         self.assertEqual(result.calls[1].name, "search")
 
+    def test_trailing_text_without_separator_preserves_first_character(self):
+        """Plain text immediately after a tool call must remain intact."""
+        text = '<|python_tag|>{"name":"search","arguments":{}}Done'
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.normal_text, "Done")
+
     def test_tool_call_with_multiple_arguments(self):
         text = '<|python_tag|>{"name": "get_weather", "arguments": {"city": "London", "unit": "celsius"}}'
         result = self.detector.detect_and_parse(text, self.tools)
