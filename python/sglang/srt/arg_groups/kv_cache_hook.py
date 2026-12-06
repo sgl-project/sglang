@@ -362,15 +362,16 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "disaggregation because its physical block-scale layout is not "
                 "implemented by the KV transfer path."
             )
-        if (
+        if cfg.disaggregation_decode_enable_radix_cache and (
             cfg.disaggregation_mode == "decode"
-            and cfg.disaggregation_decode_enable_radix_cache
+            or (cfg.disaggregation_mode == "prefill" and cfg.enable_pd_role_switch)
         ):
             # BLOCK_SCALE state sends every page of the prompt, while KV starts
             # after the prefix the decode radix cache holds.
             raise ValueError(
                 "FP4 KV cache does not yet support PD disaggregation with "
-                "--disaggregation-decode-enable-radix-cache: prefill sends the "
+                "--disaggregation-decode-enable-radix-cache, including a prefill "
+                "worker with --enable-pd-role-switch: prefill sends the "
                 "block scales of the whole prompt, so the scales of a cached "
                 "prefix would be overwritten while its KV is kept."
             )
