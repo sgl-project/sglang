@@ -209,6 +209,9 @@ impl ChatFormatter {
                 formatter,
                 thinking,
                 developer_errors,
+                content_parts: config["chat_template"]
+                    .as_str()
+                    .and_then(super::content_format::takes_content_parts),
             }
         })
     }

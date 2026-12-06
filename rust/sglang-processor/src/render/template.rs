@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
 use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
+    space_joined_text,
 };
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
@@ -67,7 +68,13 @@ impl ChatFormatter {
             ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
-            _ => last_assistant_message(request, continuing)?,
+            // Python flattens a string-format template's content before it
+            // splits the final assistant turn off.
+            ChatFormatter::HuggingFace {
+                content_parts: Some(false),
+                ..
+            } => last_assistant_message(request, continuing, true)?,
+            _ => last_assistant_message(request, continuing, false)?,
         }
         .unzip();
         let jinja = matches!(
@@ -83,6 +90,7 @@ impl ChatFormatter {
             args: args.kwargs.clone(),
             messages,
             tools: jinja.then(|| args.tools.clone()),
+            messages_json: None,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
@@ -129,6 +137,7 @@ fn tool_model_dump(tool: &Value) -> Option<Value> {
 fn last_assistant_message(
     request: &CreateChatCompletionRequest,
     continuing: bool,
+    join_text_parts: bool,
 ) -> Result<Option<(minijinja::Value, String)>, TemplateError> {
     if !matches!(
         request.messages.last(),
@@ -139,10 +148,12 @@ fn last_assistant_message(
     let Ok(Value::Array(mut messages)) = serde_json::to_value(&request.messages) else {
         return Ok(None);
     };
-    if let Some(content) = messages.last_mut().map(|last| &mut last["content"])
-        && content.is_null()
-    {
-        *content = "".into();
+    if let Some(content) = messages.last_mut().map(|last| &mut last["content"]) {
+        if content.is_null() {
+            *content = "".into();
+        } else if join_text_parts && let Value::Array(parts) = content {
+            *content = space_joined_text(parts).into();
+        }
     }
     let prefix = split_continuation(&mut messages, continuing);
     // `apply_chat_template` fails on an empty conversation.
