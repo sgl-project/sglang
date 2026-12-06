@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 
@@ -8,6 +9,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
+from sglang.srt.managers.pending_tree import PendingQueueTree
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.runtime_context import (
@@ -147,6 +149,8 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 
 # Arbitrary; bounds per-round prefix work on the waiting queue.
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
+# peek-lpm's walk has no cutoff by default; passes without it use lpm's 128.
+PEEK_LPM_PREFIX_MATCH_MAX = envs.SGLANG_PEEK_LPM_PREFIX_MATCH_MAX.get()
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
@@ -197,6 +201,8 @@ class CacheAwarePolicy(Enum):
     HRRN = "hrrn"  # highest response ratio next, token-based aging
     SHORTEST_PREFILL_FIRST = "shortest-prefill-first"
     UNIBOOST = "uniboost"  # tail-aware admission boosting (UniBoost)
+    # lpm's order, from one walk of a radix tree of the waiting queue
+    PEEK_LPM = "peek-lpm"
 
 
 class CacheAgnosticPolicy(Enum):
@@ -265,6 +271,21 @@ class SchedulePolicy:
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
+
+        # peek-lpm: a radix tree of the waiting queue, walked against the cache.
+        # Outside the walk's scope (PendingQueueTree.attach_cache) it is lpm.
+        self.pending_tree: Optional[PendingQueueTree] = None
+        if self.policy == CacheAwarePolicy.PEEK_LPM:
+            pending_tree = PendingQueueTree()
+            why = pending_tree.attach_cache(tree_cache)
+            if why is None:
+                self.pending_tree = pending_tree
+                logger.info("peek-lpm: ranking by the pending-tree walk")
+            else:
+                logger.info(
+                    "peek-lpm: outside the walk's scope (%s); running as lpm", why
+                )
+                self.policy = CacheAwarePolicy.LPM
 
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
@@ -352,7 +373,21 @@ class SchedulePolicy:
                 + [r for r in tail if id(r) not in next_ids]
             )
 
-        policy = self._determine_active_policy(waiting_queue)
+        # peek-lpm syncs its tree every pass, but the co-walk runs only when
+        # this pass will use its order: the cutoff is checked first, so an
+        # oversized queue falls back to FCFS without paying for the walk.
+        # None means this pass matches per request, as lpm.
+        walked = False
+        if self.pending_tree is not None:
+            self.pending_tree.sync(waiting_queue)
+            walked = self.pending_tree.walkable()
+        policy = self._determine_active_policy(waiting_queue, walked)
+        resident_hits = (
+            self.pending_tree.walk(waiting_queue)
+            if walked and policy == CacheAwarePolicy.PEEK_LPM
+            else None
+        )
+        touch_policy = policy
 
         # Cache-agnostic policies sort without matching; match anyway so the load
         # snapshot sees num_matched_prefix_tokens. Decode never prefills.
@@ -372,10 +407,13 @@ class SchedulePolicy:
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
+            if resident_hits is not None:
+                # The walk touches no cache node: refresh recency as FCFS does.
+                touch_policy = CacheAgnosticPolicy.FCFS
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
+                waiting_queue, policy, resident_hits
             )
-            if policy == CacheAwarePolicy.LPM:
+            if policy in (CacheAwarePolicy.LPM, CacheAwarePolicy.PEEK_LPM):
                 SchedulePolicy._sort_by_longest_prefix(
                     waiting_queue, temporary_deprioritized
                 )
@@ -415,7 +453,7 @@ class SchedulePolicy:
             else:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
 
-        self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
+        self._touch_waiting_prefixes(touch_policy, waiting_queue, bootstrap_queue)
         return waiting_queue
 
     def _should_start_bounded_batch(self, waiting_queue: List[Req]) -> bool:
@@ -544,7 +582,20 @@ class SchedulePolicy:
         for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
             touch_waiting_prefix(r, self.tree_cache)
 
-    def _determine_active_policy(self, waiting_queue: List[Req]) -> Policy:
+    def _determine_active_policy(
+        self, waiting_queue: List[Req], walked: Optional[bool] = None
+    ) -> Policy:
+        if self.policy == CacheAwarePolicy.PEEK_LPM:
+            # Walk passes: SGLANG_PEEK_LPM_PREFIX_MATCH_MAX (0 = no cutoff).
+            # Other passes: lpm's 128.
+            if walked is None:
+                walked = self.pending_tree.walkable()
+            cap = (
+                PEEK_LPM_PREFIX_MATCH_MAX if walked else WAITING_QUEUE_PREFIX_MATCH_MAX
+            )
+            if cap and len(waiting_queue) > cap:
+                return CacheAgnosticPolicy.FCFS
+            return self.policy
         if (
             self.policy
             in (
@@ -593,24 +644,50 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
     def _compute_prefix_matches(
-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+        self,
+        waiting_queue: List[Req],
+        policy: CacheAwarePolicy,
+        resident_hits: Optional[List[int]] = None,
     ) -> Set[int]:
+        """Match each request against the KV cache, then pick the requests the
+        in-batch prefix check defers. ``resident_hits`` (peek-lpm's walk, in
+        queue order) replaces the match; each hit already spans the device and
+        any HiCache host tier, so the matched count is that hit under matching's
+        cap."""
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
-        for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
-            self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+        hits = itertools.repeat(None) if resident_hits is None else resident_hits
+        for r, prefix_len in zip(waiting_queue, hits):
+            if prefix_len is None:
+                prefix_ids = r.origin_input_ids + r.output_ids
+                self._match_for_ranking(r, prefix_ids)
+                prefix_len = r.prefix_len
+            else:
+                prefix_ids = None
+                # A miss stays 0; skip computing the cap.
+                r.num_matched_prefix_tokens = prefix_len and min(
+                    prefix_len,
+                    r._compute_max_prefix_len(
+                        len(r.origin_input_ids) + len(r.output_ids)
+                    ),
+                )
+            if prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # the temporary tree compares single tokens, so require an
                     # entire cache page before counting a media match
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                if prefix_ids is None:
+                    head = r.origin_input_ids[:threshold]
+                    if len(head) < threshold:
+                        head = head + r.output_ids[: threshold - len(head)]
+                else:
+                    head = prefix_ids[:threshold]
+                candidates.append((r, head, threshold))
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
             # The first of a shared-prefix group runs: make it the shortest, or a
