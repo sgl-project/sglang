@@ -816,7 +816,9 @@ def resolve_shared_experts_config(
     ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``.
     A class whose MoE blocks append the fused shared columns themselves says so
     with ``shared_experts_appended_by_layer``; its routers then write none, and
-    Waterfill (which appends them in the router) stays off."""
+    Waterfill (which appends them in the router) stays off. A class whose
+    layers may keep their shared expert standalone while the model fuses names
+    them with ``shared_experts_unfused_layers(hf_config)``."""
     disabled = get_exec().moe.disable_shared_experts_fusion
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
@@ -834,6 +836,12 @@ def resolve_shared_experts_config(
     appended_by_layer = bool(
         getattr(model_class, "shared_experts_appended_by_layer", False)
     )
+    unfused_layers_of = getattr(model_class, "shared_experts_unfused_layers", None)
+    unfused_layers = (
+        frozenset(unfused_layers_of(hf_config))
+        if num_fused > 0 and unfused_layers_of is not None
+        else frozenset()
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
@@ -841,6 +849,7 @@ def resolve_shared_experts_config(
             num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
         ),
         appended_by_layer=appended_by_layer,
+        unfused_layers=unfused_layers,
     )
 
 

@@ -12,6 +12,9 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
     # The model's MoE block appends the fused shared columns itself after
     # routing (with its own per-token weights), so the router writes none.
     appended_by_layer: bool = False
+    # MoE layers that keep their shared expert standalone although the model
+    # fuses, by the index the model's checkpoint numbers them with.
+    unfused_layers: frozenset[int] = frozenset()
 
     @property
     def num_shared_topk_slots(self) -> int:
@@ -19,6 +22,14 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
         if self.use_waterfill or self.appended_by_layer:
             return 0
         return self.num_fused_shared_experts
+
+    def for_layer(self, index: int) -> "SharedExpertsConfig":
+        """The layout one MoE layer is built with."""
+        if index not in self.unfused_layers:
+            return self
+        return msgspec.structs.replace(
+            self, fusion_disabled=True, num_fused_shared_experts=0
+        )
 
 
 def default_shared_experts_config(args) -> SharedExpertsConfig:
