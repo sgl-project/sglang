@@ -18,10 +18,13 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.server_args import ServerArgs
+
+_is_cuda = is_cuda()
 
 
 def _denoiser_statistics(logits: torch.Tensor, temperatures: torch.Tensor):
@@ -37,12 +40,13 @@ _compiled_denoiser_statistics = torch.compile(_denoiser_statistics, dynamic=True
 
 def _use_split_denoiser_statistics(logits, temperatures):
     return (
-        logits.dtype == temperatures.dtype == torch.float32
+        _is_cuda
+        and logits.dtype == temperatures.dtype == torch.float32
         and logits.is_contiguous()
         and temperatures.is_contiguous()
         and logits.shape[-1] >= 65536
         and logits.shape[0] * logits.shape[1] >= 32
-        and torch.cuda.get_device_capability(logits.device)[0] == 10
+        and torch.cuda.get_device_capability(logits.device)[0] >= 8
     )
 
 

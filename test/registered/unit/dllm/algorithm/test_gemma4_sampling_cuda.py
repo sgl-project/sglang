@@ -5,10 +5,13 @@ import unittest
 import torch
 
 from sglang.srt.dllm.algorithm.gemma4_renoise import (
+    _compiled_denoiser_statistics,
     _denoiser_statistics,
     _denoiser_statistics_cuda,
     _sample_denoiser,
+    _use_split_denoiser_statistics,
 )
+from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -20,8 +23,8 @@ register_amd_ci(est_time=50, stage="base-a-jit-kernel-unit", runner_config="amd"
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class TestGemma4SamplingCUDA(CustomTestCase):
     def test_statistics_bf16_output_and_changed_input_graph_replay(self):
-        if torch.cuda.get_device_capability()[0] != 10:
-            self.skipTest("Split statistics dispatch requires Blackwell")
+        if not is_cuda() or torch.cuda.get_device_capability()[0] < 8:
+            self.skipTest("Split statistics dispatch requires NVIDIA SM80+")
         logits = torch.zeros(2, 33, 65537, device="cuda")
         temperatures = torch.tensor([0.4, 0.8], device="cuda")
         _denoiser_statistics_cuda(logits, temperatures, write_soft=True)
@@ -58,6 +61,40 @@ class TestGemma4SamplingCUDA(CustomTestCase):
                 torch.testing.assert_close(
                     actual[3], actual[0].bfloat16(), rtol=0, atol=0, equal_nan=True
                 )
+
+    def test_split_statistics_peak_memory_below_compiled(self):
+        if not is_cuda() or torch.cuda.get_device_capability()[0] < 8:
+            self.skipTest("Split statistics dispatch requires NVIDIA SM80+")
+        logits = torch.randn(2, 64, 262144, device="cuda")
+        temperatures = torch.linspace(0.4, 0.8, logits.shape[0], device="cuda")
+        self.assertTrue(_use_split_denoiser_statistics(logits, temperatures))
+        # Warm both paths so compilation and kernel loading are not measured.
+        _compiled_denoiser_statistics(logits, temperatures)
+        _denoiser_statistics_cuda(logits, temperatures, write_soft=True)
+        torch.cuda.synchronize()
+
+        def peak_memory(fn):
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            base = torch.cuda.memory_allocated()
+            result = fn()
+            torch.cuda.synchronize()
+            return torch.cuda.max_memory_allocated() - base, result
+
+        compiled_peak, compiled = peak_memory(
+            lambda: _compiled_denoiser_statistics(logits, temperatures)
+        )
+        del compiled
+        split_peak, split = peak_memory(
+            lambda: _denoiser_statistics_cuda(logits, temperatures, write_soft=True)
+        )
+        del split
+        # The compiled path materializes processed logits and log-probabilities
+        # (2 x 128 MiB here) before exponentiating; the split Triton kernel
+        # merges the statistics in partial passes and only writes probabilities
+        # plus BF16 soft probabilities, so its peak must be clearly lower.
+        self.assertLess(split_peak, compiled_peak)
+        self.assertLess(split_peak, compiled_peak * 0.8)
 
     def test_full_vocabulary_statistics_and_sampling(self):
         generator = torch.Generator(device="cuda").manual_seed(123)
