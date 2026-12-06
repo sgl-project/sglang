@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 
 from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
-from .media import _image, _video
+from .media import _image, _reference_image, _video
 
 
 def _cpu_encoder_slots() -> int:
@@ -189,7 +189,7 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             if isinstance(path, list):
                 path = path[0]
             src, frames = _video(path, size, limit)
-            refs = [_image(path) for path in batch.reference_images]
+            refs = [_reference_image(path) for path in batch.reference_images]
         batch.extra.update(source=src, references=refs, valid_frames=frames)
         batch.height, batch.width = src.size(-2) * 2, src.size(-1) * 2
         return batch
