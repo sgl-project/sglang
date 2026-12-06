@@ -771,6 +771,13 @@ class HostKVCache(abc.ABC):
             device_pool, host_indices, device_indices, io_backend
         )
 
+    def load_to_device_layers_physical(
+        self, device_pool, host_indices, device_indices, layers: range, io_backend
+    ) -> bool:
+        """Load ``layers`` in one launch when that is cheaper than per-layer loads;
+        False leaves them to ``load_to_device_per_layer_physical``."""
+        return False
+
     def load_to_device_per_layer_physical(
         self,
         device_pool,
