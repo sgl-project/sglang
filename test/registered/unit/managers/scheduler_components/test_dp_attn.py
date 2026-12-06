@@ -361,6 +361,86 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertEqual(carry.seconds, 0.0)
 
 
+class TestDecodeToExtendConversionVote(CustomTestCase):
+    """A decode batch votes for the prefill graph only when its 1-token extend
+    view can represent every row. Beam requests cannot: the converted batch
+    takes the prefill result path, which commits them per-req instead of
+    through the batch decode fold, and member rows carry no req."""
+
+    def _vote(self, *, beam, backend_vote=None):
+        runner = Mock(spec=dp_attn.PrefillCudaGraphRunner)
+        runner.enable_lora = False
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner._backend_vote_prefill_cuda_graph = backend_vote
+        runner.can_replay_locally.return_value = True
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 2,
+            seq_lens_cpu=torch.tensor([300, 41], dtype=torch.int64),
+            return_logprob=False,
+            has_grammar=False,
+            multimodal_inputs=None,
+            reqs=[
+                SimpleNamespace(beam_group=Mock() if beam else None),
+                SimpleNamespace(beam_group=None),
+            ],
+        )
+        with (
+            patch.object(
+                dp_attn, "get_moe_a2a_backend", return_value=Mock(is_none=lambda: True)
+            ),
+            patch.object(dp_attn, "uses_ssm_state", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_memory",
+                return_value=SimpleNamespace(enable_hisparse=False),
+            ),
+            patch.object(
+                dp_attn,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    overlap=SimpleNamespace(enable_two_batch_overlap=False)
+                ),
+            ),
+            patch.object(dp_attn, "get_cp_strategy", return_value=None),
+        ):
+            return dp_attn._local_prefill_cuda_graph_vote(
+                local_batch=batch,
+                num_tokens=2,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                model_config=object(),
+            )
+
+    def test_plain_decode_batch_votes_for_conversion(self):
+        self.assertTrue(self._vote(beam=False))
+
+    def test_beam_request_blocks_conversion(self):
+        self.assertFalse(self._vote(beam=True))
+
+    def test_backend_vote_sees_the_converted_one_token_extend(self):
+        """The backend judges a decode batch as the extend `convert_decode_to_extend`
+        builds: one token per request, with `seq_len - 1` as its prefix."""
+        backend_vote = Mock(return_value=True)
+
+        self.assertTrue(self._vote(beam=False, backend_vote=backend_vote))
+
+        backend_vote.assert_called_once()
+        view = backend_vote.call_args.args[0]
+        self.assertEqual(view.extend_lens, [1, 1])
+        self.assertEqual(view.prefix_lens, [299, 40])
+        self.assertEqual(view.extend_logprob_start_lens, [0, 0])
+        self.assertFalse(view.return_logprob)
+
+    def test_backend_veto_keeps_a_decode_rank_eager(self):
+        """A backend that refuses the converted batch makes this rank vote eager, so
+        it cannot fall back after the sync while a peer replays the graph."""
+        self.assertFalse(self._vote(beam=False, backend_vote=Mock(return_value=False)))
+
+
 class TestPrefillCudaGraphVote(CustomTestCase):
     def _vote(self, mode, *, mm=None):
         runner_cls = dp_attn.PrefillCudaGraphRunner
