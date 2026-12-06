@@ -27,10 +27,12 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
     get_pp_indices,
@@ -74,6 +76,7 @@ from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     TopK,
     TopKOutputChecker,
+    TopKOutputFormat,
     capture_routed_experts_if_allowed,
     is_expert_remapping_enabled,
 )
@@ -114,7 +117,10 @@ from sglang.srt.models.utils import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
+    get_lora,
     get_parallel,
+    get_platform,
     get_stream,
 )
 from sglang.srt.utils import (
@@ -368,7 +374,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             num_fused_shared_experts=self.num_fused_shared_experts,
             inplace=not _needs_hidden_after_experts,
             enable_qwen35_fp8_deferred_finalize=(
-                config.model_type == "qwen3_5_moe_text" and uses_cutedsl_ar_fusion()
+                (config.model_type == "qwen3_5_moe_text" and uses_cutedsl_ar_fusion())
+                or (
+                    _is_cuda
+                    and not _is_hip
+                    and not self.enable_shared_expert_fusion
+                    and config.model_type in ("qwen4_exp_text", "qwen4_moe_text")
+                )
             ),
         )
         self.topk.bind_runner_backend(
@@ -436,10 +448,23 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
+        self._gated_gate_up_weight = None
+        self._gated_inter_dim = 0
+        self._tiny_router_max_tokens = 0
+        self._tiny_router_align = 32
+        if _is_cuda and not _is_hip and torch.cuda.is_available():
+            arch = current_arch()
+            if arch.cuda is not None and arch.cuda.is_sm_at_least(9):
+                from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+
+                if can_use_tiny_gemm(config.num_experts, config.hidden_size):
+                    self._tiny_router_max_tokens = 16
+                    self._tiny_router_align = arch.cuda.max_vec_bytes
         self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
+        self._router_quant_overlap_spec = None
 
     def get_moe_weights(self):
         return [
@@ -722,18 +747,135 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.experts.supports_deferred_finalize and self.shared_expert is not None
         )
 
+    def _resolve_router_quant_overlap_spec(self):
+        if (
+            not _is_cuda
+            or _is_hip
+            or self.alt_stream is None
+            or self._use_mega_moe
+            or not self.moe_a2a_backend.is_none()
+            or not get_platform().is_blackwell
+            or get_exec().moe.enable_paged_experts
+            or get_lora().enable_lora
+            or get_lora().lora_paths
+        ):
+            return False
+
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+
+        experts = self.experts
+        if (
+            type(experts) is not FusedMoE
+            or experts._use_ascend_fuseep
+            or experts._mega_moe_nvfp4
+            or not isinstance(experts.dispatcher, StandardDispatcher)
+            or experts.dispatcher.fp4_allgather
+        ):
+            return False
+
+        quant_method = experts.quant_method
+        if isinstance(quant_method, Fp8MoEMethod):
+            backend = quant_method.get_moe_runner_backend(experts)
+            weight_block_size = quant_method.weight_block_size
+            if (
+                backend is not None
+                and (
+                    backend.is_flashinfer_trtllm()
+                    or backend.is_flashinfer_trtllm_routed()
+                )
+                and quant_method.block_quant
+                and not quant_method.use_mxfp8
+                and not quant_method.is_fp4_expert
+                and weight_block_size is not None
+                and len(weight_block_size) == 2
+                and experts.hidden_size % weight_block_size[1] == 0
+            ):
+                return ("fp8_group", int(weight_block_size[1]))
+            return False
+
+        if isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
+            backend = quant_method.get_moe_runner_backend(experts)
+            if (
+                backend is not None
+                and (
+                    backend.is_flashinfer_trtllm()
+                    or backend.is_flashinfer_trtllm_routed()
+                )
+                and experts.trtllm_padded_hidden_size is None
+            ):
+                if quant_method.quant_config.use_per_token_activation:
+                    return ("nvfp4_per_token", None)
+                if experts.w13_input_scale_quant is not None:
+                    return ("nvfp4_static", None)
+        return False
+
+    def _can_overlap_router_quant(self, hidden_states: torch.Tensor) -> bool:
+        if (
+            not envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.get()
+            or is_in_tc_piecewise_cuda_graph()
+            or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] <= 0
+        ):
+            return False
+        if self._router_quant_overlap_spec is None:
+            self._router_quant_overlap_spec = self._resolve_router_quant_overlap_spec()
+        return bool(self._router_quant_overlap_spec)
+
+    def _pre_quant_routed_input(self, hidden_states: torch.Tensor):
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+        kind, param = self._router_quant_overlap_spec
+        if kind == "fp8_group":
+            return flashinfer_trtllm.quantize_fp8_group_input(hidden_states, param)
+        if kind == "nvfp4_per_token":
+            return flashinfer_trtllm.quantize_nvfp4_per_token_input(hidden_states)
+        return flashinfer_trtllm.quantize_nvfp4_static_input(
+            hidden_states, self.experts.w13_input_scale_quant
+        )
+
     def _forward_router_experts(
         self,
         hidden_states: torch.Tensor,
         *,
         defer_finalize: bool = False,
+        pre_quant: Optional[Tuple] = None,
     ):
         if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
         # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
+        if (
+            self._tiny_router_max_tokens > 0
+            and 1 <= hidden_states.shape[0] <= self._tiny_router_max_tokens
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.data_ptr() % self._tiny_router_align == 0
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.gate.weight.is_contiguous()
+            and self.gate.weight.data_ptr() % self._tiny_router_align == 0
+            and not is_batch_invariant_mode_enabled()
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            # tiny_gemm triggers PDL dependents before its store epilogue; without an
+            # intervening on-stream quant kernel, trtllm_moe can read stale logits.
+            router_logits = tiny_gemm_bf16(
+                hidden_states,
+                self.gate.weight,
+                out_dtype=torch.bfloat16,
+                enable_pdl=pre_quant is None,
+            )
+        else:
+            router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
@@ -745,11 +887,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 raise RuntimeError(
                     "Qwen deferred finalize requires logits-based bypassed TopK"
                 )
-            return self.experts.forward_deferred_finalize(hidden_states, topk_output)
+            return self.experts.forward_deferred_finalize(
+                hidden_states, topk_output, pre_quant_input=pre_quant
+            )
         if self.enable_shared_expert_fusion and TopKOutputChecker.format_is_standard(
             topk_output
         ):
             topk_output = self._append_shared_to_topk_output(topk_output, hidden_states)
+        if pre_quant is not None:
+            return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
         return self.experts(hidden_states, topk_output)
 
     def _gate_shared_output_out_of_place(
@@ -765,26 +911,155 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output,
         )
 
+    def _gated_shared_expert_ready(self) -> bool:
+        if self._gated_gate_up_weight is not None:
+            return True
+        if (
+            self.shared_expert is None
+            or self.shared_expert_gate is None
+            or torch.cuda.is_current_stream_capturing()
+            or get_exec().features.enable_memory_saver
+        ):
+            return False
+        gate_up = self.shared_expert.gate_up_proj.weight
+        gate = self.shared_expert_gate.weight
+        if (
+            gate_up.dtype != torch.bfloat16
+            or gate.dtype != torch.bfloat16
+            or gate_up.dim() != 2
+            or not gate_up.is_contiguous()
+            or gate.shape != (1, gate_up.shape[1])
+        ):
+            return False
+        rows = gate_up.shape[0]
+        weight = gate_up.new_zeros(rows + 16, gate_up.shape[1])
+        weight[:rows].copy_(gate_up)
+        weight[rows].copy_(gate.view(-1))
+        # Rebind parameter storage to views of the packed buffer so weight reloads stay live.
+        gate_up.data = weight[:rows]
+        gate.data = weight[rows : rows + 1]
+        self._gated_gate_up_weight = weight
+        self._gated_inter_dim = rows // 2
+        return True
+
+    def _forward_gated_shared_expert(self, hidden_states: torch.Tensor):
+        from sglang.kernels.ops.moe.moe_shared_gate_act import (
+            silu_and_mul_sigmoid_gate,
+        )
+
+        gate_up = F.linear(hidden_states, self._gated_gate_up_weight)
+        shared_output, _ = self.shared_expert.down_proj(
+            silu_and_mul_sigmoid_gate(gate_up, self._gated_inter_dim)
+        )
+        return shared_output
+
+    def _can_fuse_finalize_gate(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        use_fused_gate: bool,
+        defer_finalize: bool,
+    ) -> bool:
+        num_tokens, hidden_dim = hidden_states.shape
+        return (
+            use_fused_gate
+            and _is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and (
+                (hidden_dim == 2560 and self.topk.topk_config.top_k == 10)
+                or (
+                    hidden_dim == 2048
+                    and self.num_experts == 256
+                    and self.topk.topk_config.top_k == 8
+                )
+            )
+            and not defer_finalize
+            and num_tokens > 0
+            and self.moe_a2a_backend.is_none()
+            and not get_flags().capture.enable_torch_compile
+            and not torch.compiler.is_compiling()
+            and self.supports_deferred_finalize
+            and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
+        )
+
+    def _apply_fused_finalize_gate(
+        self,
+        hidden_states: torch.Tensor,
+        deferred,
+        shared_output: torch.Tensor,
+        num_tokens: int,
+        *,
+        use_cuda_finalize: bool,
+    ) -> torch.Tensor:
+        gemm2_out = deferred.gemm2_out.view(-1, deferred.gemm2_out.shape[-1])
+        perm = deferred.expanded_idx_to_permuted_idx.view(-1)[
+            : num_tokens * deferred.top_k
+        ]
+        weights = deferred.expert_weights.view(-1, deferred.top_k)[:num_tokens]
+        if use_cuda_finalize:
+            from sglang.kernels.ops.moe.moe_finalize_fuse_shared import (
+                moe_finalize_fuse_shared,
+            )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                trtllm_moe_enable_pdl,
+            )
+
+            return moe_finalize_fuse_shared(
+                gemm2_out,
+                perm,
+                weights,
+                shared_output,
+                deferred.top_k,
+                enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+            )
+        from sglang.kernels.ops.moe.moe_finalize_gate_add import moe_finalize_gate_add
+
+        return moe_finalize_gate_add(
+            gemm2_out,
+            perm,
+            weights,
+            hidden_states,
+            self.shared_expert_gate.weight.view(-1),
+            shared_output,
+            deferred.top_k,
+        )
+
     def forward_normal_dual_stream(
         self,
         hidden_states: torch.Tensor,
         use_fused_gate: bool = False,
         defer_finalize: bool = False,
+        fused_finalize_gate: bool = False,
+        gate_shared_output: bool = False,
+        fold_shared_gate: bool = False,
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
 
-        if defer_finalize:
+        if defer_finalize or fused_finalize_gate:
             # Keep routed FC2 on the current stream as finalize's PDL dependency;
             # the shared branch reads the same input and writes a separate output.
             self.alt_stream.wait_stream(current_stream)
+            pre_quant = None
+            if self._can_overlap_router_quant(hidden_states):
+                with torch.cuda.stream(self.alt_stream):
+                    pre_quant = self._pre_quant_routed_input(hidden_states)
+                    ready = self.alt_stream.record_event()
+                pre_quant = pre_quant._replace(ready=ready)
             router_output = self._forward_router_experts(
-                hidden_states, defer_finalize=True
+                hidden_states, defer_finalize=True, pre_quant=pre_quant
             )
             with torch.cuda.stream(self.alt_stream):
-                shared_output = self._forward_shared_experts(
-                    hidden_states, apply_gate=False
-                )
-                if shared_output is not None:
+                if fold_shared_gate:
+                    shared_output = self._forward_gated_shared_expert(hidden_states)
+                else:
+                    shared_output = self._forward_shared_experts(
+                        hidden_states, apply_gate=False
+                    )
+                if (
+                    (defer_finalize or gate_shared_output)
+                    and not fold_shared_gate
+                    and shared_output is not None
+                ):
                     shared_output = self._gate_shared_output_out_of_place(
                         hidden_states, shared_output
                     )
@@ -792,6 +1067,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
+        pre_quant = None
+        if self._can_overlap_router_quant(hidden_states):
+            pre_quant = self._pre_quant_routed_input(hidden_states)
+            pre_quant = pre_quant._replace(ready=current_stream.record_event())
         shared_output = (
             self._forward_shared_experts(
                 hidden_states.clone(), apply_gate=not use_fused_gate
@@ -817,7 +1096,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # ===== END TO BE REFACTORED ====
 
         with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+            router_output = self._forward_router_experts(
+                hidden_states, pre_quant=pre_quant
+            )
 
         current_stream.wait_stream(self.alt_stream)
 
@@ -855,6 +1136,18 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
         )
+        fused_finalize_gate = self._can_fuse_finalize_gate(
+            hidden_states,
+            use_fused_gate=use_fused_gate,
+            defer_finalize=defer_finalize,
+        )
+        finalize_gated_shared = (
+            fused_finalize_gate and envs.SGLANG_OPT_MOE_FINALIZE_GATE_CUDA.get()
+        )
+        fold_shared_gate = finalize_gated_shared and self._gated_shared_expert_ready()
+        gate_shared_output = defer_finalize or (
+            finalize_gated_shared and not fold_shared_gate
+        )
 
         if hidden_states.shape[0] == 0:
             # M=0 guard for idle DP ranks: skip shared_experts and gate
@@ -877,18 +1170,39 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_states,
                 use_fused_gate=use_fused_gate,
                 defer_finalize=defer_finalize,
+                fused_finalize_gate=fused_finalize_gate,
+                gate_shared_output=gate_shared_output,
+                fold_shared_gate=fold_shared_gate,
+            )
+        elif fold_shared_gate:
+            shared_output = self._forward_gated_shared_expert(hidden_states)
+            final_hidden_states = self._forward_router_experts(
+                hidden_states, defer_finalize=True
             )
         else:
             shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not use_fused_gate and not defer_finalize
+                hidden_states,
+                apply_gate=not use_fused_gate
+                and not defer_finalize
+                and not fused_finalize_gate,
             )
-            if defer_finalize and shared_output is not None:
+            if gate_shared_output and shared_output is not None:
                 shared_output = self._gate_shared_output_out_of_place(
                     hidden_states, shared_output
                 )
             final_hidden_states = self._forward_router_experts(
-                hidden_states, defer_finalize=defer_finalize
+                hidden_states, defer_finalize=defer_finalize or fused_finalize_gate
             )
+
+        if fused_finalize_gate:
+            final_hidden_states = self._apply_fused_finalize_gate(
+                hidden_states,
+                final_hidden_states,
+                shared_output,
+                num_tokens,
+                use_cuda_finalize=finalize_gated_shared,
+            )
+            shared_output = None
 
         if defer_finalize:
             if shared_output is None:

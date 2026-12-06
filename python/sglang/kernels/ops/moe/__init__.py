@@ -467,3 +467,19 @@ for _fn in (
         )
     )
 del _fn
+register_kernel(
+    KernelSpec(
+        op="moe.moe_finalize_gate_add",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_finalize_gate_add:moe_finalize_gate_add",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.silu_and_mul_sigmoid_gate",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_shared_gate_act:silu_and_mul_sigmoid_gate",
+        capabilities=CUDA_ONLY,
+    )
+)
