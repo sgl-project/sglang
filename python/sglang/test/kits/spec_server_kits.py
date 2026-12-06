@@ -705,6 +705,31 @@ class SpecGrammarKit:
         json.loads(out["text"])
 
 
+class SpecSampledVerifyKit:
+    """A temperature > 0 request must be sampled at verify; a verify that commits
+    the target argmax returns the same text for every seed."""
+
+    def test_sampled_request_is_not_argmax(self):
+        texts = set()
+        for seed in range(4):
+            response = requests.post(
+                self.base_url + "/generate",
+                json={
+                    "text": "Once upon a time",
+                    "sampling_params": {
+                        "temperature": 1.0,
+                        "max_new_tokens": 32,
+                        "sampling_seed": seed,
+                    },
+                },
+                timeout=300,
+            )
+            response.raise_for_status()
+            texts.add(response.json()["text"])
+        # At least 3 of 4, not 2: bf16 near-ties can split an argmax run in two.
+        self.assertGreaterEqual(len(texts), 3, texts)
+
+
 class SpecSamplingMaskKit:
     """return_sampling_mask on a mixed greedy/sampling batch: one mask per output
     token, each output token inside its mask, and greedy rows as singletons."""
