@@ -218,6 +218,13 @@ class BailingMoeForCausalLMNextN(nn.Module):
             return 0
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config)
 
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        # The MTP layer's limits sit after the target decoder layers' entries.
+        if not _is_bailing_moe_v3_config(hf_config):
+            return ()
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(hf_config)
+
     def __init__(
         self,
         config: PretrainedConfig,

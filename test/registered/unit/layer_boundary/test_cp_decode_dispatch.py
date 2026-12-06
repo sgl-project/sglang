@@ -27,7 +27,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class Norm(torch.nn.Module):
@@ -138,15 +138,9 @@ class TestCpDecodeDispatch(CustomTestCase):
                     self.assertEqual(
                         getattr(cp_edge, field), getattr(original_cp_edge, field)
                     )
-                for field in ("gather", "take_back", "reduce_scatter"):
-                    self.assertIs(
-                        getattr(cp_edge.cp_moves, field),
-                        getattr(original_cp_edge.cp_moves, field),
-                    )
-                # Each construction creates a fresh group accessor closure.
+                self.assertIs(cp_edge.incoming.cp_policy, cp_edge.outgoing.cp_policy)
                 self.assertIs(
-                    cp_edge.cp_moves.reduce_scatter_group(),
-                    original_cp_edge.cp_moves.reduce_scatter_group(),
+                    cp_edge.incoming.cp_policy, original_cp_edge.incoming.cp_policy
                 )
 
                 for mode in (
@@ -219,7 +213,8 @@ class TestCpDecodeDispatch(CustomTestCase):
                         )
                         # Ordinary rows must never take the CP MoE gather.
                         self.assertEqual(
-                            ffn.plan.edges[variant].cp_moves is not None, cp_rows
+                            ffn.plan.edges[variant].incoming.cp_policy is not None,
+                            cp_rows,
                         )
                         with ctx.maybe_use_decode_attn_tp(
                             fb, [layer], defer_all_reduce=True
