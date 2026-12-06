@@ -235,6 +235,7 @@ from sglang.srt.utils.json_response import (
 )
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.process import available_cpu_count
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -3018,6 +3019,28 @@ def _run_granian_server(
         server.serve()
 
 
+# Measured on H200: 4 threads cut an 88 MB feature copy from ~870 ms of CPU to ~60 ms
+# on 94 CPUs; 1 thread slowed CPU image preprocessing enough to raise TTFT by half.
+_TOKENIZER_INTRA_OP_THREADS = 4
+
+
+def _limit_tokenizer_intra_op_threads() -> None:
+    """Size torch's intra-op thread pool in the process that runs the tokenizer.
+
+    torch defaults to one OpenMP thread per CPU, and after every parallel op
+    each of them spins before it sleeps, so the tokenizer's feature copies burn
+    several cores. Every thread that runs a parallel op gets its own pool of
+    this size, including processor and I/O worker threads. Multi-tokenizer
+    workers already run one thread each. OMP_NUM_THREADS or MKL_NUM_THREADS,
+    when set, still decide.
+    """
+    if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
+        return
+    threads = min(_TOKENIZER_INTRA_OP_THREADS, available_cpu_count())
+    torch.set_num_threads(threads)
+    logger.info("Tokenizer process: %d torch intra-op threads.", threads)
+
+
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     """Bind host:port before the model load, for the HTTP server to listen on.
 
@@ -3336,6 +3359,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
         (
