@@ -221,12 +221,18 @@ def _router_policy(frontend_args: dict) -> str | None:
 
 def _router_cli_args(config: dict) -> list:
     args = []
+    # disable-retries wins over retry-max-retries, as it does in the gateway.
+    retries_off = any(
+        key.replace("_", "-") == "disable-retries" and value is True
+        for key, value in config.items()
+    )
     for key, value in config.items():
         key = key.replace("_", "-")
         if key == "policy":
             args += ["--policy", _router_policy(config)]
         elif key == "retry-max-retries":
-            args += ["--retry-max-attempts", str(int(value) + 1)]
+            if not retries_off:
+                args += ["--retry-max-attempts", str(int(value) + 1)]
         elif key == "disable-retries":
             if value is True:
                 args += ["--retry-max-attempts", "1"]

@@ -192,6 +192,8 @@ export const AgentX = ({ data: input }) => {
     const served = flag(worker, "--served-model-name") || model;
     const urls = [];
     const rest = [];
+    // --disable-retries wins over --retry-max-retries, as it does in the gateway.
+    const retriesOff = (b.args || []).some((a) => a[0] === "--disable-retries");
     for (const a of b.args || []) {
       if (a[0] === "--prefill" || a[0] === "--decode") urls.push(a[1]);
       else if (a[0] === "--worker-urls") urls.push(...a.slice(1));
@@ -202,7 +204,7 @@ export const AgentX = ({ data: input }) => {
       // The recipe bounds the whole request; sgl-router bounds the time to response headers,
       // the silence between chunks and the request lifetime separately.
       else if (a[0] === "--request-timeout-secs") rest.push(a, ["--stream-idle-timeout-secs", a[1]], ["--stale-request-timeout-secs", a[1]]);
-      else if (a[0] === "--retry-max-retries") rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]);
+      else if (a[0] === "--retry-max-retries") { if (!retriesOff) rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]); }
       else if (a[0] === "--disable-retries") rest.push(["--retry-max-attempts", "1"]);
       else if (!ROUTER_FLAGS_DROPPED.has(a[0])) rest.push(a);
     }
