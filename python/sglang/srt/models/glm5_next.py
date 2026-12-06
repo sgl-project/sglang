@@ -91,6 +91,11 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_loader.encoder_split import (
+    EncoderSplit,
+    builds_encoder,
+    builds_language_model,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -1391,6 +1396,9 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
+    encoder_split = EncoderSplit(
+        checkpoint_prefixes=("model.visual.",), module_prefixes=("visual.",)
+    )
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
@@ -1440,8 +1448,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
-        self.encoder_only = bool(getattr(config, "encoder_only", False))
-        self.language_only = bool(getattr(config, "language_only", False))
+        self.encoder_only = not builds_language_model(config)
 
         self.fuse_qkv_a_proj = (
             not self.encoder_only
@@ -1501,7 +1508,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only:
+        if builds_encoder(config):
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
@@ -1933,12 +1940,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         weight_names = []
         for name, loaded_weight in weights:
-            is_visual_weight = "visual" in name
-            if getattr(self, "encoder_only", False) and not is_visual_weight:
-                continue
-            if getattr(self, "language_only", False) and is_visual_weight:
-                continue
-
             if "language_model." in name:
                 name = name.replace("language_model.", "")
             if "model.visual." in name:

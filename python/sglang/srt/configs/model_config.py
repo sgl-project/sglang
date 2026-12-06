@@ -1151,7 +1151,10 @@ class ModelConfig:
             quantize_and_serve=cfg.quantize_and_serve,
             override_config_file=override_config_file,
             is_multi_layer_eagle=cfg.enable_multi_layer_eagle,
-            language_only=cfg.language_only,
+            # Adaptive dispatch encodes some requests locally, so keeps the encoder.
+            language_only=(
+                cfg.language_only and not cfg.enable_adaptive_dispatch_to_encoder
+            ),
             language_model_only=cfg.language_model_only,
             encoder_only=cfg.encoder_only,
             is_draft_model=is_draft_model,
@@ -2957,7 +2960,7 @@ def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
 
 
-# --language-only builds no encoder for these, so images cannot fall back to local work
+# Language-only servers of these never run a local encoder, even with adaptive dispatch
 _encoderless_language_only_archs = [
     "DeepseekV4ForCausalLM",
     "KimiK3ForConditionalGeneration",

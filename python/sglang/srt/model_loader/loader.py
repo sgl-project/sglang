@@ -102,6 +102,11 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.model_loader.encoder_split import (
+    CheckpointFilter,
+    check_built_modules,
+    checkpoint_filter,
+)
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
@@ -368,6 +373,7 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    check_built_modules(model, model_config.hf_config)
     return model
 
 
@@ -504,6 +510,9 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        weight_filter: Optional[CheckpointFilter] = None
+        """Selects the half of a multimodal checkpoint an EPD role reads."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -518,6 +527,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                weight_filter=checkpoint_filter(model, model_config.hf_config),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -569,6 +579,7 @@ class DefaultModelLoader(BaseModelLoader):
         fall_back_to_pt: bool,
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        weight_filter: Optional[CheckpointFilter] = None,
     ) -> Tuple[str, List[str], bool]:
         """Prepare weights for the model.
 
@@ -614,12 +625,23 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns = allow_patterns_overrides
 
         if not is_local:
+            role_files = None
+            if weight_filter is not None and index_file is not None:
+                index_path = download_safetensors_index_file_from_hf(
+                    model_name_or_path,
+                    index_file,
+                    self.load_config.download_dir,
+                    revision,
+                )
+                if index_path is not None:
+                    role_files = weight_filter.files_to_read(index_path)
             hf_folder = download_weights_from_hf(
                 model_name_or_path,
                 self.load_config.download_dir,
                 allow_patterns,
                 revision,
                 ignore_patterns=self.load_config.ignore_patterns,
+                files=role_files,
             )
         else:
             hf_folder = model_name_or_path
@@ -637,10 +659,7 @@ class DefaultModelLoader(BaseModelLoader):
             if len(hf_weights_files) > 0:
                 if pattern.endswith(".safetensors"):
                     use_safetensors = True
-                # The default patterns are alternative formats; a model's
-                # overrides together name every file it reads.
-                if allow_patterns_overrides is None:
-                    break
+                break
 
         if use_safetensors and index_file is not None:
             # For models like Mistral-7B-Instruct-v0.3
@@ -655,16 +674,26 @@ class DefaultModelLoader(BaseModelLoader):
                     self.load_config.download_dir,
                     revision,
                 )
+            validate_patterns = (
+                allow_patterns if allow_patterns_overrides is not None else None
+            )
+            local_index = os.path.join(hf_folder, index_file)
+            if weight_filter is not None and os.path.isfile(local_index):
+                # The shards of the other EPD role may be absent.
+                validate_patterns = weight_filter.files_to_read(local_index)
             hf_weights_files = filter_duplicate_safetensors_files(
                 hf_weights_files,
                 hf_folder,
                 index_file,
-                allow_patterns=(
-                    allow_patterns if allow_patterns_overrides is not None else None
-                ),
+                allow_patterns=validate_patterns,
             )
         else:
             hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
+
+        if weight_filter is not None and use_safetensors:
+            hf_weights_files = weight_filter.filter_files(
+                hf_weights_files, hf_folder, index_file
+            )
 
         if len(hf_weights_files) == 0:
             raise RuntimeError(
@@ -701,6 +730,8 @@ class DefaultModelLoader(BaseModelLoader):
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
+        # Whether the iterator below already skips tensors the weight filter drops.
+        filtered = False
 
         if resolved_source is None:
             hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
@@ -709,6 +740,7 @@ class DefaultModelLoader(BaseModelLoader):
                 source.fall_back_to_pt,
                 source.allow_patterns_overrides,
                 source.safetensors_index_file,
+                source.weight_filter,
             )
             if use_safetensors and source.model_config is not None:
                 hf_weights_files = maybe_add_mtp_safetensors(
@@ -801,7 +833,9 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    name_filter=source.weight_filter,
                 )
+                filtered = source.weight_filter is not None
             else:
                 if "max_inflight_bytes" in extra_config:
                     logger.warning(
@@ -814,7 +848,9 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    name_filter=source.weight_filter,
                 )
+                filtered = source.weight_filter is not None
 
         else:
             if use_multithread:
@@ -831,6 +867,11 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)
+
+        if source.weight_filter is not None:
+            weights_iterator = source.weight_filter.wrap(
+                weights_iterator, filtered=filtered
+            )
 
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(
@@ -897,6 +938,7 @@ class DefaultModelLoader(BaseModelLoader):
                 source.fall_back_to_pt,
                 source.allow_patterns_overrides,
                 source.safetensors_index_file,
+                source.weight_filter,
             )
             if use_safetensors and source.model_config is not None:
                 weight_files = maybe_add_mtp_safetensors(

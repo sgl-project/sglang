@@ -2879,7 +2879,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
-                    if "visual" in name or self.config.encoder_only:
+                    if "visual" in name:
                         continue
                     # Anyway, this is an expert weight and should not be
                     # attempted to load as other weights later

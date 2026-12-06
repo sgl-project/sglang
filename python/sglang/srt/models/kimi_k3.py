@@ -123,6 +123,11 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_loader.encoder_split import (
+    EncoderSplit,
+    builds_encoder,
+    builds_language_model,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -4447,10 +4452,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
         preserve_media_metadata=True,
     )
 
-    # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.
-    encoder_only_safetensors_weight_prefixes = (
-        "vision_tower.",
-        "mm_projector.",
+    encoder_split = EncoderSplit(
+        checkpoint_prefixes=("vision_tower.", "mm_projector."),
+        module_prefixes=("vision_tower.", "mm_projector."),
     )
 
     hf_to_sglang_mapper = WeightsMapper(
@@ -4477,7 +4481,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self._skip_vision = config.language_only or config.language_model_only
+        self._skip_vision = not builds_encoder(config)
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
@@ -4486,7 +4490,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.mm_projector = None
 
         self.language_model = None
-        if not config.encoder_only:
+        if builds_language_model(config):
             quant_description = getattr(quant_config, "quant_description", {})
             uses_wrapper_quant_prefix = any(
                 isinstance(name, str) and name.startswith("language_model.")
