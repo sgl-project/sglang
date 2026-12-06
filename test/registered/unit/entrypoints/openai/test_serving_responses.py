@@ -1223,5 +1223,30 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
+def test_harmony_context_continues_after_tool_output():
+    """Bug regression: a non-streamed turn after a builtin tool result failed
+    with "Unexpected token ... expecting start token"; each turn must parse
+    from its first token and keep every message once."""
+    call = (
+        Message.from_role_and_content(Role.ASSISTANT, "print(1)")
+        .with_channel("commentary")
+        .with_recipient("python")
+    )
+    final = Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel("final")
+    tool_output = Message.from_author_and_content(
+        Author.new(Role.TOOL, "python"), "1"
+    ).with_recipient("assistant")
+
+    context = HarmonyContext([], {})
+    for chunk in _harmony_turn_chunks(_harmony_turn_ids(call), stream=False):
+        context.append_output(chunk)
+    context.append_output([tool_output])
+    context.render_for_completion()
+    for chunk in _harmony_turn_chunks(_harmony_turn_ids(final), stream=False):
+        context.append_output(chunk)
+
+    assert context.messages == [call, tool_output, final]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
