@@ -125,9 +125,10 @@ def _build_peak(pool_size: int, lock_prefixes: bool):
 
 class TestMambaRatioEnvGate(CustomTestCase):
     """SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK gates the pool ratio: off restores the
-    original base 3 (overlap 5, lazy 4, no_buffer 3), on drops the base to 2
-    (overlap 4, lazy 3) while no_buffer stays 3. Guards the flag wiring so the
-    ratio can never drift out of sync with whether the decode lock is skipped."""
+    original base 3 (overlap 5, lazy 5, no_buffer 3), on drops the base to 2
+    (overlap 4, lazy 4) while no_buffer stays 3. Lazy defers the initial
+    tracking slot but not peak capacity. Guards the flag wiring so the ratio can
+    never drift out of sync with whether the decode lock is skipped."""
 
     @staticmethod
     def _ratio(*, extra_buffer, lazy, disable_overlap, skip, host_only=False):
@@ -158,6 +159,33 @@ class TestMambaRatioEnvGate(CustomTestCase):
                 enable_hierarchical_cache=host_only,
             ):
                 return KVCacheConfigurator._calculate_mamba_ratio(fake)
+
+    def test_lazy_extra_buffer_ratio_matches_peak_slots(self):
+        # Lazy defers initial allocation, but capacity must cover the peak
+        # (the same number of slots admission spends per request).
+        self.assertEqual(
+            self._ratio(extra_buffer=True, lazy=True, disable_overlap=False, skip=False),
+            5,
+        )
+        self.assertEqual(
+            self._ratio(extra_buffer=True, lazy=True, disable_overlap=False, skip=True),
+            4,
+        )
+        self.assertEqual(
+            self._ratio(
+                extra_buffer=True,
+                lazy=True,
+                disable_overlap=False,
+                skip=False,
+                host_only=True,
+            ),
+            3,
+        )
+        # Non-lazy overlap keeps the same peak ratio.
+        self.assertEqual(
+            self._ratio(extra_buffer=True, lazy=False, disable_overlap=False, skip=False),
+            5,
+        )
 
     def test_lazy_donation_releases_only_its_prefix_state(self):
         from sglang.srt import runtime_context as rc
