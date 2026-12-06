@@ -1,4 +1,5 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/test_batch_invariance.py
+import itertools
 import math
 import unittest
 import unittest.mock
@@ -364,6 +365,44 @@ class TestMeanDim(CustomTestCase):
             self.assertTrue(
                 torch.equal(batch_invariant_ops.mean_dim(x[:m], dim=-2), full[:m])
             )
+
+
+class TestAddmm(CustomTestCase):
+    def test_scaled_and_broadcast_bias_match_aten(self):
+        """addmm rejected beta/alpha with a TypeError and asserted on any bias
+        that is not a 1-D row, such as the identity in ERNIE-5.5's weight fold,
+        torch.addmm(eye, v, u.t())."""
+        M, K, N = 33, 256, 48
+        a = torch.randn(M, K, dtype=torch.bfloat16)
+        b = torch.randn(K, N, dtype=torch.bfloat16)
+        biases = {
+            "row": torch.randn(N, dtype=torch.bfloat16),
+            "row_2d": torch.randn(1, N, dtype=torch.bfloat16),
+            "column": torch.randn(M, 1, dtype=torch.bfloat16),
+            "matrix": torch.randn(M, N, dtype=torch.bfloat16),
+        }
+        scales = [(1, 1), (0.5, 1), (1, 2.0), (0, 1)]
+        for (name, bias), (beta, alpha) in itertools.product(biases.items(), scales):
+            with self.subTest(bias=name, beta=beta, alpha=alpha):
+                ref = torch.addmm(
+                    bias.float(), a.float(), b.float(), beta=beta, alpha=alpha
+                )
+                first_row_bias = bias[:1] if bias.shape[0] == M else bias
+                with set_batch_invariant_mode(True):
+                    out = torch.addmm(bias, a, b, beta=beta, alpha=alpha)
+                    first_row = torch.addmm(
+                        first_row_bias, a[:1], b, beta=beta, alpha=alpha
+                    )
+                torch.testing.assert_close(out.float(), ref, atol=0.5, rtol=2e-2)
+                self.assertTrue(torch.equal(first_row, out[:1]))
+
+    def test_zero_beta_ignores_nan_bias(self):
+        a = torch.randn(4, 64, dtype=torch.bfloat16)
+        b = torch.randn(64, 8, dtype=torch.bfloat16)
+        bias = torch.full((4, 8), float("nan"), dtype=torch.bfloat16)
+        with set_batch_invariant_mode(True):
+            out = torch.addmm(bias, a, b, beta=0)
+        self.assertFalse(out.isnan().any())
 
 
 if __name__ == "__main__":

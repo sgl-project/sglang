@@ -909,8 +909,17 @@ def mm_out_batch_invariant(
     return out.copy_(matmul_persistent(a, b))
 
 
-def addmm_batch_invariant(bias, a, b):
-    return matmul_persistent(a, b, bias=bias)
+def addmm_batch_invariant(bias, a, b, *, beta=1, alpha=1):
+    if beta == 1 and alpha == 1 and bias.dim() == 1 and bias.shape[0] == b.shape[1]:
+        return matmul_persistent(a, b, bias=bias)
+    # The fused bias is an unscaled row vector; anything else is applied here.
+    out = matmul_persistent(a, b)
+    if alpha != 1:
+        out.mul_(alpha)
+    # As in aten, beta == 0 ignores bias, including any NaN or inf in it.
+    if beta != 0:
+        out.add_(bias, alpha=beta)
+    return out
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
