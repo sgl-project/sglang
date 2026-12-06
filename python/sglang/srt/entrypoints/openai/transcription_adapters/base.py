@@ -122,6 +122,8 @@ class TranscriptionAdapter(ABC):
         """
         return {}
 
+    supports_segment_timestamps = False
+
     def postprocess_text(self, text: str) -> str:
         """Strip model-specific markers from raw decoded text.
 
