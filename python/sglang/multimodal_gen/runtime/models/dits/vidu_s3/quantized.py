@@ -8,8 +8,27 @@ import torch
 from torch import Tensor, nn
 
 
+def hold_int8_weights_in_bf16(model: nn.Module, device: torch.device) -> None:
+    """On SM103, keep every Int8Linear weight's INT8 values in BF16.
+
+    BF16 represents -127..127 exactly, and the BF16 kernel returns the same
+    bits as the INT8 kernel. It costs one extra byte per weight.
+    """
+    from sglang.kernels.ops.gemm.vidu_s3_int8 import exact_bf16_supported
+
+    if not exact_bf16_supported(device):
+        return
+    for module in model.modules():
+        if isinstance(module, Int8Linear) and module.weight.dtype == torch.int8:
+            module.weight = module.weight.to(torch.bfloat16)
+
+
 class Int8Linear(nn.Module):
-    """Groupwise W8A8 with [out_features, in_features / group_size] FP32 scales."""
+    """Groupwise W8A8 with [out_features, in_features / group_size] FP32 scales.
+
+    ``weight`` holds INT8 values, stored as INT8 or, after
+    ``hold_int8_weights_in_bf16``, as BF16.
+    """
 
     def __init__(
         self,

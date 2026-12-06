@@ -34,6 +34,7 @@ from .dense import (
     RMSNorm,
 )
 from .layers import CaptionEmbedding, TimestepEmbedding
+from .quantized import hold_int8_weights_in_bf16
 from .requests import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -221,6 +222,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
+        hold_int8_weights_in_bf16(self, self.device)
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
                 self.timestep_embed(

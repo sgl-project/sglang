@@ -3,7 +3,11 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_linear, int8_matmul
+from sglang.kernels.ops.gemm.vidu_s3_int8 import (
+    exact_bf16_supported,
+    int8_linear,
+    int8_matmul,
+)
 from sglang.kernels.ops.gemm.vidu_s3_w4a8 import packed_matmul_into, w4a8_linear
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -135,6 +139,37 @@ class TestViduS3QuantizedLinear(CustomTestCase):
         ) * (0.25 / 16)
         actual = int8_linear(x.cuda(), w.cuda(), scales.cuda())
         torch.testing.assert_close(actual.cpu(), expected.bfloat16(), rtol=0, atol=0)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and exact_bf16_supported(torch.device("cuda")),
+        "BF16-held INT8 weights are used on SM103",
+    )
+    def test_w8a8_bf16_held_weights_match_int8_bits(self):
+        # Group 64 (attention, FC2) and 128 (FC1); partial M/N tiles; FP32 input
+        # as in the tensor-parallel FC2; rows and columns of +-127 reach the
+        # largest group dot, 128 * 127 * 127.
+        cases = (
+            (1, 64, 256, 64, torch.bfloat16),
+            (7, 129, 512, 64, torch.bfloat16),
+            (300, 1000, 4096, 128, torch.bfloat16),
+            (517, 384, 1088, 64, torch.float32),
+        )
+        for m, n, k, group, dtype in cases:
+            with self.subTest(m=m, n=n, k=k, group=group, dtype=dtype):
+                gen = torch.Generator().manual_seed(m + n)
+                w = torch.randint(-127, 128, (n, k), dtype=torch.int8, generator=gen)
+                w[:2] = 127
+                w[2:4] = -127
+                scales = torch.rand(n, k // group, generator=gen) / 64
+                x = torch.randn(m, k, generator=gen).to(dtype) * 4
+                x[:1] = 1
+                if m > 1:
+                    x[1:2] = -1
+                w, scales, x = w.cuda(), scales.cuda(), x.cuda()
+                expected = int8_linear(x, w, scales)
+                actual = int8_linear(x, w.bfloat16(), scales)
+                self.assertEqual(actual.dtype, dtype)
+                self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":

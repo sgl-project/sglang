@@ -1,12 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from Vidu S3 (transformer/triton_ops/int8.py).
-"""Groupwise W8A8 linear projection with exact integer dots and FP32 accumulation."""
+"""Groupwise W8A8 linear projection with exact integer dots and FP32 accumulation.
+
+On SM103 the INT8 weights can also be held in BF16 (``hold_int8_weights_in_bf16``).
+Activations are then quantized straight to BF16 and each K group runs on BF16
+Tensor Cores without converting tiles in the kernel. The dot of one group is an
+integer of magnitude at most ``group_size * 127 * 127``. For groups of up to
+1024 lanes that stays below 2**24, so the FP32 dot equals the INT32 dot exactly.
+The per-group scaling is unchanged, so both paths produce the same bits.
+"""
 
 import torch
 import triton
 import triton.language as tl
 from torch import Tensor
 from triton.language.extra.cuda import libdevice
+
+# 1024 * 127 * 127 < 2**24: every partial sum of one group is an exact FP32 integer.
+MAX_EXACT_BF16_GROUP = 1024
+
+
+def exact_bf16_supported(device: torch.device) -> bool:
+    """SM103 runs the exact BF16 form faster than its INT8 tensor cores."""
+    device = torch.device(device)
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (
+        10,
+        3,
+    )
 
 
 @triton.jit
@@ -37,7 +57,8 @@ def quantize_groups(
     scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
     quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
     quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
-    tl.store(QUANTIZED + offsets, quantized, valid)
+    # BF16 holds every INT8 value exactly; the cast is a no-op for INT8 storage.
+    tl.store(QUANTIZED + offsets, quantized.to(QUANTIZED.dtype.element_ty), valid)
     tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
 
 
@@ -101,10 +122,52 @@ def grouped_matmul(
     )
 
 
-def quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+@triton.jit
+def grouped_matmul_bf16(
+    a_desc,
+    ACT_SCALES,
+    w_desc,
+    WEIGHT_SCALES,
+    OUTPUT,
+    M,
+    N: tl.constexpr,
+    GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    """grouped_matmul with BF16-held integers, TMA loads and warp specialization."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for group in tl.range(0, GROUPS, num_stages=STAGES, warp_specialize=True):
+        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
+        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        # An exact integer: see MAX_EXACT_BF16_GROUP.
+        dot = tl.dot(a, b.T, out_dtype=tl.float32)
+        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
+        weight_scale = tl.load(
+            WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0
+        )
+        scale = act_scale[:, None] * weight_scale[None, :]
+        accumulator = tl.fma(dot, scale, accumulator)
+    tl.store(
+        OUTPUT + rows[:, None].to(tl.int64) * N + columns[None, :],
+        accumulator,
+        (rows[:, None] < M) & (columns[None, :] < N),
+    )
+
+
+def quantize_rows(
+    flat: Tensor, group_size: int, dtype: torch.dtype = torch.int8
+) -> tuple[Tensor, Tensor]:
+    """Quantize [M, K] to INT8 values per group, stored as ``dtype`` (INT8 or BF16)."""
     m, k = flat.shape
     groups = k // group_size
-    quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
+    quantized = torch.empty((m, k), device=flat.device, dtype=dtype)
     scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
     if m:
         block_k = max(32, triton.next_power_of_2(group_size))
@@ -135,7 +198,10 @@ def weight_layout(
         raise ValueError(
             "INT8 weight/scale shapes must match the input and divide K into whole groups"
         )
-    for tensor, dtype in ((weight, torch.int8), (weight_scale, torch.float32)):
+    weight_dtype = torch.bfloat16 if weight.dtype == torch.bfloat16 else torch.int8
+    if weight_dtype == torch.bfloat16 and k // groups > MAX_EXACT_BF16_GROUP:
+        raise ValueError("BF16-held INT8 weights need groups of at most 1024 lanes")
+    for tensor, dtype in ((weight, weight_dtype), (weight_scale, torch.float32)):
         if (
             tensor.device != device
             or tensor.dtype != dtype
@@ -208,8 +274,40 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     )
 
 
+def bf16_integer_matmul(quantized, scales, weight, weight_scale, output):
+    """int8_matmul for INT8 values held in BF16 activations and weights."""
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    m, k = quantized.shape
+    n, groups = weight_scale.shape
+    group_size = k // groups
+    block_m, block_n = 128, 128
+    a_desc = TensorDescriptor.from_tensor(quantized, [block_m, group_size])
+    w_desc = TensorDescriptor.from_tensor(weight, [block_n, group_size])
+    grouped_matmul_bf16[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
+        a_desc,
+        scales,
+        w_desc,
+        weight_scale,
+        output,
+        m,
+        n,
+        groups,
+        group_size,
+        block_m,
+        block_n,
+        3,
+        num_warps=8,
+        enable_fp_fusion=False,
+    )
+
+
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
-    """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
+    """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape.
+
+    ``weight`` is either INT8 or the same values held in BF16 (see
+    ``exact_bf16_supported``); both give identical outputs.
+    """
     if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
     if x.ndim < 1:
@@ -221,6 +319,10 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with torch.cuda.device(x.device):
-            quantized, scales = quantize_rows(flat, k // groups)
-            int8_matmul(quantized, scales, weight, weight_scale, output)
+            if weight.dtype == torch.bfloat16:
+                quantized, scales = quantize_rows(flat, k // groups, torch.bfloat16)
+                bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
+            else:
+                quantized, scales = quantize_rows(flat, k // groups)
+                int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
