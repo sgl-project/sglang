@@ -228,7 +228,11 @@ class TestHybridTransfer(unittest.TestCase):
         manager.transfer_infos = {room: {"peer": req}}
         manager.decode_kv_args_table = {
             "peer": types.SimpleNamespace(
-                dst_aux_ptrs=[1], dst_aux_item_lens=[1], requires_dcp_relayout=False
+                dst_aux_ptrs=[1],
+                dst_aux_item_lens=[1],
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+                requires_dcp_relayout=False,
             )
         }
         manager.validate_aux_buffers = Mock()

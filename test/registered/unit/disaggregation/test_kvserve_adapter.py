@@ -13,7 +13,6 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo,
     MooncakeKVManager,
     MooncakeKVSender,
 )
@@ -25,6 +24,7 @@ from sglang.srt.disaggregation.mooncake.kvserve_pipeline import (
     SourceRoomGate,
 )
 from sglang.srt.disaggregation.mooncake.kvserve_transport import ReceiveCredits
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
     _send_done,
@@ -36,12 +36,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
-class TestAdapterProtocol(unittest.TestCase):
+class TestAdapterProtocol(CustomTestCase):
     def setUp(self):
         self.adapter = object.__new__(KVServeAdapter)
         self.adapter.manager = SimpleNamespace(record_failure=Mock())
@@ -195,7 +197,10 @@ class TestAdapterProtocol(unittest.TestCase):
         sender.conclude_state = None
         sender._kvserve_source_gate = SourceRoomGate()
         sender.kv_mgr = SimpleNamespace(
-            kvserve_enabled=True, kvserve=None, request_status={7: KVPoll.Transferring}
+            kvserve_enabled=True,
+            kvserve=None,
+            deferred_bootstrap=None,
+            request_status={7: KVPoll.Transferring},
         )
         sender.trace_ctx = SimpleNamespace(trace_req_finish=Mock())
 
@@ -217,6 +222,7 @@ class TestAdapterProtocol(unittest.TestCase):
         manager.attn_tp_size, manager.dcp_size, manager.dcp_rank = 1, 1, 0
         manager.enable_staging = False
         manager.exchange_aux_item_lens = False
+        manager.decode_enable_radix_cache = False
         manager.kv_args = SimpleNamespace(
             kv_data_ptrs=[4096],
             aux_data_ptrs=[8192],
@@ -238,35 +244,62 @@ class TestAdapterProtocol(unittest.TestCase):
                     else SimpleNamespace(registration=lambda: profile)
                 )
                 msg = manager.build_receiver_registration_message()
-                self.assertEqual(msg[21:23], [b"1", b"2"])
-                self.assertEqual(len(msg), 23 if profile is None else 24)
-                parsed = KVArgsRegisterInfo.from_zmq(msg)
+                self.assertEqual(msg[21:24], [b"1", b"2", b"0"])
+                self.assertEqual(len(msg), 24 if profile is None else 25)
+                parsed = mooncake_legacy.parse_to_prefill(msg)
                 self.assertTrue(parsed.dst_draft_rows_dcp_collapsed)
                 self.assertEqual(parsed.num_draft_entries, 2)
+                self.assertFalse(parsed.dst_needs_full_draft_kv)
                 self.assertEqual(parsed.kvserve, profile)
-                legacy = KVArgsRegisterInfo.from_zmq(msg[:21])
+                legacy = mooncake_legacy.parse_to_prefill(msg[:21])
                 self.assertFalse(legacy.dst_draft_rows_dcp_collapsed)
                 self.assertIsNone(legacy.num_draft_entries)
+                self.assertTrue(legacy.dst_needs_full_draft_kv)
                 self.assertIsNone(legacy.kvserve)
 
     def test_enqueue_records_native_send_and_owns_source_until_done(self):
+        for initial_status in (KVPoll.Transferring, KVPoll.Bootstrapping):
+            with self.subTest(initial_status=initial_status):
+                manager = object.__new__(MooncakeKVManager)
+                manager.disaggregation_mode = DisaggregationMode.PREFILL
+                manager.request_status = {7: initial_status}
+                manager.transfer_infos = {7: {"127.0.0.1:1234": object()}}
+                manager.transfer_queues = [queue.Queue()]
+                manager.kvserve_enabled = True
+                manager._send_records = None
+                gate = SourceRoomGate()
+                manager.add_transfer_request(
+                    7, [3], slice(0, 1), False, source_gate=gate
+                )
+                self.assertEqual(manager.send_counts(7), (1, 0))
+                if initial_status == KVPoll.Bootstrapping:
+                    self.assertTrue(manager.transfer_queues[0].empty())
+                    manager.request_status[7] = KVPoll.WaitingForInput
+                    manager._queue_held_sends(7)
+                chunk = manager.transfer_queues[0].get_nowait()
+                self.assertIs(chunk.send_record, manager.send_record(7))
+                self.assertFalse(gate.close_and_is_idle())
+                chunk._kvserve_source_gate.release()
+                self.assertTrue(gate.close_and_is_idle())
+                manager.note_send_finished(7, chunk.send_record)
+                self.assertEqual(manager.send_counts(7), (1, 1))
+
+    def test_failed_bootstrap_drops_held_send_without_retaining_source(self):
         manager = object.__new__(MooncakeKVManager)
         manager.disaggregation_mode = DisaggregationMode.PREFILL
-        manager.request_status = {7: KVPoll.Transferring}
-        manager.transfer_infos = {7: {"127.0.0.1:1234": object()}}
+        manager.request_status = {7: KVPoll.Bootstrapping}
+        manager.transfer_infos = {}
         manager.transfer_queues = [queue.Queue()]
         manager.kvserve_enabled = True
         manager._send_records = None
         gate = SourceRoomGate()
-        manager.add_transfer_request(7, [3], slice(0, 1), False, source_gate=gate)
-        chunk = manager.transfer_queues[0].get_nowait()
-        self.assertEqual(manager.send_counts(7), (1, 0))
-        self.assertIs(chunk.send_record, manager.send_record(7))
-        self.assertFalse(gate.close_and_is_idle())
-        chunk._kvserve_source_gate.release()
+        manager.add_transfer_request(
+            7, [3], slice(0, 1), True, aux_index=0, source_gate=gate
+        )
+        manager.request_status[7] = KVPoll.Failed
+        manager._queue_held_sends(7)
+        self.assertTrue(manager.transfer_queues[0].empty())
         self.assertTrue(gate.close_and_is_idle())
-        manager.note_send_finished(7, chunk.send_record)
-        self.assertEqual(manager.send_counts(7), (1, 1))
 
 
 class TestRequestOwnership(unittest.TestCase):
@@ -320,6 +353,7 @@ class TestRequestOwnership(unittest.TestCase):
             beam_coordinator=Mock(),
             hisparse_coordinator=None,
             uocr_runtime=None,
+            sampling_params_pool=None,
             send_abort_output=Mock(),
             stream_output=Mock(),
         )
@@ -327,7 +361,7 @@ class TestRequestOwnership(unittest.TestCase):
             side_effect=lambda item, **_: item.owner_list._leave([item])
         )
         scheduler.handle_inflight_transfer_failure = Mock(
-            side_effect=lambda item: scheduler.request_retirer.release(
+            side_effect=lambda item, **_: scheduler.request_retirer.release(
                 item, checkpoint=False
             )
         )
@@ -349,9 +383,12 @@ class TestRequestOwnership(unittest.TestCase):
 
         gate.release()
         self.assertTrue(req.disagg_kv_sender.is_source_release_safe())
-        with patch(
-            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-            return_value=[KVPoll.Failed],
+        with (
+            get_parallel().override(pp_rank=0, pp_size=1, tp_rank=0),
+            patch(
+                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_transfer_release",
+                return_value=([KVPoll.Failed], frozenset({0})),
+            ),
         ):
             scheduler.process_disagg_prefill_transfer_queue()
         scheduler.request_retirer.release.assert_called_once_with(req, checkpoint=False)
