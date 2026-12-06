@@ -1085,14 +1085,15 @@ class CommonKVManager(BaseKVManager):
         room: int,
         notification: BootstrapNotification,
         status_code: Optional[int] = None,
-        *,
-        room_state: Optional[object] = None,
     ) -> None:
         if notification is None:
             return
         endpoints, failed = notification
-        if failed and room_state is None and self.deferred_bootstrap is not None:
-            room_state = self.deferred_bootstrap.room_state_for(room)
+        room_state = (
+            self.deferred_bootstrap.room_state_for(room)
+            if failed and self.deferred_bootstrap is not None
+            else None
+        )
         lock = self._get_bootstrap_notify_lock()
         to_submit = []
         with lock:
