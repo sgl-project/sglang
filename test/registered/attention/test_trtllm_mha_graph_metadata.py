@@ -49,6 +49,7 @@ def make_xqa_backend(monkeypatch):
     def parent_init(self, model_runner, *args, **kwargs):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.max_kv_len = model_runner.req_to_token_pool.row_width
+        self.bidirectional_window_size = None
         self.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: SimpleNamespace(
                 kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
@@ -156,6 +157,7 @@ def _run_decode_mode_extend(backend, monkeypatch, *, mode, width, decode):
         head_dim=4,
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
+        is_cross_attention=False,
     )
     fb = SimpleNamespace(out_cache_loc=None, forward_mode=mode, batch_size=bs)
     out = backend.forward_extend(q, None, None, layer, fb, save_kv_cache=False)
@@ -285,6 +287,7 @@ def test_fmha_v2_prefill_workspace_skips_xqa_semaphores(
         scaling=1.0,
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
+        is_cross_attention=False,
     )
     q = torch.zeros(40, heads * head_dim, dtype=torch.bfloat16)
     extend = SimpleNamespace(
@@ -375,6 +378,7 @@ def test_fmha_v2_prefill_copies_only_the_batch_pages(
         scaling=1.0,
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
+        is_cross_attention=False,
     )
     backend.init_forward_metadata(fb)
     q = torch.zeros(int(seq_lens.sum()), heads * head_dim, dtype=torch.bfloat16)
@@ -393,6 +397,171 @@ def test_fmha_v2_prefill_copies_only_the_batch_pages(
             block = block_tables[row, col]
             assert torch.equal(paged_kv[block, 0], k_pages[page])
             assert torch.equal(paged_kv[block, 1], v_pages[page])
+
+
+def _window_prefill(
+    make_xqa_backend, monkeypatch, lens, attn_types, set_kv_buffer=None
+):
+    """Prefill ``lens`` through one window-3 layer per attention type, saving
+    the KV cache through ``set_kv_buffer`` if given. Returns the TRT-LLM kernel
+    masks, the two-sided plan's runs and planned masks, and the layer outputs:
+    the plan's output is the V it read."""
+    backend = make_xqa_backend(None)
+    backend.bidirectional_window_size = 3
+    backend.allow_bidirectional_attention_in_extend = True
+    heads, head_dim = 2, 4
+    seq_lens = torch.tensor(lens, dtype=torch.int32)
+    v_cache, k_cache = torch.zeros(
+        2, 2 * backend.page_size, heads, head_dim, dtype=torch.bfloat16
+    )
+    pool = SimpleNamespace(get_kv_buffer=lambda _: (k_cache, v_cache))
+    if set_kv_buffer is not None:
+        pool.set_kv_buffer = set_kv_buffer
+        backend.kv_cache_quant_method.needs_global_scale = lambda: False
+    backend.token_to_kv_pool = _routed(pool)
+    backend.runner_ids = SimpleNamespace(
+        read_table=lambda plan, rows: SimpleNamespace(
+            ids=torch.tensor([[0], [1]], dtype=torch.int32), is_translated=True
+        ),
+        space=lambda kind: None,
+    )
+    backend.use_sliding_window_kv_pool = False
+    monkeypatch.setattr(trtllm_mha_backend, "is_cp_active", lambda _: False)
+    masks, runs, planned = [], [], []
+
+    def prefill(qkv, **kwargs):
+        masks.append((kwargs["mask_mode"], kwargs["window_left"]))
+        return torch.zeros_like(qkv[0])
+
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "flashinfer",
+        SimpleNamespace(prefill=SimpleNamespace(trtllm_fmha_v2_prefill=prefill)),
+        raising=False,
+    )
+
+    class TwoSidedPlan:
+        def forward(self, q, k, v, **kwargs):
+            runs.append(kwargs)
+            return v.clone()
+
+    backend.bidirectional_window_wrapper = TwoSidedPlan()
+    backend.indices_updater_prefill = SimpleNamespace(
+        plan_ragged_with_mask=lambda wrapper, extend_lens, mask: planned.append(mask)
+    )
+    fb = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=2,
+        spec_info=None,
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.long(),
+        seq_lens_sum=sum(lens),
+        extend_seq_lens_cpu=lens,
+        extend_prefix_lens_cpu=[0, 0],
+        req_pool_indices=torch.arange(2),
+        iteration_ids=None,
+        _attn_output=None,
+    )
+    if set_kv_buffer is not None:
+        fb.out_cache_loc = torch.arange(sum(lens))
+        fb.out_cache_loc_is_physical = True
+    backend.init_forward_metadata(fb)
+    outs = []
+    for attn_type in attn_types:
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=heads,
+            tp_k_head_num=heads,
+            tp_v_head_num=heads,
+            head_dim=head_dim,
+            scaling=1.0,
+            logit_cap=0.0,
+            # A non-unit FP8 KV scale.
+            k_scale=2.0,
+            v_scale=2.0,
+            sliding_window_size=3,
+            attn_type=attn_type,
+            is_cross_attention=False,
+        )
+        q, k, v = torch.ones(3, sum(lens), heads * head_dim, dtype=torch.bfloat16)
+        out = backend.forward_extend(
+            q, k, v, layer, fb, save_kv_cache=set_kv_buffer is not None
+        )
+        assert out.shape == q.shape
+        outs.append(out)
+    return masks, runs, planned, outs
+
+
+def test_fmha_v2_prefill_bidirectional_window_fits(make_xqa_backend, monkeypatch):
+    """TRT-LLM prefill ran EmbeddingGemma's local layers causally, so on a
+    two-token prompt token 0 never saw token 1, inside the window."""
+    masks, runs, planned, _ = _window_prefill(
+        make_xqa_backend,
+        monkeypatch,
+        [2, 4],
+        [trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL],
+    )
+
+    # Every key is inside the window, so the kernel needs none.
+    assert masks == [("padding", -1)]
+    assert runs == planned == []
+
+
+def test_prefill_past_the_window_runs_window_layers_two_sided(
+    make_xqa_backend, monkeypatch
+):
+    """A two-token EmbeddingGemma prompt saw its second token when served alone
+    and lost it once a prompt longer than the window joined its batch: the
+    TRT-LLM kernels take a left window only, so that batch ran causally."""
+    masks, runs, planned, _ = _window_prefill(
+        make_xqa_backend,
+        monkeypatch,
+        [2, 5],
+        [
+            trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL,
+            trtllm_mha_backend.AttentionType.DECODER,
+            trtllm_mha_backend.AttentionType.ENCODER_ONLY,
+        ],
+    )
+
+    # The local layer runs on FlashInfer's plan masked to both sides...
+    assert runs == [
+        dict(causal=False, sm_scale=1.0, window_left=-1, logits_soft_cap=0.0)
+    ]
+    # ...where the two-token prompt attends as when it runs alone, and tokens 0
+    # and 4 of the other prompt, 4 apart, do not see each other.
+    expected = torch.ones(2 * 2 + 5 * 5, dtype=torch.bool)
+    expected[4 + 0 * 5 + 4] = expected[4 + 4 * 5 + 0] = False
+    [mask] = planned
+    assert torch.equal(mask, expected)
+    # The batch's other window layers keep the TRT-LLM kernel and the mask of
+    # their attention type.
+    assert masks == [("causal", 3), ("padding", 3)]
+
+
+def test_two_sided_plan_reads_v_before_the_fp8_cache_write(
+    make_xqa_backend, monkeypatch
+):
+    """An FP8 cache write divides K and V by their scales in place, and the
+    two-sided plan read them after it, so a V scale of 2 halved its values."""
+    writes = []
+
+    def set_kv_buffer(layer, loc, cache_k, cache_v, k_scale, v_scale):
+        cache_k.div_(k_scale)
+        cache_v.div_(v_scale)
+        writes.append(loc)
+
+    *_, [out] = _window_prefill(
+        make_xqa_backend,
+        monkeypatch,
+        [2, 5],
+        [trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL],
+        set_kv_buffer,
+    )
+
+    # The plan read the prefill's V of ones undivided, and the cache write ran.
+    assert torch.equal(out, torch.ones_like(out))
+    assert len(writes) == 1
 
 
 class _LiveBytes(TorchDispatchMode):
