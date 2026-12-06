@@ -1,0 +1,201 @@
+# Forward Hot Reload — Plugin-first implementation
+
+This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `forward` in an **idle** warm engine, recaptures the decode GPU graphs, measures the candidate, and restores the original implementation without restarting or reloading the model weights.
+
+The plugin is primarily for **kernel-agent development and full-model evaluation**. It does **not** accelerate the inference kernels or permit arbitrary untrusted GPU code to run in a production server.
+
+## What's changed versus the original plugin branch
+
+The earlier plugin monkey-patched new methods onto `Scheduler` and assumed `Scheduler.handle_rpc_request` dynamically looked them up. That stopped working after upstream SGLang moved to an allowlisted `RPC_METHODS` routed through `weight_updater`.
+
+The refactored plugin uses SGLang's existing `HookRegistry` (`HookType.AROUND`) to intercept **only** the two namespaced control RPCs `plugin_forward_hot_reload` and `plugin_restore_forward`. All other RPC requests are immediately delegated to the original Scheduler handler. No normal scheduling or model-forward hot path is hooked, and **no SGLang Core file is modified**.
+
+The plugin reuses upstream `ModelRunner.recapture_decode_cuda_graph()`; it does not introduce its own graph capture algorithm. The candidate loader, TP checks, state guard, and rollback remain in the existing `forward_hot_reload.py` module.
+
+## Installation and usage
+
+```bash
+pip install -e examples/plugins/forward_hot_reload
+export SGLANG_FORWARD_HOT_RELOAD=1
+# Optionally restrict to this plugin with SGLANG_PLUGINS, if your deployment supports it.
+```
+
+```python
+import sglang as sgl
+from sglang_forward_hot_reload import hot_reload_forward, restore_forward
+
+engine = sgl.Engine(model_path="...", disable_prefill_cuda_graph=True)
+try:
+    hot_reload_forward(engine, "/path/to/candidate.py")
+    # Run a controlled kernel-agent E2E evaluation here.
+finally:
+    restore_forward(engine)
+    engine.shutdown()
+```
+
+The candidate file must implement `make_forward(original_forward)` returning a callable with the same effective signature and semantics. Source bytes are pinned by SHA256; loading a candidate is an explicitly trusted-code operation.
+
+## Safety and limitations
+
+- Opt-in only (`SGLANG_FORWARD_HOT_RELOAD=1`). **Never** expose this as an unauthenticated public HTTP endpoint.
+- Tested baseline and supported scope: one engine, TP-only on the same node, eager prefill, fully idle Scheduler. Other parallel modes require explicit validation.
+- Per-rank preflight and rollback remain. A failure of rollback may terminate the process; evaluate untrusted or unstable candidate kernels in an isolated child engine, not on live customer workloads.
+- Prefill CUDA graphs and speculative draft graphs are not reloaded. Decode graph recapture uses the upstream API; do not assume all future SGLang versions retain identical graph lifetime semantics.
+- This plugin's existing TP result path writes rank files under a temporary directory, so every participating rank must be able to access it. It is not a distributed control plane for arbitrary multi-host placement.
+- Some models do not repeat their greedy tokens between two runs of the unmodified engine (DeepSeek-V4.1-Flash at TP2 with DSpark does not); `test_e2e.py` then reports it and skips the token comparison, keeping its other checks.
+- **Restore scope.** `restore_forward` rebinds `model.forward` and checks the process state `ProcessStateGuard` covers. Anything else a candidate changes (a patched function or class, a tuned config table, a compiled-kernel cache) survives the restore unless the candidate module defines `teardown()`, which `restore_forward` calls on every rank first. While such a candidate is active, loading another one is refused: restore first.
+- **Build deadline.** Loading the candidate module and calling `make_forward` must finish within `build_timeout_s` (default 60 s, or `SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S`) on every rank, or every rank refuses it. The deadline is a signal in the scheduler's main thread: it does not cover graph capture or collectives, and a call stuck in native code is not interrupted until it returns to Python.
+- **Eager failures.** By default an exception in an eager call of the candidate (prefill, or a batch without a captured graph) propagates and stops the scheduler, as the original forward would. `hot_reload_forward(..., eager_fallback=True)` serves the original forward for such calls instead and counts them; calls under capture stay strict. If the candidate fails on some ranks and not others, the ranks issue different collectives and can wait on each other until the watchdog fires, so enable it only for candidates that fail the same way on every rank.
+- **Did the candidate run?** Both results carry `calls`, each rank's capture and eager calls of the candidate (and eager fallbacks): the swap's after its recapture, the restore's for the time it served. A candidate off the measured path shows 0.
+- **Custom all-reduce.** A capture that binds the graph's own buffers (SGLang's default) takes a row of custom all-reduce's fixed-size rank-data table for every captured collective that reads its peers through it, and nothing frees a row (aiter's `register_graph_buffers` only advances it), so an engine that recaptures often would fail a swap, and its rollback, with `Rank data buffer is overflowed`. A recapture therefore sets `enable_register_for_capturing = False` on every custom all-reduce communicator while it runs: captured collectives copy their input into the buffer exchanged at init, which takes no row and registers no IPC handle. Both results report it as `custom_ar_capture`; `SGLANG_FORWARD_HOT_RELOAD_REGISTERED_CUSTOM_AR=1` keeps the registered capture.
+
+## Evaluation
+
+- DeepSeek-V4.1-Flash, 2 × AMD MI355X, TP2, production serving shape (DSpark, shared expert fused), on SGLang upstream `5e5e0d79` with no compatibility shim: `test_e2e.py` passes. A swap or restore takes 5.9–6.5 s across 60 switches in 20 cycles, free memory stays at 79.36 GiB on both GPUs from the first cycle to the last, and a candidate that raises during graph capture is rolled back in 7.0 s, after which the engine serves and swaps again.
+- Kernel-agent study with this plugin (MoE stage 1, `aiter.moe-stage1-fp8xfp4`, FlyDSL): an end-to-end measurement cycle costs 18–24 s hot against 228–344 s cold (9.5–19×, TP2 and TP4). The final kernels of the hot and cold arms are equal; the plugin makes evaluation cheaper, not kernels better.
+- Earlier Core prototype: candidate setup 185–271 s cold against 7–10 s hot, and a 1.46× improvement in optimization efficiency over three paired FlyBench trials (mean times 2.05 h → 1.26 h).
+
+## Tests
+
+```bash
+python -m pytest examples/plugins/forward_hot_reload/tests/test_plugin.py -v
+python -m pytest examples/plugins/forward_hot_reload/tests/test_forward_hot_reload.py -v
+python -m pytest examples/plugins/forward_hot_reload/tests/test_process_state_guard.py -v
+python -m pytest examples/plugins/forward_hot_reload/tests/test_custom_allreduce.py -v
+# Requires a working SGLang environment and GPU:
+python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
+# Another model and engine settings (prefill must stay eager), and more repeated swaps:
+SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=deepseek-ai/DeepSeek-V4.1-Flash \
+SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--tp", "2", "--cuda-graph-backend-prefill", "disabled"]' \
+SGLANG_FORWARD_HOT_RELOAD_TEST_CYCLES=20 \
+python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
+```
+
+## Upstream status
+
+This plugin replaces the Core modifications of [#53817](https://github.com/sgl-project/sglang/pull/53817), keeping its candidate logic from the earlier [plugin prototype](https://github.com/Monstertail/sglang/tree/forward-hot-reload-plugin). It is rebased on upstream `main`; its CPU tests pass there, and its GPU tests on upstream `5e5e0d79` (see Evaluation).
+
+
+## Experimental follow-up: Prefill graph recapture
+
+This experimental, opt-in extension is implemented on the `prefill-hot-reload-draft`
+branch, **not on upstream PR #53817**. It is a draft, tested on GPU only with
+BREAKABLE prefill graphs, on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and
+Qwen3-8B at TP2 (MI355X), and NOT suitable for production serving.
+
+```python
+# Candidate module:
+import functools
+
+def make_forward(original):
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+    return forward
+
+# FULL and BREAKABLE prefill capture an INNER transformer body forward.
+def make_layer_forward(original):
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        # Replace an internal kernel call here; this example is a no-op.
+        return original(*args, **kwargs)
+    return forward
+
+# Engine controller:
+# hot_reload_forward(engine, "/path/to/candidate.py", prefill_graphs=True)
+```
+
+- `full`: experimental recapture via existing graph cleanup and
+  `ModelRunner.init_prefill_cuda_graph()` plus decode recapture.
+- `breakable`: **blocked unless** the isolated engine also sets
+  `SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1`.
+  See [allocator/recapture issue #44284](https://github.com/sgl-project/sglang/issues/44284)
+  and [open fix #44296](https://github.com/sgl-project/sglang/pull/44296).
+  This is not a substitute for a verified Core-level graph lifecycle fix.
+- `disabled`: use existing eager-prefill behavior, no prefill recapture needed.
+- `tc_piecewise`: legacy/internal path; not supported by this draft.
+- Speculative **draft** graphs, distributed/DP/PP graph pools, and runtime
+  replacement of arbitrary new GPU binaries are out of scope. Target verification
+  uses the existing decode graph path.
+- The complete model, prefill backend and Candidate binding must remain stable
+  across repeated calls; failed recapture requires full rollback or fail-stop.
+  FULL prefill graphs are untested on GPU: on MI355X the aiter and triton
+  attention backends of SGLang `5e5e0d79` refuse `EXTEND` when they set up
+  CUDA graph metadata, so an engine with `--cuda-graph-backend-prefill full`
+  stops while capturing its first prefill graph, before any reload.
+
+
+### BREAKABLE implementation update — plugin-side segmented release
+
+This draft now explicitly resets the old Breakable CUDA Graph segments before
+tearing down the backend, drops their eager-break callbacks, releases Decode
+graphs, and recaptures Prefill and Decode in a **fresh graph pool** with the
+device and host allocator caches emptied, as
+[#44296](https://github.com/sgl-project/sglang/pull/44296) does for segment
+release. Releasing every graph of a pool drains it, and PyTorch's host
+allocator asserts when a capture revives a drained pool (`use_count > 0` in
+`CachingHostAllocator`, [#44284](https://github.com/sgl-project/sglang/issues/44284)):
+Qwen2.5-0.5B-Instruct TP2 hit it on its first swap, and its rollback failed the
+same way. DeepSeek-V4.1-Flash did not, because its speculative draft graphs
+stay in the pool. The fresh pool leaks only under custom all-reduce's
+registered capture: custom all-reduce registered every recapture's new buffer
+addresses as IPC handles, the other ranks kept the freed ones mapped, and on
+DeepSeek-V4.1-Flash TP2 (MI355X) each recapture of the default prefill shapes
+held about 3.8 GB outside PyTorch's accounting until the fourth cycle ran out of
+memory. With the copy-in capture below, the same engine stayed between 45.9 and
+48.8 GiB free per GPU over 6 cycles. Under the registered capture, or with
+`SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1`, recapture keeps the pool
+instead.
+
+Prefill recapture captures custom all-reduce through its input buffer like any
+recapture (see **Custom all-reduce** above). With the registered capture, one
+DeepSeek-V4.1-Flash TP2 engine allowed about 44 recaptures of the default
+prefill shapes before a swap and its rollback failed with `Rank data buffer is
+overflowed`; with copy-in, an engine ran 54 recaptures of them without an
+overflow. The copy cost nothing measurable: a decode step took 7.6-7.7 ms at
+batch size 1 and 12.0-12.8 ms at batch size 8 with the startup graphs, the
+registered recapture and the copy-in recapture alike, and prefill stayed within
+noise. (Time per verify step, not per token: with DSpark the number of tokens
+accepted per step varies from run to run.)
+
+MI355X is capable of running BREAKABLE graphs, but HIP/ROCm prefill Graphs
+are not enabled by default on all setups. Explicitly select the backend:
+
+```bash
+# In an isolated MI355X test process; never enable on public serving.
+export SGLANG_FORWARD_HOT_RELOAD=1
+export SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1
+export SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1
+export SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+export SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--cuda-graph-backend-prefill","breakable"]'
+python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_prefill.py -v -s
+```
+
+Each cycle, the GPU test swaps the outer and inner forwards and checks that
+every rank captured the candidate (`calls`), that prefill replays the
+recaptured graph, and that restore removes it. Replay is read from latency: the
+test candidate adds valid matmuls on prefill only and logs only when it runs
+eagerly or is being captured, so a replayed candidate graph makes prefill
+slower by about that work without logging. Greedy tokens are compared with the
+baseline only if four baseline runs agree. On Qwen2.5-0.5B-Instruct TP2 they
+do, with and without `--enable-deterministic-inference`, and the test passes
+with the tokens equal through 5 cycles; DeepSeek-V4.1-Flash TP2 does not repeat
+them between runs of the unmodified engine. The test does **not** prove that an
+optimized kernel was captured (profile a candidate separately), and does not
+guarantee graph pool or allocator robustness on other models or GPUs.
+
+For **DeepSeek-V4.1-Flash + DSpark + decoder SWA bounded replay**, verify
+the runtime carefully: [#48148](https://github.com/sgl-project/sglang/pull/48148)
+and [#48641](https://github.com/sgl-project/sglang/pull/48641) document
+HIP-specific prefill BREAKABLE incompatibilities and optimizations. Do not
+enable this combination blindly on upstream main.
+
+```bash
+python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
+```
+
+The CPU unit tests cover segment release, the fresh graph pool (FULL recapture
+gets it too) and when it is kept, cleanup order, opt-in gating, and failure
+paths. `test_e2e_prefill.py` checks the backend its server args name; with
+BREAKABLE it passes on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and Qwen3-8B
+TP2 (2 × MI355X).
