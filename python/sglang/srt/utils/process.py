@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import itertools
 import logging
+import math
 import os
 import resource
 import shutil
@@ -33,6 +34,7 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "available_cpu_count",
     "kill_process_tree",
     "set_ulimit",
     "delete_directory",
@@ -189,6 +191,67 @@ def delete_directory(dirpath):
         shutil.rmtree(dirpath)
     except OSError as e:
         logger.warning("Failed to delete directory %s: %s", dirpath, e.strerror)
+
+
+def available_cpu_count() -> int:
+    """CPUs this process can keep busy: its affinity, capped by its cgroup's CPU quota.
+
+    A container limited to a few CPUs still sees every host CPU in its affinity,
+    which is what thread pools size themselves by.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count() or 1
+    quota = _cgroup_cpu_quota()
+    return count if quota is None else max(1, min(count, math.ceil(quota)))
+
+
+def _cgroup_cpu_quota(
+    *, proc_cgroup: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup"
+) -> Optional[float]:
+    """The tightest CPU quota, in CPUs, on this process's cgroup path; None if unlimited."""
+    try:
+        with open(proc_cgroup) as f:
+            entries = f.read().splitlines()
+    except OSError:
+        return None
+    quotas = []
+    for entry in entries:
+        _, controllers, path = entry.split(":", 2)
+        if controllers == "":
+            base, read = root, _read_cgroup2_quota
+        elif "cpu" in controllers.split(","):
+            base, read = os.path.join(root, "cpu"), _read_cgroup1_quota
+        else:
+            continue
+        # A container's own view starts at "/"; on the host, every ancestor may limit it.
+        parts = [part for part in path.split("/") if part]
+        for depth in range(len(parts), -1, -1):
+            quota = read(os.path.join(base, *parts[:depth]))
+            if quota is not None:
+                quotas.append(quota)
+    return min(quotas, default=None)
+
+
+def _read_cgroup2_quota(directory: str) -> Optional[float]:
+    try:
+        with open(os.path.join(directory, "cpu.max")) as f:
+            quota, period = f.read().split()
+    except (OSError, ValueError):
+        return None
+    return None if quota == "max" else int(quota) / int(period)
+
+
+def _read_cgroup1_quota(directory: str) -> Optional[float]:
+    try:
+        with open(os.path.join(directory, "cpu.cfs_quota_us")) as f:
+            quota = int(f.read())
+        with open(os.path.join(directory, "cpu.cfs_period_us")) as f:
+            period = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return None if quota <= 0 else quota / period
 
 
 def set_gpu_proc_affinity(gpu_id: int):
