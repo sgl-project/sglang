@@ -18,6 +18,9 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.utils.log_utils import rank0_log
 
+# Named, not imported: the backend module loads the GDN kernels.
+GDN_ATTN_BACKEND_CLASS = "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend"
+
 
 class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
     """The launch configuration the kernel choice reads."""
@@ -71,6 +74,9 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     """What the kernel choice needs to know about one model."""
 
     family: LinearAttnFamily
+    # Whether its attention backend runs the GDN kernels: every GDN model, and a
+    # registered model whose backend is GDNAttnBackend.
+    runs_gdn_kernels: bool = False
     # GDN only.
     linear_key_head_dim: Optional[int] = None
     linear_value_head_dim: Optional[int] = None
@@ -122,16 +128,84 @@ def select_linear_attn_backends(
     """The decode, prefill and verify kernels for one model.
 
     An explicit per-phase flag wins, then the model's auto-default (prefill
-    only), then the base ``--linear-attn-backend``.
+    only), then the base ``--linear-attn-backend``. A model that runs the GDN
+    kernels then gets Triton for a phase the chosen kernel cannot run on this
+    device, so the result names the kernels that run.
     """
     prefill_default = _prefill_default(launch=launch, model=model, platform=platform)
     decode = LinearAttnKernelBackend(launch.decode_backend or launch.backend)
     prefill = LinearAttnKernelBackend(
         launch.prefill_backend or prefill_default or launch.backend
     )
-    return LinearAttnBackends(
-        decode=decode, prefill=prefill, verify=_verify_backend(launch)
+    verify = _verify_backend(launch)
+    if model.runs_gdn_kernels:
+        prefill = _gdn_prefill_backend(prefill, platform=platform)
+        verify = _gdn_verify_backend(
+            verify, decode=decode, prefill=prefill, platform=platform
+        )
+    return LinearAttnBackends(decode=decode, prefill=prefill, verify=verify)
+
+
+def cutedsl_gdn_prefill_supported(capability: Optional[tuple[int, int]]) -> bool:
+    """The CuTe DSL GDN prefill kernel uses tcgen05, which only SM10x has.
+
+    ``capability`` is the CUDA device capability, None off CUDA.
+    """
+    return capability is not None and capability[0] == 10
+
+
+def flashinfer_gdn_verify_supported(capability: Optional[tuple[int, int]]) -> bool:
+    """FlashInfer has a GDN target-verify kernel on SM90 and SM100 only."""
+    return capability is not None and capability[0] in (9, 10)
+
+
+def _cuda_capability(
+    platform: LinearAttnPlatformFacts,
+) -> Optional[tuple[int, int]]:
+    return platform.device_capability if platform.is_cuda else None
+
+
+def _gdn_prefill_backend(
+    prefill: LinearAttnKernelBackend, *, platform: LinearAttnPlatformFacts
+) -> LinearAttnKernelBackend:
+    # `cutedsl` is accepted on every CUDA GPU so it can be picked uniformly;
+    # its decode kernel runs on SM90+, its prefill kernel only on SM10x.
+    if (
+        prefill.is_cutedsl()
+        and platform.is_cuda
+        and not cutedsl_gdn_prefill_supported(_cuda_capability(platform))
+    ):
+        rank0_log(
+            "CuTe DSL GDN prefill is not supported on this GPU (requires "
+            "SM10x). Using Triton for prefill."
+        )
+        return LinearAttnKernelBackend.TRITON
+    return prefill
+
+
+def _gdn_verify_backend(
+    verify: LinearAttnKernelBackend,
+    *,
+    decode: LinearAttnKernelBackend,
+    prefill: LinearAttnKernelBackend,
+    platform: LinearAttnPlatformFacts,
+) -> LinearAttnKernelBackend:
+    """Triton, Intel XPU and AITER have their own GDN verify kernels. Any
+    other choice verifies with FlashInfer when the model already runs a
+    FlashInfer GDN kernel that can verify on this device, else with Triton."""
+    # An explicit triton holds even with FlashInfer decode: SM90 FlashInfer
+    # verify needs an fp32 SSM state.
+    if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
+        return verify
+    if (decode.is_flashinfer() or prefill.is_flashinfer()) and (
+        flashinfer_gdn_verify_supported(_cuda_capability(platform))
+    ):
+        return LinearAttnKernelBackend.FLASHINFER
+    rank0_log(
+        f"No {verify.value} GDN target-verify kernel runs with this decode and "
+        "prefill choice on this device. Using Triton for verify."
     )
+    return LinearAttnKernelBackend.TRITON
 
 
 def _verify_backend(launch: LinearAttnLaunch) -> LinearAttnKernelBackend:
@@ -244,6 +318,7 @@ def linear_attn_model_facts(
     from sglang.srt.configs.hybrid_arch import (
         hybrid_gdn_config,
         hybrid_kda_config,
+        linear_attn_model_spec,
         mambaish_config,
     )
     from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
@@ -261,6 +336,7 @@ def linear_attn_model_facts(
     if (gdn := hybrid_gdn_config(model_config)) is not None:
         return LinearAttnModelFacts(
             family=LinearAttnFamily.GDN,
+            runs_gdn_kernels=True,
             linear_key_head_dim=getattr(gdn, "linear_key_head_dim", None),
             linear_value_head_dim=getattr(gdn, "linear_value_head_dim", None),
             state_dtype=state_dtype_of(),
@@ -274,7 +350,13 @@ def linear_attn_model_facts(
                 else kda.linear_attn_config.get("gate_lower_bound")
             ),
         )
-    return LinearAttnModelFacts(family=LinearAttnFamily.OTHER)
+    spec = linear_attn_model_spec(model_config)
+    return LinearAttnModelFacts(
+        family=LinearAttnFamily.OTHER,
+        runs_gdn_kernels=(
+            spec is not None and spec.backend_class_name == GDN_ATTN_BACKEND_CLASS
+        ),
+    )
 
 
 def log_linear_attn_backends(backends: LinearAttnBackends) -> None:
