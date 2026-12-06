@@ -340,6 +340,8 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
         weight.data, weight_scale.data = prepare_w4a8_mxfp_weight(
             weight.data, weight_scale.data
         )
+        torch.npu.synchronize()
+        torch.npu.empty_cache()
         if weight_prefix == "w13" and hasattr(layer, "dispatcher"):
             layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))
 
@@ -459,6 +461,8 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
         weight.data, weight_scale.data = prepare_mxfp4_moe_weight(
             weight.data, weight_scale.data, customize_dtype=None
         )
+        torch.npu.synchronize()
+        torch.npu.empty_cache()
 
         # There is no FP4 dispatch path, including under DeepEP low latency.
         # Keep BF16 dispatch and quantize immediately before each GMM.
