@@ -234,6 +234,54 @@ class TestZImagePipelineConfig(unittest.TestCase):
         self.assertEqual(image_pos_ids[1199].tolist(), [129, 29, 39])
         self.assertEqual(image_pos_ids[-1].tolist(), [0, 0, 0])
 
+    @torch.no_grad()
+    def test_unpadded_sp_image_positions_match_spatial_shards(self) -> None:
+        config = _zimage_server_args().pipeline_config
+        config._allow_unpadded_sp = True
+        world_size = 8
+        module = ZImagePipelineConfig.__module__
+        with (
+            patch(f"{module}.get_sp_world_size", return_value=world_size),
+            patch(f"{module}.get_ulysses_parallel_world_size", return_value=world_size),
+        ):
+            for height, width, axis in ((1088, 1920, -1), (1024, 1104, -2)):
+                batch = Req(
+                    sampling_params=ZImageSamplingParams(height=height, width=width)
+                )
+                batch.prompt_embeds = [torch.zeros(19, 8)]
+                batch.prompt_seq_lens = [[19]]
+                batch.negative_prompt_seq_lens = [[11]]
+                rows, cols = height // 16, width // 16
+                # Label every 2x2 latent patch with its global row-major index.
+                patches = torch.arange(rows * cols, dtype=torch.int32).reshape(
+                    rows, cols
+                )
+                image = patches.repeat_interleave(2, 0).repeat_interleave(2, 1)[
+                    None, None, None
+                ]
+                for rank, expected in enumerate(image.chunk(world_size, dim=axis)):
+                    with (
+                        self.subTest(height=height, width=width, rank=rank),
+                        patch(f"{module}.get_sp_parallel_rank", return_value=rank),
+                    ):
+                        shard, sharded = config.shard_latents_for_sp(batch, image)
+                        self.assertTrue(sharded)
+                        torch.testing.assert_close(shard, expected)
+                        cond = config.prepare_pos_cond_kwargs(
+                            batch, torch.device("cpu"), lambda ids: ids, torch.float32
+                        )
+                        self.assertTrue(cond["image_sp_unpadded"])
+                        labels = expected[0, 0, 0, ::2, ::2].flatten()
+                        expected_ids = torch.stack(
+                            (
+                                torch.full_like(labels, 33),
+                                labels // cols,
+                                labels % cols,
+                            ),
+                            dim=1,
+                        )
+                        torch.testing.assert_close(cond["freqs_cis"][1], expected_ids)
+
     @patch("sglang.multimodal_gen.configs.pipeline_configs.zimage.get_sp_world_size")
     def test_negative_rope_len(self, mock_get_sp_world_size) -> None:
         """Negative CFG branch should build RoPE positions from negative prompt embeds."""
