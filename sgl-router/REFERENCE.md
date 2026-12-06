@@ -266,7 +266,7 @@ and fan-out requests go to decode at once.
 
 ### Retries
 
-`--retry-max-attempts N` (default 1, which disables retries; 3 is typical) lets
+`--retry-max-attempts N` (default 2; 1 disables retries) lets
 a request that fails before any response reaches the client be sent again to a
 worker it has not tried yet. A failure is a transport error, an open circuit
 breaker, a 5xx, a 429, or a timeout: `--request-timeout-secs` bounds a whole
