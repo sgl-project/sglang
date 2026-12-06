@@ -2,25 +2,28 @@
 
 On the CPU transport every dispatch copies its features into a new POSIX
 shared-memory segment, which the scheduler maps copy-on-write and unlinks. A
-feature retained by the preprocess cache is instead written once into an
-unnamed tmpfs file. Each dispatch hard-links that file under a new segment name,
-so the scheduler opens, maps and unlinks it exactly like a segment written for
-that request.
+feature retained by the preprocess cache is instead written once into a tmpfs
+file that keeps a name of its own while the cache holds the feature. Each
+dispatch hard-links that file under a new segment name, so the scheduler opens,
+maps and unlinks it exactly like a segment written for that request.
 
 Nothing writes the file after it is shared: the cache maps it read-only and
 receivers map it copy-on-write. The kernel frees it only when the cache has
-dropped the feature and every dispatched name is unlinked, so a reader never
-sees another feature's bytes. An unnamed file also dies with this process, even
-after SIGKILL.
+dropped the feature and every name is unlinked, so a reader never sees another
+feature's bytes. The cache's name is registered with multiprocessing's resource
+tracker, which unlinks it if this process is killed, as it does the names of
+per-request segments.
 
 Shared features take at most half of /dev/shm, split across the processes that
-share into it. Beyond that the cache keeps features in process memory and a hit
-copies them into a segment as before.
+share into it, and a quarter of this process's file descriptors. Beyond that the
+cache keeps features in process memory and a hit copies them into a segment as
+before.
 """
 
 import functools
 import mmap
 import os
+import resource
 import sys
 import threading
 import warnings
@@ -36,12 +39,13 @@ from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 # The tmpfs mount where glibc's shm_open resolves segment names.
 _SHM_DIR = "/dev/shm"
 
-# id(tensor) -> (the tensor, weakly; descriptor of its tmpfs file)
-_shared_files: dict[int, tuple[weakref.ref, int]] = {}
+# id(tensor) -> (the tensor, weakly; the name the cache keeps for its file)
+_shared_files: dict[int, tuple[weakref.ref, str]] = {}
 _warnings_lock = threading.Lock()
-# Bytes of the shared files this process still holds open.
+# The /dev/shm pages and the files of the shared features this process holds.
 _shared_bytes = 0
-_shared_bytes_lock = threading.Lock()
+_shared_count = 0
+_shared_lock = threading.Lock()
 
 
 def share_feature(
@@ -50,7 +54,7 @@ def share_feature(
     """Copy a CPU tensor into an unnamed tmpfs file and return a read-only tensor over it.
 
     Returns None when shared files are unsupported, when this process's shared
-    features would pass its share of the limit (``processes`` processes share
+    features would pass its share of the limits (``processes`` processes share
     into /dev/shm), or when /dev/shm is out of space; the caller keeps
     ``tensor``. The file lives as long as the returned tensor. Writing to that
     tensor faults instead of reaching receivers.
@@ -58,25 +62,19 @@ def share_feature(
     if tensor.device.type != "cpu" or tensor.numel() == 0 or not _linking_works():
         return None
     nbytes = tensor.numel() * tensor.element_size()
-    if not _reserve(nbytes, limit=_share_limit(processes)):
+    charged = _whole_pages(nbytes)
+    if not _reserve(charged, processes=processes):
         print_warning_once(
-            "Cached multimodal features fill half of /dev/shm; further ones stay "
-            "in process memory, and their cache hits copy them per request."
+            "Cached multimodal features fill their share of /dev/shm or of file "
+            "descriptors; further ones stay in process memory, and their cache "
+            "hits copy them per request."
         )
         return None
-    fd = -1
+    name = make_shm_name("mmcache")
     try:
-        fd = os.open(_SHM_DIR, os.O_TMPFILE | os.O_RDWR, 0o600)
-        os.ftruncate(fd, nbytes)
-        # Reserve the pages now, so a full /dev/shm fails here rather than
-        # with SIGBUS on first write.
-        os.posix_fallocate(fd, 0, nbytes)
-        _write(fd, tensor)
-        mapping = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
+        mapping = _create_file(name, tensor)
     except OSError as error:
-        if fd >= 0:
-            os.close(fd)
-        _release(nbytes)
+        _release(charged)
         print_warning_once(
             f"Keeping cached multimodal features out of shared memory ({error}); "
             "cache hits copy them into a new segment per request."
@@ -87,8 +85,8 @@ def share_feature(
     with _warnings_lock, warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         shared = torch.frombuffer(mapping, dtype=tensor.dtype).reshape(tensor.shape)
-    _shared_files[id(shared)] = (weakref.ref(shared), fd)
-    weakref.finalize(shared, _close_file, id(shared), fd, nbytes)
+    _shared_files[id(shared)] = (weakref.ref(shared), name)
+    weakref.finalize(shared, _close_file, id(shared), name, charged)
     return shared
 
 
@@ -103,29 +101,71 @@ def link_shared_feature(tensor: torch.Tensor) -> Optional[str]:
         return None
     name = make_shm_name("mm")
     try:
-        _link(entry[1], name)
+        os.link(entry[1], name, src_dir_fd=_shm_dir_fd(), dst_dir_fd=_shm_dir_fd())
     except OSError:
         return None
     resource_tracker.register(f"/{name}", "shared_memory")
     return name
 
 
-def _reserve(nbytes: int, *, limit: int) -> bool:
+def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
+    """Write ``tensor`` into a new tmpfs file named ``name`` and map it read-only."""
+    nbytes = tensor.numel() * tensor.element_size()
+    fd = os.open(_SHM_DIR, os.O_TMPFILE | os.O_RDWR, 0o600)
+    mapping = None
+    registered = False
+    try:
+        os.ftruncate(fd, nbytes)
+        # Reserve the pages now, so a full /dev/shm fails here rather than
+        # with SIGBUS on first write.
+        os.posix_fallocate(fd, 0, nbytes)
+        _write(fd, tensor)
+        mapping = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
+        # Registered before the name exists, so a kill right after the link
+        # still leaves the tracker a name to remove.
+        resource_tracker.register(f"/{name}", "shared_memory")
+        registered = True
+        # Named before any dispatch: a file whose last name is unlinked cannot
+        # be linked again (linkat fails with ENOENT), so the cache keeps one.
+        _link(fd, name)
+        return mapping
+    except BaseException:
+        if mapping is not None:
+            mapping.close()
+        if registered:
+            resource_tracker.unregister(f"/{name}", "shared_memory")
+        raise
+    finally:
+        # The mapping keeps its own descriptor.
+        os.close(fd)
+
+
+def _reserve(nbytes: int, *, processes: int) -> bool:
     # Counts only this process's shared files, not what /dev/shm holds now:
     # segments copied for features that could not be shared must not, by
     # filling /dev/shm, keep every later feature from being shared.
-    global _shared_bytes
-    with _shared_bytes_lock:
-        if _shared_bytes + nbytes > limit:
+    global _shared_bytes, _shared_count
+    with _shared_lock:
+        if (
+            _shared_bytes + nbytes > _share_limit(processes)
+            or _shared_count >= _file_limit()
+        ):
             return False
         _shared_bytes += nbytes
+        _shared_count += 1
         return True
 
 
 def _release(nbytes: int) -> None:
-    global _shared_bytes
-    with _shared_bytes_lock:
+    global _shared_bytes, _shared_count
+    with _shared_lock:
         _shared_bytes -= nbytes
+        _shared_count -= 1
+
+
+def _whole_pages(nbytes: int) -> int:
+    # tmpfs allocates whole pages, so a small feature takes a page.
+    return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
 @functools.cache
@@ -133,6 +173,16 @@ def _share_limit(processes: int) -> int:
     stats = os.statvfs(_SHM_DIR)
     # Arbitrary: leave half of /dev/shm for per-request segments and other users such as NCCL.
     return stats.f_blocks * stats.f_frsize // 2 // processes
+
+
+@functools.cache
+def _file_limit() -> int:
+    """How many shared features this process may hold: each keeps one descriptor."""
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return sys.maxsize
+    # Arbitrary: leave three quarters for requests, media reads and sockets.
+    return soft // 4
 
 
 def _write(fd: int, tensor: torch.Tensor) -> None:
@@ -154,10 +204,14 @@ def _shm_dir_fd() -> int:
     return os.open(_SHM_DIR, os.O_RDONLY | os.O_DIRECTORY)
 
 
-def _close_file(key: int, fd: int, nbytes: int) -> None:
+def _close_file(key: int, name: str, nbytes: int) -> None:
     # Runs while the tensor is being freed, before its id can be reused.
     _shared_files.pop(key, None)
-    os.close(fd)
+    try:
+        os.unlink(name, dir_fd=_shm_dir_fd())
+    except FileNotFoundError:
+        pass
+    resource_tracker.unregister(f"/{name}", "shared_memory")
     _release(nbytes)
 
 

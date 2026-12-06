@@ -521,7 +521,9 @@ class MediaArtifactCacheMixin:
         return artifact if owned is None else replace(artifact, feature=owned)
 
     def _owned_feature(self, feature: torch.Tensor) -> Optional[torch.Tensor]:
-        shared = self._feature_transport.share_cached_feature(feature)
+        shared = self._feature_transport.share_cached_feature(
+            feature, transport_mode=self.transport_mode
+        )
         if shared is not None:
             return shared
         if feature.untyped_storage().nbytes() == feature.nbytes:

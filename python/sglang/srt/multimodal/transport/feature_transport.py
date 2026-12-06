@@ -50,15 +50,24 @@ class MultimodalFeatureTransport:
             else None
         )
 
-    def share_cached_feature(self, feature: torch.Tensor) -> Optional[torch.Tensor]:
+    def share_cached_feature(
+        self, feature: torch.Tensor, *, transport_mode: str
+    ) -> Optional[torch.Tensor]:
         """Move a feature the preprocess cache keeps into shared memory.
 
-        Returns None unless requests send CPU features as shared-memory
-        segments; then a cache hit links the file instead of copying it.
+        Returns None unless the processor's requests send CPU features as
+        shared-memory segments; then a cache hit links the file instead of
+        copying it. A processor built with the "default" transport mode runs in
+        the process that uses its features, such as the Rust server's Python
+        fallback, and never sends them as segments.
         """
         from sglang.srt.managers.mm_utils import sends_features_through_shm
 
-        if self.keep_mm_features_on_device or not sends_features_through_shm():
+        if (
+            transport_mode == "default"
+            or self.keep_mm_features_on_device
+            or not sends_features_through_shm()
+        ):
             return None
         return share_feature(
             feature, processes=max(int(get_serving().tokenizer_worker_num), 1)

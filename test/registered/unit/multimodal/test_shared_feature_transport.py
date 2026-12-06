@@ -3,11 +3,13 @@
 import asyncio
 import errno
 import gc
+import mmap
 import os
 import pickle
 import signal
 import subprocess
 import sys
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -38,9 +40,13 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _segments() -> set[str]:
-    prefix = f"sgl_shm_mm_{os.getpid()}_"
+def _segments(kind: str = "mm") -> set[str]:
+    prefix = f"sgl_shm_{kind}_{os.getpid()}_"
     return {name for name in os.listdir("/dev/shm") if name.startswith(prefix)}
+
+
+def _open_files() -> int:
+    return len(os.listdir("/proc/self/fd"))
 
 
 def _receive(pointer: ShmPointerMMData) -> torch.Tensor:
@@ -75,7 +81,10 @@ class _Processor(MediaArtifactCacheMixin):
         self.mm_preprocess_cache = MultimodalPreprocessCache(1 << 20)
         self.mm_processor_executor = None
         self.io_executor = ThreadPoolExecutor(max_workers=2)
-        self._feature_transport = SimpleNamespace(share_cached_feature=share_feature)
+        self.transport_mode = "cuda_ipc"
+        self._feature_transport = SimpleNamespace(
+            share_cached_feature=lambda feature, transport_mode: share_feature(feature)
+        )
 
     def decode_media_snapshot(self, snapshot, modality):
         return snapshot.data
@@ -105,6 +114,45 @@ class TestSharedFeatureTransport(CustomTestCase):
 
         self.assertTrue(torch.equal(_receive(pointer), source))
         self.assertEqual(_segments(), before)
+
+    def test_a_feature_stays_linkable_after_its_dispatches_are_received(self):
+        """Every dispatch of a cached feature must link the one shared file.
+
+        Once receivers had unlinked every dispatched name, the file could no
+        longer be linked, so each later cache hit copied the feature again.
+        """
+        source = torch.arange(1024, dtype=torch.float32)
+        shared = share_feature(source)
+        inodes = []
+        for _ in range(2):
+            pointer = ShmPointerMMData(shared)
+            inodes.append(os.stat(f"/dev/shm/{pointer.shm_name}").st_ino)
+            self.assertTrue(torch.equal(_receive(pointer), source))
+        self.assertEqual(inodes[0], inodes[1])
+
+    def test_a_killed_process_leaves_no_shared_files(self):
+        """Files of features shared by a process killed with SIGKILL must go away."""
+        code = (
+            "import time, torch\n"
+            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+            "kept = share_feature(torch.zeros(1024))\n"
+            "print(flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+        )
+        child.stdout.readline()
+        prefix = f"sgl_shm_mmcache_{child.pid}_"
+        named = lambda: [n for n in os.listdir("/dev/shm") if n.startswith(prefix)]
+        self.assertEqual(len(named()), 1)
+
+        child.kill()
+        child.wait()
+        deadline = time.monotonic() + 30
+        while named() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(named(), [])
 
     def test_dropped_and_reshared_features_never_cross(self):
         """Evicting a feature and sharing another before a receiver opens the first
@@ -161,6 +209,35 @@ class TestSharedFeatureTransport(CustomTestCase):
             self.assertIsNone(share_feature(torch.ones(16)))
         self.assertEqual(shared_feature._shared_bytes, before)
 
+    def test_small_features_are_charged_whole_pages(self):
+        """tmpfs gives each file whole pages, so the byte limit must count pages."""
+        gc.collect()
+        before = shared_feature._shared_bytes
+        with patch.object(
+            shared_feature, "_share_limit", return_value=before + mmap.PAGESIZE
+        ):
+            first = share_feature(torch.zeros(1))
+            self.assertIsNotNone(first)
+            self.assertIsNone(share_feature(torch.zeros(1)))
+        del first
+        gc.collect()
+        self.assertEqual(shared_feature._shared_bytes, before)
+
+    def test_shared_features_leave_file_descriptors_free(self):
+        """Each shared feature holds one descriptor, and sharing stops at its
+        share of the descriptor limit rather than starving request handling."""
+        gc.collect()
+        opened = _open_files()
+        first = share_feature(torch.zeros(16))
+        self.assertEqual(_open_files(), opened + 1)
+        with patch.object(
+            shared_feature, "_file_limit", return_value=shared_feature._shared_count
+        ):
+            self.assertIsNone(share_feature(torch.zeros(16)))
+            del first
+            gc.collect()
+            self.assertIsNotNone(share_feature(torch.zeros(16)))
+
     def test_share_limit_counts_only_live_shared_features(self):
         """Sharing stops at the limit and resumes once a shared feature is freed.
 
@@ -208,11 +285,13 @@ class TestSharedFeatureTransport(CustomTestCase):
     def test_only_the_shm_transport_shares(self):
         """Sharing for a transport that never links the file only pins /dev/shm."""
         cases = {
-            "single-node cpu": ("cpu", True, True),
-            "multi-node cpu": ("cpu", False, False),
-            "cuda_ipc": ("cuda_ipc", True, False),
+            "single-node cpu": ("cpu", True, "cuda_ipc", True),
+            "multi-node cpu": ("cpu", False, "default", False),
+            "cuda_ipc": ("cuda_ipc", True, "cuda_ipc", False),
+            # The Rust server's Python fallback copies features into its own payload.
+            "in-process processor": ("cpu", True, "default", False),
         }
-        for name, (mode, shm, expected) in cases.items():
+        for name, (mode, shm, processor_mode, expected) in cases.items():
             transport = MultimodalFeatureTransport.__new__(MultimodalFeatureTransport)
             transport.keep_mm_features_on_device = mode != "cpu"
             with (
@@ -226,7 +305,9 @@ class TestSharedFeatureTransport(CustomTestCase):
                     return_value=SimpleNamespace(tokenizer_worker_num=1),
                 ),
             ):
-                shared = transport.share_cached_feature(torch.ones(16))
+                shared = transport.share_cached_feature(
+                    torch.ones(16), transport_mode=processor_mode
+                )
                 self.assertEqual(shared is not None, expected)
 
 

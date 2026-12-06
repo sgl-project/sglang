@@ -61,7 +61,10 @@ class _Processor(MediaArtifactCacheMixin):
         self.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
         self.mm_processor_executor = None
         self.io_executor = ThreadPoolExecutor(max_workers=4)
-        self._feature_transport = SimpleNamespace(share_cached_feature=lambda _: None)
+        self.transport_mode = "default"
+        self._feature_transport = SimpleNamespace(
+            share_cached_feature=lambda feature, transport_mode: None
+        )
         self.batches = []
 
     def decode_media_snapshot(self, snapshot, modality):
