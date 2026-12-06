@@ -315,6 +315,46 @@ def test_avatar_audio_prefix_matches_full_interpolation(
         _read_avatar_waveform(path, expected.shape[-1] + 1)
 
 
+@pytest.mark.parametrize(
+    ("rate", "frames", "video_frames", "accepted"),
+    [
+        (48000, 47999, 25, False),
+        (96000, 95998, 25, False),
+        (96000, 95999, 25, True),
+        (96000, 143999, 37, True),
+        (192000, 191997, 25, False),
+        (192000, 191998, 25, True),
+    ],
+)
+def test_avatar_admission_uses_resampled_audio_length(
+    tmp_path, rate, frames, video_frames, accepted
+):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
+        _read_avatar_waveform,
+    )
+
+    portrait = tmp_path / "portrait.png"
+    Image.new("RGB", (64, 64)).save(portrait)
+    audio = tmp_path / "audio.wav"
+    sf.write(audio, np.zeros(frames), rate)
+    sampling = ViduS3SamplingParams(
+        task_type=ModelTaskType.S2V,
+        image_path=str(portrait),
+        audio_path=str(audio),
+        num_frames=video_frames,
+    )
+    request = SimpleNamespace(extra={}, prompt="A person looks ahead.")
+    required = (video_frames - 1) * 2000
+    if accepted:
+        sampling.prepare_video_request_for_queue(request)
+        assert _read_avatar_waveform(audio, required).shape == (1, 2, required)
+    else:
+        with pytest.raises(ValueError, match="shorter"):
+            sampling.prepare_video_request_for_queue(request)
+        with pytest.raises(ValueError, match="shorter"):
+            _read_avatar_waveform(audio, required)
+
+
 @pytest.mark.parametrize("start", [0.5000005, 0.4999995])
 def test_avatar_queued_canvas_and_timeline(tmp_path, start):
     """The backbone switches prompts at 0.5 s using exact half-open intervals."""

@@ -52,12 +52,20 @@ class ViduS3SamplingParams(SamplingParams):
         if avatar:
             import soundfile as sf
 
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
+                _AUDIO_SAMPLE_RATE,
+                require_avatar_audio_samples,
+            )
+
             try:
                 metadata = sf.info(str(Path(self.audio_path).resolve(strict=True)))
             except (OSError, RuntimeError) as exc:
                 raise ValueError("Avatar requires a readable local audio file") from exc
-            if metadata.frames < duration * metadata.samplerate:
-                raise ValueError("Driving audio is shorter than requested Avatar video")
+            require_avatar_audio_samples(
+                metadata.frames,
+                metadata.samplerate,
+                round(duration * _AUDIO_SAMPLE_RATE),
+            )
         # Saved outputs provide their exact count during final validation. Only a
         # memory-only full-clip request needs a complete count before dispatch.
         probe_limit = 1 if self.save_output else None

@@ -19,15 +19,21 @@ _CHUNK_TOKENS = 25
 _AUDIO_LATENT_CHANNELS = 64
 
 
+def require_avatar_audio_samples(frames: int, rate: int, samples: int) -> int:
+    """Validate duration on the same rounded 48 kHz grid as interpolation."""
+    available = round(frames * _AUDIO_SAMPLE_RATE / rate)
+    if available < samples:
+        raise ValueError("Driving audio is shorter than requested Avatar video")
+    return available
+
+
 def _read_avatar_waveform(path, samples: int) -> torch.Tensor:
     """Read the requested 48 kHz prefix on the original interpolation grid."""
     scale_factor = None
     with sf.SoundFile(path) as source:
         rate = source.samplerate
         total = len(source)
-        output_frames = round(total * _AUDIO_SAMPLE_RATE / rate)
-        if output_frames < samples:
-            raise ValueError("Driving audio is shorter than requested Avatar video")
+        output_frames = require_avatar_audio_samples(total, rate, samples)
         frames = samples if rate == _AUDIO_SAMPLE_RATE else total
         if rate != _AUDIO_SAMPLE_RATE and samples < output_frames:
             # size-based linear interpolation uses float32(input) / float32(output)
@@ -49,9 +55,7 @@ def _read_avatar_waveform(path, samples: int) -> torch.Tensor:
     if rate != _AUDIO_SAMPLE_RATE:
         if len(audio) < frames:
             scale_factor = None
-            output_frames = round(len(audio) * _AUDIO_SAMPLE_RATE / rate)
-            if output_frames < samples:
-                raise ValueError("Driving audio is shorter than requested Avatar video")
+            output_frames = require_avatar_audio_samples(len(audio), rate, samples)
         wave = F.interpolate(
             wave,
             size=output_frames if scale_factor is None else None,
