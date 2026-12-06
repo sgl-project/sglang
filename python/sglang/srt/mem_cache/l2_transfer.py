@@ -236,9 +236,10 @@ class L2TransferEngine:
             on_layer_done=on_layer_done,
         )
 
-    def _load_layer(self, transfers: list[L2Transfer], layer_id: int) -> None:
+    def _load_layer(
+        self, transfers: list[L2Transfer], layer_id: int, delay_cycles: int
+    ) -> None:
         primary = transfers[0] if transfers else None
-        delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
         if delay_cycles:
             torch.cuda._sleep(delay_cycles)
         for transfer in transfers:
@@ -360,6 +361,8 @@ class LayerwiseHostToDevice:
         self._num_layers = num_layers
         self._on_layer_done = on_layer_done
         self._next_layer = 0
+        # Read once: an environment lookup per layer sits on the forward's launch path.
+        self._delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
         self.completion = submission.completion
 
     @property
@@ -375,7 +378,9 @@ class LayerwiseHostToDevice:
         try:
             with device_module.stream(submission.stream):
                 for layer_id in range(self._next_layer, stop):
-                    self._engine._load_layer(submission.prepared, layer_id)
+                    self._engine._load_layer(
+                        submission.prepared, layer_id, self._delay_cycles
+                    )
                     if self._on_layer_done is not None:
                         self._on_layer_done(layer_id)
         except Exception:
