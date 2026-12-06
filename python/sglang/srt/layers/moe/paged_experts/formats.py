@@ -28,7 +28,7 @@ from sglang.srt.layers.moe.paged_experts.store import (
     ExpertLoads,
     HostExpertStore,
     rows_like,
-    same_bytes,
+    same_rows,
 )
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 
@@ -170,7 +170,7 @@ class PostLoad:
         if not experts:
             return
         for name, rows in self.run(experts).items():
-            if not same_bytes(rows.cpu(), store.host[name][experts]):
+            if not same_rows(rows, store.host[name], experts):
                 raise RuntimeError(
                     f"Paged experts: {type(self.base_method).__name__}'s post-load step "
                     f"does not treat each expert on its own ({name}), so it cannot run K "

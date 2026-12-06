@@ -99,6 +99,26 @@ requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
   the host must be able to pin that much memory, or the disk tier holds the rest. Under WSL2,
   pinned memory is capped at about half of system RAM: set `--paged-experts-host-memory-gb`
   below that.
+- **Intel XPU** (measured on an Arc Pro B60): the residency kernels run as Triton ports of the
+  CUDA ones, and the copy kernel reads the pinned host store through its unified address. For
+  example, Qwen3-30B-A3B in bf16 (a 55 GiB host store) serves on one 24 GB B60 with
+  `--mem-fraction-static 0.8 --max-total-tokens 8192`, where `auto` keeps K = 24 of 128 experts
+  per layer.
+  - MoE runners: XPU's default fused-MoE kernel (sgl-kernel-xpu) for unquantized experts, block
+    FP8 (`weight_block_size` `[128, 128]`) and MXFP4 (gpt-oss, no runner flag), and
+    `--moe-runner-backend triton` for unquantized experts. The default kernel needs K to be a
+    multiple of 8 or E: `auto` rounds K down to one, and an explicit K that is not one fails at
+    startup, naming the K to pass. It is refused for models that apply the router weight to the
+    MoE input.
+  - Decode graphs are off by default on XPU; `--cuda-graph-backend-decode full` captures paged
+    decode as described [below](#captured-decode), and `--cuda-graph-backend-prefill breakable`
+    keeps the paged layers as eager breaks of prefill graphs. There is no pre-copy: in an XPU
+    graph a side stream's kernels run after the main stream's, so a copy ahead sits on the
+    critical path (decode was 10-14% slower with it on Qwen3-30B-A3B).
+  - The disk tier is CUDA-only. The [expert cache](#the-expert-cache) works; its reads go through
+    a bounce buffer, as direct I/O cannot read into XPU's pinned memory.
+  - The host store is pinned at its own size; torch's XPU host allocator would round each pinned
+    block up to a power of two.
 - **Disk tier** ([below](#disk-tier); R is the experts per layer in host memory): x86-64 hosts
   only for now. The first start writes every layer's file once, about the size of the expert
   weights, and keeps 8 GiB of the disk free; the space is checked at startup. The checkpoint must
@@ -391,6 +411,10 @@ Prompt and greedy decode logprobs are compared with the unpaged server under
 `--enable-deterministic-inference --attention-backend triton`, eager and with decode captured:
 
 - **triton runner (unquantized, FP8, INT8):** bit-identical;
+- **Intel XPU (Arc Pro B60, `--attention-backend intel_xpu`):** bit-identical per request, eager
+  and with decode captured, on XPU's default kernel for Qwen3-30B-A3B (bf16, first 8 layers),
+  Qwen3-30B-A3B-FP8 (first 8 layers) and gpt-oss-20b (MXFP4, 16 of 32 experts resident), and on
+  the triton runner for the bf16 model;
 - **Marlin runner (GPTQ, AWQ, compressed-tensors, MXFP4, NVFP4):** Marlin's reduction depends on
   the batch shape, so a paged step (which runs the kernel on a different number of experts)
   differs from the unpaged one within Marlin's own batch-to-batch noise. On SM90 and newer the
