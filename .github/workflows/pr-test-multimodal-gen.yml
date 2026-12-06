@@ -209,6 +209,9 @@ jobs:
         # plus the import-time deps of the diffusion-qvg extra.
         uv pip install --no-deps quant-videogen==0.1.0 "loguru>=0.7" "termcolor>=2.3"
         uv pip install --no-deps comfy-kitchen==0.2.36
+        # VAR-Q's pure-Python CPU codec path, pinned; lets the real-provider
+        # CPU contract tests run. The CUDA extension is not built here.
+        uv pip install --no-deps "VAR-Q @ git+https://github.com/lujiaji/VAR-Q.git@93f7f3f6021f66f10831d26a683b2f8653a91472"
     secrets: inherit
 
   multimodal-gen-unit-test-b300:

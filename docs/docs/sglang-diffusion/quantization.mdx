@@ -330,9 +330,20 @@ quantization error. These measurements are configuration-specific; benchmark
 memory, latency, temporal consistency, identity stability, and motion quality
 on the intended session length. Start with int4 unless capacity requires int2.
 
-The current implementation is limited to the LingBot realtime
-sliding-window-and-sink path, including Ulysses sequence sharding. It does not
-support LongLive2 pinned sinks, global sinks, or dynamically growing caches.
+QVG and VAR-Q use the fixed sliding-window causal cache. Code integration and
+end-to-end validation are model-specific:
+
+| Path | Code integration (QVG and VAR-Q) | End-to-end validation | Sequence sharding |
+| --- | --- | --- | --- |
+| LingBot-World realtime | Wired | Validated, including `ulysses_degree=2` | Ulysses supported |
+| LongLive 2.0 single prompt (one-shot) | Wired | Validated | Not supported |
+| Wan causal (`WanCausalDMDPipeline` / Self-Forcing) | Wired: stage opts in and `forward` installs quantization config | Not validated end to end | Not validated |
+
+Validation was on A100 (SM80). QVG's default `fp8_e4m3` scales do not compile on SM80, so the QVG validation ran with bf16 scales; the default-scale path is untested there. A worker whose denoising stages (by `DenoisingStage` inheritance or a `DENOISER` `role_affinity`) cannot apply the enabled quantizer fails at construction instead of silently running its own cache; this covers SANA-WM, HY-Nomas and image models. Cosmos-Dreams' rollout stage declares no denoiser role upstream, so the check cannot catch it; do not enable either quantizer there.
+
+Wan causal is **wired, not validated end to end**: it requires a Self-Forcing checkpoint loader that is outside this change.
+
+Neither backend supports SANA-WM, Cosmos-Dreams, HY-Nomas, pinned/global sinks, or growing caches; `pin_current_chunk` raises `NotImplementedError`. LongLive 2.0 multi-shot (`multi_shot_sink=True`) pins a global sink, so enabled QVG/VAR-Q raises `ValueError` before allocation. With both off, BF16 multi-shot uses the dense cache. Set both `--kv-cache-quant off` and `--kv-cache-varq off` for bit-exact BF16.
 
 ### Tuning Options
 
@@ -347,6 +358,41 @@ support LongLive2 pinned sinks, global sinks, or dynamically growing caches.
 | `--kv-cache-quant-keep-recent` | `1` | Number of newest completed chunks retained in BF16. |
 | `--kv-cache-quant-sink {0,1}` | `1` | Whether to quantize completed sink chunks. |
 | `--kv-cache-quant-sink-keep` | `0` | Number of leading sink chunks retained in BF16. |
+
+### VAR-Q symmetric packed cache
+
+VAR-Q compresses completed causal KV-cache segments, not checkpoint weights, into `int8`, `int6`, `int4`, `int3`, or `int2`. It uses symmetric scales without zero-points, calibration, or clustering. Defaults (`quant_method=VARQ`, `compression_ratio=1.0`, no `max_scale_seq_len` cap) give one scale per `(generation chunk, head, channel)`; other grouping/sequence settings change the scale groups.
+
+The external codec is not on PyPI or in SGLang extras. For supported paths above, install the pinned commit below, with `nvcc` and flash-attention v2.7.3 sources (including cutlass) at `third_party/flash-attention` in its checkout. Compile once in the importing environment: the extension depends on its Torch ABI. Set `VARQ_CUDA_ARCH_LIST` to your GPU capability; otherwise `build_extension.py` overrides `TORCH_CUDA_ARCH_LIST` with `8.0`. Only A100/SM80 is validated. Install editable (`-e`): the loader locates the extension in the checkout, not a copied site-packages tree.
+
+```bash
+git clone https://github.com/lujiaji/VAR-Q && cd VAR-Q && git checkout 93f7f3f6021f66f10831d26a683b2f8653a91472
+git clone --branch v2.7.3 --recurse-submodules --depth 1 https://github.com/Dao-AILab/flash-attention third_party/flash-attention
+VARQ_CUDA_ARCH_LIST="8.0" python VAR_Q/csrc/fused_flash/build_extension.py --flash-attn-src third_party/flash-attention
+pip install --no-deps -e . && cd ..
+sglang generate \
+  --model-path /path/to/causal-model \
+  --kv-cache-varq int4
+```
+
+The codec loads lazily; a missing package raises an import error with an installation hint. VAR-Q defaults to off and is mutually exclusive with QVG/PRQ: never enable both `--kv-cache-varq` and `--kv-cache-quant`; leave both off for bit-exact BF16.
+
+| Option | Default | Effect |
+| --- | ---: | --- |
+| `--kv-cache-varq {off,int8,int6,int4,int3,int2}` | `off` | Selects VAR-Q storage precision. |
+| `--kv-cache-varq-quant-method` | `VARQ` | Selects the scale grouping method; validated at configuration time. |
+| `--kv-cache-varq-compression-ratio` | `1.0` | Splits a segment's sequence into `ceil(max_scale_seq_len × compression_ratio)`-token scale groups (default grouping: the whole segment). Grouped scales support `batch_size=1` only; the cache constructor rejects larger batches. |
+| `--kv-cache-varq-max-scale-seq-len` | unset | Base sequence length of one scale group before `compression_ratio`. The provider applies it for `VARQ`, `G_SCALE_HEAD_DIM` and `G_SCALE` only; other grouping methods ignore it. |
+| `--kv-cache-varq-pack-to-int32` | `1` | Packs sub-byte codes into int32 words; required for int6/int3/int2. |
+| `--kv-cache-varq-keep-recent` | `1` | Completed chunks retained in BF16 before quantization. |
+| `--kv-cache-varq-sink` | `1` | Whether the attention sink is eligible for quantization. |
+| `--kv-cache-varq-sink-keep` | `0` | Leading sink chunks retained in BF16. |
+
+Accepted grouping methods are `VARQ`, `G_TENSOR`, `G_SCALE_HEAD_DIM`, `G_HEAD_DIM`, `G_SCALE`, `G_TOKEN`, and `G_TOKEN_HEAD`; invalid values fail config validation.
+
+Mutable and retained recent chunks stay BF16; older completed segments are packed. The visible window is reconstructed in cache dtype for existing attention, without fused dequantization-attention. Memory savings depend on window length and retained chunks; resident KV bytes differ from whole-process peak allocated/reserved memory.
+
+This interface/storage contract guarantees neither quality nor performance. Validate precision and latency on the selected causal pipeline using real activations and a fixed protocol.
 
 ## Online Quantization
 
