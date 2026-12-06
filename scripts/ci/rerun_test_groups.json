@@ -183,6 +183,7 @@
     "registered/kernels/ops/lora/test_moe_lora_cutedsl_blockscaled_numerics.py",
     "registered/kernels/ops/lora/test_moe_lora_down_b_into_base.py",
     "registered/kernels/ops/lora/test_moe_lora_down_b_into_base_matrix.py",
+    "registered/kernels/ops/lora/test_moe_lora_fp8_marlin_provider_numerics.py",
     "registered/kernels/ops/lora/test_moe_lora_fp8_provider_numerics.py",
     "registered/kernels/ops/lora/test_moe_lora_fused_dispatch.py",
     "registered/kernels/ops/lora/test_moe_lora_masked_capacity_graph.py",
@@ -221,6 +222,7 @@
     "registered/unit/layer_boundary/test_boundary_output_contracts.py",
     "registered/unit/layer_boundary/test_cutedsl_ar_fusion.py",
     "registered/unit/layers/quantization/test_flashinfer_trtllm_bf16_moe_reload.py",
+    "registered/unit/layers/quantization/test_marlin_fp8_moe_scales.py",
     "registered/unit/layers/test_dual_gemm.py",
     "registered/unit/layers/test_linear_parallel_groups.py",
     "registered/unit/layers/test_llama_inkling_parallel_groups.py",
@@ -234,6 +236,7 @@
     "registered/unit/lora/test_lora_inactive_batch_skip.py",
     "registered/unit/lora/test_lora_manager_init_modules.py",
     "registered/unit/lora/test_lora_moe_inplace_unit.py",
+    "registered/unit/lora/test_lora_moe_runner_default.py",
     "registered/unit/lora/test_lora_overlap_loader_unit.py",
     "registered/unit/lora/test_lora_pp.py",
     "registered/unit/lora/test_lora_spec_verify_batch_info.py",
@@ -271,5 +274,24 @@
     "registered/model_loading/test_weight_cache_daemon.py",
     "registered/unit/model_loader/test_weight_cache_protocol.py",
     "registered/unit/model_loader/test_weight_cache_vmm_fd.py"
+  ],
+  "vlm": [
+    "registered/vlm/",
+    "registered/unit/multimodal/",
+    "registered/e2e/multimodal/",
+    "registered/asr/test_serving_transcription_qwen3.py",
+    "registered/asr/test_serving_transcription_whisper.py",
+    "registered/e2e/models/test_inkling.py",
+    "registered/e2e/models/test_inkling_unified.py",
+    "registered/observability/test_encoder_server_metrics.py",
+    "registered/unit/models/test_pixtral_multi_image.py",
+    "registered/unit/models/test_unlimited_ocr_crop_transfer_cuda.py",
+    "registered/unit/session/test_uocr_doc_prefetch_cuda.py",
+    "registered/accuracy/models/test_vlms_mmmu_eval.py",
+    "registered/basic_perf/test_vlm_serving_fa3.py",
+    "registered/basic_perf/test_vlm_serving_flashinfer.py",
+    "registered/disaggregation/test_epd_disaggregation.py",
+    "registered/e2e/models/test_vlm_models.py",
+    "registered/perf/models/test_vlms_perf.py"
   ]
 }

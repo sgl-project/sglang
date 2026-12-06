@@ -620,6 +620,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Total number of retracted output tokens.",
             labelnames=labels.keys(),
         )
+        self.num_retraction_aborted_reqs_total = Counter(
+            name="sglang:num_retraction_aborted_requests_total",
+            documentation=(
+                "Total number of requests that a retraction aborted with HTTP "
+                "503: no KV backup or recompute can resume them."
+            ),
+            labelnames=labels.keys(),
+        )
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
             documentation="The number of paused requests by async weight sync.",
@@ -1619,6 +1627,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.num_retracted_output_tokens_total.labels(**self.labels).inc(
             num_retracted_output_tokens
         )
+
+    def increment_retraction_aborts(self, num_reqs: int) -> None:
+        self.num_retraction_aborted_reqs_total.labels(**self.labels).inc(num_reqs)
 
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"
