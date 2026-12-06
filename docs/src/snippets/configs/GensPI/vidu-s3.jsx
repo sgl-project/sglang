@@ -1,9 +1,10 @@
 export const config = {
   github: { cookbookModel: "GensPI/Vidu-S3" },
   modelName: "Vidu S3",
-  supportedHardware: ["b300", "rtx5090"],
+  supportedHardware: ["b300", "b200", "rtx5090"],
   hardware: [
     { id: "b300", label: "B300", vram: "288GB", vendor: "blackwell" },
+    { id: "b200", label: "B200", vram: "180GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
   ],
   groupHardware: false,
@@ -39,6 +40,7 @@ export const config = {
       },
       verifiedRecipes: [
         { id: "b300-mini", default: true, hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+        { id: "b200-mini", default: true, hw: "b200", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
         { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
       ],
@@ -59,12 +61,13 @@ export const config = {
       const errors = resource.validateTopology(s, t);
       const gpus = Number(s.gpus_per_node);
       const flags = [
-        '--model-path "${MODEL_PATH:-GensPI/Vidu-S3}"', "--model-variant " + s.weights,
+        '--model-path "${MODEL_PATH:-GensPI/Vidu-S3}"', "--revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd",
+        "--model-variant " + s.weights,
         ...(gpus > 1 ? ["--num-gpus " + gpus] : []),
         ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
         "--attention-backend torch_sdpa", "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
-      const verified = errors.length === 0 && s.hw === "b300";
+      const verified = errors.length === 0 && (s.hw === "b300" || (s.hw === "b200" && gpus === 1));
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
         builder: { topology: t, topologySummary: gpus + (gpus === 1 ? " GPU" : " GPUs") + " on one host",

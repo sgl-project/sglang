@@ -13,7 +13,7 @@ import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
 
 ## 1. Quick start
 
-On Linux with NVIDIA CUDA, use one B300 for Mini or four NVLink-connected B300s for Pro. We also verified both Mini variants on four NVLink-connected B300s. The picker includes a single-RTX-5090 offload configuration for Mini and the four-RTX-5090 configuration from the original integration. These RTX 5090 recipes await validation on this branch. Install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the directory containing the request media on the server. The commands below can also create a synthetic two-second clip and driving soundtrack. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
+On Linux with NVIDIA CUDA, both Mini variants ran on one B200, one B300, and four NVLink-connected B300s. Both Pro variants ran on four NVLink-connected B300s. The picker includes a single-RTX-5090 offload configuration for Mini and the four-RTX-5090 configuration from the original integration. These RTX 5090 recipes await validation on this branch. Install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the directory containing the request media on the server. The commands below can also create a synthetic two-second clip and driving soundtrack. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
 
 ```bash Install and select the example assets
 uv pip install -e "python[diffusion]" --prerelease=allow
@@ -58,6 +58,10 @@ The resident INT8 Editing Mini backbone reuses the current source frame’s atte
 
 The spatial VAE encoder moves each GPU’s source slice and its neighboring pixels to the device. On four NVLink-connected B300s, encoding a 145-frame, 416×624 source reduced the largest per-rank increase in allocated GPU memory from 657.7 to 437.3 MiB. The gathered latents matched for both split axes, and Editing Pro produced the same 832×1248 MP4 as the first native implementation. With one B300 and a 49-frame aligned source, both versions used 1,237 MiB during encoding. [VAE implementation and boundary tests](https://github.com/mickqian/sglang/commit/63eba4ee2c1f69afb5d49f8245b1488b5d2d4afd)
 
+Editing keeps FFmpeg’s decoded RGB bytes through the CPU broadcast. Each VAE rank normalizes just its source region. On four B300s the serialized batch for a 145-frame 416×624 source fell from 454.8 to 116.1 MB. For 832×1248 Editing Pro output, warm HTTP latency fell from 14.75 to 12.82 s with repeated input and from 15.33 to 13.47 s with fresh 144/145-frame clips. Each version ran on two fresh servers, with six repeated and four fresh-input measurements. All 24 downloaded MP4s matched the first native output for their input. [RGB transport and precision tests](https://github.com/mickqian/sglang/commit/d4fa5aaaef555bda4fcc62385c904feda3c065ea)
+
+On one B200, the default INT8 kernel gave warm HTTP medians of 7.83 s for Editing Mini (48 frames at 832×1248) and 7.25 s for Avatar Mini (49 frames at 768×1376). Running the B300 kernel configuration on the same B200 took 8.97 s and 8.15 s respectively. Each median covers six warm requests across two fresh servers. All 32 downloaded MP4s matched their corresponding first native B200 output.
+
 ## 2. Model capabilities
 
 Avatar animates a portrait from a driving soundtrack and a caption. It accepts timestamped captions for changes during the clip. The generated MP4 includes the input audio with one frame of leading silence for alignment with the initial portrait.
@@ -73,8 +77,9 @@ The Vidu S3 Community Model License Agreement governs the Avatar and Editing bac
 
 <Tabs>
   <Tab title="Editing">
-```bash Editing Mini on one B300
+```bash Editing Mini on one B200 or B300
 sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd \
   --model-variant editing-mini --attention-backend torch_sdpa \
   --video-path "$ASSETS/editing_example_source.mp4" \
   --image-path "$ASSETS/editing_example_ref_img.png" \
@@ -83,8 +88,9 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
 ```
   </Tab>
   <Tab title="Avatar">
-```bash Avatar Mini on one B300
+```bash Avatar Mini on one B200 or B300
 sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd \
   --model-variant avatar-mini --attention-backend torch_sdpa \
   --image-path "$ASSETS/avatar_example_image.png" \
   --audio-path "$ASSETS/avatar_example_audio.wav" \
