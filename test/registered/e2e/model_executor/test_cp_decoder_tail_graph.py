@@ -72,6 +72,7 @@ class _CollectiveTail(DecoderReplayTail):
             forward_batch,
             input_ids,
             input_ids_global,
+            boundary_reduction="ar",
             use_cp=True,
             cp_return_contiguous=True,
         )
