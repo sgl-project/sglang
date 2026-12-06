@@ -15,6 +15,22 @@ _CHUNK_SIZE = _BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 
 
 @triton.jit
+def _merge_chan_stats(count, mean, m2, block_count, block_mean, block_m2):
+    new_count = count + block_count
+    both_nonzero = (count > 0.0) & (block_count > 0.0)
+    safe_new_count = tl.where(new_count > 0.0, new_count, 1.0)
+    delta = tl.where(both_nonzero, block_mean - mean, 0.0)
+    delta_scaled = delta * (block_count / safe_new_count)
+    mean = tl.where(
+        both_nonzero,
+        mean + delta_scaled,
+        tl.where(block_count > 0.0, block_mean, mean),
+    )
+    m2 = m2 + block_m2 + delta * delta_scaled * count
+    return new_count, mean, m2
+
+
+@triton.jit
 def _group_norm_silu_contiguous_kernel(
     input_ptr,
     weight_ptr,
@@ -33,18 +49,27 @@ def _group_norm_silu_contiguous_kernel(
     group_base = batch_id * channels * spatial_size + group_id * group_size
     offsets = tl.arange(0, BLOCK_SIZE)
 
-    sum_val = tl.zeros((), dtype=tl.float32)
-    sum_sq = tl.zeros((), dtype=tl.float32)
+    count = tl.zeros((), dtype=tl.float32)
+    mean = tl.zeros((), dtype=tl.float32)
+    m2 = tl.zeros((), dtype=tl.float32)
     for off in range(0, group_size, BLOCK_SIZE):
         idx = off + offsets
         mask = idx < group_size
         x = tl.load(input_ptr + group_base + idx, mask=mask, other=0.0).to(tl.float32)
-        sum_val += tl.sum(x, axis=0)
-        sum_sq += tl.sum(x * x, axis=0)
+        block_count_i = tl.minimum(group_size - off, BLOCK_SIZE)
+        block_count = block_count_i.to(tl.float32)
+        block_mean = tl.sum(x, axis=0) / block_count
+        diff = tl.where(mask, x - block_mean, 0.0)
+        if block_count_i < BLOCK_SIZE:
+            block_mean = block_mean + tl.sum(diff, axis=0) / block_count
+            diff = tl.where(mask, x - block_mean, 0.0)
+        block_m2 = tl.sum(diff * diff, axis=0)
+        count, mean, m2 = _merge_chan_stats(
+            count, mean, m2, block_count, block_mean, block_m2
+        )
 
-    inv_group = 1.0 / group_size
-    mean = sum_val * inv_group
-    var = sum_sq * inv_group - mean * mean
+    inv_group = 1.0 / tl.maximum(group_size, 1)
+    var = tl.maximum(m2 * inv_group, 0.0)
     rstd = tl.rsqrt(var + eps)
 
     weight_group_offset = group_id * channels_per_group
@@ -66,8 +91,8 @@ def _group_norm_silu_contiguous_kernel(
 @triton.jit
 def _group_norm_stats_kernel(
     input_ptr,
-    partial_sum_ptr,
-    partial_sq_ptr,
+    partial_mean_ptr,
+    partial_m2_ptr,
     channels,
     spatial_size,
     num_groups,
@@ -85,51 +110,80 @@ def _group_norm_stats_kernel(
     chunk_start = chunk_id * BLOCK_SIZE * BLOCKS_PER_PROGRAM
     group_base = batch_id * channels * spatial_size + group_id * group_size
 
-    sum_val = tl.zeros((), dtype=tl.float32)
-    sum_sq = tl.zeros((), dtype=tl.float32)
+    count = tl.zeros((), dtype=tl.float32)
+    mean = tl.zeros((), dtype=tl.float32)
+    m2 = tl.zeros((), dtype=tl.float32)
     offsets = tl.arange(0, BLOCK_SIZE)
 
     for block_id in range(BLOCKS_PER_PROGRAM):
-        idx = chunk_start + block_id * BLOCK_SIZE + offsets
-        mask = idx < group_size
-        x = tl.load(input_ptr + group_base + idx, mask=mask, other=0.0).to(tl.float32)
-        sum_val += tl.sum(x, axis=0)
-        sum_sq += tl.sum(x * x, axis=0)
+        block_start = chunk_start + block_id * BLOCK_SIZE
+        block_count_i = tl.maximum(tl.minimum(group_size - block_start, BLOCK_SIZE), 0)
+        if block_count_i > 0:
+            idx = block_start + offsets
+            mask = idx < group_size
+            x = tl.load(input_ptr + group_base + idx, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            block_count = block_count_i.to(tl.float32)
+            block_mean = tl.sum(x, axis=0) / block_count
+            diff = tl.where(mask, x - block_mean, 0.0)
+            if block_count_i < BLOCK_SIZE:
+                block_mean = block_mean + tl.sum(diff, axis=0) / block_count
+                diff = tl.where(mask, x - block_mean, 0.0)
+            block_m2 = tl.sum(diff * diff, axis=0)
+            count, mean, m2 = _merge_chan_stats(
+                count, mean, m2, block_count, block_mean, block_m2
+            )
 
     partial_index = row * chunks_per_row + chunk_id
-    tl.store(partial_sum_ptr + partial_index, sum_val)
-    tl.store(partial_sq_ptr + partial_index, sum_sq)
+    tl.store(partial_mean_ptr + partial_index, mean)
+    tl.store(partial_m2_ptr + partial_index, m2)
 
 
 @triton.jit
 def _group_norm_finalize_stats_kernel(
-    partial_sum_ptr,
-    partial_sq_ptr,
+    partial_mean_ptr,
+    partial_m2_ptr,
     stats_ptr,
     chunks_per_row,
     group_size,
     eps,
     BLOCK_SIZE: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
 
-    sum_val = tl.zeros((), dtype=tl.float32)
-    sum_sq = tl.zeros((), dtype=tl.float32)
+    count = tl.zeros((), dtype=tl.float32)
+    mean = tl.zeros((), dtype=tl.float32)
+    m2 = tl.zeros((), dtype=tl.float32)
     base = row * chunks_per_row
     for off in range(0, chunks_per_row, BLOCK_SIZE):
         idx = off + offsets
         mask = idx < chunks_per_row
-        sum_val += tl.sum(
-            tl.load(partial_sum_ptr + base + idx, mask=mask, other=0.0), axis=0
-        )
-        sum_sq += tl.sum(
-            tl.load(partial_sq_ptr + base + idx, mask=mask, other=0.0), axis=0
+        chunk_start = idx.to(tl.int64) * CHUNK_SIZE
+        chunk_count = tl.where(
+            mask,
+            tl.maximum(tl.minimum(group_size - chunk_start, CHUNK_SIZE), 0),
+            0,
+        ).to(tl.float32)
+        chunk_mean = tl.load(partial_mean_ptr + base + idx, mask=mask, other=0.0)
+        chunk_m2 = tl.load(partial_m2_ptr + base + idx, mask=mask, other=0.0)
+
+        block_count = tl.sum(chunk_count, axis=0)
+        safe_block_count = tl.where(block_count > 0.0, block_count, 1.0)
+        chunk_weight = chunk_count / safe_block_count
+        block_mean = tl.sum(chunk_weight * chunk_mean, axis=0)
+        diff = tl.where(mask, chunk_mean - block_mean, 0.0)
+        block_mean = block_mean + tl.sum(chunk_weight * diff, axis=0)
+        diff = tl.where(mask, chunk_mean - block_mean, 0.0)
+        block_m2 = tl.sum(chunk_m2 + chunk_count * diff * diff, axis=0)
+        count, mean, m2 = _merge_chan_stats(
+            count, mean, m2, block_count, block_mean, block_m2
         )
 
-    inv_group = 1.0 / group_size
-    mean = sum_val * inv_group
-    var = sum_sq * inv_group - mean * mean
+    inv_group = 1.0 / tl.maximum(group_size, 1)
+    var = tl.maximum(m2 * inv_group, 0.0)
     rstd = tl.rsqrt(var + eps)
     tl.store(stats_ptr + row * 2, mean)
     tl.store(stats_ptr + row * 2 + 1, rstd)
@@ -303,16 +357,16 @@ def _launch_chunked(
     x_flat = x_contiguous.reshape(-1)
     y = torch.empty_like(x_contiguous)
     y_flat = y.reshape(-1)
-    partial_sum = torch.empty(
+    partial_mean = torch.empty(
         (rows, chunks_per_row), device=x_contiguous.device, dtype=torch.float32
     )
-    partial_sq = torch.empty_like(partial_sum)
+    partial_m2 = torch.empty_like(partial_mean)
     stats = torch.empty((rows, 2), device=x_contiguous.device, dtype=torch.float32)
 
     _group_norm_stats_kernel[(rows, chunks_per_row)](
         x_flat,
-        partial_sum,
-        partial_sq,
+        partial_mean,
+        partial_m2,
         channels,
         spatial_size,
         num_groups,
@@ -327,13 +381,14 @@ def _launch_chunked(
 
     reduce_block = min(1024, triton.next_power_of_2(max(1, chunks_per_row)))
     _group_norm_finalize_stats_kernel[(rows,)](
-        partial_sum,
-        partial_sq,
+        partial_mean,
+        partial_m2,
         stats,
         chunks_per_row,
         group_size,
         eps,
         BLOCK_SIZE=reduce_block,
+        CHUNK_SIZE=_CHUNK_SIZE,
         num_warps=4,
         num_stages=2,
     )

@@ -173,6 +173,45 @@ def test_triton_group_norm_silu_large_tile_bf16():
 
 
 @torch.no_grad()
+@pytest.mark.parametrize(
+    "shape,num_groups",
+    [
+        pytest.param((1, 1, 65), 1, id="one_pass_65"),
+        pytest.param((1, 1, 100), 1, id="one_pass_100"),
+        pytest.param((1, 2, 48), 2, id="one_pass_48"),
+        pytest.param((1, 1, 262144), 1, id="chunked_exact"),
+        pytest.param((1, 1, 262145), 1, id="chunked_tail"),
+    ],
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_triton_group_norm_silu_constant_and_shifted_inputs(shape, num_groups, dtype):
+    channels = shape[1]
+    group_size = (channels // num_groups) * shape[2]
+    weight = torch.ones(channels, device=DEVICE, dtype=dtype)
+    bias = torch.zeros(channels, device=DEVICE, dtype=dtype)
+    atol, rtol = _tol(dtype)
+
+    x_const = torch.full(shape, 12345.6, device=DEVICE, dtype=dtype)
+    out_const = triton_group_norm_silu(x_const, weight, bias, num_groups=num_groups)
+    ref_const = _gn_silu_reference(
+        x_const.double(), weight.double(), bias.double(), num_groups
+    ).to(dtype)
+    assert torch.isfinite(out_const).all()
+    torch.testing.assert_close(out_const, ref_const, atol=atol, rtol=rtol)
+
+    period = min(group_size, 256)
+    t = torch.arange(group_size, device=DEVICE, dtype=torch.float64)
+    wave = (10000.0 + 0.01 * torch.sin(2.0 * torch.pi * t / period)).to(dtype)
+    x_shifted = wave.repeat(shape[0] * num_groups).view(shape)
+    out_shifted = triton_group_norm_silu(x_shifted, weight, bias, num_groups=num_groups)
+    ref_shifted = _gn_silu_reference(
+        x_shifted.double(), weight.double(), bias.double(), num_groups
+    ).to(dtype)
+    assert torch.isfinite(out_shifted).all()
+    torch.testing.assert_close(out_shifted, ref_shifted, atol=atol, rtol=rtol)
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("shape,num_groups", GN_CASES[:2])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_apply_group_norm_silu_module_wrapper(shape, num_groups, dtype):
