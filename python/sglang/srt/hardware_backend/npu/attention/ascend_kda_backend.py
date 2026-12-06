@@ -330,7 +330,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if g.ndim == 3:
             g = g.unflatten(-1, (-1, layer.head_k_dim))
         preactivated_g = fused_kda_gate(
-            g.flatten(-2),
+            g.flatten(-2).contiguous(),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,
@@ -422,7 +422,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if dense_a.ndim == 3:
             dense_a = dense_a.unflatten(-1, (-1, layer.head_k_dim))
         preactivated_a = fused_kda_gate(
-            dense_a.flatten(-2),
+            dense_a.flatten(-2).contiguous(),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,

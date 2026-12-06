@@ -117,6 +117,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "enable_cache_dit",
     "quality",
     "skip_softmax_params",
+    "step_precision",
 )
 
 
@@ -282,6 +283,8 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
             request, "attention_backend_override"
         ),
         "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        "lora": request_field_value(request, "lora"),
+        "step_precision": request_extra_value(request, "step_precision"),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,
         "frame_interpolation_scale": request.frame_interpolation_scale,
@@ -641,6 +644,7 @@ async def create_video(
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
+                    lora=form_value("lora", None),
                     **extra_request_fields,
                 )
             else:
