@@ -41,6 +41,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.runner import get_batch_sizes_to_capture
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.runtime_context import (
     get_device,
@@ -129,6 +130,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         self.target_worker = target_worker
         self.draft_extend_attn_backend_list = []
         self.model_config = target_worker.model_config
+        self._wm_coupler = None
 
         # Args for easy access
         self.device = get_device().device
@@ -218,6 +220,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         )
         self.init_lm_head()
         self._init_boundary_kv_fix_state()
+        wm_engine = getattr(self.target_worker.model_runner, "watermark", None)
+        if wm_engine is not None and self.topk == 1:
+            capture_bs, _ = get_batch_sizes_to_capture(self.draft_runner)
+            pool_size = req_to_token_pool.size if req_to_token_pool is not None else 1
+            wm_max_bs = max(pool_size, max(capture_bs, default=1))
+            self._wm_coupler = wm_engine.make_draft_coupler(
+                wm_max_bs, max_steps=max(16, self.speculative_num_steps)
+            )
 
     def init_attention_backends(self):
         with (
@@ -682,6 +692,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         topk_p_list = []
         topk_index_list = []
         draft_probs_list = []
+        wm_active = (
+            self._wm_coupler is not None
+            and not forward_batch.forward_mode.is_idle()
+            and self._wm_coupler.stage(
+                forward_batch.req_pool_indices, forward_batch.sampling_info
+            )
+        )
         for step in range(self.speculative_num_steps):
             forward_batch.req_to_token_pool = self.draft_runner_list[
                 step
@@ -718,6 +735,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     fused=self.use_fused_draft_sample,
                 )
                 draft_probs_list.append(probs)
+            elif wm_active:
+                topk_p, topk_index = self._wm_coupler.select_topk1(
+                    output.logits_output.next_token_logits,
+                    positions=None,
+                    draft_tokens=None,
+                    draft_token_column=0,
+                    step=step,
+                )
             else:
                 probs = torch.softmax(output.logits_output.next_token_logits, dim=-1)
                 topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
@@ -895,6 +920,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         ret_draft_probs_list = []
         ret_draft_probs = None
         next_token_ids_backup = batch_result.next_token_ids.clone()
+        wm_active = (
+            self._wm_coupler is not None
+            and not forward_batch.forward_mode.is_idle()
+            and self._wm_coupler.stage(
+                forward_batch.req_pool_indices, forward_batch.sampling_info
+            )
+        )
 
         if can_run_decode_cuda_graph:
             # Graph replay bypasses ModelRunner.forward, which emits the
@@ -1016,6 +1048,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                         fused=self.use_fused_draft_sample,
                     )
                     ret_draft_probs_list.append(probs)
+                elif wm_active:
+                    ret_topk_p, ret_topk_index = self._wm_coupler.select_topk1(
+                        logits_sel,
+                        positions=None,
+                        draft_tokens=None,
+                        draft_token_column=0,
+                        step=step,
+                    )
                 else:
                     probs = torch.softmax(logits_sel, dim=-1)
                     ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
