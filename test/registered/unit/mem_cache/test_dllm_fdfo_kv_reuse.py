@@ -326,7 +326,9 @@ class TestDllmCommittedTokens(unittest.TestCase):
             model_config=SimpleNamespace(is_encoder_decoder=False, vocab_size=128),
         )
         execution = SimpleNamespace(
-            features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
+            features=SimpleNamespace(
+                enable_encoder_swa_bounded_replay=False, enable_swa_recompute=False
+            ),
             mamba=SimpleNamespace(enable_mamba_extra_buffer=False),
         )
         # Allocation is a collaborator; exercise the scheduler's

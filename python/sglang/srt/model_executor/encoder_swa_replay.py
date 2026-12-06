@@ -112,7 +112,7 @@ def run_encoder_swa_replay(worker, batch):
     assert batch.engram_staged_rows is None, "staged engram rows need a folded replay"
     # One forward replays every hitting request; each request's window is
     # floored at its own start, so the result matches per-request replays.
-    replay = _build_replay_batch(batch=batch, runner=runner, rows=rows)
+    replay = build_replay_batch(batch=batch, runner=runner, rows=rows)
     fb = ForwardBatch.init_new(
         replay,
         runner,
@@ -140,7 +140,7 @@ def _reset_windows_and_collect_hits(*, batch, window):
     return rows
 
 
-def _build_replay_batch(*, batch, runner, rows):
+def build_replay_batch(*, batch, runner, rows):
     idx = [i for i, _, _ in rows]
     starts = [s for _, s, _ in rows]
     ends = [e for _, _, e in rows]
