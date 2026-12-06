@@ -524,6 +524,53 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertIn(req, adder.can_run_list)
                     self.assertEqual(req.extend_len, expected)
 
+    def test_mamba_branch_cut_keeps_one_chunked_req(self):
+        """A branch cut leaves chunk budget, yet a pass still admits only one
+        chunked request, and a fork beside one is admitted whole."""
+        self.mock_token_allocator.available_size.return_value = 32768
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 4
+        # (rem_chunk_tokens, has_chunked_req, [(prompt_len, branch, extend_len)])
+        cases = (
+            (64, False, [(16, 8, 8), (200, None, None)]),
+            (None, False, [(16, 8, 8), (32, 16, 32)]),
+            (64, True, [(16, 8, 16)]),
+        )
+        for rem_chunk_tokens, has_chunked_req, shapes in cases:
+            with self.subTest(
+                rem_chunk_tokens=rem_chunk_tokens, has_chunked_req=has_chunked_req
+            ):
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                ):
+                    adder = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=4,
+                        rem_chunk_tokens=rem_chunk_tokens,
+                    )
+                    for i, (prompt_len, branch, expected) in enumerate(shapes):
+                        req = self.create_mock_req(i, 0, 1)
+                        req.full_untruncated_fill_ids = list(range(prompt_len))
+                        req.mamba_branching_seqlen = branch
+                        adder.add_one_req(
+                            req,
+                            has_chunked_req=has_chunked_req,
+                            truncation_align_size=None,
+                        )
+                        if expected is None:
+                            self.assertNotIn(req, adder.can_run_list)
+                        else:
+                            self.assertIn(req, adder.can_run_list)
+                            self.assertEqual(req.extend_len, expected)
+                    truncated = [
+                        r
+                        for r in adder.can_run_list
+                        if r.extend_end < len(r.full_untruncated_fill_ids)
+                    ]
+                    chunked = adder.new_chunked_req
+                    self.assertEqual(truncated, [] if chunked is None else [chunked])
+
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
         # fit the chunk: the MegaMoE token cap is sized from it.

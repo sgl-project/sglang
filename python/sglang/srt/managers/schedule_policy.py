@@ -2400,12 +2400,14 @@ class PrefillAdder:
             chunk_limit -= replay_len
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
-        chunk_limit = self._mamba_branch_chunk_limit(
-            req,
-            prefix_len=prefix_len,
-            chunk_limit=chunk_limit,
-            cut_alignment=math.lcm(self.page_size, truncation_align_size or 1),
-        )
+        has_chunked_req = has_chunked_req or self.new_chunked_req is not None
+        if not has_chunked_req:
+            chunk_limit = self._mamba_branch_chunk_limit(
+                req,
+                prefix_len=prefix_len,
+                chunk_limit=chunk_limit,
+                cut_alignment=math.lcm(self.page_size, truncation_align_size or 1),
+            )
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
             extend_input_len=extend_len,
@@ -2443,7 +2445,8 @@ class PrefillAdder:
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
             if has_chunked_req:
                 # Only one unfinished chunked request can be tracked; a
-                # continuation cut short by memory leaves chunk budget to spare.
+                # continuation cut short by memory, or a branch cut, leaves
+                # chunk budget to spare.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
