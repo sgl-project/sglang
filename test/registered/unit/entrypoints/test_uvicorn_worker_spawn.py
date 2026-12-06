@@ -123,7 +123,8 @@ class TestUvicornWorkerSpawn(CustomTestCase):
                 server_args=None,
                 tokenizer_manager=mock.Mock(),
                 template_manager=None,
-                port_args=None,
+                # Workers > 1 removes the pushed-counts file on the way out.
+                port_args=SimpleNamespace(instance_id=f"uvicorn-spawn-{os.getpid()}"),
                 scheduler_infos=[{}],
                 subprocess_watchdog=None,
             )
