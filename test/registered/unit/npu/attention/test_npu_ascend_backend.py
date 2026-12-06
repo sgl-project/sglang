@@ -1167,5 +1167,158 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
 
 
+class TestInitForwardMetadataCpuMirror(unittest.TestCase):
+    def _make_backend(self, *, page_size: int = 128, is_hybrid_swa: bool = False):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.device = torch.device("cpu")
+        backend.page_size = page_size
+        backend.use_quant_flash_attn = False
+        backend.dense_mla_dcp_target = False
+        backend.dsa_dcp_target = False
+        backend.use_mla = False
+        backend.use_dsa = False
+        backend.use_flash_mla = False
+        backend.use_paged_mtp = False
+        backend.is_hybrid_swa = is_hybrid_swa
+        backend.use_sliding_window_kv_pool = False
+        backend.speculative_step_id = 0
+        backend.graph_mode = False
+        mapping = torch.arange(4 * 512, dtype=torch.int32).reshape(4, 512)
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=mapping)
+        if is_hybrid_swa:
+            backend.full_to_swa_index_mapping = (
+                torch.arange(4 * 512, dtype=torch.int32) * 2
+            )
+        return backend, mapping
+
+    def test_extend_uses_cpu_mirrors_and_strided_block_tables(self):
+        backend, mapping = self._make_backend(page_size=128, is_hybrid_swa=True)
+
+        class _NoSyncTensor(torch.Tensor):
+            def max(self, *args, **kwargs):
+                raise AssertionError("device seq_lens.max() must not be called")
+
+            def cpu(self, *args, **kwargs):
+                raise AssertionError("device .cpu() must not be called")
+
+        seq_lens_cpu = torch.tensor([129, 260], dtype=torch.int32)
+        # Device tensor intentionally lags across page boundary (overlap scheduling).
+        seq_lens_dev = _NoSyncTensor(torch.tensor([128, 256], dtype=torch.int32))
+        extend_lens_cpu = [1, 4]
+        extend_lens_dev = _NoSyncTensor(
+            torch.tensor(extend_lens_cpu, dtype=torch.int32)
+        )
+        req_pool_indices = torch.tensor([3, 1], dtype=torch.int64)
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=seq_lens_dev,
+            seq_lens_cpu=seq_lens_cpu,
+            extend_seq_lens=extend_lens_dev,
+            extend_seq_lens_cpu=extend_lens_cpu,
+            extend_prefix_lens=torch.tensor([128, 256], dtype=torch.int32),
+            extend_prefix_lens_cpu=[128, 256],
+            req_pool_indices=req_pool_indices,
+            spec_info=None,
+            spec_algorithm=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(batch)
+        meta = backend.forward_metadata
+
+        expected_bt = (mapping[req_pool_indices, :260][:, ::128] // 128).to(torch.int32)
+        swa_tokens = backend.full_to_swa_index_mapping[mapping[req_pool_indices, :260]]
+        expected_swa = (swa_tokens[:, ::128] // 128).to(torch.int32).contiguous()
+        self.assertTrue(torch.equal(meta.block_tables, expected_bt))
+        self.assertTrue(torch.equal(meta.block_tables_swa, expected_swa))
+        self.assertEqual(meta.extend_seq_lens_cpu_int.device.type, "cpu")
+        self.assertEqual(meta.extend_seq_lens_cpu_int.dtype, torch.int32)
+        self.assertEqual(meta.extend_seq_lens_cpu_int.tolist(), extend_lens_cpu)
+
+    def test_decode_with_spec_info_uses_cpu_mirror(self):
+        backend, mapping = self._make_backend(page_size=128, is_hybrid_swa=False)
+        backend.speculative_step_id = 2
+
+        class _NoMaxTensor(torch.Tensor):
+            def max(self, *args, **kwargs):
+                raise AssertionError("device seq_lens.max() must not be called")
+
+        # 126 + (step=2) + 1 = 129 crosses into page 2 (2 block columns).
+        seq_lens_cpu = torch.tensor([126, 10], dtype=torch.int32)
+        seq_lens_dev = _NoMaxTensor(torch.tensor([126, 10], dtype=torch.int32))
+        req_pool_indices = torch.tensor([2, 0], dtype=torch.int64)
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=seq_lens_dev,
+            seq_lens_cpu=seq_lens_cpu,
+            extend_seq_lens=None,
+            extend_seq_lens_cpu=None,
+            req_pool_indices=req_pool_indices,
+            spec_info=SimpleNamespace(draft_token_num=3),
+            spec_algorithm=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(batch)
+        meta = backend.forward_metadata
+        expected_bt = (mapping[req_pool_indices, :129][:, ::128] // 128).to(torch.int32)
+        self.assertTrue(torch.equal(meta.block_tables, expected_bt))
+        self.assertEqual(meta.block_tables.shape, (2, 2))
+        self.assertEqual(meta.seq_lens_cpu_int.tolist(), [129, 13])
+        self.assertEqual(meta.actual_seq_lengths_q.dtype, torch.int32)
+        self.assertEqual(meta.actual_seq_lengths_q.tolist(), [1, 2])
+
+    def test_empty_seq_lens_cpu_produces_empty_block_tables(self):
+        backend, _ = self._make_backend(page_size=128, is_hybrid_swa=True)
+        empty_i32 = torch.empty(0, dtype=torch.int32)
+        empty_i64 = torch.empty(0, dtype=torch.int64)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=empty_i32,
+            seq_lens_cpu=empty_i32,
+            extend_seq_lens=empty_i32,
+            extend_seq_lens_cpu=[],
+            extend_prefix_lens=empty_i32,
+            extend_prefix_lens_cpu=[],
+            req_pool_indices=empty_i64,
+            spec_info=None,
+            spec_algorithm=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(batch)
+        meta = backend.forward_metadata
+        self.assertEqual(meta.block_tables.shape, (0, 0))
+        self.assertEqual(meta.block_tables_swa.shape, (0, 0))
+        self.assertEqual(meta.extend_seq_lens_cpu_int.device.type, "cpu")
+        self.assertEqual(meta.extend_seq_lens_cpu_int.numel(), 0)
+
+    def test_extend_fallback_when_extend_seq_lens_cpu_none(self):
+        backend, _ = self._make_backend(page_size=128, is_hybrid_swa=False)
+        seq_lens = torch.tensor([64, 128], dtype=torch.int32)
+        extend_lens = torch.tensor([16, 32], dtype=torch.int64)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            extend_seq_lens=extend_lens,
+            extend_seq_lens_cpu=None,
+            extend_prefix_lens=torch.tensor([48, 96], dtype=torch.int32),
+            extend_prefix_lens_cpu=[48, 96],
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            spec_info=None,
+            spec_algorithm=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(batch)
+        meta = backend.forward_metadata
+        self.assertEqual(meta.extend_seq_lens_cpu_int.device.type, "cpu")
+        self.assertEqual(meta.extend_seq_lens_cpu_int.dtype, torch.int32)
+        self.assertEqual(meta.extend_seq_lens_cpu_int.tolist(), [16, 32])
+
+
 if __name__ == "__main__":
     unittest.main()
