@@ -463,6 +463,27 @@ impl ToolDetector for BeamToolDetector {
         let mut calls = Vec::new();
         self.feed(text, true, &mut normal, &mut calls);
         if flush {
+            // `response_template.py:346`: a prefilled opener already confirmed by a
+            // non-empty prefix body emits its pending tool name on EOF even when
+            // generated output is empty; a bare opener (`body.is_empty()`) stays dropped.
+            if let ToolState::InCall {
+                name,
+                body,
+                name_streamed,
+            } = &mut self.state
+                && !body.is_empty()
+                && !*name_streamed
+                && (self.known_tools.contains_key(name.as_str()) || self.forward_unknown)
+            {
+                let idx = self.current_tool_id;
+                calls.push(ToolCallItem {
+                    tool_index: idx,
+                    name: name.clone(),
+                    parameters: String::new(),
+                });
+                self.incomplete_calls.insert(idx);
+                *name_streamed = true;
+            }
             self.finalize(&mut normal, &mut calls);
         }
         (normal, calls)
@@ -650,5 +671,22 @@ mod tests {
         assert!(c_close[1].name.is_empty());
         assert_eq!(c_close[1].parameters, "{}");
         assert!(!close_det.has_incomplete_calls());
+
+        // Confirmed prefilled opener (`!body.is_empty()`): non-EOF empty chunk stays
+        // silent, while terminal EOF emits the pending tool name once and leaves it
+        // incomplete (`response_template.py:346`).
+        let confirmed_prefix = format!("{bare_prefix}x");
+        let mut confirmed_det =
+            BeamToolDetector::new_with_prefix(&bash_tool(), true, &confirmed_prefix);
+        let (cn0, cc0) = confirmed_det.parse_stream("", false);
+        assert!(cn0.is_empty());
+        assert!(cc0.is_empty());
+        assert!(!confirmed_det.has_incomplete_calls());
+        let (cn1, cc1) = confirmed_det.parse_stream("", true);
+        assert!(cn1.is_empty());
+        assert_eq!(cc1.len(), 1);
+        assert_eq!(cc1[0].name, "bash");
+        assert!(cc1[0].parameters.is_empty());
+        assert!(confirmed_det.has_incomplete_calls());
     }
 }
