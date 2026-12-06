@@ -82,6 +82,19 @@ static_assert(kMinWavesPerSimd > 0, "kBlockSize must cover at least one wave per
 #define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kOccupancy)
 #endif
 
+// SGL_TOPK_TRIGGER_AT_ENTRY (a separate JIT module, topk_transform_paged_v2(trigger_at_entry=True)): the last
+// kernel of a paged launch (topk_main_kernel, topk_small_batch_cluster_kernel) releases its PDL dependents at entry
+// instead of after the selection. Only for a dependent that reads nothing this grid writes before its own
+// griddepcontrol.wait (which still waits for the whole grid), e.g. the Kimi K3.1 megakernel's MLA query, which
+// co-runs with the selection. Never in topk_persistent_cluster_kernel: its dependent is the level-3 main kernel,
+// whose non-pool rows do not wait. Stock callers keep the default trigger.
+template <bool kPDL>
+SGL_DEVICE void topk_entry_trigger() {
+#ifdef SGL_TOPK_TRIGGER_AT_ENTRY
+  device::PDLTriggerSecondary<kPDL>();
+#endif
+}
+
 /// Metadata tensor rows (each 8 B / 2 int32). Row 0 is the global plan result;
 /// rows 1..N are the (batch_id, seq_len) of items routed to the cluster pool.
 struct alignas(8) GlobalMetadata {
@@ -585,6 +598,7 @@ TOPK_KERNEL void topk_packed_kernel(const __grid_constant__ TopKPackedParams par
 template <bool kPDL, int kLevel, TopKMode kMode>
 TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params) {
   device::enable_smem_spilling();
+  topk_entry_trigger<kPDL>();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   constexpr bool kHandleCluster = (kLevel == 3);
   // Only the cluster path consumes the cluster kernel's output, so only it waits
@@ -675,6 +689,8 @@ constexpr bool kPoolInlineCold = SGL_ARCH_BLACKWELL_OR_GREATER;
 template <bool kPDL, uint32_t kClusterSize>
 CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
   device::enable_smem_spilling();
+  // No topk_entry_trigger here: its dependent is topk_main_kernel<3>, whose non-pool rows read the scores without
+  // a wait of their own (kPDLEarly = false); they rely on this kernel releasing only after its wait.
   using Cluster = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<typename Cluster::Smem> smem;
   const auto bx = blockIdx.x;
@@ -699,6 +715,7 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
 
 template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
 CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
+  topk_entry_trigger<kPDL>();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   const auto bx = blockIdx.x;
   const auto by = blockIdx.y;
