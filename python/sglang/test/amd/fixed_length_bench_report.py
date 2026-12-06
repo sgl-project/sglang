@@ -9,34 +9,13 @@ Standard library only.
 import html
 import shlex
 
+from sglang.test.amd.env_probe import COMPONENTS
+
 POINT_HEADER = (
     "| conc | server | total tok/s/GPU | output tok/s/GPU | tok/s/user "
     "| TTFT p50 / p99 (s) | TPOT p50 / p99 (ms) | E2E p50 (s) | accept len "
     "| done |\n"
     "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
-)
-
-# What docker/rocm.Dockerfile pins for the MI35x image: name, GitHub repo,
-# and the pip distribution or git checkout the harness reads its version from.
-COMPONENTS = (
-    ("ROCm SDK", "", "rocm-sdk-core"),
-    ("torch", "", "torch"),
-    ("torchvision", "", "torchvision"),
-    ("torchaudio", "", "torchaudio"),
-    ("triton", "triton-lang/triton", "triton"),
-    ("triton-ext", "triton-lang/triton-ext", "/sgl-workspace/triton-ext"),
-    ("aiter", "ROCm/aiter", "/sgl-workspace/aiter"),
-    ("sgl-amd-mono", "sgl-project/sgl-amd-mono", "sgl-amd-mono"),
-    ("mori", "ROCm/mori", "/sgl-workspace/mori"),
-    ("Mooncake", "kvcache-ai/Mooncake", "/sgl-workspace/Mooncake"),
-    ("tilelang", "tile-ai/tilelang", "/opt/tilelang"),
-    (
-        "fast-hadamard-transform",
-        "jeffdaily/fast-hadamard-transform",
-        "/sgl-workspace/fast-hadamard-transform",
-    ),
-    ("ucx", "openucx/ucx", "/sgl-workspace/ucx"),
-    ("nixl", "ai-dynamo/nixl", "/sgl-workspace/nixl"),
 )
 
 
