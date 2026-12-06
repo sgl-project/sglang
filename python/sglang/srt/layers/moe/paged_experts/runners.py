@@ -14,6 +14,9 @@ runner:
   plans) is exact; in a multi-wave step each wave's output is rounded to the runner's output
   dtype before the FP32 sum, so it can differ from the unpaged layer by one rounding per wave.
 
+On XPU the unquantized, FP8 and MXFP4 methods call sgl-kernel's fused MoE in place of their
+runner; ``SglKernelXpuContract`` serves it, exactly in one wave and in several.
+
 The contract follows from the runner the base method builds (``contract_for``); supporting a
 new backend means adding a contract here, or registering one from the backend's own module
 (``register_runner_contract``).
@@ -86,6 +89,11 @@ class RunnerContract:
         """Rebuild what the runner keeps per local expert outside the paged tensors, for
         ``num_slots`` slots: the layer had another K when its weights were processed."""
 
+    def round_slots(self, num_slots: int, num_experts: int, minimum: int) -> int:
+        """The slot count to build for ``num_slots`` of ``num_experts`` (at least
+        ``minimum``): the nearest the runner serves, ``num_slots`` for one that serves any."""
+        return num_slots
+
     def run_wave(
         self, base_method, layer, dispatch_output, slots, merged, num_entries=None
     ):
@@ -96,9 +104,10 @@ class RunnerContract:
         (``merged`` is always None); the executor accumulates."""
         raise NotImplementedError
 
-    def finish(self, merged, hidden_states, routed_scaling_factor: float):
+    def finish(self, merged, hidden_states, routed_scaling_factor: float, topk_output):
         """The layer output: the top-k sum of the merged entries, trimmed to the input's width
-        (a runner may pad the hidden dimension, e.g. MXFP4 Marlin)."""
+        (a runner may pad the hidden dimension, e.g. MXFP4 Marlin). ``topk_output``: the
+        step's routing, as the layer got it."""
         out = hidden_states.new_empty(merged.shape[0], merged.shape[-1])
         self._sum_top_k(merged, out, routed_scaling_factor)
         return out[..., : hidden_states.shape[-1]]
@@ -178,7 +187,7 @@ class CombiningContract(RunnerContract):
         outside = layer.num_local_experts if self.drops_outside else 0
         return run_on_slots(base_method, layer, dispatch_output, slots, outside=outside)
 
-    def finish(self, merged, hidden_states, routed_scaling_factor: float):
+    def finish(self, merged, hidden_states, routed_scaling_factor: float, topk_output):
         """The layer output: the summed waves (FP32 when there were several) in the input's
         dtype, trimmed to its width."""
         return merged[..., : hidden_states.shape[-1]].to(hidden_states.dtype)
@@ -232,6 +241,121 @@ class FlashInferCutlassContract(CombiningContract):
         layer._cutlass_swiglu_params = materialize_swiglu_params_for_cutlass(
             layer.moe_runner_config, num_slots, layer.w13_weight.device
         )
+
+
+class SglKernelXpuContract(RunnerContract):
+    """sgl-kernel-xpu's fused MoE (``fused_experts``), which the unquantized, FP8 and MXFP4
+    methods call on XPU in place of their runner. It sums the top-k outputs itself and computes
+    every id it is given.
+
+    A step in one wave (every step the device plans) is one call over the K slots, other
+    entries at slot 0 with weight 0 (``run_on_slots``): the unpaged call with remapped ids, so
+    exact. A multi-wave step computes each wave's entries as rows of top-k 1 with weight 1 and
+    no routed scaling factor, which are the kernel's per-entry outputs; ``finish`` sums them
+    with the step's weights and the factor through the kernel's own weighted sum, so it is
+    exact too. The post-load step runs K experts at a time (MXFP4 promotes the biases)."""
+
+    repacks = True
+
+    def runner_config(self, moe_runner_config, num_slots: int):
+        # Combining, with the K slots as all its experts: the FP8 method calls the kernel only
+        # without no_combine and expert parallelism (can_use_xpu_fp8_moe).
+        return replace(
+            moe_runner_config,
+            num_experts=num_slots,
+            num_local_experts=num_slots,
+            inplace=False,
+            no_combine=False,
+            no_combine_keep_router_weight=False,
+        )
+
+    def round_slots(self, num_slots: int, num_experts: int, minimum: int) -> int:
+        # Its grouped GEMMs take a multiple of 8 experts (moe_grouped_mm_nt asserts it).
+        if num_slots >= num_experts:
+            return num_experts
+        floor = -(-minimum // 8) * 8
+        return min(num_experts, max(floor, num_slots // 8 * 8))
+
+    def check_layer(self, layer, expert_format) -> None:
+        if layer.moe_runner_config.apply_router_weight_on_input:
+            raise RuntimeError(
+                "Paged experts: this model applies the router weight to the MoE input, and "
+                "on XPU the sgl-kernel path weights each expert's output instead; use "
+                "--moe-runner-backend triton"
+            )
+
+    def run_wave(
+        self, base_method, layer, dispatch_output, slots, merged, num_entries=None
+    ):
+        topk = dispatch_output.topk_output
+        unit = dispatch_output._replace(
+            topk_output=topk._replace(topk_weights=torch.ones_like(topk.topk_weights))
+        )
+        with _without_routed_scaling(base_method):
+            for entries in _compact_calls(slots, num_entries):
+                merged = _run_compacted(
+                    base_method, layer, unit, slots, entries, merged
+                )
+        return merged
+
+    def finish(self, merged, hidden_states, routed_scaling_factor: float, topk_output):
+        width = hidden_states.shape[-1]
+        if merged.dim() == 2:  # one wave: the kernel's own sum
+            return merged[..., :width]
+        from sgl_kernel import apply_shuffle_mul_sum
+
+        tokens, top_k, hidden = merged.shape
+        # The weights fused_experts sums with: padding (-1) at weight 0.
+        weights = topk_output.topk_weights.masked_fill(topk_output.topk_ids < 0, 0)
+        out = hidden_states.new_empty(tokens, hidden)
+        apply_shuffle_mul_sum(
+            merged.view(tokens * top_k, hidden),
+            out,
+            torch.arange(tokens * top_k, dtype=torch.int32, device=merged.device),
+            weights,
+            routed_scaling_factor,
+        )
+        return out[..., :width]
+
+
+@contextlib.contextmanager
+def _without_routed_scaling(base_method):
+    """The base method's calls inside run without the routed scaling factor, which the XPU
+    methods read from their config at every call."""
+    config = base_method.moe_runner_config
+    base_method.moe_runner_config = replace(config, routed_scaling_factor=None)
+    try:
+        yield
+    finally:
+        base_method.moe_runner_config = config
+
+
+def _runs_sgl_kernel_xpu(base_method) -> bool:
+    """Whether the base method's ``apply`` calls sgl-kernel's fused MoE instead of its runner,
+    under ``SglKernelXpuContract``'s config: as each method decides it on XPU."""
+    from sglang.srt.layers.moe.paged_experts.store import accelerator_type
+
+    if accelerator_type() != "xpu":
+        return False
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+    from sglang.srt.layers.quantization.fp8_utils import can_use_xpu_fp8_moe
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+    if isinstance(base_method, Mxfp4MoEMethod):
+        return True
+    if get_moe_runner_backend().is_triton():
+        return False
+    if isinstance(base_method, UnquantizedFusedMoEMethod):
+        return True
+    if isinstance(base_method, Fp8MoEMethod):
+        config = base_method.moe_runner_config
+        config = SGL_KERNEL_XPU.runner_config(config, config.num_local_experts)
+        return base_method.is_fp4_expert or can_use_xpu_fp8_moe(
+            config, base_method.weight_block_size, use_mxfp8=base_method.use_mxfp8
+        )
+    return False
 
 
 def _padded_hidden(hidden: int) -> int:
@@ -426,6 +550,7 @@ class MarlinContract(RunnerContract):
 TRITON = TritonContract()
 MARLIN = MarlinContract()
 FLASHINFER_CUTLASS = FlashInferCutlassContract()
+SGL_KERNEL_XPU = SglKernelXpuContract()
 
 # Contracts of backends whose runner lives elsewhere (e.g. a hardware backend's own module):
 # registered when that module is imported, so the shared code carries none of their imports.
@@ -451,39 +576,11 @@ def runner_of(base_method, layer):
     return None
 
 
-def check_runs_its_runner(base_method) -> None:
-    """Raise if the base method's ``apply`` would not run its runner: on XPU some methods call
-    sgl-kernel's fused MoE instead, which sums the top-k outputs over all experts (paged
-    experts cannot split it into waves yet). The other methods always run their runner."""
-    from sglang.srt.layers.moe.paged_experts.store import accelerator_type
-
-    if accelerator_type() != "xpu":
-        return
-    from sglang.srt.layers.moe.utils import get_moe_runner_backend
-    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
-    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-
-    fused = (
-        "sgl-kernel's fused MoE, which sums the top-k outputs (paged experts cannot split "
-        "it into waves yet)"
-    )
-    if isinstance(base_method, Mxfp4MoEMethod):
-        raise RuntimeError(
-            f"Paged experts: on XPU, the MXFP4 MoE method always runs {fused}"
-        )
-    if (
-        isinstance(base_method, (UnquantizedFusedMoEMethod, Fp8MoEMethod))
-        and not get_moe_runner_backend().is_triton()
-    ):
-        raise RuntimeError(
-            f"Paged experts: on XPU, {type(base_method).__name__} runs {fused} unless the "
-            "triton MoE runner is selected: pass --moe-runner-backend triton"
-        )
-
-
-def contract_for(runner) -> RunnerContract:
-    """The contract of the runner the base method built for paged experts."""
+def contract_for(runner, base_method) -> RunnerContract:
+    """The contract of the runner the base method built for paged experts, or of the kernel
+    it calls in its place."""
+    if _runs_sgl_kernel_xpu(base_method):
+        return SGL_KERNEL_XPU
     backend = getattr(runner, "runner_backend", None)
     if backend is not None and backend.is_triton():
         return TRITON

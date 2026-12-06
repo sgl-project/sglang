@@ -39,6 +39,7 @@ from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
     MarlinContract,
     RunnerContract,
+    SglKernelXpuContract,
     TritonContract,
 )
 from sglang.srt.layers.moe.paged_experts.store import (
@@ -166,8 +167,12 @@ _EXPERT_CACHE = "sglang.srt.layers.moe.paged_experts.expert_cache."
 def _create(method, layer, contract):
     """Create the base method's expert tensors and runner as FusedMoE does, with
     ``contract`` for the runner and loads that wait (a mapped safetensors checkpoint)."""
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(num_experts_per_tok=K)
+    )
     with (
         patch(_METHOD + "_loads_mapped_files", return_value=True),
+        patch(_METHOD + "process_model_config", return_value=model_config),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
@@ -340,9 +345,11 @@ class TestCombiningRunner(CustomTestCase):
         seen = []
 
         class _Spy(_FakeCombining):
-            def finish(self, merged, hidden_states, routed_scaling_factor):
+            def finish(self, merged, hidden_states, routed_scaling_factor, topk_output):
                 seen.append(merged.dtype)
-                return super().finish(merged, hidden_states, routed_scaling_factor)
+                return super().finish(
+                    merged, hidden_states, routed_scaling_factor, topk_output
+                )
 
         method, layer, full, calls = _combining_layer(
             _Spy(), partial_dtype=torch.bfloat16
@@ -580,6 +587,24 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.slot_lastuse.tolist(), [10, 12, 11, 9])
         self.assertEqual(int(state.step), 12)
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
+
+
+class TestSglKernelXpuSlots(CustomTestCase):
+    def test_slots_are_a_multiple_of_8_or_every_expert(self):
+        """XPU's grouped GEMMs take a multiple of 8 experts: a K sized to 29 crashed the first
+        decode. K rounds down, never below top_k rounded up, and K >= E serves every expert."""
+        round_slots = SglKernelXpuContract().round_slots
+        for (num_slots, num_experts, top_k), served in {
+            (29, 128, 8): 24,
+            (24, 128, 8): 24,
+            (7, 128, 4): 8,
+            (9, 128, 10): 16,
+            (5, 6, 4): 6,
+            (130, 128, 8): 128,
+            (60, 60, 4): 60,
+        }.items():
+            with self.subTest(k=num_slots, e=num_experts, top_k=top_k):
+                self.assertEqual(round_slots(num_slots, num_experts, top_k), served)
 
 
 class TestSizing(CustomTestCase):

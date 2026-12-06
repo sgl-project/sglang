@@ -13,7 +13,8 @@ prediction takes a page-in off the critical path; a wrong one costs its copy and
 Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
 top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other layers are skipped and logged.
 Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
-segments could split the fork from its join.
+segments could split the fork from its join. Only on CUDA-like devices, whose graphs run a side
+stream's kernels beside the main stream's.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from sglang.srt.utils.device import (
     create_device_stream,
     device_stream_context,
     get_device_core_count,
+    is_cuda_alike,
     is_device_stream_capturing,
 )
 
@@ -228,6 +230,13 @@ def install(model) -> int:
     del precopies[:]
     if len(moes) < 2:
         return 0
+    if not is_cuda_alike():
+        # Measured on a B60: in an XPU graph a side stream's kernels run after the main
+        # stream's, so a copy ahead is a copy on the critical path (decode 10-14 % slower).
+        logger.info(
+            "Paged experts: no pre-copy (this device's graphs do not overlap side streams)"
+        )
+        return 0
     stream = None
     skipped = {}
     for (_, method), (nxt, nxt_method) in zip(moes, moes[1:]):
@@ -248,6 +257,8 @@ def install(model) -> int:
             why = f"top-{top_k} routing (1 to 32)"
         if why is None and nxt_method.num_resident <= top_k:
             why = "no slot beyond the routed ones"
+        if why is None and nxt_method.num_resident >= experts:
+            why = "every expert resident"
         if why is not None:
             skipped[why] = skipped.get(why, 0) + 1
             continue

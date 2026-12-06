@@ -273,6 +273,10 @@ class ExpertSlotSizing:
             )
         # On the disk tier a layer grows to its host rows at most.
         ks = self._grow(base, [m.max_resident for m in methods], row, spare)
+        ks = [
+            m.contract.round_slots(k, m.max_resident, b)
+            for m, k, b in zip(methods, ks, base)
+        ]
         slab = self._allocate(ks, methods)
         offset = 0
         for layer, m, k in zip(self.layers, methods, ks):

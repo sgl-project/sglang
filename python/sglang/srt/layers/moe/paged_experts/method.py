@@ -28,7 +28,6 @@ from sglang.srt.layers.moe.paged_experts.formats import (
 )
 from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
 from sglang.srt.layers.moe.paged_experts.runners import (
-    check_runs_its_runner,
     contract_for,
     runner_config,
     runner_of,
@@ -134,6 +133,10 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.checkpoint_params = expert_params(layer, self.num_resident)
         for name in self.checkpoint_params:
             param = getattr(layer, name)
+            if not param.data.is_contiguous():
+                # The gather copies whole rows; XPU pads some weights' row stride (an L3
+                # aliasing fix), which auto K's slot slab drops as well.
+                param.data = param.data.contiguous()
             loader = self._make_host_loader(layer=layer, name=name)
             if isinstance(param, BasevLLMParameter):
                 param._weight_loader = loader  # behind a read-only property
@@ -193,10 +196,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
         self.contract = None
         self._create_runner(layer)
-        self.contract = contract_for(self.runner)
+        self.contract = contract_for(self.runner, self.base_method)
         self.contract.check_layer(layer, self.format)
-        check_runs_its_runner(self.base_method)
         self.contract.validate(get_exec())
+        if not self.auto_size:  # auto K rounds the K it sizes
+            served = self.contract.round_slots(
+                self.num_resident, self.num_experts, _router_top_k(layer)
+            )
+            if served != self.num_resident:
+                raise RuntimeError(
+                    f"Paged experts: this MoE runner serves K={served}, not "
+                    f"K={self.num_resident}, of the layer's {self.num_experts} experts; "
+                    f"pass --paged-experts-num-resident {served} or leave it to auto"
+                )
         if (
             self.contract.runner_config(moe_runner_config, self.num_resident)
             is not None
@@ -459,12 +471,13 @@ def _slot_table_bytes(method, num_resident: int) -> int:
 
 
 def pooled_empty(nbytes: int, device: torch.device):
-    """``(uint8 tensor, pool)``: on CUDA the tensor lives in a memory pool of its own, whose
-    segments go back to the driver once both are dropped (``None`` pool elsewhere)."""
-    if device.type != "cuda":
+    """``(uint8 tensor, pool)``: on CUDA and XPU the tensor lives in a memory pool of its
+    own, whose segments go back to the driver once both are dropped (``None`` elsewhere)."""
+    if device.type not in ("cuda", "xpu"):
         return torch.empty(nbytes, dtype=torch.uint8, device=device), None
-    pool = torch.cuda.MemPool()
-    with torch.cuda.use_mem_pool(pool):
+    device_module = torch.get_device_module(device)
+    pool = device_module.MemPool()
+    with device_module.use_mem_pool(pool):
         return torch.empty(nbytes, dtype=torch.uint8, device=device), pool
 
 
