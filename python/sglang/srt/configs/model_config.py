@@ -729,6 +729,7 @@ class ModelConfig:
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
         load_format: Optional[str] = None,
+        allow_legacy_dspine: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -765,6 +766,8 @@ class ModelConfig:
                 revision=revision,
                 model_override_args=self.model_override_args,
                 model_config_parser=model_config_parser,
+                allow_legacy_dspine=is_draft_model
+                and (allow_legacy_dspine or speculative_algorithm == "DSPINE"),
                 **kwargs,
             )
         )
@@ -1179,6 +1182,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            allow_legacy_dspine=is_draft_model and cfg._allow_legacy_dspine,
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),

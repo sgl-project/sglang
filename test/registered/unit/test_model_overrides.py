@@ -133,6 +133,7 @@ class TestV4BoundaryReduction(CustomTestCase):
             speculative_draft_model_revision=None,
             json_model_override_args="{}",
             boundary_reduction="auto",
+            _allow_legacy_dspine=False,
         )
         for fixed_rs in (False, True):
             v4_default = "rs+rsv" if fixed_rs else "rsv"
@@ -260,6 +261,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_draft_model_quantization",
                     "speculative_dspark_lm_head_dtype",
                     "speculative_dflash_draft_kv_ring",
+                    "_allow_legacy_dspine",
                     "aux_hidden_state_capture",
                     "watermark_context_window",
                     "watermark_default_enabled",
