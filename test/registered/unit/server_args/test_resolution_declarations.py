@@ -18,7 +18,10 @@ import unittest.mock
 import msgspec
 import msgspec.structs
 
+from sglang.srt.arg_groups import resolution_hooks
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -453,6 +456,30 @@ class TestResolutionDeclarations(CustomTestCase):
             "these fields moved without a declaration, so the bags publish one "
             "value while the record shows another:\n  " + "\n  ".join(moved),
         )
+
+    def test_speculative_algorithm_none_turns_speculative_decoding_off(self):
+        """A literal NONE resolves to no algorithm before the first step reads it.
+
+        The string is truthy, so a reader that saw it would turn the
+        speculative paths on.
+        """
+        for value in ("NONE", "none"):
+            seen = []
+
+            def record_first_reader(server_args, previous):
+                seen.append(resolving_view(server_args).speculative_algorithm)
+                previous(server_args)
+
+            with (
+                self.subTest(value=value),
+                unittest.mock.patch.dict(resolution_hooks._HOOKS, clear=True),
+            ):
+                register_resolution_hook("handle_mega_moe")(record_first_reader)
+                server_args = self._resolve({"speculative_algorithm": value})
+                self.assertEqual(seen, [None])
+                self.assertIsNone(
+                    resolution_result(server_args, "speculative_algorithm")
+                )
 
     def test_a_nested_resolution_decision_reaches_the_bags(self):
         """Resolution also decides *inside* a declared object.

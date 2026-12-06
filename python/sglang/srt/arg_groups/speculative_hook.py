@@ -128,6 +128,22 @@ def _resolve_speculative_algorithm_alias(
     return speculative_algorithm
 
 
+def normalize_speculative_algorithm(server_args: ServerArgs) -> None:
+    """Clear --speculative-algorithm NONE (any case) to None.
+
+    ``SpeculativeAlgorithm.from_string`` accepts NONE, but the hooks and the
+    runtime test the string for truthiness, so a literal NONE would turn the
+    speculative paths on.
+    """
+    algorithm = resolving_view(server_args).speculative_algorithm
+    if algorithm is not None and algorithm.upper() == "NONE":
+        declare_resolution(
+            server_args,
+            "normalize_speculative_algorithm",
+            speculative_algorithm=None,
+        )
+
+
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
