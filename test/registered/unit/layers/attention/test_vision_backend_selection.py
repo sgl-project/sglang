@@ -1,4 +1,5 @@
 import importlib
+import itertools
 import sys
 from types import ModuleType
 from unittest.mock import Mock
@@ -233,6 +234,55 @@ def test_attend_packed_segments_matches_per_segment_calls():
             enable_gqa=True,
         ).transpose(0, 1)
         assert torch.equal(actual[start:stop], expected)
+
+
+@pytest.mark.parametrize(
+    ("batch", "lengths", "calls"),
+    [
+        (False, [3, 3, 3, 0, 3, 3, 3, 5], 8),
+        (True, [3, 3, 3, 0, 3, 3, 3, 5], 2),  # six 3s batched, the 5 alone
+        (True, [5, 7, 8, 7], 4),  # batching two 7s saves too few calls
+        (False, [300, 400], 2),  # two segments take Kimi-K3's loop
+        (False, [640, 700, 650], 3),  # so do long ones
+    ],
+)
+def test_sdpa_packed_segments_keeps_the_layout_of_one_call_per_segment(
+    monkeypatch, batch, lengths, calls
+):
+    torch.manual_seed(0)
+    bounds = (0, *itertools.accumulate(lengths))
+    qkv = torch.randn(bounds[-1], 3, 2, 4)
+    q, k, v = qkv.unbind(1)  # strided, as split from a fused projection
+    segments = list(zip(bounds[:-1], bounds[1:]))
+
+    def per_segment(t, start, stop):
+        return t[start:stop].transpose(0, 1).unsqueeze(0)
+
+    expected = [
+        F.scaled_dot_product_attention(
+            *(per_segment(t, *s) for t in (q, k, v)), scale=0.3
+        )[0].transpose(0, 1)
+        for s in segments
+    ]
+    lone_strides = per_segment(q, 0, 5).stride()
+    real_sdpa, seen = F.scaled_dot_product_attention, []
+
+    def recording_sdpa(q, k, v, **kwargs):
+        seen.append((q.shape[0], q.stride(), kwargs["scale"]))
+        return real_sdpa(q, k, v, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", recording_sdpa)
+    monkeypatch.setattr(vision_utils, "can_batch_packed_segments", lambda q: batch)
+    actual = vision_utils.sdpa_packed_segments(q, k, v, bounds, scale=0.3)
+
+    assert actual.is_contiguous() and len(seen) == calls
+    for count, stride, scale in seen:
+        assert scale == 0.3 and (count > 1 or stride == lone_strides)
+    for (start, stop), want in zip(segments, expected):
+        if calls == 2 and stop - start == 3:
+            torch.testing.assert_close(actual[start:stop], want)
+        else:
+            assert torch.equal(actual[start:stop], want)
 
 
 @pytest.mark.parametrize(

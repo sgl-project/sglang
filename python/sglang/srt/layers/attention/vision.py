@@ -94,8 +94,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.distributed import utils as dist_utils
 from sglang.srt.layers.attention.vision_utils import (
-    attend_packed_segments,
-    can_batch_packed_segments,
+    sdpa_packed_segments,
 )
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layernorm import RMSNorm
@@ -409,48 +408,15 @@ class VisionSdpaAttention(nn.Module):
     def _sdpa_per_sequence(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
     ) -> torch.Tensor:
-        if not self.dropout and can_batch_packed_segments(q):
-
-            def attend(q, k, v, out):
-                # [n, s, h, head_size] <-> [n, h, s, head_size]
-                out.copy_(
-                    F.scaled_dot_product_attention(
-                        q.transpose(1, 2),
-                        k.transpose(1, 2),
-                        v.transpose(1, 2),
-                        is_causal=False,
-                        scale=self.scale,
-                    ).transpose(1, 2)
-                )
-
-            bounds = (0, *itertools.accumulate(seq_lens))
-            q, k, v = (x.reshape(-1, self.num_heads, self.head_size) for x in (q, k, v))
-            return attend_packed_segments(q, k, v, bounds, attend)
-        # [s, h, head_size] --> [1, h, s, head_size]
-        q, k, v = (
-            x.reshape(-1, self.num_heads, self.head_size).transpose(0, 1)[None]
-            for x in (q, k, v)
+        q, k, v = (x.reshape(-1, self.num_heads, self.head_size) for x in (q, k, v))
+        return sdpa_packed_segments(
+            q,
+            k,
+            v,
+            (0, *itertools.accumulate(seq_lens)),
+            scale=self.scale,
+            dropout_p=self.dropout,
         )
-        output = torch.cat(
-            [
-                F.scaled_dot_product_attention(
-                    qi,
-                    ki,
-                    vi,
-                    dropout_p=self.dropout,
-                    is_causal=False,
-                    scale=self.scale,
-                )
-                for qi, ki, vi in zip(
-                    q.split(seq_lens, dim=2),
-                    k.split(seq_lens, dim=2),
-                    v.split(seq_lens, dim=2),
-                )
-            ],
-            dim=2,
-        )
-        # [1, h, s, head_size] --> [s, h, head_size]
-        return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
 
     def forward(
         self,
