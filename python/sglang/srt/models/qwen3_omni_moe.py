@@ -465,23 +465,28 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 
     def get_audio_feature(self, items: List[MultimodalDataItem]):
         device = next(self.audio_tower.parameters()).device
-        feature_attention_mask = (
-            torch.cat([item.feature_attention_mask for item in items], dim=0)
-            .type(torch.long)
-            .to(device)
+        dtype = self.audio_tower.dtype
+        # Audio items in a single batch can have different lengths, so their
+        # masks and features cannot be concatenated first: torch.cat(..., dim=0)
+        # requires every other dimension to match, which fails as soon as two
+        # audios of different durations are batched together. Crop each item to
+        # its valid frames first, then concatenate along the time axis.
+        valid_features = []
+        audio_feature_lengths = []
+        for item in items:
+            mask = item.feature_attention_mask.reshape(-1).to(device).bool()
+            feat = item.feature.to(device=device, dtype=dtype)
+            feat = feat.permute(0, 2, 1).reshape(-1, feat.shape[1])
+            feat = feat[mask]
+            valid_features.append(feat)
+            audio_feature_lengths.append(feat.shape[0])
+        input_features = torch.cat(valid_features, dim=0).permute(1, 0).contiguous()
+        feature_lens = torch.tensor(
+            audio_feature_lengths, device=device, dtype=torch.long
         )
-        input_features = (
-            torch.cat([item.feature for item in items])
-            .type(self.audio_tower.dtype)
-            .to(next(self.audio_tower.parameters()).device)
-        )
-        audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
-        input_features = input_features.permute(0, 2, 1)[
-            feature_attention_mask.bool()
-        ].permute(1, 0)
         audio_outputs = self.audio_tower(
             input_features,
-            feature_lens=audio_feature_lengths,
+            feature_lens=feature_lens,
         )
         audio_features = audio_outputs.last_hidden_state
 
