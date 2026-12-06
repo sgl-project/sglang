@@ -1394,6 +1394,8 @@ class Envs:
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
+    # CANN 9.2 pre-SiLU clipping and INT8 quantization for packed MoE rows.
+    SGLANG_NPU_MOE_SWIGLU_INT8_FUSED = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
     SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)
