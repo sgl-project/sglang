@@ -316,8 +316,8 @@ def model_build_quant_config(
 ) -> Optional[QuantizationConfig]:
     """The quant config a model is constructed with when ``load_config`` loads
     it, as the loader that format selects decides it."""
-    # Loader selection may adjust the model config, and some loaders rewrite
-    # the load config they are given; use copies so the caller's own loader
+    # Some loaders rewrite the load config they are given, and a loader may
+    # annotate the model config; use copies so the caller's own loader
     # selection still sees what it asked for.
     model_config = copy.copy(model_config)
     load_config = copy.copy(load_config)
