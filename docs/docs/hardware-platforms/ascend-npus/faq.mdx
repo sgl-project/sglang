@@ -430,3 +430,67 @@ sgl-eval run gsm8k \
 
 The venv must be activated again in each new shell (`source .venv-sgl-eval/bin/activate`); run `deactivate` to leave
 it. To remove the venv, delete the `.venv-sgl-eval` directory.
+
+## 11. DeepEP fails with `aclnnDispatchLayout ... not in libopapi.so`
+
+### Error message
+
+```text
+RuntimeError: aclnnDispatchLayout or aclnnDispatchLayoutGetWorkspaceSize not in libopapi.so, or libopapi.so not found.
+```
+
+### Cause
+
+DeepEP ships its own custom operator library (`deep_ep/vendors/hwcomputing/op_api/lib/libcust_opapi.so`) separately from CANN's `libopapi.so`. Newer `sgl-kernel-npu` builds register this vendor directory automatically on `import deep_ep`, but older or custom builds fail when CANN cannot resolve the operator—raising the error above in normal mode or crashing in low-latency mode.
+
+### Solution
+
+Prepend the DeepEP vendor directory to `ASCEND_CUSTOM_OPP_PATH` before launching SGLang, preserving any existing entries:
+
+```bash Command
+DEEP_EP_VENDOR_PATH=$(python3 -c "import deep_ep, os; print(os.path.join(os.path.dirname(deep_ep.__file__), 'vendors', 'hwcomputing'))")
+export ASCEND_CUSTOM_OPP_PATH="${DEEP_EP_VENDOR_PATH}${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
+```
+
+## 12. DeepEP assertion failures when per-rank token count exceeds default limits
+
+### Error message
+
+Prefill (normal mode):
+
+```text
+Failed: Assertion error ... deep_ep.cpp:<line> error message or error code is 'num_tokens (...) must not exceed the configured capacity (...), calculated as round (...) * per_round_tokens (...)'
+```
+
+Older DeepEP builds report `'topk_idx.size(0) <= round * per_round_tokens'`.
+
+Decode (low-latency mode):
+
+```text
+Failed: Assertion error ... deep_ep.cpp:<line> error message or error code is 'num_max_dispatch_tokens_per_rank >= x.size(0)'
+```
+
+### Cause
+
+DeepEP enforces separate per-rank token limits for normal and low-latency paths:
+
+- **Prefill (normal mode)** is bounded by `DEEPEP_NORMAL_LONG_SEQ_ROUND * DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS` (defaults to `1 * 8192`). Both variables must be set together—setting only one triggers an assertion on `Buffer` initialization (`roundSet == tokensSet`). Valid ranges are `ROUND` in `[1, 256]`, `PER_ROUND_TOKENS` in `[32, 8192]`, with product `<= 131072`.
+- **Decode (low-latency mode)** is bounded by `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` (defaults to `128`, hard cap `1024` in DeepEP).
+
+### Solution
+
+Configure both Prefill long-sequence variables together (plus combine support) and/or raise the Decode dispatch limit as needed:
+
+```bash Command
+# Prefill (normal mode): set both ROUND and PER_ROUND_TOKENS together
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=8
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=8192
+export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1
+
+# Decode (low-latency mode): raise per-rank dispatch capacity
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+```
+
+<Note>
+If dispatch still fails with `CamMoeDispatchNormal do tiling failed, ret is -1`, increase the HCCL communication buffer via `DEEPEP_HCCL_BUFFSIZE` (or `HCCL_BUFFSIZE`). See [Environment Variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables#used-in-deepep-ascend) and [Sizing the DeepEP dispatch buffer](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#sizing-the-deepep-dispatch-buffer) for defaults and memory/latency trade-offs.
+</Note>
