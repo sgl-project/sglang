@@ -108,6 +108,9 @@ pub(super) async fn forward_request_grpc(
     let mut duration = None;
     for attempt in 0..ctx.config.proxy.max_attempts.get() {
         if attempt > 0 {
+            if !super::has_untried_worker(ctx, &request.model, &excluded) {
+                break;
+            }
             let deadline = ctx.router_inflight_load.stale_request_timeout();
             let Some(remaining) = deadline.checked_sub(request_started_at.elapsed()) else {
                 break;
