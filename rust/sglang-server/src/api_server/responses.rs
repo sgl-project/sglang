@@ -838,6 +838,20 @@ const CHAT_REQUEST_KEYS: [&str; 16] = [
     "reasoning_effort",
 ];
 
+/// The chat request's `max_completion_tokens` for a Responses
+/// `max_output_tokens`: the same budget, as Python's `to_sampling_params`
+/// passes it through as `max_new_tokens`. Python also serves `0` (an empty
+/// output); it is refused here because the lowered chat path reads a `0`
+/// limit as unset.
+fn chat_output_limit(max_output_tokens: Option<i64>) -> Result<Option<i64>, ResponsesFailure> {
+    match max_output_tokens {
+        Some(n) if n < 1 => Err(ResponsesFailure::invalid(format!(
+            "max_output_tokens must be at least 1, got {n}"
+        ))),
+        limit => Ok(limit),
+    }
+}
+
 impl Responses<'_> {
     /// Python's `create_responses` up to the chat request: validation, the
     /// store and tool refusals, the input items as chat messages, and the
@@ -940,16 +954,7 @@ impl Responses<'_> {
         } else {
             tool_choice.clone()
         };
-        let max_completion_tokens = match request.max_output_tokens {
-            // Python's headroom for BOS/EOS.
-            Some(n) if n > 2 => Some(n - 2),
-            Some(n) => {
-                return Err(ResponsesFailure::invalid(format!(
-                    "max_output_tokens must be greater than 2, got {n}"
-                )));
-            }
-            None => None,
-        };
+        let max_completion_tokens = chat_output_limit(request.max_output_tokens)?;
         let id = request
             .request_id
             .clone()
@@ -2107,6 +2112,22 @@ mod tests {
                 .1,
             None
         );
+    }
+
+    /// `max_output_tokens` is the chat request's whole output budget, as in
+    /// Python: no tokens are held back, and small budgets are served.
+    #[test]
+    fn max_output_tokens_is_the_chat_output_limit() {
+        assert_eq!(chat_output_limit(None).unwrap(), None);
+        for n in [1, 2, 3, 10, 4096] {
+            assert_eq!(chat_output_limit(Some(n)).unwrap(), Some(n));
+        }
+        for n in [0, -1] {
+            assert_eq!(
+                chat_output_limit(Some(n)).unwrap_err().message,
+                format!("max_output_tokens must be at least 1, got {n}")
+            );
+        }
     }
 
     /// Encrypted reasoning round-trips through Python's scheme.
