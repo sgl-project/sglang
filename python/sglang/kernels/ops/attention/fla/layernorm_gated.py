@@ -7,7 +7,8 @@
 
 
 from contextlib import nullcontext
-from functools import lru_cache
+from functools import lru_cache, partial
+from inspect import signature
 
 import torch
 import torch.nn.functional as F
@@ -387,6 +388,11 @@ def _layer_norm_fwd(
 if _is_npu:
     from sgl_kernel_npu.operators.norm import layer_norm_fwd as _layer_norm_fwd
 
+_layer_norm_fwd_inference = _layer_norm_fwd
+# Older sgl-kernel-npu releases always return statistics.
+if _is_npu and "return_stats" in signature(_layer_norm_fwd).parameters:
+    _layer_norm_fwd_inference = partial(_layer_norm_fwd, return_stats=False)
+
 
 def rms_norm_gated(
     *,
@@ -457,7 +463,7 @@ def rms_norm_gated(
             if gate is not None and not norm_before_gate:
                 norm_input = (x.float() * gate).to(x.dtype)
 
-            y, _, _ = _layer_norm_fwd(
+            y, _, _ = _layer_norm_fwd_inference(
                 norm_input,
                 weight,
                 bias,
@@ -472,7 +478,7 @@ def rms_norm_gated(
 
             return y.reshape(x_shape_og)
         assert activation == "swish", "NPU only supports swish or sigmoid activation"
-    y, mean, rstd = _layer_norm_fwd(
+    y, _, _ = _layer_norm_fwd_inference(
         x,
         weight,
         bias,
