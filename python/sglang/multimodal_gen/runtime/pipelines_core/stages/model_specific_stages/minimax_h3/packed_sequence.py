@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniMax H3 packed-sequence materialization from the validated workspace
 builder, covering fl2va and t2va layouts.
 
@@ -14,6 +15,7 @@ Builder rules:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -306,6 +308,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     audio_channel: int = 2,
     seq_len: int | None = None,
     include_video_pos: bool = False,
+    temporal_offset: float = 0.0,
 ) -> dict[str, Any]:
     """General ref2va-family packed layout.
 
@@ -314,6 +317,8 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     - ``{"kind": "audio", "ref_audio_t": T}``
     - ``{"kind": "video"|"video_audio", "ref_audio_t": T,
        "latent_t": RT, "latent_h": RH, "latent_w": RW}``
+    - Internal ``latent_guide``: final AV condition block sharing the target
+      origin without advancing the reference clock (vLLM-Omni PR #7838).
 
     Optional first/last keyframes are packed immediately after text, matching
     Comfy's hybrid Ref2VA + guide layout. Video-bearing blocks pack their audio
@@ -322,6 +327,8 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     audio advances the target origin by its own T, and image blocks advance it
     by one integer slot.
     """
+    if not math.isfinite(temporal_offset) or temporal_offset < 0:
+        raise ValueError("temporal_offset must be finite and non-negative")
     if not isinstance(ref_blocks, Sequence) or isinstance(ref_blocks, (str, bytes)):
         raise ValueError("ref_blocks must be a sequence")
 
@@ -346,11 +353,20 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             rows = rt * audio_channel
             item = {"kind": kind, "ref_audio_t": rt, "audio_rows": rows}
             ref_audio_rows += rows
-        elif kind in ("video", "video_audio"):
+        elif kind in ("video", "video_audio", "latent_guide"):
             rt = _positive_int(raw, "ref_audio_t", path, allow_zero=True)
             vt = _positive_int(raw, "latent_t", path)
             vh = _positive_int(raw, "latent_h", path)
             vw = _positive_int(raw, "latent_w", path)
+            if kind == "latent_guide" and (
+                index != len(ref_blocks) - 1
+                or (vh, vw) != (latent_h, latent_w)
+                or vt > latent_t
+                or rt > audio_t
+            ):
+                raise ValueError(
+                    "latent_guide must be last, match the target canvas and fit its AV lengths"
+                )
             frame_rows = (vh // _PATCH_H) * (vw // _PATCH_W)
             audio_rows = rt * audio_channel
             video_rows = vt * frame_rows
@@ -496,7 +512,8 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             rv_g = g[visual_sl].view(vt, int(item["frame_rows"]), 3)
             rv_g[:, :, 0] = _video_t_grid(vt, t_cursor)[:, None]
             rv_g[:, :, 1:] = rv_frame[None]
-            t_cursor += max(float(ref_t), _video_t_span(vt))
+            if kind != "latent_guide":
+                t_cursor += max(float(ref_t), _video_t_span(vt))
 
     audio_t_grid = t_cursor + torch.arange(audio_t, dtype=torch.float64)
     g[audio_sl, 0] = audio_t_grid.repeat(audio_channel)
@@ -506,6 +523,15 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     video_g = g[video_sl].view(latent_t, frame_rows, 3)
     video_g[:, :, 0] = _video_t_grid(latent_t, t_cursor)[:, None]
     video_g[:, :, 1:] = target_frame[None]
+
+    if temporal_offset:
+        g[audio_sl, 0] += temporal_offset
+        g[video_sl, 0] += temporal_offset
+        for item in block_slices:
+            if item["kind"] in ("audio", "video", "video_audio", "latent_guide"):
+                g[item["audio_sl"], 0] += temporal_offset
+            if item["kind"] in ("video", "video_audio", "latent_guide"):
+                g[item["visual_sl"], 0] += temporal_offset
 
     for block_index, pixel_index in enumerate(resolved_keyframe_indices):
         sl = slice(
@@ -553,7 +579,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
             ],
         }
         for item in block_slices
-        if item["kind"] in ("video", "video_audio")
+        if item["kind"] in ("video", "video_audio", "latent_guide")
     ]
     video_spans.append({"start": video_sl.start, "latent_shape": [latent_t, ph, pw]})
     cu = torch.tensor([0, used, seq_len], dtype=torch.int32)
