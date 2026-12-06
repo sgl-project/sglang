@@ -81,6 +81,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import assert_int64_array
 
@@ -109,12 +110,13 @@ def _tlru_float_config(native_bindings, threshold, next_prompt_estimate):
     return native_bindings.TlruFloatConfig(threshold, float(next_prompt_estimate))
 
 
-def _radix_key_buffer(key: RadixKey) -> array:
-    """The key's token ids honoring `limit`; view-independent since the
-    binding derives its own atoms."""
-    token_ids = key.raw_token_ids()
+def _radix_key_buffer(key: RadixKey) -> array | memoryview:
+    """The key's token ids honoring `limit`, a zero-copy memoryview when capped;
+    the same for a bigram key, since the binding derives its own atoms."""
+    token_ids = key.token_ids
     assert_int64_array(token_ids, "tree key token ids")
-    return token_ids
+    n = len(token_ids) if key.limit is None else min(key.limit, len(token_ids))
+    return token_ids if n == len(token_ids) else memoryview(token_ids)[:n]
 
 
 def _kv_event_from_tagged(
@@ -584,6 +586,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 # when it is submitted, after any page move.
                 self._swa_backup_index_mapper = lambda ids: ids
         self.is_eagle = params.is_eagle and TREE_STATE not in families
+        self.enable_media_prefix = params.enable_media_prefix
 
         # The cache owns allocation; keep its allocator for resolving current
         # unified SWA addresses when building a host backup.
@@ -673,6 +676,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _binding_class(self) -> type:
         """The extension binding class this core constructs."""
+        if self.enable_media_prefix:
+            if self.is_eagle:
+                return self._bindings.RustMediaBigramUnifiedTreeCoreBinding
+            return self._bindings.RustMediaUnifiedTreeCoreBinding
         if self.is_eagle:
             return self._bindings.RustBigramUnifiedTreeCoreBinding
         return self._bindings.RustUnifiedTreeCoreBinding
@@ -713,6 +720,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             ),
             start,
             end,
@@ -734,6 +742,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                     key=_radix_key_buffer(key),
                     extra_key=key.extra_key,
                     cache_salt=key.cache_salt,
+                    media_boundaries=key.media_identity.slice(
+                        0, key._raw_len()
+                    ).boundaries,
                 ),
                 window_start,
                 window_end,
@@ -968,6 +979,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
         return self._match_result_from_binding(result)
@@ -978,6 +990,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
 
@@ -1001,12 +1014,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def begin_insert(self, params: InsertParams) -> InsertStepResult:
         key = params.key
-        key_buffer = _radix_key_buffer(key)
         value = params.value
         if value is None:
             # The binding always receives a value tensor; fall back to the
             # token ids materialized on the core's device.
-            value = torch.tensor(key_buffer, dtype=torch.int64, device=self.device)
+            value = torch.tensor(
+                _radix_key_buffer(key), dtype=torch.int64, device=self.device
+            )
         # Shared identity marks inheritance;
         # equal-but-distinct salts use the explicit path.
         has_request_cache_salt = (
@@ -1015,10 +1029,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
-                key=key_buffer,
+                key=_radix_key_buffer(key),
                 value=value,
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
                 request_cache_salt=(
                     key.request_cache_salt if has_request_cache_salt else None
                 ),
@@ -1170,6 +1185,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             ),
             has_request_cache_salt=has_request_cache_salt,
             rotation_base=rotation_base,
+            media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
         )
         return InsertResult(
             prefix_len=result.prefix_len,
@@ -1331,6 +1347,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 extra_key=snapshot.extra_key,
                 is_bigram=snapshot.is_bigram,
                 cache_salt=snapshot.cache_salt,
+                media_identity=MediaPrefixIdentity(
+                    tuple(
+                        (offset, bytes(digest))
+                        for offset, digest in snapshot.media_boundaries
+                    )
+                ),
             ),
             prefix_keys=snapshot.prefix_keys,
         )
@@ -1357,11 +1379,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._binding.rotation_base_of(node_id)
 
     def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        page = key[: self.page_size]
         return self._binding.rotation_base_below(
             node_id,
             key.extra_key,
-            _radix_key_buffer(key[: self.page_size]),
+            _radix_key_buffer(page),
             key.cache_salt,
+            media_boundaries=page.media_identity.boundaries,
         )
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:

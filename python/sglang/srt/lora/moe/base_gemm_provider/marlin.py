@@ -13,6 +13,7 @@ from sglang.srt.lora.moe.base_gemm_provider.pair_row_domain import (
     PairRowState,
 )
 from sglang.srt.lora.moe.quant_info import (
+    MoeLoraFp8MarlinQuantInfo,
     MoeLoraMarlinQuantInfo,
     MoeLoraMxfp4MarlinQuantInfo,
     MoeLoraNvFp4MarlinQuantInfo,
@@ -30,18 +31,23 @@ class MarlinRowState(PairRowState, kw_only=True):
 
 class MarlinPairProvider(PairRowDomainProvider):
     _use_atomic_add = True
+    _is_fp8 = False
     derived_base_weights = "the Marlin-repacked expert weights"
 
     def __init__(self, quant_info: MoeLoraMarlinQuantInfo):
+        device = quant_info.w13_qweight.device
         super().__init__(
-            quant_info,
-            gate_up_slices=quant_info.gate_up_slices,
-            device=quant_info.w13_qweight.device,
+            quant_info, gate_up_slices=quant_info.gate_up_slices, device=device
         )
+        self._device_capability = torch.cuda.get_device_capability(device)
+        # On Blackwell, LoRA blocks can delay the down GEMM over shared memory.
+        self.down_gemm_first = self._device_capability[0] >= 10
         self._padded_intermediate_size = quant_info.w2_qweight.shape[1] * 16
         from sgl_kernel.scalar_type import scalar_types
 
-        self._scalar_type = scalar_types.float4_e2m1f
+        self._scalar_type = (
+            scalar_types.float8_e4m3fn if self._is_fp8 else scalar_types.float4_e2m1f
+        )
 
     def _block_size_m(self, num_tokens: int, top_k: int, num_experts: int) -> int:
         # fused_marlin_moe's M block size rule.
@@ -137,6 +143,8 @@ class MarlinPairProvider(PairRowDomainProvider):
             use_atomic_add=self._use_atomic_add,
             use_fp32_reduce=True,
             is_zp_float=False,
+            # align_rows sorts live blocks by expert and writes a one-word padded count.
+            expert_ids_are_sorted=True,
         )
 
     def gateup(self, row_state: MarlinRowState, out: torch.Tensor) -> None:
@@ -181,6 +189,40 @@ class MarlinPairProvider(PairRowDomainProvider):
             global_scale=qi.w2_global_scale,
             top_k=1,
         )
+
+
+class MarlinFp8PairProvider(MarlinPairProvider):
+    contract = MoeBaseProviderContract(
+        key="marlin_fp8_contiguous", quant_info_cls=MoeLoraFp8MarlinQuantInfo
+    )
+    _is_fp8 = True
+
+    def __init__(self, quant_info: MoeLoraFp8MarlinQuantInfo):
+        super().__init__(quant_info)
+        device = quant_info.w13_qweight.device
+        capability = self._device_capability
+        layer = (
+            quant_info.group_size,
+            quant_info.hidden_size,
+            quant_info.intermediate_size,
+        )
+        # Measured on SM90: 16-row blocks beat 8-row from 6.5 pairs/expert, not 7.2.
+        self._early_block_16 = layer == (128, 2048, 512) and capability == (9, 0)
+        # Measured on SM103/152 SMs: prepare + both GEMMs run faster in 48-row blocks.
+        self._blocks_of_48 = (
+            layer == (32, 2048, 512)
+            and quant_info.num_local_experts == 256
+            and capability == (10, 3)
+            and torch.cuda.get_device_properties(device).multi_processor_count == 152
+        )
+
+    def _block_size_m(self, num_tokens: int, top_k: int, num_experts: int) -> int:
+        pairs_per_expert = num_tokens * top_k / num_experts
+        if self._early_block_16 and 6.5 <= pairs_per_expert < 7.2:
+            return 16
+        if self._blocks_of_48 and 128 <= pairs_per_expert <= 512:
+            return 48
+        return super()._block_size_m(num_tokens, top_k, num_experts)
 
 
 class MarlinMxfp4PairProvider(MarlinPairProvider):
