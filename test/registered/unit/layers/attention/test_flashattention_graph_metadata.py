@@ -9,7 +9,10 @@ import sglang.srt.model_executor.model_runner as model_runner_module
 import sglang.srt.speculative.spec_utils as spec_utils
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention import flashattention_backend as flashattention_module
-from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+from sglang.srt.layers.attention.flashattention_backend import (
+    FlashAttentionBackend,
+    FlashAttentionMultiStepBackend,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -595,6 +598,110 @@ class TestDraftKVRingReads(CustomTestCase):
                 setattr(b, attr, value)
                 with self.assertRaises(ValueError):
                     b.set_draft_kv_ring(ring)
+
+    def test_spec_cg_page_table_role_gating_and_topk_width(self):
+        max_bs, max_kv_len, page_size = 8, 4096, 64
+        max_pages = max_kv_len // page_size
+
+        def make_backend(
+            *,
+            is_draft_runner: bool,
+            topk: int,
+            has_swa: bool = False,
+            spec_algorithm: SpeculativeAlgorithm = SpeculativeAlgorithm.EAGLE3,
+        ):
+            b = FlashAttentionBackend.__new__(FlashAttentionBackend)
+            b.device = torch.device("cpu")
+            b.is_draft_runner = is_draft_runner
+            b._draft_runs_target_verify = bool(
+                spec_algorithm.is_dflash() or spec_algorithm.is_dspark()
+            )
+            b.skip_prefill = False
+            b.use_mla = False
+            b.is_encoder_decoder = False
+            b.fa_impl_ver = 3
+            b.fa3_upgrades_to_fa4 = False
+            b._decode_uses_static_max_seqlen_k = False
+            b.needs_cpu_seq_lens = False
+            b._get_scheduler_metadata = None
+            b.local_attn_builder = None
+            b.has_local_attention = False
+            b.use_sliding_window_kv_pool = has_swa
+            b.has_swa = has_swa
+            b.is_prefill_aware_swa = False
+            b.max_kv_len = max_kv_len
+            b.page_size = page_size
+            b.max_num_pages = max_pages
+            b.topk = topk
+            b.speculative_num_steps = 4
+            b.speculative_num_draft_tokens = 8
+            b.speculative_step_id = 0
+            b.decode_cuda_graph_metadata = {}
+            b.target_verify_metadata = {}
+            b.req_to_token = torch.zeros((4, max_kv_len), dtype=torch.int32)
+            b.runner_ids = RunnerIds(
+                req_to_token=b.req_to_token,
+                token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
+                token_to_kv_pool=SimpleNamespace(id_spaces=_plain_id_spaces),
+                page_size=page_size,
+                device="cpu",
+            )
+            return b
+
+        # Target runner, topk=1: keeps normal decode + target verify; omits draft tables.
+        t1 = make_backend(is_draft_runner=False, topk=1)
+        t1.init_cuda_graph_state(max_bs, max_bs * 8)
+        self.assertIn("page_table", t1.decode_cuda_graph_metadata)
+        self.assertNotIn("page_table_draft_decode", t1.decode_cuda_graph_metadata)
+        self.assertIn("page_table", t1.target_verify_metadata)
+        self.assertEqual(t1.draft_extend_metadata, {})
+        self.assertEqual(t1.draft_decode_metadata_topk_normal, {})
+
+        # Target runner, topk=4: topk_normal sized by max_num_pages; omits topk<=1 & draft.
+        t4 = make_backend(is_draft_runner=False, topk=4, has_swa=True)
+        t4.init_cuda_graph_state(max_bs, max_bs * 16)
+        self.assertNotIn("page_table", t4.target_verify_metadata)
+        self.assertNotIn("swa_page_table", t4.target_verify_metadata)
+        self.assertEqual(t4.draft_extend_metadata, {})
+        self.assertEqual(
+            t4.target_verify_metadata_topk_normal["page_table"].shape,
+            (max_bs, max_pages),
+        )
+        self.assertIn("page_table", t4.target_verify_metadata_topk_swa)
+
+        # Draft primary runner, topk=4: keeps draft decode + extend; omits target verify.
+        d4 = make_backend(is_draft_runner=True, topk=4, has_swa=True)
+        d4.init_cuda_graph_state(max_bs, max_bs * 16)
+        self.assertIn("page_table", d4.draft_extend_metadata)
+        self.assertEqual(
+            d4.draft_decode_metadata_topk_normal["page_table"].shape,
+            (max_bs, max_pages),
+        )
+        self.assertNotIn("page_table", d4.target_verify_metadata)
+        self.assertEqual(d4.target_verify_metadata_topk_normal, {})
+
+        # MultiStep draft backend: draft_decode_only omits decode page_table, extend, verify.
+        ms = FlashAttentionMultiStepBackend.__new__(FlashAttentionMultiStepBackend)
+        ms.speculative_num_steps = 4
+        ms.attn_backends = [
+            make_backend(is_draft_runner=True, topk=4, has_swa=True) for _ in range(3)
+        ]
+        ms.init_cuda_graph_state(max_bs, max_bs * 4)
+        for sub in ms.attn_backends:
+            self.assertNotIn("page_table", sub.decode_cuda_graph_metadata)
+            self.assertNotIn("swa_page_table", sub.decode_cuda_graph_metadata)
+            self.assertEqual(sub.draft_extend_metadata, {})
+            self.assertEqual(
+                sub.draft_decode_metadata_topk_normal["page_table"].shape,
+                (max_bs, max_pages),
+            )
+
+        # DFlash / DSpark draft runners still run TARGET_VERIFY.
+        for alg in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
+            db = make_backend(is_draft_runner=True, topk=0, spec_algorithm=alg)
+            db.init_cuda_graph_state(max_bs, max_bs * 8)
+            self.assertIn("page_table", db.target_verify_metadata)
+            self.assertEqual(db.draft_extend_metadata, {})
 
 
 if __name__ == "__main__":
