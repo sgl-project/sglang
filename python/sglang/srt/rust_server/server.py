@@ -31,6 +31,7 @@ import psutil
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
@@ -269,12 +270,15 @@ class RustServer:
         # Batches whose customized_info could not be sent (see
         # `_customized_info_json`).
         self._dropped_customized_info = 0
+        # The generations taken off the ring, for the load snapshot (see
+        # `drain`).
+        self.received = IntakeCounter()
         # The `--warmups` thread, if any (see `rust_server.warmups`).
         self.warmup_thread: Optional[threading.Thread] = None
         # Set on the scheduler loop's first `drain`, from when the listener's
         # requests are served; the warmups wait for it.
         self._scheduler_loop_started = threading.Event()
-        # The launching process, which `_fail_startup` signals; looked up now,
+        # The launching process, which `_fail_fatally` signals; looked up now,
         # so a failure after it died cannot signal whoever adopted this one.
         self._launcher = psutil.Process().parent()
 
@@ -633,7 +637,7 @@ class RustServer:
             dp_note,
         )
 
-        instance._watch_startup_failure()
+        instance._watch_fatal_failure()
         # The base server handle: a package's extension handle may wrap it, and
         # only the base server owns the custom-warmup readiness gate.
         instance.warmup_thread = start_rust_server_warmups(
@@ -647,39 +651,43 @@ class RustServer:
             is_draining=lambda: bool(
                 instance.drain_state() & (DRAIN_DRAINING | DRAIN_CLOSED)
             ),
-            on_failure=instance._fail_startup,
+            on_failure=instance._fail_fatally,
         )
 
         return instance
 
-    def _fail_startup(self, error: str) -> None:
-        """Take the server down after a failed startup warmup, as Python's
-        HTTP server does (``_execute_server_warmup``, or a failed lifespan for
-        ``--warmups``): signal the parent process the way a crashed scheduler
-        does (``run_scheduler_process``), and the parent kills the process
-        tree."""
-        logger.error("Rust server startup failed: %s", error)
+    def _fail_fatally(self, error: str) -> None:
+        """Take the server down after a fatal failure: a failed startup warmup,
+        as Python's HTTP server is taken down then (``_execute_server_warmup``,
+        or a failed lifespan for ``--warmups``), or the panic of a stage it
+        cannot serve without. As a crashed scheduler does
+        (``run_scheduler_process``): write the crash dump (bounded by
+        ``CRASH_DUMP_GRACE_SECS``), then signal the parent process, which
+        kills the process tree."""
+        logger.error("Rust server hit a fatal error: %s", error)
         try:
-            self._launcher.send_signal(signal.SIGQUIT)
-        except psutil.NoSuchProcess:
-            # The process tree is already going down.
-            logger.error("Rust server startup failed after the launcher exited")
+            self.dump_requests_before_crash()
+        finally:
+            # Even if the dump could not start (no thread left to run it).
+            try:
+                self._launcher.send_signal(signal.SIGQUIT)
+            except psutil.NoSuchProcess:
+                # The process tree is already going down.
+                logger.error("Rust server failed after the launcher exited")
 
-    def _watch_startup_failure(self) -> threading.Thread:
-        """Take the server down when its startup warmup fails
-        (``_fail_startup``). A watcher thread, so a hung scheduler loop cannot
-        hold the server up."""
+    def _watch_fatal_failure(self) -> threading.Thread:
+        """Take the server down when it fails fatally (``_fail_fatally``). A
+        watcher thread, so a hung scheduler loop cannot hold the server up."""
 
         def watch() -> None:
-            error = self.server.wait_startup_failure()
+            error = self.server.wait_fatal_failure()
             if error is None:
-                # Shut down, after a warmup that succeeded, was skipped, or
-                # never finished.
+                # Shut down without a fatal failure.
                 return
-            self._fail_startup(f"startup warmup failed: {error}")
+            self._fail_fatally(error)
 
         thread = threading.Thread(
-            target=watch, name="rust-server-startup-watch", daemon=True
+            target=watch, name="rust-server-failure-watch", daemon=True
         )
         thread.start()
         return thread
@@ -931,6 +939,12 @@ class RustServer:
         out = []
         for req in self.server.recv_requests(limit):
             buffers = dict(req.buffers)
+            # Every generation intake pushed counts as received once off the
+            # ring (only generations carry `input_ids`), before anything
+            # here, or in a subclass, can reject it.
+            input_ids = buffers.get("input_ids")
+            if input_ids is not None:
+                self.received.add(len(input_ids))
             # Rust holds the unlink duty for every shm segment until this loop
             # settles the request: released to the stubs on admission, unlinked
             # on rejection. The wrapper never decides this (see `_wrap_mm_result`).

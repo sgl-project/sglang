@@ -26,7 +26,7 @@ from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):

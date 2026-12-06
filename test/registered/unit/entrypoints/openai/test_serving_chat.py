@@ -83,7 +83,7 @@ from sglang.srt.speculative.dfly_validation import validate_dfly_request
 from sglang.srt.utils import get_or_create_event_loop
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=79, suite="base-a-test-cpu")
+register_cpu_ci(est_time=122, suite="base-a-test-cpu")
 
 # Every spec resolve_chat_encoding_spec can return; pinned by the guard below.
 
