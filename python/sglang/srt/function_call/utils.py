@@ -429,6 +429,12 @@ def _get_tool_schema_defs(tools: List[Tool], key: str = "$defs") -> dict:
         if not isinstance(tool.function.parameters, dict):
             continue
         defs = tool.function.parameters.get(key, {})
+        # A tool schema may declare the keyword with a null value
+        # (e.g. ``"definitions": null``); treat that as absent rather than
+        # crashing on ``None.items()``. The same guard also covers any other
+        # non-dict value.
+        if not isinstance(defs, dict):
+            continue
         for def_name, def_schema in defs.items():
             if def_name in all_defs and all_defs[def_name] != def_schema:
                 raise ValueError(
@@ -681,9 +687,15 @@ def get_json_schema_constraint(
         }
         if not parallel_tool_calls:
             json_schema["maxItems"] = 1
-        json_schema_defs = _get_tool_schema_defs(tools)
-        if json_schema_defs:
-            json_schema["$defs"] = json_schema_defs
+        # Mirror the named-tool branch (#46810): copy both the modern
+        # ``$defs`` keyword and the legacy draft-07 ``definitions`` keyword
+        # to the root schema, so ``#/definitions/...`` refs inside the
+        # nested tool schemas resolve. Conflicting definitions raise
+        # ValueError, exactly as for ``$defs``.
+        for key in ("$defs", "definitions"):
+            json_schema_defs = _get_tool_schema_defs(tools, key=key)
+            if json_schema_defs:
+                json_schema[key] = json_schema_defs
         return json_schema
 
     return None
