@@ -104,6 +104,7 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
     linker.pools = pools
     linker.storage = FakeStorage(store)
     linker.layer_done_counter = RecordingCounter(num_layers)
+    linker.staging = None
     return linker
 
 

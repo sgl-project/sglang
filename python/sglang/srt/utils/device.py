@@ -244,6 +244,22 @@ def is_sail() -> bool:
     )
 
 
+def tensor_from_pointer(
+    pointer: int,
+    nbytes: int,
+    *,
+    shape=None,
+    dtype: torch.dtype = torch.uint8,
+    device_id: int,
+) -> torch.Tensor:
+    """Use non-owning storage; the caller controls the underlying pages' lifetime."""
+    device = current_platform.get_device(device_id)
+    storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
+    if shape is None:
+        shape = (nbytes,)
+    return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, shape)
+
+
 def is_float4_e2m1fn_x2(dtype) -> bool:
     """Check if dtype is float4_e2m1fn_x2 and CUDA is available."""
     target_dtype = getattr(torch, "float4_e2m1fn_x2", None)
