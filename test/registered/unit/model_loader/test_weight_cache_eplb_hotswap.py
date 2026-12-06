@@ -1090,6 +1090,336 @@ class TestPhase2AuditR1Regressions(unittest.TestCase):
         self.assertEqual(pool.unpin_internal(pin), 1)
         self.assertEqual(released, ["H0"])
 
+    def test_ep2_pre_p2p_buffer_oom_fails_both_ranks_without_entering_p2p(self):
+        """R2 P0-3: If rank 0 OOMs during prepare_eplb_exchange_buffers, Pre-P2P
+        Gloo vote aborts both ranks cleanly and exchange_fn is NEVER entered."""
+        old_rows = [[0, 1, 2, 3], [0, 1, 2, 3]]
+        new_rows = [[0, 1, 2, 3], [2, 0, 3, 1]]
+        old_emap = ExpertMap(
+            num_logical_experts=4,
+            ep_size=2,
+            rows=old_rows,
+            digest=expert_map_digest(old_rows),
+        )
+        load_cfg = LoadConfig()
+        dev_cfg = DeviceConfig(device="cpu")
+        daemons = []
+        storages_by_rank = []
+
+        for rank in range(2):
+            m = _ToyMoEModel(num_local_experts=2, hidden=8)
+            base = load_diff.record_construction(m)
+            spec = _make_moe_spec(ep_rank=rank, ep_size=2)
+            tag = spec.digest()
+            grp_tag = spec.digest(include_rank=False)
+            with mock.patch(
+                "sglang.srt.weight_cache.load_diff.export_expert_map",
+                return_value=old_emap,
+            ):
+                storages, ld = load_diff.export(model=m, constructed=base, spec=spec)
+            ridx = classify_routed_expert_storages(m, storages)
+            assert ridx is not None
+            pack = plan_vmm_pack(
+                {k: (t, True) for k, t in storages.items()},
+                device=CPU,
+                granularity=4096,
+                max_alloc_bytes=2048,
+                storage_roles=ridx.storage_roles,
+            )
+            pinned = PinnedVmmLayout.from_plan(pack)
+            backend = VmmFdTransportBackend(
+                device=CPU, prop=None, granularity=4096, max_alloc_bytes=2048
+            )
+            backend._alloc_sizes = list(pinned.alloc_sizes)
+            backend._handles = [f"H_{rank}_{i}" for i in range(len(pinned.alloc_sizes))]
+            backend._pinned_layout = pinned
+            t0 = VmmFdTransport(backend=backend)
+            t0._entries = dict(pinned.entries)
+            t0._pinned_layout = pinned
+            decoded = decode_manifest(ld)
+            metas = {
+                str(sid): StorageMeta(
+                    nbytes=e.nbytes,
+                    device="cpu",
+                    sharing="shared_ro",
+                    digest=f"blake3:{e.digest.hex()}",
+                )
+                for sid, e in enumerate(decoded.storages)
+                if e.nbytes > 0
+            }
+            man0 = SnapshotManifest(
+                version="shared_v0",
+                spec_digest=tag,
+                policy_digest="pol",
+                source={"kind": VMM_FD_BACKEND},
+                storages=metas,
+                load_diff=ld,
+                attestation=b"",
+            )
+            d = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            d.gpu_id = rank
+            d.tp_rank = rank
+            d.transport_name = VMM_FD_BACKEND
+            d.transport_requested = VMM_FD_BACKEND
+            d._transport_backends = []
+            d._models = []
+            d.model = None
+            d.daemon_instance_id = f"oom-r{rank}"
+            d.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+            d.registry = DaemonRegistry(
+                on_stage=d._on_registry_stage,
+                on_withdraw=d._on_registry_withdraw,
+            )
+            d.registry.stage(tag, man0, t0)
+            d.registry.show(grp_tag, "shared_v0")
+            d._reload_ctx_by_role = {
+                "target": {
+                    "model_config": SimpleNamespace(model_path="/ckpt/moe"),
+                    "load_config": load_cfg,
+                    "device_config": dev_cfg,
+                    "group": SimpleNamespace(world_size=2, rank_in_group=rank),
+                    "spec": spec,
+                    "tag": tag,
+                    "routed_index": ridx,
+                }
+            }
+            daemons.append(d)
+            storages_by_rank.append(storages)
+
+        vote_barrier = threading.Barrier(2)
+        vote_lock = threading.Lock()
+        vote_rounds: list[list] = []
+        p2p_entered = [0]
+        errors: list[Exception | None] = [None, None]
+
+        def _fake_vote(*, group, ballot):
+            with vote_lock:
+                if not vote_rounds or len(vote_rounds[-1]) == 2:
+                    vote_rounds.append([])
+                bucket = vote_rounds[-1]
+                bucket.append(ballot)
+            vote_barrier.wait(timeout=5.0)
+            errs = [b.error for b in bucket if b.error is not None]
+            if errs:
+                raise RuntimeError(" | ".join(errs))
+            return list(bucket)
+
+        from sglang.srt.weight_cache import eplb_hotswap
+
+        orig_prep = eplb_hotswap.prepare_eplb_exchange_buffers
+
+        def _oom_on_rank0(*, plan, **kw):
+            if plan.ep_rank == 0:
+                raise RuntimeError("CUDA out of memory allocating recv buffer")
+            return orig_prep(plan=plan, **kw)
+
+        def _run_rank(rank: int):
+            try:
+                daemons[rank]._rebalance_experts_impl(
+                    new_physical_to_logical_map=new_rows,
+                    op_id="op-oom",
+                    parent_version="shared_v0",
+                    exchange_fn=lambda s, r: p2p_entered.__setitem__(0, p2p_entered[0] + 1),
+                    read_storages_fn=lambda names, r=rank: {
+                        n: storages_by_rank[r][n] for n in names
+                    },
+                )
+            except Exception as exc:
+                errors[rank] = exc
+
+        with (
+            mock.patch.object(
+                eplb_hotswap, "prepare_eplb_exchange_buffers", side_effect=_oom_on_rank0
+            ),
+            mock.patch.object(coordinator, "vote", side_effect=_fake_vote),
+        ):
+            ths = [threading.Thread(target=_run_rank, args=(r,)) for r in range(2)]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join(timeout=10.0)
+
+        self.assertEqual(p2p_entered[0], 0)
+        self.assertIsNotNone(errors[0])
+        self.assertIsNotNone(errors[1])
+        self.assertIn("out of memory", str(errors[1]))
+
+    def test_warm_standby_attestation_validates_new_ep2_expert_map_and_rejects_old(
+        self,
+    ):
+        """R2 P0-4: update_attestation_for_eplb updates expert_map facts so a
+        cold-start Warm Standby reader passes with new_rows and rejects old_rows."""
+        from sglang.srt.eplb.expert_location import (
+            ExpertLocationMetadata,
+            _compute_logical_to_all_physical_map,
+        )
+
+        old_rows = [[0, 1, 2, 3], [0, 1, 2, 3]]
+        new_rows = [[0, 1, 2, 3], [2, 0, 3, 1]]
+
+        def _make_meta(rows):
+            p2l = torch.tensor(rows, dtype=torch.int32)
+            with mock.patch(
+                "sglang.srt.eplb.expert_location.get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(
+                        moe_a2a_backend="none",
+                        ep_dispatch_algorithm="dynamic",
+                    )
+                ),
+            ):
+                l2p = _compute_logical_to_all_physical_map(
+                    physical_to_logical_map=p2l,
+                    num_logical_experts=4,
+                    ep_size=2,
+                    moe_ep_rank=0,
+                )
+                return ExpertLocationMetadata._init_raw(
+                    ep_size=2,
+                    physical_to_logical_map=p2l,
+                    logical_to_all_physical_map=l2p,
+                    moe_ep_rank=0,
+                )
+
+        old_meta = _make_meta(old_rows)
+        new_meta = _make_meta(new_rows)
+
+        m = _ToyMoEModel(num_local_experts=2, hidden=8)
+        base_ld = load_diff.record_construction(m)
+        base_val = validator.record_construction(m)
+        spec = _make_moe_spec(ep_rank=0, ep_size=2)
+        old_emap = ExpertMap(
+            num_logical_experts=4,
+            ep_size=2,
+            rows=old_rows,
+            digest=expert_map_digest(old_rows),
+        )
+        with (
+            mock.patch(
+                "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+                return_value=old_meta,
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.load_diff.export_expert_map",
+                return_value=old_emap,
+            ),
+        ):
+            storages, ld = load_diff.export(model=m, constructed=base_ld, spec=spec)
+            att0 = validator.attest(
+                model=m, storages=storages, constructed=base_val, include_expert_map=True
+            )
+
+        decoded = decode_manifest(ld)
+        metas = {
+            str(sid): StorageMeta(
+                nbytes=e.nbytes,
+                device="cpu",
+                sharing="shared_ro",
+                digest=f"blake3:{e.digest.hex()}",
+            )
+            for sid, e in enumerate(decoded.storages)
+            if e.nbytes > 0
+        }
+        v0 = SnapshotManifest(
+            version="v0",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages=metas,
+            load_diff=ld,
+            attestation=att0,
+        )
+        v1 = build_rebalanced_manifest(
+            parent_manifest=v0,
+            new_version="v1_ep2",
+            new_rows=new_rows,
+            num_logical_experts=4,
+            ep_size=2,
+            updated_storages={},
+            new_expert_map_metadata=new_meta,
+        )
+
+        # Warm Standby cold-start with NEW expert map PASSES validator.validate(include_expert_map=True)!
+        with torch.device("meta"):
+            skel = _ToyMoEModel(num_local_experts=2, hidden=8)
+        skel_val = validator.record_construction(skel)
+        installed = load_diff.install(
+            skeleton=skel, manifest=v1, storages=storages, include_expert_map=False
+        )
+        with mock.patch(
+            "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+            return_value=new_meta,
+        ):
+            validator.validate(
+                model=installed,
+                storages=storages,
+                attestation=v1.attestation,
+                constructed=skel_val,
+                include_expert_map=True,
+            )
+
+        # Cold-start with STALE old expert map MUST FAIL validator.validate(include_expert_map=True)!
+        with mock.patch(
+            "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+            return_value=old_meta,
+        ):
+            with self.assertRaises(validator.ValidationError):
+                validator.validate(
+                    model=installed,
+                    storages=storages,
+                    attestation=v1.attestation,
+                    constructed=skel_val,
+                    include_expert_map=True,
+                )
+
+    def test_recorder_reset_invoked_before_adopt_and_single_expert_fp8_detected(self):
+        """R2 P1-4 (recorder.reset() called before adopt) + P0-6 (1-local-expert FP8)."""
+        from sglang.srt.weight_cache.hotswap import validate_post_hotswap
+
+        events: list[str] = []
+        fake_rec = SimpleNamespace(reset=lambda: events.append("reset"))
+        m = _ToyMoEModel(num_local_experts=1, hidden=8)
+        m.w13_weight = nn.Parameter(torch.ones(1, 8, 8))
+        m.register_buffer("w13_input_scale", torch.tensor(0.25))
+        base = load_diff.record_construction(m)
+        spec = _make_moe_spec(ep_rank=0, ep_size=2)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            storages, _ = load_diff.export(model=m, constructed=base, spec=spec)
+        # 1-local-expert static FP8 reduced scalar MUST be detected!
+        idx = classify_routed_expert_storages(m, storages)
+        self.assertIsNotNone(idx)
+        self.assertTrue(idx.has_reduced_per_tensor_fp8_scale)
+
+        empty_manifest = SnapshotManifest(
+            version="v1",
+            spec_digest="s",
+            policy_digest="p",
+            source={},
+            storages={},
+            load_diff=b"",
+            attestation=b"",
+        )
+        with (
+            mock.patch(
+                "sglang.srt.eplb.expert_distribution.get_global_expert_distribution_recorder",
+                return_value=fake_rec,
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.expert_map.adopt_expert_map",
+                side_effect=lambda t: events.append("adopt"),
+            ),
+        ):
+            validate_post_hotswap(
+                m,
+                {},
+                empty_manifest,
+                expert_map_tensor=torch.tensor([[1, 0]]),
+                include_expert_map=True,
+            )
+        self.assertEqual(events, ["reset", "adopt"])
+
 
 if __name__ == "__main__":
     unittest.main()

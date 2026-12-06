@@ -572,19 +572,16 @@ def validate_post_hotswap(
     #    switching physical->logical routing so old-layout counts are never
     #    attributed to new logical experts, then adopt the new expert map.
     if include_expert_map and expert_map_tensor is not None:
-        try:
-            from sglang.srt.eplb.expert_distribution import (
-                get_global_expert_distribution_recorder,
-            )
+        from sglang.srt.eplb.expert_distribution import (
+            get_global_expert_distribution_recorder,
+        )
 
-            recorder = get_global_expert_distribution_recorder()
-            if recorder is not None and hasattr(recorder, "reset"):
+        recorder = get_global_expert_distribution_recorder()
+        if recorder is not None:
+            if hasattr(recorder, "reset"):
                 recorder.reset()
-        except Exception:
-            logger.debug(
-                "[hotswap] could not reset expert_distribution recorder before adopt",
-                exc_info=True,
-            )
+            elif hasattr(recorder, "_reset"):
+                recorder._reset()
         from .expert_map import adopt_expert_map
 
         adopt_expert_map(expert_map_tensor)

@@ -104,7 +104,7 @@ def _detect_reduced_per_tensor_fp8_moe_scales(model: nn.Module) -> bool:
             scale = getattr(module, attr, None)
             if isinstance(scale, torch.Tensor) and scale.numel() == 1:
                 w = getattr(module, "w13_weight", None)
-                if isinstance(w, torch.Tensor) and w.dim() >= 2 and w.shape[0] > 1:
+                if isinstance(w, torch.Tensor) and w.dim() >= 2 and w.shape[0] >= 1:
                     return True
     return False
 
@@ -417,21 +417,25 @@ def _default_dist_exchange(
         req.wait()
 
 
-def execute_eplb_row_exchange(
+@dataclasses.dataclass
+class PreparedEplbExchange:
+    """Pre-allocated P2P send/recv buffers created BEFORE the Pre-P2P Gloo vote
+    so an OOM on one rank fails the Gloo vote instead of hanging EP peers in NCCL."""
+
+    send_bufs: List[Tuple[int, torch.Tensor]]
+    recv_bufs: List[Tuple[int, torch.Tensor]]
+    recv_targets: List[Tuple[torch.Tensor, int, torch.Tensor]]
+
+
+def prepare_eplb_exchange_buffers(
     *,
     plan: EplbRebalancePlan,
     routed_index: RoutedExpertIndex,
     src_storages: Mapping[str, torch.Tensor],
     dst_storages: Mapping[str, torch.Tensor],
-    ep_group: Any = None,
-    ep_rank_to_global_rank: Optional[Mapping[int, int]] = None,
-    exchange_fn: Optional[
-        Callable[[List[Tuple[int, torch.Tensor]], List[Tuple[int, torch.Tensor]]], None]
-    ] = None,
-) -> None:
-    """Apply ``plan`` by copying local expert rows and exchanging cross-EP rows
-    into writable ``dst_storages`` (leaving ``src_storages`` read-only)."""
-    # Build views only for layers where this rank reads src or writes dst
+) -> PreparedEplbExchange:
+    """Execute rank-local copies and pre-allocate ALL contiguous P2P send/recv
+    buffers BEFORE entering the Pre-P2P Gloo vote."""
     src_views: Dict[int, List[torch.Tensor]] = {}
     dst_views: Dict[int, List[torch.Tensor]] = {}
     src_layers = {op.layer_id for op in plan.local_copies} | {
@@ -449,40 +453,90 @@ def execute_eplb_row_exchange(
             _tensor_view_from_storage(dst_storages[d.storage_name], d) for d in descs
         ]
 
-    with torch.inference_mode():
+    send_bufs: List[Tuple[int, torch.Tensor]] = []
+    recv_bufs: List[Tuple[int, torch.Tensor]] = []
+    recv_targets: List[Tuple[torch.Tensor, int, torch.Tensor]] = []
+
+    with torch.no_grad():
         # 1. Local copies (same rank)
         for op in plan.local_copies:
             for src_t, dst_t in zip(src_views[op.layer_id], dst_views[op.layer_id]):
                 dst_t[op.dst_local_slot].copy_(src_t[op.src_local_slot])
 
-        # 2. Cross-EP transfers (pack contiguous row slices, exchange, write into dst)
-        send_bufs: List[Tuple[int, torch.Tensor]] = []
+        # 2. Materialize owned contiguous send buffers (detached from RO VMM VA)
         for op in plan.send_ops:
             for src_t in src_views[op.layer_id]:
                 send_bufs.append(
-                    (op.dst_ep_rank, src_t[op.src_local_slot].contiguous())
+                    (op.dst_ep_rank, src_t[op.src_local_slot].detach().clone().contiguous())
                 )
 
-        recv_targets: List[Tuple[torch.Tensor, int, torch.Tensor]] = []
-        recv_bufs: List[Tuple[int, torch.Tensor]] = []
+        # 3. Pre-allocate all recv buffers (normal tensors, not inference tensors,
+        #    so NCCL irecv / copy_ can write into them outside inference_mode)
         for op in plan.recv_ops:
             for dst_t in dst_views[op.layer_id]:
                 buf = torch.empty_like(dst_t[op.dst_local_slot]).contiguous()
                 recv_bufs.append((op.src_ep_rank, buf))
                 recv_targets.append((dst_t, op.dst_local_slot, buf))
 
-        if send_bufs or recv_bufs:
-            if exchange_fn is not None:
-                exchange_fn(send_bufs, recv_bufs)
-            else:
-                _default_dist_exchange(
-                    send_bufs,
-                    recv_bufs,
-                    ep_group=ep_group,
-                    ep_rank_to_global_rank=ep_rank_to_global_rank,
-                )
-            for dst_t, dst_slot, buf in recv_targets:
-                dst_t[dst_slot].copy_(buf)
+    return PreparedEplbExchange(
+        send_bufs=send_bufs,
+        recv_bufs=recv_bufs,
+        recv_targets=recv_targets,
+    )
+
+
+def run_eplb_prepared_exchange(
+    prepared: PreparedEplbExchange,
+    *,
+    ep_group: Any = None,
+    ep_rank_to_global_rank: Optional[Mapping[int, int]] = None,
+    exchange_fn: Optional[
+        Callable[[List[Tuple[int, torch.Tensor]], List[Tuple[int, torch.Tensor]]], None]
+    ] = None,
+) -> None:
+    """Execute pre-allocated cross-EP transfers AFTER Pre-P2P Gloo consensus."""
+    if not prepared.send_bufs and not prepared.recv_bufs:
+        return
+    if exchange_fn is not None:
+        exchange_fn(prepared.send_bufs, prepared.recv_bufs)
+    else:
+        _default_dist_exchange(
+            prepared.send_bufs,
+            prepared.recv_bufs,
+            ep_group=ep_group,
+            ep_rank_to_global_rank=ep_rank_to_global_rank,
+        )
+    with torch.no_grad():
+        for dst_t, dst_slot, buf in prepared.recv_targets:
+            dst_t[dst_slot].copy_(buf)
+
+
+def execute_eplb_row_exchange(
+    *,
+    plan: EplbRebalancePlan,
+    routed_index: RoutedExpertIndex,
+    src_storages: Mapping[str, torch.Tensor],
+    dst_storages: Mapping[str, torch.Tensor],
+    ep_group: Any = None,
+    ep_rank_to_global_rank: Optional[Mapping[int, int]] = None,
+    exchange_fn: Optional[
+        Callable[[List[Tuple[int, torch.Tensor]], List[Tuple[int, torch.Tensor]]], None]
+    ] = None,
+) -> None:
+    """Apply ``plan`` by copying local expert rows and exchanging cross-EP rows
+    into writable ``dst_storages`` (leaving ``src_storages`` read-only)."""
+    prepared = prepare_eplb_exchange_buffers(
+        plan=plan,
+        routed_index=routed_index,
+        src_storages=src_storages,
+        dst_storages=dst_storages,
+    )
+    run_eplb_prepared_exchange(
+        prepared,
+        ep_group=ep_group,
+        ep_rank_to_global_rank=ep_rank_to_global_rank,
+        exchange_fn=exchange_fn,
+    )
 
 
 def build_rebalanced_manifest(

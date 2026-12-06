@@ -374,6 +374,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         ]
         getattr(gatherer, hook_name)(layer_idx=self._current_layer_idx.value, **kwargs)
 
+    def reset(self):
+        """Public reset hook for safepoint routing changes (e.g. dynamic EPLB)."""
+        self._reset()
+
     def _reset(self):
         """Reset the expert distribution recorder."""
         logger.info("Resetting ExpertDistributionRecorder...")

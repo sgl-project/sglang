@@ -1372,7 +1372,8 @@ class WeightCacheDaemon:
         from .eplb_hotswap import (
             build_rebalanced_manifest,
             compute_eplb_rebalance_plan,
-            execute_eplb_row_exchange,
+            prepare_eplb_exchange_buffers,
+            run_eplb_prepared_exchange,
         )
         from .load_diff_format import decode_manifest
         from .snapshot_loader import _group_tag, _shares_marker
@@ -1427,6 +1428,8 @@ class WeightCacheDaemon:
         ep_rank = int(getattr(spec, "moe_ep_rank", 0))
         src_storages: Dict[str, torch.Tensor] = {}
         dst_storages: Dict[str, torch.Tensor] = {}
+        prepared_exchange = None
+        warmup_tensor = None
         prep_error: Optional[str] = None
         new_map_digest = b""
 
@@ -1545,13 +1548,39 @@ class WeightCacheDaemon:
                             src_storages[name] = ro_t
                         for name in dst_storage_names:
                             dst_storages[name] = src_storages[name].clone()
+
+                    # Perform local copies and pre-allocate ALL P2P send/recv
+                    # buffers + warmup tensor BEFORE the Pre-P2P Gloo vote so
+                    # any single-rank OOM fails Gloo cleanly instead of hanging
+                    # EP peers in NCCL.
+                    prepared_exchange = prepare_eplb_exchange_buffers(
+                        plan=plan,
+                        routed_index=routed_index,
+                        src_storages=src_storages,
+                        dst_storages=dst_storages,
+                    )
+                    if (
+                        exchange_fn is None
+                        and ep_size > 1
+                        and not getattr(self, "_ep_p2p_warmed", False)
+                    ):
+                        warmup_tensor = torch.zeros(
+                            1, dtype=torch.int32, device=device
+                        )
+                    # Wait for every GPU read from the temporary RO VMM VA to
+                    # finish BEFORE unmapping tmp_res!
+                    if device.type == "cuda":
                         torch.cuda.synchronize(device)
+                    src_storages.clear()
+                    if tmp_res is not None:
+                        tmp_res.close(release_handles=False)
+                        tmp_res = None
             except BaseException as exc:
                 prep_error = f"rebalance_experts pre-P2P prep failed: {exc}"
 
             # -- Pre-P2P Gloo consensus vote: all ranks must agree on
             # (group_tag, parent_ver, new_map_digest, has_changes, op_id) and
-            # have allocated local buffers BEFORE any rank enters NCCL P2P!
+            # have allocated all P2P send/recv buffers BEFORE entering NCCL P2P!
             has_changes = bool(plan is not None and plan.changed_layers)
             if group is not None and getattr(group, "world_size", 1) > 1:
                 pre_agree = msgspec.msgpack.encode(
@@ -1590,7 +1619,7 @@ class WeightCacheDaemon:
 
             local_error: Optional[str] = None
             try:
-                # -- Phase B: EP row exchange (safe: all ranks passed Pre-P2P vote!)
+                # -- Phase B: EP row exchange (safe: all buffers pre-allocated!)
                 ep_group = None
                 ep_rank_to_global = None
                 if exchange_fn is None and ep_size > 1:
@@ -1601,28 +1630,20 @@ class WeightCacheDaemon:
                     ep_rank_to_global = {
                         r: int(g) for r, g in enumerate(ep_coord.ranks)
                     }
-                    # Warm up the EP NCCL communicator across all ranks before
-                    # partial-rank batch_isend_irecv on a fresh subgroup.
-                    if not getattr(self, "_ep_p2p_warmed", False):
-                        warmup = torch.zeros(
-                            1, dtype=torch.int32, device=device_config.device
-                        )
-                        dist.all_reduce(warmup, group=ep_group)
+                    if warmup_tensor is not None:
+                        dist.all_reduce(warmup_tensor, group=ep_group)
                         self._ep_p2p_warmed = True
 
-                execute_eplb_row_exchange(
-                    plan=plan,
-                    routed_index=routed_index,
-                    src_storages=src_storages,
-                    dst_storages=dst_storages,
+                assert prepared_exchange is not None
+                run_eplb_prepared_exchange(
+                    prepared_exchange,
                     ep_group=ep_group,
                     ep_rank_to_global_rank=ep_rank_to_global,
                     exchange_fn=exchange_fn,
                 )
-                src_storages.clear()
-                if tmp_res is not None:
-                    tmp_res.close(release_handles=False)
-                    tmp_res = None
+                if device_config.device.type == "cuda":
+                    torch.cuda.synchronize(device_config.device)
+                prepared_exchange = None
 
                 # Build updated ExpertLocationMetadata so new_manifest.attestation
                 # passes cold-start validator.validate() for Warm Standby readers.
@@ -1736,6 +1757,11 @@ class WeightCacheDaemon:
             src_storages.clear()
             dst_storages.clear()
             if tmp_res is not None:
+                try:
+                    if device_config.device.type == "cuda":
+                        torch.cuda.synchronize(device_config.device)
+                except Exception:
+                    pass
                 try:
                     tmp_res.close(release_handles=False)
                 except Exception:
