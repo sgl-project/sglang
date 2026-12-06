@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLABufferInfo,
     PageRowBufferInfo,
 )
+from sglang.srt.mem_cache.hicache_key_scheme import resolve_head_group_num
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -130,19 +131,20 @@ def _device_capacity_tokens(pool) -> int:
     return pool.host_capacity_tokens
 
 
-def _mha_host_inputs(pool, info, drafts=()):
-    return (
-        get_mha_host_pool_cls(info),
-        dict(
-            device_capacity_tokens=_device_capacity_tokens(pool),
-            start_layer=pool.start_layer,
-            end_layer=pool.end_layer,
-            draft_buffer_infos=tuple(
-                draft.get_device_pool_infos()[0].buffer_info for draft in drafts
-            ),
-            write_back_staging=pool.hicache_write_back_staging,
+def _mha_host_inputs(pool, info, layout, drafts=()):
+    kwargs = dict(
+        device_capacity_tokens=_device_capacity_tokens(pool),
+        start_layer=pool.start_layer,
+        end_layer=pool.end_layer,
+        draft_buffer_infos=tuple(
+            draft.get_device_pool_infos()[0].buffer_info for draft in drafts
         ),
+        write_back_staging=pool.hicache_write_back_staging,
     )
+    if layout == "page_unified":
+        # A unified L3 plan cuts every MHA host pool by the same head partition.
+        kwargs["head_group_num"] = resolve_head_group_num(info.head_num)
+    return get_mha_host_pool_cls(info), kwargs
 
 
 def build_kv_host_pool(
@@ -162,7 +164,7 @@ def build_kv_host_pool(
         override_kv_cache_dim = kv_pool.kv_cache_dim
     else:
         kv_host_pool_cls, mha_kwargs = _mha_host_inputs(
-            kv_pool, host_input, mtp_draft_device_pools
+            kv_pool, host_input, get_memory().hicache_mem_layout, mtp_draft_device_pools
         )
         override_kv_cache_dim = None
     parallel = get_parallel()
@@ -181,8 +183,6 @@ def build_kv_host_pool(
     kwargs = {}
     if geometry.page_unified_layout is not None:
         kwargs["page_unified_layout"] = geometry.page_unified_layout
-        if not use_mla:
-            kwargs["head_group_num"] = geometry.page_unified_layout.head_group_num
     if override_kv_cache_dim is not None:
         kwargs["override_kv_cache_dim"] = override_kv_cache_dim
     if use_mla:
@@ -429,13 +429,14 @@ def _draft_swa_entry(
     # packing their bytes into either target pool.
     first, *rest = drafts
     host_input = first.get_device_pool_infos()[0].buffer_info
-    host_cls, host_kwargs = _mha_host_inputs(first, host_input, tuple(rest))
+    layout = get_memory().hicache_mem_layout
+    host_cls, host_kwargs = _mha_host_inputs(first, host_input, layout, tuple(rest))
     draft_host_pool = host_cls(
         host_input,
         host_to_device_ratio=kv_host_pool.size / first.size,
         host_size=0,
         page_size=page_size,
-        layout=get_memory().hicache_mem_layout,
+        layout=layout,
         allocator_type=_get_allocator_type(),
         **host_kwargs,
         pool_label="draft_swa",
@@ -1791,7 +1792,7 @@ def _build_mha_mla_host_pool(
         host_token_capacity=host_token_capacity,
     )
     if is_mha:
-        host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info)
+        host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info, layout)
         return host_cls(buffer_info, **host_kwargs, **kwargs)
     return MLATokenToKVPoolHost(
         buffer_info,

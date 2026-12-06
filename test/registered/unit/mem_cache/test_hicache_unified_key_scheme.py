@@ -15,7 +15,14 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.hicache_key_scheme import derive_namespace, namespace_digest
-from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorageConfig,
+    PoolName,
+)
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.server_args import ServerArgs
@@ -81,10 +88,9 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
             with self.subTest(backend=backend), self.assertRaises(NotImplementedError):
                 _resolve(hicache_storage_backend=backend)
 
-    def test_unified_refuses_speculative_decoding(self):
-        # Draft layers sit on the host pool's layer axis but outside the grid.
-        with self.assertRaises(NotImplementedError):
-            _resolve(speculative_algorithm="EAGLE")
+    def test_unified_accepts_speculative_decoding(self):
+        args = _resolve(speculative_algorithm="EAGLE")
+        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_unified")
 
     def test_unified_refuses_decode_context_parallelism(self):
         with self.assertRaisesRegex(NotImplementedError, "decode context parallelism"):
@@ -99,7 +105,7 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
 
 
 class TestControllerUnifiedKeys(CustomTestCase):
-    def _controller(self, *, mla=False, grouped=True):
+    def _controller(self, *, mla=False, grouped=True, cls=HiCacheController):
         device_pool = object.__new__(MLATokenToKVPool) if mla else SimpleNamespace()
         # FP8 variants share a uint8 storage view but require distinct keys.
         device_pool.dtype = torch.float8_e4m3fn
@@ -112,6 +118,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
             start_layer=4,
             end_layer=8,
             layer_num=4,
+            target_layer_num=4,
             page_unified_layout=PageUnifiedLayout(
                 page_size=16,
                 layer_num=4,
@@ -122,7 +129,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 is_mla=mla,
             ),
         )
-        controller = object.__new__(HiCacheController)
+        controller = object.__new__(cls)
         controller.page_size = 16
         controller.storage_host_pool = host_pool
         if grouped:
@@ -342,6 +349,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 host_pool.layout = "page_unified"
                 host_pool.storage_format_tag = None
                 host_pool.layer_num = layer_num
+                host_pool.target_layer_num = layer_num
                 host_pool.end_layer = 4 + layer_num
                 host_pool.head_group_num = 1 if mla else 2
                 host_pool.page_unified_layout = PageUnifiedLayout(
@@ -410,17 +418,227 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 self.assertEqual(config.unified_chunk_spans, expected_spans)
 
     def test_incompatible_host_grids_are_rejected(self):
-        for unsupported in ("sidecar", "missing_geometry", "packed_draft"):
+        for unsupported in ("missing_geometry", "noncontiguous_layers"):
             with self.subTest(unsupported=unsupported):
                 controller = self._controller()
-                if unsupported == "sidecar":
-                    controller.mem_pool_host.entries.append(SimpleNamespace())
-                elif unsupported == "missing_geometry":
+                if unsupported == "missing_geometry":
                     del controller.storage_host_pool.page_unified_layout
                 else:
-                    controller.storage_host_pool.layer_num += 1
+                    controller.storage_host_pool.target_layer_num += 1
                 with self.assertRaises(NotImplementedError):
                     self._suffixes(controller)
+
+    def _hybrid_controller(self, sidecar_name=PoolName.SWA, cls=HiCacheController):
+        controller = self._controller(cls=cls)
+        anchor = controller.mem_pool_host.anchor_entry
+        anchor.name = PoolName.KV
+        anchor.packed_draft_device_pools = ()
+        sidecar = SimpleNamespace(
+            name=sidecar_name,
+            host_pool=SimpleNamespace(**vars(anchor.host_pool)),
+            device_pool=anchor.device_pool,
+            packed_draft_device_pools=(),
+        )
+        controller.mem_pool_host.entries.append(sidecar)
+        return controller
+
+    def _hybrid_patches(self, *, pp_size=1, layer_partition=None):
+        memory = SimpleNamespace(
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=4,
+            hicache_storage_layer_partition=layer_partition,
+        )
+        parallel = SimpleNamespace(
+            attn_tp_rank=1, attn_tp_size=2, pp_rank=0, pp_size=pp_size
+        )
+        return (
+            patch(
+                "sglang.srt.managers.cache_controller.get_memory", return_value=memory
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ),
+        )
+
+    def test_packed_draft_layers_get_draft_chunks_after_the_target(self):
+        controller = self._controller(grouped=False)
+        host_pool = controller.storage_host_pool
+        host_pool.layer_num = 5
+        host_pool.page_unified_layout = PageUnifiedLayout(
+            page_size=16,
+            layer_num=5,
+            head_num=4,
+            head_group_num=1,
+            head_dim=128,
+            itemsize=1,
+        )
+        spec = SimpleNamespace(
+            speculative_draft_model_path=None, speculative_draft_model_revision=None
+        )
+        with patch("sglang.srt.managers.cache_controller.get_spec", return_value=spec):
+            plan = self._plan(controller)
+        draft_namespace = derive_namespace(
+            model_id="org/model-draft-target",
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+            layer_partition=4,
+        )
+        self.assertEqual(
+            plan.suffixes[-1], f"{namespace_digest(draft_namespace)}_draft_L0-1_H1"
+        )
+        self.assertEqual(
+            plan.chunk_spans(host_pool.page_unified_layout),
+            [(0, 65536), (65536, 16384)],
+        )
+
+    def test_packed_and_sidecar_drafts_share_partitioned_keys(self):
+        packed = self._controller(grouped=False)
+        packed.storage_host_pool.layer_num = 7
+        packed.storage_host_pool.page_unified_layout = PageUnifiedLayout(
+            page_size=16,
+            layer_num=7,
+            head_num=4,
+            head_group_num=1,
+            head_dim=128,
+            itemsize=1,
+        )
+        sidecar = self._hybrid_controller(PoolName.DRAFT)
+        draft_entry = sidecar.mem_pool_host.entries[-1]
+        draft_entry.host_pool.layer_num = 3
+        draft_entry.host_pool.target_layer_num = 3
+        draft_entry.host_pool.page_unified_layout = PageUnifiedLayout(
+            page_size=16,
+            layer_num=3,
+            head_num=4,
+            head_group_num=1,
+            head_dim=128,
+            itemsize=1,
+        )
+        spec = SimpleNamespace(
+            speculative_draft_model_path="org/draft",
+            speculative_draft_model_revision=None,
+        )
+        memory_patch, parallel_patch = self._hybrid_patches(layer_partition=2)
+        with (
+            memory_patch,
+            parallel_patch,
+            patch("sglang.srt.managers.cache_controller.get_spec", return_value=spec),
+        ):
+            packed_suffixes = packed._build_unified_plan(
+                "org/model", attn_cp_size=1
+            ).suffixes
+            sidecar_suffixes, _ = sidecar._unified_sidecar_chunks(
+                draft_entry, model_name="org/model", attn_cp_size=1
+            )
+        self.assertEqual(
+            [suffix for suffix in packed_suffixes if "_draft_" in suffix],
+            sidecar_suffixes,
+        )
+        self.assertEqual(
+            [suffix.split("_draft_")[1] for suffix in sidecar_suffixes],
+            ["L0-2_H1", "L2-3_H1"],
+        )
+
+    def test_draft_sidecar_is_keyed_by_the_draft_model(self):
+        spec = SimpleNamespace(
+            speculative_draft_model_path="org/draft",
+            speculative_draft_model_revision="v2",
+        )
+        with patch("sglang.srt.managers.cache_controller.get_spec", return_value=spec):
+            _, sidecar_chunks = self._hybrid_plans(
+                self._hybrid_controller(PoolName.DRAFT)
+            )
+        namespace = derive_namespace(
+            model_id="org/model-draft-org/draft@v2",
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+        )
+        self.assertEqual(
+            sidecar_chunks,
+            ([f"{namespace_digest(namespace)}_draft_L0-4_H1"], [(0, 65536)]),
+        )
+
+    def _plan(self, controller):
+        memory = SimpleNamespace(
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=4,
+            hicache_storage_layer_partition=4,
+        )
+        parallel = SimpleNamespace(attn_tp_rank=1, attn_tp_size=2, pp_rank=1, pp_size=2)
+        with (
+            patch(
+                "sglang.srt.managers.cache_controller.get_memory", return_value=memory
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ),
+        ):
+            return controller._build_unified_plan("org/model", attn_cp_size=1)
+
+    def _hybrid_plans(self, controller, *, pp_size=1):
+        memory_patch, parallel_patch = self._hybrid_patches(pp_size=pp_size)
+        with memory_patch, parallel_patch:
+            return (
+                controller._build_unified_plan("org/model", attn_cp_size=1).suffixes,
+                controller._unified_sidecar_chunks(
+                    controller.mem_pool_host.entries[-1],
+                    model_name="org/model",
+                    attn_cp_size=1,
+                ),
+            )
+
+    def test_swa_sidecar_gets_tagged_pool_local_chunks(self):
+        namespace = derive_namespace(
+            model_id="org/model",
+            dtype="float8_e4m3fn",
+            page_size=16,
+            rank_replicated=False,
+            total_kv_heads=8,
+            head_group=4,
+        )
+        digest = namespace_digest(namespace)
+        anchor_suffixes, sidecar_chunks = self._hybrid_plans(self._hybrid_controller())
+        self.assertEqual(anchor_suffixes, [f"{digest}_L0-4_H1"])
+        self.assertEqual(sidecar_chunks, ([f"{digest}_swa_L0-4_H1"], [(0, 65536)]))
+
+    def test_sidecar_chunks_reach_the_backend_before_its_buffers(self):
+        controller = self._hybrid_controller(cls=HybridCacheController)
+        anchor, sidecar = controller.mem_pool_host.entries
+        controller.storage_config = SimpleNamespace(
+            unified_suffixes=["anchor"], model_name="org/model", attn_cp_size=1
+        )
+        controller.storage_backend = MagicMock()
+        memory_patch, parallel_patch = self._hybrid_patches()
+        with memory_patch, parallel_patch:
+            controller._register_storage_pool(anchor)
+            controller._register_storage_pool(sidecar)
+        _, expected_chunks = self._hybrid_plans(controller)
+        self.assertEqual(
+            controller.storage_backend.mock_calls,
+            [
+                unittest.mock.call.register_mem_host_pool_v2(
+                    anchor.host_pool, PoolName.KV
+                ),
+                unittest.mock.call.register_unified_sidecar("swa", *expected_chunks),
+                unittest.mock.call.register_mem_host_pool_v2(
+                    sidecar.host_pool, PoolName.SWA
+                ),
+            ],
+        )
+
+    def test_hybrid_unified_rejects_unsupported_sidecars_and_pp(self):
+        with self.assertRaisesRegex(NotImplementedError, "draft sidecar pools only"):
+            self._hybrid_plans(self._hybrid_controller(PoolName.INDEXER))
+        with self.assertRaisesRegex(NotImplementedError, "pipeline parallelism"):
+            self._hybrid_plans(self._hybrid_controller(), pp_size=2)
 
 
 class TestFileBackendUnifiedKeys(CustomTestCase):
