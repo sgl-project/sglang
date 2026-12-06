@@ -2831,11 +2831,14 @@ def _two_sided_window_mask(
     every request fits in the window."""
     if max(extend_lens, default=0) <= window + 1:
         return None
-    blocks = []
+    mask = torch.ones(sum(n * n for n in extend_lens), dtype=torch.bool, device=device)
+    start = 0
     for n in extend_lens:
-        band = torch.ones(n, n, dtype=torch.bool, device=device)
-        blocks.append(band.triu_(-window).tril_(window).flatten())
-    return torch.cat(blocks)
+        # A request that fits keeps every key, so only longer ones launch kernels.
+        if n > window + 1:
+            mask[start : start + n * n].view(n, n).triu_(-window).tril_(window)
+        start += n * n
+    return mask
 
 
 def _build_draft_indptr_host(
