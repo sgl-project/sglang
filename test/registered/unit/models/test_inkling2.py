@@ -1222,7 +1222,7 @@ def test_sliced_qkvr_gate_by_platform_and_backend(monkeypatch):
     assert [
         attn_mod._sm90_sliced_qkvr_min_tokens(n * k)
         for n, k in ((8600, 2304), (1896, 4608), (2152, 2304), (15152, 4608))
-    ] == [253, 573, 1009, 160]
+    ] == [303, 687, 1211, 160]
 
 
 def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
