@@ -227,8 +227,8 @@ def _mhc_ref(x, residual, post, comb, pre, gamma):
 
 
 def _mxfp8_ref(y):
-    """``mhc_quant_vec`` / FlashInfer ``mxfp8_quantize`` (swizzled layout) of ``y`` [T <= 128, H]: fp8 e4m3 codes and
-    one ue8m0 scale per 32 values, positive rounding, in one 128-row tile whose padding rows are zero."""
+    """``Mxfp8Rows`` / FlashInfer ``mxfp8_quantize`` (swizzled layout) of ``y`` [T, H]: fp8 e4m3 codes and one ue8m0
+    scale per 32 values, positive rounding, in 128-row tiles whose padding rows are zero."""
     rows, hidden = y.shape
     v = y.float().view(rows, hidden // 32, 32)
     normalized = v.abs().amax(-1) * (1.0 / 448.0)
@@ -244,8 +244,12 @@ def _mxfp8_ref(y):
     )
     t = torch.arange(rows, device=y.device)[:, None]
     g = torch.arange(hidden // 32, device=y.device)[None, :]
-    off = (g // 4) * 512 + ((t % 32) * 4 + (t // 32) % 4) * 4 + g % 4
-    scales = torch.zeros(hidden // 32 * 128, dtype=torch.uint8, device=y.device)
+    tile = (t // 128) * (hidden // 128) + g // 4
+    off = tile * 512 + ((t % 32) * 4 + (t // 32) % 4) * 4 + g % 4
+    padded_rows = (rows + 127) // 128 * 128
+    scales = torch.zeros(
+        padded_rows * (hidden // 32), dtype=torch.uint8, device=y.device
+    )
     scales[off.flatten()] = sf.flatten().to(torch.uint8)
     return q, scales
 
@@ -350,6 +354,63 @@ def test_mhc(rows, kind):
         )
         for a, b in zip(fresh, outs):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+def _poisoned_scales(rows, hidden):
+    """A scale buffer whose padding bytes the kernel must zero to pass the check."""
+    padded_rows = (rows + 127) // 128 * 128
+    return torch.full(
+        (padded_rows * (hidden // 32),), 0xFF, dtype=torch.uint8, device="cuda"
+    )
+
+
+# Rows across the 2-shot threshold and the 128-row scale tiles: a partial first tile, an exact two-tile count, and
+# 341 = 2 tiles + 85 padded rows.
+MXFP8_ROWS = [1, 43, 44, 128, 256, 341]
+
+
+@pytest.mark.parametrize("rows", MXFP8_ROWS)
+def test_all_reduce_residual_norm_mxfp8(rows):
+    """The MXFP8 form writes the bf16 form's residual and the MXFP8 of its normalized rows."""
+    _, comm = _init()
+    x, residual, gamma = _rand(rows, 6144), _rand(rows, 6144, same=True), _gamma(6144)
+    kwargs = dict(cluster_size=CLUSTER[6144], two_shot=rows >= TWO_SHOT_MIN_ROWS)
+    normalized, res = fused_all_reduce.push.all_reduce_residual_norm(
+        comm.obj, x, residual.clone(), gamma, EPS, **kwargs
+    )
+    scales = _poisoned_scales(rows, 6144)
+    quantized, out_scales, res_q = fused_all_reduce.push.all_reduce_residual_norm_mxfp8(
+        comm.obj, x, residual.clone(), gamma, EPS, scales=scales, **kwargs
+    )
+    assert out_scales is scales
+    assert torch.equal(res_q.view(torch.int16), res.view(torch.int16))
+    ref_normalized, _ = _residual_norm_ref(_all_reduce(x), residual, gamma)
+    _check_quant(normalized, quantized, scales, ref_normalized)
+
+
+@pytest.mark.parametrize("rows", MXFP8_ROWS)
+def test_moe_finalize_all_reduce_residual_norm_mxfp8(rows):
+    _, comm = _init()
+    top_k = 4
+    gemm2 = _rand(rows * top_k, 6144, scale=0.1)
+    idx, weights = _routing(rows, top_k, torch.float32)
+    sh = _rand(rows, 6144)
+    residual, gamma = _rand(rows, 6144, same=True), _gamma(6144)
+    args = (comm.obj, gemm2, idx, weights, sh)
+    kwargs = dict(cluster_size=CLUSTER[6144], two_shot=rows >= TWO_SHOT_MIN_ROWS)
+    normalized, res = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+        *args, residual.clone(), gamma, EPS, **kwargs
+    )
+    scales = _poisoned_scales(rows, 6144)
+    quantized, _, res_q = (
+        fused_all_reduce.push.moe_finalize_all_reduce_residual_norm_mxfp8(
+            *args, residual.clone(), gamma, EPS, scales=scales, **kwargs
+        )
+    )
+    assert torch.equal(res_q.view(torch.int16), res.view(torch.int16))
+    partial = (_finalize(gemm2, idx, weights, top_k).float() + sh.float()).bfloat16()
+    ref_normalized, _ = _residual_norm_ref(_all_reduce(partial), residual, gamma)
+    _check_quant(normalized, quantized, scales, ref_normalized)
 
 
 def test_empty_batch():
