@@ -23,8 +23,10 @@ from sglang.srt.configs.model_execution import (
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.attention.linear.selection import (
     LinearAttnFamily,
+    LinearAttnLaunch,
     LinearAttnModelFacts,
     LinearAttnPlatformFacts,
+    select_linear_attn_backends,
 )
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnBackends,
@@ -128,6 +130,41 @@ class TestModelExecutionConfigs(CustomTestCase):
                 self.assertIs(bound_linear_attn_backends(), changed)
             with _runner(is_draft_worker=False).model_context():
                 self.assertIs(bound_linear_attn_backends(), self.target_choice)
+
+    def test_kda_prefill_default_requires_flashinfer(self):
+        launch = LinearAttnLaunch(
+            backend="triton",
+            decode_backend=None,
+            prefill_backend=None,
+            verify_backend=None,
+            deterministic_inference=False,
+            chunked_prefill_size=None,
+            dynamic_chunking=False,
+            two_batch_overlap=False,
+            full_prefill_cuda_graph=False,
+        )
+        model = LinearAttnModelFacts(
+            family=LinearAttnFamily.KDA, kda_gate_lower_bound=-5.0
+        )
+        for available, expected in (
+            (False, LinearAttnKernelBackend.TRITON),
+            (True, LinearAttnKernelBackend.FLASHINFER),
+        ):
+            with self.subTest(has_flashinfer=available):
+                platform = LinearAttnPlatformFacts(
+                    is_cuda=True,
+                    is_npu=False,
+                    has_flashinfer=available,
+                    device_capability=(10, 0),
+                    cuda_version="13.0",
+                    flashinfer_gdn_prefill_available=lambda: False,
+                )
+                self.assertIs(
+                    select_linear_attn_backends(
+                        launch=launch, model=model, platform=platform
+                    ).prefill,
+                    expected,
+                )
 
     def test_resolver_gives_each_model_its_own_choice(self):
         """A GDN target gets the SM100 FlashInfer prefill default from its

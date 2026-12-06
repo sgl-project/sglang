@@ -401,11 +401,23 @@ _GEMM_BACKEND_FLAGS = {
 }
 
 
-def validate_flashinfer_backends(server_args: Any) -> None:
-    if get_platform().has_flashinfer:
+def validate_flashinfer_backends(server_args: Any, *, ray_worker: bool = False) -> None:
+    platform = get_platform()
+    if platform.has_flashinfer:
         return
 
     cfg = resolving_view(server_args)
+    # A CPU-only Ray driver cannot probe the assigned CUDA worker.
+    if (
+        not ray_worker
+        and cfg.use_ray
+        and cfg.device == "cuda"
+        and not platform.is_cuda
+        and not platform.is_hip
+        and not platform.is_sail
+        and envs.SGLANG_IS_FLASHINFER_AVAILABLE.get()
+    ):
+        return
     required = [
         f"{_GEMM_BACKEND_FLAGS.get(field, _field_to_cli_name(field))}={getattr(cfg, field)}"
         for field, backends in _FLASHINFER_BACKEND_OPTIONS

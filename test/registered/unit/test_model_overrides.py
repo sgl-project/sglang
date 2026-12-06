@@ -865,6 +865,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     is_hip=False,
                     is_sail=False,
                     is_sm100=sm100,
+                    has_flashinfer=True,
                     device_sm=100 if sm100 else 90,
                 ),
                 patch(
@@ -928,7 +929,12 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     attention_backend=backend,
                 )
         with override_platform(
-            is_cuda=True, is_hip=False, is_sail=False, is_sm100=False, device_sm=80
+            is_cuda=True,
+            is_hip=False,
+            is_sail=False,
+            is_sm100=False,
+            device_sm=80,
+            has_flashinfer=True,
         ):
             args = self._construct(
                 "NemotronLabsDiffusionModel",
@@ -1538,6 +1544,7 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         "large_hopper_qwen3_vl_model_type",
         return_value="qwen3_vl",
     )
+    @override_platform(has_flashinfer=True)
     def test_profiled_defaults_are_valid_model_overrides(self, _mock_model_type):
         server_args = self._args()
         updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(server_args, None)
@@ -1688,7 +1695,12 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         hf_config = SimpleNamespace(
             quantization_config={"quant_method": "modelopt", "quant_algo": "NVFP4"}
         )
-        facts = {"is_sm90": False, "is_sm100": False, "is_sm120": False}
+        facts = {
+            "is_sm90": False,
+            "is_sm100": False,
+            "is_sm120": False,
+            "has_flashinfer": True,
+        }
         facts.update(platform)
         with override_platform(**facts):
             return beam_module._beam_overrides(args, hf_config)
@@ -1716,6 +1728,14 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertNotIn(
             "moe_runner_backend",
             self._overrides(is_sm100=True, moe_a2a_backend="flashinfer_megamoe"),
+        )
+
+    def test_sm120_skips_flashinfer_defaults_when_disabled(self):
+        self.assertEqual(
+            self._overrides(
+                is_sm120=True, kv_cache_dtype="fp8_e4m3", has_flashinfer=False
+            ),
+            {},
         )
 
     def test_sm120_fp8_kv_cache_prefills_on_flashinfer(self):
