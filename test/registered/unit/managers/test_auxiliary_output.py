@@ -26,7 +26,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata
 from sglang.srt.managers.utils import GenerationBatchResult, get_logprob_from_pp_outputs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -149,17 +149,25 @@ def test_auxiliary_host_outputs_are_owned_by_each_generation_result():
 
 
 @pytest.mark.parametrize(
-    "with_auxiliary_output, bootstrap_host, send_follows_consumption",
+    "with_auxiliary_output, bootstrap_host, policy, pending_bootstrap, send_follows_consumption",
     [
-        (True, "decode-host", True),
+        (True, "decode-host", "early", False, True),
         # A request prefill answers by itself: no decode reads its row, and
         # the consumer's additions are for its client, not for the row.
-        (True, None, False),
-        (False, "decode-host", False),
+        (True, None, "early", False, False),
+        (False, "decode-host", "early", False, False),
+        # Under prefill_complete, a parked request's send_kv_on_transfer_info
+        # also writes customized_info into the metadata row and must wait for
+        # auxiliary output consumption before arming the send and notifying decode.
+        (True, "decode-host", "prefill_complete", True, True),
     ],
 )
 def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
-    with_auxiliary_output, bootstrap_host, send_follows_consumption
+    with_auxiliary_output,
+    bootstrap_host,
+    policy,
+    pending_bootstrap,
+    send_follows_consumption,
 ):
     host_output = HostOutput(torch.tensor([1.0])) if with_auxiliary_output else None
     copy_done = SimpleNamespace(synchronize=Mock())
@@ -170,14 +178,19 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
         copy_done=copy_done,
         auxiliary_host_output=host_output,
     )
+    steps = Mock()
     req = FakeReq(
         output_ids=[],
         finished_len=None,
         to_finish=None,
         finished_reason=None,
         discard_output_reason=None,
-        pending_bootstrap=False,
+        pending_bootstrap=pending_bootstrap,
+        kv_sent_on_transfer_info=False,
         bootstrap_host=bootstrap_host,
+        disagg_kv_sender=SimpleNamespace(
+            mark_prefill_complete=steps.mark_prefill_complete
+        ),
         sampling_params=SimpleNamespace(max_new_tokens=1),
         return_logprob=False,
         return_sampling_mask=False,
@@ -197,34 +210,35 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
     snapshot_auxiliary_output_starts = Mock(
         side_effect=SchedulerBatchResultProcessor.snapshot_auxiliary_output_starts
     )
-    steps = Mock()
     processor = SimpleNamespace(
         move_logprobs_to_cpu=Mock(),
         consume_auxiliary_output=steps.consume_auxiliary_output,
         snapshot_auxiliary_output_starts=snapshot_auxiliary_output_starts,
         _maybe_collect_customized_info=Mock(),
     )
-    scheduler = SimpleNamespace(
-        batch_result_processor=processor,
-        spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
-        tree_cache=object(),
-        disagg_prefill_transfer_queue=IndexedReqList(ListKind.PD_SENDING),
-        prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
-        checkpoint_disagg_prefill=Mock(),
-        disagg_prefill_early_send_on=False,
-        send_kv=steps.send_kv,
-        metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
-        maybe_send_health_check_signal=Mock(),
-        disaggregation_mode=DisaggregationMode.PREFILL,
-        transfer_backend=TransferBackend.MOONCAKE,
-    )
+    scheduler = object.__new__(SchedulerDisaggregationPrefillMixin)
+    scheduler.batch_result_processor = processor
+    scheduler.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+    scheduler.tree_cache = object()
+    scheduler.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+    scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
+    scheduler.checkpoint_disagg_prefill = Mock()
+    scheduler.disagg_prefill_early_send_on = False
+    scheduler.send_kv = steps.send_kv
+    scheduler.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
+    scheduler.maybe_send_health_check_signal = Mock()
+    scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+    scheduler.transfer_backend = TransferBackend.MOONCAKE
 
     move([req], scheduler.prefill_launched_reqs)
-    SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill(
-        scheduler,
-        batch,
-        result,
-    )
+    with get_context().override_server_args(
+        disaggregation_decode_allocation_policy=policy
+    ):
+        scheduler.process_batch_result_disagg_prefill(
+            batch,
+            result,
+        )
 
     assert req.output_ids == [7]
     scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
@@ -232,14 +246,19 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
     snapshot_auxiliary_output_starts.assert_called_once_with(batch, result)
     # The final send writes the request's customized_info for decode, which
     # the consumer of the auxiliary output may add to.
-    final_send = call.send_kv(req)
+    final_sends = (
+        [call.send_kv(req), call.mark_prefill_complete()]
+        if policy == "prefill_complete"
+        else [call.send_kv(req)]
+    )
     consumption = call.consume_auxiliary_output(batch, host_output, [0])
     if send_follows_consumption:
-        assert steps.mock_calls == [consumption, final_send]
+        assert steps.mock_calls == [consumption, *final_sends]
     elif with_auxiliary_output:
-        assert steps.mock_calls == [final_send, consumption]
+        assert steps.mock_calls == [*final_sends, consumption]
     else:
-        assert steps.mock_calls == [final_send]
+        assert steps.mock_calls == final_sends
+    assert req.kv_sent_on_transfer_info is pending_bootstrap
     scheduler.maybe_send_health_check_signal.assert_called_once_with()
 
 
