@@ -21,7 +21,7 @@ defaults:
 |---|---|---|
 | `placement` | Where do the rows live? | `gpu` (default): device memory. `cpu`: pinned host memory, which the GPU reads in place; the HBM goes to the KV cache. |
 | `replication` | How many copies are there? | `none` (default): one table, its rows split across the TP group. `per_node`: each node holds the whole table, mapped by all of its ranks. `group_shards`: one table split across the GPUs of several servers (for example every prefill server of a disaggregated deployment), in their GPU or host memory (`placement`); each rank reads its tokens' rows in place. |
-| `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`; `group_shards` always reads in place. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. |
+| `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`; `group_shards` always reads in place. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. `all_gather`: ROCm only, never chosen by `auto` (see below). |
 
 The configuration is logged at startup as `DeepSeek-V4.1 Engram tables: ...`, and the lookup
 `auto` resolves to, once the model is built, as `Engram lookup auto -> ...`.
@@ -59,6 +59,14 @@ and decode (1 to 1,024 tokens per rank, in CUDA graphs):
   slower.
 
 Otherwise (host tables, or GPUs without NVLink between them) it picks a collective.
+
+On ROCm, `all_gather` is an explicit option; `auto` never picks it. Each rank sends the stored FP8
+rows and scales of the hash columns it holds, and every rank dequantizes all of them: the same bits
+as the all-reduce. It applies to eager prefill; decode, CUDA graphs and MXFP4 tables keep the
+all-reduce. For one 16K-token chunk at TP4 it moves 26 MB per Engram layer instead of 201 MB. On
+MI355X at TP4 with 16 users and 60K-128K input tokens it lowered mean TTFT by 2-10 % and raised
+throughput by 1-5 % (two runs per arm, both orders). With 4 users there was no repeatable change
+(TPOT moves 10-20 % between runs of the same setting), so `auto` does not pick it.
 
 Under DP attention, every rank needs rows for its own tokens, but each table is split across the
 TP group. The lookup gathers every rank's hash ids, looks up rows, and exchanges them:
@@ -106,6 +114,7 @@ all-reduce.
   new store.
 - **`lookup` `reduce_scatter` or `all_to_all`**: DP attention on CUDA; `all_to_all` also needs the
   hash columns to divide over `--tp-size`.
+- **`lookup` `all_gather`**: ROCm, GPU tables, and the hash columns dividing over `--tp-size`.
 - **`lookup` `peer_read`**: CUDA with peer access between the GPUs (POSIX handles within a node,
   fabric handles across an NVLink domain); `auto` takes it only over NVLink. Each GPU holds
   `1 / tp_size` of the table. With TP1 there is no peer, and the setting has no effect.
