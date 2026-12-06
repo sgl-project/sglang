@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical parity and CUDA graph tests for SM120 routed BF16 MoE kernels."""
 
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -149,3 +151,7 @@ def test_triton_runner_dispatches_routed_bf16_sm120(tokens: int, monkeypatch):
     assert called == [tokens]
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
     torch.testing.assert_close(out.hidden_states, expected, atol=2e-2, rtol=2e-2)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
