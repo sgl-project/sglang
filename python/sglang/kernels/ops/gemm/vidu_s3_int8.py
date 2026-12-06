@@ -157,39 +157,35 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     exact_bf16_dot = False
     use_tma = False
     if min(m, n) >= 128 and block_k <= 128:
-        if (
-            m >= 512
-            and group_size in (64, 128)
-            and torch.cuda.get_device_capability(quantized.device) == (10, 3)
-        ):
-            # B300 video projections benefit from more independent output tiles.
-            # Each tile still accumulates the same scaled K groups in order.
-            block_m, block_n = 64, 64
-            if n >= 1024 and k >= 1024:
-                # SM103 supports tcgen05 for BF16. Convert the loaded tile
-                # in registers and keep the checkpoint and activation buffers INT8.
-                exact_bf16_dot = True
-                block_n, stages = 128, 3
-                # The tensor map requires 16-byte aligned bases and strides.
-                # K is a multiple of the 64- or 128-byte quantization group.
-                if (
-                    not torch.compiler.is_compiling()
-                    and quantized.data_ptr() % 16 == 0
-                    and weight.data_ptr() % 16 == 0
-                    and max(m, n, k) < (1 << 31)
-                ):
-                    from triton.tools.tensor_descriptor import TensorDescriptor
+        block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+        if m >= 512 and group_size in (64, 128):
+            sm = torch.cuda.get_device_capability(quantized.device)
+            large_projection = n >= 1024 and k >= 1024
+            if sm == (10, 3):
+                # SM103 uses BF16 Tensor Cores for exact, bounded INT8 groups.
+                block_m, block_n, warps = 64, 64, 4
+                if large_projection:
+                    exact_bf16_dot = True
+                    block_n, stages = 128, 3
+            # TMA feeds both SM100's native INT8 MMA and SM103's BF16 MMA.
+            # Each K stride is a multiple of its 64- or 128-byte group.
+            if (
+                large_projection
+                and sm in ((10, 0), (10, 3))
+                and not torch.compiler.is_compiling()
+                and max(m, n, k) < (1 << 31)
+                and quantized.data_ptr() % 16 == 0
+                and weight.data_ptr() % 16 == 0
+            ):
+                from triton.tools.tensor_descriptor import TensorDescriptor
 
-                    use_tma = True
-                    quantized = TensorDescriptor.from_tensor(
-                        quantized, [block_m, group_size]
-                    )
-                    weight = TensorDescriptor.from_tensor(weight, [block_n, group_size])
-                    stages = 4 if group_size == 128 else 3
-        else:
-            block_m, block_n, warps = (
-                (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
-            )
+                use_tma = True
+                block_m, block_n, warps = 64, 128, 4
+                stages = 4 if group_size == 128 else 3
+                quantized = TensorDescriptor.from_tensor(
+                    quantized, [block_m, group_size]
+                )
+                weight = TensorDescriptor.from_tensor(weight, [block_n, group_size])
     grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
