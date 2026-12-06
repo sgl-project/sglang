@@ -10,7 +10,10 @@ from sglang.srt.layers.attention.linear.kda_backend import (
     KDAKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_helion import HelionKDAKernel
-from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
+    LinearAttnKernelBackend,
+)
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -67,6 +70,143 @@ class TestHelionKDADispatcher(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "Triton, or Helion"):
                 handle_linear_attn_backend(flashinfer_args)
+
+
+class TestDeterministicKDAChecks(unittest.TestCase):
+    """Deterministic inference refuses the resolved KDA settings under which a
+    request's result depends on where chunked prefill cuts it or on its batchmates."""
+
+    @staticmethod
+    def _check(
+        state_dtype=torch.float32,
+        prefill="triton",
+        decode="triton",
+        verify="triton",
+        int8_checkpoint=False,
+    ):
+        from sglang.srt.layers.attention.linear.kda_backend import (
+            check_deterministic_kda,
+        )
+
+        check_deterministic_kda(
+            state_dtype=state_dtype,
+            backends=_backends(prefill=prefill, decode=decode, verify=verify),
+            int8_checkpoint=int8_checkpoint,
+        )
+
+    def test_non_fp32_state_is_refused(self):
+        # The pool dtype, also when it comes from SGLANG_MAMBA_SSM_DTYPE or the config.
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.assertRaisesRegex(ValueError, "fp32 recurrent state"):
+                self._check(state_dtype=dtype)
+
+    def test_non_triton_backend_is_refused_in_every_phase(self):
+        for phase, backend in (
+            ("prefill", "flashinfer"),
+            ("prefill", "flashkda"),
+            ("decode", "flashinfer"),
+            ("decode", "cutedsl"),
+            ("verify", "flashinfer"),
+            ("verify", "nv_cutedsl"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, f"--linear-attn-{phase}-backend resolved to {backend}"
+            ):
+                self._check(**{phase: backend})
+
+    def test_int8_checkpoint_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "int8-mamba-checkpoint"):
+            self._check(int8_checkpoint=True)
+
+    def test_fp32_state_and_triton_everywhere_pass(self):
+        self._check()
+
+
+class _StopInit(Exception):
+    pass
+
+
+class TestKDABackendDeterministicWiring(unittest.TestCase):
+    """KDAAttnBackend checks the runner's resolved backends and the pool's state dtype
+    at init in deterministic mode only, and the runner turns on the batch-invariant
+    flag the KDA kernels read."""
+
+    def _init_backend(self, *, deterministic, check):
+        from sglang.srt.layers.attention.linear import kda_backend
+
+        def base_init(backend, model_runner):
+            backend.state_pool = SimpleNamespace(
+                mamba_cache=SimpleNamespace(
+                    temporal=torch.zeros(1, dtype=torch.bfloat16),
+                    conv=[torch.zeros(2, 3)],
+                )
+            )
+
+        exec_cfg = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+            mamba=SimpleNamespace(enable_int8_mamba_checkpoint=True),
+        )
+        backends = _backends(prefill="triton", decode="flashinfer", verify="triton")
+        with (
+            patch.object(kda_backend.MambaAttnBackendBase, "__init__", base_init),
+            patch.object(kda_backend, "get_exec", return_value=exec_cfg),
+            patch.object(
+                kda_backend, "bound_linear_attn_backends", return_value=backends
+            ),
+            patch.object(kda_backend, "check_deterministic_kda", check),
+            patch.object(
+                kda_backend,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_eagle_topk=None),
+            ),
+            # Stop right after the check; the rest of init needs real pools.
+            patch.object(
+                KDAAttnBackend, "_create_kernel_dispatcher", side_effect=_StopInit
+            ),
+        ):
+            with self.assertRaises(_StopInit):
+                KDAAttnBackend(SimpleNamespace())
+        return backends
+
+    def test_init_checks_the_resolved_settings_in_deterministic_mode(self):
+        check = MagicMock()
+        backends = self._init_backend(deterministic=True, check=check)
+        check.assert_called_once_with(
+            state_dtype=torch.bfloat16, backends=backends, int8_checkpoint=True
+        )
+
+    def test_init_skips_the_check_in_normal_mode(self):
+        check = MagicMock()
+        self._init_backend(deterministic=False, check=check)
+        check.assert_not_called()
+
+    def test_deterministic_inference_enables_batch_invariant_mode(self):
+        from sglang.srt.model_executor import model_runner
+
+        for deterministic in (False, True):
+            exec_cfg = SimpleNamespace(
+                deterministic=SimpleNamespace(
+                    enable_deterministic_inference=deterministic
+                )
+            )
+            with (
+                patch.object(model_runner, "get_exec", return_value=exec_cfg),
+                patch(
+                    "sglang.srt.batch_invariant_ops.enable_batch_invariant_mode"
+                ) as enable,
+            ):
+                model_runner.ModelRunner.maybe_enable_batch_invariant_mode(
+                    SimpleNamespace()
+                )
+            self.assertEqual(enable.called, deterministic)
+
+
+def _backends(*, prefill, decode, verify):
+    return LinearAttnBackends(
+        prefill=LinearAttnKernelBackend(prefill),
+        decode=LinearAttnKernelBackend(decode),
+        verify=LinearAttnKernelBackend(verify),
+    )
 
 
 class TestKDACuteDslVerifySelection(unittest.TestCase):
@@ -151,6 +291,42 @@ class TestKDACuteDslVerifySelection(unittest.TestCase):
                 self.assertIs(
                     backend._can_run_dspark_cutedsl_mtp(**verify_args), admitted
                 )
+
+
+class TestKimiSpecVerifyDefaultInDeterministicMode(unittest.TestCase):
+    """With speculative decoding on SM100 the Kimi hook pins an unset verify backend
+    to nv_cutedsl, which deterministic KDA refuses at startup; deterministic mode
+    must get Triton instead, while normal mode keeps nv_cutedsl."""
+
+    def _resolved_verify_backend(self, deterministic):
+        from sglang.srt.arg_groups import kimi_k3_hook
+
+        cfg = SimpleNamespace(
+            speculative_algorithm="DSPARK",
+            linear_attn_verify_backend=None,
+            enable_deterministic_inference=deterministic,
+            speculative_draft_attention_backend="trtllm_mha",
+        )
+        with (
+            patch.object(kimi_k3_hook, "resolving_view", return_value=cfg),
+            patch.object(
+                kimi_k3_hook,
+                "get_platform",
+                return_value=SimpleNamespace(is_gfx95=False, is_sm100=True),
+            ),
+            patch.object(kimi_k3_hook, "declare_resolution") as declare,
+        ):
+            kimi_k3_hook.apply_kimi_k3_spec_backend_defaults(MagicMock())
+        (call,) = declare.call_args_list
+        return call.kwargs["linear_attn_verify_backend"]
+
+    def test_deterministic_mode_defaults_verify_to_triton(self):
+        self.assertEqual(self._resolved_verify_backend(deterministic=True), "triton")
+
+    def test_normal_mode_keeps_nv_cutedsl(self):
+        self.assertEqual(
+            self._resolved_verify_backend(deterministic=False), "nv_cutedsl"
+        )
 
 
 if __name__ == "__main__":
