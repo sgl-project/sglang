@@ -5,10 +5,16 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers.rotary_embedding.mrope_rope_index import (
-    get_rope_index,
-    get_rope_index_qwen3_omni,
-)
+try:
+    from sglang.srt.multimodal.mrope_rope_index import (
+        get_rope_index,
+        get_rope_index_qwen3_omni,
+    )
+except ImportError:
+    from sglang.srt.layers.rotary_embedding.mrope_rope_index import (
+        get_rope_index,
+        get_rope_index_qwen3_omni,
+    )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -85,11 +91,12 @@ class TestGetRopeIndexMembershipScans(CustomTestCase):
             VIDEO,
             VISION_END,
         ]
-        (positions, delta), _ = _rope_index(
+        (positions, delta), calls = _rope_index(
             torch.tensor([ids]),
             image_grid_thw=torch.tensor([[1, 4, 4]]),
             video_grid_thw=torch.tensor([[1, 4, 4]]),
         )
+        self.assertEqual(calls.count(IMAGE), 1)
         self.assertEqual(
             positions[:, 0].tolist(),
             [
@@ -127,6 +134,51 @@ class TestGetRopeIndexMembershipScans(CustomTestCase):
                 position_id_per_seconds=25,
             )
         self.assertNotIn(AUDIO, calls)
+        self.assertEqual(positions.shape, (3, 1, len(ids)))
+        self.assertEqual(delta.shape, (1, 1))
+
+    def test_qwen3_omni_exhausted_vision_stops_scanning_during_trailing_audio(self):
+        original_tolist = torch.Tensor.tolist
+        calls = []
+
+        class Recorder(list):
+            def __contains__(self, item):
+                calls.append(item)
+                return super().__contains__(item)
+
+        def tolist(tensor):
+            values = original_tolist(tensor)
+            return Recorder(values) if tensor.dim() == 1 else values
+
+        ids = [
+            TEXT,
+            VISION_START,
+            IMAGE,
+            IMAGE,
+            IMAGE,
+            IMAGE,
+            VISION_END,
+            TEXT,
+            AUDIO_START,
+            AUDIO,
+            AUDIO_END,
+            TEXT,
+        ]
+        with mock.patch.object(torch.Tensor, "tolist", tolist):
+            positions, delta = get_rope_index_qwen3_omni(
+                spatial_merge_size=2,
+                image_token_id=IMAGE,
+                video_token_id=VIDEO,
+                vision_start_token_id=VISION_START,
+                input_ids=torch.tensor([ids]),
+                image_grid_thw=torch.tensor([[1, 4, 4]]),
+                audio_token_id=AUDIO,
+                audio_start_token_id=AUDIO_START,
+                audio_seqlens=torch.tensor([1]),
+                position_id_per_seconds=25,
+            )
+        self.assertEqual(calls.count(IMAGE), 1)
+        self.assertNotIn(VIDEO, calls)
         self.assertEqual(positions.shape, (3, 1, len(ids)))
         self.assertEqual(delta.shape, (1, 1))
 
