@@ -24,6 +24,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    fe2m1_only: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -33,10 +34,14 @@ def _jit_moe_wna16_marlin_module(
         zero_inactive_output,
         has_inactive_prefix_count,
     )
+    # The full module instantiates every weight format and takes minutes of
+    # nvcc; an E2M1 module takes seconds.
     return load_jit(
         "moe_wna16_marlin",
+        *(("fe2m1",) if fe2m1_only else ()),
         *args,
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        extra_cuda_cflags=["-DSGL_MARLIN_MOE_FE2M1_ONLY"] if fe2m1_only else None,
         cuda_wrappers=[
             (
                 "moe_wna16_marlin_gemm",
@@ -44,6 +49,21 @@ def _jit_moe_wna16_marlin_module(
             )
         ],
     )
+
+
+_FE2M1: Optional[ScalarType] = None
+
+
+def _is_fe2m1(b_q_type: ScalarType) -> bool:
+    # Runs on every GEMM call: callers pass the scalar_types constant, so an
+    # identity check decides FP4, and integer types (exponent 0) never reach the
+    # full dataclass comparison.
+    global _FE2M1
+    if _FE2M1 is None:
+        from sgl_kernel.scalar_type import scalar_types
+
+        _FE2M1 = scalar_types.float4_e2m1f
+    return b_q_type is _FE2M1 or (b_q_type.exponent != 0 and b_q_type == _FE2M1)
 
 
 def _or_empty(
@@ -186,6 +206,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        fe2m1_only=_is_fe2m1(b_q_type),
     )
     module.moe_wna16_marlin_gemm(
         a,

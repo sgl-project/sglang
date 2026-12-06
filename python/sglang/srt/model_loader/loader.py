@@ -27,6 +27,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -119,6 +120,7 @@ from sglang.srt.model_loader.weight_utils import (
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
+    filter_files_by_weight_names,
     filter_files_not_needed_for_inference,
     get_gguf_extra_tensor_names,
     get_quant_config,
@@ -465,6 +467,10 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        weight_name_filter: Optional[Callable[[str], bool]] = None
+        """If defined, only checkpoint weights it keeps are read (and only the
+        shards that hold them, when the safetensors index lists them)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -479,6 +485,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                weight_name_filter=getattr(model, "checkpoint_weight_filter", None),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -675,6 +682,13 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            if use_safetensors and source.weight_name_filter is not None:
+                hf_weights_files = filter_files_by_weight_names(
+                    hf_weights_files,
+                    hf_folder,
+                    source.safetensors_index_file,
+                    source.weight_name_filter,
+                )
         else:
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
@@ -759,6 +773,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    name_filter=source.weight_name_filter,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -772,6 +787,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    name_filter=source.weight_name_filter,
                 )
 
         else:
@@ -862,6 +878,13 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors and source.weight_name_filter is not None:
+                weight_files = filter_files_by_weight_names(
+                    weight_files,
+                    hf_folder,
+                    source.safetensors_index_file,
+                    source.weight_name_filter,
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
