@@ -16,6 +16,7 @@
 import logging
 import re
 from array import array
+from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
 import torch
@@ -57,7 +58,11 @@ from sglang.srt.models.gemma4_causal import (
     pp_filter_load_weight,
 )
 from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.gemma4_validation import (
+    validate_gemma4_vision_inputs,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import cpu_has_amx_support, flatten_nested_list, is_cpu, is_xpu
 
@@ -154,6 +159,21 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         "gate_up_proj",
         "down_proj",
     ]
+
+    @classmethod
+    def build_mm_input_validator(
+        cls, hf_config: Gemma4Config
+    ) -> Optional[MultimodalInputValidator]:
+        if hf_config.vision_config is None:
+            return None
+        return partial(
+            validate_gemma4_vision_inputs,
+            patch_width=3 * hf_config.vision_config.patch_size**2,
+            hidden_size=hf_config.text_config.hidden_size,
+            image_dims=(2, 3),
+            video_dims=(3, 4),
+            pooling_kernel_size=hf_config.vision_config.pooling_kernel_size,
+        )
 
     def __init__(
         self,
@@ -290,6 +310,10 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
     def get_attention_sliding_window_size(self):
         return getattr(self.config.text_config, "sliding_window", -1) - 1
 
+    def get_dflash_noise_embedding_scale(self) -> float:
+        # Same as Gemma4ForCausalLM: the draft takes the raw embedding.
+        return 1.0 / self.config.text_config.hidden_size**0.5
+
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
         if layer_ids is None:
             raise ValueError(
@@ -304,6 +328,8 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         input_ids: torch.Tensor,
         mask_dtype: torch.dtype,
         sliding_layers_only: bool = True,
+        *,
+        video_only: bool = False,
     ):
         """Prepare bidirectional attention masks for vision tokens.
 
@@ -329,7 +355,8 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         attn_backend = get_attn_backend()
         prefill_backend = getattr(attn_backend, "prefill_backend", attn_backend)
         is_triton = isinstance(prefill_backend, TritonAttnBackend)
-        if not is_triton and not forward_batch.contains_image_inputs():
+        # Only the Triton mask includes video spans.
+        if video_only and not is_triton:
             return
         if getattr(prefill_backend, "fa_impl_ver", None) == 4 or getattr(
             prefill_backend, "fa3_upgrades_to_fa4", False
@@ -669,15 +696,15 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         # Prepare bidirectional attention masks for vision tokens during prefill.
         # mm_inputs is preserved on every PP rank up to the first-rank embed
         # routine, so each rank's attn_backend can install the mask locally.
-        if forward_batch.forward_mode == ForwardMode.EXTEND and (
-            forward_batch.contains_image_inputs()
-            or forward_batch.contains_video_inputs()
-        ):
-            self.prepare_attn_masks(
-                forward_batch,
-                input_ids,
-                mask_dtype=torch.bool,
-            )
+        if forward_batch.forward_mode == ForwardMode.EXTEND:
+            has_images = forward_batch.contains_image_inputs()
+            if has_images or forward_batch.contains_video_inputs():
+                self.prepare_attn_masks(
+                    forward_batch,
+                    input_ids,
+                    mask_dtype=torch.bool,
+                    video_only=not has_images,
+                )
 
         # Graph PLE lookup needs the IDs from before multimodal embedding clamps them.
         if is_first_rank and forward_batch.contains_mm_inputs():

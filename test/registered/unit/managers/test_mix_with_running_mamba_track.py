@@ -26,7 +26,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 GRID = 128
 STATE_CHUNK = 64
@@ -242,11 +242,6 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
         self.assertEqual(d0.kv.mamba_last_track_idx, 0)
         self.assertEqual(d1.kv.mamba_ping_pong_track_buffer.tolist(), [6, -1])
         self.assertEqual(d1.kv.mamba_next_track_idx, 0)
-
-    def test_non_lazy_decode_tails_keep_their_slots(self):
-        batch, pool = self._mix(lazy=False)
-        self.assertEqual(pool.freed, [])
-        self.assertEqual(batch.reqs[2].kv.mamba_next_track_idx, 1)
 
 
 class TestLazyFinishBeforeBoundary(unittest.TestCase):

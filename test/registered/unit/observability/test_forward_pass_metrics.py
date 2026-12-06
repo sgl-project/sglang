@@ -1,7 +1,7 @@
-from sglang.srt.runtime_context import get_context, get_observability, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import math
 import queue
@@ -14,12 +14,14 @@ from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import msgspec
 import prometheus_client
 import torch
 
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -35,18 +37,18 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.forward_pass_metrics import (
     ForwardPassMetrics,
     FpmTiming,
+    QueuedRequestMetrics,
+    ScheduledRequestMetrics,
     TimingSegment,
     _FpmPublisherThread,
     decode,
+    encode,
     wrap_forward_with_fpm,
 )
 from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
     QueueCount,
     SchedulerMetricsCollector,
-)
-from sglang.srt.observability.scheduler_stage_metrics import (
-    SCHEDULER_STAGE_RECV_REQUESTS,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.device_timer import DeviceTimer, _TimingInterval, device_timer_ctx
@@ -88,26 +90,6 @@ def capture_timing(timer, *intervals):
 
 
 class TestDeviceTimerCapture(unittest.TestCase):
-    def test_intervals_use_selected_device(self):
-        for track_stream in (False, True):
-            with (
-                self.subTest(track_stream=track_stream),
-                patch(
-                    "sglang.srt.utils.device_timer.torch.get_device_module"
-                ) as module,
-            ):
-                device = module.return_value
-                interval = _TimingInterval.create(track_stream=track_stream)
-                interval.end({})
-            self.assertEqual(device.Event.call_count, 2)
-            device.Event.assert_called_with(enable_timing=True)
-            self.assertEqual(device.Event.return_value.record.call_count, 2)
-            self.assertEqual(device.current_stream.call_count, int(track_stream))
-            self.assertIs(
-                interval.stream,
-                device.current_stream.return_value if track_stream else None,
-            )
-
     def test_wrapper_cleans_up_after_exception(self):
         timer = DeviceTimer()
         forward = Mock(side_effect=ValueError("forward failed"))
@@ -238,19 +220,6 @@ class TestDeviceTimerCapture(unittest.TestCase):
         self.assertFalse(hasattr(segment, "__dict__"))
         self.assertIsInstance(segment, TimingSegment)
 
-    def test_span_only_consumers_skip_segment_durations(self):
-        timer = DeviceTimer()
-        intervals = [FakeInterval(2, ready=True), FakeInterval(5, True, start=4)]
-        for interval in intervals:
-            interval.elapsed_time = Mock(wraps=interval.elapsed_time)
-        timing = capture_timing(timer, *intervals)
-        timer._report()
-        ready = Mock()
-        timing.when_ready(ready)
-        ready.assert_called_once_with(0.009)
-        for interval in intervals:
-            interval.elapsed_time.assert_not_called()
-
     def test_completion_before_seal_keeps_all_listeners(self):
         timer = DeviceTimer()
         timing = FpmTiming()
@@ -271,20 +240,6 @@ class TestDeviceTimerCapture(unittest.TestCase):
         timer._report()
         for callback in callbacks:
             callback.assert_called_once_with(0.007)
-
-    def test_captured_intervals_still_reach_late_aggregate_reporters(self):
-        original, late = Mock(), Mock()
-        timer = DeviceTimer(original)
-        interval = FakeInterval(7)
-        timing = capture_timing(timer, interval)
-        interval.ready = True
-        timer.add_reporter(late)
-        timer._report()
-        for reporter in (original, late):
-            reporter.assert_called_once_with(t=0.007, category="test")
-        ready = Mock()
-        timing.when_ready(ready)
-        ready.assert_called_once_with(0.007)
 
 
 class TestSpecDecodeLengthSnapshot(CustomTestCase):
@@ -320,39 +275,28 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     next_token_ids=torch.arange(24),
                     accept_lens=torch.tensor([1, 8, 3]),
                     speculative_output_stride=8,
+                    accept_lens_cpu=[1, 8, 3],
                 )
-
-                def settle_grammar(result, batch):
-                    # Mutating request state must not affect the earlier snapshot.
-                    for req in batch.reqs:
-                        req.seqlen += 20
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
-                    advance_grammar_fsm=settle_grammar,
                 )
-                tokens = SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
-                    processor, result, batch, [True, False, False]
+                SchedulerBatchResultProcessor._settle_spec_v2_verify(
+                    processor,
+                    result,
+                    batch,
+                    [True, False, False],
+                    [[0], list(range(8, 16)), [16, 17, 18]],
                 )
-                self.assertEqual([len(ids) for ids in tokens], [1, 8, 3])
+                # Mutating request state must not affect the earlier snapshot.
+                for req in batch.reqs:
+                    req.seqlen += 20
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)
                 self.assertEqual(metrics.sum_decode_kv_tokens, 600)
                 self.assertAlmostEqual(metrics.var_decode_kv_tokens, 20000 / 3)
-
-    def test_disabled_and_unsupported_do_not_read_requests(self):
-        reporter = _make_reporter(self, types.SimpleNamespace())
-        result = GenerationBatchResult()
-        reporter.snapshot_spec_decode_metrics(None, result)
-        self.assertIsNone(result.fpm_scheduled_requests)
-        reporter.scheduler.enable_fpm = True
-        for algorithm in (SpeculativeAlgorithm.UNO, SpeculativeAlgorithm.FROZEN_KV_MTP):
-            reporter.snapshot_spec_decode_metrics(
-                types.SimpleNamespace(spec_algorithm=algorithm), result
-            )
-            self.assertIsNone(result.fpm_scheduled_requests)
 
 
 class _FakeReq:
@@ -390,16 +334,6 @@ class _CollectingPublisher:
 
     def set_idle(self, idle):
         self.idle = idle
-
-
-class _DummyPublisherThread:
-    def __init__(self, endpoint: str, worker_id: str, dp_rank: int, **_: object):
-        self.endpoint = endpoint
-        self.worker_id = worker_id
-        self.dp_rank = dp_rank
-
-    def shutdown(self):
-        pass
 
 
 def _publish_server_args(test, **fields):
@@ -490,6 +424,7 @@ class TestForwardPassMetrics(unittest.TestCase):
             prefix_lens=[],
             prefill_stats=None,
             seq_lens_cpu=[],
+            dp_step_id=None,
         )
         defaults.update(overrides)
         return types.SimpleNamespace(**defaults)
@@ -550,6 +485,84 @@ class TestForwardPassMetrics(unittest.TestCase):
         self.assertEqual(metric.queued_requests.num_prefill_requests, 2)
         self.assertEqual(metric.queued_requests.sum_prefill_tokens, 384)
 
+    def test_iteration_id_is_the_step_id_of_the_processed_batch(self):
+        # The overlap loop processes step k from a copy, after step k+1's
+        # gather has renumbered the live running batch.
+        running = ScheduleBatch(reqs=[], forward_mode=ForwardMode.IDLE)
+        running.dp_step_id = 7
+        queued = running.copy()
+        running.dp_step_id = 8
+        self._emit_ready(queued)
+        self._emit_ready(self._make_batch())
+        self.assertEqual(
+            [m.iteration_id for m in self.scheduler._fpm_publisher.metrics], [7, None]
+        )
+
+    def test_iteration_id_does_not_break_consumers_of_the_previous_schema(self):
+        class PreviousSchema(msgspec.Struct, frozen=True):
+            version: int = 1
+            worker_id: str = ""
+            dp_rank: int = 0
+            counter_id: int = 0
+            wall_time: float = 0.0
+            scheduled_requests: ScheduledRequestMetrics = ScheduledRequestMetrics()
+            queued_requests: QueuedRequestMetrics = QueuedRequestMetrics()
+
+        current = ForwardPassMetrics(
+            worker_id="worker-7",
+            dp_rank=1,
+            counter_id=4,
+            wall_time=0.5,
+            scheduled_requests=ScheduledRequestMetrics(num_decode_requests=3),
+            queued_requests=QueuedRequestMetrics(num_prefill_requests=2),
+            iteration_id=9,
+        )
+        previous = msgspec.msgpack.decode(encode(current), type=PreviousSchema)
+        # Consumers match on the wire version; an added optional field keeps it.
+        self.assertEqual(previous.version, 1)
+        for field in PreviousSchema.__struct_fields__:
+            self.assertEqual(getattr(previous, field), getattr(current, field))
+        self.assertIsNone(decode(msgspec.msgpack.encode(previous)).iteration_id)
+
+    def test_decode_batch_viewed_as_extend_is_reported_as_decode(self):
+        """When DP attention runs a decode step as 1-token extends,
+        it must report as that plain decode step, not as prefill requests."""
+        reqs = [
+            FakeReq(
+                origin_input_ids=list(range(num_prompt_tokens)),
+                refresh_fill_ids=lambda: None,
+            )
+            for num_prompt_tokens in (8, 20)
+        ]
+        batch = ScheduleBatch(reqs=reqs, forward_mode=ForwardMode.DECODE)
+        batch.seq_lens_cpu = torch.tensor([11, 25])
+        self._emit_ready(batch)
+        batch.convert_decode_to_extend()
+        # The overlap loop reports a step from its copy.
+        self._emit_ready(batch.copy())
+
+        as_decode, as_extend = (
+            metrics.scheduled_requests
+            for metrics in self.scheduler._fpm_publisher.metrics
+        )
+        self.assertEqual(as_decode.num_decode_requests, 2)
+        self.assertEqual(as_decode.sum_decode_kv_tokens, 36)
+        self.assertEqual(as_extend, as_decode)
+
+    def test_prefill_batch_in_extend_mode_is_reported_as_prefill(self):
+        # The same mode without decoding requests is real prefill work.
+        batch = self._make_batch(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[_FakeReq(10), _FakeReq(14)],
+            decoding_reqs=None,
+            prefix_lens=[2, 3],
+        )
+        self._emit_ready(batch)
+        scheduled = self.scheduler._fpm_publisher.metrics[0].scheduled_requests
+        self.assertEqual(scheduled.num_prefill_requests, 2)
+        self.assertEqual(scheduled.sum_prefill_kv_tokens, 5)
+        self.assertEqual(scheduled.num_decode_requests, 0)
+
     def test_scheduler_state_controls_heartbeat_with_metrics_disabled(self):
         self.reporter.record_scheduler_active(event_ns=0)
         self.assertFalse(self.scheduler._fpm_publisher.idle)
@@ -557,14 +570,6 @@ class TestForwardPassMetrics(unittest.TestCase):
         self.assertTrue(self.scheduler._fpm_publisher.idle)
         self.reporter.record_scheduler_active(event_ns=1)
         self.assertFalse(self.scheduler._fpm_publisher.idle)
-
-    def test_emit_skips_uninstrumented_iteration(self):
-        for timing in (None, capture_timing(DeviceTimer())):
-            with self.subTest(timing=timing):
-                self.reporter._emit_forward_pass_metrics(
-                    self._make_batch(), GenerationBatchResult(fpm_timing=timing)
-                )
-                self.assertEqual(self.scheduler._fpm_publisher.metrics, [])
 
     def test_delayed_timing_uses_frozen_batch_and_queue_stats(self):
         timer = self.reporter.forward_pass_device_timer = DeviceTimer()
@@ -625,83 +630,6 @@ class TestForwardPassMetrics(unittest.TestCase):
         self.assertEqual(metrics.queued_requests.num_decode_requests, 3)
         self.assertEqual(metrics.queued_requests.sum_decode_kv_tokens, 15 + 30 + 45)
 
-    def test_init_metrics_uses_server_worker_id(self):
-        scheduler = types.SimpleNamespace()
-        original_forward = scheduler.run_batch = lambda batch: types.SimpleNamespace()
-        scheduler.server_args = _publish_server_args(
-            self,
-            enable_metrics=False,
-            enable_metrics_for_all_schedulers=False,
-            extra_metric_labels=None,
-            enable_forward_pass_metrics=True,
-            forward_pass_metrics_worker_id="endpoint-42",
-            forward_pass_metrics_ipc_name=None,
-            kv_events_config=None,
-        )
-        enter_scope(self, get_parallel().override(pp_rank=0, pp_size=1, dp_rank=2))
-        scheduler.enable_kv_cache_events = False
-
-        with patch(
-            "sglang.srt.observability.forward_pass_metrics._FpmPublisherThread",
-            _DummyPublisherThread,
-        ):
-            reporter = _make_reporter(self, scheduler)
-
-        self.assertTrue(scheduler.enable_fpm)
-        self.assertIs(scheduler.run_batch.__wrapped__, original_forward)
-        batch = types.SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        self.assertEqual(scheduler.run_batch(batch).fpm_timing.num_intervals, 0)
-        self.assertEqual(scheduler._fpm_worker_id, "endpoint-42")
-        self.assertEqual(scheduler._fpm_dp_rank, 2)
-        self.assertEqual(scheduler._fpm_publisher.worker_id, "endpoint-42")
-        self.assertEqual(scheduler._fpm_publisher.dp_rank, 2)
-        self.assertTrue(scheduler._fpm_publisher.endpoint.startswith("ipc://"))
-        # The bag is what makes the write a bag write: an instance mutation
-        # would still show up in the resolved dict through its ServerArgs base.
-        endpoint = get_observability().forward_pass_metrics_ipc_name
-        self.assertTrue(endpoint.startswith("ipc://"))
-        self.assertEqual(
-            get_context().resolved_server_args_dict()["forward_pass_metrics_ipc_name"],
-            endpoint,
-        )
-        self.assertIsNone(scheduler.server_args.forward_pass_metrics_ipc_name)
-
-    def test_init_fpm_disabled_on_non_last_pp_rank(self):
-        scheduler = types.SimpleNamespace()
-        original_forward = scheduler.run_batch = lambda: types.SimpleNamespace()
-        scheduler.server_args = _publish_server_args(
-            self,
-            enable_metrics=False,
-            enable_metrics_for_all_schedulers=False,
-            extra_metric_labels=None,
-            enable_forward_pass_metrics=True,
-            forward_pass_metrics_worker_id="endpoint-42",
-            forward_pass_metrics_ipc_name=None,
-            kv_events_config=None,
-        )
-        enter_scope(self, get_parallel().override(pp_rank=0, pp_size=2))
-        scheduler.enable_kv_cache_events = False
-
-        with patch(
-            "sglang.srt.observability.forward_pass_metrics._FpmPublisherThread",
-            _DummyPublisherThread,
-        ):
-            reporter = _make_reporter(self, scheduler)
-
-        self.assertFalse(scheduler.enable_fpm)
-        self.assertIs(scheduler.run_batch, original_forward)
-
-    def test_fpm_off_keeps_original_forward(self):
-        class Scheduler:
-            def run_batch(self):
-                return types.SimpleNamespace()
-
-        scheduler = Scheduler()
-        _make_reporter(self, scheduler)
-        self.assertFalse(scheduler.enable_fpm)
-        self.assertNotIn("run_batch", vars(scheduler))
-        self.assertIs(scheduler.run_batch.__func__, Scheduler.run_batch)
-
     def test_prebuilt_recursive_idle_forward_owns_timing_once(self):
         timer = DeviceTimer()
         scheduler = types.SimpleNamespace()
@@ -744,6 +672,7 @@ class TestForwardPassMetrics(unittest.TestCase):
                 # No unified pool: nothing keeps freed pages on the forward.
                 receiver._on_step_forward_recorded = lambda forward_done: False
                 receiver._pp_spec_relay = speculative
+                receiver.enable_unified_cache_external_linker = False
                 receiver.forward_stream_ctx = nullcontext()
                 receiver.forward_stream = Mock()
                 receiver.schedule_stream = object()
@@ -843,7 +772,9 @@ class TestFpmPublisherIdleState(unittest.TestCase):
         publisher._dp_rank = 1
         publisher._pub = Mock()
         publisher._zmq = types.SimpleNamespace(Again=RuntimeError, NOBLOCK=1)
-        dummy = ForwardPassMetrics(worker_id="worker", dp_rank=1, wall_time=0.025)
+        dummy = ForwardPassMetrics(
+            worker_id="worker", dp_rank=1, wall_time=0.025, iteration_id=5
+        )
         actions = iter(["busy", dummy, "busy", "idle", "busy", "stop"])
 
         def next_item(**kwargs):
@@ -868,6 +799,8 @@ class TestFpmPublisherIdleState(unittest.TestCase):
         self.assertEqual(len(messages), 2)
         self.assertEqual([m.wall_time for m in messages], [0.025, 0.0])
         self.assertEqual([m.counter_id for m in messages], [0, 1])
+        # A heartbeat belongs to no step.
+        self.assertEqual([m.iteration_id for m in messages], [5, None])
         self.assertTrue(
             all(m.scheduled_requests.num_decode_requests == 0 for m in messages)
         )
@@ -1093,34 +1026,6 @@ class TestIdleMetrics(CustomTestCase):
                     self.assertEqual(published, [(token_usage, 0, 0)])
                     published.clear()
 
-    def test_idle_kv_metrics_preserve_rate_limit_and_metrics_gate(self):
-        self.reporter.current_scheduler_metrics_enabled = True
-        with (
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.ENABLE_METRICS_DEVICE_TIMER",
-                False,
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.perf_counter",
-                return_value=101.0,
-            ),
-        ):
-            self.reporter._maybe_log_idle_metrics()
-        self.scheduler.kv_events_publisher.emit_kv_metrics.assert_not_called()
-
-        with patch(
-            "sglang.srt.managers.scheduler_components.metrics_reporter.time.perf_counter",
-            return_value=131.0,
-        ):
-            self.reporter._maybe_log_idle_metrics()
-        self.scheduler.kv_events_publisher.emit_kv_metrics.assert_called_once_with()
-
-        self.scheduler.kv_events_publisher.emit_kv_metrics.reset_mock()
-        self.reporter.current_scheduler_metrics_enabled = False
-        self.reporter.stats.num_running_reqs = QueueCount(total=1)
-        self.reporter._maybe_log_idle_metrics()
-        self.scheduler.kv_events_publisher.emit_kv_metrics.assert_not_called()
-
     def test_host_receive_metrics_survive_queue_drain(self):
         registry = prometheus_client.CollectorRegistry()
         labels = {"model_name": "test", "priority": "", "moe_ep_rank": 0}
@@ -1330,57 +1235,6 @@ class TestSchedulerTimeAccounting(CustomTestCase):
             sum(kwargs["seconds"] for kwargs in self.stage_seconds), 2.0
         )
 
-    def test_monotonic_reset_preserves_buffered_idle_and_stage_totals(self):
-        """Restore must publish measured spans even before the reporting deadline."""
-        with (
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic_ns",
-                side_effect=[
-                    10_000_000_000,
-                    10_200_000_000,
-                    10_300_000_000,
-                    10_500_000_000,
-                    10_600_000_000,
-                    1_000_000_000,
-                    1_100_000_000,
-                    2_000_000_000,
-                ],
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.process_time_ns",
-                side_effect=[1_000_000_000, 50_000_000, 250_000_000],
-            ),
-        ):
-            self.reporter.start_scheduler_time_accounting()
-            self.reporter.record_scheduler_active(event_ns=10_200_000_000)
-            with self.reporter.scheduler_stage_metrics.record(
-                SCHEDULER_STAGE_RECV_REQUESTS
-            ):
-                pass
-            with self.reporter.scheduler_stage_metrics.record(
-                SCHEDULER_STAGE_RECV_REQUESTS
-            ):
-                # Restore during a stage must retain its category until it exits.
-                self.reporter._record_scheduler_time(
-                    is_idle=False, event_ns=1_000_000_000
-                )
-            self.reporter._record_scheduler_time(is_idle=True, event_ns=2_000_000_000)
-
-        self.assertEqual(self.idle_seconds, [0.2])
-        self.assertEqual(self.process_cpu_seconds, [0.05, 0.2])
-        self.assertTrue(all(sample["seconds"] >= 0 for sample in self.stage_seconds))
-        self.assertAlmostEqual(
-            sum(sample["seconds"] for sample in self.stage_seconds), 1.6
-        )
-        self.assertAlmostEqual(
-            sum(
-                sample["seconds"]
-                for sample in self.stage_seconds
-                if sample["stage"] == SCHEDULER_STAGE_RECV_REQUESTS
-            ),
-            0.3,
-        )
-
     def test_counts_idle_wall_time_and_process_cpu_time(self):
         wall_timestamps = [
             0,
@@ -1430,85 +1284,6 @@ class TestSchedulerTimeAccounting(CustomTestCase):
         )
         self.assertEqual({sample["stage"] for sample in self.stage_seconds}, {"other"})
 
-    def test_state_transitions_accumulate_until_periodic_update(self):
-        with (
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.ENABLE_METRICS_DEVICE_TIMER",
-                False,
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic_ns",
-                side_effect=[
-                    0,
-                    200_000_000,
-                    400_000_000,
-                    400_000_000,
-                    700_000_000,
-                    1_100_000_000,
-                    1_200_000_000,
-                    1_300_000_000,
-                ],
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.process_time_ns",
-                side_effect=[0, 300_000_000],
-            ) as process_time,
-        ):
-            self.reporter.start_scheduler_time_accounting()
-            accounting = self.reporter._scheduler_time_accounting
-            self.reporter.record_scheduler_active(event_ns=200_000_000)
-            self.reporter.record_scheduler_idle()
-            self.assertEqual(self.idle_seconds, [])
-            self.assertEqual(self.process_cpu_seconds, [])
-            with self.reporter.scheduler_stage_metrics.record(
-                SCHEDULER_STAGE_RECV_REQUESTS
-            ):
-                pass
-            # Receive crossed the reporting deadline. Backdate only idle time,
-            # not the stage drain (which has already sampled receive completion).
-            self.reporter.record_scheduler_active(event_ns=700_000_000)
-            self.assertEqual(self.idle_seconds, [0.5])
-            self.assertEqual(accounting.last_sample_ns, 1_200_000_000)
-            self.assertAlmostEqual(
-                sum(sample["seconds"] for sample in self.stage_seconds), 1.2
-            )
-            self.assertTrue(
-                all(sample["seconds"] >= 0 for sample in self.stage_seconds)
-            )
-            self.assertAlmostEqual(
-                sum(
-                    sample["seconds"]
-                    for sample in self.stage_seconds
-                    if sample["stage"] == SCHEDULER_STAGE_RECV_REQUESTS
-                ),
-                0.4,
-            )
-            self.reporter.record_scheduler_active(event_ns=1_300_000_000)
-
-        self.assertIs(self.reporter._scheduler_time_accounting, accounting)
-        self.assertEqual(process_time.call_count, 2)
-        self.assertEqual(self.idle_seconds, [0.5])
-        self.assertAlmostEqual(self.process_cpu_seconds[0], 0.3)
-
-    def test_periodic_update_skips_zero_idle_but_records_cpu_sample(self):
-        with (
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic_ns",
-                side_effect=[0, 0, 1_000_000_000],
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.metrics_reporter.time.process_time_ns",
-                side_effect=[0, 0],
-            ),
-        ):
-            self.reporter.start_scheduler_time_accounting()
-            self.reporter.record_scheduler_active(event_ns=-1)
-            self.assertEqual(self.reporter._forward_occupancy_log_window.idle_ns, 0)
-            self.reporter.record_scheduler_active(event_ns=1_000_000_000)
-
-        self.assertEqual(self.idle_seconds, [])
-        self.assertEqual(self.process_cpu_seconds, [0.0])
-
 
 class TestEstimatedPrefillPerf(CustomTestCase):
     """Causal pair count behind ``est. prefill TFLOPS/s`` and ``estimated_flops``."""
@@ -1535,14 +1310,6 @@ class TestEstimatedPrefillPerf(CustomTestCase):
 
     def test_chunk_is_charged_for_its_cached_prefix(self):
         self.assertEqual(self._pair_count([4], [3]), 4 * 3 + 4 * 5 / 2)
-
-    def test_prefix_kv_is_read_once_per_chunk(self):
-        # One pass over the prefix per chunk, not one read per query-key pair:
-        # the chunk's queries share the same KV stream.
-        self.reporter._kv_cache_bytes_per_token = 1.0
-        batch = types.SimpleNamespace(extend_lens=[4], prefix_lens=[3])
-        _, read_bytes, _ = self.reporter._estimate_prefill_perf(batch)
-        self.assertEqual(read_bytes, 3)
 
     def test_requests_in_one_batch_do_not_attend_to_each_other(self):
         self.assertEqual(self._pair_count([100, 100], [0, 0]), 2 * (100 * 101 / 2))

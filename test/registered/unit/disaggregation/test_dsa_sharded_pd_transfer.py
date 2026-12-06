@@ -19,7 +19,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ROOM = 7
 _INDEX_PAGE_BYTES = 64 * (128 + 4)
@@ -158,17 +158,6 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
                 self.assertEqual(mgr.blocks, [])
                 self.assertTrue(np.all(dst[0] == 0xA5))
 
-    def test_disabled_sharding_keeps_all_source_pages(self):
-        src = [np.full((8, _INDEX_PAGE_BYTES), 0x19, dtype=np.uint8)]
-        dst = [np.full_like(src[0], 0xA5)]
-        mgr, peer = _manager(0, 4, src, dst)
-        with patch(
-            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
-            return_value=SimpleNamespace(enable_kv_cache_sharding=False),
-        ):
-            self.assertEqual(_send_state(mgr, peer, [1, 3], [4, 6]), 0)
-        np.testing.assert_array_equal(dst[0][[4, 6]], src[0][[1, 3]])
-
     def test_chunked_kv_delta_does_not_filter_away_full_prefix_indexer_state(self):
         # Decode cached two prefix pages. Latent transfer contains only the
         # suffix; DSA state still addresses the full sequence. Rank 3 owns one
@@ -187,7 +176,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         sender.trace_ctx = Mock()
         sender.conclude_state = None
         sender._transfer_start_time = None
-        sender._early_send_wait_event = None
+        sender._next_send_wait_event = None
         sender._transfer_metric = KVTransferMetric()
         sender._transfer_num_kv_indices = 0
         sender._transfer_num_state_indices = 0

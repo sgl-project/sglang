@@ -162,7 +162,7 @@ def _sync_srt_tp_group() -> None:
         and srt_parallel_state._MOE_TP is _TP
         and srt_parallel_state._MOE_EP is None
     ):
-        _SRT_MOE_EP = _init_srt_moe_ep_group()
+        _SRT_MOE_EP = _WORLD if _TP is _WORLD else _init_srt_moe_ep_group()
         srt_parallel_state._MOE_EP = _SRT_MOE_EP
     if srt_parallel_state._ATTN_TP is _TP:
         get_parallel().override_permanently(
@@ -203,7 +203,8 @@ def _clear_srt_tp_group() -> None:
     if srt_parallel_state._MOE_TP is _TP:
         srt_parallel_state._MOE_TP = None
     if _SRT_MOE_EP is not None:
-        _SRT_MOE_EP.destroy()
+        if _SRT_MOE_EP is not _WORLD:
+            _SRT_MOE_EP.destroy()
         if srt_parallel_state._MOE_EP is _SRT_MOE_EP:
             srt_parallel_state._MOE_EP = None
         _SRT_MOE_EP = None
@@ -275,7 +276,7 @@ def get_tp_group() -> GroupCoordinator:
 def init_distributed_environment(
     world_size: int = 1,
     rank: int = 0,
-    distributed_init_method: str = "env://",
+    distributed_init_method: str | None = "env://",
     local_rank: int = 0,
     backend: str | None = None,
     device_id: torch.device | None = None,
@@ -301,16 +302,21 @@ def init_distributed_environment(
         timeout,
     )
     if not torch.distributed.is_initialized():
-        assert distributed_init_method is not None, (
-            "distributed_init_method must be provided when initializing "
-            "distributed environment"
-        )
+        extra_args = {}
+        if distributed_init_method is None:
+            if world_size != 1 or rank != 0:
+                raise ValueError(
+                    "A multi-rank process group requires a rendezvous method"
+                )
+            # a standalone worker needs a process group, but has no peers to discover
+            extra_args["store"] = torch.distributed.HashStore()
 
-        extra_args = (
-            dict(device_id=device_id)
-            if current_platform.supports_distributed_device_id()
-            else {}
-        )
+        # Binding a CUDA device here eagerly creates the NCCL communicator. Let
+        # standalone workers initialize it on their first explicit CUDA collective.
+        if current_platform.supports_distributed_device_id() and (
+            distributed_init_method is not None or backend != "nccl"
+        ):
+            extra_args["device_id"] = device_id
 
         if timeout is not None:
             extra_args["timeout"] = datetime.timedelta(seconds=timeout)
@@ -382,6 +388,19 @@ def get_encoder_data_parallel_group() -> GroupCoordinator | None:
     if not model_parallel_is_initialized():
         return get_world_group()
     return None
+
+
+def _init_single_rank_model_parallel() -> None:
+    """Every parallel axis spans the same worker and borrows the world's groups."""
+    global _DP, _CFG, _PP, _SP, _TP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
+    from .parallel_groups import PROCESS_GROUP
+
+    world = get_world_group()
+    assert _DP is None, "data parallel group is already initialized"
+    _DP = _CFG = _PP = _TP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
+    _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = world.device_group
+    _SP = SequenceParallelGroupCoordinator.over_group(world, world.device_group)
+    _sync_srt_tp_group()
 
 
 # xDiT
@@ -463,6 +482,14 @@ def initialize_model_parallel(
             f"({classifier_free_guidance_degree}) x"
             f"data_parallel_degree ({data_parallel_size})"
         )
+
+    if (
+        world_size == dit_parallel_size == 1
+        and ulysses_degree == ring_degree == 1
+        and vae_parallel_size == 0
+    ):
+        _init_single_rank_model_parallel()
+        return
 
     rank_generator: RankGenerator = RankGenerator(
         tensor_parallel_degree,
@@ -667,8 +694,9 @@ def maybe_init_distributed_environment_and_model_parallel(
     ulysses_degree: int = 1,
     ring_degree: int = 1,
     dp_size: int = 1,
-    distributed_init_method: str = "env://",
+    distributed_init_method: str | None = "env://",
     dist_timeout: int | None = None,
+    pp_size: int = 1,
 ):
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -710,6 +738,7 @@ def maybe_init_distributed_environment_and_model_parallel(
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
         sequence_parallel_degree=sp_size,
+        pipeline_parallel_degree=pp_size,
     )
 
 
@@ -856,6 +885,11 @@ def get_ring_ctx() -> tuple[int, int]:
     return get_ring_parallel_world_size(), get_ring_parallel_rank()
 
 
+def get_pp_group() -> GroupCoordinator:
+    assert _PP is not None, "pipeline model parallel group is not initialized"
+    return _PP
+
+
 # CFG
 def get_cfg_group() -> GroupCoordinator:
     assert _CFG is not None, (
@@ -934,6 +968,17 @@ def destroy_model_parallel() -> None:
     close_all()
     IPC_A2A.reset()
     IPC_A2A_MULTI.reset()
+    import sys
+
+    prepared_sage = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.sage_ulysses"
+    )
+    if prepared_sage is not None:
+        prepared_sage.shutdown_prepared_sage_ulysses()
+
+    if _WORLD is not None and _TP is _WORLD:
+        # The standalone topology owns no model-parallel process groups.
+        _SP = _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = None
 
     destroyed_groups = []
     for group in (
