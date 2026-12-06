@@ -7131,9 +7131,10 @@ class Scheduler(
         return self.internal_state.set_internal_state(recv_req)
 
     def handle_rpc_request(self, recv_req: RpcReqInput):
-        logger.info(
-            f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
-        )
+        # Parameters can carry connector URLs (save_remote_model's
+        # `url`/`draft_url`); logging them -- even redacted -- must not be
+        # able to raise here, ahead of the RPC's own try block.
+        logger.info(f"handle_rpc_request: {recv_req.method}")
 
         error = None
         try:

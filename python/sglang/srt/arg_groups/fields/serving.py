@@ -29,6 +29,8 @@ class Serving(msgspec.Struct):
         "requests. Disabled by default; unsupported with prefill-decode "
         "disaggregation. Storage has no TTL or size limit.",
     ] = False
+    # Can be a connector URL with embedded credentials: display it through
+    # redact_url_credentials (see model_path in fields/model.py).
     tokenizer_path: A[Optional[str], "The path of the tokenizer."] = None
     tokenizer_mode: A[
         str,

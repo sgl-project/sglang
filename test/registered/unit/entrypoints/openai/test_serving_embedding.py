@@ -70,6 +70,7 @@ class _MockTokenizerManager:
         self.server_args = Mock()
         self.server_args.enable_cache_report = False
         self.model_path = "test-model"
+        self.served_model_name = "public-embedding-model"
 
         # Mock tokenizer
         self.tokenizer = Mock()
@@ -354,6 +355,7 @@ class ServingEmbeddingTestCase(unittest.TestCase):
             struct.unpack("<2f", base64.b64decode(encoded_embedding)), (0.25, -1.5)
         )
         self.assertEqual(response.usage.prompt_tokens, 2)
+        self.assertEqual(response.model, self.tokenizer_manager.served_model_name)
 
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(

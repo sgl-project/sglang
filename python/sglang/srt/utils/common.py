@@ -52,6 +52,7 @@ from typing import (
 )
 from unittest import SkipTest
 from unittest.case import _ShouldStop
+from urllib.parse import urlparse
 
 import numpy as np
 import orjson
@@ -372,6 +373,34 @@ def parse_connector_type(url: str) -> str:
         return ""
 
     return m.group(1)
+
+
+def redact_url_credentials(url: str) -> str:
+    """``url`` with any ``user:password@`` userinfo removed.
+
+    Connector URLs can carry credentials (``redis://user:pass@host:6379/model``).
+    Every display of such a URL -- API responses, logs, dumps -- shows this
+    redacted form, and only the connector itself receives the raw URL. Values
+    without userinfo -- local paths, Hub repo ids, bare connector URLs -- are
+    returned unchanged, as are non-string values.
+
+    Redaction must never take down a display surface: a malformed URL (e.g. a
+    mistyped IPv6 literal, which ``urlparse`` rejects) falls back to a plain
+    textual pass over the authority, so the userinfo is still stripped.
+    """
+    if not isinstance(url, str):
+        return url
+    try:
+        parsed = urlparse(url)
+        if parsed.username is None and parsed.password is None:
+            return url
+        # Everything before the last "@" is userinfo (encoded "@" stays
+        # encoded), which matches how urlparse itself splits the netloc.
+        return parsed._replace(netloc=parsed.netloc.rpartition("@")[-1]).geturl()
+    except ValueError:
+        # The authority ends at the first "/", "?" or "#"; strip everything
+        # from the scheme separator up to the last "@" inside it.
+        return re.sub(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/?#]*@", r"\1", url)
 
 
 def run_with_deadline(fn: Callable[[], Any], *, timeout_s: float, what: str) -> Any:

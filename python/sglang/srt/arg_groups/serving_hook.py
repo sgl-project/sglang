@@ -9,6 +9,7 @@ import os
 import random
 import socket
 from typing import Any
+from urllib.parse import urlparse
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
@@ -17,11 +18,13 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.sampling.watermarking.config import load_watermark_config
+from sglang.srt.utils.common import is_remote_url, redact_url_credentials
 from sglang.srt.utils.device import (
     get_device,
     is_gfx95_supported,
     is_mnnvl_fabric_device,
 )
+from sglang.srt.utils.runai_utils import is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
 
@@ -541,6 +544,43 @@ def handle_other_validations(server_args: Any):
             test_params.normalize(None)
 
 
+def _default_served_model_name(model_path: str) -> str:
+    """The name clients address the server by when `--served-model-name` is
+    not set. A connector URL contributes a colon-free, credential-free name
+    derived from it: the colon is reserved for LoRA's 'model:adapter'
+    syntax, so the full URL -- and even a URL whose own model-name segment
+    carries a colon -- is rejected by `check_server_args`. Colons are
+    percent-encoded (with '%' escaped first) so distinct segments stay
+    distinct: the default served name namespaces shared storage keys
+    (e.g. Mooncake), and "model:v2" collapsing onto a checkpoint literally
+    named "model-v2" would serve one checkpoint's KV pages to the other.
+    The model name comes first, then the host for an empty namespace, then
+    the scheme. RunAI object URIs keep the full URI (they are exempt from
+    that check); every other value is unchanged.
+    """
+    if is_remote_url(model_path) and not is_runai_obj_uri(model_path):
+        try:
+            parsed = urlparse(model_path)
+            candidates = (
+                parsed.path.lstrip("/"),
+                # Without userinfo: the host must not echo credentials.
+                parsed.netloc.rpartition("@")[-1],
+                parsed.scheme,
+            )
+        except ValueError:
+            # A malformed URL (e.g. a mistyped IPv6 literal) falls through
+            # to the redacted form; startup validation then rejects it with
+            # a clear error instead of a crash.
+            candidates = ()
+        for candidate in candidates:
+            # Injective and colon-free: '%' escapes first, so a literal
+            # "%3A" in a name cannot collide with the encoding of ':'.
+            name = candidate.replace("%", "%25").replace(":", "%3A")
+            if name:
+                return name
+    return redact_url_credentials(model_path)
+
+
 def handle_missing_default_values(server_args: Any):
     from sglang.srt.arg_groups.model_path_hook import handle_modelscope_paths
 
@@ -555,7 +595,9 @@ def handle_missing_default_values(server_args: Any):
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
-            served_model_name=cfg.model_path,
+            # The served name is echoed back to every client; a connector URL
+            # default must not carry its credentials there.
+            served_model_name=_default_served_model_name(cfg.model_path),
         )
     if cfg.device is None:
         declare_resolution(

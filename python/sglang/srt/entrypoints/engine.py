@@ -157,6 +157,7 @@ from sglang.srt.utils import (
     maybe_reindex_device_id,
     normalize_serialized_named_tensor_payloads,
     numa_utils,
+    redact_url_credentials,
     set_ulimit,
 )
 from sglang.srt.utils.foundry_adapter import activate_foundry
@@ -772,7 +773,8 @@ class Engine(EngineScoreMixin, EngineBase):
         daemon_procs = []
         logger.info(
             f"Launching {num_daemons} weight cache daemon(s) on node "
-            f"{get_parallel().node_rank} for model={get_model().model_path}, "
+            f"{get_parallel().node_rank} for "
+            f"model={redact_url_credentials(get_model().model_path)}, "
             f"pp_ranks={pp_rank_range.start}..{pp_rank_range.stop - 1}, "
             f"tp_ranks={tp_rank_range.start}..{tp_rank_range.stop - 1}, "
             f"dist_init_method={dist_init_method}"
@@ -1634,7 +1636,9 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         tm = self.tokenizer_manager
         return {
-            "model_path": tm.model_path,
+            # The connector URL keeps its credentials only for the connector;
+            # display surfaces show it without the userinfo.
+            "model_path": redact_url_credentials(tm.model_path),
             "served_model_name": tm.served_model_name,
             "is_generation": tm.is_generation,
             "weight_version": tm.config_value("weight_version"),

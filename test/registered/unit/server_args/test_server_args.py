@@ -1349,6 +1349,193 @@ class TestPrepareServerArgs(CustomTestCase):
             os.unlink(config_file)
 
 
+class TestModelPathCredentialRedaction(CustomTestCase):
+    """A connector URL (``redis://user:pass@host/model``) carries its
+    credentials in the model-source paths. Every display of the
+    configuration -- the resolved mapping, ``launch_command`` -- shows the
+    URL without the userinfo, and so does the served name, which is echoed
+    back to clients; only the connector receives the raw URL."""
+
+    def test_resolved_mapping_strips_url_userinfo(self):
+        redacted = server_args_module.redact_server_args_secrets(
+            {
+                "model_path": "redis://alice:secret@localhost:6379/model",
+                "tokenizer_path": "redis://alice:secret@localhost:6379/model",
+                "speculative_draft_model_path": "redis://alice:secret@localhost:6379/draft",
+                "api_key": "k",
+                "port": 30000,
+            }
+        )
+        self.assertEqual(redacted["model_path"], "redis://localhost:6379/model")
+        self.assertEqual(redacted["tokenizer_path"], "redis://localhost:6379/model")
+        self.assertEqual(
+            redacted["speculative_draft_model_path"], "redis://localhost:6379/draft"
+        )
+        self.assertEqual(redacted["api_key"], "<redacted>")
+        self.assertEqual(redacted["port"], 30000)
+
+    def test_cli_redaction_strips_url_userinfo_in_both_forms(self):
+        argv = [
+            "--model-path",
+            "redis://alice:secret@localhost:6379/model",
+            "--tokenizer-path=redis://bob:secret@localhost:6379/tok",
+            "--api-key",
+            "k",
+            "--port",
+            "30000",
+        ]
+        self.assertEqual(
+            server_args_module.redact_secret_cli_args(argv),
+            [
+                "--model-path",
+                "redis://localhost:6379/model",
+                "--tokenizer-path=redis://localhost:6379/tok",
+                "--api-key",
+                "<redacted>",
+                "--port",
+                "30000",
+            ],
+        )
+
+    def test_cli_redaction_strips_the_positional_model_path(self):
+        """``sglang serve <redis-url>`` normalizes the flag for parsing, but
+        the crash dump reads the original ``sys.argv``."""
+        argv = [
+            "serve",
+            "redis://alice:secret@localhost:6379/model",
+            "--served-model-name",
+            "public",
+        ]
+        self.assertEqual(
+            server_args_module.redact_secret_cli_args(argv),
+            [
+                "serve",
+                "redis://localhost:6379/model",
+                "--served-model-name",
+                "public",
+            ],
+        )
+
+    def test_cli_redaction_preserves_separator_and_redacts_positional_tail(self):
+        for tail in (
+            [],
+            ["--looks-like-an-option", "plain-model"],
+            [
+                "--api-key",
+                "positional-value",
+                "redis://alice:secret@localhost:6379/model",
+            ],
+        ):
+            with self.subTest(tail=tail):
+                argv = ["--port", "30000", "--", *tail]
+                expected_tail = [
+                    "redis://localhost:6379/model"
+                    if arg.startswith("redis://")
+                    else arg
+                    for arg in tail
+                ]
+                self.assertEqual(
+                    server_args_module.redact_secret_cli_args(argv),
+                    ["--port", "30000", "--", *expected_tail],
+                )
+
+    def test_launch_command_strips_url_userinfo(self):
+        args = prepare_server_args(
+            [
+                "--model-path",
+                "dummy",
+                "--tokenizer-path",
+                "redis://alice:secret@localhost:6379/tok",
+            ]
+        )
+        self.assertIn("redis://localhost:6379/tok", args.launch_command)
+        self.assertNotIn("alice:secret", args.launch_command)
+
+    def test_repr_strips_url_userinfo(self):
+        """Logging the config object itself must not leak either."""
+        args = ServerArgs(model_path="redis://alice:secret@localhost:6379/model")
+        text = repr(args)
+        self.assertNotIn("alice:secret", text)
+        self.assertIn("redis://localhost:6379/model", text)
+
+    def test_served_model_name_default_drops_credentials(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        args = ServerArgs(model_path="dummy", device="cuda")
+        args.model_path = "redis://alice:secret@localhost:6379/model"
+        serving_hook.handle_missing_default_values(args)
+
+        view = resolving_view(args)
+        # The default is the URL's model-name segment: no credentials, and
+        # no colon -- the colon is reserved for LoRA's 'model:adapter'
+        # syntax and rejected by check_server_args.
+        self.assertEqual(view.served_model_name, "model")
+        self.assertNotIn(":", view.served_model_name)
+        # The tokenizer default keeps the raw URL: pulling the tokenizer from
+        # the remote store needs the credentials.
+        self.assertEqual(
+            view.tokenizer_path, "redis://alice:secret@localhost:6379/model"
+        )
+
+    def test_served_model_name_default_passes_the_colon_check(self):
+        """The Redis default must survive check_server_args, which rejects a
+        colon in the served name (LoRA 'model:adapter' syntax)."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        args = ServerArgs(model_path="dummy", device="cpu", chunked_prefill_size=-1)
+        args.model_path = "redis://alice:secret@localhost:6379/model"
+        serving_hook.handle_missing_default_values(args)
+        self.assertEqual(resolving_view(args).served_model_name, "model")
+        args.check_server_args()
+
+    def test_served_model_name_default_is_colon_free(self):
+        """The URL's own segments can carry colons (a version tag, an empty
+        namespace); the derived name must still pass the colon check, and
+        must not echo credentials through the host fallback."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        for model_path, expected in (
+            ("redis://alice:secret@localhost:6379/model:v2", "model%3Av2"),
+            ("redis://alice:secret@localhost:6379/", "localhost%3A6379"),
+            ("redis://alice:secret@localhost:6379", "localhost%3A6379"),
+            ("redis:///", "redis"),
+        ):
+            with self.subTest(model_path=model_path):
+                args = ServerArgs(
+                    model_path="dummy", device="cpu", chunked_prefill_size=-1
+                )
+                args.model_path = model_path
+                serving_hook.handle_missing_default_values(args)
+                name = resolving_view(args).served_model_name
+                self.assertEqual(name, expected)
+                self.assertNotIn(":", name)
+                self.assertNotIn("secret", name)
+                args.check_server_args()
+
+    def test_served_model_name_default_keeps_namespaces_distinct(self):
+        """The default served name namespaces shared storage keys (e.g.
+        Mooncake): "model:v2" and a checkpoint literally named "model-v2"
+        must derive different names, or a shared store can serve one
+        checkpoint's KV pages to the other. The percent-encoding is
+        injective, so a literal "%3A" escapes its own '%' and cannot
+        collide with the encoding of ':'."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        for model_path, expected in (
+            ("redis://alice:secret@localhost:6379/model:v2", "model%3Av2"),
+            ("redis://alice:secret@localhost:6379/model-v2", "model-v2"),
+            ("redis://alice:secret@localhost:6379/model%3Av2", "model%253Av2"),
+        ):
+            with self.subTest(model_path=model_path):
+                args = ServerArgs(
+                    model_path="dummy", device="cpu", chunked_prefill_size=-1
+                )
+                args.model_path = model_path
+                serving_hook.handle_missing_default_values(args)
+                self.assertEqual(resolving_view(args).served_model_name, expected)
+                args.check_server_args()
+
+
 class TestWatermarkServerArgs(CustomTestCase):
     def test_unknown_algorithm_refused_with_watermarking_off(self):
         with self.assertRaisesRegex(ValueError, "unknown --watermark-algorithm"):
