@@ -156,7 +156,10 @@ def chunk_gated_delta_rule_cutedsl(
     chunk_offsets: torch.Tensor,
     core_attn_out: torch.Tensor | None = None,
     initial_state_indices: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_chunk_states: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
     """Run the GDN chunk CuteDSL prefill kernels.
 
     Args:
@@ -176,12 +179,19 @@ def chunk_gated_delta_rule_cutedsl(
             the h kernel reads AND writes the pool rows in place (fused state
             gather/scatter — no ``[N, Hv, V, K]`` intermediates) and the
             returned ``final_state`` is the pool tensor itself.
+        return_chunk_states: Also return the per-chunk states ``h`` the h
+            kernel already materializes for the o kernel.
 
     Returns:
         A tuple ``(output, final_state)`` where ``output`` has shape
         ``[1, T, Hv, V]`` and ``final_state`` has shape ``[N, Hv, V, K]``.
         When ``core_attn_out`` is provided, ``output`` is an unsqueezed view of
-        that buffer.
+        that buffer. With ``return_chunk_states``, a third element ``h`` of
+        shape ``[NT, Hv, V, K]`` (``q.dtype``) is appended: row
+        ``chunk_offsets[i] + c`` is sequence ``i``'s state before its chunk
+        ``c`` (row ``chunk_offsets[i]`` is its initial state), the layout of the
+        Triton ``chunk_gated_delta_rule`` ``h``. Rows from ``chunk_offsets[-1]``
+        on are unwritten padding.
     """
     q_3d = q.squeeze(0)
     k_3d = k.squeeze(0)
@@ -261,6 +271,8 @@ def chunk_gated_delta_rule_cutedsl(
         scale,
         num_sms=num_sms,
     )
+    if return_chunk_states:
+        return output.unsqueeze(0), final_state, h
     return output.unsqueeze(0), final_state
 
 
