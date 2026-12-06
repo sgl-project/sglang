@@ -98,7 +98,7 @@ class LoadStat(
     num_total_tokens: int = 0  # KV tokens in use plus queued request tokens
     max_running_requests: int = 0  # Scheduler running-request limit
     total_prefill_uncached_tokens: int = 0  # Cumulative uncached prefill tokens
-    total_prefill_busy_us: int = 0  # Cumulative prefill step time in microseconds
+    total_prefill_busy_us: int = 0  # Cumulative prefill busy time in microseconds
     num_waiting_prefetch_tokens: int = 0  # L3 tokens queued/running in prefetch
     total_prefetch_tokens: int = 0  # Cumulative L3 tokens loaded via prefetch
     total_prefetch_busy_us: int = 0  # Cumulative L3 prefetch transfer time in us
@@ -260,7 +260,7 @@ class SchedulerLoadPublisher:
             )
             if (
                 counts == self._last_counts
-                and now - self._last_publish_ts < LOAD_PUBLISH_HEARTBEAT_S
+                and 0.0 <= now - self._last_publish_ts < LOAD_PUBLISH_HEARTBEAT_S
             ):
                 return
             payload = _encoder.encode(LoadStat(*counts[:4], self._rank, *counts[4:]))

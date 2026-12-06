@@ -14,6 +14,8 @@ from typing import (
     Optional,
 )
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.req import Req
@@ -152,6 +154,7 @@ class IndexedReqList(ReqList):
         req_of: Callable[[Any], Req] = lambda x: x,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
+        index_by_rid: bool = False,
     ) -> None:
         self.kind = kind
         self._abort = abort
@@ -164,6 +167,8 @@ class IndexedReqList(ReqList):
         # pass.
         self._items: List[Any] = []
         self._num_left = 0
+        self._by_rid: Optional[dict[str, Req]] = {} if index_by_rid else None
+        self._pending_false_rids: Optional[set[str]] = set() if index_by_rid else None
 
     def tracked_items(self) -> Optional[set[Req]]:
         """Requests matching ``track_predicate``, or None if untracked."""
@@ -190,6 +195,20 @@ class IndexedReqList(ReqList):
             for req in adopted:
                 if self._track_predicate(req):
                     self._tracked.add(req)
+        if self._by_rid is not None:
+            pending_false = self._pending_false_rids
+            for req in adopted:
+                rid = req.rid
+                self._by_rid[rid] = req
+                if pending_false is not None:
+                    if getattr(req, "pending_bootstrap", True) is False and not (
+                        isinstance(rid, str) and rid.startswith(HEALTH_CHECK_RID_PREFIX)
+                    ):
+                        pending_false.add(rid)
+                    elif rid in pending_false:
+                        pending_false.remove(rid)
+                        if not pending_false:
+                            pending_false.clear()
         if at is None:
             self._items.extend(items)
         else:
@@ -210,12 +229,28 @@ class IndexedReqList(ReqList):
         if self._on_leave is not None:
             reqs = list(reqs)
             self._on_leave([req for req in reqs if req.owner_list is self])
+        pending_false = self._pending_false_rids
         for req in reqs:
             if req.owner_list is self:
+                if self._by_rid is not None and self._by_rid.get(req.rid) is req:
+                    self._by_rid.pop(req.rid, None)
+                    if pending_false is not None and req.rid in pending_false:
+                        pending_false.remove(req.rid)
+                        if not pending_false:
+                            pending_false.clear()
                 req.owner_list = None
                 self._num_left += 1
                 if self._tracked:
                     self._tracked.discard(req)
+
+    def get_by_rid(self, rid: str) -> Optional[Req]:
+        """O(1) lookup by request id when ``index_by_rid=True``."""
+        if self._by_rid is None:
+            return None
+        req = self._by_rid.get(rid)
+        if req is not None and req.owner_list is self:
+            return req
+        return None
 
     def abort(self, recv_req: AbortReq) -> None:
         if self._abort is not None:
