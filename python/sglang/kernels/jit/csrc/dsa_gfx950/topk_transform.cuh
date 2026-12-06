@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace sglang {
@@ -74,11 +75,21 @@ static_assert(RANK_CAP <= BS, "the parallel rank needs a thread per candidate");
 constexpr uint32_t RC_STRIDE = 32u;
 constexpr uint32_t RC_WIN = 0u;   // winners emitted so far
 constexpr uint32_t RC_CAND = 1u;  // candidates appended so far
-constexpr uint32_t RC_ARR = 4u;   // arrival counter (own dword)
-// Departure half of the two-phase row barrier.  The arrival counter alone is
-// not a barrier more than one block may pass: whoever reset it would race the
-// blocks still spinning on it.
-constexpr uint32_t RC_DEP = 5u;
+constexpr uint32_t RC_ARR = 4u;   // a split row's arrivals: the last one refines
+constexpr uint32_t RC_DEP = 5u;   // blocks done reading a row's counters: the last resets
+// A threshold bin over REF_CAP keys would leave the refinement streaming them
+// from global in one block, hundreds of us on clustered rows.  k_scatter only
+// counts such a row's bin on the keys' next SUB_BITS bits and records the bin;
+// k_refine scans it on the finer threshold those counts give.
+constexpr uint32_t SUB_BITS = 4u;
+constexpr uint32_t SUB_BINS = 1u << SUB_BITS;
+constexpr uint32_t SUB_SHIFT = LOW_BITS - SUB_BITS;
+static_assert(LOW_BITS >= SUB_BITS, "the sub-bins split the threshold bin's low key bits");
+constexpr uint32_t RC_THR = 6u;    // a split row's threshold bin + 1, else 0
+constexpr uint32_t RC_ABOVE = 7u;  // a split row's keys above that bin
+constexpr uint32_t RC_SUB = 16u;   // SUB_BINS counts, one 64-byte line
+static_assert(RC_SUB % 16u == 0u && RC_SUB + SUB_BINS <= RC_STRIDE, "the sub-bins must fit the row's counters");
+constexpr uint32_t SINGLE_BLOCK_MAX_CAP = 8192u;
 
 // PTMODE 2 stages a window of the page table in LDS.  A block's slice is
 // contiguous, so every position it can emit lies in one span of the table.
@@ -107,11 +118,20 @@ slot_of(const int32_t* __restrict__ pt, uint32_t pos, uint32_t page_bits, uint32
   return (pt[pos >> page_bits] << page_bits) | (int32_t)(pos & page_mask);
 }
 
+// The keys of a row, [0, row_len).  row_ends is device data, so no host check
+// can bound it.  row_cap is the narrower of the logits and page-table widths,
+// not their row strides: a view's columns past its width belong to someone else.
+__device__ __forceinline__ uint32_t row_len_of(int32_t row_end, uint32_t row_cap) {
+  const uint32_t rl_u = row_end > 0 ? (uint32_t)row_end : 0u;
+  return rl_u < row_cap ? rl_u : row_cap;
+}
+
 struct Slice {
   uint32_t start, len;
 };
 
-// This block's slice, cut on float4 boundaries so every load stays 16B aligned.
+// This block's slice, cut on float4 boundaries so every load from a 16B-aligned
+// row stays 16B aligned.
 __device__ __forceinline__ Slice slice_of(uint32_t row_len, uint32_t g, uint32_t G) {
   const uint32_t units = (row_len + 3u) / 4u;
   const uint32_t base = units / G;
@@ -127,6 +147,13 @@ __device__ __forceinline__ Slice slice_of(uint32_t row_len, uint32_t g, uint32_t
 template <typename Op>
 __device__ __forceinline__ void scan_slice(const float* __restrict__ in, Slice sl, Op op) {
   const uint32_t tx = threadIdx.x;
+  // A view's row off 16B (logits[:, 1:], an odd row stride) loads a float at a time.
+  if ((reinterpret_cast<uintptr_t>(in) & 15u) != 0u) {
+    for (uint32_t t = tx; t < sl.len; t += BS) {
+      op(in[sl.start + t], sl.start + t);
+    }
+    return;
+  }
   const uint32_t vec_len = sl.len & ~3u;
   const float4* in4 = reinterpret_cast<const float4*>(in + sl.start);
   const uint32_t n4 = vec_len >> 2;
@@ -248,16 +275,21 @@ __device__ __forceinline__ uint32_t wave_suffix_sum(uint32_t v) {
 
 // The same threshold as find_thr<HIST_BINS>, from two levels, bit-identical.
 // A histogram written without its coarse summary fails silently, so lane 0's
-// suffix sum must equal row_len; on mismatch return HIER_BAD.
+// suffix sum must equal row_len; on mismatch the bin is HIER_BAD.
 constexpr uint32_t HIER_BAD = 0xFFFFFFFFu;
 
-__device__ __forceinline__ uint32_t
-find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs, uint32_t total_must_be) {
+// The threshold bin, the keys strictly above it, and the keys in it.
+struct Thr {
+  uint32_t bin, above, count;
+};
+
+__device__ __forceinline__ Thr find_thr_hier_impl(
+    const uint32_t* __restrict__ gh, uint32_t hcopies, uint32_t want, uint32_t crs, uint32_t total_must_be) {
   const uint32_t lane = threadIdx.x & (WAVE - 1u);
 
   const uint32_t s = wave_suffix_sum(crs);
   if (__shfl(s, 0, WAVE) != total_must_be) {
-    return HIER_BAD;
+    return Thr{HIER_BAD, 0u, 0u};
   }
   uint32_t sn = __shfl_down(s, 1, WAVE);
   if (lane == WAVE - 1u) {
@@ -272,7 +304,13 @@ find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs,
 
   // level 2 -- the FINE_PER_CRS fine bins under coarse bin j.  Lanes past the
   // group contribute 0, so they can never satisfy the predicate (want2 >= 1).
-  const uint32_t f = (lane < FINE_PER_CRS) ? gh[j * FINE_PER_CRS + lane] : 0u;
+  const uint32_t* fine = gh + j * FINE_PER_CRS + lane;
+  uint32_t f = 0u;
+  if (lane < FINE_PER_CRS) {
+    for (uint32_t c = 0; c < hcopies; ++c) {
+      f += fine[c * GH_STRIDE];
+    }
+  }
   const uint32_t sf = wave_suffix_sum(f);
   uint32_t sfn = __shfl_down(sf, 1, WAVE);
   if (lane == WAVE - 1u) {
@@ -281,10 +319,48 @@ find_thr_hier_impl(const uint32_t* __restrict__ gh, uint32_t want, uint32_t crs,
   const uint32_t want2 = want - abv;
   const uint64_t b2 = __ballot(sf >= want2 && sfn < want2);
   const uint32_t l = b2 ? (uint32_t)(__ffsll((unsigned long long)b2) - 1) : 0u;
-  return j * FINE_PER_CRS + l;
+  return Thr{j * FINE_PER_CRS + l, abv + __shfl(sfn, (int)l, WAVE), __shfl(f, (int)l, WAVE)};
 }
 
 // Exact refinement of the threshold bin + padding.
+
+__device__ __forceinline__ uint32_t high_bits(uint32_t u, int shift) {
+  return shift >= 32 ? 0u : (u >> shift);
+}
+
+__device__ __forceinline__ uint32_t wave_min_u32(uint32_t v) {
+#pragma unroll
+  for (uint32_t o = 32u; o >= 1u; o >>= 1) {
+    v = min(v, __shfl_xor(v, (int)o, WAVE));
+  }
+  return v;
+}
+
+__device__ __forceinline__ uint32_t wave_max_u32(uint32_t v) {
+#pragma unroll
+  for (uint32_t o = 32u; o >= 1u; o >>= 1) {
+    v = max(v, __shfl_xor(v, (int)o, WAVE));
+  }
+  return v;
+}
+
+__device__ __forceinline__ void agent_release_fence() {
+  // All cross-block shared data (cand_idx, cand_val, cursor) is accessed with
+  // agent-scope sc1 loads/stores or coherent atomics, which bypass L1/XCD-L2 to
+  // the device-coherent point.  Waiting for vmcnt(0) across every wave (plus a
+  // compiler fence) guarantees every wave's ghist reads and sc1 candidate
+  // writes have retired before __syncthreads() + RC_ARR, without issuing the
+  // full-L2 buffer_wbl2 that an agent release fence emits per block on gfx950.
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_s_waitcnt(/*vmcnt(0)*/ 0x0f70);
+  asm volatile("" ::: "memory");
+}
+
+__device__ __forceinline__ void agent_acquire_fence() {
+  // Consumer reads of cursor/cand_idx/cand_val use sc1 (agent-scope loads),
+  // bypassing L1/XCD-L2 directly to the device-coherent point.
+  asm volatile("" ::: "memory");
+}
 
 __device__ __forceinline__ float ld_val(const float* p) {
   return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -326,9 +402,49 @@ __device__ __forceinline__ void refine_core(
     return;
   }
 
-  uint32_t prefix = 0;
-  for (int r = 0; r < 4; ++r) {
-    const uint32_t sh = 24u - (uint32_t)r * 8u;
+  const uint32_t lane = tx & (WAVE - 1u);
+  const uint32_t wv = tx / WAVE;
+  uint32_t lo = 0xFFFFFFFFu;
+  uint32_t hi = 0u;
+  for (uint32_t i = tx; i < n; i += BS) {
+    const uint32_t k = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
+    lo = min(lo, k);
+    hi = max(hi, k);
+  }
+  lo = wave_min_u32(lo);
+  hi = wave_max_u32(hi);
+  if (lane == 0u) {
+    s_hist[wv] = lo;
+    s_grp[wv] = hi;
+  }
+  __syncthreads();
+  lo = 0xFFFFFFFFu;
+  hi = 0u;
+#pragma unroll
+  for (uint32_t w = 0u; w < NWAVE; ++w) {
+    lo = min(lo, s_hist[w]);
+    hi = max(hi, s_grp[w]);
+  }
+  __syncthreads();
+  if (lo == hi) {
+    const uint32_t take = n < remain ? n : remain;
+    for (uint32_t i = tx; i < take; i += BS) {
+      o[above + i] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
+    }
+    __syncthreads();
+    for (uint32_t i = above + take + tx; i < TOPK; i += BS) {
+      o[i] = -1;
+    }
+    return;
+  }
+  const uint32_t kmin = lo;
+  int sh = 32 - (int)__clz(hi - lo);
+
+  uint32_t prefix = 0u;
+  while (sh > 0 && remain > 0u) {
+    const int width = sh > 8 ? 8 : sh;
+    const int s = sh - width;
+    const uint32_t mask = (1u << width) - 1u;
 
     for (uint32_t i = tx; i < RADIX; i += BS) {
       s_hist[i] = 0u;
@@ -341,9 +457,9 @@ __device__ __forceinline__ void refine_core(
 
     for (uint32_t i = tx; i < n; i += BS) {
       const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
-      const bool in_play = (r == 0) || (((key >> (sh + 8u)) << (sh + 8u)) == prefix);
-      if (in_play) {
-        hist_add_agg(s_hist, (key >> sh) & 0xFFu);
+      const uint32_t u = key - kmin;
+      if (high_bits(u, sh) == prefix) {
+        hist_add_agg(s_hist, (u >> s) & mask);
       }
     }
     __syncthreads();
@@ -352,32 +468,26 @@ __device__ __forceinline__ void refine_core(
 
     const uint32_t thr = *s_thr;
     const uint32_t abv = *s_above;
+    const uint32_t in_digit = s_hist[thr];
     // Both reads must complete before any thread can reach the next round's
-    // reset of *s_thr / *s_above at the top of this loop.  The `continue` below
-    // has no barrier after it, so without this a thread that took it would zero
-    // *s_thr while a lagging wave was still reading it, and that wave would
-    // carry `prefix |= 0` into every later round.
+    // reset of *s_thr / *s_above at the top of this loop.
     __syncthreads();
 
-    // Nothing above the threshold bin settles no winner, so the emit scan
-    // would find nothing.  Skipping it matters on clustered rows, where the
-    // early rounds are exactly this case.
-    if (abv == 0 && r != 3) {
-      prefix |= (thr << sh);
+    const bool take_whole_digit = (in_digit == remain - abv);
+    if (abv == 0 && s != 0 && !take_whole_digit) {
+      prefix = (prefix << width) | thr;
+      sh = s;
       continue;
     }
 
     for (uint32_t i = tx; i < n; i += BS) {
       const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
-      const bool in_play = (r == 0) || (((key >> (sh + 8u)) << (sh + 8u)) == prefix);
-      if (!in_play) {
+      const uint32_t u = key - kmin;
+      if (high_bits(u, sh) != prefix) {
         continue;
       }
-      const uint32_t bin = (key >> sh) & 0xFFu;
-      // Last round: survivors in the threshold bin are numerically equal,
-      // so any of them is a correct answer.  The TopK bound on the cursor
-      // enforces the quota.
-      if (bin > thr || (bin == thr && r == 3)) {
+      const uint32_t d = (u >> s) & mask;
+      if (d > thr || (take_whole_digit && d == thr)) {
         const uint32_t p = atomicAdd(s_emit, 1u);
         if (p < TOPK) {
           o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
@@ -385,12 +495,33 @@ __device__ __forceinline__ void refine_core(
       }
     }
     __syncthreads();
-
-    prefix |= (thr << sh);
-    remain -= abv;
-    if (remain == 0) {
+    if (take_whole_digit) {
+      remain = 0u;
       break;
     }
+    if (s == 0) {
+      const uint32_t target = (prefix << width) | thr;
+      for (uint32_t i = tx; i < n; i += BS) {
+        if (*reinterpret_cast<volatile uint32_t*>(s_emit) >= TOPK) {
+          break;
+        }
+        const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
+        const uint32_t u = key - kmin;
+        if (u == target) {
+          const uint32_t p = atomicAdd(s_emit, 1u);
+          if (p < TOPK) {
+            o[p] = IN_LDS ? s_slot[i] : ld_idx(&ci[i]);
+          }
+        }
+      }
+      __syncthreads();
+      remain = 0u;
+      break;
+    }
+
+    prefix = (prefix << width) | thr;
+    remain -= abv;
+    sh = s;
   }
 
   __syncthreads();
@@ -402,9 +533,243 @@ __device__ __forceinline__ void refine_core(
   }
 }
 
+// Known-short mapping kernel when row_cap <= TOPK: no logits read, no workspace.
+__global__ __launch_bounds__(BS) void k_map_short(
+    const int32_t* __restrict__ row_ends,
+    const int32_t* __restrict__ page_table,
+    int32_t* __restrict__ out,
+    int64_t pt_stride,
+    uint32_t row_cap,
+    uint32_t page_bits,
+    uint32_t page_mask) {
+  const uint32_t row = blockIdx.y;
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
+  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
+  int32_t* __restrict__ o = out + (size_t)row * TOPK;
+  const uint32_t idx = blockIdx.x * BS + threadIdx.x;
+  if (idx < TOPK) {
+    o[idx] = idx < row_len ? slot_of(pt, idx, page_bits, page_mask) : -1;
+  }
+}
+
+// Single-block exact FP32 radix top-k for short/medium rows (row_cap <= 16384).
+// Zero global histogram/candidate traffic and one kernel launch.
+template <uint32_t THREADS, uint32_t K_PER>
+__global__ __launch_bounds__(THREADS) void k_topk_single_block(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ row_ends,
+    const int32_t* __restrict__ page_table,
+    int32_t* __restrict__ out,
+    int64_t lg_stride,
+    int64_t pt_stride,
+    uint32_t row_cap,
+    uint32_t page_bits,
+    uint32_t page_mask) {
+  constexpr uint32_t NW = THREADS / WAVE;
+  static_assert(THREADS % WAVE == 0u && THREADS >= RADIX, "THREADS must cover 256 radix bins");
+  __shared__ uint32_t s_hist[2][RADIX];
+  __shared__ uint32_t s_w0[NW];
+  __shared__ uint32_t s_w1[NW];
+  __shared__ uint32_t s_pick[3];
+
+  const uint32_t row = blockIdx.y;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx & (WAVE - 1u);
+  const uint32_t wv = tx / WAVE;
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
+  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
+  int32_t* __restrict__ o = out + (size_t)row * TOPK;
+
+  if (row_len <= TOPK) {
+    for (uint32_t i = tx; i < TOPK; i += THREADS) {
+      o[i] = i < row_len ? slot_of(pt, i, page_bits, page_mask) : -1;
+    }
+    return;
+  }
+
+  const float* __restrict__ in = logits + (int64_t)row * lg_stride;
+  uint32_t keys[K_PER];
+  uint32_t lo = 0xFFFFFFFFu;
+  uint32_t hi = 0u;
+#pragma unroll
+  for (uint32_t j = 0u; j < K_PER; ++j) {
+    const uint32_t idx = j * THREADS + tx;
+    uint32_t k = 0u;
+    if (idx < row_len) {
+      k = order_key32(in[idx]);
+      lo = min(lo, k);
+      hi = max(hi, k);
+    }
+    keys[j] = k;
+  }
+
+  if (tx < RADIX) {
+    s_hist[0][tx] = 0u;
+  }
+  lo = wave_min_u32(lo);
+  hi = wave_max_u32(hi);
+  if (lane == 0u) {
+    s_w0[wv] = lo;
+    s_w1[wv] = hi;
+  }
+  __syncthreads();
+  lo = 0xFFFFFFFFu;
+  hi = 0u;
+#pragma unroll
+  for (uint32_t w = 0u; w < NW; ++w) {
+    lo = min(lo, s_w0[w]);
+    hi = max(hi, s_w1[w]);
+  }
+
+  const uint32_t kmin = lo;
+  const uint32_t range = hi - lo;
+  int shift = range == 0u ? 0 : (32 - (int)__clz(range));
+  uint32_t prefix = 0u;
+  uint32_t remain = TOPK;
+
+  for (int pass = 0; shift > 0; ++pass) {
+    const int width = shift > 8 ? 8 : shift;
+    const int s = shift - width;
+    const uint32_t mask = (1u << width) - 1u;
+    uint32_t* const hist = s_hist[pass & 1];
+    if (tx < RADIX) {
+      s_hist[(pass + 1) & 1][tx] = 0u;
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < K_PER; ++j) {
+      const uint32_t idx = j * THREADS + tx;
+      if (idx < row_len) {
+        const uint32_t u = keys[j] - kmin;
+        if (high_bits(u, shift) == prefix) {
+          hist_add_agg(hist, (u >> s) & mask);
+        }
+      }
+    }
+    __syncthreads();
+
+    uint32_t bin_c = 0u;
+    uint32_t bin_incl = 0u;
+    if (tx < RADIX) {
+      bin_c = hist[tx];
+      bin_incl = bin_c;
+#pragma unroll
+      for (uint32_t off = 1u; off < WAVE; off <<= 1) {
+        const uint32_t nv = __shfl_up(bin_incl, off, WAVE);
+        if (lane >= off) {
+          bin_incl += nv;
+        }
+      }
+      if (lane == WAVE - 1u) {
+        s_w0[wv] = bin_incl;
+      }
+    }
+    __syncthreads();
+    if (tx < RADIX) {
+      uint32_t base = 0u, total = 0u;
+#pragma unroll
+      for (uint32_t w = 0u; w < (RADIX / WAVE); ++w) {
+        const uint32_t t = s_w0[w];
+        if (w < wv) {
+          base += t;
+        }
+        total += t;
+      }
+      const uint32_t abv = total - (base + bin_incl);
+      if (abv < remain && abv + bin_c >= remain) {
+        s_pick[0] = tx;
+        s_pick[1] = abv;
+        s_pick[2] = bin_c;
+      }
+    }
+    __syncthreads();
+
+    const uint32_t digit = s_pick[0];
+    const uint32_t abv = s_pick[1];
+    const uint32_t in_digit = s_pick[2];
+    prefix = (prefix << width) | digit;
+    remain -= abv;
+    shift = s;
+    if (in_digit == remain || s == 0) {
+      break;
+    }
+  }
+
+  uint32_t greater = 0u, equal = 0u;
+#pragma unroll
+  for (uint32_t j = 0u; j < K_PER; ++j) {
+    const uint32_t idx = j * THREADS + tx;
+    if (idx < row_len) {
+      const uint32_t m = high_bits(keys[j] - kmin, shift);
+      greater += (m > prefix);
+      equal += (m == prefix);
+    }
+  }
+  uint32_t wg = greater, we = equal;
+#pragma unroll
+  for (uint32_t off = 1u; off < WAVE; off <<= 1) {
+    const uint32_t ng = __shfl_up(wg, off, WAVE);
+    const uint32_t ne = __shfl_up(we, off, WAVE);
+    if (lane >= off) {
+      wg += ng;
+      we += ne;
+    }
+  }
+  if (lane == WAVE - 1u) {
+    s_w0[wv] = wg;
+    s_w1[wv] = we;
+  }
+  __syncthreads();
+  uint32_t bg = 0u, be = 0u, total_g = 0u;
+#pragma unroll
+  for (uint32_t w = 0u; w < NW; ++w) {
+    const uint32_t tg = s_w0[w];
+    const uint32_t te = s_w1[w];
+    if (w < wv) {
+      bg += tg;
+      be += te;
+    }
+    total_g += tg;
+  }
+  uint32_t og = bg + wg - greater;
+  uint32_t oe = be + we - equal;
+#pragma unroll
+  for (uint32_t j = 0u; j < K_PER; ++j) {
+    const uint32_t idx = j * THREADS + tx;
+    if (idx < row_len) {
+      const uint32_t m = high_bits(keys[j] - kmin, shift);
+      if (m > prefix) {
+        if (og < TOPK) {
+          o[og] = slot_of(pt, idx, page_bits, page_mask);
+        }
+        ++og;
+      } else if (m == prefix) {
+        if (oe < remain) {
+          o[total_g + oe] = slot_of(pt, idx, page_bits, page_mask);
+        }
+        ++oe;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ uint32_t wave_alloc_cursor(int32_t* rc, bool is_cand) {
+  const uint64_t active = __ballot(1);
+  const uint32_t lane = threadIdx.x & (WAVE - 1u);
+  const int leader = __ffsll((unsigned long long)active) - 1;
+  const uint32_t rank = (uint32_t)__popcll(active & ((1ull << lane) - 1ull));
+  uint32_t base = 0u;
+  if ((int)lane == leader) {
+    const uint64_t cnt = (uint64_t)__popcll(active);
+    const unsigned long long old = atomicAdd((unsigned long long*)rc, is_cand ? (cnt << 32) : cnt);
+    base = is_cand ? (uint32_t)(old >> 32) : (uint32_t)old;
+  }
+  return __shfl(base, leader, WAVE) + rank;
+}
+
 // Exact rank of the boundary candidates, bit-identical to the serial rank.
-// Only the i axis is partitioned -- rank_i sums over ALL j in EVERY block --
-// so a candidate on a partition boundary is still ranked against the full set.
+// Under PRANK the PB blocks of a row each rank every PB-th candidate.  Only the
+// i axis is partitioned -- rank_i sums over ALL j in EVERY block -- so a
+// candidate on a partition boundary is still ranked against the full set.
 template <bool PRANK = false>
 __device__ __forceinline__ void refine_row(
     uint32_t row,
@@ -452,7 +817,7 @@ __device__ __forceinline__ void refine_row(
   }
   __syncthreads();
 
-  if (in_lds && n <= RANK_CAP && remain != 0 && n > remain) {
+  if (in_lds && n <= (PRANK ? RANK_CAP : 32u) && remain != 0 && n > remain) {
     if constexpr (PRANK) {
       const uint32_t lane = tx & (WAVE - 1u);
       const uint32_t wv = tx / WAVE;
@@ -528,167 +893,113 @@ __device__ __forceinline__ void stage_pt_window(
   }
 }
 
-template <int PTMODE, bool PRANK = false, int PBLK = 0>
-__global__ __launch_bounds__(BS) void k_scatter(
+// Add this block's LDS histogram into the row's ghist, the coarse summary and the
+// nonzero fine bins only, as paged_mqa_logits.cuh's epilogue does.
+__device__ __forceinline__ void flush_hist(const uint32_t* __restrict__ s_hist, uint32_t* __restrict__ gh) {
+  constexpr uint32_t PER = HIST_BINS / BS;
+  constexpr uint32_t CSH = HIST_BITS - CBITS;
+  constexpr uint32_t GRP = BS / CBINS;
+  static_assert(HIST_BINS % BS == 0 && BS >= CBINS, "each thread owns a whole run of bins");
+  static_assert(PER <= CBINS && (FINE_PER_CRS % PER) == 0, "a thread's run must sit inside one coarse bin");
+  const uint32_t tx = threadIdx.x;
+  const uint32_t g0 = tx * PER;
+  uint32_t acc = 0u;
+#pragma unroll
+  for (uint32_t j = 0; j < PER; ++j) {
+    acc += s_hist[g0 + j];
+  }
+#pragma unroll
+  for (uint32_t o = GRP >> 1; o >= 1u; o >>= 1) {
+    acc += __shfl_down(acc, o, WAVE);
+  }
+  if ((tx & (GRP - 1u)) == 0u && acc) {
+    atomicAdd(&gh[GH_CRS_OFF + (g0 >> CSH)], acc);
+  }
+  // A row has at most 2^31 keys, so the low word of a pair never carries.
+  for (uint32_t i = tx; i < HIST_BINS / 2u; i += BS) {
+    const unsigned long long vv = (unsigned long long)s_hist[2u * i] | ((unsigned long long)s_hist[2u * i + 1u] << 32);
+    if (vv) {
+      atomicAdd((unsigned long long*)(gh + 2u * i), vv);
+    }
+  }
+}
+
+// topk_from_logits's row histogram, one launch ahead of the k_scatter that
+// reads and resets it.  Rows k_scatter emits whole (row_len <= TOPK) never
+// reach that reset, so they are not binned.
+__global__ __launch_bounds__(BS) void k_hist(
     const float* __restrict__ logits,
     const int32_t* __restrict__ row_ends,
-    const int32_t* __restrict__ page_table,
-    int32_t* __restrict__ out,
     uint32_t* __restrict__ ghist,
-    int32_t* __restrict__ cursor,
-    int32_t* __restrict__ cand_idx,
-    float* __restrict__ cand_val,
     int64_t lg_stride,
-    int64_t pt_stride,
-    uint32_t page_bits,
-    uint32_t page_mask,
-    uint32_t cap,
-    uint32_t G) {
-  // Three working sets with disjoint lifetimes share one 16 KB block: the flat
-  // histogram, then the staging buffers, then the refinement's keys and slots.
-  // s_radix stays separate -- it is live at the same time as the keys.
-  __shared__ union {
-    uint32_t hist[HIST_BINS];
-    struct {
-      int32_t wbuf[STAGE];
-      int32_t cidx[STAGE];
-      float cval[STAGE];
-    } stage;
-    struct {
-      uint32_t key[REF_CAP];
-      int32_t slot[REF_CAP];
-    } ref;
-  } s_pool;
-  static_assert(sizeof(s_pool) == HIST_BINS * 4u, "the flat histogram is the widest phase");
-  __shared__ uint32_t s_radix[RADIX];
-  __shared__ uint32_t s_grp[NWAVE];  // cross-wave scan fixup (see find_thr)
-  __shared__ uint32_t s_thr, s_above;
-  // Per-block staging.  Without it every emitted element would need its own
-  // returning atomic on the row's single cursor.
-  __shared__ uint32_t s_wcnt, s_ccnt;
-  __shared__ int32_t s_wbase, s_cbase;
-  // PTMODE is a template parameter and not a runtime flag for the same reason
-  // IN_LDS is in refine_core: a runtime select would emit both forms.
-  __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
-  __shared__ uint32_t s_emit;
-  __shared__ uint32_t s_last;
-  uint32_t* const s_hist = s_pool.hist;
-  int32_t* const s_wbuf = s_pool.stage.wbuf;
-  int32_t* const s_cidx = s_pool.stage.cidx;
-  float* const s_cval = s_pool.stage.cval;
-  uint32_t* const s_key = s_pool.ref.key;
-  int32_t* const s_slot = s_pool.ref.slot;
-
+    uint32_t row_cap,
+    uint32_t G,
+    uint32_t hcopies) {
+  __shared__ uint32_t s_hist[HIST_BINS];
   const uint32_t row = blockIdx.y;
   const uint32_t g = blockIdx.x;
-  const uint32_t tx = threadIdx.x;
-
-  const int32_t rl_s = row_ends[row];
-  // Issued before row_ends comes back: the address depends only on blockIdx.
-  // Later would serialise row_ends -> coarse bins -> fine group.
-  const uint32_t pre_crs = ((const uint32_t*)ghist)[(size_t)row * GH_STRIDE + GH_CRS_OFF + (threadIdx.x & (WAVE - 1u))];
-  // row_ends is device data, so no host check can bound it.  Unclamped, an
-  // oversized row reads past its page table, and under PTMODE 2 past s_pt --
-  // which stays inside LDS and so returns garbage rather than faulting.
-  const uint32_t pt_cap_pt = (uint32_t)((uint64_t)pt_stride << page_bits);
-  // ...and past the logits row, which the scan below walks over [0, row_len).
-  // The paired logits kernel bounds its write by the same two quantities, and
-  // the two must agree: a row binned there but skipped here is never zeroed.
-  const uint32_t pt_cap_lg = (uint32_t)lg_stride;
-  const uint32_t pt_cap = pt_cap_pt < pt_cap_lg ? pt_cap_pt : pt_cap_lg;
-  const uint32_t rl_u = rl_s > 0 ? (uint32_t)rl_s : 0u;
-  const uint32_t row_len = rl_u < pt_cap ? rl_u : pt_cap;
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
   if (row_len <= TOPK) {
-    // Rows short enough to need no selection: this kernel is their only
-    // writer, so it emits the whole row here.
-    const int32_t* __restrict__ pt0 = page_table + (int64_t)row * pt_stride;
-    int32_t* __restrict__ o0 = out + (size_t)row * TOPK;
-    for (uint32_t i = g * BS + tx; i < TOPK; i += G * BS) {
-      o0[i] = i < row_len ? slot_of(pt0, i, page_bits, page_mask) : -1;
-    }
     return;
   }
-
-  int32_t* __restrict__ rc = cursor + (size_t)row * RC_STRIDE;
-
-  // Issued first: independent of everything else, so the page-table staging
-  // rides along under the barrier below.
-  const Slice sl = slice_of(row_len, g, G);
-  // First page-table entry this block can possibly touch.  Every position it
-  // emits is inside its own slice, so the window is [pt_base, pt_base+npt).
-  const uint32_t pt_base = (PTMODE == 2) ? (sl.start >> page_bits) : 0u;
-  if constexpr (PTMODE == 2) {
-    stage_pt_window(s_pt, page_table + (int64_t)row * pt_stride, sl, pt_base, page_bits);
-  }
-
-  const uint32_t* __restrict__ gh = (const uint32_t*)ghist + (size_t)row * GH_STRIDE;
-  // Issued before the barrier so its two dependent loads overlap the
-  // page-table window staging above.  Needs neither LDS nor a barrier.
-  const uint32_t thr_h = find_thr_hier_impl(gh, TOPK, pre_crs, row_len);
-  // The flat histogram is the fallback only.  Block-uniform.
-  const bool need_flat = (thr_h == HIER_BAD);
-
-  if (need_flat) {
-    for (uint32_t i = tx; i < HIST_BINS; i += BS) {
-      s_hist[i] = gh[i];
-    }
-  }
-  if (tx == 0) {
-    s_thr = 0;
-    s_above = 0;
-    s_wcnt = 0;
-    s_ccnt = 0;
+  for (uint32_t i = threadIdx.x; i < HIST_BINS; i += BS) {
+    s_hist[i] = 0u;
   }
   __syncthreads();
+  scan_slice(logits + (int64_t)row * lg_stride, slice_of(row_len, g, G), [&](float v, uint32_t) {
+    hist_add_agg(s_hist, order_key16(v) >> LOW_BITS);
+  });
+  __syncthreads();
+  flush_hist(s_hist, ghist + ((size_t)row * hcopies + g % hcopies) * GH_STRIDE);
+}
 
-  if (need_flat) {
-    find_thr<HIST_BINS>(s_hist, s_grp, TOPK, &s_thr, &s_above);
-    __syncthreads();
-  }
-
-  const uint32_t thr = need_flat ? s_thr : thr_h;
-
-  const float* __restrict__ in = logits + (int64_t)row * lg_stride;
-  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
-  int32_t* __restrict__ o = out + (size_t)row * TOPK;
-  int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
-  float* __restrict__ cv = cand_val + (size_t)row * cap;
-
-  // The page-table lookup.  `if constexpr` so exactly one form is
-  // emitted (see the s_pt declaration).
-  auto SLOT = [&](uint32_t p) -> int32_t {
-    if constexpr (PTMODE == 2) {
-      return (s_pt[(p >> page_bits) - pt_base] << page_bits) | (int32_t)(p & page_mask);
-    } else {
-      return slot_of(pt, p, page_bits, page_mask);
-    }
-  };
-
+// Scan this block's slice against key_thr on order_key16 >> key_shift: keys
+// above it are winners, emitted through the page table, keys equal to it are
+// candidates, appended to the row's cand_idx / cand_val.  The caller zeroes
+// s_wcnt / s_ccnt behind a barrier first.
+template <typename SlotFn>
+__device__ __forceinline__ void scatter_slice(
+    const float* __restrict__ in,
+    Slice sl,
+    uint32_t key_shift,
+    uint32_t key_thr,
+    SlotFn SLOT,
+    int32_t* __restrict__ rc,
+    int32_t* __restrict__ o,
+    int32_t* __restrict__ ci,
+    float* __restrict__ cv,
+    uint32_t cap,
+    int32_t* __restrict__ s_wbuf,
+    int32_t* __restrict__ s_cidx,
+    float* __restrict__ s_cval,
+    uint32_t* s_wcnt,
+    uint32_t* s_ccnt,
+    int32_t* s_wbase,
+    int32_t* s_cbase) {
+  const uint32_t tx = threadIdx.x;
   scan_slice(in, sl, [&](float v, uint32_t gi) {
-    const uint32_t kb = order_key16(v) >> LOW_BITS;
-    if (kb > thr) {
+    const uint32_t kb = order_key16(v) >> key_shift;
+    if (kb > key_thr) {
       // Winner outright: monotonicity of order_key16 guarantees it beats
       // every element of the threshold bin.
-      const uint32_t p = atomicAdd(&s_wcnt, 1u);
+      const uint32_t p = atomicAdd(s_wcnt, 1u);
       if (p < STAGE) {
         s_wbuf[p] = (int32_t)gi;
       } else {
-        const unsigned long long old = atomicAdd((unsigned long long*)rc, 1ull);
-        const uint32_t q = (uint32_t)old;
+        const uint32_t q = wave_alloc_cursor(rc, false);
         // The threshold guarantees q < TopK; the bound is belt-and-braces
         // so that no reachable state can scribble past the output row.
         if (q < TOPK) {
           o[q] = SLOT(gi);
         }
       }
-    } else if (kb == thr) {
-      const uint32_t p = atomicAdd(&s_ccnt, 1u);
+    } else if (kb == key_thr) {
+      const uint32_t p = atomicAdd(s_ccnt, 1u);
       if (p < STAGE) {
         s_cidx[p] = (int32_t)gi;
         s_cval[p] = v;
       } else {
-        const unsigned long long old = atomicAdd((unsigned long long*)rc, 1ull << 32);
-        const uint32_t q = (uint32_t)(old >> 32);
+        const uint32_t q = wave_alloc_cursor(rc, true);
         if (q < cap) {
           __hip_atomic_store(&ci[q], SLOT(gi), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           __hip_atomic_store(&cv[q], v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -699,8 +1010,8 @@ __global__ __launch_bounds__(BS) void k_scatter(
 
   __syncthreads();
 
-  const uint32_t wn = s_wcnt < STAGE ? s_wcnt : STAGE;
-  const uint32_t cn = s_ccnt < STAGE ? s_ccnt : STAGE;
+  const uint32_t wn = *s_wcnt < STAGE ? *s_wcnt : STAGE;
+  const uint32_t cn = *s_ccnt < STAGE ? *s_ccnt : STAGE;
 
   // Issue the page-table gathers first: they do not depend on the base this
   // block is about to reserve, so they overlap the atomic's round trip.
@@ -724,8 +1035,8 @@ __global__ __launch_bounds__(BS) void k_scatter(
   if (tx == 0) {
     const unsigned long long pack = ((unsigned long long)cn << 32) | (unsigned long long)wn;
     const unsigned long long old = atomicAdd((unsigned long long*)rc, pack);
-    s_wbase = (int32_t)(uint32_t)old;
-    s_cbase = (int32_t)(uint32_t)(old >> 32);
+    *s_wbase = (int32_t)(uint32_t)old;
+    *s_cbase = (int32_t)(uint32_t)(old >> 32);
   }
   __syncthreads();
 
@@ -733,81 +1044,372 @@ __global__ __launch_bounds__(BS) void k_scatter(
   for (uint32_t u = 0; u < PERT; ++u) {
     const uint32_t i = tx + u * BS;
     if (i < wn) {
-      const uint32_t p = (uint32_t)s_wbase + i;
+      const uint32_t p = (uint32_t)*s_wbase + i;
       if (p < TOPK) {
         o[p] = wslot[u];
       }
     }
     if (i < cn) {
-      const uint32_t q = (uint32_t)s_cbase + i;
+      const uint32_t q = (uint32_t)*s_cbase + i;
       if (q < cap) {
-        // The only bytes another block reads inside this kernel, which is why
-        // just these stores are agent-scope.
+        // A split row's last block reads them in the same launch.
         __hip_atomic_store(&ci[q], cslot[u], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store(&cv[q], cvalr[u], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       }
     }
   }
+}
 
-  // Release, the cheap way: the candidate stores above are already
-  // write-through to a coherent point, so waiting for them to retire is
-  // enough -- no __threadfence().
-  __builtin_amdgcn_s_waitcnt(/*vmcnt(0)*/ 0x0f70);
-  __syncthreads();
-  if (tx == 0) {
-    const uint32_t old = __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    // PRANK needs this block's arrival rank, the non-PRANK form only the
-    // is-last flag, and no form needs both, so they share s_last.
-    s_last = PRANK ? old : ((old + 1u == G) ? 1u : 0u);
+// The page-table lookup of a position in this block's slice.  PTMODE is a
+// template parameter and not a runtime flag for the same reason IN_LDS is in
+// refine_core: a runtime select would emit both forms.
+template <int PTMODE>
+struct SlotOf {
+  const int32_t* s_pt;
+  const int32_t* pt;
+  uint32_t pt_base, page_bits, page_mask;
+  __device__ __forceinline__ int32_t operator()(uint32_t p) const {
+    if constexpr (PTMODE == 2) {
+      return (s_pt[(p >> page_bits) - pt_base] << page_bits) | (int32_t)(p & page_mask);
+    } else {
+      return slot_of(pt, p, page_bits, page_mask);
+    }
   }
-  __syncthreads();
-  const uint32_t PB_N = (PBLK == 0 || (uint32_t)PBLK > G) ? G : (uint32_t)PBLK;
-  const uint32_t pfirst = G - PB_N;
-  const uint32_t pidx = s_last - pfirst;  // valid only if s_last>=pfirst
-  // Under PRANK the arrival counter stops being an election (one block
-  // continues, G-1 return) and becomes the arrival half of a row barrier.
-  if constexpr (PRANK) {
-    if (s_last < pfirst) {
-      return;
+};
+
+// K2a: threshold from ghist, then scatter winners + candidates (or count
+// SUB_BITS sub-bins when thr_count > REF_CAP so clustered rows never stream
+// tens of thousands of candidates in one block).  No spin barrier.
+template <int PTMODE>
+__global__ __launch_bounds__(BS) void k_scatter(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ row_ends,
+    const int32_t* __restrict__ page_table,
+    int32_t* __restrict__ out,
+    uint32_t* __restrict__ ghist,
+    int32_t* __restrict__ cursor,
+    int32_t* __restrict__ cand_idx,
+    float* __restrict__ cand_val,
+    int64_t lg_stride,
+    int64_t pt_stride,
+    uint32_t row_cap,
+    uint32_t page_bits,
+    uint32_t page_mask,
+    uint32_t cap,
+    uint32_t G,
+    uint32_t hcopies) {
+  __shared__ union {
+    uint32_t hist[HIST_BINS];
+    struct {
+      int32_t wbuf[STAGE];
+      int32_t cidx[STAGE];
+      float cval[STAGE];
+    } stage;
+  } s_pool;
+  __shared__ uint32_t s_grp[NWAVE];
+  __shared__ uint32_t s_thr, s_above;
+  __shared__ uint32_t s_wcnt, s_ccnt;
+  __shared__ int32_t s_wbase, s_cbase;
+  __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
+  __shared__ uint32_t s_sub[SUB_BINS];
+  uint32_t* const s_hist = s_pool.hist;
+
+  const uint32_t row = blockIdx.y;
+  const uint32_t g = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+
+  const int32_t rl_s = row_ends[row];
+  // A row's histogram is hcopies histograms its writers spread their atomics
+  // over; every read sums them.
+  const uint32_t* const crs_ptr =
+      (const uint32_t*)ghist + (size_t)row * GH_STRIDE * hcopies + GH_CRS_OFF + (tx & (WAVE - 1u));
+  // Issued before row_ends comes back: the address depends only on blockIdx.
+  // Later would serialise row_ends -> coarse bins -> fine group.
+  uint32_t pre_crs = 0u;
+  for (uint32_t c = 0; c < hcopies; ++c) {
+    pre_crs += crs_ptr[c * GH_STRIDE];
+  }
+  const uint32_t row_len = row_len_of(rl_s, row_cap);
+  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
+  int32_t* __restrict__ o = out + (size_t)row * TOPK;
+  if (row_len <= TOPK) {
+    // Rows short enough to need no selection: this kernel is their only
+    // writer, so it emits the whole row here.
+    for (uint32_t i = g * BS + tx; i < TOPK; i += G * BS) {
+      o[i] = i < row_len ? slot_of(pt, i, page_bits, page_mask) : -1;
     }
-    if (tx == 0) {
-      uint32_t v = __hip_atomic_load((uint32_t*)&rc[RC_ARR], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      while (v < G) {
-        __builtin_amdgcn_s_sleep(2);
-        v = __hip_atomic_load((uint32_t*)&rc[RC_ARR], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      }
-    }
-    __syncthreads();
-  } else if (!s_last) {
     return;
   }
 
-  // ACQUIRE side of the handshake: the cursor reads below are agent-scope
-  // atomics, so no fence of our own.
+  int32_t* __restrict__ rc = cursor + (size_t)row * RC_STRIDE;
 
-  static_assert(GH_STRIDE % 4u == 0u, "vectorised reset needs 4 | stride");
-  // Under PRANK the reset is spread over the row's blocks instead; the
-  // barrier above guarantees every block has finished reading it.
-  uint4* __restrict__ ghw4 = (uint4*)(ghist + (size_t)row * GH_STRIDE);
-  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-  for (uint32_t i = PRANK ? pidx * BS + tx : tx; i < GH_STRIDE / 4u; i += PRANK ? PB_N * BS : BS) {
-    ghw4[i] = z4;
+  // Issued first: independent of everything else, so the page-table staging
+  // rides along under the threshold search below.
+  const Slice sl = slice_of(row_len, g, G);
+  // First page-table entry this block can possibly touch.  Every position it
+  // emits is inside its own slice, so the window is [pt_base, pt_base+npt).
+  const uint32_t pt_base = (PTMODE == 2) ? (sl.start >> page_bits) : 0u;
+  if constexpr (PTMODE == 2) {
+    stage_pt_window(s_pt, pt, sl, pt_base, page_bits);
   }
 
-  const uint32_t above = (uint32_t)__hip_atomic_load(&rc[RC_WIN], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  const uint32_t nraw = (uint32_t)__hip_atomic_load(&rc[RC_CAND], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  // The candidate prefetch is issued alongside the two cursor reads rather
-  // than behind them.  Unconditionally in bounds (cap >= TOPK >= BS);
-  // entries at or past n are discarded.
-  const int32_t pre_slot = ld_idx(&cand_idx[(size_t)row * cap + tx]);
-  const float pre_val = ld_val(&cand_val[(size_t)row * cap + tx]);
-  __syncthreads();  // every thread has read them before they are cleared
-  if (!PRANK && tx == 0) {
+  const float* __restrict__ in = logits + (int64_t)row * lg_stride;
+  const uint32_t* __restrict__ gh = ghist + (size_t)row * GH_STRIDE * hcopies;
+  // Its two dependent loads overlap the page-table window staging above.
+  // Needs neither LDS nor a barrier.
+  const Thr th = find_thr_hier_impl(gh, hcopies, TOPK, pre_crs, row_len);
+  // The flat histogram is the fallback only.  Block-uniform.
+  const bool need_flat = (th.bin == HIER_BAD);
+
+  if (need_flat) {
+    for (uint32_t i = tx; i < HIST_BINS; i += BS) {
+      uint32_t n = 0u;
+      for (uint32_t c = 0; c < hcopies; ++c) {
+        n += gh[c * GH_STRIDE + i];
+      }
+      s_hist[i] = n;
+    }
+  }
+  if (tx == 0) {
+    s_thr = 0;
+    s_above = 0;
+    s_wcnt = 0;
+    s_ccnt = 0;
+  }
+  __syncthreads();
+
+  uint32_t thr_count = th.count;
+  if (need_flat) {
+    find_thr<HIST_BINS>(s_hist, s_grp, TOPK, &s_thr, &s_above);
+    thr_count = s_hist[s_thr];
+    __syncthreads();
+  }
+  const uint32_t thr = need_flat ? s_thr : th.bin;
+
+  if (thr_count > REF_CAP) {
+    for (uint32_t i = tx; i < SUB_BINS; i += BS) {
+      s_sub[i] = 0u;
+    }
+    __syncthreads();
+    scan_slice(in, sl, [&](float v, uint32_t) {
+      const uint32_t k = order_key16(v);
+      if ((k >> LOW_BITS) == thr) {
+        atomicAdd(&s_sub[(k >> SUB_SHIFT) & (SUB_BINS - 1u)], 1u);
+      }
+    });
+    __syncthreads();
+    if (tx < SUB_BINS && s_sub[tx] != 0u) {
+      atomicAdd((uint32_t*)&rc[RC_SUB + tx], s_sub[tx]);
+    }
+    if (g == 0u && tx == 0u) {
+      rc[RC_THR] = (int32_t)(thr + 1u);
+      rc[RC_ABOVE] = (int32_t)(need_flat ? s_above : th.above);
+    }
+    return;
+  }
+
+  int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
+  float* __restrict__ cv = cand_val + (size_t)row * cap;
+  scatter_slice(
+      in,
+      sl,
+      LOW_BITS,
+      thr,
+      SlotOf<PTMODE>{s_pt, pt, pt_base, page_bits, page_mask},
+      rc,
+      o,
+      ci,
+      cv,
+      cap,
+      s_pool.stage.wbuf,
+      s_pool.stage.cidx,
+      s_pool.stage.cval,
+      &s_wcnt,
+      &s_ccnt,
+      &s_wbase,
+      &s_cbase);
+}
+
+// K2b: parallel exact rank / refinement for scattered rows, or fine SUB_BITS
+// scatter + last-arriver refinement for crowded rows; resets ghist & cursor.
+template <int PTMODE>
+__global__ __launch_bounds__(BS) void k_refine(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ row_ends,
+    const int32_t* __restrict__ page_table,
+    int32_t* __restrict__ out,
+    uint32_t* __restrict__ ghist,
+    int32_t* __restrict__ cursor,
+    int32_t* __restrict__ cand_idx,
+    float* __restrict__ cand_val,
+    int64_t lg_stride,
+    int64_t pt_stride,
+    uint32_t row_cap,
+    uint32_t page_bits,
+    uint32_t page_mask,
+    uint32_t cap,
+    uint32_t G,
+    uint32_t hcopies) {
+  __shared__ union {
+    struct {
+      int32_t wbuf[STAGE];
+      int32_t cidx[STAGE];
+      float cval[STAGE];
+    } stage;
+    struct {
+      uint32_t key[REF_CAP];
+      int32_t slot[REF_CAP];
+    } ref;
+  } s_pool;
+  __shared__ uint32_t s_radix[RADIX];
+  __shared__ uint32_t s_grp[NWAVE];
+  __shared__ uint32_t s_thr, s_above, s_emit, s_last, s_nraw;
+  __shared__ uint32_t s_wcnt, s_ccnt;
+  __shared__ int32_t s_wbase, s_cbase;
+  __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
+
+  const uint32_t row = blockIdx.y;
+  const uint32_t g = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
+  if (row_len <= TOPK) {
+    return;
+  }
+  int32_t* __restrict__ rc = cursor + (size_t)row * RC_STRIDE;
+  int32_t* __restrict__ o = out + (size_t)row * TOPK;
+  int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
+  float* __restrict__ cv = cand_val + (size_t)row * cap;
+  const uint32_t split_flag = (uint32_t)rc[RC_THR];
+
+  static_assert(GH_STRIDE % 4u == 0u, "vectorised reset needs 4 | stride");
+  uint4* __restrict__ ghw4 = (uint4*)(ghist + (size_t)row * GH_STRIDE * hcopies);
+  for (uint32_t i = g * BS + tx; i < GH_STRIDE * hcopies / 4u; i += G * BS) {
+    ghw4[i] = make_uint4(0u, 0u, 0u, 0u);
+  }
+
+  if (split_flag == 0u) {
+    const int32_t pre_slot = ci[tx];
+    const float pre_val = cv[tx];
+    if (tx == 0) {
+      s_above = (uint32_t)__hip_atomic_load(&rc[RC_WIN], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      s_nraw = (uint32_t)__hip_atomic_load(&rc[RC_CAND], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    const uint32_t above = s_above;
+    const uint32_t nraw = s_nraw;
+    if (tx == 0) {
+      agent_release_fence();
+      const uint32_t d =
+          __hip_atomic_fetch_add((uint32_t*)&rc[RC_DEP], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      if (d + 1u == G) {
+        __hip_atomic_store(&rc[RC_WIN], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&rc[RC_CAND], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&rc[RC_DEP], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      }
+    }
+    const uint32_t n = nraw > cap ? cap : nraw;
+    const uint32_t remain = above < TOPK ? TOPK - above : 0u;
+    if (!(n <= RANK_CAP && remain != 0u && n > remain) && g != 0u) {
+      return;
+    }
+    refine_row<true>(
+        row,
+        above,
+        nraw,
+        cap,
+        cand_idx,
+        cand_val,
+        o,
+        s_radix,
+        s_grp,
+        s_pool.ref.key,
+        s_pool.ref.slot,
+        &s_thr,
+        &s_above,
+        &s_emit,
+        pre_slot,
+        pre_val,
+        g,
+        G);
+    return;
+  }
+
+  const Slice sl = slice_of(row_len, g, G);
+  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
+  const uint32_t pt_base = (PTMODE == 2) ? (sl.start >> page_bits) : 0u;
+  if constexpr (PTMODE == 2) {
+    stage_pt_window(s_pt, pt, sl, pt_base, page_bits);
+  }
+  const uint32_t lane = tx & (WAVE - 1u);
+  const uint32_t c = lane < SUB_BINS ? (uint32_t)rc[RC_SUB + lane] : 0u;
+  const uint32_t s = wave_suffix_sum(c);
+  uint32_t sn = __shfl_down(s, 1, WAVE);
+  if (lane == WAVE - 1u) {
+    sn = 0u;
+  }
+  const uint32_t want = TOPK - (uint32_t)rc[RC_ABOVE];
+  const uint64_t b = __ballot(s >= want && sn < want);
+  const uint32_t sub_thr = b ? (uint32_t)(__ffsll((unsigned long long)b) - 1) : 0u;
+  if (tx == 0) {
+    s_wcnt = 0;
+    s_ccnt = 0;
+  }
+  __syncthreads();
+
+  scatter_slice(
+      logits + (int64_t)row * lg_stride,
+      sl,
+      SUB_SHIFT,
+      ((split_flag - 1u) << SUB_BITS) | sub_thr,
+      SlotOf<PTMODE>{s_pt, pt, pt_base, page_bits, page_mask},
+      rc,
+      o,
+      ci,
+      cv,
+      cap,
+      s_pool.stage.wbuf,
+      s_pool.stage.cidx,
+      s_pool.stage.cval,
+      &s_wcnt,
+      &s_ccnt,
+      &s_wbase,
+      &s_cbase);
+
+  // Every wave publishes its global writes (and retires its ghist reads) at
+  // agent scope before thread 0 increments RC_ARR with ACQ_REL.  The last
+  // arriving block acquires agent-scope visibility across all consumer waves.
+  agent_release_fence();
+  __syncthreads();
+  if (tx == 0) {
+    const uint32_t old =
+        __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    s_last = (old + 1u == G) ? 1u : 0u;
+  }
+  __syncthreads();
+  if (!s_last) {
+    return;
+  }
+  agent_acquire_fence();
+
+  const int32_t pre_slot = ld_idx(&ci[tx]);
+  const float pre_val = ld_val(&cv[tx]);
+  if (tx == 0) {
+    s_above = (uint32_t)__hip_atomic_load(&rc[RC_WIN], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    s_nraw = (uint32_t)__hip_atomic_load(&rc[RC_CAND], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     rc[RC_WIN] = 0;
     rc[RC_CAND] = 0;
     rc[RC_ARR] = 0;
+    rc[RC_THR] = 0;
+    rc[RC_ABOVE] = 0;
+    int4* const sub4 = reinterpret_cast<int4*>(rc + RC_SUB);
+    for (uint32_t i = 0; i < SUB_BINS / 4u; ++i) {
+      sub4[i] = make_int4(0, 0, 0, 0);
+    }
   }
-  refine_row<PRANK>(
+  __syncthreads();
+  const uint32_t above = s_above;
+  const uint32_t nraw = s_nraw;
+  refine_row<false>(
       row,
       above,
       nraw,
@@ -817,74 +1419,240 @@ __global__ __launch_bounds__(BS) void k_scatter(
       o,
       s_radix,
       s_grp,
-      s_key,
-      s_slot,
+      s_pool.ref.key,
+      s_pool.ref.slot,
       &s_thr,
       &s_above,
       &s_emit,
       pre_slot,
       pre_val,
-      pidx,
-      PB_N);
-  // Departure half of the row barrier: the block that finishes first cannot
-  // reset the counters while the other G-1 are still reading them, so the
-  // last one out does it.
-  if constexpr (PRANK) {
-    __syncthreads();
-    if (tx == 0) {
-      const uint32_t d = __hip_atomic_fetch_add((uint32_t*)&rc[RC_DEP], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      if (d + 1u == PB_N) {
-        rc[RC_WIN] = 0;
-        rc[RC_CAND] = 0;
-        rc[RC_ARR] = 0;
-        rc[RC_DEP] = 0;
-      }
-    }
-  }
+      0u,
+      1u);
 }
 
-// PRANK liveness guard.
-inline bool prank_resident_ok(const void* fn, int blocks_per_row, int rows) {
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess) {
-    return false;
-  }
-  // Both queries are per-device constants but hipGetDeviceProperties is a
-  // heavyweight host call, and this runs once per launch -- once per DSA layer
-  // on any path that is not inside a captured graph.  Cache per device.
-  static constexpr int kMaxDev = 16;
-  static int s_cu[kMaxDev] = {0};
-  if (dev < 0 || dev >= kMaxDev) {
-    return false;
-  }
-  if (s_cu[dev] == 0) {
-    hipDeviceProp_t prop;
-    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
-      return false;
-    }
-    s_cu[dev] = prop.multiProcessorCount;
-  }
-  int per_cu = 0;
-  if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_cu, fn, (int)BS, 0) != hipSuccess) {
-    return false;
-  }
-  if (per_cu <= 0) {
-    return false;
-  }
-  // Conservative on purpose. Only the last PBLK blocks of a row spin (the
-  // earlier G - PBLK increment the arrival counter and return, freeing their
-  // slots), so the barrier needs PBLK * rows co-resident, not G * rows. The
-  // 4x margin at PBLK=16, G=64 is what absorbs the occupancy figure being a
-  // whole-device theoretical maximum that ignores concurrently resident work.
-  const long long slots = (long long)per_cu * (long long)s_cu[dev];
-  return (long long)blocks_per_row * (long long)rows <= slots;
-}
 }  // namespace dsa_gfx950::topk
 
-struct TopKTransformKernel {
-  /// PTMODE 2 stages a per-block page-table window in LDS.  Page-table strides
-  /// too wide for that fixed window use the numerically identical PTMODE 0
+/// The checked arguments of one k_scatter launch.
+struct ScatterLaunch {
+  dim3 grid;
+  hipStream_t stream;
+  int64_t lg_stride, pt_stride;
+  uint32_t row_cap, page_bits, page_mask, cap, G, hcopies;
+  bool use_pt_window;
+
+  /// PTMODE 2 stages a per-block page-table window in LDS.  Page tables too
+  /// wide for that fixed window use the numerically identical PTMODE 0
   /// global-gather specialization instead.
+  static ScatterLaunch prepare(
+      const tvm::ffi::TensorView logits,
+      const tvm::ffi::TensorView row_ends,
+      const tvm::ffi::TensorView page_table,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView ghist,
+      const tvm::ffi::TensorView cursor,
+      const tvm::ffi::TensorView cand_idx,
+      const tvm::ffi::TensorView cand_val,
+      int64_t g_per_row,
+      int64_t page_size) {
+    using namespace host;
+    namespace impl = dsa_gfx950::topk;
+
+    RuntimeCheck(logits.dim() == 2 && logits.stride(1) == 1, "logits must be [rows, width] with unit-stride rows");
+    RuntimeCheck(page_table.dim() == 2 && page_table.stride(1) == 1, "page_table must be [>=rows, width] with unit-stride rows");
+    RuntimeCheck(cand_idx.dim() == 2, "cand_idx must be [>=rows, cap]");
+    const int64_t R = logits.size(0);
+    RuntimeCheck(R >= 0 && R <= 65535, "rows must be in [0, 65535], got ", R);
+    RuntimeCheck(page_table.size(0) >= R, "page_table must have at least ", R, " rows");
+    const int64_t L = logits.stride(0);
+    const int64_t PTS = page_table.stride(0);
+    const int64_t cap = cand_idx.size(1);
+    RuntimeCheck(cap <= INT64_C(0xFFFFFFFF), "candidate capacity exceeds uint32 range");
+    RuntimeCheck(g_per_row >= 1 && g_per_row <= 65535, "g_per_row must be in [1, 65535], got ", g_per_row);
+    const uint32_t G = static_cast<uint32_t>(g_per_row);
+    RuntimeCheck(
+        page_size >= 1 && page_size <= (int64_t{1} << 30) && (page_size & (page_size - 1)) == 0,
+        "page_size must be a power of two in [1, 2^30], got ",
+        page_size);
+    uint32_t PB = 0;
+    for (int64_t ps = page_size; ps > 1; ps >>= 1) {
+      ++PB;
+    }
+    const uint32_t PM = (page_size > 1) ? static_cast<uint32_t>(page_size - 1) : 0u;
+
+    // The histogram width is a compile-time property of the kernel.  Getting
+    // it wrong on the host silently walks off the end of ghist and corrupts
+    // the buffers next to it, which is exactly what happened once already.
+    // A row may hold several histograms (writers spread their atomics over
+    // them); the kernel sums them.
+    RuntimeCheck(
+        ghist.dim() == 2 && ghist.size(0) == R && ghist.size(1) % static_cast<int64_t>(impl::GH_STRIDE) == 0 &&
+            ghist.size(1) > 0 && ghist.is_contiguous(),
+        "ghist must be a contiguous [rows, k * ",
+        impl::GH_STRIDE,
+        "]");
+    const int64_t hcopies = ghist.size(1) / static_cast<int64_t>(impl::GH_STRIDE);
+    // TOPK is compiled in and every row write is `out + row * TOPK`, so a
+    // narrower or shorter `out` overruns each row in turn.  The rest of these
+    // bound the tensors the kernel indexes by blockIdx.y or by `cap`; each one
+    // holds today only because fused_decode.py happens to allocate it that way.
+    RuntimeCheck(
+        out.dim() == 2 && out.size(0) >= R && out.size(1) == static_cast<int64_t>(impl::TOPK) && out.is_contiguous(),
+        "out must be a contiguous [>=rows, ",
+        impl::TOPK,
+        "], got a ",
+        out.dim(),
+        "-D tensor");
+    RuntimeCheck(
+        is_type<int32_t>(row_ends.dtype()) && row_ends.is_contiguous() && row_ends.numel() >= R,
+        "row_ends must be a contiguous int32 tensor with one entry per row");
+    // Candidate row r is at r * cap in both buffers.
+    RuntimeCheck(
+        cand_idx.size(0) >= R && cand_idx.is_contiguous() && cand_val.dim() == 2 && cand_val.size(0) >= R &&
+            cand_val.size(1) >= cap && cand_val.is_contiguous(),
+        "cand_idx and cand_val must be contiguous, one row per row, cand_val at least as wide as cand_idx (",
+        cap,
+        ")");
+    // The cursor carries the same zero-in/zero-out invariant as ghist.
+    RuntimeCheck(
+        cursor.numel() == R * static_cast<int64_t>(impl::RC_STRIDE) && cursor.is_contiguous(),
+        "cursor must be a contiguous [rows, ",
+        impl::RC_STRIDE,
+        "], got ",
+        cursor.numel(),
+        " elements for ",
+        R,
+        " rows");
+    // A row's keys end at the narrower view, whatever the row strides.
+    const int64_t pt_cap = (page_table.size(1) > (INT64_MAX >> PB)) ? INT64_MAX : (page_table.size(1) << PB);
+    const int64_t row_cap = std::min<int64_t>(logits.size(1), pt_cap);
+    RuntimeCheck(row_cap >= 0 && row_cap <= INT64_C(0xFFFFFFFF), "row_cap exceeds uint32 range");
+    // A row's threshold bin may hold all its keys, and candidates past cap are dropped.
+    RuntimeCheck(
+        cap >= static_cast<int64_t>(impl::TOPK) && cap >= row_cap,
+        "candidate capacity must be >= TopK and >= the row width ",
+        row_cap,
+        ", got ",
+        cap);
+    // Every pointer below is a static_cast, which validates nothing -- unlike
+    // the data_ptr<T>() these replaced. page_table is the one a caller supplies.
+    RuntimeCheck(
+        is_type<fp32_t>(logits.dtype()) && is_type<int32_t>(out.dtype()) && is_type<int32_t>(page_table.dtype()) &&
+            is_type<int32_t>(ghist.dtype()) && is_type<int32_t>(cursor.dtype()) && is_type<int32_t>(cand_idx.dtype()) &&
+            is_type<fp32_t>(cand_val.dtype()),
+        "logits/cand_val must be fp32 and out/page_table/ghist/cursor/cand_idx int32");
+    const DLDevice dev = logits.device();
+    RuntimeCheck(
+        dev.device_type == kDLCUDA || dev.device_type == kDLROCM, "topk_transform operands must reside on a GPU");
+    auto same_dev = [&](const tvm::ffi::TensorView& t) {
+      const DLDevice td = t.device();
+      return td.device_type == dev.device_type && td.device_id == dev.device_id;
+    };
+    RuntimeCheck(
+        same_dev(row_ends) && same_dev(page_table) && same_dev(out) && same_dev(ghist) && same_dev(cursor) &&
+            same_dev(cand_idx) && same_dev(cand_val),
+        "all topk_transform operands must be on the same GPU device as logits");
+    RuntimeCheck(
+        (reinterpret_cast<uintptr_t>(ghist.data_ptr()) % 16 == 0) &&
+            (reinterpret_cast<uintptr_t>(cursor.data_ptr()) % 16 == 0),
+        "ghist and cursor must be 16-byte aligned");
+
+    // PTMODE 2 is faster when its per-block page-table slice fits in LDS.  The
+    // page-table width is a static graph property while row_ends is replay-time
+    // data, so use the width as the conservative upper bound.  PTMODE 0 has no
+    // page-table-width limit.
+    const int64_t PTC = page_table.size(1);
+    const bool use_pt_window =
+        (PTC + static_cast<int64_t>(G) - 1) / static_cast<int64_t>(G) + 2 <= static_cast<int64_t>(impl::PT_WIN);
+
+    return ScatterLaunch{
+        dim3(static_cast<unsigned>(G), static_cast<unsigned>(R), 1),
+        LaunchKernel::resolve_device(logits.device()),
+        L,
+        PTS,
+        static_cast<uint32_t>(row_cap),
+        PB,
+        PM,
+        static_cast<uint32_t>(cap),
+        G,
+        static_cast<uint32_t>(hcopies),
+        use_pt_window};
+  }
+};
+
+#define SGL_DSA_SCATTER_ARGS                                                                                           \
+  s.grid, dim3(dsa_gfx950::topk::BS, 1, 1), 0, s.stream, static_cast<fp32_t*>(logits.data_ptr()),                      \
+      static_cast<int32_t*>(row_ends.data_ptr()), static_cast<int32_t*>(page_table.data_ptr()),                        \
+      static_cast<int32_t*>(out.data_ptr()), static_cast<uint32_t*>(ghist.data_ptr()),                                 \
+      static_cast<int32_t*>(cursor.data_ptr()), static_cast<int32_t*>(cand_idx.data_ptr()),                            \
+      static_cast<fp32_t*>(cand_val.data_ptr()), s.lg_stride, s.pt_stride, s.row_cap, s.page_bits, s.page_mask, s.cap, \
+      s.G, s.hcopies
+
+/// The selection from the row histograms in ghist: k_map_short for <=2048,
+/// otherwise k_scatter + k_refine (with SUB_BITS splitting for crowded bins).
+inline void launch_select(
+    const ScatterLaunch& s,
+    const tvm::ffi::TensorView logits,
+    const tvm::ffi::TensorView row_ends,
+    const tvm::ffi::TensorView page_table,
+    const tvm::ffi::TensorView out,
+    const tvm::ffi::TensorView ghist,
+    const tvm::ffi::TensorView cursor,
+    const tvm::ffi::TensorView cand_idx,
+    const tvm::ffi::TensorView cand_val) {
+  namespace impl = dsa_gfx950::topk;
+  if (s.grid.y == 0) {
+    return;
+  }
+  if (s.row_cap <= impl::TOPK) {
+    const dim3 map_grid((impl::TOPK + impl::BS - 1u) / impl::BS, s.grid.y, 1);
+    hipLaunchKernelGGL(
+        impl::k_map_short,
+        map_grid,
+        dim3(impl::BS, 1, 1),
+        0,
+        s.stream,
+        static_cast<int32_t*>(row_ends.data_ptr()),
+        static_cast<int32_t*>(page_table.data_ptr()),
+        static_cast<int32_t*>(out.data_ptr()),
+        s.pt_stride,
+        s.row_cap,
+        s.page_bits,
+        s.page_mask);
+    return;
+  }
+  if (s.use_pt_window) {
+    hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
+    hipLaunchKernelGGL((impl::k_refine<2>), SGL_DSA_SCATTER_ARGS);
+  } else {
+    hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
+    hipLaunchKernelGGL((impl::k_refine<0>), SGL_DSA_SCATTER_ARGS);
+  }
+}
+
+struct TopKTransformKernel {
+  /// The top-k of paged_mqa_logits.cuh's logits, from the histogram it built.
+  static void
+  run(const tvm::ffi::TensorView logits,
+      const tvm::ffi::TensorView row_ends,
+      const tvm::ffi::TensorView page_table,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView ghist,
+      const tvm::ffi::TensorView cursor,
+      const tvm::ffi::TensorView cand_idx,
+      const tvm::ffi::TensorView cand_val,
+      int64_t g_per_row,
+      int64_t page_size) {
+    using namespace host;
+    const ScatterLaunch s = ScatterLaunch::prepare(
+        logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val, g_per_row, page_size);
+    launch_select(s, logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val);
+    RuntimeDeviceCheck();
+  }
+};
+
+struct TopKFromLogitsKernel {
+  /// The top-k of any [rows, width] fp32 logits: their row histograms, then
+  /// the selection from them.
   static void
   run(const tvm::ffi::TensorView logits,
       const tvm::ffi::TensorView row_ends,
@@ -898,116 +1666,85 @@ struct TopKTransformKernel {
       int64_t page_size) {
     using namespace host;
     namespace impl = dsa_gfx950::topk;
-
-    const int64_t R = logits.size(0);
-    const int64_t L = logits.stride(0);
-    const int64_t PTS = page_table.stride(0);
-    RuntimeCheck(cand_idx.dim() == 2, "cand_idx must be [>=rows, cap]");
-    const int64_t cap = cand_idx.size(1);
-    const uint32_t G = static_cast<uint32_t>(g_per_row);
-    // page_size must be 1 or a power of two; both give the identical mapping.
-    uint32_t PB = 0;
-    for (int64_t ps = page_size; ps > 1; ps >>= 1) {
-      ++PB;
+    const ScatterLaunch s = ScatterLaunch::prepare(
+        logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val, g_per_row, page_size);
+    if (s.grid.y == 0) {
+      return;
     }
-    const uint32_t PM = (page_size > 1) ? static_cast<uint32_t>(page_size - 1) : 0u;
-    RuntimeCheck(
-        (page_size & (page_size - 1)) == 0 && page_size >= 1, "page_size must be a power of two, got ", page_size);
-
-    // The histogram width is a compile-time property of the kernel.  Getting
-    // it wrong on the host silently walks off the end of ghist and corrupts
-    // the buffers next to it, which is exactly what happened once already.
-    RuntimeCheck(
-        ghist.numel() == R * static_cast<int64_t>(impl::GH_STRIDE),
-        "ghist must be [rows, ",
-        impl::GH_STRIDE,
-        "], got ",
-        ghist.numel());
-    // TOPK is compiled in and every row write is `out + row * TOPK`, so a
-    // narrower or shorter `out` overruns each row in turn.  The rest of these
-    // bound the tensors the kernel indexes by blockIdx.y or by `cap`; each one
-    // holds today only because fused_decode.py happens to allocate it that way.
-    RuntimeCheck(
-        out.dim() == 2 && out.size(0) >= R && out.size(1) == static_cast<int64_t>(impl::TOPK),
-        "out must be [>=rows, ",
-        impl::TOPK,
-        "], got a ",
-        out.dim(),
-        "-D tensor");
-    RuntimeCheck(
-        is_type<int32_t>(row_ends.dtype()) && row_ends.is_contiguous() && row_ends.numel() >= R,
-        "row_ends must be a contiguous int32 tensor with one entry per row");
-    RuntimeCheck(page_table.dim() == 2 && page_table.size(0) >= R, "page_table must be [>=rows, width]");
-    RuntimeCheck(
-        cand_val.dim() == 2 && cand_val.size(0) >= R && cand_val.size(1) >= cap,
-        "cand_val must be at least as wide as cand_idx (",
-        cap,
-        ")");
-    RuntimeCheck(cand_idx.size(0) >= R, "cand_idx must have one row per row");
-    // scan_slice reads the row base as float4, so the row stride has to keep
-    // that base 16B-aligned; the slice starts are multiples of 4 by construction.
-    RuntimeCheck(
-        logits.stride(1) == 1 && L % 4 == 0,
-        "logits rows must be unit-stride with a stride(0) divisible by 4, got ",
-        L);
-    // The cursor carries the same zero-in/zero-out invariant as ghist, and the
-    // consequence of getting it wrong is worse: under PRANK a stale arrival
-    // counter hangs the row barrier rather than returning a wrong answer.
-    RuntimeCheck(
-        cursor.numel() == R * static_cast<int64_t>(impl::RC_STRIDE),
-        "cursor must be [rows, ",
-        impl::RC_STRIDE,
-        "], got ",
-        cursor.numel(),
-        " elements for ",
-        R,
-        " rows");
-    RuntimeCheck(cap >= static_cast<int64_t>(impl::TOPK), "candidate capacity must be >= TopK");
-    // Every pointer below is a static_cast, which validates nothing -- unlike
-    // the data_ptr<T>() these replaced. page_table is the one a caller supplies.
-    RuntimeCheck(
-        is_type<fp32_t>(logits.dtype()) && is_type<int32_t>(out.dtype()) && is_type<int32_t>(page_table.dtype()) &&
-            is_type<int32_t>(ghist.dtype()) && is_type<int32_t>(cursor.dtype()) && is_type<int32_t>(cand_idx.dtype()) &&
-            is_type<fp32_t>(cand_val.dtype()),
-        "logits/cand_val must be fp32 and out/page_table/ghist/cursor/cand_idx int32");
-
-    // PTMODE 2 is faster when its per-block page-table slice fits in LDS.  PTS
-    // is a static graph property while row_ends is replay-time data, so use PTS
-    // as the conservative upper bound.  PTMODE 0 has no page-table-width limit.
-    const bool use_pt_window =
-        (PTS + static_cast<int64_t>(G) - 1) / static_cast<int64_t>(G) + 2 <= static_cast<int64_t>(impl::PT_WIN);
-
-    const auto stream = LaunchKernel::resolve_device(logits.device());
-    dim3 grid(static_cast<unsigned>(G), static_cast<unsigned>(R), 1);
-    dim3 blk(impl::BS, 1, 1);
-#define SGL_DSA_SCATTER_ARGS                                                                                 \
-  grid, blk, 0, stream, static_cast<fp32_t*>(logits.data_ptr()), static_cast<int32_t*>(row_ends.data_ptr()), \
-      static_cast<int32_t*>(page_table.data_ptr()), static_cast<int32_t*>(out.data_ptr()),                   \
-      static_cast<uint32_t*>(ghist.data_ptr()), static_cast<int32_t*>(cursor.data_ptr()),                    \
-      static_cast<int32_t*>(cand_idx.data_ptr()), static_cast<fp32_t*>(cand_val.data_ptr()), L, PTS, PB, PM, \
-      static_cast<uint32_t>(cap), G
-
-    // The persistent-rank tail finishes the exact rank behind a row barrier, so
-    // its blocks must be co-resident.  When they would not be, the ordinary
-    // kernel-boundary form is launched instead and the selector cannot hang.
-    if (use_pt_window &&
-        impl::prank_resident_ok(
-            reinterpret_cast<const void*>(impl::k_scatter<2, true, 16>), static_cast<int>(G), static_cast<int>(R))) {
-      hipLaunchKernelGGL((impl::k_scatter<2, true, 16>), SGL_DSA_SCATTER_ARGS);
-    } else if (use_pt_window) {
-      hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
-    } else if (impl::prank_resident_ok(
-                   reinterpret_cast<const void*>(impl::k_scatter<0, true, 16>),
-                   static_cast<int>(G),
-                   static_cast<int>(R))) {
-      hipLaunchKernelGGL((impl::k_scatter<0, true, 16>), SGL_DSA_SCATTER_ARGS);
-    } else {
-      hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
+    if (s.row_cap <= impl::TOPK) {
+      const dim3 map_grid((impl::TOPK + impl::BS - 1u) / impl::BS, s.grid.y, 1);
+      hipLaunchKernelGGL(
+          impl::k_map_short,
+          map_grid,
+          dim3(impl::BS, 1, 1),
+          0,
+          s.stream,
+          static_cast<int32_t*>(row_ends.data_ptr()),
+          static_cast<int32_t*>(page_table.data_ptr()),
+          static_cast<int32_t*>(out.data_ptr()),
+          s.pt_stride,
+          s.row_cap,
+          s.page_bits,
+          s.page_mask);
+      RuntimeDeviceCheck();
+      return;
     }
+    if (s.row_cap <= impl::SINGLE_BLOCK_MAX_CAP) {
+      const dim3 sb_grid(1, s.grid.y, 1);
+      if (s.row_cap <= 4096u) {
+        hipLaunchKernelGGL(
+            (impl::k_topk_single_block<512u, 8u>),
+            sb_grid,
+            dim3(512, 1, 1),
+            0,
+            s.stream,
+            static_cast<fp32_t*>(logits.data_ptr()),
+            static_cast<int32_t*>(row_ends.data_ptr()),
+            static_cast<int32_t*>(page_table.data_ptr()),
+            static_cast<int32_t*>(out.data_ptr()),
+            s.lg_stride,
+            s.pt_stride,
+            s.row_cap,
+            s.page_bits,
+            s.page_mask);
+      } else {
+        hipLaunchKernelGGL(
+            (impl::k_topk_single_block<1024u, 8u>),
+            sb_grid,
+            dim3(1024, 1, 1),
+            0,
+            s.stream,
+            static_cast<fp32_t*>(logits.data_ptr()),
+            static_cast<int32_t*>(row_ends.data_ptr()),
+            static_cast<int32_t*>(page_table.data_ptr()),
+            static_cast<int32_t*>(out.data_ptr()),
+            s.lg_stride,
+            s.pt_stride,
+            s.row_cap,
+            s.page_bits,
+            s.page_mask);
+      }
+      RuntimeDeviceCheck();
+      return;
+    }
+    hipLaunchKernelGGL(
+        impl::k_hist,
+        s.grid,
+        dim3(impl::BS, 1, 1),
+        0,
+        s.stream,
+        static_cast<fp32_t*>(logits.data_ptr()),
+        static_cast<int32_t*>(row_ends.data_ptr()),
+        static_cast<uint32_t*>(ghist.data_ptr()),
+        s.lg_stride,
+        s.row_cap,
+        s.G,
+        s.hcopies);
+    launch_select(s, logits, row_ends, page_table, out, ghist, cursor, cand_idx, cand_val);
     RuntimeDeviceCheck();
-#undef SGL_DSA_SCATTER_ARGS
   }
 };
+#undef SGL_DSA_SCATTER_ARGS
 
 struct TopKHistStride {
   /// Row stride of the ghist workspace = fine bins + the coarse summary.

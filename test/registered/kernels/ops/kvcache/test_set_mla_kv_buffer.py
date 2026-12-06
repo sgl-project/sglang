@@ -5,6 +5,9 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    _set_mla_kv_buffer_impl,
+    set_mla_kv_buffer_fp8_ds_mla_covered,
+    set_mla_kv_buffer_fp8_ds_mla_triton,
     set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -13,6 +16,9 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
 from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
     can_use_set_mla_kv_buffer,
     set_mla_kv_buffer,
+)
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+    quantize_k_cache_separate,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
@@ -334,6 +340,59 @@ def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
     torch.testing.assert_close(kv_buffer, expected, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.skipif(
+    torch.version.hip is None, reason="only the ROCm DSA pool writes through it"
+)
+@pytest.mark.parametrize("scale_ue8m0", [True, False])
+@pytest.mark.parametrize("dcp_world_size,dcp_rank", [(1, 0), (4, 0), (4, 3)])
+def test_set_mla_kv_buffer_fp8_ds_mla_matches_quantize_then_scatter(
+    scale_ue8m0, dcp_world_size, dcp_rank
+):
+    """The one-launch fp8_ds_mla write stores the bytes of quantize_k_cache_separate
+    plus the row scatter, at the same rows: the reserved slot 0 and the rows of
+    other DCP ranks stay untouched, a zero tile takes the scale floor, and the
+    RoPE rows are a column slice of the kv_a output, as the model passes them."""
+    nope_dim, rope_dim = 512, 64
+    loc = torch.tensor(
+        [0, 1, 2, 3, 4, 7, 9, 14, dcp_world_size * CACHE_SIZE - 1],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    torch.manual_seed(dcp_rank)
+    kv_a = torch.randn(loc.numel(), nope_dim + rope_dim, device=DEVICE) * 4
+    kv_a[3, :128] = 0
+    kv_a[4, 128:256] *= 1000
+    kv_a = kv_a.bfloat16()
+    k_nope, k_rope = kv_a[:, :nope_dim].contiguous(), kv_a[:, nope_dim:]
+    pool = torch.randint(0, 256, (CACHE_SIZE, 1, 656), dtype=torch.uint8, device=DEVICE)
+    assert set_mla_kv_buffer_fp8_ds_mla_covered(pool, k_nope, k_rope)
+    expected = pool.clone()
+    nope_part, rope_part = quantize_k_cache_separate(
+        k_nope, k_rope, scale_ue8m0=scale_ue8m0
+    )
+    _set_mla_kv_buffer_impl(
+        expected,
+        loc,
+        nope_part,
+        rope_part,
+        reserved_skip_index=0,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+    )
+
+    set_mla_kv_buffer_fp8_ds_mla_triton(
+        pool,
+        loc,
+        k_nope,
+        k_rope,
+        scale_ue8m0=scale_ue8m0,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+    )
+
+    assert torch.equal(pool, expected)
+
+
 def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():
     cache_k_nope = torch.randn((4, 1, 16), dtype=torch.float32, device=DEVICE)
     cache_k_rope = torch.randn((4, 1, 4), dtype=torch.float32, device=DEVICE)
@@ -398,6 +457,38 @@ def test_can_use_set_mla_kv_buffer():
     assert can_use_set_mla_kv_buffer(1024, 128)  # bf16 (512,64)
     assert can_use_set_mla_kv_buffer(528, 128)  # fp8 byte layout
     assert not can_use_set_mla_kv_buffer(13, 8)  # not multiple of 4
+
+
+def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP required")
+    kv_raw = torch.full((16 * 656 + 4,), 0x5A, dtype=torch.uint8, device="cuda")
+    kv = kv_raw[: 16 * 656].view(16, 1, 656)
+    k_nope = torch.randn((4, 512), dtype=torch.bfloat16, device="cuda")
+    k_rope = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
+    # Unaligned storage offset and zero nope width must be declined.
+    unaligned = kv_raw[1 : 1 + 16 * 656].view(16, 1, 656)
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(unaligned, k_nope, k_rope)
+    zero_nope = torch.empty((4, 0), dtype=torch.bfloat16, device="cuda")
+    zero_kv = torch.empty((16, 1, 128), dtype=torch.uint8, device="cuda")
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(zero_kv, zero_nope, k_rope)
+
+    # Negative locs are skipped safely and strided loc[::2] reads the strided entries.
+    backing = torch.tensor([-5, 99, 2, 99, 0, 99, 7, 99], dtype=torch.int64, device="cuda")
+    loc = backing[::2]
+    set_mla_kv_buffer_fp8_ds_mla_triton(
+        kv,
+        loc,
+        k_nope,
+        k_rope,
+        scale_ue8m0=False,
+        dcp_world_size=1,
+        dcp_rank=0,
+        reserved_skip_index=0,
+    )
+    # Slots 0 and 1 untouched (0 skipped by reserved_skip_index, -5 skipped as negative).
+    assert (kv[0] == 0x5A).all() and (kv[1] == 0x5A).all()
+    assert not (kv[2] == 0x5A).all() and not (kv[7] == 0x5A).all()
 
 
 if __name__ == "__main__":
