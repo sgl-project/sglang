@@ -373,6 +373,7 @@ void moe_align_block_size(
     torch::Tensor cumsum_buffer,
     bool pad_sorted_token_ids,
     bool ignore_invalid_expert) {
+  TORCH_CHECK(block_size >= 1, "moe_align_block_size: block_size must be at least 1, got ", block_size);
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   int threads = 1024;

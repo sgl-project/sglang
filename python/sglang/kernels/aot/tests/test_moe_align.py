@@ -128,6 +128,37 @@ def test_moe_align_block_size_compare_implementations(
     )
 
 
+def test_moe_align_block_size_rejects_zero_and_accepts_positive_control():
+    topk_ids = torch.zeros(8, 4, dtype=torch.int32, device="cuda")
+    sorted_ids = torch.zeros(152, dtype=torch.int32, device="cuda")
+    expert_ids = torch.zeros(10, dtype=torch.int32, device="cuda")
+    num_tokens_post_pad = torch.zeros(1, dtype=torch.int32, device="cuda")
+    cumsum_buffer = torch.zeros(10, dtype=torch.int32, device="cuda")
+
+    with pytest.raises(RuntimeError, match="block_size must be at least 1"):
+        moe_align_block_size(
+            topk_ids,
+            8,
+            0,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            cumsum_buffer,
+        )
+
+    moe_align_block_size(
+        topk_ids,
+        8,
+        16,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        cumsum_buffer,
+    )
+    torch.cuda.synchronize()
+    assert num_tokens_post_pad.item() == 32
+
+
 @pytest.mark.parametrize("m", [1, 33, 64, 222])
 @pytest.mark.parametrize("topk", [2, 6])
 @pytest.mark.parametrize("k", [128, 511, 1024])
