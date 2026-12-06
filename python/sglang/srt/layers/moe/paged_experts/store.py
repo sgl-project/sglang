@@ -42,6 +42,12 @@ def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     as their model, so that sync happens only at exit or in tests.
     """
     nbytes = math.prod(shape) * dtype.itemsize
+    from sglang.srt.utils import is_npu
+
+    if is_npu():
+        from sglang.kernels.ops.moe.paged_experts_npu import alloc_pinned_npu_host
+
+        return alloc_pinned_npu_host(shape, dtype)
     fd = os.memfd_create("sglang-paged-experts", os.MFD_CLOEXEC)
     try:
         os.ftruncate(fd, nbytes)
@@ -113,6 +119,7 @@ class HostExpertStore:
             name: self._alloc((num_experts, *shape), dtype)
             for name, (shape, dtype) in rows.items()
         }
+        self.opaque_formats: Dict[str, Tuple[Tuple[int, ...], torch.dtype, int]] = {}
 
     def _alloc(self, shape, dtype: torch.dtype) -> torch.Tensor:
         if math.prod(shape) == 0:
@@ -133,8 +140,22 @@ class HostExpertStore:
         """Copy each ``(expert, slot)`` pair's expert, of every paged tensor, into its slot."""
         for name, host in self.host.items():
             gpu = getattr(layer, name).data
-            for expert, slot in loads:
-                gpu[slot].copy_(host[expert], non_blocking=True)
+            if name in self.opaque_formats:
+                from sglang.kernels.ops.moe.paged_experts_npu import (
+                    npu_copy_storage_h2d,
+                )
+
+                for expert, slot in loads:
+                    npu_copy_storage_h2d(
+                        gpu,
+                        host[expert : expert + 1],
+                        num_rows=1,
+                        slot_offset=slot,
+                        non_blocking=True,
+                    )
+            else:
+                for expert, slot in loads:
+                    gpu[slot].copy_(host[expert], non_blocking=True)
 
     def bind_device_gather(self, layer) -> None:
         """Prepare ``gather``; called once the layer's tensors are final. The gather kernel
@@ -149,14 +170,15 @@ class HostExpertStore:
             row_bytes = host[0].numel() * host.element_size()
             if row_bytes == 0:
                 continue  # e.g. GPTQ without act-order keeps empty g_idx tensors
-            if not (gpu.is_contiguous() and row_bytes % 2 == 0):
+            opaque = name in self.opaque_formats
+            if (not opaque and not gpu.is_contiguous()) or row_bytes % 2 != 0:
                 raise RuntimeError(
-                    f"Paged experts: CUDA graphs need contiguous expert rows of an even "
+                    f"Paged experts: CUDA/NPU graphs need contiguous expert rows of an even "
                     f"size; {name} has {row_bytes} bytes per expert, "
                     f"contiguous={gpu.is_contiguous()}"
                 )
             hosts.append(paged_experts_host_device_pointer(host))
-            gpus.append(gpu.data_ptr())
+            gpus.append(gpu.untyped_storage().data_ptr() if opaque else gpu.data_ptr())
             sizes.append(row_bytes)
         self._gather_args = [
             torch.tensor(v, dtype=torch.int64, device=gpu.device)

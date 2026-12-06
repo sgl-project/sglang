@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.hardware_backend.npu.moe.paged_experts import AscendRunnerContract
 from sglang.srt.layers.moe.paged_experts import (
     PagedExpertsMoEMethod,
     disk_tier,
@@ -295,6 +296,33 @@ class TestPagedForward(CustomTestCase):
                         self.assertLess(
                             method.base_method.rows, 2 * d.topk_output.topk_ids.numel()
                         )
+
+
+class TestAscendContract(CustomTestCase):
+    def test_runner_config(self):
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        contract = AscendRunnerContract()
+        config = contract.runner_config(MoeRunnerConfig(num_experts=E), K)
+        self.assertTrue(contract.combines)
+        self.assertFalse(contract.drops_outside)
+        self.assertEqual(config.num_experts, K)
+        self.assertEqual(config.num_local_experts, K)
+        self.assertFalse(config.no_combine)
+
+    def test_validate_allows_graphs_and_nz_weights(self):
+        """With NPU device-side kernels and FRACTAL_NZ support, AscendRunnerContract
+        accepts graph execution and NZ weights while still enforcing deterministic-inference
+        restrictions inherited from CombiningContract."""
+        AscendRunnerContract().validate(_exec())
+        with self.assertRaisesRegex(RuntimeError, "--enable-deterministic-inference"):
+            AscendRunnerContract().validate(
+                SimpleNamespace(
+                    deterministic=SimpleNamespace(
+                        enable_deterministic_inference=True
+                    )
+                )
+            )
 
 
 class _FakeCombining(CombiningContract):

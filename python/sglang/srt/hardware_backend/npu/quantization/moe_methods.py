@@ -41,6 +41,15 @@ if is_npu():
 logger = logging.getLogger(__name__)
 
 
+def _is_paged_experts_enabled() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        return bool(get_exec().moe.enable_paged_experts)
+    except Exception:
+        return False
+
+
 _DEFAULT_DYNAMIC_QUANT = object()
 
 
@@ -720,7 +729,9 @@ class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
+        if not _is_paged_experts_enabled() and prepare_mega_moe_arch22_weights(
+            layer, weight_prefix, weight.data
+        ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
@@ -828,7 +839,7 @@ class NPUW4A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if prepare_mega_moe_arch22_weights(
+        if not _is_paged_experts_enabled() and prepare_mega_moe_arch22_weights(
             layer, weight_prefix, weight.data, packed_int4=True
         ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
@@ -1099,7 +1110,7 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         self._validate_weight_prefix(layer, weight_prefix)
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        if prepare_mega_moe_arch22_weights(
+        if not _is_paged_experts_enabled() and prepare_mega_moe_arch22_weights(
             layer, weight_prefix, weight.data.transpose(1, 2)
         ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
