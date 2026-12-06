@@ -1900,6 +1900,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
             speculative_algorithm=None,
             enable_prefill_cp=False,
             attn_cp_size=1,
+            dcp_size=1,
         )
         for is_hip in (False, True):
             with patch(
@@ -1937,6 +1938,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
             speculative_algorithm=None,
             enable_prefill_cp=False,
             attn_cp_size=1,
+            dcp_size=1,
         )
         self.assertEqual(
             collect_model_override_declarations("NemotronForDecision", args, config), []
@@ -1958,6 +1960,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
             speculative_algorithm=None,
             enable_prefill_cp=False,
             attn_cp_size=1,
+            dcp_size=1,
         )
         self.assertEqual(
             collect_model_override_declarations("NemotronForDecision", args, config), []
@@ -1979,49 +1982,183 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     [],
                 )
 
-    def test_registered_guard_rejects_active_prefill_cp(self):
+    def test_registered_guard_rejects_context_and_decode_context_parallelism(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)
         base = dict(
             dllm_algorithm=None,
             speculative_algorithm=None,
+            tp_size=1,
             enable_prefill_cp=False,
             attn_cp_size=1,
+            dcp_size=1,
         )
         with override_platform(is_cuda=True, is_hip=False):
-            for enable_prefill_cp, attn_cp_size in (
-                (False, 1),
-                (True, 1),
-                (False, 2),
+            for overrides in (
+                dict(enable_prefill_cp=False, attn_cp_size=1, dcp_size=1),
+                dict(enable_prefill_cp=True, attn_cp_size=1, dcp_size=1),
+                dict(tp_size=2, enable_prefill_cp=False, attn_cp_size=1, dcp_size=1),
             ):
-                with self.subTest(
-                    enable_prefill_cp=enable_prefill_cp, attn_cp_size=attn_cp_size
-                ):
-                    allowed = SimpleNamespace(
-                        **{
-                            **base,
-                            "enable_prefill_cp": enable_prefill_cp,
-                            "attn_cp_size": attn_cp_size,
-                        }
-                    )
+                with self.subTest(allowed=overrides):
+                    allowed = SimpleNamespace(**{**base, **overrides})
                     self.assertEqual(
                         collect_model_override_declarations(
                             "NemotronForDecision", allowed, config
                         ),
                         [],
                     )
-            invalid = SimpleNamespace(
-                **{**base, "enable_prefill_cp": True, "attn_cp_size": 2}
-            )
-            with self.assertRaisesRegex(ValueError, "prefill context parallelism"):
-                collect_model_override_declarations(
-                    "NemotronForDecision", invalid, config
+            for overrides in (
+                dict(tp_size=2, enable_prefill_cp=True, attn_cp_size=2, dcp_size=1),
+                dict(tp_size=2, enable_prefill_cp=False, attn_cp_size=2, dcp_size=1),
+                dict(tp_size=2, enable_prefill_cp=False, attn_cp_size=1, dcp_size=2),
+            ):
+                with self.subTest(rejected=overrides):
+                    invalid = SimpleNamespace(**{**base, **overrides})
+                    with self.assertRaisesRegex(
+                        ValueError, "context parallelism or decode context parallelism"
+                    ):
+                        collect_model_override_declarations(
+                            "NemotronForDecision", invalid, config
+                        )
+                    self.assertEqual(
+                        collect_model_override_declarations(
+                            "Ministral3ForCausalLM", invalid, config
+                        ),
+                        [],
+                    )
+
+    def test_resolve_once_rejects_context_and_decode_context_parallelism(self):
+        from pathlib import Path
+
+        from transformers import Ministral3Config
+
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.layers.cp.base import is_cp_enabled
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        self.addCleanup(reset_context)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Ministral3Config(
+                architectures=["NemotronForDecision"],
+                hidden_size=256,
+                intermediate_size=512,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=64,
+                max_position_embeddings=262144,
+                is_causal=False,
+                sliding_window=None,
+                mask_token_id=100,
+                dtype="bfloat16",
+            ).save_pretrained(root)
+            (root / "decision.json").write_text(
+                json.dumps(
+                    dict(
+                        labels={
+                            kind: ["A", "B"] for kind in ("choice", "score", "noul")
+                        },
+                        max_questions=512,
+                        max_input_tokens=131072,
+                        max_candidates_per_read=2,
+                    )
                 )
-            self.assertEqual(
-                collect_model_override_declarations(
-                    "Ministral3ForCausalLM", invalid, config
-                ),
-                [],
             )
+            (root / "decision_template.jinja").write_text(
+                "{{ decision_content }}<SPECIAL_100>"
+            )
+
+            def _make_args(**options):
+                return ServerArgs(
+                    model_path=directory,
+                    device="cuda",
+                    mem_fraction_static=0.5,
+                    attention_backend="fa3",
+                    cuda_graph_config=CudaGraphConfig(
+                        decode=PhaseConfig(backend=Backend.DISABLED),
+                        prefill=PhaseConfig(backend=Backend.DISABLED),
+                    ),
+                    **options,
+                )
+
+            platform = dict(
+                is_cuda=True,
+                is_hip=False,
+                is_sm90=True,
+                is_hopper_with_cuda_12_3=True,
+            )
+
+            rejected_cases = (
+                (
+                    "active_prefill_cp",
+                    dict(
+                        tp_size=2,
+                        attn_cp_size=2,
+                        enable_prefill_cp=True,
+                        cp_strategy="zigzag",
+                    ),
+                    None,
+                ),
+                (
+                    "inactive_attn_cp",
+                    dict(tp_size=2, attn_cp_size=2, enable_prefill_cp=False),
+                    None,
+                ),
+                (
+                    "standalone_dcp",
+                    dict(tp_size=2, dcp_size=2, enable_prefill_cp=False),
+                    None,
+                ),
+                (
+                    "declared_attn_cp",
+                    dict(tp_size=2, attn_cp_size=1, enable_prefill_cp=False),
+                    dict(attn_cp_size=2),
+                ),
+                (
+                    "declared_dcp",
+                    dict(tp_size=2, dcp_size=1, enable_prefill_cp=False),
+                    dict(dcp_size=2),
+                ),
+            )
+            for name, options, declared in rejected_cases:
+                with self.subTest(rejected=name), override_platform(**platform):
+                    reset_context()
+                    args = _make_args(**options)
+                    if declared is not None:
+                        declare_resolution(args, "test_launcher", **declared)
+                    with self.assertRaisesRegex(
+                        ValueError, "context parallelism or decode context parallelism"
+                    ):
+                        args.resolve_once()
+
+            accepted_cases = (
+                ("tp2", dict(tp_size=2, dcp_size=1, attn_cp_size=1)),
+                ("tp2_pp2", dict(tp_size=2, pp_size=2, dcp_size=1, attn_cp_size=1)),
+                (
+                    "prefill_cp_size1",
+                    dict(
+                        enable_prefill_cp=True,
+                        attn_cp_size=1,
+                        dcp_size=1,
+                        cp_strategy="zigzag",
+                    ),
+                ),
+            )
+            for name, options in accepted_cases:
+                with self.subTest(accepted=name), override_platform(**platform):
+                    reset_context()
+                    args = _make_args(**options)
+                    args.resolve_once()
+                    self.assertEqual(
+                        resolution_result(args, "chunked_prefill_size"), -1
+                    )
+                    self.assertTrue(resolution_result(args, "disable_radix_cache"))
+                    self.assertFalse(is_cp_enabled())
 
 
 class TestNemotron35RerankerPlatformOverride(CustomTestCase):

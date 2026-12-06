@@ -1,6 +1,8 @@
-import unittest
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -85,4 +87,4 @@ class TestNemotronDecisionAdmission(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))
