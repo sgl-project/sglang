@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.linear.selection import (
     LinearAttnPlatformFacts,
     cutedsl_gdn_prefill_supported,
     flashinfer_gdn_verify_supported,
+    registered_backend_builds_gdn_dispatcher,
     select_linear_attn_backends,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend as B
@@ -35,14 +36,13 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 GDN = LinearAttnModelFacts(
     family=LinearAttnFamily.GDN,
-    runs_gdn_kernels=True,
     linear_key_head_dim=128,
     linear_value_head_dim=128,
     state_dtype=torch.bfloat16,
 )
 # A registered model whose backend is GDNAttnBackend.
 REGISTERED_GDN = LinearAttnModelFacts(
-    family=LinearAttnFamily.OTHER, runs_gdn_kernels=True
+    family=LinearAttnFamily.OTHER, registered_gdn_backend=True
 )
 KDA = LinearAttnModelFacts(family=LinearAttnFamily.KDA)
 OTHER = LinearAttnModelFacts(family=LinearAttnFamily.OTHER)
@@ -199,6 +199,39 @@ class TestGDNKernelResolution(CustomTestCase):
             f"{GDNAttnBackend.__module__}.{GDNAttnBackend.__qualname__}",
         )
 
+    def test_registered_subclass_keeps_the_substitutions_unless_it_owns_the_dispatcher(
+        self,
+    ):
+        # An out-of-tree model may register a GDNAttnBackend subclass. One that
+        # keeps the dispatcher factory builds the kernels this resolver
+        # chooses; one that overrides it owns its kernels and its validation.
+        self.assertTrue(
+            registered_backend_builds_gdn_dispatcher(GDN_ATTN_BACKEND_CLASS)
+        )
+        self.assertTrue(
+            registered_backend_builds_gdn_dispatcher(
+                f"{__name__}.{_InheritingGDNBackend.__qualname__}"
+            )
+        )
+        self.assertFalse(
+            registered_backend_builds_gdn_dispatcher(
+                f"{__name__}.{_OwnDispatcherGDNBackend.__qualname__}"
+            )
+        )
+        self.assertFalse(
+            registered_backend_builds_gdn_dispatcher(
+                "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend"
+            )
+        )
+        # The inheriting subclass resolves like GDNAttnBackend itself: a
+        # cutedsl prefill the GPU cannot run becomes Triton.
+        backends = select_linear_attn_backends(
+            launch=launch(backend="cutedsl"),
+            model=REGISTERED_GDN,
+            platform=SM90,
+        )
+        self.assertIs(backends.prefill, B.TRITON)
+
     def test_models_that_build_gdn_attention_run_gdn_kernels(self):
         from sglang.srt.configs.gigachat35 import GigaChat35Config
         from sglang.srt.configs.lfm3 import Lfm3Config
@@ -232,6 +265,15 @@ class TestGDNKernelResolution(CustomTestCase):
                 )
                 self.assertIs(facts.family, family)
                 self.assertIs(facts.runs_gdn_kernels, runs_gdn_kernels)
+
+
+class _InheritingGDNBackend(GDNAttnBackend):
+    pass
+
+
+class _OwnDispatcherGDNBackend(GDNAttnBackend):
+    def _create_kernel_dispatcher(self, backends):
+        raise NotImplementedError
 
 
 class _FakeCuteDSLKernel:

@@ -10,6 +10,7 @@ through the real pools, the real verify kernel and the real commit entry point
 import types
 import unittest
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
@@ -421,7 +422,15 @@ class TestLosslessVerifyDefault(CustomTestCase):
     """The tuple verify is on wherever it is supported and off everywhere else."""
 
     @staticmethod
-    def _enabled(*, gdn=True, spec=True, ragged="static", platform=None, **fields):
+    def _enabled(
+        *,
+        gdn=True,
+        spec=True,
+        ragged="static",
+        platform=None,
+        capability=(9, 0),
+        **fields,
+    ):
         from sglang.srt import runtime_context as rc
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
@@ -431,9 +440,10 @@ class TestLosslessVerifyDefault(CustomTestCase):
         )
         args = dict(speculative_eagle_topk=1, speculative_num_draft_tokens=4)
         args.update(fields)
+        platform = platform or dict(is_cuda=True, is_hip=False)
         with (
             rc.get_context().override_server_args(**args),
-            rc.override_platform(**(platform or dict(is_cuda=True, is_hip=False))),
+            rc.override_platform(**platform),
             envs.SGLANG_RAGGED_VERIFY_MODE.override(ragged),
         ):
             # The target's verify kernel, as the scheduler resolves it.
@@ -442,8 +452,14 @@ class TestLosslessVerifyDefault(CustomTestCase):
                     ModelRole.TARGET: ModelExecutionConfig(
                         linear_attn_backends=select_linear_attn_backends(
                             launch=LinearAttnLaunch.from_published(),
-                            model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
-                            platform=LinearAttnPlatformFacts.probe(),
+                            model=LinearAttnModelFacts(family=LinearAttnFamily.GDN),
+                            # The GPU under test must not decide the case.
+                            platform=msgspec.structs.replace(
+                                LinearAttnPlatformFacts.probe(),
+                                is_cuda=platform["is_cuda"],
+                                device_capability=capability,
+                                flashinfer_gdn_prefill_available=lambda: False,
+                            ),
                         )
                     )
                 }
@@ -460,6 +476,13 @@ class TestLosslessVerifyDefault(CustomTestCase):
                 linear_attn_verify_backend="triton",
             )
         )
+        # Triton also verifies where the named FlashInfer verify cannot run:
+        # no FlashInfer decode or prefill kernel to reuse, or a GPU without
+        # the FlashInfer verify kernel.
+        self.assertTrue(self._enabled(linear_attn_verify_backend="flashinfer"))
+        self.assertTrue(
+            self._enabled(linear_attn_decode_backend="flashinfer", capability=(12, 0))
+        )
 
     def test_off_where_unsupported(self):
         for name, kwargs in (
@@ -470,7 +493,13 @@ class TestLosslessVerifyDefault(CustomTestCase):
             ("replayssm", dict(enable_linear_replayssm=True)),
             ("replayssm spec", dict(enable_linear_replayssm_spec=True)),
             ("flashinfer decode", dict(linear_attn_decode_backend="flashinfer")),
-            ("flashinfer verify", dict(linear_attn_verify_backend="flashinfer")),
+            (
+                "flashinfer verify",
+                dict(
+                    linear_attn_decode_backend="flashinfer",
+                    linear_attn_verify_backend="flashinfer",
+                ),
+            ),
             ("unified memory", dict(enable_unified_memory=True)),
             ("ragged verify", dict(ragged="compact")),
             ("amd monokernel", dict(enable_amd_monokernel=True)),
