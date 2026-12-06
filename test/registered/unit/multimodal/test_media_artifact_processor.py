@@ -309,6 +309,44 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(artifacts[0].feature, b"fresh")
         self.assertEqual(len(processor.batches), 1)
 
+    def test_one_worker_call_per_input_and_no_decode_on_hits(self):
+        """A miss waited on the event loop twice, once for the snapshot and once
+        for the decode; a hit must still skip the decode."""
+        processor = _Processor()
+        submitted, decoded = [], []
+        submit = processor.io_executor.submit
+        decode = processor.decode_media_snapshot
+
+        def record_submit(fn, /, *args, **kwargs):
+            submitted.append(fn.__name__)
+            return submit(fn, *args, **kwargs)
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.io_executor.submit = record_submit
+        processor.decode_media_snapshot = record_decode
+        try:
+            for expected_decodes in ([b"a", b"b"], []):
+                submitted.clear()
+                decoded.clear()
+                asyncio.run(processor.prepare_media_artifacts([b"a", b"b"]))
+                self.assertEqual(submitted, ["_snapshot_and_decode"] * 2)
+                self.assertEqual(sorted(decoded), expected_decodes)
+        finally:
+            processor.close()
+
+    def test_miss_decodes_late_when_the_worker_saw_an_entry_now_gone(self):
+        processor = _Processor()
+        processor.mm_preprocess_cache.can_resolve = lambda key, predicate: True
+        try:
+            artifacts = asyncio.run(processor.prepare_media_artifacts([b"gone"]))
+        finally:
+            processor.close()
+
+        self.assertEqual(artifacts[0].feature, b"gone")
+
     def test_without_cache_still_validates_caller_content_hash(self):
         processor = _Processor()
         try:
