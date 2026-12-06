@@ -841,6 +841,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
+        for module in self.modules():
+            if isinstance(module, Inkling2Experts):
+                module.discard_staged_reload()
         if isinstance(weights, Collection):
             for checkpoint_name, _ in weights:
                 name = checkpoint_name.removeprefix("model.")
