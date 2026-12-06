@@ -37,9 +37,9 @@ def retry_on_cpu_after_gpu_oom(
 ) -> T:
     """Return `run()`, or `run_on_cpu()` if `run` runs out of memory on `device`.
 
-    Only a CUDA `device` is retried; None or any other device just runs `run`.
+    None or a CPU `device` just runs `run`.
     """
-    if device is None or torch.device(device).type != "cuda":
+    if device is None or torch.device(device).type == "cpu":
         return run()
     try:
         return run()
@@ -49,7 +49,7 @@ def retry_on_cpu_after_gpu_oom(
     # Retried outside the except block: its traceback keeps the failed
     # attempt's GPU tensors alive, which empty_cache could not release.
     logger.warning("%s ran out of GPU memory on %s; retrying on CPU", what, device)
-    torch.cuda.empty_cache()
+    platforms.current_platform.empty_cache()
     return run_on_cpu()
 
 
