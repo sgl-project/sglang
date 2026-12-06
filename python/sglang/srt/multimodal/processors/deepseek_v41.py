@@ -5,15 +5,16 @@ import logging
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    GPU_IMAGE_DECODE,
     GPU_PLAN_KEY,
+    gpu_preprocessing_mode,
     image_token_types,
     num_image_tokens,
-    patchify_image,
     prepare_image_gpu,
+    preprocess_on_gpu,
     select_cpu_patchify,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -33,13 +34,16 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
     gpu_image_decode = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
-        backend = get_mm().image_processor_backend
         # Resolved before super().__init__(), which fingerprints the backend;
         # a load failure falls back to PIL, later image errors do not.
-        if backend != "pil" and envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get():
-            self.preprocess_backend, self.cpu_patchify = "gpu", patchify_image
-        else:
-            self.preprocess_backend, self.cpu_patchify = select_cpu_patchify(backend)
+        self.gpu_preprocessing = gpu_preprocessing_mode()
+        self.preprocess_backend, self.cpu_patchify = select_cpu_patchify(
+            get_mm().image_processor_backend
+        )
+        # Image loading is a classmethod, so the decode mode is a class attribute.
+        type(self).gpu_image_decode = (
+            GPU_IMAGE_DECODE if self.gpu_preprocessing != "cpu" else False
+        )
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
         self.mm_tokens = MultimodalSpecialTokens(
@@ -83,6 +87,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
     def preprocess_fingerprint_payload(self):
         payload = super().preprocess_fingerprint_payload()
         payload["dsv41_preprocess_backend"] = self.preprocess_backend
+        payload["dsv41_gpu_preprocessing"] = self.gpu_preprocessing
         return payload
 
     async def process_mm_data_async(
@@ -114,7 +119,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                 continue
             image = next(images)
             plan = None
-            if self.preprocess_backend == "gpu":
+            if preprocess_on_gpu(image, self.gpu_preprocessing):
                 patches, plan, lh, lw = await asyncio.to_thread(
                     prepare_image_gpu, image, self.hf_config
                 )
@@ -126,6 +131,9 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                 )
             if self.keep_mm_features_on_device:
                 patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+            elif patches.is_cuda:
+                # A JPEG decoded on the GPU; the scheduler takes CPU features.
+                patches = patches.cpu()
             metadata = {"n_vit_h": h, "n_vit_w": w}
             if plan is not None:
                 metadata[GPU_PLAN_KEY] = plan

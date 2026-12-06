@@ -9,16 +9,20 @@ Every one of those positions carries `image_token_id` in `input_ids`; only the t
 apart. The IMAGE slots are filled with aligner rows in reading order.
 """
 
+import importlib.util
 import logging
 import math
-from functools import partial
+from functools import lru_cache, partial
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_exec, get_mm
 from sglang.srt.rust_extensions import load_rust_extension
+from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +30,37 @@ IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
 GPU_PLAN_KEY = "dsv41_gpu_plan"
+# nvJPEG with libjpeg's interpolated chroma upsampling, the closest to PIL.
+GPU_IMAGE_DECODE = "nvjpeg_fancy"
+
+
+@lru_cache(maxsize=1)
+def _gpu_jpeg_decoder_available() -> bool:
+    try:
+        return importlib.util.find_spec("nvidia.nvimgcodec") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def gpu_preprocessing_mode() -> str:
+    """``jpeg``: JPEGs decode and resize on the GPU, other images on the CPU;
+    ``all``: every image resizes on the GPU; ``cpu``: none do (exact PIL).
+    Colocated serving and EPD encoders share it, so their embeddings agree."""
+    if get_mm().image_processor_backend == "pil":
+        return "cpu"
+    if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.is_set():
+        return "all" if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get() else "cpu"
+    if get_exec().deterministic.enable_deterministic_inference or not is_cuda():
+        return "cpu"
+    if not _gpu_jpeg_decoder_available():
+        logger.info("nvImageCodec is not installed; V4.1 images preprocess on the CPU")
+        return "cpu"
+    return "jpeg"
+
+
+def preprocess_on_gpu(image, mode: str) -> bool:
+    """A GPU-decoded JPEG (a tensor) always continues on the GPU."""
+    return isinstance(image, torch.Tensor) or mode == "all"
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
@@ -134,28 +169,34 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     return torch.tensor(types, dtype=torch.int64)
 
 
-def prepare_image(image, args):
-    image = to_rgb(image)
-    lh, lw, height, width = plan_image_grid(image.width, image.height, args)
+def _resize_plan(width: int, height: int, args):
+    """Where an image of this size lands in its padded canvas: (plan, n_llm_h, n_llm_w)."""
+    lh, lw, height_out, width_out = plan_image_grid(width, height, args)
     stretch = (
         args.vision_max_wh_ratio is not None
-        and image.width >= args.vision_max_wh_ratio * image.height
+        and width >= args.vision_max_wh_ratio * height
     )
-    resize_h, resize_w = height, width
+    resize_h, resize_w = height_out, width_out
     if not stretch:
-        if image.width / image.height > width / height:
-            resize_h = round(image.height / image.width * width)
-        elif image.width / image.height < width / height:
-            resize_w = round(image.width / image.height * height)
+        if width / height > width_out / height_out:
+            resize_h = round(height / width * width_out)
+        elif width / height < width_out / height_out:
+            resize_w = round(width / height * height_out)
     plan = {
-        "height": height,
-        "width": width,
+        "height": height_out,
+        "width": width_out,
         "resize_h": resize_h,
         "resize_w": resize_w,
-        "top": round((height - resize_h) / 2),
-        "left": round((width - resize_w) / 2),
+        "top": round((height_out - resize_h) / 2),
+        "left": round((width_out - resize_w) / 2),
         "patch_size": args.vision_patch_size,
     }
+    return plan, lh, lw
+
+
+def prepare_image(image, args):
+    image = to_rgb(image)
+    plan, lh, lw = _resize_plan(image.width, image.height, args)
     return np.array(image, dtype=np.uint8), plan, lh, lw
 
 
@@ -189,6 +230,14 @@ def select_cpu_patchify(backend: str):
 
 
 def prepare_image_gpu(image, args):
+    """CHW uint8 RGB pixels and the resize plan ``materialize_image_gpu`` applies.
+
+    ``image`` is a PIL image or a CHW uint8 RGB tensor from the GPU JPEG decoder
+    (``GPU_IMAGE_DECODE``); a tensor stays on its device.
+    """
+    if isinstance(image, torch.Tensor):
+        plan, lh, lw = _resize_plan(image.shape[-1], image.shape[-2], args)
+        return image, plan, lh, lw
     pixels, plan, lh, lw = prepare_image(image, args)
     return torch.from_numpy(pixels).permute(2, 0, 1).contiguous(), plan, lh, lw
 

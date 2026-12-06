@@ -22,6 +22,9 @@ class EncoderMediaProcessorConfig:
     # encoder already loaded in its IO executor.
     preprocess_off_event_loop: bool = False
     audio_sample_rate: int | None = None
+    # Where the model's own image preprocessing runs when
+    # SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU is unset; None keeps the CPU.
+    preprocess_on_device: bool | None = None
 
 
 @runtime_checkable

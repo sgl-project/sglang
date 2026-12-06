@@ -227,10 +227,13 @@ from sglang.srt.models.deepseek_v41_vit import (
 )
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    GPU_IMAGE_DECODE,
     GPU_PLAN_KEY,
+    gpu_preprocessing_mode,
     image_token_types,
     materialize_image_gpu,
     prepare_image_gpu,
+    preprocess_on_gpu,
     select_cpu_patchify,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -5161,6 +5164,20 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    @property
+    def encoder_media_processor_config(self):
+        """An EPD encoder decodes and preprocesses where colocated serving does."""
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
+
+        on_device = gpu_preprocessing_mode() != "cpu"
+        return EncoderMediaProcessorConfig(
+            image_decode_mode=GPU_IMAGE_DECODE if on_device else False,
+            preprocess_off_event_loop=True,
+            preprocess_on_device=on_device,
+        )
+
     def preprocess_mm_for_encoder(
         self, images, modality, config, *, use_gpu_preprocessing=False
     ):
@@ -5173,9 +5190,10 @@ class DeepseekV4ForCausalLM(
 
         if modality != Modality.IMAGE:
             raise ValueError("DeepSeek-V4.1 encodes images only")
+        mode = gpu_preprocessing_mode() if use_gpu_preprocessing else "cpu"
         items, grids = [], []
         for image in images:
-            if use_gpu_preprocessing:
+            if preprocess_on_gpu(image, mode):
                 feature, plan, lh, lw = prepare_image_gpu(image, self.config)
                 metadata = {
                     "n_vit_h": plan["height"] // plan["patch_size"],

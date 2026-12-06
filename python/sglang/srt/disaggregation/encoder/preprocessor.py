@@ -104,12 +104,25 @@ class EncoderPreprocessResult:
     token_counts: List[int]
 
 
-def preprocess_images_on_device(image_processor, model_preprocessor) -> bool:
+def bind_thread_to_device(device: str, gpu_id: Optional[int]) -> None:
+    """Executor initializer: new threads start on device 0."""
+    if gpu_id is not None and device != "cpu":
+        torch.get_device_module(device).set_device(gpu_id)
+
+
+def preprocess_images_on_device(
+    image_processor,
+    model_preprocessor,
+    media_config: Optional[EncoderMediaProcessorConfig] = None,
+) -> bool:
     """Whether the encoder preprocesses images on its GPU: where colocated
-    serving does (it runs a fast HF image processor there), so both produce the
-    same embeddings, unless SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU says otherwise."""
+    serving does (it runs a fast HF image processor there, or the model's own
+    preprocessing says so), so both produce the same embeddings, unless
+    SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU says otherwise."""
     if envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.is_set():
         return envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get()
+    if media_config is not None and media_config.preprocess_on_device is not None:
+        return media_config.preprocess_on_device
     return (
         model_preprocessor is None
         and isinstance(image_processor, BaseImageProcessor)
@@ -142,6 +155,7 @@ class EncoderPreprocessor:
         model_config: ModelConfig,
         encoder_media_processor_config: EncoderMediaProcessorConfig,
         model_preprocessor: Optional[Callable] = None,
+        gpu_id: Optional[int] = None,
     ):
         self.server_args = server_args
         self.model_config = model_config
@@ -155,8 +169,19 @@ class EncoderPreprocessor:
 
         self._load_mm_processor(server_args)
         self.use_image_processor_gpu = (
-            preprocess_images_on_device(self.image_processor, model_preprocessor)
+            preprocess_images_on_device(
+                self.image_processor,
+                model_preprocessor,
+                encoder_media_processor_config,
+            )
             and get_mm().image_processor_backend != "pil"
+        )
+        logger.info(
+            "Encoder image preprocessing on %s, GPU image decode: %s",
+            "GPU" if self.use_image_processor_gpu else "CPU",
+            encoder_media_processor_config.image_decode_mode
+            if self.use_image_processor_gpu
+            else False,
         )
         self._supported_modalities = frozenset(
             modality
@@ -171,11 +196,13 @@ class EncoderPreprocessor:
         self.model_audio_sr = self._resolve_audio_sr()
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
+        # GPU image decode and processors run on these threads.
+        bind = dict(initializer=bind_thread_to_device, initargs=(self.device, gpu_id))
         self.preproc_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get(), **bind
         )
         self.io_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get(), **bind
         )
 
     # ------------------------------------------------------------------

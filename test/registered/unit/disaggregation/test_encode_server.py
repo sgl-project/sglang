@@ -40,6 +40,7 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import unwrap_from_pickle
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
+from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -463,6 +464,17 @@ class TestEncoderPreprocessDevice(CustomTestCase):
             self.assertFalse(preprocess_images_on_device(processor, Mock()))
             with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(False):
                 self.assertFalse(preprocess_images_on_device(processor, None))
+
+    def test_a_model_hook_preprocesses_where_its_model_says(self):
+        """A model with its own preprocessing hook declares where colocated
+        serving runs it; the environment variable still overrides."""
+        on_device = EncoderMediaProcessorConfig(preprocess_on_device=True)
+        self.assertTrue(preprocess_images_on_device(None, Mock(), on_device))
+        self.assertFalse(
+            preprocess_images_on_device(None, Mock(), EncoderMediaProcessorConfig())
+        )
+        with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(False):
+            self.assertFalse(preprocess_images_on_device(None, Mock(), on_device))
 
 
 class TestEncoderLoadBalancing(CustomTestCase):

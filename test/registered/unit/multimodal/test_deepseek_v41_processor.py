@@ -5,15 +5,24 @@ import base64
 import io
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import torch
 from PIL import Image
 
+from sglang.srt.environ import envs
+from sglang.srt.models import deepseek_v4
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+from sglang.srt.multimodal import deepseek_v41_image_processing
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    GPU_PLAN_KEY,
+    gpu_preprocessing_mode,
     image_token_types,
     num_image_tokens,
     plan_image_grid,
+    prepare_image_gpu,
+    preprocess_on_gpu,
 )
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
@@ -221,6 +230,87 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         ):
             start, end = colocated.offsets[0]
             self.assertEqual(num_image_tokens(lh, lw), end - start + 1)
+
+    def test_a_gpu_decoded_image_plans_like_its_pil_image(self):
+        """A JPEG decoded on the GPU arrives as a CHW tensor; it gets the pixels
+        and resize plan its PIL decode would get."""
+        for width, height in SIZES.values():
+            pixels = np.random.default_rng(0).integers(
+                0, 256, (height, width, 3), dtype=np.uint8
+            )
+            from_pil = prepare_image_gpu(Image.fromarray(pixels), self.config)
+            tensor = torch.from_numpy(pixels).permute(2, 0, 1)
+            from_tensor = prepare_image_gpu(tensor, self.config)
+            self.assertIs(from_tensor[0], tensor)
+            self.assertTrue(torch.equal(from_pil[0], from_tensor[0]))
+            self.assertEqual(from_pil[1:], from_tensor[1:])
+
+    def test_encoder_preprocesses_jpegs_decoded_on_the_gpu_there(self):
+        """In ``jpeg`` mode a GPU-decoded JPEG (a CHW tensor) keeps its pixels
+        and a resize plan for the GPU; a PIL image gets the colocated CPU
+        patches."""
+        size = SIZES["wide"]
+        pil = Image.new("RGB", size, (10, 120, 200))
+        decoded = torch.from_numpy(np.array(pil)).permute(2, 0, 1)
+        model = SimpleNamespace(
+            config=self.config, _encoder_patchify=self.processor.cpu_patchify
+        )
+        with patch.object(deepseek_v4, "gpu_preprocessing_mode", return_value="jpeg"):
+            encoded = DeepseekV4ForCausalLM.preprocess_mm_for_encoder(
+                model, [pil, decoded], Modality.IMAGE, None, use_gpu_preprocessing=True
+            )
+        on_cpu, on_gpu = encoded.mm_items
+        self.assertNotIn(GPU_PLAN_KEY, on_cpu.model_specific_data)
+        patches, *_ = self.processor.cpu_patchify(pil, self.config)
+        self.assertTrue(torch.equal(on_cpu.feature, patches))
+        self.assertIs(on_gpu.feature, decoded)
+        _, plan, _, _ = prepare_image_gpu(pil, self.config)
+        self.assertEqual(on_gpu.model_specific_data[GPU_PLAN_KEY], plan)
+        self.assertEqual(
+            encoded["image_grid_thw"][0].tolist(), encoded["image_grid_thw"][1].tolist()
+        )
+
+
+class TestDeepseekV41PreprocessingDevice(CustomTestCase):
+    """Colocated serving and an EPD encoder ask the same question, so both make
+    the same embeddings."""
+
+    def _mode(self, cuda=True, decoder=True, **server_args):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", **server_args), role="tokenizer")
+        with (
+            patch.object(deepseek_v41_image_processing, "is_cuda", return_value=cuda),
+            patch.object(
+                deepseek_v41_image_processing,
+                "_gpu_jpeg_decoder_available",
+                return_value=decoder,
+            ),
+        ):
+            return gpu_preprocessing_mode()
+
+    def test_cuda_with_nvimagecodec_preprocesses_jpegs_on_the_gpu(self):
+        self.assertEqual(self._mode(), "jpeg")
+        self.assertEqual(self._mode(decoder=False), "cpu")
+        self.assertEqual(self._mode(cuda=False), "cpu")
+
+    def test_pil_backend_and_deterministic_inference_keep_the_cpu(self):
+        self.assertEqual(self._mode(image_processor_backend="pil"), "cpu")
+        self.assertEqual(self._mode(enable_deterministic_inference=True), "cpu")
+
+    def test_the_environment_variable_overrides(self):
+        with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(False):
+            self.assertEqual(self._mode(), "cpu")
+        with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(True):
+            self.assertEqual(self._mode(cuda=False, decoder=False), "all")
+            self.assertEqual(self._mode(image_processor_backend="pil"), "cpu")
+
+    def test_only_gpu_decoded_images_continue_on_the_gpu_in_jpeg_mode(self):
+        pil, tensor = Image.new("RGB", (4, 4)), torch.zeros(3, 4, 4, dtype=torch.uint8)
+        self.assertTrue(preprocess_on_gpu(tensor, "jpeg"))
+        self.assertFalse(preprocess_on_gpu(pil, "jpeg"))
+        self.assertTrue(preprocess_on_gpu(pil, "all"))
+        self.assertFalse(preprocess_on_gpu(pil, "cpu"))
 
 
 if __name__ == "__main__":
