@@ -552,6 +552,8 @@ class TritonAttnBackend(AttentionBackend):
             # linear-attn specs, so we ask get_v_head_dim() instead of indexing
             # layer 0, which is not guaranteed to be a full-attention layer.
             return pool.get_v_head_dim(), ()
+        if hasattr(pool, "get_v_head_dim"):
+            return pool.get_v_head_dim(), ()
         # Use start_layer instead of 0 to handle pipeline parallelism.
         # In PP, start_layer may be > 0, so layer 0 isn't in this stage's buffer.
         return pool.get_value_buffer(pool.start_layer).shape[-1], ()
@@ -1815,10 +1817,42 @@ class TritonAttnBackend(AttentionBackend):
                 layer, loc, k, v, k_scale, v_scale, **kwargs
             )
 
+    @staticmethod
+    def _is_fp4_mx_block16_layer(kv_layer) -> bool:
+        view = kv_layer.view
+        quant_method = getattr(view, "quant_method", None)
+        return (
+            quant_method is not None
+            and getattr(quant_method, "name", None) == "fp4_mx_block16"
+            and hasattr(view, "get_raw_kv_buffer")
+        )
+
+    def _read_kv_buffers(
+        self, layer: RadixAttention
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        """Read KV buffers for ``layer``, returning raw packed buffers + scales
+        for ``fp4_mx_block16`` so Triton dequantizes active rows inline instead
+        of dequantizing the entire pool on every step."""
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        if (
+            self._is_fp4_mx_block16_layer(kv_layer)
+            and layer.qk_head_dim % 16 == 0
+            and layer.v_head_dim % 16 == 0
+        ):
+            return kv_layer.raw_kv()
+        return kv_layer.key(), kv_layer.value(), None, None
+
     def _gfx115_verify_attention(self, q, o, layer, forward_batch) -> bool:
         """Target-verify attention on gfx115x that reads the cached prefix once for the
         whole draft block (the block's K/V are already in the cache). Returns whether it
         ran."""
+        if self._is_fp4_mx_block16_layer(self.kv_layers.layer(layer.layer_id)):
+            return False
         from sglang.kernels.ops.attention import verify_attention_gfx1151 as va
 
         # the token count qo_indptr is built from
@@ -1918,9 +1952,26 @@ class TritonAttnBackend(AttentionBackend):
             window_locs = self._window_write_locs()
             if window_locs is not None and sub_pool in window_locs:
                 cache_loc = window_locs[sub_pool]
-            k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
-            k = k_buffer[cache_loc]
-            v = v_buffer[cache_loc]
+            kv_layer = self.kv_layers.read(layer.layer_id)
+            if self._is_fp4_mx_block16_layer(kv_layer):
+                k_fp4, v_fp4, k_scale_buf, v_scale_buf = kv_layer.raw_kv()
+                quant_method = kv_layer.view.quant_method
+                k = quant_method.dequantize_kv_tensor(
+                    k_fp4[cache_loc],
+                    k_scale_buf[cache_loc],
+                    layer.layer_id,
+                    dtype=q.dtype,
+                )
+                v = quant_method.dequantize_kv_tensor(
+                    v_fp4[cache_loc],
+                    v_scale_buf[cache_loc],
+                    layer.layer_id,
+                    dtype=q.dtype,
+                )
+            else:
+                k_buffer, v_buffer = kv_layer.kv()
+                k = k_buffer[cache_loc]
+                v = v_buffer[cache_loc]
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:
@@ -2108,6 +2159,7 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd is not None
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
+            and not self._is_fp4_mx_block16_layer(self.kv_layers.layer(layer.layer_id))
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 # the grouped-head kernel reads the draft rows through their strides
@@ -2169,14 +2221,27 @@ class TritonAttnBackend(AttentionBackend):
             )
             return (o, lse) if return_lse else o
 
+        if self.dllm_attention is None:
+            k_buffer, v_buffer, k_scale_buffer, v_scale_buffer = self._read_kv_buffers(
+                layer
+            )
+            fp4_mx_kwargs = {
+                "k_scale_buffer": k_scale_buffer,
+                "v_scale_buffer": v_scale_buffer,
+            }
+        else:
+            k_buffer = self.kv_layers.read(layer.layer_id).key()
+            v_buffer = self.kv_layers.read(layer.layer_id).value()
+            fp4_mx_kwargs = {}
+
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k.contiguous() if self.dllm_attention is None else k,
             v.contiguous() if self.dllm_attention is None else v,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             self.forward_metadata.qo_indptr,
             kv_indptr,
             kv_indices,
@@ -2197,6 +2262,7 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors=aux_tensors,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             bf16_dot=self.draft_bf16_dot,
+            **fp4_mx_kwargs,
             **({"lse_extend": lse} if lse is not None else {}),
         )
         return (o, lse) if return_lse else o
@@ -2320,8 +2386,9 @@ class TritonAttnBackend(AttentionBackend):
             k_descale = 1.0
             v_descale = 1.0
 
-        k_buffer = self.kv_layers.read(layer.layer_id).key()
-        v_buffer = self.kv_layers.read(layer.layer_id).value()
+        k_buffer, v_buffer, k_scale_buffer, v_scale_buffer = self._read_kv_buffers(
+            layer
+        )
 
         current_out = torch.zeros(
             (total_tokens, local_heads, layer.v_head_dim),
@@ -2370,6 +2437,8 @@ class TritonAttnBackend(AttentionBackend):
                 xai_temperature_len=layer.xai_temperature_len,
                 lse_extend=current_lse,
                 skip_prefix=True,
+                k_scale_buffer=k_scale_buffer,
+                v_scale_buffer=v_scale_buffer,
             )
 
         if kv_indices.numel() == 0:
@@ -2415,6 +2484,8 @@ class TritonAttnBackend(AttentionBackend):
             xai_temperature_len=layer.xai_temperature_len,
             lse_extend=prefix_lse,
             skip_extend=True,
+            k_scale_buffer=k_scale_buffer,
+            v_scale_buffer=v_scale_buffer,
         )
 
         prefix_out, prefix_lse = cp_lse_ag_out_rs_mha(
@@ -2555,11 +2626,14 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors = _hip.unified_window_aux(aux_tensors, sliding_window_size)
 
         # Call unified kernel
+        k_buffer, v_buffer, k_scale_buffer, v_scale_buffer = self._read_kv_buffers(
+            layer
+        )
         self.extend_attention_fwd_unified(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             k_descale,
             v_descale,
             self.forward_metadata.qo_indptr,
@@ -2580,6 +2654,8 @@ class TritonAttnBackend(AttentionBackend):
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             lse=lse,
+            k_scale_buffer=k_scale_buffer,
+            v_scale_buffer=v_scale_buffer,
         )
 
         return o
@@ -2762,10 +2838,13 @@ class TritonAttnBackend(AttentionBackend):
                 device=q.device,
             )
             self.forward_metadata.attn_lse.fill_(-float("inf"))
+            k_buffer, v_buffer, k_scale_buffer, v_scale_buffer = self._read_kv_buffers(
+                layer
+            )
             self.decode_attention_fwd(
                 q_for_decode,
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
+                k_buffer,
+                v_buffer,
                 o_for_decode,
                 kv_indptr,
                 kv_indices,
@@ -2786,6 +2865,8 @@ class TritonAttnBackend(AttentionBackend):
                 lean_locks=self.forward_metadata.lean_locks,
                 uneven_batch=self.forward_metadata.uneven_batch,
                 stop_at_request_splits=self.enable_deterministic,
+                k_scale_buffer=k_scale_buffer,
+                v_scale_buffer=v_scale_buffer,
             )
             local_lse = torch.logsumexp(
                 self.forward_metadata.attn_lse[
@@ -2815,10 +2896,13 @@ class TritonAttnBackend(AttentionBackend):
                 max_kv_splits = _hip.decode_split_bound(self, q.shape[0])
             attn_logits = attn_logits[:, :, :max_kv_splits]
             attn_lse = attn_lse[:, :, :max_kv_splits]
+        k_buffer, v_buffer, k_scale_buffer, v_scale_buffer = self._read_kv_buffers(
+            layer
+        )
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
             kv_indptr,
             kv_indices,
@@ -2846,6 +2930,8 @@ class TritonAttnBackend(AttentionBackend):
             stop_at_request_splits=self.enable_deterministic,
             lse_out=lse,
             gate_sink=gate_sink,
+            k_scale_buffer=k_scale_buffer,
+            v_scale_buffer=v_scale_buffer,
         )
         return (o, lse) if return_lse else o
 
