@@ -18,6 +18,7 @@ from sglang.srt.managers.schedule_policy import (
     SchedulePolicy,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -1019,6 +1020,64 @@ class TestPrefillAdder(CustomTestCase):
         req.prefix_len = prefix_len
         req.full_untruncated_fill_ids = list(range(prefix_len + extend_len))
         return req
+
+    def _paged_pool(self, size, page_size):
+        return PagedTokenToKVPoolAllocator(
+            size=size,
+            page_size=page_size,
+            dtype=torch.int64,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+
+    def _runs_alone_on_paged_pool(self, size, page_size, prompt, max_new_tokens):
+        req = self.create_mock_req("lone", priority=0, max_new_tokens=max_new_tokens)
+        req.window_host_hit_lengths = {}
+        req.last_node = MagicMock()
+        req.full_untruncated_fill_ids = list(range(prompt))
+        adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=page_size,
+            token_to_kv_pool_allocator=self._paged_pool(size, page_size),
+        )
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        return adder.can_run_list == [req]
+
+    def test_paged_clip_is_the_largest_decode_an_empty_pool_admits(self):
+        """Bug regressions: a prompt within a page of the pool was clipped to 0 and
+        queued forever, blocking every request behind it (#39271); a prompt in the
+        pool's last page was clipped to 0 though admission runs it with decode."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        size, page_size = 256, 16
+        accepted = refused = 0
+        for prompt in range(size - 3 * page_size, size + 2):
+            limit = self._paged_pool(size, page_size).max_new_tokens_for_memory(
+                prompt,
+                size,
+                token_capacity=size,
+                sliding_window_size=None,
+                chunk_size=None,
+                **RETIRE_AT_ONCE,
+            )
+            with self.subTest(prompt=prompt, limit=limit):
+                if limit is None:
+                    refused += 1
+                    self.assertFalse(
+                        self._runs_alone_on_paged_pool(size, page_size, prompt, 0)
+                    )
+                    continue
+                accepted += 1
+                self.assertTrue(
+                    self._runs_alone_on_paged_pool(size, page_size, prompt, limit)
+                )
+                self.assertFalse(
+                    self._runs_alone_on_paged_pool(size, page_size, prompt, limit + 1)
+                )
+        self.assertGreater(accepted, 0)
+        self.assertGreater(refused, 0)
 
     def test_sharded_admission_defers_prefix_scratch_overflow(self):
         adder = self.create_sharded_adder()
