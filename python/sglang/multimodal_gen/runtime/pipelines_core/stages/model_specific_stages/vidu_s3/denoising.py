@@ -3,6 +3,7 @@ from dataclasses import replace
 
 import torch
 
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_replica_group
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -176,7 +177,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
                 )
             if batch.block_idx == 0:
                 self.model.reset()
-                self.vae.decoder.reset_causal_decode_state()
+                self.vae.reset_decode_state()
                 state.reference_latent = extra.pop("reference_latents")[0].cpu()
                 state.latent_start = 0
             req = ViduS3AvatarRefinerRequest(
@@ -190,7 +191,9 @@ class ViduS3RefineDecodeStage(PipelineStage):
                 batch.block_idx, None, batch, quality=batch.quality
             ):
                 z = self.model.infer(req)
-            frames = self.vae.decode_chunk(z)
+            frames = self.vae.decode_chunk(
+                z, fast=quality_allows(batch.quality, "lossless")
+            )
             state.latent_start += window.size(2)
         batch.num_frames = frames.size(2)
         return OutputBatch(
@@ -234,6 +237,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
         replay_latents = []
         paths = None
         remaining = batch.num_frames
+        fast_decode = quality_allows(batch.quality, "lossless")
 
         def emit_frames(frames, encoder):
             nonlocal output, remaining
@@ -259,7 +263,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
                     self._declared_component_use(component_name="vae"), module=self.vae
                 )
             self.model.reset()
-            self.vae.decoder.reset_causal_decode_state()
+            self.vae.reset_decode_state()
             try:
                 for i, lr in enumerate(windows):
                     self.check_cancelled(batch)
@@ -276,7 +280,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
                         req = ViduS3EditingRefinerRequest(lr, reference, start, seed)
                     with set_forward_context(i, None, batch, quality=batch.quality):
                         z = self.model.infer(req)
-                    frames = self.vae.decode_chunk(z)
+                    frames = self.vae.decode_chunk(z, fast=fast_decode)
                     if i + 1 < len(windows):
                         reference = self.vae.encode(frames[:, :, -1:], image=True)
                     if path:
@@ -287,18 +291,20 @@ class ViduS3RefineDecodeStage(PipelineStage):
                     paths = writer.finish()
                 if path and not output_rank_saved(paths is not None):
                     # All decode ranks replay the causal VAE if the MP4 encoder failed.
-                    self.vae.decoder.reset_causal_decode_state()
+                    self.vae.reset_decode_state()
                     remaining = batch.num_frames
                     for latent in replay_latents:
                         self.check_cancelled(batch)
-                        frames = self.vae.decode_chunk(latent.to(windows[0].device))
+                        frames = self.vae.decode_chunk(
+                            latent.to(windows[0].device), fast=fast_decode
+                        )
                         emit_frames(frames, None)
             except BaseException:
                 if writer is not None:
                     writer.abort()
                 raise
             finally:
-                self.vae.decoder.reset_causal_decode_state()
+                self.vae.reset_decode_state()
                 self.model.reset()
         return OutputBatch(
             output=output[:, :, : batch.num_frames - remaining]

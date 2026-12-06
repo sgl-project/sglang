@@ -324,9 +324,12 @@ def test_refiner_receives_previous_unmarked_frame(monkeypatch, stream):
             return request.video_latent
 
     class Codec:
-        decoder = SimpleNamespace(reset_causal_decode_state=lambda: None)
+        def reset_decode_state(self):
+            pass
 
-        def decode_chunk(self, z):
+        def decode_chunk(self, z, *, fast):
+            # quality="exact" decodes with the original decoder.
+            assert not fast
             decoded.append(z.size(2))
             return z.clone()
 

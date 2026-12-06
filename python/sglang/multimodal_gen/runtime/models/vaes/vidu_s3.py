@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wan2.2 encoder and EMA LightVAE decoder used by Vidu S3."""
 
+import copy
 from pathlib import Path
 
 import torch
@@ -20,6 +21,7 @@ from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
 
 
@@ -77,6 +79,32 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             self.register_buffer(f"{side}_inv_std", 1 / std, persistent=False)
         if unused:
             raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
+        self.fast_decoder = self._channels_last_decoder(self.decoder)
+
+    @staticmethod
+    def _channels_last_decoder(decoder):
+        """A copy of the decoder for quality levels above "exact".
+
+        Its Conv3d weights are channels_last_3d, so cuDNN runs the same NDHWC
+        kernels without transposing every input and output, and the Wan
+        decoder's layout-preserving fast paths stay on. The math is unchanged
+        but rounding order differs (about 68 dB PSNR on the Editing example),
+        so quality="exact" keeps the original decoder.
+        """
+        fast = copy.deepcopy(decoder)
+        gate = VaeFastPathGate()
+        gate.enabled = True
+        for module in fast.modules():
+            if isinstance(module, nn.Conv3d):
+                module.weight.data = module.weight.data.to(
+                    memory_format=torch.channels_last_3d
+                )
+            module._sgl_gate = gate
+        return fast
+
+    def reset_decode_state(self):
+        self.decoder.reset_causal_decode_state()
+        self.fast_decoder.reset_causal_decode_state()
 
     def _encode_tile(self, pixels):
         posterior = self.encoder.encode(pixels.contiguous())
@@ -148,12 +176,13 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         dist.all_gather(parts, z, group=self.group)
         return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
 
-    def decode_chunk(self, z):
+    def decode_chunk(self, z, *, fast=False):
+        decoder = self.fast_decoder if fast else self.decoder
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         axis = -2 if z.size(-2) >= z.size(-1) else -1
         total = z.size(axis)
         if not self.tile_decode or size == 1 or total < size:
-            return self.decoder.causal_decode(
+            return decoder.causal_decode(
                 z.to(self.decoder_mean) / self.decoder_inv_std + self.decoder_mean
             )
         halo = 4
@@ -175,7 +204,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             / self.decoder_inv_std
             + self.decoder_mean
         )
-        pixels = self.decoder.causal_decode(local)
+        pixels = decoder.causal_decode(local)
         pixels = pixels.narrow(
             axis, (start - left) * 16, widths[rank] * 16
         ).contiguous()
