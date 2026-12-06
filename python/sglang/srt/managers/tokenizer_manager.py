@@ -2140,19 +2140,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
             bootstrap_room = obj.bootstrap_room
-            # Neither has a decode that would look the room up.
-            transfer_backend = TransferBackend(
-                get_disagg().disaggregation_transfer_backend
-            )
+            # Keep the missing room on standalone prefill requests so the
+            # scheduler can distinguish them from a coordinator's handoff.
             if bootstrap_room is None and (
-                transfer_backend == TransferBackend.FAKE
-                or lacks_decode_peer(
-                    obj,
-                    disaggregation_mode=DisaggregationMode(
-                        get_disagg().disaggregation_mode
-                    ),
-                    transfer_backend=transfer_backend,
-                )
+                get_disagg().disaggregation_transfer_backend
+                == TransferBackend.FAKE.value
             ):
                 bootstrap_room = self.fake_bootstrap_room_counter
                 self.fake_bootstrap_room_counter += 1
