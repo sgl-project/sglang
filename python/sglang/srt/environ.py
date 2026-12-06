@@ -1883,6 +1883,9 @@ class Envs:
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
+    # Run CustomAllReduceV2's push algorithms over PCIe peer-to-peer on a
+    # single-node group with no NVLink (e.g. 8x RTX PRO 6000).
+    SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_PCIE = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

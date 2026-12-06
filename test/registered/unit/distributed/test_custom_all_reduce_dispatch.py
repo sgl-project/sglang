@@ -123,5 +123,89 @@ class TestGfx1250InboxRanges(CustomTestCase):
             self.assertIsNone(inbox.choose(24))
 
 
+class TestSm120PcieAllReduce(CustomTestCase):
+    """SM120 GPUs have no NVLink: CustomAllReduceV2 runs there only over PCIe P2P,
+    and only its push algorithms (a pull reads peer memory; 1shot_pull hung)."""
+
+    def test_sm120_table_never_pulls(self):
+        from sglang.kernels.ops.communication.all_reduce import AllReduceAlgo
+        from sglang.srt.distributed.device_communicators.configs import (
+            custom_all_reduce_v2 as configs,
+        )
+
+        config = configs._sm120_pcie_configs(188)[8]
+        for can_use_graph in (True, False):
+            for nbytes in (16 << 10, 64 << 10, 256 << 10, 1 << 20, 2 << 20):
+                choice = car_v2.choose_algo(config, nbytes, can_use_graph=can_use_graph)
+                self.assertEqual(choice.algo, AllReduceAlgo.TWO_SHOT_PUSH)
+            # Past the 2 MB crossover NCCL's ring is faster over PCIe.
+            self.assertIsNone(
+                car_v2.choose_algo(config, (2 << 20) + 16, can_use_graph=can_use_graph)
+            )
+        self.assertEqual(config.max_pull_bytes, 0)
+
+    def _pcie_gate(
+        self,
+        *,
+        switch=True,
+        major=12,
+        peers=range(8),
+        reachable=None,
+        other_ranks_ok=True,
+    ):
+        """can_use_custom_all_reduce_v2 for rank 0 of a one-node group on `peers`."""
+        reachable = set(peers) if reachable is None else reachable
+
+        def all_reduce(tensor, op, group):
+            if not other_ranks_ok:
+                tensor.zero_()
+
+        with (
+            patch.object(car_v2, "_is_hip", False),
+            patch.object(car_v2, "get_supported_world_sizes", return_value=(2, 8)),
+            patch.object(car_v2.dist, "get_world_size", return_value=len(peers)),
+            patch.object(car_v2, "in_the_same_node_as", return_value=[True] * 8),
+            patch.object(
+                car_v2, "can_use_custom_all_reduce_with_nvlink", return_value=None
+            ),
+            patch.object(
+                car_v2, "gather_physical_device_ids", return_value=list(peers)
+            ),
+            patch.object(car_v2.dist, "all_reduce", side_effect=all_reduce),
+            patch.object(car_v2.torch.cuda, "device_count", return_value=8),
+            patch.object(
+                car_v2.torch.cuda, "get_device_capability", return_value=(major, 0)
+            ),
+            patch.object(
+                car_v2.torch.cuda,
+                "can_device_access_peer",
+                side_effect=lambda src, dst: dst in reachable,
+            ) as access,
+            patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}),
+            envs.SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_PCIE.override(switch),
+        ):
+            ok = car_v2.can_use_custom_all_reduce_v2(
+                group=SimpleNamespace(), device=torch.device("cuda", 0)
+            )
+            return ok, [call.args for call in access.call_args_list]
+
+    def test_pcie_gate_needs_switch_and_p2p(self):
+        self.assertFalse(self._pcie_gate(switch=False)[0])
+        self.assertTrue(self._pcie_gate()[0])
+        self.assertFalse(self._pcie_gate(reachable={0, 1, 2, 3, 4, 5, 6})[0])
+
+    def test_pcie_gate_only_on_sm120(self):
+        # Other PCIe-only GPUs would get a table with pull algorithms.
+        self.assertFalse(self._pcie_gate(major=9)[0])
+
+    def test_pcie_gate_probes_the_group_gpus(self):
+        ok, probed = self._pcie_gate(peers=[0, 2], reachable={2})
+        self.assertTrue(ok)
+        self.assertEqual(probed, [(0, 2)])
+
+    def test_pcie_gate_agrees_across_ranks(self):
+        self.assertFalse(self._pcie_gate(other_ranks_ok=False)[0])
+
+
 if __name__ == "__main__":
     unittest.main()
