@@ -1750,6 +1750,10 @@ class DecisionRequest(BaseModel):
     prompt_format_version: Optional[int] = None
     return_prompt_token_ids: bool = False
     model: str = DEFAULT_MODEL_NAME
+    # Partitions the prefix cache, as on /v1/chat/completions and /v1/completions.
+    cache_salt: Optional[str] = Field(
+        default=None, description="Cache salt for request caching"
+    )
 
     @field_validator("questions")
     @classmethod
