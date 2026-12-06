@@ -201,7 +201,7 @@ class DecodeKVCacheOffloadManager:
             )
         ]
 
-    def offload_kv_cache(self, req) -> bool:
+    def offload_kv_cache(self, req, *, flush: bool = True) -> bool:
         """Offload incremental KV cache for decode side."""
 
         if self.cache_controller is None or self.decode_host_mem_pool is None:
@@ -258,6 +258,7 @@ class DecodeKVCacheOffloadManager:
             device_indices=device_indices,
             node_id=ack_id,
             extra_pools=pool_transfers,
+            flush=flush,
         )
         if host_indices is None:
             logger.error(f"Not enough host memory for request {req.rid}")
@@ -273,6 +274,10 @@ class DecodeKVCacheOffloadManager:
         )
         state.inc_len += incremental_aligned_len
         return True
+
+    def flush_offloads(self):
+        """Submit this batch's writes together; each request keeps its own ack ID."""
+        self.cache_controller.start_writing()
 
     def check_offload_progress(self):
         """Check the progress of offload from device to host and backup from host to storage."""
