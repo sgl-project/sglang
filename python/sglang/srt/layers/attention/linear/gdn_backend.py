@@ -297,43 +297,71 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     ):
         return None
 
-    # SM100 runs the CUDA>=13 CuTe-DSL chunk kernel on a bf16 state pool;
-    # SM90 runs the fused Hopper kernel on an fp32 state pool and tolerates
-    # larger chunks. Everything outside these validated domains keeps Triton.
+    # SM100 runs the CUDA>=13 CuTe-DSL chunk kernel on a bf16 state pool.
+    # SM90 runs the fused Hopper kernel on fp32 state and tolerates larger
+    # chunks; FlashInferGDNKernel.extend gathers the pool rows into fp32 for it
+    # and casts the final state and checkpoints back to the pool dtype, so a
+    # bf16 pool (--mamba-ssm-dtype bfloat16) is as valid as fp32 there.
+    # Everything outside these validated domains keeps Triton.
     cuda_version = torch.version.cuda
     if sm_major == 10:
         if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
-            return None
+            return _keep_triton_gdn_prefill(
+                sm_major, f"the SM100 kernel needs CUDA >= 13 (have {cuda_version})"
+            )
         max_chunk = 8192
-        expected_state_dtype = torch.bfloat16
+        state_dtypes = (torch.bfloat16,)
     else:
         max_chunk = 32768
-        expected_state_dtype = torch.float32
+        state_dtypes = (torch.float32, torch.bfloat16)
 
     chunk_size = get_schedule().chunked_prefill_size
     config = hybrid_gdn_config(model_runner.model_config)
-    if (
-        get_schedule().enable_dynamic_chunking
-        or chunk_size is None
-        or not 1 <= chunk_size <= max_chunk
-        or getattr(config, "linear_key_head_dim", None) != 128
-        or getattr(config, "linear_value_head_dim", None) != 128
-        or model_runner.token_to_kv_pool.layer_router.part_view(
-            STATE_PART
-        ).mamba_cache.temporal.dtype
-        != expected_state_dtype
-    ):
-        return None
+    head_dims = (
+        getattr(config, "linear_key_head_dim", None),
+        getattr(config, "linear_value_head_dim", None),
+    )
+    if get_schedule().enable_dynamic_chunking:
+        return _keep_triton_gdn_prefill(sm_major, "dynamic chunking is enabled")
+    if chunk_size is None or not 1 <= chunk_size <= max_chunk:
+        return _keep_triton_gdn_prefill(
+            sm_major, f"chunked_prefill_size {chunk_size} is outside [1, {max_chunk}]"
+        )
+    if head_dims != (128, 128):
+        return _keep_triton_gdn_prefill(
+            sm_major, f"linear key/value head dims {head_dims} are not (128, 128)"
+        )
+    state_dtype = model_runner.token_to_kv_pool.layer_router.part_view(
+        STATE_PART
+    ).mamba_cache.temporal.dtype
+    if state_dtype not in state_dtypes:
+        return _keep_triton_gdn_prefill(
+            sm_major,
+            f"the SSM state pool is {state_dtype}, validated: "
+            + ", ".join(str(d) for d in state_dtypes),
+        )
 
     from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
         is_flashinfer_gdn_prefill_available,
     )
 
     if not is_flashinfer_gdn_prefill_available():
-        return None
+        return _keep_triton_gdn_prefill(
+            sm_major, "the FlashInfer GDN prefill kernel is unavailable"
+        )
 
     rank0_log(f"Defaulting SM{sm_major}0 GDN prefill backend to FlashInfer.")
     return "flashinfer"
+
+
+def _keep_triton_gdn_prefill(sm_major: int, reason: str) -> None:
+    # The FlashInfer prefill kernel is ~2x faster than Triton where it applies,
+    # so say why it was passed over instead of switching silently.
+    rank0_log(
+        f"GDN prefill: keeping Triton on SM{sm_major}0 because {reason}. "
+        "Override with --linear-attn-prefill-backend flashinfer."
+    )
+    return None
 
 
 def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
