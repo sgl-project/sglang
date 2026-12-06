@@ -31,6 +31,22 @@ Notes:
 - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
 - Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
 
+## HiCache on Ascend NPU
+
+When you enable HiCache on Ascend NPU, platform initialization selects `kernel_ascend` for I/O and resolves the host-memory layout by model. The generic CLI defaults are `kernel` for `--hicache-io-backend` and `page_first` for `--hicache-mem-layout`.
+
+| Model | Layout when you omit `--hicache-mem-layout` | Layout when you specify `--hicache-mem-layout` |
+| --- | --- | --- |
+| DeepSeek-V4 | `page_first` | Keeps `layer_first`. All other values resolve to `page_first`. |
+| Other models using the MLA backend | `page_first_kv_split` | `layer_first` and `layer_first_kv_split` resolve to `layer_first_kv_split`. All other values resolve to `page_first_kv_split`. |
+| Other models | `page_first_direct` | All values resolve to `page_first_direct`. |
+
+### Storage and Mamba state caching
+
+The layout and storage backend combinations depend on the model and the features enabled. Leave `--hicache-storage-backend` unset for local L2 caching. For L3, see the configuration for the [local file backend](#deployment-with-local-filesystem-backends), [Mooncake Store](#deployment-with-mooncake), or [Ascend MemCache](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/npu_memcache/README.md).
+
+For Mamba state caching, SGLang includes an [NPU L2 test for Kimi-K3](https://github.com/sgl-project/sglang/blob/main/test/manual/hicache/test_npu_kimi_k3_hicache.py) and an [A3 file-backed L3 test for Qwen3.5-0.8B](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/basic_function/HiCache/test_npu_hicache_mamba.py).
+
 ## Key Configurations with Storage Backends Enabled
 
 ### Host Pool Sizing
@@ -58,7 +74,8 @@ Guidelines:
 # Layer-first
 --hicache-mem-layout layer_first
 ```
-**Layout Compatibility:**
+**Layout compatibility for the `kernel` and `direct` I/O backends**
+
 - `page_first`: Only compatible with `kernel` I/O backend, automatically switches to `page_first_direct` with `direct` backend
 - `page_first_direct`: Specifically designed for `direct` I/O backend with optimized memory organization
 
