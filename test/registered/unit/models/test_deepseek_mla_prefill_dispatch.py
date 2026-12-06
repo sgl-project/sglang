@@ -228,6 +228,29 @@ class TestBreakableGraphLeavesLongMhaPrefillsEager(_PatchedRuntime):
         self.lora.enable_lora = True
         self.assertEqual(handler.eager_mha_prefill_local_heads(self._model_runner()), 0)
 
+    def test_eager_bar_scales_with_local_heads(self):
+        # DeepSeek-V3 has 128 heads: 16 per rank at TP 8, all 128 with DP
+        # attention, which lowers the graph-exit bar in saved pairs 8x.
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        runner = self._model_runner(
+            model_config=SimpleNamespace(num_attention_heads=128, **V2_DIMS)
+        )
+        self.parallel.attn_tp_size = 8
+        self.assertEqual(handler.eager_mha_prefill_local_heads(runner), 16)
+        tp8 = FlashAttentionBackend._eager_mha_prefill_rule(runner)
+        self.parallel.attn_tp_size = 1
+        self.assertEqual(handler.eager_mha_prefill_local_heads(runner), 128)
+        dp = FlashAttentionBackend._eager_mha_prefill_rule(runner)
+        # A 1024-token chunk on 4096 cached tokens saves about 3.1M pairs: worth
+        # leaving the graph only with 128 local heads. On 2048 cached tokens it
+        # saves 1.8M pairs and stays in the graph at either width.
+        self.assertFalse(tp8([4096], [1024]))
+        self.assertTrue(dp([4096], [1024]))
+        self.assertFalse(dp([2048], [1024]))
+
     def test_config_without_nope_dim_keeps_the_old_rule(self):
         # MiniCPM3's model config sets kv_lora_rank and qk_rope_head_dim only.
         minicpm3 = SimpleNamespace(
