@@ -201,6 +201,16 @@ class TestFastProcessorCudaPool(CustomTestCase):
         self.assertIsNone(image_pool())
         self.assertEqual(len(self._live_pools()), 1)
 
+    def test_expired_image_pool_is_freed_when_the_last_video_call_leaves(self):
+        self._call()
+        image_pool = self.created[0]
+        with self.processor._temporary_fast_processor_cuda_pool("cuda:1"):
+            self.now += 2
+            self._fire_timer()
+            self.assertIsNotNone(image_pool())
+        self.assertIsNone(image_pool())
+        self.assertEqual(len(self._live_pools()), 1)
+
     def test_bare_cuda_pool_is_freed_on_the_device_it_was_made_on(self):
         """A pool made for a bare "cuda" on a thread bound to cuda:1 must be
         freed on cuda:1, not on the timer thread's cuda:0."""

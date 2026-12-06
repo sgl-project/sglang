@@ -50,6 +50,7 @@ class _FastProcessorCudaPools:
         # call was inside a pool; freed when the last one leaves.
         self._purge_pending: set[torch.device] = set()
         self._num_in_use = 0
+        self._check_idle_on_exit = False
         self._release_timer: Optional[threading.Timer] = None
 
     @contextmanager
@@ -84,6 +85,14 @@ class _FastProcessorCudaPools:
                     self._idle_pools.setdefault(device, []).append(pool)
                 pool = None
                 if not self._num_in_use:
+                    if self._check_idle_on_exit:
+                        cutoff = self._last_use_end[device] - self._idle_release_s
+                        self._purge_pending.update(
+                            idle
+                            for idle in self._idle_pools
+                            if self._last_use_end[idle] <= cutoff
+                        )
+                        self._check_idle_on_exit = False
                     for pending in self._purge_pending:
                         stale.setdefault(pending, []).extend(
                             self._idle_pools.pop(pending, [])
@@ -107,7 +116,9 @@ class _FastProcessorCudaPools:
                 device: self._last_use_end[device] + self._idle_release_s
                 for device in self._idle_pools
             }
-            if not self._num_in_use:
+            if self._num_in_use:
+                self._check_idle_on_exit = any(at <= now for at in expires.values())
+            else:
                 expired = [device for device, at in expires.items() if at <= now]
                 _free_pools(
                     {device: self._idle_pools.pop(device) for device in expired}
