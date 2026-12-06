@@ -88,8 +88,6 @@ def _qwen3_next_block(config, *, is_nextn=False):
         config=config,
         quant_config=None,
         is_nextn=is_nextn,
-        support_shared_expert_fusion=True,
-        enable_cuda_shared_expert_fusion=True,
         reduce_results=False,
     )
 
@@ -99,7 +97,6 @@ def _qwen3_5_block(config):
         layer_id=0,
         config=config,
         quant_config=None,
-        support_shared_expert_fusion=not qwen3_5._disable_shared_experts_fusion(),
         reduce_results=False,
     )
 
@@ -200,9 +197,11 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
         disabled,
         block_config=None,
     ):
-        _, block, model_disabled = self._build(
+        layout, block, model_disabled = self._build(
             entry_class, hf_config, build_block, block_config
         )
+        # The model's layout, not the block, decides the count.
+        self.assertEqual(layout.num_fused_shared_experts, fused)
         self._assert_block(
             block, fused=fused, disabled=disabled, model_disabled=model_disabled
         )
@@ -249,7 +248,7 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
                 _qwen3_next_config(shared_intermediate_size=16),
                 _qwen3_next_block,
                 fused=0,
-                disabled=False,
+                disabled=True,
             )
 
     def test_qwen3_next_launch_flag_disables_fusion(self):
