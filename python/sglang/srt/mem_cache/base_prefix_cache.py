@@ -495,6 +495,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     storage_kv_events_enabled: bool = False
     buffer_pipeline: Optional[BufferModePipeline] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
+    # Whether the L3 storage backend receives prefix hash keys with a prefetch.
+    # UnifiedRadixCache overrides this from --hicache-storage-backend-extra-config;
+    # caches without storage support leave it False so the attribute is always
+    # safe for the scheduler to read (see sglang#54725).
+    hicache_storage_pass_prefix_keys: bool = False
     # Set by caches with an L3 storage backend and storage metrics enabled.
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
     # Set by caches that publish KV placement events; None means they don't.
