@@ -1846,6 +1846,9 @@ class Envs:
     # SM120: fuse SiLU-and-mul into unquantized bf16 gate_up GEMMs (quack) through
     # DualGemm, for MLPs built on LlamaMLP or Qwen2MLP.
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
+    # SM90: AWQ int4 linears (4-bit, zero points, group 128) keep only quack int4awq weights
+    # and run quack gemm_w4a16 at every batch size. Needs a bf16 model (--dtype bfloat16).
+    SGLANG_USE_QUACK_W4A16 = EnvBool(False)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 

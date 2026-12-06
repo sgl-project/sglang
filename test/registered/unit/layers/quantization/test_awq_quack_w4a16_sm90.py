@@ -1,0 +1,149 @@
+"""SM90: SGLANG_USE_QUACK_W4A16 keeps only quack int4awq weights for AWQ int4 linears and serves every M."""
+
+import unittest
+from unittest.mock import MagicMock, patch
+
+import torch
+
+from sglang.kernels.arch import current_arch
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+
+_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
+_GROUP = 128
+
+
+def _awq_pack(q: torch.Tensor) -> torch.Tensor:
+    q = q.to(torch.int32).view(q.shape[0], -1, 8)
+    out = torch.zeros(q.shape[0], q.shape[1], dtype=torch.int32, device=q.device)
+    for i, j in enumerate(_ORDER):
+        out |= q[:, :, j] << (4 * i)
+    return out
+
+
+def _exec(two_batch_overlap: bool) -> MagicMock:
+    ctx = MagicMock()
+    ctx.overlap.enable_two_batch_overlap = two_batch_overlap
+    return ctx
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestAwqQuackW4A16Sm90(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not current_arch().is_sm(9, 0):
+            raise unittest.SkipTest("NVIDIA SM90 required")
+
+    def _layer(
+        self,
+        n,
+        k,
+        gen,
+        enabled=True,
+        two_batch_overlap=False,
+        scales_dtype=torch.bfloat16,
+        group_size=_GROUP,
+    ):
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            AWQMarlinLinearKernel,
+        )
+        from sglang.srt.layers.quantization.awq.awq import AWQMarlinConfig
+
+        cfg = AWQMarlinConfig(
+            weight_bits=4,
+            group_size=group_size,
+            zero_point=True,
+            lm_head_quantized=False,
+            modules_to_not_convert=None,
+            full_config={},
+        )
+        q = torch.randint(0, 16, (k, n), device="cuda", generator=gen)
+        z = torch.randint(0, 16, (k // _GROUP, n), device="cuda", generator=gen)
+        s = (
+            torch.rand(k // _GROUP, n, device="cuda", generator=gen) * 0.02 + 0.005
+        ).to(scales_dtype)
+        layer = torch.nn.Module()
+        layer.qweight = torch.nn.Parameter(_awq_pack(q), requires_grad=False)
+        layer.qzeros = torch.nn.Parameter(_awq_pack(z), requires_grad=False)
+        layer.scales = torch.nn.Parameter(s, requires_grad=False)
+        layer.input_size_per_partition, layer.output_size_per_partition = k, n
+        layer.num_groups = k // _GROUP
+        awq_bytes = sum(
+            t.numel() * t.element_size() for t in (layer.qweight, layer.qzeros, s)
+        )
+        kernel = AWQMarlinLinearKernel(cfg)
+        with (
+            envs.SGLANG_USE_QUACK_W4A16.override(enabled),
+            patch(
+                "sglang.srt.runtime_context.get_exec",
+                return_value=_exec(two_batch_overlap),
+            ),
+        ):
+            kernel.process_weights_after_loading(layer)
+        w = (q - z.repeat_interleave(_GROUP, 0)).float() * s.float().repeat_interleave(
+            _GROUP, 0
+        )
+        return kernel, layer, w, awq_bytes
+
+    def _check_parity(self, kernel, layer, w, n, k, gen, ms):
+        for m in ms:
+            x = (
+                torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=gen)
+                * 0.5
+            )
+            out = kernel.apply(layer, x)
+            self.assertEqual(out.shape, (m, n))
+            if m == 0:
+                continue
+            ref = x.float() @ w
+            err = ((out.float() - ref).abs().max() / ref.abs().max()).item()
+            self.assertLess(err, 1e-2, f"N={n} K={k} M={m}")
+
+    def test_one_copy_parity_every_m(self):
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        # (4096, 12288): K spans several repack chunks; split-k > 1 at decode sizes.
+        for n, k in ((6144, 4096), (4096, 12288)):
+            kernel, layer, w, awq_bytes = self._layer(n, k, gen)
+            self.assertTrue(layer.quack_w4)
+            for name in ("qweight", "qzeros", "scales", "workspace"):
+                self.assertFalse(
+                    hasattr(layer, name), name
+                )  # no AWQ / Marlin copy left
+            quack_bytes = sum(
+                t.numel() * t.element_size()
+                for t in (layer.quack_w4_blob, layer.quack_w4_sf)
+            )
+            # quack's int4awq strip holds a scale and a bias per 64-wide k-tile: 1.083x
+            self.assertLess(quack_bytes, 1.1 * awq_bytes)
+            self._check_parity(
+                kernel, layer, w, n, k, gen, (0, 1, 3, 16, 33, 64, 100, 256, 300, 2048)
+            )
+
+    def test_split_k_off_under_two_batch_overlap(self):
+        gen = torch.Generator(device="cuda").manual_seed(2)
+        kernel, layer, w, _ = self._layer(4096, 12288, gen, two_batch_overlap=True)
+        self.assertFalse(layer.quack_w4_split_k_ok)
+        self._check_parity(kernel, layer, w, 4096, 12288, gen, (1, 8, 64))
+
+    def test_unsupported_config_raises(self):
+        """With the env set, a layer quack cannot take must fail at load, not fall back to Marlin."""
+        gen = torch.Generator(device="cuda").manual_seed(3)
+        for kwargs, needle in (
+            (dict(scales_dtype=torch.float16), "--dtype bfloat16"),
+            (dict(group_size=64), "group size 128"),
+        ):
+            with self.assertRaisesRegex(ValueError, needle):
+                self._layer(4096, 4096, gen, **kwargs)
+
+    def test_off_by_default(self):
+        gen = torch.Generator(device="cuda").manual_seed(1)
+        _, layer, _, _ = self._layer(4096, 4096, gen, enabled=False)
+        self.assertFalse(layer.quack_w4)
+        self.assertTrue(hasattr(layer, "workspace"))
+
+
+if __name__ == "__main__":
+    unittest.main()
