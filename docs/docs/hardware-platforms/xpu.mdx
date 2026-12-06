@@ -59,6 +59,13 @@ pip install -v ".[dev,diffusion]" \
     --extra-index-url https://docs.sglang.io/whl/xpu/
 ```
 
+SGLang queries `torch.xpu.mem_get_info()` for device-wide free memory, clamped
+by `total_memory - torch.xpu.memory_allocated()` (and falling back to it when
+Level Zero Sysman is unavailable, such as WSL2 GPU-PV). Some `torch 2.14.0+xpu`
+environments report `free == total` from `mem_get_info()`; clamping protects
+single-process sizing, while cross-process visibility still depends on driver
+and PyTorch support.
+
 ### Install Using Docker
 
 It is recommended to use Docker for setting up the SGLang environment.
