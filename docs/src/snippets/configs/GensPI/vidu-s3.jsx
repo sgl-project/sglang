@@ -34,13 +34,13 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          allowedValues: (s) => s.hw === "rtx5090" || s.weights?.endsWith("-pro") ? [4] : [1, 4],
+          allowedValues: (s) => s.weights?.endsWith("-pro") ? [4] : [1, 4],
         },
       },
       verifiedRecipes: [
         { id: "b300-mini", default: true, hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
-        { id: "rtx5090-offline", hw: "rtx5090", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+        { id: "b300-mini-four", hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
       ],
       autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
       validateTopology: (s, t) => {
@@ -64,8 +64,7 @@ export const config = {
         ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
         "--attention-backend torch_sdpa", "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
-      const verified = errors.length === 0 && (s.hw === "rtx5090" ||
-        (s.hw === "b300" && (s.weights?.endsWith("-pro") ? gpus === 4 : gpus === 1)));
+      const verified = errors.length === 0 && s.hw === "b300";
       const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
         builder: { topology: t, topologySummary: gpus + (gpus === 1 ? " GPU" : " GPUs") + " on one host",

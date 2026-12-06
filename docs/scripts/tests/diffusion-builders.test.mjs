@@ -617,3 +617,18 @@ test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating
   assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
   assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
 })
+
+test("Vidu S3 verification follows the measured GPU and variant", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  for (const hw of ["b300", "rtx5090"]) {
+    for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
+      for (const gpus of [1, 4]) {
+        const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
+        const valid = gpus === 4 || weights.endsWith("-mini");
+        const expected = !valid ? "error" : hw === "b300" ? "verified" : "unverified";
+        assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
+        assert.equal(cell.flags.includes("--dit-cpu-offload true"), hw === "rtx5090");
+      }
+    }
+  }
+});
