@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import ViduS3Checkpoint
 
@@ -260,3 +261,74 @@ def test_dense_ffn_shards_keep_gate_up_and_whole_scale_groups(tmp_path, tp_size)
         )
     assert torch.equal(torch.cat(second, 1), original.linear_fc2.weight)
     assert torch.equal(torch.cat(second_scales, 1), original.linear_fc2.weight_scale)
+
+
+@pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 0), (2, 1)])
+def test_virtual_tensor_parallel_slices(tmp_path, tp_size, tp_rank):
+    """Fewer ranks read consecutive export slices: columns concatenate, quantized
+    rows keep their slice axis, BF16 rows concatenate along the input."""
+    from safetensors.torch import save_file
+
+    from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import load_weights
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+        GroupedW4A8Linear,
+        W4A8Linear,
+    )
+
+    export, slices = 4, 4 // tp_size
+    gen = torch.Generator().manual_seed(0)
+
+    def u8(*shape):
+        return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8)
+
+    def f32(*shape):
+        return torch.rand(shape, generator=gen)
+
+    stored = {
+        "col.weight": u8(export, 8, 64),
+        "col.group_scale": u8(export, 8, 8),
+        "col.channel_scale": f32(export, 8),
+        "col.inv_smooth": f32(128),
+        "row.weight": u8(export, 16, 64),
+        "row.group_scale": u8(export, 16, 8),
+        "row.channel_scale": f32(export, 16),
+        "row.inv_smooth": f32(export, 128),
+        "experts.weight": u8(export, 3, 8, 64),
+        "experts.group_scale": u8(export, 3, 8, 8),
+        "experts.channel_scale": f32(export, 3, 8),
+        "experts.inv_smooth": f32(3, 128),
+        "gate.weight": torch.randn(export, 5, 32, generator=gen).bfloat16(),
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(stored, str(path))
+
+    model = torch.nn.Module()
+    model.col = W4A8Linear(128, slices * 8)
+    model.row = W4A8Linear(128, 16, slices=slices)
+    model.experts = GroupedW4A8Linear(3, 128, slices * 8)
+    model.gate = torch.nn.Linear(slices * 32, 5, bias=False, dtype=torch.bfloat16)
+    model.col.tp_partition = model.experts.tp_partition = "column"
+    model.row.tp_partition = model.gate.tp_partition = "row"
+    load_weights(model, path, tp_rank=tp_rank, tp_size=tp_size, slices=slices)
+
+    band = slice(tp_rank * slices, (tp_rank + 1) * slices)
+
+    def rows(name):
+        value = stored[name][band]
+        return value.squeeze(0) if slices == 1 else value
+
+    def joined(name, dim):
+        return torch.cat(stored[name][band].unbind(0), dim=dim)
+
+    expected = {
+        "col.weight": stored["col.weight"][band].flatten(0, 1),
+        "col.inv_smooth": stored["col.inv_smooth"],
+        "row.weight": rows("row.weight"),
+        "row.inv_smooth": rows("row.inv_smooth"),
+        "experts.weight": joined("experts.weight", 1),
+        "experts.channel_scale": joined("experts.channel_scale", 1),
+        "gate.weight": joined("gate.weight", -1),
+    }
+    state = model.state_dict()
+    for name, value in expected.items():
+        assert torch.equal(state[name], value), name

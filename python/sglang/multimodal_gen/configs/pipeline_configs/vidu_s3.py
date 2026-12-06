@@ -74,12 +74,13 @@ class ViduS3PipelineConfig(PipelineConfig):
                 "Vidu S3 processes one clip per request; use --encoder-parallel fold for sharded text encoding"
             )
         if variant.endswith("-pro") and (
-            server_args.num_gpus != 4 or server_args.tp_size not in (None, 1, 4)
+            server_args.num_gpus not in (1, 2, 4)
+            or server_args.tp_size not in (None, 1, server_args.num_gpus)
         ):
             raise ValueError(
-                "Vidu S3 Pro is exported with four tensor-parallel weight slices"
+                "Vidu S3 Pro runs its four exported weight slices on 1, 2 or 4 GPUs"
             )
-        if server_args.num_gpus not in (1, 4):
+        if variant.endswith("-mini") and server_args.num_gpus not in (1, 4):
             raise ValueError("Vidu S3 Mini supports one or four GPUs")
 
     def get_model_deployment_config(self):

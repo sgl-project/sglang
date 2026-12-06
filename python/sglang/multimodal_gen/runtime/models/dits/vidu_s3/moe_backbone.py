@@ -52,6 +52,9 @@ class EditingWindow(NamedTuple):
     layers: tuple[EditingAttentionWorkspace, ...]
 
 
+PRO_EXPORT_TP = 4
+
+
 class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
     """One causal Pro chunk per request; runtime cache sizes count latent frames."""
 
@@ -123,10 +126,13 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             )
         self.num_heads = heads
         tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
-        if tp_size not in (1, 4) or heads % tp_size:
+        # The Pro export stores four tensor-parallel slices. With fewer devices,
+        # each device holds several slices ("virtual" ranks of the export).
+        if tp_size not in (1, 2, 4) or heads % tp_size:
             raise ValueError(
-                "Pro supports a single device or TP4 with evenly divided attention heads"
+                "Pro runs on one, two or four devices with evenly divided attention heads"
             )
+        slices = PRO_EXPORT_TP // tp_size
         self.tp_group = tp_group = tp_group if tp_size > 1 else None
         self.dac_channels = config["dac_channels"] if avatar else 0
         self.speech_channels = config["speech_channels"] if avatar else 0
@@ -185,12 +191,13 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                     first=i == 0,
                     last=i == depth - 1,
                     tp_group=tp_group,
+                    slices=slices,
                 )
                 for i in range(depth)
             )
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
-        load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
+        load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size, slices=slices)
         # Load the unchanged checkpoint on CPU, then release its large modulation
         # matrices before moving the remaining weights and small tables to CUDA.
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
