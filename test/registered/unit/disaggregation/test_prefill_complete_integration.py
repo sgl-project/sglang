@@ -568,6 +568,67 @@ class TestAllocationIntegration(CustomTestCase):
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.Failed)
 
+    def test_stale_queued_failure_does_not_fail_reused_room(self):
+        """A queued failure for an expired room is dropped if the room ID is reused."""
+        blocker = self.receiver(room=220)
+        old_receiver = self.receiver(room=42)
+        self.flush()
+
+        entered = threading.Event()
+        release = threading.Event()
+        delivered = []
+        orig_send = self.prefill.send_kv_status_message
+
+        def gated_send(**kwargs):
+            if kwargs["bootstrap_room"] == 220 and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            delivered.append((kwargs["bootstrap_room"], kwargs["status"]))
+            return orig_send(**kwargs)
+
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=gated_send
+        ):
+            try:
+                self.prefill.fail_before_sender(220, status_code=400)
+                self.assertTrue(entered.wait(1))
+                # Enqueue room 42's failure behind the stalled send for room 220.
+                self.prefill.fail_before_sender(42, status_code=400)
+                bootstrap = self.prefill.deferred_bootstrap
+                old_state = bootstrap.room_state_for(42)
+                self.assertIsNotNone(old_state)
+
+                # Decode abandons the old request, old room expires, and the same
+                # endpoint reuses room 42 for a new healthy request.
+                old_receiver.clear()
+                self.wire.clear()
+                with bootstrap.lock:
+                    bootstrap.rooms.pop(42, None)
+                new_receiver = self.receiver(room=42)
+                while self.wire:
+                    ep, msg = self.wire.popleft()
+                    ip, port = ep.removeprefix("tcp://").split(":")
+                    self.endpoints[(ip, int(port))]._handle_bootstrap_message(msg)
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertEqual(blocker.poll(), KVPoll.Failed)
+        self.assertEqual(delivered, [(220, KVPoll.Failed)])
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        # Stale state write-backs must not affect a reused failed room either.
+        new_state = bootstrap.room_state_for(42)
+        self.assertIsNotNone(new_state)
+        self.assertIsNot(new_state, old_state)
+        bootstrap.fail(42, status_code=500)
+        bootstrap.mark_failed_notified(42, DECODE, expected_state=old_state)
+        self.assertNotIn(DECODE, new_state.failed_notified)
+        self.assertFalse(
+            bootstrap.record_failed_notify_failure(42, DECODE, expected_state=old_state)
+        )
+        self.assertEqual(new_state.failed_retry_counts, {})
+        del old_receiver
+
     def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
         self,
     ):

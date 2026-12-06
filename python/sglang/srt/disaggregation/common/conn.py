@@ -1035,6 +1035,7 @@ class CommonKVManager(BaseKVManager):
         status_code: Optional[int] = None,
         *,
         record_retry: bool = False,
+        expected_state: Optional[object] = None,
     ) -> bool:
         if notification is None:
             return False
@@ -1057,11 +1058,13 @@ class CommonKVManager(BaseKVManager):
             )
             if failed and self.deferred_bootstrap is not None:
                 if not send_failed:
-                    self.deferred_bootstrap.mark_failed_notified(room, endpoint)
+                    self.deferred_bootstrap.mark_failed_notified(
+                        room, endpoint, expected_state=expected_state
+                    )
                 elif (
                     record_retry
                     and self.deferred_bootstrap.record_failed_notify_failure(
-                        room, endpoint
+                        room, endpoint, expected_state=expected_state
                     )
                 ):
                     retry_pending = True
@@ -1082,10 +1085,14 @@ class CommonKVManager(BaseKVManager):
         room: int,
         notification: BootstrapNotification,
         status_code: Optional[int] = None,
+        *,
+        room_state: Optional[object] = None,
     ) -> None:
         if notification is None:
             return
         endpoints, failed = notification
+        if failed and room_state is None and self.deferred_bootstrap is not None:
+            room_state = self.deferred_bootstrap.room_state_for(room)
         lock = self._get_bootstrap_notify_lock()
         to_submit = []
         with lock:
@@ -1126,7 +1133,7 @@ class CommonKVManager(BaseKVManager):
                         "Bootstrap notification backlog full for %s", endpoint
                     )
                     continue
-                dq.append((room, failed, status_code))
+                dq.append((room, failed, status_code, room_state))
             for endpoint in to_submit:
                 fut = executor.submit(self._drain_bootstrap_peer, endpoint)
                 futures.add(fut)
@@ -1148,13 +1155,23 @@ class CommonKVManager(BaseKVManager):
                 dq = self._bootstrap_notify_queues.get(endpoint)
                 if not dq:
                     break
-                room, failed, status_code = dq.popleft()
+                room, failed, status_code, room_state = dq.popleft()
+            if (
+                failed
+                and room_state is not None
+                and self.deferred_bootstrap is not None
+                and not self.deferred_bootstrap.is_current_failed_room(
+                    room, room_state, endpoint
+                )
+            ):
+                continue
             try:
                 if self._notify_bootstrap(
                     room,
                     ([endpoint], failed),
                     status_code=status_code,
                     record_retry=True,
+                    expected_state=room_state,
                 ):
                     retry_needed = True
             except Exception as e:
@@ -1163,7 +1180,7 @@ class CommonKVManager(BaseKVManager):
                     failed
                     and self.deferred_bootstrap is not None
                     and self.deferred_bootstrap.record_failed_notify_failure(
-                        room, endpoint
+                        room, endpoint, expected_state=room_state
                     )
                 ):
                     retry_needed = True
@@ -1187,7 +1204,7 @@ class CommonKVManager(BaseKVManager):
             ):
                 overflow_peers.discard(endpoint)
                 refill_endpoint = True
-                queued_rooms = {room for room, _, _ in dq}
+                queued_rooms = {room for room, _, _, _ in dq}
 
         if refill_endpoint and self.deferred_bootstrap is not None:
             items, has_more = self.deferred_bootstrap.pending_failures_for(
@@ -1197,14 +1214,14 @@ class CommonKVManager(BaseKVManager):
                 if not self.__dict__.get("_bootstrap_notify_closed", False):
                     dq = self._bootstrap_notify_queues.get(endpoint)
                     if dq is not None and items:
-                        room, sc = items[0]
-                        if not any(queued_room == room for queued_room, _, _ in dq):
+                        room, sc, room_state = items[0]
+                        if not any(queued_room == room for queued_room, _, _, _ in dq):
                             # Give a skipped failure the next slot, even if new
                             # arrivals refilled the queue during the scan.
                             if len(dq) == self.BOOTSTRAP_NOTIFY_BACKLOG:
                                 dq.pop()
                                 has_more = True
-                            dq.appendleft((room, True, sc))
+                            dq.appendleft((room, True, sc, room_state))
                     if has_more and overflow_peers is not None:
                         overflow_peers.add(endpoint)
 

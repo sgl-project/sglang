@@ -163,17 +163,38 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             return state.failure_status_code if state is not None else None
 
+    def room_state_for(self, room: int) -> BootstrapRoom | None:
+        with self.lock:
+            return self.rooms.get(room)
+
+    def is_current_failed_room(
+        self, room: int, expected_state: BootstrapRoom, endpoint: Endpoint
+    ) -> bool:
+        """Whether `expected_state` is still the active failed room for `endpoint`."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return (
+                state is expected_state and state.failed and endpoint in state.endpoints
+            )
+
     def has_recorded_failure_for(self, room: int, endpoint: Endpoint) -> bool:
         """Whether `endpoint` is registered on a failed room that replay can recover."""
         with self.lock:
             state = self.rooms.get(room)
             return state is not None and state.failed and endpoint in state.endpoints
 
-    def mark_failed_notified(self, room: int, endpoint: Endpoint) -> None:
+    def mark_failed_notified(
+        self,
+        room: int,
+        endpoint: Endpoint,
+        *,
+        expected_state: BootstrapRoom | None = None,
+    ) -> None:
         with self.lock:
             state = self.rooms.get(room)
             if (
                 state is not None
+                and (expected_state is None or state is expected_state)
                 and state.failed
                 and endpoint not in state.failed_notified
             ):
@@ -185,12 +206,12 @@ class DeferredBootstrap:
         limit: int,
         *,
         exclude_rooms: set[int] | None = None,
-    ) -> tuple[list[tuple[int, int | None]], bool]:
+    ) -> tuple[list[tuple[int, int | None, BootstrapRoom]], bool]:
         """Return up to `limit` un-notified failed rooms subscribed by `endpoint`,
         plus whether more remain."""
         now = time.monotonic()
         with self.lock:
-            items: list[tuple[int, int | None]] = []
+            items: list[tuple[int, int | None, BootstrapRoom]] = []
             has_more = False
             for room, state in self.rooms.items():
                 if exclude_rooms is not None and room in exclude_rooms:
@@ -206,7 +227,7 @@ class DeferredBootstrap:
                     if len(items) >= limit:
                         has_more = True
                         break
-                    items.append((room, state.failure_status_code))
+                    items.append((room, state.failure_status_code, state))
             return items, has_more
 
     def pending_failure_endpoints(
@@ -236,11 +257,22 @@ class DeferredBootstrap:
                             return endpoints
             return endpoints
 
-    def record_failed_notify_failure(self, room: int, endpoint: Endpoint) -> bool:
+    def record_failed_notify_failure(
+        self,
+        room: int,
+        endpoint: Endpoint,
+        *,
+        expected_state: BootstrapRoom | None = None,
+    ) -> bool:
         """Record a failed async failure-wakeup attempt; return True while retries remain."""
         with self.lock:
             state = self.rooms.get(room)
-            if state is None or not state.failed or endpoint not in state.endpoints:
+            if (
+                state is None
+                or (expected_state is not None and state is not expected_state)
+                or not state.failed
+                or endpoint not in state.endpoints
+            ):
                 return False
             count = state.failed_retry_counts.get(endpoint, 0) + 1
             state.failed_retry_counts[endpoint] = count
