@@ -9,9 +9,11 @@ pub mod sse;
 
 pub use abort::AbortOnDrop;
 
+use crate::config::WorkerTlsConfig;
 use crate::health::circuit_breaker::CircuitBreaker;
 use crate::server::error::ApiError;
 use crate::server::header_utils::should_forward_request_header;
+use crate::workers::tls::apply_worker_tls;
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
@@ -143,7 +145,7 @@ pub struct Proxy {
 /// across protocols. The h2c variant pins HTTP/2 prior knowledge, which is
 /// what Granian's `HTTPModes.auto` serves on a plaintext port; plaintext has
 /// no ALPN, so prior knowledge is the only way to reach it.
-fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
+fn build_client(protocol: WireProtocol, tls: &WorkerTlsConfig) -> Result<Client, anyhow::Error> {
     let builder = Client::builder()
         .pool_max_idle_per_host(64)
         // Under SGLang's default 5 s keep-alive, so idle connections close here first.
@@ -154,12 +156,13 @@ fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
     // process is busy with a burst of long prompts. request_timeout bounds requests instead.
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(None);
-    match protocol {
+    let builder = match protocol {
         WireProtocol::Http1 => builder,
         WireProtocol::H2c => builder.http2_prior_knowledge(),
-    }
-    .build()
-    .context("build reqwest client")
+    };
+    apply_worker_tls(builder, tls)?
+        .build()
+        .context("build reqwest client")
 }
 
 /// Sends `req`, and once more if the worker closed an HTTP/1.1 connection before
@@ -206,9 +209,18 @@ impl Proxy {
     /// selection — no per-request client construction, and no single shared
     /// client whose first writer decides the protocol for the whole fleet.
     pub fn new(request_timeout: Duration) -> Result<Self, anyhow::Error> {
+        Self::new_with_worker_tls(request_timeout, &WorkerTlsConfig::default())
+    }
+
+    /// Build the proxy clients with the shared trust and optional mTLS identity
+    /// used for every HTTPS worker request.
+    pub fn new_with_worker_tls(
+        request_timeout: Duration,
+        tls: &WorkerTlsConfig,
+    ) -> Result<Self, anyhow::Error> {
         Ok(Self {
-            default_client: build_client(WireProtocol::Http1)?,
-            h2c_client: build_client(WireProtocol::H2c)?,
+            default_client: build_client(WireProtocol::Http1, tls)?,
+            h2c_client: build_client(WireProtocol::H2c, tls)?,
             request_timeout,
             stream_idle_timeout: None,
         })

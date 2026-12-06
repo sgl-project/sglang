@@ -250,12 +250,7 @@ const GATEWAY_ONLY_FLAGS: &[(&str, Migration)] = &[
     ("--redis-pool-max-size", Unsupported(None)),
     ("--redis-pool-max", Unsupported(None)),
     ("--redis-retention-days", Unsupported(None)),
-    // TLS and tracing
-    ("--tls-cert-path", Unsupported(None)),
-    ("--tls-key-path", Unsupported(None)),
-    ("--client-cert-path", Unsupported(None)),
-    ("--client-key-path", Unsupported(None)),
-    ("--ca-cert-paths", Unsupported(None)),
+    // Tracing
     ("--enable-trace", Unsupported(None)),
     ("--otlp-traces-endpoint", Unsupported(None)),
     // Authentication

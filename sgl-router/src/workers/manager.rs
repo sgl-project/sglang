@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::config::Config;
+use crate::config::WorkerTlsConfig;
 use crate::discovery::{DiscoveryEvent, ModelId, WorkerId, WorkerMode, WorkerSpec};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::state::kv_events::KvEventIndex;
@@ -10,7 +11,7 @@ use crate::workers::control::{
     worker_urls_equal, WorkerControlAction, WorkerControlCommand, WorkerControlService,
 };
 use crate::workers::introspect::{
-    worker_client, DisaggregationRole, WorkerIntrospector, SERVER_INFO_TIMEOUT,
+    worker_client_with_tls, DisaggregationRole, WorkerIntrospector, SERVER_INFO_TIMEOUT,
 };
 use crate::workers::{EngineProfile, WireProtocol, Worker, WorkerRegistry};
 use std::collections::HashMap;
@@ -114,6 +115,16 @@ pub async fn run(rx: mpsc::Receiver<DiscoveryEvent>, registry: Arc<WorkerRegistr
     run_with_config(rx, registry, None, None, None).await;
 }
 
+fn configured_worker_http_client(config: Option<&Config>) -> anyhow::Result<reqwest::Client> {
+    let auth = config.and_then(|config| config.server.worker_auth.clone());
+    match config {
+        Some(config) => {
+            worker_client_with_tls(SERVER_INFO_TIMEOUT, auth, &config.server.worker_tls)
+        }
+        None => worker_client_with_tls(SERVER_INFO_TIMEOUT, auth, &WorkerTlsConfig::default()),
+    }
+}
+
 /// Run the worker manager, optionally honoring per-model circuit-breaker
 /// configuration from `cfg`, an optional KV-event index that is notified
 /// on every worker add / remove, and an optional active-load registry
@@ -140,8 +151,14 @@ pub async fn run_with_config(
     kv_index: Option<Arc<KvEventIndex>>,
     router_inflight_load: Option<Arc<RouterInflightLoadRegistry>>,
 ) {
-    let auth = cfg.as_ref().and_then(|c| c.server.worker_auth.clone());
-    let introspector = WorkerIntrospector::with_client(worker_client(SERVER_INFO_TIMEOUT, auth));
+    let http_client = match configured_worker_http_client(cfg.as_deref()) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(error = ?error, "failed to build worker introspection HTTP client");
+            return;
+        }
+    };
+    let introspector = WorkerIntrospector::with_client(http_client);
     run_with_introspector(
         rx,
         registry,
@@ -162,9 +179,41 @@ pub async fn run_with_config_and_control(
     router_inflight_load: Option<Arc<RouterInflightLoadRegistry>>,
     metrics: Option<Arc<crate::server::metrics::MetricsRegistry>>,
 ) {
+    let http_client = match configured_worker_http_client(cfg.as_deref()) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(error = ?error, "failed to build worker introspection HTTP client");
+            return;
+        }
+    };
+    run_with_config_and_control_with_client(
+        rx,
+        control_rx,
+        control,
+        cfg,
+        kv_index,
+        router_inflight_load,
+        metrics,
+        http_client,
+    )
+    .await;
+}
+
+/// Production manager entry point with the startup-validated shared worker
+/// HTTP client used by proxy metadata discovery and KV-event discovery.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_config_and_control_with_client(
+    rx: mpsc::Receiver<DiscoveryEvent>,
+    control_rx: mpsc::Receiver<WorkerControlCommand>,
+    control: Arc<WorkerControlService>,
+    cfg: Option<Arc<Config>>,
+    kv_index: Option<Arc<KvEventIndex>>,
+    router_inflight_load: Option<Arc<RouterInflightLoadRegistry>>,
+    metrics: Option<Arc<crate::server::metrics::MetricsRegistry>>,
+    http_client: reqwest::Client,
+) {
     let registry = control.registry();
-    let auth = cfg.as_ref().and_then(|c| c.server.worker_auth.clone());
-    let introspector = WorkerIntrospector::with_client(worker_client(SERVER_INFO_TIMEOUT, auth));
+    let introspector = WorkerIntrospector::with_client(http_client);
     run_manager(
         rx,
         Some(control_rx),
