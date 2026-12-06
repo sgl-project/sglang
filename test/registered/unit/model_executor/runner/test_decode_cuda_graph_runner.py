@@ -31,6 +31,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -64,6 +65,52 @@ def _make_fake_self(capture_bs):
         DecodeCudaGraphRunner._capture_profile_options.__get__(fake_self)
     )
     return fake_self
+
+
+def test_attention_graph_variant_hook_is_optional():
+    backend = AttentionBackend()
+    assert DecodeCudaGraphRunner._get_attention_variant_manager(backend, None) is None
+
+
+def test_backend_attention_variant_keeps_model_and_logits_variants_independent():
+    runner = object.__new__(DecodeCudaGraphRunner)
+    variant = ("split", 2)
+    original_key = runner._make_graph_key
+    runner._make_graph_key = lambda size, lora, attention: original_key(
+        size, lora, attention
+    )
+    key = runner._with_logits_variant(
+        runner._make_backend_graph_key(32, "lora", "dense", variant), "sharded"
+    )
+    assert key.attention_variant == "dense"
+    assert key.backend_attention_variant == variant
+    assert key.logits_variant == "sharded"
+    assert key != runner._make_backend_graph_key(32, "lora", "dense")
+    assert key != runner._with_logits_variant(
+        runner._make_backend_graph_key(32, "lora", "sparse", variant), "sharded"
+    )
+
+
+def test_backend_attention_variant_selects_and_installs_before_metadata_prep():
+    runner = object.__new__(DecodeCudaGraphRunner)
+    variant = ("split", 2)
+    manager = mock.Mock()
+    manager.select_cuda_graph_variant.return_value = variant
+    backend = SimpleNamespace(get_cuda_graph_variant_manager=lambda mode: manager)
+    runner.attn_backend = backend
+    batch = SimpleNamespace(forward_mode="decode")
+    assert runner._resolve_backend_attention_variant(batch, 32) == variant
+    manager.select_cuda_graph_variant.assert_called_once_with(batch, 32)
+    manager.set_cuda_graph_variant.assert_called_once_with(variant)
+
+
+def test_metadata_glue_key_separates_backend_attention_variants():
+    runner = object.__new__(DecodeCudaGraphRunner)
+    runner.capture_forward_mode = "decode"
+    runner._early_verify_metadata = None
+    assert runner._glue_key(32, "decode", None, ("split", 2)) != runner._glue_key(
+        32, "decode", None, ("split", 1)
+    )
 
 
 def _make_runner(cls, *, is_draft_worker):
@@ -191,6 +238,9 @@ class TestAttentionVariantSizes(CustomTestCase):
                 runner.model_runner = SimpleNamespace(
                     model=None, device="cpu", gpu_id=0
                 )
+                runner.attn_backend = AttentionBackend()
+                runner.capture_forward_mode = None
+                runner.ragged_verify_mode = False
                 runner.attention_graph_variants = variants
                 runner.attention_variant_sizes = sizes
                 captured = {}
@@ -288,6 +338,7 @@ class TestPrePlannedReplayRestage(CustomTestCase):
         runner._set_dp_real_num_tokens = lambda _: None
         runner._resolve_lora_variant = lambda _: None
         runner._resolve_attention_variant = lambda *_: None
+        runner._resolve_backend_attention_variant = lambda *_: None
         runner._make_graph_key = lambda *key: key
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS on
         runner._restage_skip, runner._staged_inputs = True, None
