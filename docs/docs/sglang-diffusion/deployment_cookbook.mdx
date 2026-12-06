@@ -118,7 +118,7 @@ export TORCHINDUCTOR_CACHE_DIR=/cache/inductor
 
 The first start compiles into the volume and later starts load from it. `SGLANG_CACHE_DIR` holds the CuTe objects (`cute_aot/`) and the CUDA driver's cache (`nv/`), and `SGLANG_JIT_CACHE_DIR` holds SGLang's JIT kernels. Name the Triton and Inductor caches outside `SGLANG_CACHE_DIR`: when they are left at SGLang's defaults, a diffusion worker points them at `SGLANG_DIFFUSION_CACHE_ROOT`, which also holds model overlays that belong next to the Hugging Face cache. See [Environment Variables](/docs/references/environment_variables).
 
-- Fill the caches with one start before others start from them. Starts that compile at the same time can leave the CUDA driver's cache incomplete, and later starts then compile those kernels again.
+- Let one start fill the caches before others start from them: until it has, every start compiles.
 - An entry is reused only where it was built for: the same GPU architecture, driver and installed packages. After an upgrade the first start compiles again; a miss compiles as before.
 - A configuration no earlier start has served (task, resolution, frame count) compiles on its first request.
 
