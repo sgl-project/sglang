@@ -33,7 +33,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend as 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 GDN = LinearAttnModelFacts(
     family=LinearAttnFamily.GDN,
@@ -446,57 +446,101 @@ class TestGDNKernelDispatcher(CustomTestCase):
                     build_dispatcher(capability, *backends)
 
 
-class TestLosslessVerifySizing(CustomTestCase):
-    """The verify ring is used where Triton verify is the launch's own choice.
-    Where Triton stands in for a verify kernel that cannot run, the snapshots
-    stay, as they did when the dispatcher made that substitution."""
+class TestLosslessVerifyDefault(CustomTestCase):
+    """Tuple replay needs an explicit Triton verify and a supported chain."""
 
-    def test_ring_needs_triton_verify_as_the_launch_choice(self):
+    @staticmethod
+    def _resolve(
+        *,
+        gdn=True,
+        spec=True,
+        ragged="static",
+        platform=None,
+        capability=(9, 0),
+        **fields,
+    ):
         from sglang.srt import runtime_context as rc
+        from sglang.srt.environ import envs
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
-        configurator = types.SimpleNamespace(
-            hybrid_gdn_config=object(),
-            spec_algorithm=types.SimpleNamespace(is_none=lambda: False),
+        fake = types.SimpleNamespace(
+            hybrid_gdn_config=object() if gdn else None,
+            spec_algorithm=types.SimpleNamespace(is_none=lambda: not spec),
         )
-        cases = (
-            # (flags, platform, verify substituted, ring)
-            ({}, SM90, False, True),
+        args = dict(speculative_eagle_topk=1, speculative_num_draft_tokens=4)
+        args.update(fields)
+        platform = platform or dict(is_cuda=True, is_hip=False)
+        with (
+            rc.get_context().override_server_args(**args),
+            rc.override_platform(**platform),
+            envs.SGLANG_RAGGED_VERIFY_MODE.override(ragged),
+        ):
+            backends = select_linear_attn_backends(
+                launch=LinearAttnLaunch.from_published(),
+                model=GDN,
+                platform=cuda(capability) if platform["is_cuda"] else not_cuda(),
+            )
+            rc.install_model_execution_configs(
+                {ModelRole.TARGET: ModelExecutionConfig(linear_attn_backends=backends)}
+            )
+            enabled = KVCacheConfigurator._linear_lossless_verify_enabled(fake)
+            return enabled, backends.verify_substituted
+
+    def test_on_for_linear_chain_triton_verify(self):
+        for name, kwargs in (
+            ("default", {}),
+            ("ROCm", dict(platform=dict(is_cuda=False, is_hip=True))),
+            # An explicit Triton verify wins over a FlashInfer decode.
             (
-                {"decode_backend": "flashinfer", "verify_backend": "triton"},
-                SM90,
+                "explicit triton",
+                dict(
+                    linear_attn_decode_backend="flashinfer",
+                    linear_attn_verify_backend="triton",
+                ),
+            ),
+        ):
+            with self.subTest(name):
+                enabled, substituted = self._resolve(**kwargs)
+                self.assertTrue(enabled)
+                self.assertFalse(substituted)
+
+    def test_off_where_unsupported(self):
+        for name, kwargs, substituted in (
+            ("no speculative decoding", dict(spec=False), None),
+            ("not GDN", dict(gdn=False), None),
+            ("other platform", dict(platform=dict(is_cuda=False, is_hip=False)), None),
+            ("tree verify", dict(speculative_eagle_topk=4), None),
+            ("replayssm", dict(enable_linear_replayssm=True), None),
+            ("replayssm spec", dict(enable_linear_replayssm_spec=True), None),
+            ("flashinfer decode", dict(linear_attn_decode_backend="flashinfer"), False),
+            (
+                "flashinfer verify",
+                dict(
+                    linear_attn_decode_backend="flashinfer",
+                    linear_attn_verify_backend="flashinfer",
+                ),
                 False,
+            ),
+            # A substituted Triton verify keeps the snapshots.
+            (
+                "triton in place of flashinfer verify",
+                dict(linear_attn_verify_backend="flashinfer"),
                 True,
             ),
-            # Triton runs in place of the FlashInfer verify.
-            ({"decode_backend": "flashinfer"}, SM120, True, False),
-            ({"verify_backend": "flashinfer"}, SM90, True, False),
-            # FlashInfer verifies.
-            ({"decode_backend": "flashinfer"}, SM100, False, False),
-        )
-        for flags, platform, substituted, enabled in cases:
-            with (
-                self.subTest(flags=flags, platform=_platform_name(platform)),
-                rc.get_context().override_server_args(
-                    speculative_eagle_topk=1, speculative_num_draft_tokens=4
-                ),
-                rc.override_platform(is_cuda=True, is_hip=False),
-            ):
-                backends = select_linear_attn_backends(
-                    launch=launch(**flags), model=GDN, platform=platform
-                )
-                self.assertIs(backends.verify_substituted, substituted)
-                rc.install_model_execution_configs(
-                    {
-                        ModelRole.TARGET: ModelExecutionConfig(
-                            linear_attn_backends=backends
-                        )
-                    }
-                )
-                self.assertIs(
-                    KVCacheConfigurator._linear_lossless_verify_enabled(configurator),
-                    enabled,
-                )
+            (
+                "triton in place of flashinfer verify, no kernel on the GPU",
+                dict(linear_attn_decode_backend="flashinfer", capability=(12, 0)),
+                True,
+            ),
+            ("unified memory", dict(enable_unified_memory=True), None),
+            ("ragged verify", dict(ragged="compact"), None),
+            ("amd monokernel", dict(enable_amd_monokernel=True), None),
+        ):
+            with self.subTest(name):
+                enabled, actual_substituted = self._resolve(**kwargs)
+                self.assertFalse(enabled)
+                if substituted is not None:
+                    self.assertIs(actual_substituted, substituted)
 
 
 if __name__ == "__main__":
