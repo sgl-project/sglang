@@ -296,7 +296,7 @@ def _preprocess_video_frames_gpu(
     frames: Iterator[np.ndarray], height: int, width: int
 ) -> list[torch.Tensor]:
     """Resize/crop/normalize batches of up to eight RGB frames on CUDA."""
-    lanczos_resize = get_kernel("mm.lanczos_resize")
+    resize_rgb = get_kernel("mm.resize_rgb")
     processed = []
     while batch := list(islice(frames, 8)):
         pixels = torch.from_numpy(np.stack(batch)).pin_memory().cuda(non_blocking=True)
@@ -304,10 +304,12 @@ def _preprocess_video_frames_gpu(
         scale = max(width / source_w, height / source_h)
         resized_h = math.ceil(scale * source_h)
         resized_w = math.ceil(scale * source_w)
-        output = lanczos_resize(
+        output = resize_rgb(
             pixels,
             resized_h,
             resized_w,
+            filter="lanczos",
+            reference="pillow",
             crop=(
                 (resized_h - height) // 2,
                 (resized_w - width) // 2,
