@@ -760,7 +760,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # On CUDA, create_weights always registers a w13 bias (zeros when
             # the checkpoint has none), and the Marlin path passes it on.
             if not check_moe_marlin_supports_layer(
-                layer, 32, allow_tile_padding=True, has_w13_bias=True
+                layer,
+                32,
+                allow_tile_padding=True,
+                has_w13_bias=True,
+                # create_weights always sets this; getattr keeps callers that
+                # build the method without it on the previous behaviour.
+                padded_intermediate_size=getattr(
+                    self, "intermediate_size_per_partition", None
+                ),
             ):
                 raise RuntimeError(
                     "Current MXFP4 MoE layer is not supported by Marlin."
