@@ -14,7 +14,7 @@ launched step still carries.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -127,6 +127,35 @@ class TestSessionTokenShare(CustomTestCase):
         self._decode_and_finish(second, [6])
         third = self._create("third", [7])
         self.assertEqual(third.cache_salt, second.cache_salt)
+
+    def test_causal_media_history_survives_append_and_abort(self):
+        image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(1, 2)])
+        image.set_identity(b"A" * 32)
+        first = self._create("first", [1] + image.padding_sequence(2) + [4])
+        first.media_prefix_enabled = True
+        first.extend_image_inputs(
+            MultimodalInputs(mm_items=[image], causal_media_prefix=True)
+        )
+        original_salt = first.cache_salt
+        self.assertTrue(original_salt.startswith("sglang-mm-v1:"))
+        self.assertFalse(first.media_prefix_identity.boundaries)
+        self._decode_and_finish(first, [5])
+
+        extra = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(5, 5)])
+        extra.set_identity(b"B" * 32)
+        second = self._create("second", extra.padding_sequence(1) + [7])
+        second.extend_image_inputs(
+            MultimodalInputs(mm_items=[extra], causal_media_prefix=True)
+        )
+        self.assertTrue(second.cache_salt.startswith("sglang-mm-v1:"))
+        self.assertNotEqual(second.cache_salt, original_salt)
+        self.assertFalse(second.media_prefix_identity.boundaries)
+        self.assertEqual(first.cache_salt, original_salt)
+        self.session.abort_req()
+        third = self._create("third", [8])
+        self.assertEqual(third.cache_salt, original_salt)
+        self.assertFalse(third.media_prefix_identity.boundaries)
+        self.assertEqual(len(third.multimodal_inputs.mm_items), 1)
 
     def test_normal_multi_turn_share_and_carry(self):
         in1, out1 = list(range(100, 110)), [1, 2, 3]

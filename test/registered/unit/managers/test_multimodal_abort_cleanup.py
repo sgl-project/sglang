@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.dllm.mixin.scheduler import DllmManager
 from sglang.srt.managers import mm_schedule
@@ -47,7 +46,7 @@ from sglang.test.scheduler_test_utils import (
     idle_sampling_params_pool,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture
@@ -109,7 +108,6 @@ def _queued_scheduler(req):
     if req is not None:
         move([req], scheduler.waiting_queue)
     scheduler.mm_receiver = None
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.tree_cache = MagicMock()
     scheduler.beam_coordinator = MagicMock()
     scheduler.ipc_channels = MagicMock()
@@ -240,6 +238,27 @@ def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
         assert recv.mm_inputs is None
     vmm_pool._recycle_chunks()
     assert not vmm_pool.occupied_chunks
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_materialization_errors_gather_only_across_peers(world_size):
+    """A one-rank group answers locally; a larger group still hears every peer."""
+
+    def gather(errors, local_error, group):
+        errors[:] = [local_error] + ["peer copy failed"] * (len(errors) - 1)
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.dp_tp_cpu_group = object()
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=world_size),
+        patch.object(
+            torch.distributed, "all_gather_object", side_effect=gather
+        ) as all_gather,
+    ):
+        errors = scheduler._gather_vmm_materialization_errors(None)
+    assert errors == [None] + ["peer copy failed"] * (world_size - 1)
+    assert all_gather.called == (world_size > 1)
 
 
 def test_repeated_cancellation_during_publication_does_not_leak(vmm_pool):
@@ -377,7 +396,7 @@ def test_last_chunk_still_reads_its_kept_rows(kept_rows):
     assert len(kept_rows) == 1
 
 
-def _pause_scheduler(disaggregation_mode):
+def _pause_scheduler():
     scheduler = Scheduler.__new__(Scheduler)
     empty_request_lists(scheduler)
     scheduler.pause_state = PauseState()
@@ -387,7 +406,6 @@ def _pause_scheduler(disaggregation_mode):
     scheduler.cur_batch_for_debug = None
     scheduler.running_batch = MagicMock()
     scheduler.running_batch.reqs = []
-    scheduler.disaggregation_mode = disaggregation_mode
     scheduler.decode_offload_manager = None
     scheduler.tree_cache = MagicMock()
     scheduler.request_retirer = MagicMock()
@@ -413,16 +431,17 @@ def published_server_args():
 @pytest.mark.parametrize(
     "mode, disaggregation_mode, kept",
     [
-        ("retract", DisaggregationMode.NULL, 0),
+        ("retract", "null", 0),
         # The live chunked request stays and resumes after the pause.
-        ("retract", DisaggregationMode.PREFILL, 1),
-        ("in_place", DisaggregationMode.NULL, 1),
+        ("retract", "prefill", 1),
+        ("in_place", "null", 1),
     ],
 )
 def test_pause_drops_kept_rows_only_with_the_chunked_request(
     published_server_args, kept_rows, mode, disaggregation_mode, kept
 ):
-    scheduler = _pause_scheduler(disaggregation_mode)
+    get_context().override("test", disaggregation_mode=disaggregation_mode)
+    scheduler = _pause_scheduler()
 
     with patch("sglang.srt.managers.scheduler.retract_all"):
         scheduler.pause_generation(PauseGenerationReqInput(mode=mode))
