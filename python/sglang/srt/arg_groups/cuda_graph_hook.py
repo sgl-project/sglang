@@ -376,14 +376,7 @@ def handle_cuda_graph_persistence(server_args: Any):
         )
         _drop_cuda_graph_persistence(server_args)
         return
-    if cfg.enable_unified_memory:
-        logger.warning(
-            "--cuda-graph-persistence does not support --enable-unified-memory; "
-            "persistence is disabled and the server initializes natively."
-        )
-        _drop_cuda_graph_persistence(server_args)
-        return
-    unpersisted = _unpersisted_graph_feature(cfg)
+    unpersisted = _unpersisted_feature(cfg)
     if unpersisted is not None:
         logger.warning(
             f"--cuda-graph-persistence does not support {unpersisted}; "
@@ -396,12 +389,16 @@ def handle_cuda_graph_persistence(server_args: Any):
     activate_foundry(server_args).pin_server_args(server_args)
 
 
-def _unpersisted_graph_feature(cfg: Any) -> Optional[str]:
-    # These graphs are not captured through Foundry or hold state it does not restore.
+def _unpersisted_feature(cfg: Any) -> Optional[str]:
+    # Not captured through Foundry, or holding state it does not restore.
+    if cfg.enable_unified_memory:
+        return "--enable-unified-memory"
     if cfg.is_embedding:
         return "embedding models (--is-embedding)"
     if cfg.enable_hierarchical_cache:
         return "--enable-hierarchical-cache"
+    if cfg.enable_unified_cache_external_linker:
+        return "--enable-unified-cache-external-linker"
     if cfg.debug_cuda_graph:
         return "--debug-cuda-graph"
     if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
