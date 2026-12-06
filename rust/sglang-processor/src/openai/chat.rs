@@ -197,11 +197,13 @@ impl ChatModel {
         self.chat_encoding_spec.as_deref() == Some("kimi_k3")
     }
 
-    /// Match Python chat's detokenization for models whose parsers need special tokens.
+    /// Match Python chat's detokenization for models whose parsers need special
+    /// tokens: `_process_messages` keeps them for gpt-oss (its harmony channel
+    /// markers) and Gemma 4.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
         matches!(
             self.model_type.as_deref(),
-            Some("gemma4" | "gemma4_unified")
+            Some("gpt_oss" | "gemma4" | "gemma4_unified")
         ) || self.is_kimi_k3()
             || reasoning_parser == Some("kimi_k3")
     }
@@ -1531,6 +1533,21 @@ impl ChatResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Python's `_process_messages` decodes gpt-oss and Gemma 4 with
+    /// `skip_special_tokens=False` (harmony and Gemma channel markers), as Kimi K3.
+    #[test]
+    fn harmony_and_gemma4_models_keep_special_tokens() {
+        let model = |model_type: &str| ChatModel {
+            model_type: Some(model_type.into()),
+            ..Default::default()
+        };
+        for kept in ["gpt_oss", "gemma4", "gemma4_unified"] {
+            assert!(model(kept).keeps_special_tokens(None), "{kept}");
+        }
+        assert!(!model("qwen3").keeps_special_tokens(None));
+        assert!(model("qwen3").keeps_special_tokens(Some("kimi_k3")));
+    }
 
     /// Kimi K3 starts in reasoning unless the merged kwargs turn `thinking` off;
     /// a parser the port does not cover keeps its own default.
