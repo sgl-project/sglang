@@ -151,15 +151,19 @@ def find_matched_target(
     if layer_name is None:
         layer_name = ""
 
+    target_list = list(targets)
+    literal_targets = [t for t in target_list if not t.startswith("re:")]
     matched_target = (
-        _find_first_match(layer_name, targets)
-        or _find_first_match(module.__class__.__name__, targets, True)
+        _find_first_match(layer_name, literal_targets)
         or _match_fused_layer(
             layer_name=layer_name,
-            target_layers=targets,
+            module=module,
+            target_layers=target_list,
             fused_mapping=fused_mapping,
             scheme_key=scheme_key,
         )
+        or _find_first_match(layer_name, target_list)
+        or _find_first_match(module.__class__.__name__, target_list, True)
     )
 
     if matched_target is None:
@@ -213,55 +217,42 @@ def _is_equal_or_regex_match(
 
 def _match_fused_layer(
     layer_name: str,
-    target_layers: Iterable[str],
+    module: Module,
+    target_layers: List[str],
     fused_mapping: Mapping[str, List[str]],
     scheme_key: Optional[Callable[[str], Any]] = None,
 ) -> Optional[str]:
-    """
-    Match a fused layer name to its corresponding individual layer in
-    target_layers. Returns first value in fused_mapping which matches targets
-
-    Implements an "all" matching strategy where a fused layer matches iff
-    "all" of its components match
-
-    :param layer_name: layer name
-    :param target_layers: list of targets to match the layer against
-    :param fused_mapping: map from fused layer names to its components
-
-    Examples:
-        layer_name = "model.layers.0.self_attn.qkv_proj"
-        target_layers = ["model.layers.0.self_attn.q_proj",
-                        "model.layers.0.self_attn.k_proj",
-                        "model.layers.0.self_attn.v_proj"]
-    """
-    # find layer_name in mapping
-    fused = next((key for key in fused_mapping if layer_name.endswith(key)), None)
+    fused = next(
+        (
+            key
+            for key in fused_mapping
+            if layer_name == key or layer_name.endswith("." + key)
+        ),
+        None,
+    )
     if fused is None:
         return None
 
-    # expand path of unfused components
     unfused_paths = [
-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
+        layer_name[: -len(fused)] + unfused for unfused in fused_mapping[fused]
     ]
-
-    # for each unfused component, find a match in targets
-    unfused_matches: List[Optional[str]] = []
-    for unfused in unfused_paths:
-        for target in target_layers:
-            if _is_equal_or_regex_match(unfused, target):
-                unfused_matches.append(target)
-                break
-        else:
-            unfused_matches.append(None)
-
-    if not all(unfused_matches):
+    shard_matches = [
+        _find_first_match(unfused, target_layers) for unfused in unfused_paths
+    ]
+    if not any(match is not None for match in shard_matches):
         return None
 
-    # Exact per-shard targets can give the shards different schemes (FP8 q/k,
-    # INT4 v); taking the first one would build v with q's scheme.
+    class_match = _find_first_match(module.__class__.__name__, target_layers, True)
+    resolved = [match if match is not None else class_match for match in shard_matches]
+    if not all(match is not None for match in resolved):
+        raise ValueError(
+            f"Unable to find matching targets for all fused components of "
+            f"{layer_name} ({fused_mapping[fused]}) in the "
+            "compressed-tensors config."
+        )
+
     if scheme_key is not None and any(
-        scheme_key(match) != scheme_key(unfused_matches[0])
-        for match in unfused_matches[1:]
+        scheme_key(match) != scheme_key(resolved[0]) for match in resolved[1:]
     ):
         raise _mixed_shard_schemes_error(fused_mapping[fused], layer_name)
-    return unfused_matches[0]
+    return resolved[0]
