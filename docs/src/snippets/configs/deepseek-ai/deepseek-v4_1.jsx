@@ -30,6 +30,7 @@ export const config = {
   ],
   quantizations: [
     { id: "fp4", label: "FP4" },
+    { id: "nvfp4", label: "NVFP4" },
     { id: "w8a8", label: "W8A8" },
   ],
   strategies: [
@@ -44,6 +45,7 @@ export const config = {
   modelNames: {
     "flash|fp4": "deepseek-ai/DeepSeek-V4.1-Flash",
     "flash-1017|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "flash-1017|nvfp4": "nvidia/DeepSeek-V4.1-Flash-1017-NVFP4",
     "flash-1017|w8a8": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
   },
 
@@ -91,7 +93,10 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         href: "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
       }
     : null,
-  runModes: (sel) => sel.hw === "a3" || sel.hw === "a5" ? ["python"] : ["python", "docker"],
+  // No published image has the SM120 NVFP4 changes yet, so that cell is python-only.
+  runModes: (sel) => sel.hw === "a3" || sel.hw === "a5" || (sel.hw === "rtxpro6000" && sel.quant === "nvfp4")
+    ? ["python"]
+    : ["python", "docker"],
 
   github: {
     cookbookModel: "deepseek-ai/deepseek-v4.1",
@@ -701,6 +706,50 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--mem-fraction-static 0.70",
         // Faster here than the automatic choice: 21-22% more output tokens/s at
         // 32 and 128 concurrent requests, 1K in / 1K out.
+        "--fp8-gemm-backend flashinfer_cutlass",
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        "--cuda-graph-max-bs-decode 128",
+        "--max-running-requests 128",
+        "--chunked-prefill-size 8192",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // NVIDIA's NVFP4 checkpoint (NVFP4 routed experts, MXFP4 DSpark draft experts):
+    // single-request latency recipe, measured at concurrency 1.
+    {
+      match: { hw: "rtxpro6000", variant: "flash-1017", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      env: [
+        "NCCL_P2P_LEVEL=SYS",
+        "NCCL_MIN_NCHANNELS=16",
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+        // Small all-reduces as PCIe peer-to-peer pushes instead of the NCCL ring:
+        // 3.5-5x faster up to 640 KB, +23% output tokens/s at 8K in / 1K out.
+        "SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_PCIE=1",
+        "TORCH_SYMM_MEM_DISABLE_MULTICAST=1",
+        // Decode-sized FP8 linears on the bf16-activation GEMV: 23-78% faster per layer.
+        "SGLANG_ENABLE_SM120_FP8_BLOCK_GEMV=1",
+        // The model's native V4.1 KV records, FP4 compressed cache: 1.9x KV tokens.
+        "SGLANG_DSV4_KV_LAYOUT=v41",
+        // fp32 DSpark markov head: the bf16 copy flips near-tie draft tokens.
+        "SGLANG_DSPARK_OPT_MARKOV_W2_BF16=0",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 8",
+        "--ep-size 8",
+        // NVFP4 experts: the automatic choice resolves to TRT-LLM, which has no SM120 kernels.
+        "--moe-runner-backend flashinfer_cutlass",
+        "--engram-config '{\"placement\": \"cpu\", \"replication\": \"per_node\"}'",
+        "--enable-deepseek-v4-fp4-indexer",
+        "--context-length 262144",
+        "--mem-fraction-static 0.70",
         "--fp8-gemm-backend flashinfer_cutlass",
         "--speculative-algorithm DSPARK",
         "--speculative-dspark-block-size 5",
