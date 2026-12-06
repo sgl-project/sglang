@@ -574,6 +574,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             encoder_config,
             server_args.encoder_parallel,
             prefer_dp=prefer_dp,
+            workers_per_node=server_args.node_local_gpu_worker_count,
         )
         encoder_dtype = self.component_load_precision(server_args, component_name)
         assert encoder_dtype is not None

@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.utils import get_int_env_var
 
 
 def get_attention_head_partition(
@@ -112,7 +113,7 @@ def encoder_folding_worthwhile(config: EncoderConfig, group_size: int) -> bool:
     )
 
 
-def group_has_measured_topology(group) -> bool:
+def group_has_measured_topology(group, workers_per_node: int | None = None) -> bool:
     """Whether the measured fold/dp verdicts transfer to this group's topology.
 
     Both thresholds above were measured on single-node H100s over NVLink. Their
@@ -124,6 +125,17 @@ def group_has_measured_topology(group) -> bool:
     """
     local_devices = torch.cuda.device_count()
     if group.world_size <= 1 or group.world_size > local_devices:
+        return False
+    # Both the diffusion launcher and torchrun assign consecutive global ranks
+    # to each node. A small group can still straddle two nodes.
+    if workers_per_node is None:
+        if not torch.distributed.is_torchelastic_launched():
+            return False
+        workers_per_node = get_int_env_var("LOCAL_WORLD_SIZE")
+    if workers_per_node <= 0:
+        return False
+    node = group.ranks[0] // workers_per_node
+    if any(rank // workers_per_node != node for rank in group.ranks[1:]):
         return False
     return all(
         torch.cuda.can_device_access_peer(0, peer)
@@ -144,7 +156,11 @@ def encoder_dp_worthwhile(
 
 
 def finalize_encoder_folding(
-    config: EncoderConfig, policy: str = "auto", prefer_dp: bool = False
+    config: EncoderConfig,
+    policy: str = "auto",
+    prefer_dp: bool = False,
+    *,
+    workers_per_node: int | None = None,
 ) -> None:
     """resolve fold-vs-replicate once real dims are known (post update_model_arch,
     pre construction); folding shards the weights, so it rules out dp for the
@@ -161,7 +177,7 @@ def finalize_encoder_folding(
         keep = (
             not (prefer_dp and encoder_dp_capable(config))
             and encoder_folding_worthwhile(config, group.world_size)
-            and group_has_measured_topology(group)
+            and group_has_measured_topology(group, workers_per_node)
         )
     else:  # dp / replicate
         keep = False
