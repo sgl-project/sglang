@@ -87,6 +87,10 @@ from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indi
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.prefill_busy_clock import (
+    PrefillBusyClock,
+    has_pd_prefill_busy_work,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -754,7 +758,11 @@ class PrefillBootstrapQueue:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def move_bootstrapped(
-        self, dst: ReqList, polls: Optional[List[int]] = None
+        self,
+        dst: ReqList,
+        polls: Optional[List[int]] = None,
+        *,
+        poll_start_ns: Optional[int] = None,
     ) -> List[Req]:
         """Move the reqs which have finished bootstrapping into `dst`, and
         return them.
@@ -769,6 +777,8 @@ class PrefillBootstrapQueue:
         if len(self.queue) == 0:
             return []
 
+        if poll_start_ns is None:
+            poll_start_ns = time.monotonic_ns()
         # The polls are reduced across ranks in this order.
         queue = list(self.queue)
         if polls is not None:
@@ -824,6 +834,12 @@ class PrefillBootstrapQueue:
                 self.scheduler.handle_bootstrap_failure(req)
 
         move(bootstrapped_reqs, dst)
+        if bootstrapped_reqs:
+            maybe_open = getattr(
+                self.scheduler, "_maybe_open_pd_prefill_busy_clock", None
+            )
+            if maybe_open is not None:
+                maybe_open(poll_start_ns)
 
         return bootstrapped_reqs
 
@@ -850,6 +866,48 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
+
+    def _get_prefill_busy_clock(self: Scheduler) -> PrefillBusyClock:
+        clock = getattr(self, "prefill_busy_clock", None)
+        if clock is None:
+            clock = self.prefill_busy_clock = PrefillBusyClock()
+        return clock
+
+    def _maybe_open_pd_prefill_busy_clock(
+        self: Scheduler, event_ns: Optional[int] = None
+    ) -> None:
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            return
+        clock = self._get_prefill_busy_clock()
+        if clock.is_open_or_paused:
+            return
+        if has_pd_prefill_busy_work(self):
+            clock.mark_busy(event_ns)
+
+    def _sync_pd_prefill_busy_clock(
+        self: Scheduler, open_at_ns: Optional[int] = None
+    ) -> None:
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            return
+        clock = self._get_prefill_busy_clock()
+        if has_pd_prefill_busy_work(self):
+            clock.mark_busy(open_at_ns)
+        else:
+            clock.mark_idle()
+
+    def _close_pd_prefill_busy_clock(self: Scheduler) -> None:
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self._get_prefill_busy_clock().mark_idle()
+
+    def _pause_pd_prefill_busy_clock(self: Scheduler) -> None:
+        self._get_prefill_busy_clock().pause()
+
+    def _resume_pd_prefill_busy_clock(self: Scheduler) -> None:
+        busy = (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and has_pd_prefill_busy_work(self)
+        )
+        self._get_prefill_busy_clock().resume(busy=busy)
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1773,6 +1831,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self._release_mm_inputs(req)
 
+        if not self.disagg_prefill_transfer_queue:
+            self._sync_pd_prefill_busy_clock()
         return done_reqs
 
     def handle_inflight_transfer_failure(
@@ -1944,6 +2004,7 @@ class SchedulerDisaggregationPrefillMixin:
         ]
         if not (bootstrap_queue.queue or waiting or parked):
             return []
+        poll_start_ns = time.monotonic_ns()
         queued_polls, waiting_polls, parked_polls = (
             poll_and_all_reduce_prefill_pp_sections(
                 [
@@ -1960,8 +2021,11 @@ class SchedulerDisaggregationPrefillMixin:
             )
         )
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
-        bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
+        bootstrapped = bootstrap_queue.move_bootstrapped(
+            dst, polls=queued_polls, poll_start_ns=poll_start_ns
+        )
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
+        self._sync_pd_prefill_busy_clock(open_at_ns=poll_start_ns)
         return bootstrapped
 
     def _drop_failed_waiting_bootstrap(
