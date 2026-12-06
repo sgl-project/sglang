@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+from functools import lru_cache
+
 import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
 
-def marked_video(frames: torch.Tensor) -> torch.Tensor:
-    """Apply the Vidu output mark after the last frame has been used for feedback."""
-    width, height = frames.size(-1), frames.size(-2)
+@lru_cache(maxsize=16)
+def _mark_alpha(width: int, device: torch.device) -> torch.Tensor:
+    # Rendered once per width and device: the per-window host-to-device copy
+    # from pageable memory waited for all queued GPU work.
     size = max(18, width // 32)
     try:
         font = ImageFont.truetype("DejaVuSans.ttf", size=size)
@@ -17,11 +20,17 @@ def marked_video(frames: torch.Tensor) -> torch.Tensor:
     mask = Image.new("L", (right - left + 1, bottom - top + 1))
     draw = ImageDraw.Draw(mask)
     draw.text((-left, -top), text, font=font, fill=255)
-    alpha = (
+    return (
         torch.from_numpy(np.array(mask))
-        .to(device=frames.device, dtype=torch.float32)
+        .to(device=device, dtype=torch.float32)
         .div_(255)
     )
+
+
+def marked_video(frames: torch.Tensor) -> torch.Tensor:
+    """Apply the Vidu output mark after the last frame has been used for feedback."""
+    width, height = frames.size(-1), frames.size(-2)
+    alpha = _mark_alpha(width, frames.device)
     pixels = frames.mul_(0.5).add_(0.5).clamp_(0, 1)
     h, w = alpha.shape
     h, w = min(h, height - 1), min(w, width - 1)
