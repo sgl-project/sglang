@@ -1029,8 +1029,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and not forward_batch.forward_mode.is_target_verify()
             and fused_norm_act is not None
             and tilelang_fused_gdn_prefill_enabled()
+            and (
+                forward_batch.global_num_token_non_padded_cpu is None
+                or forward_batch.global_num_token_non_padded_cpu
+                == projected_states_qkvz.shape[0]
+            )
         ):
-            return ("prefill", fused_norm_act)
+            from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                is_in_prefill_graph_scope,
+            )
+
+            if not is_in_prefill_graph_scope():
+                return ("prefill", fused_norm_act)
         return None
 
     def forward(

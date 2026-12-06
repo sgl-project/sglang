@@ -95,7 +95,8 @@ class RadixLinearAttention(nn.Module):
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
         if (
-            is_in_prefill_graph_scope()
+            isinstance(mixed_qkv, torch.Tensor)
+            and is_in_prefill_graph_scope()
             and is_extend
             and (
                 is_in_full_prefill_graph()
@@ -130,7 +131,11 @@ class RadixLinearAttention(nn.Module):
             if should_trim_padded_extend
             else None
         )
-        if real_num_tokens is not None and real_num_tokens < mixed_qkv.shape[0]:
+        if (
+            isinstance(mixed_qkv, torch.Tensor)
+            and real_num_tokens is not None
+            and real_num_tokens < mixed_qkv.shape[0]
+        ):
             # DP synchronization may append physical rows beyond the logical varlen
             # layout; compute its real prefix, then restore the downstream shape.
             output = torch.empty(
