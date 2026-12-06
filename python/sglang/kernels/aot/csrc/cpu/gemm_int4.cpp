@@ -383,6 +383,25 @@ std::tuple<at::Tensor, at::Tensor>
 int4pack(at::Tensor qweight, at::Tensor qzeros, int64_t quant_method_4bit, bool is_symmetric) {
   TORCH_CHECK(qweight.scalar_type() == at::kInt, "qweight must be int32");
   TORCH_CHECK(qzeros.scalar_type() == at::kInt, "qzeros must be int32");
+  if (qweight.dim() == 3) {
+    // Unpack one expert at a time: the int32 intermediates of all experts at once are GBs and stay resident.
+    const int64_t E = qweight.size(0);
+    auto first = int4pack(qweight[0], qzeros[0], quant_method_4bit, is_symmetric);
+    auto w_sizes = std::get<0>(first).sizes().vec();
+    auto z_sizes = std::get<1>(first).sizes().vec();
+    w_sizes.insert(w_sizes.begin(), E);
+    z_sizes.insert(z_sizes.begin(), E);
+    auto qweight_final = at::empty(w_sizes, std::get<0>(first).options());
+    auto qzeros_final = at::empty(z_sizes, std::get<1>(first).options());
+    qweight_final[0].copy_(std::get<0>(first));
+    qzeros_final[0].copy_(std::get<1>(first));
+    for (int64_t i = 1; i < E; ++i) {
+      auto res = int4pack(qweight[i], qzeros[i], quant_method_4bit, is_symmetric);
+      qweight_final[i].copy_(std::get<0>(res));
+      qzeros_final[i].copy_(std::get<1>(res));
+    }
+    return std::make_tuple(qweight_final, qzeros_final);
+  }
   qweight = qweight.contiguous();
   qzeros = qzeros.contiguous();
   if (quant_method_4bit == CPUQuantAlgo::AWQ) {
