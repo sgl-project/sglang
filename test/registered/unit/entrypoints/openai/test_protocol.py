@@ -579,6 +579,23 @@ class TestChatCompletionRequest(CustomTestCase):
             with self.subTest(params=params):
                 self._chat_request(**params)
 
+    def test_message_roles_are_case_insensitive(self):
+        """Upper-case roles (as Spring AI sends them) are accepted for every role,
+        user included, and normalized to lower case."""
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[
+                {"role": "SYSTEM", "content": "Be brief."},
+                {"role": "USER", "content": "Hello"},
+                {"role": "Assistant", "content": "Hi."},
+                {"role": "User", "content": "Bye"},
+            ],
+        )
+        self.assertEqual(
+            [message.role for message in request.messages],
+            ["system", "user", "assistant", "user"],
+        )
+
 
 class TestAudioContentParts(CustomTestCase):
     """Test audio content parts and the input_audio conversion"""

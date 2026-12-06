@@ -836,6 +836,13 @@ class ChatCompletionMessageUserParam(BaseModel):
     role: Literal["user"]
     content: Union[str, List[ChatCompletionMessageContentPart]]
 
+    @field_validator("role", mode="before")
+    @classmethod
+    def _normalize_role(cls, v):
+        # Case-insensitive like the other roles; a non-user role falls through
+        # to ChatCompletionMessageGenericParam.
+        return v.lower() if isinstance(v, str) else v
+
 
 ChatCompletionMessageParam = Union[
     ChatCompletionMessageGenericParam, ChatCompletionMessageUserParam
