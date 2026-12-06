@@ -729,6 +729,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         # Long-video preprocessing stays on CPU to avoid competing with scheduler GPU pools.
         if videos and self.video_preprocessing_device is not None:
             kwargs["device"] = self.video_preprocessing_device
+            # The CUDA pool follows the device the call runs on.
+            processor_device = self.video_preprocessing_device
 
         # Avoid double BOS when the chat template already wrote one.
         if self._tokenizer_auto_adds_specials and isinstance(input_text, str):
