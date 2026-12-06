@@ -653,14 +653,18 @@ class TestRadixCache(CustomTestCase):
         )
         self.assertEqual(match.device_prefix_len, len(prompt_ids))
 
-    def test_prompt_priority_boost_saturates_at_int64_max(self):
-        """The prompt is kept one priority above the request; priorities are
-        signed 64-bit integers, so at INT64_MAX the boost saturates."""
+    def test_prompt_split_under_lru_passes_no_prompt_boost(self):
+        """Only priority eviction consumes the within-tier prompt boost:
+        under the default LRU policy the prompt re-insert passes none, so
+        chunk checkpoints skip the per-node boost bookkeeping. The
+        priority itself still propagates."""
         int64_max = torch.iinfo(torch.int64).max
         cache, _, _ = self._checkpoint_split_request(priority=int64_max)
         prompt_node, output_node = self._split_nodes(cache)
         self.assertEqual(prompt_node.priority, int64_max)
+        self.assertEqual(prompt_node.priority_boost, 0)
         self.assertEqual(output_node.priority, int64_max)
+        self.assertEqual(output_node.priority_boost, 0)
 
     def test_kv_cache_events(self):
         """Test KV cache events functionality."""

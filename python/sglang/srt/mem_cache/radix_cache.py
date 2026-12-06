@@ -603,7 +603,11 @@ class RadixCache(BasePrefixCache):
                         value=values[: len(prompt_key)],
                         inserted_len=len(prompt_key),
                         priority=priority,
-                        priority_boost=1,
+                        # Only priority eviction consumes the within-tier
+                        # rank: every other policy passes no boost, so
+                        # default-LRU chunk checkpoints skip the per-node
+                        # boost bookkeeping.
+                        priority_boost=1 if self.eviction_policy == "priority" else 0,
                     )
                 )
 
@@ -826,9 +830,11 @@ class RadixCache(BasePrefixCache):
             priority = 0
         access_time = time.monotonic()
         node.last_access_time = access_time
-        # Update priority along the path (take max to propagate higher priority)
-        node.priority = max(node.priority, priority)
-        node.priority_boost = max(node.priority_boost, priority_boost)
+        # The (priority, boost) pair maxes as a unit along the path: a
+        # lower-priority insert never raises a node's within-tier rank.
+        if (priority, priority_boost) > (node.priority, node.priority_boost):
+            node.priority = priority
+            node.priority_boost = priority_boost
         if len(key) == 0:
             return 0, node
 
@@ -845,12 +851,17 @@ class RadixCache(BasePrefixCache):
 
             if prefix_len < len(node.key):
                 new_node = self._split_node(node.key, node, prefix_len)
-                new_node.priority = max(new_node.priority, priority)
-                new_node.priority_boost = max(new_node.priority_boost, priority_boost)
+                if (priority, priority_boost) > (
+                    new_node.priority,
+                    new_node.priority_boost,
+                ):
+                    new_node.priority = priority
+                    new_node.priority_boost = priority_boost
                 node = new_node
             else:
-                node.priority = max(node.priority, priority)
-                node.priority_boost = max(node.priority_boost, priority_boost)
+                if (priority, priority_boost) > (node.priority, node.priority_boost):
+                    node.priority = priority
+                    node.priority_boost = priority_boost
             # Nodes this request already inserted were counted back then.
             if total_prefix_length > inserted_len:
                 self._inc_hit_count(node)

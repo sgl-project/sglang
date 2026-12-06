@@ -5495,16 +5495,24 @@ class _RecordingUnifiedRadixCache(UnifiedRadixCache):
         super().__init__(params)
 
     def insert(self, params):
-        self.insert_priorities.append(params.priority)
+        self.insert_priorities.append((params.priority, params.priority_boost))
         return super().insert(params)
 
 
 @pytest.mark.parametrize("priority", [(1 << 63) - 2, (1 << 63) - 1])
-def test_finished_request_prompt_priority_saturates_at_int64_max(priority):
-    """Caching a finished request re-inserts its prompt one priority above the
-    request so eviction drops the output first. The core stores priority as a
-    signed 64-bit integer, so the boost must saturate at INT64_MAX instead of
-    overflowing the binding and failing the insert."""
+@pytest.mark.parametrize(
+    "eviction_policy, expected_boost", [("lru", 0), ("priority", 1)]
+)
+def test_finished_request_prompt_boost_gated_on_priority_eviction(
+    priority, eviction_policy, expected_boost
+):
+    """Caching a finished request re-inserts its prompt with the request's
+    own priority plus a within-tier boost, so eviction drops the output
+    tail before the prompt. Only priority eviction consumes the boost:
+    every other policy passes none, so default-LRU chunk checkpoints skip
+    the per-node boost bookkeeping. The core stores priority as a signed
+    64-bit integer, so the extreme tiers must cross the binding unchanged
+    instead of overflowing the insert."""
     from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 
     # release_kv_cache reads the serving config off the published bags.
@@ -5523,6 +5531,7 @@ def test_finished_request_prompt_priority_saturates_at_int64_max(priority):
             page_size=1,
             tree_slots=tree_slots_of((ComponentType.FULL,)),
             tree_core_backend="rust",
+            eviction_policy=eviction_policy,
         )
     )
     req = Req(
@@ -5546,11 +5555,85 @@ def test_finished_request_prompt_priority_saturates_at_int64_max(priority):
     release_kv_cache(req, cache, checkpoint=True)
 
     assert req.priority == priority
-    assert cache.insert_priorities == [priority, (1 << 63) - 1]
+    # Both inserts carry the request's own priority; only priority eviction
+    # adds the within-tier prompt boost on the second one.
+    assert cache.insert_priorities == [(priority, 0), (priority, expected_boost)]
     match = cache.match_prefix(
         MatchPrefixParams(key=RadixKey(req.origin_input_ids + req.output_ids))
     )
     assert torch.equal(cache.path_device_indices(match.last_device_node), indices)
+
+
+def test_low_priority_prompt_reuse_keeps_the_higher_tier_rank():
+    """A priority-1 prompt that reuses a priority-10 output must not raise
+    the output's within-tier rank: the (priority, boost) pair maxes as a
+    unit, so an older priority-10 prompt is not evicted first."""
+    req_to_token_pool = ReqToTokenPool(
+        size=2, row_width=16, device="cpu", enable_memory_saver=False
+    )
+    allocator = TokenToKVPoolAllocator(
+        size=16, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
+    )
+    cache = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+            tree_core_backend="rust",
+            eviction_policy="priority",
+        )
+    )
+    # An older priority-10 prompt.
+    cache.insert(
+        InsertParams(
+            key=RadixKey(array("q", [9, 8])),
+            value=allocator.alloc(2),
+            priority=10,
+            priority_boost=1,
+        )
+    )
+    # A priority-10 request: full sequence, then its prompt re-insert.
+    cache.insert(
+        InsertParams(
+            key=RadixKey(array("q", [1, 2, 3, 4])),
+            value=allocator.alloc(4),
+            priority=10,
+        )
+    )
+    cache.insert(
+        InsertParams(
+            key=RadixKey(array("q", [1, 2])),
+            value=allocator.alloc(2),
+            priority=10,
+            priority_boost=1,
+        )
+    )
+    # A priority-1 prompt reuses the priority-10 output and re-inserts its
+    # own prompt with the within-tier boost.
+    cache.insert(
+        InsertParams(
+            key=RadixKey(array("q", [1, 2, 3, 4])),
+            value=allocator.alloc(4),
+            priority=1,
+            priority_boost=1,
+        )
+    )
+    cache.evict(EvictParams(num_tokens=2))
+    # The reused tail drops first; the older priority-10 prompt survives.
+    assert (
+        cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [1, 2, 3, 4])))
+        ).device_prefix_len
+        == 2
+    )
+    assert (
+        cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [9, 8])))
+        ).device_prefix_len
+        == 2
+    )
 
 
 if __name__ == "__main__":

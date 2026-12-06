@@ -1335,10 +1335,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if priority is None:
             priority = 0
         self._touch_node(self.root_node)
-        self.root_node.priority = max(self.root_node.priority, priority)
-        self.root_node.priority_boost = max(
-            self.root_node.priority_boost, params.priority_boost
-        )
+        # The (priority, boost) pair maxes as a unit: a lower-priority
+        # insert must not raise the root's within-tier rank.
+        if (priority, params.priority_boost) > (
+            self.root_node.priority,
+            self.root_node.priority_boost,
+        ):
+            self.root_node.priority = priority
+            self.root_node.priority_boost = params.priority_boost
         if len(key) == 0:
             return InsertStepResult(
                 actions=[],
@@ -1493,8 +1497,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 suffix.last_access_time = suffix_time
             if action is not None:
                 step_actions.append(action)
-        node.priority = max(node.priority, state.priority)
-        node.priority_boost = max(node.priority_boost, state.params.priority_boost)
+        # The (priority, boost) pair maxes as a unit: a lower-priority
+        # insert must not raise a matched node's within-tier rank.
+        if (state.priority, state.params.priority_boost) > (
+            node.priority,
+            node.priority_boost,
+        ):
+            node.priority = state.priority
+            node.priority_boost = state.params.priority_boost
 
         if node.evicted:
             self._unevict_node_on_insert(

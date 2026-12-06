@@ -2750,6 +2750,41 @@ fn insert_priority_boost_maxes_along_the_path() {
 }
 
 #[test]
+fn insert_pairs_max_as_a_unit_along_the_path() {
+    // A priority-1 prompt reusing a priority-10 output must not raise the
+    // output's within-tier rank: the (priority, boost) pair maxes as a
+    // unit, so an older priority-10 prompt is not evicted first.
+    let mut tc = core();
+    tc.insert(&InsertParams {
+        priority: 10,
+        ..insert_params(&vec![1, 2, 3], &[10, 11, 12])
+    });
+    tc.insert(&InsertParams {
+        priority: 10,
+        priority_boost: 1,
+        ..insert_params(&vec![1], &[30])
+    });
+    // The priority-1 prompt re-insert walks the matched path with the boost.
+    tc.insert(&InsertParams {
+        priority: 1,
+        priority_boost: 1,
+        ..insert_params(&vec![1, 2, 3], &[40, 41, 42])
+    });
+    let head = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    let tail = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    let head = tc
+        .arena
+        .node(tc.arena.resolve(head).expect("live test node"));
+    assert_eq!((head.priority, head.priority_boost), (10, 1));
+    let tail = tc
+        .arena
+        .node(tc.arena.resolve(tail).expect("live test node"));
+    assert_eq!((tail.priority, tail.priority_boost), (10, 0));
+}
+
+#[test]
 fn split_node_inherits_priority_boost_and_the_suffix_keeps_its_own() {
     let mut tc = core();
     // The prompt-split flow: the full-path insert carries no boost, the
@@ -2759,9 +2794,7 @@ fn split_node_inherits_priority_boost_and_the_suffix_keeps_its_own() {
         priority_boost: 1,
         ..insert_params(&vec![1], &[30])
     });
-    let head = tc
-        .match_prefix(&match_params(&vec![1]))
-        .best_match_node_id;
+    let head = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
     let tail = tc
         .match_prefix(&match_params(&vec![1, 2, 3]))
         .best_match_node_id;

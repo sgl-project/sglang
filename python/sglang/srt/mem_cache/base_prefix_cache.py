@@ -129,7 +129,9 @@ class InsertParams:
     # prompt outranks the same request's output tail under equal priority,
     # without inflating the sort key across tiers (a +1 key boost would
     # saturate at INT64_MAX and collide the two most urgent tiers under
-    # --schedule-low-priority-values-first). Max-propagated like priority.
+    # --schedule-low-priority-values-first). Max-propagated with priority as
+    # a (priority, boost) pair: a lower-priority insert never raises a
+    # node's within-tier rank.
     priority_boost: int = 0
     session_id: Optional[str] = None
     track_adopted_ranges: bool = False

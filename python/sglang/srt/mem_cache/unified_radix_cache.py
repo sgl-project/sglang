@@ -1941,7 +1941,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     prev_prefix_len=len(prompt_key),
                     inserted_len=len(prompt_key),
                     priority=insert_params.priority,
-                    priority_boost=1,
+                    # Only priority eviction consumes the within-tier rank:
+                    # every other policy passes no boost, so default-LRU
+                    # chunk checkpoints skip the per-node boost bookkeeping.
+                    priority_boost=1 if self.eviction_policy == "priority" else 0,
                 )
             )
 

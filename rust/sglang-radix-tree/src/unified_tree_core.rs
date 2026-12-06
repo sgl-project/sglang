@@ -211,7 +211,8 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     /// Within-tier eviction rank applied along the walked path: the
     /// prompt-split re-insert passes 1 so the prompt outranks the same
     /// request's output tail under equal priority, without inflating the
-    /// sort key across tiers.
+    /// sort key across tiers. The (priority, priority_boost) pair maxes
+    /// as a unit, so a lower-priority insert never raises the rank.
     pub priority_boost: i64,
     /// Whether the result should report which incoming ranges the tree retained.
     pub track_adopted_ranges: bool,
@@ -1979,8 +1980,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.touch_node_(root_id);
             {
                 let node = self.arena.node_mut(root_id);
-                node.priority = node.priority.max(params.priority);
-                node.priority_boost = node.priority_boost.max(params.priority_boost);
+                // The (priority, boost) pair maxes as a unit: a
+                // lower-priority insert must not raise the rank.
+                if (params.priority, params.priority_boost) > (node.priority, node.priority_boost) {
+                    node.priority = params.priority;
+                    node.priority_boost = params.priority_boost;
+                }
             }
             return InsertWalkStart::Complete(InsertResult {
                 prefix_len: 0,
@@ -1999,8 +2004,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.touch_node_(root_id);
         {
             let node = self.arena.node_mut(root_id);
-            node.priority = node.priority.max(params.priority);
-            node.priority_boost = node.priority_boost.max(params.priority_boost);
+            // The (priority, boost) pair maxes as a unit: a
+            // lower-priority insert must not raise the rank.
+            if (params.priority, params.priority_boost) > (node.priority, node.priority_boost) {
+                node.priority = params.priority;
+                node.priority_boost = params.priority_boost;
+            }
         }
         if let Some(rotation_base) = params.rotation_base
             && let Some((prefix_len, node_id)) =
@@ -2188,9 +2197,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
         }
         {
+            // The (priority, boost) pair maxes as a unit: a lower-priority
+            // insert must not raise a matched node's within-tier rank.
             let node = self.arena.node_mut(node_id);
-            node.priority = node.priority.max(state.priority);
-            node.priority_boost = node.priority_boost.max(state.priority_boost);
+            if (state.priority, state.priority_boost) > (node.priority, node.priority_boost) {
+                node.priority = state.priority;
+                node.priority_boost = state.priority_boost;
+            }
         }
 
         if !self.arena.node(node_id).evicted() {

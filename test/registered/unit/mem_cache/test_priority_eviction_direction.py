@@ -348,6 +348,56 @@ class TestPromptSplitWithinTier(CustomTestCase):
             "the most urgent priority's prompt must survive the eviction",
         )
 
+    def test_low_priority_reuse_never_raises_the_tier_rank(self):
+        """A priority-1 prompt that reuses a priority-10 output must not
+        raise the output's within-tier rank: the (priority, boost) pair
+        maxes as a unit, so an older priority-10 prompt is not evicted
+        first."""
+        cache = self._make_cache(low_first=False)
+        # An older priority-10 prompt.
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", [9, 8])),
+                priority=10,
+                priority_boost=1,
+            )
+        )
+        # A priority-10 request: full sequence, then its prompt re-insert.
+        self._insert_req_with_prompt(cache, prompt=[1, 2], output=[3, 4], priority=10)
+        # A priority-1 prompt reuses the priority-10 output and re-inserts
+        # its own prompt with the within-tier boost.
+        self._insert_req_with_prompt(
+            cache, prompt=[1, 2, 3, 4], output=[5, 6], priority=1
+        )
+
+        prompt_node = cache.root_node.children[1]
+        self.assertEqual(prompt_node.priority, 10)
+        self.assertEqual(prompt_node.priority_boost, 1)
+        reused_tail = prompt_node.children[3]
+        self.assertEqual(reused_tail.priority, 10)
+        # The reuse must not raise the tail's within-tier rank.
+        self.assertEqual(reused_tail.priority_boost, 0)
+
+        # Evicting the low-priority tail and the reused output never drops
+        # the older priority-10 prompt.
+        cache.evict(EvictParams(num_tokens=4))
+        self.assertFalse(self._present(cache, [5, 6]))
+        self.assertFalse(self._present(cache, [1, 2, 3, 4]))
+        self.assertTrue(self._present(cache, [9, 8]))
+
+    def test_prompt_split_passes_no_boost_under_lru(self):
+        """Only priority eviction consumes the within-tier rank: under the
+        default LRU policy the prompt re-insert passes no boost, so chunk
+        checkpoints skip the per-node boost bookkeeping."""
+        cache = TestPriorityEvictionDirection._make_cache(
+            low_first=False, eviction_policy="lru"
+        )
+        self._insert_req_with_prompt(cache, prompt=[1, 2], output=[3, 4], priority=7)
+        prompt_node = cache.root_node.children[1]
+        self.assertEqual(prompt_node.priority, 7)
+        self.assertEqual(prompt_node.priority_boost, 0)
+        self.assertEqual(prompt_node.children[3].priority_boost, 0)
+
 
 class TestHiCacheRestoredPriority(CustomTestCase):
     @staticmethod
@@ -733,6 +783,66 @@ class TestHiCacheRestoredPriority(CustomTestCase):
             ).priority_boost,
             1,
         )
+
+    def test_low_priority_reuse_never_raises_the_tier_rank(self):
+        """A priority-1 prompt that reuses a priority-10 output must not
+        raise the output's within-tier rank: the (priority, boost) pair
+        maxes as a unit, so an older priority-10 prompt is not evicted
+        first."""
+        cache, allocator = self._make_cache(low_first=False)
+        # An older priority-10 prompt.
+        cache.insert(
+            InsertParams(
+                key=self._key([9, 8]),
+                value=allocator.alloc(2),
+                priority=10,
+                priority_boost=1,
+            )
+        )
+        # A priority-10 request: full sequence, then its prompt re-insert.
+        cache.insert(
+            InsertParams(
+                key=self._key([1, 2, 3, 4]),
+                value=allocator.alloc(4),
+                priority=10,
+            )
+        )
+        cache.insert(
+            InsertParams(
+                key=self._key([1, 2]),
+                value=allocator.alloc(2),
+                priority=10,
+                priority_boost=1,
+            )
+        )
+        # A priority-1 prompt reuses the priority-10 output and re-inserts
+        # its own prompt with the within-tier boost.
+        cache.insert(
+            InsertParams(
+                key=self._key([1, 2, 3, 4]),
+                value=allocator.alloc(4),
+                priority=1,
+                priority_boost=1,
+            )
+        )
+        prompt = cache.tree_core.node_by_id(
+            cache.match_prefix(
+                MatchPrefixParams(key=self._key([1, 2]))
+            ).last_device_node
+        )
+        self.assertEqual((prompt.priority, prompt.priority_boost), (10, 1))
+        reused_tail = cache.tree_core.node_by_id(
+            cache.match_prefix(
+                MatchPrefixParams(key=self._key([1, 2, 3, 4]))
+            ).last_device_node
+        )
+        # The reuse must not raise the tail's within-tier rank.
+        self.assertEqual((reused_tail.priority, reused_tail.priority_boost), (10, 0))
+        # Evicting two tokens drops the reused tail, never the older
+        # priority-10 prompt.
+        cache.evict(EvictParams(num_tokens=2))
+        self.assertFalse(TestPriorityEvictionDirection._present(cache, [1, 2, 3, 4]))
+        self.assertTrue(TestPriorityEvictionDirection._present(cache, [9, 8]))
 
 
 class TestFlexKVRestoredPriority(CustomTestCase):
