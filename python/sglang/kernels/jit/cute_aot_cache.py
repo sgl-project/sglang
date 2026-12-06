@@ -218,6 +218,19 @@ class JITCache:
     def __contains__(self, key: CompileKeyType) -> bool:
         return key in self.cache
 
+    def compile(
+        self, key: CompileKeyType, compile_fn: Callable[[], CallableFunction]
+    ) -> CallableFunction:
+        """The function cached under ``key``; on a miss, ``compile_fn()`` is stored."""
+        if key in self:
+            return self[key]
+        fn = compile_fn()
+        self._store(key, fn)
+        return fn
+
+    def _store(self, key: CompileKeyType, fn: CallableFunction) -> None:
+        JITCache.__setitem__(self, key, fn)
+
     def clear(self) -> None:
         """
         Clear in-memory cache of compiled functions
@@ -272,6 +285,14 @@ class JITPersistentCache(JITCache):
         if JITCache.__contains__(self, key):
             return True
         return self._try_load_from_storage(key)
+
+    def _store(self, key: CompileKeyType, fn: CallableFunction) -> None:
+        JITCache.__setitem__(self, key, fn)
+        # A failed export only costs this kernel's persistence.
+        try:
+            self._try_export_to_storage(key, fn)
+        except Exception as error:
+            logger.warning("CuTe DSL kernel not persisted (%s): %r", error, key)
 
     def _try_load_from_storage(self, key: CompileKeyType) -> bool:
         """
