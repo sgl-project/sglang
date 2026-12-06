@@ -237,6 +237,7 @@ def test_int8_transformer_loader_rejects_fsdp(tmp_path):
         json.dumps({"_class_name": "NomasTransformer3DModel"})
     )
     args = SimpleNamespace(
+        ep_size=1,
         component_weights_paths={},
         component_quantizations={},
         component_quantization_ignored_layers={},

@@ -35,6 +35,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.model_overlay import resolve_model_overlay
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision,
+    resolve_component_precision_override,
     resolve_precision,
 )
 
@@ -47,6 +48,16 @@ logger = init_logger(__name__)
 AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
 # auto keeps every component resident once the least-free GPU holds all weights this many times
 AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
+
+
+def _resolve_all_resident_component_precision(args: ServerArgs, name: str):
+    if is_dit_component_name(name):
+        return (
+            resolve_component_precision_override(args, name)
+            or resolve_component_precision_override(args, "dit")
+            or resolve_component_precision(args, name)
+        )
+    return resolve_component_precision(args, name)
 
 
 def _uses_svdquant(nunchaku_config) -> bool:
@@ -553,6 +564,12 @@ class ServerArgsAutoTuner:
         if available_gb is None:
             return
         deployment_config = self._deployment_config()
+        dit_in_threshold = (
+            LAYERWISE_OFFLOAD_DIT_GROUP in deployment_config.keep_resident_components
+            or args.pipeline_config.task_type.is_image_gen()
+        )
+        if not dit_in_threshold and deployment_config.dit_weight_gb is None:
+            return
         one_dit_gb = self._resolve_keep_resident_min_available_gb(deployment_config)
         if deployment_config.dit_weight_gb is None:
             raise ValueError(
@@ -561,9 +578,8 @@ class ServerArgsAutoTuner:
                 "cannot place them; pass --component-residency for each of "
                 f"{', '.join(dits)}"
             )
-        # tensor parallelism shards the DiT's linear layers across the ranks
         all_dits_gb = one_dit_gb + len(extra_dits) * (
-            deployment_config.dit_weight_gb / (args.tp_size or 1)
+            deployment_config.dit_weight_gb * self._dit_share_per_gpu()
         )
         layerwise = (
             normalize_layerwise_offload_components(args.layerwise_offload_components)
@@ -927,17 +943,34 @@ class ServerArgsAutoTuner:
         if sizes is None:
             return False
         unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
+        extra_dits = tuple(
+            name
+            for name in args.pipeline_config.extra_dit_components(args)
+            if name not in sizes and name not in unloaded
+        )
         weight_bytes = 0
         for name, (num_params, stored_bytes) in sizes.items():
             if name in unloaded:
                 continue
             # loaded in the component's configured precision, else as stored
-            dtype = resolve_component_precision(args, name)
+            dtype = _resolve_all_resident_component_precision(args, name)
             nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
-            # tensor parallelism shards the DiT's linear layers across the ranks
             weight_bytes += (
-                nbytes / (args.tp_size or 1) if is_dit_component_name(name) else nbytes
+                nbytes * self._dit_share_per_gpu()
+                if is_dit_component_name(name)
+                else nbytes
             )
+        if extra_dits:
+            transformer_size = sizes.get("transformer")
+            if transformer_size is None:
+                return False
+            num_params, stored_bytes = transformer_size
+            for name in extra_dits:
+                dtype = _resolve_all_resident_component_precision(args, name)
+                nbytes = (
+                    num_params * dtype.itemsize if dtype is not None else stored_bytes
+                )
+                weight_bytes += nbytes * self._dit_share_per_gpu()
         weight_gb = weight_bytes / BYTES_PER_GB
         fits = available_gb >= AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE * weight_gb
         if fits:
@@ -990,8 +1023,7 @@ class ServerArgsAutoTuner:
             )
             return False
         dtype = resolve_precision(args, "dit", precision_attr="dit_precision")
-        # tensor parallelism shards the DiT's linear layers across the ranks
-        dit_gb = num_params * dtype.itemsize / (args.tp_size or 1) / BYTES_PER_GB
+        dit_gb = num_params * dtype.itemsize * self._dit_share_per_gpu() / BYTES_PER_GB
         overflows = dit_gb > available_gb * AUTO_DIT_MAX_DEVICE_FRACTION
         logger.info(
             "Auto memory policy for %s: the DiT needs %.1f GiB per GPU in %s, %s "
@@ -1053,10 +1085,57 @@ class ServerArgsAutoTuner:
             or args.explicit_residency_mode("transformer") is not None
         )
 
+    def _dit_share_per_gpu(self) -> float:
+        args = self.server_args
+        tp_size = args.tp_size or 1
+        ep_size = args.ep_size
+        share = 1.0 / tp_size
+        deployment_config = self._deployment_config()
+        ep_suffixes = deployment_config.expert_parallel_param_suffixes
+        tp_suffixes = deployment_config.tensor_parallel_param_suffixes
+        use_ep = ep_size > 1 and bool(ep_suffixes)
+        use_tp = tp_size > 1 and bool(tp_suffixes)
+        if not use_ep and not use_tp:
+            return share
+        fallback_share = 1.0 if use_tp else max(share, 1.0 / ep_size)
+        total = dit_parameter_count(
+            args.model_path, subfolder=args.model_subfolder, revision=args.revision
+        )
+        if not total:
+            return fallback_share
+        routed = 0
+        if use_ep:
+            routed_count = dit_parameter_count(
+                args.model_path,
+                subfolder=args.model_subfolder,
+                revision=args.revision,
+                name_suffixes=ep_suffixes,
+            )
+            if routed_count is None:
+                return fallback_share
+            routed = routed_count
+        if not use_tp:
+            if not routed:
+                return share
+            # TP keeps each routed expert whole, so only EP divides routed weights
+            return (share * (total - routed) + routed / ep_size) / total
+        tp_sharded = dit_parameter_count(
+            args.model_path,
+            subfolder=args.model_subfolder,
+            revision=args.revision,
+            name_suffixes=tp_suffixes,
+        )
+        if tp_sharded is None:
+            tp_sharded = 0
+        # Keep non-TP, non-EP parameters replicated on every rank
+        replicated = max(0, total - routed - tp_sharded)
+        return (replicated + tp_sharded / tp_size + routed / ep_size) / total
+
     def _has_explicit_parallel_policy(self) -> bool:
         args = self.server_args
         return (
             args.tp_size is not None
+            or args.ep_size > 1
             or args.sp_degree is not None
             or args.ulysses_degree is not None
             or args.ring_degree is not None

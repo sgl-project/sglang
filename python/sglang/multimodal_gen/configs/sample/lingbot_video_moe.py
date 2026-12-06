@@ -2,7 +2,10 @@
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    SamplingParams,
+    resolve_sequence_shard,
+)
 from sglang.multimodal_gen.configs.task_type import DataType
 
 REFINER_PIPELINE_NAME = "LingBotVideoRefinerPipeline"
@@ -62,6 +65,12 @@ class LingBotVideoMoESamplingParams(SamplingParams):
             and req.num_frames != 1
         ):
             req.height, req.width = REFINER_BASE_HEIGHT, REFINER_BASE_WIDTH
+        if (server_args.sp_degree or 1) > 1:
+            # Image conditioning rejects sequence parallelism, so warm the T2V path.
+            req.image_path = None
+        req.enable_sequence_shard = resolve_sequence_shard(
+            server_args.pipeline_config, req.enable_sequence_shard
+        )
 
     def _adjust_refiner_geometry(self, pipeline_config) -> None:
         if not (self._explicitly_set("height") or self._explicitly_set("width")):
@@ -93,6 +102,11 @@ class LingBotVideoMoESamplingParams(SamplingParams):
             self.adjust_frames = False
             if not self._explicitly_set("negative_prompt"):
                 self.negative_prompt = DEFAULT_NEGATIVE_PROMPT_IMAGE
+        if (server_args.sp_degree or 1) > 1 and self.enable_sequence_shard is False:
+            raise ValueError(
+                "LingBot-Video MoE requires sequence sharding when sp_degree is "
+                "greater than 1, so leave enable_sequence_shard unset or true"
+            )
         # The DiT shards the joint sequence itself, so keep the flag on by default.
         enable_sequence_shard = self.enable_sequence_shard
         if enable_sequence_shard is None or enable_sequence_shard:

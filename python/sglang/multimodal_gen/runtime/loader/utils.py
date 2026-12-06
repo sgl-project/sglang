@@ -432,7 +432,27 @@ def _index_shard_names(index_path: str) -> list[str]:
         return sorted(set(json.load(f)["weight_map"].values()))
 
 
-def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
+def _metadata_parameter_counts(
+    metadata, name_suffixes: tuple[str, ...] | None
+) -> Counter[str] | None:
+    if name_suffixes is None:
+        return Counter(metadata.parameter_count)
+    counts: Counter[str] = Counter()
+    has_weights = False
+    for name, info in metadata.tensors.items():
+        if name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+            continue
+        has_weights = True
+        if info.dtype not in _FLOAT_DTYPES:
+            return None
+        if name.endswith(name_suffixes):
+            counts[info.dtype] += info.parameter_count
+    return counts if has_weights else None
+
+
+def _local_dit_parameter_counts(
+    folder: str, name_suffixes: tuple[str, ...] | None = None
+) -> Counter[str] | None:
     # the same files _list_safetensors_files loads, without its shard repair
     index_path = _select_safetensors_index_file(folder, _DEFAULT_SAFETENSORS_INDEX)
     if index_path is None:
@@ -444,17 +464,26 @@ def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
     if not shards or not all(os.path.isfile(shard) for shard in shards):
         return None
     counts: Counter[str] = Counter()
+    has_weights = False
     for shard in shards:
         tensors = parse_local_safetensors_file_metadata(shard).tensors
         for name, info in tensors.items():
-            if not name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+            if name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+                continue
+            has_weights = True
+            if name_suffixes is not None and info.dtype not in _FLOAT_DTYPES:
+                return None
+            if name_suffixes is None or name.endswith(name_suffixes):
                 counts[info.dtype] += info.parameter_count
-    return counts
+    return counts if has_weights else None
 
 
 def _hub_dit_parameter_counts(
-    repo_id: str, folder: str, revision: str | None
-) -> Counter[str]:
+    repo_id: str,
+    folder: str,
+    revision: str | None,
+    name_suffixes: tuple[str, ...] | None = None,
+) -> Counter[str] | None:
     try:
         index_path = hf_hub_download(
             repo_id=repo_id,
@@ -465,13 +494,14 @@ def _hub_dit_parameter_counts(
     except RemoteEntryNotFoundError:
         shards = [_DIT_SINGLE_FILE]
 
-    def shard_counts(shard: str) -> dict[str, int]:
-        return parse_safetensors_file_metadata(
+    def shard_counts(shard: str) -> Counter[str] | None:
+        metadata = parse_safetensors_file_metadata(
             repo_id=repo_id, filename=f"{folder}/{shard}", revision=revision
-        ).parameter_count
+        )
+        return _metadata_parameter_counts(metadata, name_suffixes)
 
     if len(shards) == 1:
-        return Counter(shard_counts(shards[0]))
+        return shard_counts(shards[0])
 
     # Overlap independent Hub range requests, not the checkpoint downloads.
     from concurrent.futures import ThreadPoolExecutor
@@ -479,15 +509,22 @@ def _hub_dit_parameter_counts(
     counts: Counter[str] = Counter()
     with ThreadPoolExecutor(max_workers=4) as pool:
         for per_dtype in pool.map(shard_counts, shards):
+            if per_dtype is None:
+                return None
             counts.update(per_dtype)
     return counts
 
 
 def _dit_parameter_counts(
-    model_path: str, folder: str, revision: str | None
+    model_path: str,
+    folder: str,
+    revision: str | None,
+    name_suffixes: tuple[str, ...] | None = None,
 ) -> Counter[str] | None:
     if os.path.isdir(model_path):
-        return _local_dit_parameter_counts(os.path.join(model_path, folder))
+        return _local_dit_parameter_counts(
+            os.path.join(model_path, folder), name_suffixes
+        )
     if os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
         # a single-file checkpoint has no transformer folder to size,
         # and ModelScope has no header-only read
@@ -499,28 +536,39 @@ def _dit_parameter_counts(
             allow_patterns=[f"{folder}/*"],
             local_files_only=True,
         )
-        counts = _local_dit_parameter_counts(os.path.join(snapshot, folder))
+        counts = _local_dit_parameter_counts(
+            os.path.join(snapshot, folder), name_suffixes
+        )
     except LocalEntryNotFoundError:
         counts = None
     if counts is None:
-        counts = _hub_dit_parameter_counts(model_path, folder, revision)
+        counts = _hub_dit_parameter_counts(model_path, folder, revision, name_suffixes)
     return counts
 
 
 def dit_parameter_count(
-    model_path: str, *, subfolder: str | None, revision: str | None
+    model_path: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+    name_suffixes: tuple[str, ...] | None = None,
 ) -> int | None:
     """Parameter count of a Diffusers transformer, from its safetensors headers.
 
-    None when it cannot be sized without its weights, or is stored quantized.
+    Counts only tensors whose names end with name_suffixes when given. None
+    when it cannot be sized without its weights, or is stored quantized.
     """
     folder = f"{subfolder}/{_DIT_SUBFOLDER}" if subfolder else _DIT_SUBFOLDER
     try:
-        counts = _dit_parameter_counts(os.path.expanduser(model_path), folder, revision)
+        counts = _dit_parameter_counts(
+            os.path.expanduser(model_path), folder, revision, name_suffixes
+        )
     except Exception as exc:
         logger.debug("Could not size the transformer of %s: %s", model_path, exc)
         return None
-    if not counts or not counts.keys() <= _FLOAT_DTYPES:
+    if counts is None or not counts.keys() <= _FLOAT_DTYPES:
+        return None
+    if not counts and name_suffixes is None:
         return None
     return sum(counts.values())
 

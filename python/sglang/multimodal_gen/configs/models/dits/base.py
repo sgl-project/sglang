@@ -43,6 +43,7 @@ class DiTConfig(ModelConfig):
 
     # sglang-diffusion DiT-specific parameters
     prefix: str = ""
+    ep_size: int = 1
     quant_config: QuantizationConfig | None = None
     torch_compile_mode: str = "max-autotune-no-cudagraphs"
 

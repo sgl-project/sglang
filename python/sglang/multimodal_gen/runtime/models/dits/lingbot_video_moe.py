@@ -47,6 +47,8 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.moe import (
     LingBotVideoMLP,
     LingBotVideoSparseMoeBlock,
+    MoeExpertParallelInfo,
+    resolve_moe_expert_parallel,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -84,6 +86,7 @@ LINGBOT_VIDEO_FP32_MODULES = (
 
 
 logger = logging.getLogger(__name__)
+EXPERT_PARAM_SUFFIXES = (".ffn.experts.w13_weight", ".ffn.experts.w2")
 
 # Latched when the fused RMSNorm+modulate kernel fails; a failed Triton build
 # would otherwise be retried at two sites per block on every step.
@@ -92,6 +95,50 @@ _norm_modulate_fusion_failed = False
 
 def is_lingbot_block(name: str, _module: object) -> bool:
     return "blocks" in name and name.split(".")[-1].isdigit()
+
+
+def is_expert_parallel_param(name: str) -> bool:
+    return name.endswith(EXPERT_PARAM_SUFFIXES)
+
+
+def pack_expert_weights(
+    weight_iterator: Iterable[tuple[str, torch.Tensor]],
+    *,
+    ep_info: MoeExpertParallelInfo,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    expected_experts = ep_info.ep_size * ep_info.num_local_experts
+
+    def shard(param_name: str, source_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        if not ep_info.enabled or not is_expert_parallel_param(param_name):
+            return tensor
+        if tensor.ndim == 0 or tensor.shape[0] != expected_experts:
+            raise ValueError(
+                f"Expected {expected_experts} global experts on axis 0 for "
+                f"{source_name}, got shape {tuple(tensor.shape)}"
+            )
+        start = ep_info.local_expert_start
+        return tensor[start : start + ep_info.num_local_experts]
+
+    seen: dict[str, list[torch.Tensor | None]] = {}
+    for name, tensor in weight_iterator:
+        suffix = next(
+            (s for s in (".ffn.experts.w1", ".ffn.experts.w3") if name.endswith(s)),
+            None,
+        )
+        if suffix is None:
+            sharded = shard(name, name, tensor)
+            if ep_info.enabled and is_expert_parallel_param(name):
+                sharded = sharded.clone()
+            yield name, sharded
+            continue
+        prefix = name[: -len(suffix)]
+        packed_name = f"{prefix}.ffn.experts.w13_weight"
+        tensor = shard(packed_name, name, tensor)
+        pair = seen.setdefault(prefix, [None, None])
+        pair[0 if suffix.endswith(".w1") else 1] = tensor
+        if pair[0] is not None and pair[1] is not None:
+            yield packed_name, torch.cat(pair, dim=1)
+            del seen[prefix]
 
 
 def should_keep_in_fp32(name: str) -> bool:
@@ -297,6 +344,7 @@ class LingBotVideoAttention(nn.Module):
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[dict] = None,
+        skip_sequence_parallel_override: bool = False,
     ) -> torch.Tensor:
         cos, sin = freqs_cis
         q, _ = self.to_q(x)
@@ -320,6 +368,7 @@ class LingBotVideoAttention(nn.Module):
             v,
             attn_mask=attention_mask,
             attn_mask_meta=attn_mask_meta,
+            skip_sequence_parallel_override=skip_sequence_parallel_override,
         )
         out = out.flatten(2)
         out, _ = self.to_out(out)
@@ -347,6 +396,7 @@ class LingBotVideoBlock(nn.Module):
         topk_group: int,
         routed_scaling_factor: float,
         layer_idx: int,
+        ep_info: MoeExpertParallelInfo,
         prefix: str = "",
         supported_attention_backends: Optional[set[AttentionBackendEnum]] = None,
         quant_config: Optional[QuantizationConfig] = None,
@@ -382,6 +432,7 @@ class LingBotVideoBlock(nn.Module):
                 topk_group=topk_group,
                 routed_scaling_factor=routed_scaling_factor,
                 n_shared_experts=n_shared_experts,
+                ep_info=ep_info,
             )
         else:
             self.ffn = LingBotVideoMLP(h, intermediate_size)
@@ -394,6 +445,7 @@ class LingBotVideoBlock(nn.Module):
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[dict] = None,
+        skip_sequence_parallel_override: bool = False,
     ) -> torch.Tensor:
         if temb6.ndim != 2 or temb6.shape[0] != x.shape[0]:
             raise ValueError(
@@ -417,6 +469,7 @@ class LingBotVideoBlock(nn.Module):
             freqs_cis,
             attention_mask=attention_mask,
             attn_mask_meta=attn_mask_meta,
+            skip_sequence_parallel_override=skip_sequence_parallel_override,
         )
         x = _lingbot_gated_residual(self, x, self.norm_post_attn(attn_out), gate_msa)
 
@@ -473,22 +526,14 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
     def preprocess_loaded_state_dict(
         self, weight_iterator: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        # Pack experts.w1+w3 into experts.w13_weight, gate then up on dim 1; w2 passes through.
-        seen: dict[str, list[torch.Tensor | None]] = {}
-        for name, tensor in weight_iterator:
-            suffix = next(
-                (s for s in (".ffn.experts.w1", ".ffn.experts.w3") if name.endswith(s)),
-                None,
+        return pack_expert_weights(weight_iterator, ep_info=self.ep_info)
+
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        if self.ep_info.enabled:
+            raise ValueError(
+                "runtime weight updates are not supported under expert parallelism; "
+                "restart the server to load new weights"
             )
-            if suffix is None:
-                yield name, tensor
-                continue
-            prefix = name[: -len(suffix)]
-            pair = seen.setdefault(prefix, [None, None])
-            pair[0 if suffix.endswith(".w1") else 1] = tensor
-            if pair[0] is not None and pair[1] is not None:
-                yield f"{prefix}.ffn.experts.w13_weight", torch.cat(pair, dim=1)
-                del seen[prefix]
 
     def __init__(
         self,
@@ -508,6 +553,10 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
 
         self.hidden_size = hidden_size
         self.num_attention_heads = num_attention_heads
+        self.ep_info = resolve_moe_expert_parallel(
+            config.num_experts,
+            ep_size=config.ep_size,
+        )
         self.in_channels = config.in_channels
         self.out_channels = config.out_channels
         self.num_channels_latents = config.out_channels
@@ -561,6 +610,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                     topk_group=config.topk_group,
                     routed_scaling_factor=config.routed_scaling_factor,
                     layer_idx=i,
+                    ep_info=self.ep_info,
                     prefix=f"blocks.{i}",
                     supported_attention_backends=self._supported_attention_backends,
                     quant_config=quant_config,
@@ -660,6 +710,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         # Modulation depends only on the timestep, so project once per sample.
         temb6 = self.time_modulation(t_emb)  # (B, 6D)
 
+        skip_sp = self.sp_size > 1 and shard is None
         for block in self.blocks:
             joint = block(
                 joint,
@@ -667,6 +718,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                 freqs_cis,
                 attention_mask,
                 attn_mask_meta,
+                skip_sequence_parallel_override=skip_sp,
             )
 
         if shard is not None:
