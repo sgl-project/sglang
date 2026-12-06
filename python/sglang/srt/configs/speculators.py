@@ -62,6 +62,7 @@ def normalize_speculators_qwen3_dense_dspark_config(config: dict) -> Optional[di
         _check_alias(normalized, key, value, f"transformer_layer_config.{key}")
         normalized[key] = deepcopy(value)
     normalized["model_type"] = "qwen3"
+    normalized["speculators_model_type"] = "dspark"
 
     for name in (
         "hidden_size",
