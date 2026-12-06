@@ -40,6 +40,13 @@ echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_promp
 
 <Deployment config={config} />
 
+The following warm HTTP timings include generation, MP4 encoding and retrieval for one client on the server host. Each server used resident weights, the native quantized checkpoint, PyTorch SDPA and a fixed synthetic input at 24 fps. The first request after each restart was excluded.
+
+| Variant | Hardware | Output | Warm median | Timed requests |
+| --- | --- | --- | ---: | ---: |
+| Editing Mini | 1 × B300 | 832×1248, 24 frames | 7.90 s | 12 |
+| Editing Pro | 4 × B300, NVLink | 832×1248, 48 frames | 10.92 s | 6 |
+
 ## 2. Model capabilities
 
 Avatar animates a portrait from a driving soundtrack and a caption. It accepts timestamped captions for changes during the clip. The generated MP4 includes the input audio with one frame of leading silence for alignment with the initial portrait.
@@ -96,9 +103,11 @@ For multipart HTTP uploads, supply `num_frames` explicitly when editing a clip o
 
 All four variants include their own high-resolution refiner. Leave the optional SGLang postprocessing flags `--enable-frame-interpolation` and `--enable-upscaling` off for Vidu S3.
 
+Use eager execution for this recipe. Vidu S3 requires task media for warmup, and its rolling backbone and refiner stages have no validated Breakable CUDA Graph capture or replay path.
+
 The default recipe runs the text and audio encoders on the CPU. Multiple GPUs exchange video token shards across the replica. To stream transformer blocks from host memory, use `--layerwise-offload-components dit` and omit `--dit-cpu-offload`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
 
-On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder.
+On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder. When comparing outputs at a fixed seed, also hold the TP/SP topology, encoder placement and VAE decode mode fixed.
 
 ## 4. Run in ComfyUI
 
