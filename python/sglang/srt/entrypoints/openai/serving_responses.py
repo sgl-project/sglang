@@ -3561,6 +3561,13 @@ class OpenAIServingResponses(OpenAIServingChat):
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
         orig_priority = priority or 0
+        # The first turn's budget is the response's max_output_tokens, which
+        # caps the output of all turns together.
+        max_output_tokens = (
+            sampling_params.get("max_new_tokens")
+            if isinstance(sampling_params, dict)
+            else None
+        )
 
         while True:
             # Generate using SGLang's tokenizer manager
@@ -3618,6 +3625,24 @@ class OpenAIServingResponses(OpenAIServingChat):
                     - len(prompt_token_ids)
                     - self.tokenizer_manager.num_reserved_tokens
                 )
+                if max_output_tokens is not None:
+                    # Keep the one-token floor of the context allowance, so a
+                    # prompt that only fits after auto-truncation still runs.
+                    context_max_new_tokens = min(
+                        max(context_max_new_tokens, 1),
+                        max_output_tokens - context.num_output_tokens,
+                    )
+                    # Match TokenizerManager: explicit values override server defaults.
+                    preferred = self.tokenizer_manager.preferred_sampling_params or {}
+                    min_new_tokens = sampling_params.get(
+                        "min_new_tokens", preferred.get("min_new_tokens")
+                    )
+                    if context_max_new_tokens < max(1, min_new_tokens or 0):
+                        context.finish_reason = {
+                            "type": "length",
+                            "length": context.num_output_tokens,
+                        }
+                        break
 
                 if isinstance(sampling_params, dict):
                     sampling_params["max_new_tokens"] = max(context_max_new_tokens, 1)
