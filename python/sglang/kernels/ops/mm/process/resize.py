@@ -482,34 +482,36 @@ def resize_rgb(
             canvas_rows, canvas_cols = rows, cols
         _, _, taps, precision = tables[step]
         weights, bounds = device_arrays[2 * step : 2 * step + 2]
-        _resample_pass[
-            (triton.cdiv(canvas_rows * canvas_cols * channels, 256), batch_size)
-        ](
-            src,
-            dst,
-            weights,
-            bounds,
-            lut if last else None,
-            rows,
-            cols,
-            canvas_rows,
-            canvas_cols,
-            offset["y"] if axis == "y" else other_offset,
-            offset["x"] if axis == "x" else other_offset,
-            *strides,
-            per_image if last else rows * cols * channels,
-            taps,
-            precision,
-            axis == "x",
-            channels,
-            channels == 4 and step == 0,
-            channels == 4 and last,
-            normalize and last,
-            patch if last else 0,
-            merge,
-            temporal if last else 1,
-            256,
-        )
+        # Triton launches on the current device, which need not be the input's.
+        with torch.cuda.device(image.device):
+            _resample_pass[
+                (triton.cdiv(canvas_rows * canvas_cols * channels, 256), batch_size)
+            ](
+                src,
+                dst,
+                weights,
+                bounds,
+                lut if last else None,
+                rows,
+                cols,
+                canvas_rows,
+                canvas_cols,
+                offset["y"] if axis == "y" else other_offset,
+                offset["x"] if axis == "x" else other_offset,
+                *strides,
+                per_image if last else rows * cols * channels,
+                taps,
+                precision,
+                axis == "x",
+                channels,
+                channels == 4 and step == 0,
+                channels == 4 and last,
+                normalize and last,
+                patch if last else 0,
+                merge,
+                temporal if last else 1,
+                256,
+            )
         src = dst
         strides = (rows * cols * channels, cols * channels, channels, 1)
     return out
