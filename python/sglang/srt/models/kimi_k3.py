@@ -863,6 +863,7 @@ class KimiK3MoE(nn.Module):
             self.routed_expert_down_proj = None
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
+        self._latent_dwdp = False
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm
         # epilogue (SGLANG_K3_AR_FUSION): kernel needs latent == NORM_DIM and
@@ -911,7 +912,7 @@ class KimiK3MoE(nn.Module):
         cuda graph capture); only plain bf16/fp16 dense weights are merged —
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
-        if not self.use_latent_moe:
+        if not self.use_latent_moe or self._latent_dwdp:
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -3471,7 +3472,7 @@ class KimiK3DecoderLayer(nn.Module):
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if self._kda_dwdp is not None:
-            self._kda_dwdp.wait_issued()
+            self._kda_dwdp.on_attn_end(self.layer_idx)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
@@ -3597,14 +3598,15 @@ class KimiK3LinearModel(nn.Module):
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
+            moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
             self.kda_dwdp = KdaDwdp(
                 group_size=dwdp_size,
                 kda_layers=[l for l in config.linear_layer_ids if l < num_layers],
-                shared_expert_layers=(
-                    [l for l in range(num_layers) if _is_moe_layer(config, l)]
-                    if shard_shared
-                    else ()
-                ),
+                mla_layers=[
+                    l for l in config.full_attention_layer_ids if l < num_layers
+                ],
+                shared_expert_layers=moe_layers if shard_shared else (),
+                latent_layers=moe_layers if _uses_latent_moe(config) else (),
                 dummy_load=get_model().load_format == "dummy",
             )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
@@ -3636,9 +3638,126 @@ class KimiK3LinearModel(nn.Module):
             first_layer = self.layers[self.start_layer]
             first_layer.next_full_attention_layer_id = local_full_layers[0]
         if self.kda_dwdp is not None:
+            self._bind_extra_dwdp_projections(config)
             self.kda_dwdp.build()
+            # Refresh layer hooks after build() drops any unbound families so
+            # layers with no remaining DWDP family avoid unnecessary graph breaks.
+            for li in range(self.start_layer, self.end_layer):
+                self.layers[li]._kda_dwdp = (
+                    self.kda_dwdp if self.kda_dwdp.needs_layer_hook(li) else None
+                )
         if _is_gfx95:
             link_hip_paths(self)
+
+    def _bind_extra_dwdp_projections(self, config: KimiLinearConfig) -> None:
+        """Bind latent (+ router gate) and MLA projections all-or-nothing per family."""
+        if self.kda_dwdp.latent is not None:
+            latent_family = self.kda_dwdp.latent
+            if all(
+                self.start_layer <= li < self.end_layer
+                and isinstance(self.layers[li].mlp, KimiK3MoE)
+                for li in latent_family.layers
+            ):
+                first_down = self.layers[
+                    latent_family.layers[0]
+                ].mlp.routed_expert_down_proj
+                if latent_family.can_bind_proj(first_down, kind="replicated"):
+                    latent_dtype = first_down.weight.dtype
+                    if all(
+                        latent_family.can_bind_proj(
+                            self.layers[li].mlp.routed_expert_down_proj,
+                            kind="replicated",
+                            dtype=latent_dtype,
+                        )
+                        and latent_family.can_bind_proj(
+                            self.layers[li].mlp.routed_expert_up_proj,
+                            kind="replicated",
+                            dtype=latent_dtype,
+                        )
+                        for li in latent_family.layers
+                    ):
+                        include_gate = all(
+                            latent_family.can_bind_proj(
+                                self.layers[li].mlp.gate,
+                                kind="replicated",
+                                dtype=latent_dtype,
+                            )
+                            for li in latent_family.layers
+                        )
+                        for li in latent_family.layers:
+                            moe = self.layers[li].mlp
+                            rep = [
+                                moe.routed_expert_down_proj,
+                                moe.routed_expert_up_proj,
+                            ]
+                            if include_gate:
+                                rep.append(moe.gate)
+                            latent_family.bind_projs(
+                                li, owner=moe, replicated_projs=rep
+                            )
+                            moe._latent_dwdp = True
+
+        if self.kda_dwdp.mla is not None:
+            mla_family = self.kda_dwdp.mla
+            par = get_parallel()
+            bind_q_b = config.q_lora_rank is not None and not (
+                par.dcp_enabled and par.dcp_replicate_q_proj
+            )
+            if all(
+                self.start_layer <= li < self.end_layer
+                and isinstance(self.layers[li].self_attn, KimiK3MLAAttention)
+                for li in mla_family.layers
+            ):
+                mla_dtype: Optional[torch.dtype] = None
+
+                def _all_bindable(getter, kind: str) -> bool:
+                    nonlocal mla_dtype
+                    first = getter(self.layers[mla_family.layers[0]].self_attn)
+                    if not mla_family.can_bind_proj(first, kind=kind, dtype=mla_dtype):
+                        return False
+                    cand_dtype = first.weight.dtype if mla_dtype is None else mla_dtype
+                    if not all(
+                        mla_family.can_bind_proj(
+                            getter(self.layers[li].self_attn),
+                            kind=kind,
+                            dtype=cand_dtype,
+                        )
+                        for li in mla_family.layers
+                    ):
+                        return False
+                    mla_dtype = cand_dtype
+                    return True
+
+                include_g = _all_bindable(
+                    lambda attn: attn.g_proj if attn.use_output_gate else None, "col"
+                )
+                include_q_b = bind_q_b and _all_bindable(
+                    lambda attn: attn.q_b_proj, "col"
+                )
+                include_o = _all_bindable(lambda attn: attn.o_proj, "row")
+                include_wq_b = _all_bindable(
+                    lambda attn: (
+                        attn.indexer.wq_b if attn.indexer is not None else None
+                    ),
+                    "replicated",
+                )
+                if include_g or include_q_b or include_o or include_wq_b:
+                    for li in mla_family.layers:
+                        attn = self.layers[li].self_attn
+                        cols = []
+                        if include_g:
+                            cols.append(attn.g_proj)
+                        if include_q_b:
+                            cols.append(attn.q_b_proj)
+                        mla_family.bind_projs(
+                            li,
+                            owner=attn,
+                            col_projs=cols,
+                            row_projs=(attn.o_proj,) if include_o else (),
+                            replicated_projs=(
+                                (attn.indexer.wq_b,) if include_wq_b else ()
+                            ),
+                        )
 
     def forward(
         self,
