@@ -86,6 +86,64 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                         config.get_quant_method(layer, draft_prefix), expected
                     )
 
+    def test_hybrid_nvfp4_draft_experts_skip_trtllm_off_sm100(self):
+        """With a non-Marlin MoE runner, the MXFP4 draft experts of an NVFP4 checkpoint
+        on SM90/SM120 must not take the TRT-LLM method, whose cubins are SM100-only;
+        the server then failed at draft graph capture."""
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.moe.utils import initialize_moe_config
+        from sglang.srt.layers.quantization import (
+            fp8,
+            modelopt_quant,
+            mxfp4_flashinfer_cutlass_moe,
+        )
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            Mxfp4FlashinferTrtllmMoEMethod,
+        )
+        from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+            Mxfp4MarlinMoEMethod,
+        )
+        from sglang.test.test_utils import published_topology
+
+        config = modelopt_quant.HybridFp8NvFp4Config(
+            fp8.Fp8Config(is_fp4_experts=True),
+            modelopt_quant.ModelOptFp4Config(
+                is_checkpoint_nvfp4_serialized=True,
+                group_size=16,
+                exclude_modules=["stages.*"],
+            ),
+        )
+        layer = FusedMoE.__new__(FusedMoE)
+        layer.intermediate_size_per_partition = 256
+        # The CUTLASS method needs FlashInfer at construction, so it is stubbed on CPU.
+        with (
+            published_topology(moe_runner_backend="flashinfer_cutlass"),
+            mock.patch.object(modelopt_quant, "get_platform") as get_platform,
+            mock.patch.object(
+                mxfp4_flashinfer_cutlass_moe, "Mxfp4FlashinferCutlassMoEMethod"
+            ) as cutlass,
+        ):
+            initialize_moe_config()
+            for arch in ("sm90", "sm120", "sm100"):
+                with self.subTest(arch=arch):
+                    get_platform.return_value = SimpleNamespace(
+                        is_sm90=arch == "sm90", is_sm120=arch == "sm120"
+                    )
+                    method = config.get_quant_method(layer, "stages.0.mlp.experts")
+                    if arch == "sm100":
+                        self.assertIsInstance(method, Mxfp4FlashinferTrtllmMoEMethod)
+                    else:
+                        self.assertIs(method, cutlass.return_value)
+            # 576 per rank (TP4 without EP) breaks CUTLASS's 128 alignment.
+            layer.intermediate_size_per_partition = 576
+            for arch in ("sm90", "sm120"):
+                with self.subTest(arch=arch, width=576):
+                    get_platform.return_value = SimpleNamespace(
+                        is_sm90=arch == "sm90", is_sm120=arch == "sm120"
+                    )
+                    method = config.get_quant_method(layer, "stages.0.mlp.experts")
+                    self.assertIsInstance(method, Mxfp4MarlinMoEMethod)
+
     def test_cutlass_prescales_top1_router_weights(self):
         """Llama 4's router weight belongs on the MoE input. The CUTLASS runner
         scales each token's hidden states by its top-1 weight and passes unit
