@@ -959,11 +959,11 @@ impl MetricsRegistry {
     }
 
     /// Bump `sgl_router_openai_route_total{model_id,outcome}`: `generate`, or
-    /// why the request went to the engine's own OpenAI route.
-    pub fn record_openai_route(&self, model_id: &str, passthrough: Option<&'static str>) {
+    /// why the router could not lower the request locally.
+    pub fn record_openai_route(&self, model_id: &str, reason: Option<&'static str>) {
         let key = ModelOutcomeKey {
             model_id: model_id.to_owned(),
-            outcome: passthrough.unwrap_or("generate"),
+            outcome: reason.unwrap_or("generate"),
         };
         let counter = self
             .openai_route_total
@@ -1480,7 +1480,7 @@ impl MetricsRegistry {
         render_model_outcomes(
             &mut out,
             "sgl_router_openai_route_total",
-            "OpenAI requests served through the engine's /generate (outcome=generate) or, with the reason, through its own OpenAI route.",
+            "OpenAI requests lowered to /generate (outcome=generate) or the reason the router could not lower them.",
             &self.openai_route_total,
         );
 
