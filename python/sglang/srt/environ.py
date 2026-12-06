@@ -1423,6 +1423,12 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Kill-switches for Ascend 950 (arch35) TileLang-Ascend fused GDN operators.
+    SGLANG_NPU_DISABLE_TILELANG = EnvBool(False)
+    SGLANG_NPU_DISABLE_FUSED_GDN_DECODE = EnvBool(False)
+    SGLANG_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG = EnvBool(False)
+    SGLANG_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG = EnvBool(False)
+    SGLANG_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG = EnvBool(False)
 
     # ===================================================================
     # MUSA

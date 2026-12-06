@@ -72,6 +72,7 @@ _PREFILL_SUPPORTS_NORM = (
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.attention.linear.utils import bound_linear_attn_backends
@@ -88,6 +89,10 @@ logger = logging.getLogger(__name__)
 NPU_FUSED_GDN_RMSNORM_SENTINEL = "__npu_fused_gdn_rmsnorm__"
 
 
+def _is_env_disabled(env_var, legacy_name: str) -> bool:
+    return bool(env_var.get()) or os.environ.get(legacy_name, "0") == "1"
+
+
 def tilelang_fused_gdn_decode_enabled() -> bool:
     """Return True when TileLang-Ascend fused 3-in-1 GDN decode is available and enabled."""
     return (
@@ -96,9 +101,17 @@ def tilelang_fused_gdn_decode_enabled() -> bool:
         and _tilelang_available is not None
         and _tilelang_available()
         and is_npu_arch35()
-        and os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") != "1"
-        and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE", "0") != "1"
-        and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG", "0") != "1"
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_TILELANG, "SGL_NPU_DISABLE_TILELANG"
+        )
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_FUSED_GDN_DECODE,
+            "SGL_NPU_DISABLE_FUSED_GDN_DECODE",
+        )
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG,
+            "SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG",
+        )
     )
 
 
@@ -111,8 +124,13 @@ def tilelang_fused_gdn_verify_enabled() -> bool:
         and _tilelang_available is not None
         and _tilelang_available()
         and is_npu_arch35()
-        and os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") != "1"
-        and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0") != "1"
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_TILELANG, "SGL_NPU_DISABLE_TILELANG"
+        )
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG,
+            "SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG",
+        )
     )
 
 
@@ -125,8 +143,13 @@ def tilelang_fused_gdn_prefill_enabled() -> bool:
         and _tilelang_available is not None
         and _tilelang_available()
         and is_npu_arch35()
-        and os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") != "1"
-        and os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG", "0") != "1"
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_TILELANG, "SGL_NPU_DISABLE_TILELANG"
+        )
+        and not _is_env_disabled(
+            envs.SGLANG_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG,
+            "SGL_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG",
+        )
     )
 
 
@@ -504,7 +527,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     qkvz = qkvz[:non_pad]
                     ba = ba[:non_pad]
 
-                qkv_dim = (2 * num_heads + num_value_heads) * head_k_dim
+                qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
                 linear_layer_idx = self.state_layer_indices.get(layer.layer_id)
                 num_linear_layers = len(self.state_layer_indices)
                 conv_weights_t = self._get_conv_weights_t(layer)

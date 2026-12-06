@@ -16,6 +16,7 @@ try:
 except ImportError:
     _sgl_fused_gdn_commit = None
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -334,7 +335,9 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
             if not getattr(self, "_logged_fused_gdn_commit_backend", False):
                 self._logged_fused_gdn_commit_backend = True
                 tl_disabled = (
-                    os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") == "1"
+                    envs.SGLANG_NPU_DISABLE_TILELANG.get()
+                    or envs.SGLANG_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG.get()
+                    or os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") == "1"
                     or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0")
                     == "1"
                 )

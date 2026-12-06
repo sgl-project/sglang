@@ -62,6 +62,99 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
                 self.assertFalse(mod.tilelang_fused_gdn_verify_enabled())
                 os.environ.pop("SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG")
 
+                # Canonical SGLANG_NPU_DISABLE_* flags from srt/environ.py
+                from sglang.srt.environ import envs
+
+                with envs.SGLANG_NPU_DISABLE_TILELANG.override(True):
+                    self.assertFalse(mod.tilelang_fused_gdn_decode_enabled())
+                    self.assertFalse(mod.tilelang_fused_gdn_verify_enabled())
+                    self.assertFalse(mod.tilelang_fused_gdn_prefill_enabled())
+                with envs.SGLANG_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG.override(True):
+                    self.assertFalse(mod.tilelang_fused_gdn_prefill_enabled())
+                    self.assertTrue(mod.tilelang_fused_gdn_decode_enabled())
+                with envs.SGLANG_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG.override(True):
+                    self.assertFalse(mod.tilelang_fused_gdn_decode_enabled())
+                    self.assertTrue(mod.tilelang_fused_gdn_verify_enabled())
+                with envs.SGLANG_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG.override(True):
+                    self.assertFalse(mod.tilelang_fused_gdn_verify_enabled())
+
+    def test_verify_fallback_uses_actual_v_width(self):
+        """Regression test: unequal head_k_dim != head_v_dim slices full q+k+v width."""
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+
+        backend = mod.AscendGDNAttnBackend.__new__(mod.AscendGDNAttnBackend)
+        backend.graph_mode = False
+        backend.topk = 1
+        backend.state_layer_indices = {0: 0}
+        backend._fused_verify_ws = None
+        backend._get_conv_weights_t = lambda layer: layer.conv_weights.transpose(0, 1)
+        backend.forward_metadata = SimpleNamespace(
+            mamba_cache_indices=torch.tensor([0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+            mamba_track_seqlens=None,
+            fused_verify_active=False,
+        )
+
+        # Unequal head widths: head_k_dim=64, head_v_dim=128 -> q=128, k=128, v=512, qkv=768
+        layer = SimpleNamespace(
+            layer_id=0,
+            num_q_heads=2,
+            num_k_heads=2,
+            num_v_heads=4,
+            head_q_dim=64,
+            head_k_dim=64,
+            head_v_dim=128,
+            q_dim=128,
+            k_dim=128,
+            v_dim=512,
+            conv_weights=torch.zeros(768, 4),
+            bias=None,
+            A_log=torch.zeros(4),
+            dt_bias=torch.zeros(4),
+        )
+        conv_states = torch.zeros(1, 4, 768)
+        ssm_states = torch.zeros(1, 4, 64, 128)
+        intermediate_ssm = torch.zeros(1, 2, 4, 64, 128)
+        spec_state = mod.MambaPool.SpeculativeState(
+            conv=[conv_states],
+            temporal=ssm_states,
+            intermediate_ssm=intermediate_ssm,
+            intermediate_conv_window=[None],
+        )
+        backend.state_layer_cache = lambda lid: spec_state
+        qkvz = torch.zeros(2, 768 + 512)
+        ba = torch.zeros(2, 8)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=1,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            global_num_token_non_padded_cpu=2,
+            spec_info=SimpleNamespace(draft_token_num=2),
+        )
+
+        captured_x = {}
+
+        def _fake_causal_conv1d_update(x, *args, **kwargs):
+            captured_x["shape"] = tuple(x.shape)
+            raise StopIteration("verified slice width")
+
+        with (
+            patch.object(mod, "tilelang_fused_gdn_verify_enabled", return_value=False),
+            patch.object(mod, "causal_conv1d", side_effect=_fake_causal_conv1d_update),
+        ):
+            with self.assertRaises(StopIteration):
+                backend.forward_extend(
+                    layer=layer,
+                    forward_batch=fb,
+                    mixed_qkv=(qkvz, ba),
+                    b=None,
+                    a=None,
+                    core_attn_out=torch.zeros(2, 4, 128),
+                )
+        self.assertEqual(captured_x["shape"], (2, 768))
+
     def test_unpack_fused_qkvz_ba(self):
         from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
             _unpack_fused_qkvz_ba,
