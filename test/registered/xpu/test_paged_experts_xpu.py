@@ -1,6 +1,7 @@
 """Paged experts on XPU match the unpaged model: prompt and greedy decode logprobs of each prompt.
-Per commit, block-FP8 experts on XPU's default MoE kernel, on a model the XPU runners keep cached;
-bf16 (also on triton) and MXFP4, with decode captured, run nightly (``test_paged_experts_xpu_nightly``).
+Per commit, block-FP8 experts on XPU's default MoE kernel, on a model the XPU runners keep cached,
+every step planned on the host; bf16 (also on triton) and MXFP4, with decode captured, run nightly
+(``test_paged_experts_xpu_nightly``).
 
 Prompts go one at a time: XPU has no batch-invariant mode here, so a batch's logprobs depend on
 how the scheduler groups its prefills, paged or not."""
