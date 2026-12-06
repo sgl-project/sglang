@@ -78,6 +78,10 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         self.__post_init__()
 
+    def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
+        """The rope projection is memoized per coords tensor."""
+        self.pre_adapter.rope.clear_cache()
+
     def forward(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
         unexpected = set(kwargs) - MAGI2_REFINER_FORWARD_KWARGS
         if unexpected:

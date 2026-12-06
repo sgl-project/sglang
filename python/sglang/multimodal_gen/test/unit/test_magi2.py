@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
 )
 from sglang.multimodal_gen.runtime.models.dits import magi2_preview
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+    MAGI2_COORD_COLUMNS,
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
     MAGI2_MODALITY_VIDEO,
@@ -50,6 +51,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityRMSNorm,
     Magi2PostAdapter,
     Magi2PreAdapter,
+    Magi2SegmentLayout,
     apply_partial_rope,
     local_row_range,
     modality_runs,
@@ -308,6 +310,50 @@ class TestMagi2FourierRope(unittest.TestCase):
         rope = Magi2FourierRope(NUM_BANDS)
         embedding = rope(magi2_coords.video_coords(latent_shape=(1, 1, 1)))
         self.assertTrue(torch.isfinite(embedding).all())
+
+    def test_the_adapter_reuses_the_projection_across_steps(self):
+        """Slicing the coords in the caller makes a fresh view per step, which no
+        object-keyed cache can hit; the adapter passes the range instead."""
+        from types import SimpleNamespace
+
+        config = SimpleNamespace(
+            residual_stream_dim=8,
+            time_channel_dim=0,
+            video_in_channels=4,
+            audio_in_channels=2,
+            text_in_channels=3,
+            rope_bands=NUM_BANDS,
+        )
+        adapter = Magi2PreAdapter(config)
+        layout = Magi2SegmentLayout(
+            total_tokens=4,
+            video_index=torch.tensor([0, 1]),
+            audio_index=torch.tensor([2]),
+            text_index=torch.tensor([3]),
+            modality_ids=torch.tensor([0, 0, 1, 2]),
+            cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            max_seqlen=4,
+            video_latent_thw=(1, 2, 1),
+        )
+        inputs = dict(
+            video=torch.randn(2, 4),
+            audio=torch.randn(1, 2),
+            text=torch.randn(1, 3),
+            layout=layout,
+            coords=torch.randn(4, MAGI2_COORD_COLUMNS),
+            timestep=torch.zeros(1),
+        )
+        with torch.no_grad():
+            _, first = adapter(**inputs)
+            _, second = adapter(**inputs)
+        self.assertIs(second, first)
+
+    def test_a_parameter_built_under_inference_mode_still_caches(self):
+        """An inference tensor has no version counter; reading one unguarded raises."""
+        with torch.inference_mode():
+            rope = Magi2FourierRope(NUM_BANDS)
+            coords = magi2_coords.text_coords(num_tokens=3)
+            self.assertIs(rope(coords), rope(coords))
 
 
 class TestApplyPartialRope(unittest.TestCase):
@@ -884,6 +930,107 @@ def _unbiased_scores(router, tokens):
         router.num_heads, router.num_experts, router.head_dim
     )
     return torch.einsum("thd,hed->the", tokens.float(), gate.float()).sigmoid()
+
+
+class TestMagi2PipelineGroups(unittest.TestCase):
+    def test_explicit_counts_reduce_to_a_divisor(self):
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            resolve_pipeline_groups,
+        )
+
+        try:
+            for requested, local_heads, want in (
+                (0, 6, 1),
+                (1, 6, 1),
+                (2, 6, 2),
+                (5, 6, 3),
+                (6, 6, 6),
+                (4, 3, 3),
+                (2, 1, 1),
+            ):
+                envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = requested
+                self.assertEqual(
+                    resolve_pipeline_groups(
+                        local_heads=local_heads, preferred=4, group=None
+                    ),
+                    want,
+                    f"requested={requested} local_heads={local_heads}",
+                )
+        finally:
+            # The module resolves this lazily; a restore would shadow the getter.
+            del envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+
+    def test_a_group_spanning_hosts_is_not_one_nvlink_domain(self):
+        """Two ranks on each of two hosts report distinct ids, but NVML here sees
+        neither peer: uniqueness alone must not pass the group off as one host's."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _peer_devices
+
+        def peers(rows):
+            # Each row is (physical device id, host tag).
+            return [torch.tensor(row, dtype=torch.int64) for row in rows]
+
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7]])), [0, 1])
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7], [2, 9], [3, 9]])), [])
+        self.assertEqual(_peer_devices(peers([[0, 7], [2, 7], [0, 7]])), [])
+
+    def test_no_devices_reads_as_not_nvlink(self):
+        """An empty handle list has no pair to check, so the probe would say yes."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            _peers_are_nvlink,
+        )
+
+        asked = []
+
+        def always_full(devices):
+            asked.append(devices)
+            return True
+
+        peers = [torch.tensor(row, dtype=torch.int64) for row in ([0, 7], [1, 9])]
+        self.assertFalse(_peers_are_nvlink(peers, always_full))
+        self.assertEqual(asked, [])
+
+
+class TestMagi2WeightDerivedCaches(unittest.TestCase):
+    def test_the_update_hook_clears_a_sink_attention_at_its_real_nesting(self):
+        """The block owns ``attention.attn``, so a hook that guesses another path
+        leaves every sink cache serving the previous checkpoint."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewDiT,
+        )
+
+        class Attention(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = Magi2SinkAttention(
+                    num_heads=2, head_dim=8, sink_token_num=1
+                )
+                self.rope = Magi2FourierRope(NUM_BANDS)
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = Attention()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block()])
+                self.pre_adapter = nn.Module()
+                self.pre_adapter.rope = Magi2FourierRope(NUM_BANDS)
+
+        model = Model()
+        attention = model.blocks[0].attention.attn
+        attention._impl = object()
+        attention._group_impls = ((), [])
+        coords = magi2_coords.text_coords(num_tokens=3)
+        model.pre_adapter.rope._cache[coords] = ("fingerprint", coords)
+
+        Magi2PreviewDiT.refresh_weight_derived_caches(model, weights_path=None)
+
+        self.assertIsNone(attention._impl)
+        self.assertIsNone(attention._group_impls)
+        self.assertEqual(len(model.pre_adapter.rope._cache), 0)
 
 
 class TestMagi2MoERouterSelection(unittest.TestCase):
