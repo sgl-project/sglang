@@ -58,7 +58,7 @@ requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
   loading and repacking them, and serve the experts that do not fit host memory from there
   (see [Disk tier](#disk-tier)). Off by default; requires `--enable-paged-experts`.
 - **`--paged-experts-host-memory-gb G`**: Pinned host memory, in GiB, for the experts of all MoE
-  layers. When every expert fits, nothing changes; otherwise the [disk tier](#disk-tier) holds the
+  layers, including the input embedding when it is read from host memory (below). When every expert fits, nothing changes; otherwise the [disk tier](#disk-tier) holds the
   rest, with `--paged-experts-enable-disk`, and without it the start fails. Unset, every expert is
   pinned as before; with `--paged-experts-enable-disk`, the experts that do not fit what is
   available at startup (within the container's memory limit) go to the disk tier, which then
@@ -140,6 +140,13 @@ must leave the loaded weights as they are, since paging copies host rows verbati
 checked at startup. Loads that cannot wait (a checkpoint tensor holding every expert, or a
 loader whose tensors are not views of mapped files) go to a table of every expert instead,
 which the chunks are taken from.
+
+The input embedding goes to pinned host memory too: a step looks up one row per token, which the
+GPU reads from host memory through the table's device address, and the VRAM it frees goes to the
+expert slots (or the KV cache). This applies to an unquantized table on one GPU that is not tied
+to the LM head (a tied LM head reads the whole table every token); others stay on the GPU, as
+does a table the host cannot pin. The table remains the layer's weight, now in host memory, so
+weight updates write it in place. Its pinned memory counts toward the experts' host budget.
 
 ### A step: waves, page-in, merge
 
