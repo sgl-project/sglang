@@ -12,6 +12,10 @@ import triton.language as tl
 from packaging import version
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.beam_replay_layout import (
+    GDN_BEAM_REPLAY_WINDOW,
+    records_per_state_slot,
+)
 
 PAD_SLOT_ID = -1
 
@@ -101,6 +105,9 @@ def _selective_scan_update_kernel(
     retrieve_parent_token_ptr,
     intermediate_state_indices_ptr,
     rand_seed_ptr,
+    read_only_state_rows,
+    beam_update_records,
+    beam_replay_window_rows_ptr,
     # Matrix dimensions
     batch,
     T,
@@ -113,6 +120,8 @@ def _selective_scan_update_kernel(
     stride_state_head,
     stride_state_dim,
     stride_state_dstate,
+    stride_record_slot: tl.constexpr,
+    stride_record_head: tl.constexpr,
     stride_x_batch,
     stride_x_T,
     stride_x_head,
@@ -155,12 +164,15 @@ def _selective_scan_update_kernel(
     HAS_Z: tl.constexpr,
     HAS_STATE_BATCH_INDICES: tl.constexpr,
     DISABLE_STATE_UPDATE: tl.constexpr,
+    HAS_READ_ONLY_STATE_ROWS: tl.constexpr,
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
     HAS_INTERMEDIATE_STATE_INDICES: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
     USE_RS_ROUNDING: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
+    BEAM_REPLAY_WINDOW: tl.constexpr = 0,
+    RECORDS_PER_SLOT: tl.constexpr = 1,
     USE_GDC: tl.constexpr = False,
 ):
     if USE_GDC:
@@ -170,15 +182,28 @@ def _selective_scan_update_kernel(
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
 
+    windowed = tl.full((), False, tl.int1)
+    record_out = tl.full((), -1, tl.int32)
+    if BEAM_REPLAY_WINDOW:
+        window_row = beam_replay_window_rows_ptr + pid_b * (BEAM_REPLAY_WINDOW + 2)
+        checkpoint = tl.load(window_row).to(tl.int64)
+        windowed = checkpoint >= 0
+        record_out = tl.load(window_row + 1)
+
     # If HAS_STATE_BATCH_INDICES is true, then the ssm state's batch coordinate
     # is taken from the state_batch_indices_ptr Otherwise, the state coordinate
     # is the same as the batch id.
     if HAS_STATE_BATCH_INDICES:
         state_batch_indices_ptr += pid_b
         state_batch_idx = tl.load(state_batch_indices_ptr).to(tl.int64)
+        if BEAM_REPLAY_WINDOW:
+            state_batch_idx = tl.where(windowed, checkpoint, state_batch_idx)
         state_ptr += state_batch_idx * stride_state_batch + pid_h * stride_state_head
     else:
-        state_ptr += pid_b * stride_state_batch + pid_h * stride_state_head
+        state_batch_idx = pid_b
+        if BEAM_REPLAY_WINDOW:
+            state_batch_idx = tl.where(windowed, checkpoint, state_batch_idx)
+        state_ptr += state_batch_idx * stride_state_batch + pid_h * stride_state_head
 
     x_ptr += pid_b * stride_x_batch + pid_h * stride_x_head
     dt_ptr += pid_b * stride_dt_batch + pid_h * stride_dt_head
@@ -197,10 +222,35 @@ def _selective_scan_update_kernel(
         offs_m[:, None] * stride_state_dim + offs_n[None, :] * stride_state_dstate
     )
 
+    valid_state = state_batch_idx != pad_slot_id if HAS_STATE_BATCH_INDICES else True
     mask = (offs_m[:, None] < dim) & (offs_n[None, :] < dstate)
     if HAS_STATE_BATCH_INDICES:
-        mask &= state_batch_idx != pad_slot_id
+        mask &= valid_state
     state = tl.load(state_ptrs, mask=mask, other=0.0).to(tl.float32)
+
+    if BEAM_REPLAY_WINDOW:
+        if windowed & valid_state:
+            rec_width = dim + dstate + 1
+            for step in tl.static_range(BEAM_REPLAY_WINDOW):
+                parent_idx = tl.load(window_row + step + 2)
+                if parent_idx >= 0:
+                    rec_ptr = (
+                        beam_update_records
+                        + (parent_idx // RECORDS_PER_SLOT).to(tl.int64)
+                        * stride_record_slot
+                        + pid_h * stride_record_head
+                        + (parent_idx % RECORDS_PER_SLOT) * rec_width
+                    )
+                    p_x = tl.load(rec_ptr + offs_m, mask=offs_m < dim, other=0.0)
+                    p_dB = tl.load(
+                        rec_ptr + dim + offs_n, mask=offs_n < dstate, other=0.0
+                    )
+                    p_dA = tl.load(rec_ptr + dim + dstate)
+                    state = (
+                        (state * p_dA + p_dB[None, :] * p_x[:, None])
+                        .to(state_ptrs.dtype.element_ty)
+                        .to(tl.float32)
+                    )
 
     if HAS_DT_BIAS:
         dt_bias_ptrs = dt_bias_ptr + offs_m * stride_dt_bias_dim
@@ -283,6 +333,21 @@ def _selective_scan_update_kernel(
 
         dB = B[None, :] * dt[:, None] if not TIE_HDIM else B * dt
         state = state * dA + dB * x[:, None]
+        if BEAM_REPLAY_WINDOW:
+            if TIE_HDIM:
+                if (record_out >= 0) & valid_state:
+                    rec_width = dim + dstate + 1
+                    out_rec = (
+                        beam_update_records
+                        + (record_out // RECORDS_PER_SLOT).to(tl.int64)
+                        * stride_record_slot
+                        + pid_h * stride_record_head
+                        + (record_out % RECORDS_PER_SLOT) * rec_width
+                    )
+                    tl.store(out_rec + offs_m, x, mask=offs_m < dim)
+                    if pid_m == 0:
+                        tl.store(out_rec + dim + offs_n, dB, mask=offs_n < dstate)
+                        tl.store(out_rec + dim + dstate, dA)
 
         if CACHE_INTERMEDIATE_STATES:
             if HAS_STATE_BATCH_INDICES:
@@ -342,6 +407,10 @@ def _selective_scan_update_kernel(
             )
         else:
             state_to_store = state.to(state_ptrs.dtype.element_ty)
+        if BEAM_REPLAY_WINDOW:
+            mask &= record_out < 0
+        if HAS_READ_ONLY_STATE_ROWS:
+            mask &= ~tl.load(read_only_state_rows + pid_b)
         tl.store(state_ptrs, state_to_store, mask=mask)
 
     if USE_GDC:
@@ -369,6 +438,9 @@ def selective_state_update(
     intermediate_state_indices=None,
     enable_stochastic_rounding=False,
     cache_philox_rounds=0,
+    *,
+    read_only_state_rows: torch.Tensor | None = None,
+    beam_replay_window_rows: torch.Tensor | None = None,
 ):
     """
     Argument:
@@ -412,6 +484,14 @@ def selective_state_update(
         x = x.unsqueeze(1)
     if x.dim() == 3:
         x = x.unsqueeze(1)
+    if read_only_state_rows is not None:
+        assert x.shape[1] == 1 and intermediate_states_buffer is None
+        assert read_only_state_rows.shape == (x.shape[0],)
+        assert read_only_state_rows.dtype == torch.bool
+        assert (
+            read_only_state_rows.is_contiguous()
+            and read_only_state_rows.device == x.device
+        )
     if dt.dim() == 2:
         dt = dt.unsqueeze(1)
     if dt.dim() == 3:
@@ -483,6 +563,28 @@ def selective_state_update(
         and dt.stride(-1) == 0
         and dt_bias.stride(-1) == 0
     )
+    beam_update_records = None
+    stride_record_slot = stride_record_head = 0
+    per_slot = 0
+    if beam_replay_window_rows is not None:
+        assert (
+            tie_hdim
+            and T == 1
+            and not disable_state_update
+            and not enable_stochastic_rounding
+            and intermediate_states_buffer is None
+        )
+        assert beam_replay_window_rows.shape == (batch, 2 + GDN_BEAM_REPLAY_WINDOW)
+        assert beam_replay_window_rows.dtype == torch.int32
+        assert (
+            beam_replay_window_rows.is_contiguous()
+            and beam_replay_window_rows.device == x.device
+        )
+        assert state.stride(-1) == 1 and state.stride(-2) == dstate
+        beam_update_records = state.view(torch.float32)
+        stride_record_slot, stride_record_head = beam_update_records.stride()[:2]
+        per_slot = records_per_state_slot(dim, dstate, state.element_size())
+        assert per_slot >= 2
 
     retrieve_parent_token_strides = (
         (retrieve_parent_token.stride(0), retrieve_parent_token.stride(1))
@@ -518,6 +620,9 @@ def selective_state_update(
             retrieve_parent_token,
             intermediate_state_indices,
             rand_seed,
+            read_only_state_rows,
+            beam_update_records,
+            beam_replay_window_rows,
             batch,
             T,
             nheads,
@@ -528,6 +633,8 @@ def selective_state_update(
             state.stride(1),
             state.stride(2),
             state.stride(3),
+            stride_record_slot,
+            stride_record_head,
             x.stride(0),
             x.stride(1),
             x.stride(2),
@@ -563,8 +670,13 @@ def selective_state_update(
             tie_hdim,
             BLOCK_SIZE_M,
             DISABLE_STATE_UPDATE=disable_state_update,
+            HAS_READ_ONLY_STATE_ROWS=read_only_state_rows is not None,
             USE_RS_ROUNDING=enable_stochastic_rounding,
             PHILOX_ROUNDS=cache_philox_rounds,
+            BEAM_REPLAY_WINDOW=(
+                GDN_BEAM_REPLAY_WINDOW if beam_replay_window_rows is not None else 0
+            ),
+            RECORDS_PER_SLOT=max(1, per_slot),
             num_warps=num_warps,
             **pdl_kwargs,
         )

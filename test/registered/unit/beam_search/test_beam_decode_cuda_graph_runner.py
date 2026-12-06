@@ -15,14 +15,15 @@
 
 import itertools
 import unittest
+from types import SimpleNamespace
 
-import msgspec
 import torch
 
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
     FixedWidthGraphConfig,
     FixedWidthSharedContextInput,
+    QSASharedContextInput,
     TrieLevelsInput,
 )
 from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
@@ -30,6 +31,7 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -54,26 +56,39 @@ def _metadata(prompt_lens, decode_lens, width=2) -> BeamAttentionMetadata:
     return BeamAttentionMetadata(
         num_rows=groups * width,
         buckets=[
-            BeamAttentionBucket(
-                row_indices=torch.arange(groups * width, dtype=torch.int32)
-                .view(groups, width)
-                .flip(1),
-                context_slots=100 + torch.arange(sum(prompt_lens), dtype=torch.int32),
-                context_cu_seqlens=torch.tensor(
-                    [0, *itertools.accumulate(prompt_lens)], dtype=torch.int32
+            BeamAttentionBucket.from_packed(
+                torch.cat(
+                    (
+                        torch.arange(groups * width, dtype=torch.int32)
+                        .reshape(groups, width)
+                        .flip(1)
+                        .flatten(),
+                        torch.tensor(
+                            [0, *itertools.accumulate(prompt_lens)], dtype=torch.int32
+                        ),
+                        torch.tensor(decode_lens, dtype=torch.int32),
+                        100 + torch.arange(sum(prompt_lens), dtype=torch.int32),
+                    )
                 ),
-                decode_slots=200
+                200
                 + torch.arange(groups * width * steps, dtype=torch.int32).view(
                     groups, width * steps
                 ),
                 beam_width=width,
-                decode_lens=torch.tensor(decode_lens, dtype=torch.int32),
             )
         ],
     )
 
 
 class TestBeamGraphInputs(CustomTestCase):
+    def test_recurrent_state_keeps_beam_decode_eager(self):
+        runner = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(state=object()),
+            decode_attention_backend_str="flashinfer",
+        )
+        with envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(False):
+            self.assertIsNone(BeamGraphInputs.create(runner))
+
     def test_loading_refreshes_every_tensor_the_graph_reads(self):
         for trie_head in (True, False):
             with self.subTest(trie_head=trie_head):
@@ -90,17 +105,20 @@ class TestBeamGraphInputs(CustomTestCase):
                     self.assertEqual(captured.trie_levels.tolist(), [1, 2, 1, 2])
                 captured_bucket = captured.attention_metadata.buckets[0]
                 batch_bucket = batch.attention_metadata.buckets[0]
-                tensors = 0
-                for field in msgspec.structs.fields(BeamAttentionBucket):
-                    value = getattr(batch_bucket, field.name)
-                    if not isinstance(value, torch.Tensor):
-                        continue
-                    tensors += 1
-                    loaded = getattr(captured_bucket, field.name)[
-                        tuple(map(slice, value.shape))
-                    ]
-                    self.assertEqual(loaded.tolist(), value.tolist(), field.name)
-                self.assertEqual(tensors, 5)
+                self.assertTrue(
+                    torch.equal(
+                        captured_bucket.packed[: batch_bucket.packed.numel()],
+                        batch_bucket.packed,
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        captured_bucket.decode_slots[
+                            :, : batch_bucket.decode_slots.size(1)
+                        ],
+                        batch_bucket.decode_slots,
+                    )
+                )
 
     def test_only_a_batch_that_fits_the_graph_replays(self):
         inputs = _inputs(8)
@@ -128,6 +146,13 @@ class TestBeamGraphInputs(CustomTestCase):
                 ),
                 4,
             ),
+            "prompt slots past the capacity": (
+                levels,
+                _metadata(
+                    prompt_lens=[CONFIG.max_context_len + 1] * 2, decode_lens=[1, 1]
+                ),
+                4,
+            ),
             "another beam width": (
                 levels,
                 _metadata(prompt_lens=[1], decode_lens=[1], width=4),
@@ -146,6 +171,18 @@ class TestBeamGraphInputs(CustomTestCase):
 
 
 class TestFixedWidthSharedContextInput(CustomTestCase):
+    def test_qsa_graph_captures_the_qsa_path_and_rejects_dense_metadata(self):
+        graph = QSASharedContextInput(beam_width=2, new_token_capacity=4)
+        self.assertTrue(graph.prepare_capture_inputs(4).qsa_full_context)
+        metadata = _metadata(prompt_lens=[1, 2], decode_lens=[1, 2])
+        self.assertFalse(graph.can_replay(metadata, graph_size=4))
+        metadata.qsa_full_context = True
+        self.assertFalse(graph.can_replay(metadata, graph_size=4))
+        metadata.buckets = []
+        metadata.qsa_graph_width = 2
+        metadata.qsa_decode_len = 2
+        self.assertTrue(graph.can_replay(metadata, graph_size=4))
+
     def test_a_smaller_graph_captures_on_its_own_values(self):
         """A smaller graph reads the shared buffers at other offsets; what a larger
         graph's batch left there must not be captured."""

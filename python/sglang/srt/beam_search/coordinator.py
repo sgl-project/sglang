@@ -51,9 +51,16 @@ from sglang.srt.beam_search.fork import (
     collect_orphan_slots,
     free_member_rows,
     neutral_member_sampling_params,
+    plan_state_forks,
     remap_kv_mapping,
+    remap_paged_kv,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
+from sglang.srt.beam_search.recurrent import (
+    PackedTokBeamReplay,
+    plan_packed_beam_replay,
+)
+from sglang.srt.beam_search.shared_context_attention import supports_paged_beams
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
@@ -66,19 +73,30 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
-    get_schedule,
+    get_platform,
 )
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.batch_tail import BeamTail
+    from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
     from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -86,20 +104,48 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# FP32 scores plus int64 token ids: cap the merged candidate payload at 48 MiB.
+_MAX_BATCHED_TOPK_CANDIDATES = 1 << 22
 
-def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
+
+_StateFork = tuple[torch.Tensor, torch.Tensor]
+
+
+def _streamed_topk_logprobs(
+    logits: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from sglang.srt.layers.logsumexp import (
+        FUSED_TOPK_MAX_K,
+        row_logsumexp,
+        row_logsumexp_topk,
+    )
+
+    if k <= FUSED_TOPK_MAX_K:
+        row_max, log_sum, vals, tokens = row_logsumexp_topk(logits, k)
+    else:
+        row_max, log_sum = row_logsumexp(logits)
+        vals, tokens = torch.topk(logits, k, dim=-1)
+    return (vals.float() - row_max[:, None]) - log_sum[:, None], tokens
+
+
+def _rows_topk_logprobs(
+    pieces: Sequence[torch.Tensor], num_candidates: int, *, stream_normalizer: bool
+):
     # One logsumexp per piece: it is not batch-invariant on CUDA, and folding
     # pieces shifts the leader's lse by an ulp, flipping near-equal beams.
     vals, toks = [], []
     for piece in pieces:
         if piece.shape[0] == 0:
             continue
-        x = piece.float()
-        # lse instead of a full [rows, vocab] log_softmax; topk order on raw
-        # logits is identical under the monotone shift.
-        lse = torch.logsumexp(x, dim=-1, keepdim=True)
-        v, t = torch.topk(x, num_candidates, dim=-1)
-        vals.append(v - lse)
+        if stream_normalizer and piece.is_cuda:
+            # Avoid a full-vocabulary fp32 temporary on wide fixed-length beams.
+            v, t = _streamed_topk_logprobs(piece, num_candidates)
+            vals.append(v)
+        else:
+            x = piece.float()
+            lse = torch.logsumexp(x, dim=-1, keepdim=True)
+            v, t = torch.topk(x, num_candidates, dim=-1)
+            vals.append(v - lse)
         toks.append(t)
     return torch.cat(vals), torch.cat(toks)
 
@@ -114,6 +160,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     tree_cache: BasePrefixCache
     future_map: FutureMap
 
+    read_only_terminal_state: bool = False
+    use_packed_beam_replay: bool = False
     trie_constraint: Optional[BeamTrieConstraint] = None
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
@@ -125,7 +173,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )
-            if envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get():
+            selection_graph = envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get()
+            if selection_graph is None:
+                selection_graph = not check_cuda_graph_backend(
+                    Phase.DECODE, Backend.DISABLED
+                )
+            if selection_graph and get_platform().is_cuda:
                 from sglang.srt.beam_search.selection_cuda_graph import (
                     TrieSelectionGraphCache,
                 )
@@ -141,7 +194,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """beam_width of an incoming request (1 = not a beam request)."""
         return getattr(recv_req.sampling_params, "beam_width", None) or 1
 
-    def validate_and_init(self, req: Req, recv_req) -> Optional[str]:
+    def _validate_paged_request(
+        self, recv_req: TokenizedGenerateReqInput
+    ) -> Optional[str]:
+        allocator = self.token_to_kv_pool_allocator
+        if not isinstance(allocator.get_kvcache(), QSATokenToKVPool):
+            return "Beam search currently requires --page-size 1 outside QSA."
+        if not supports_paged_beams(allocator):
+            return (
+                "QSA beam search requires a static CUDA KV pool without context "
+                "parallelism, --disable-radix-cache and --disable-overlap-schedule."
+            )
+        if recv_req.mm_inputs is not None or recv_req.input_embeds is not None:
+            return "QSA beam search currently supports text-only requests."
+        return None
+
+    def validate_and_init(
+        self, req: Req, recv_req: TokenizedGenerateReqInput
+    ) -> Optional[str]:
         """Validate a beam request and attach its group; returns an error or
         None. On success the leader's row params are neutralized."""
         user_params = req.sampling_params
@@ -151,8 +221,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search is not supported with speculative decoding."
         if get_disagg().disaggregation_mode != "null":
             return "Beam search is not supported with PD disaggregation."
-        if get_schedule().page_size > 1:
-            return "Beam search currently requires --page-size 1."
+        allocator = self.token_to_kv_pool_allocator
+        page_size = allocator.page_size
+        paged = page_size > 1
+        if paged and (error := self._validate_paged_request(recv_req)) is not None:
+            return error
         if self.dllm_enabled:
             return "Beam search is not supported with diffusion LLM."
         if get_memory().enable_hisparse:
@@ -167,8 +240,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search is not supported with hierarchical cache."
         if self.model_config.is_encoder_decoder:
             return "Beam search is not supported with encoder-decoder models."
-        if self.tree_cache.supports_swa() or self.tree_cache.supports_mamba():
-            return "Beam search is not supported with SWA/mamba hybrid caches."
+        if self.tree_cache.supports_swa():
+            return "Beam search requires --disable-hybrid-swa-memory for sliding-window models."
+        state = self.token_to_kv_pool_allocator.state
+        if state is not None and (
+            not isinstance(self.req_to_token_pool, HybridReqToTokenPool)
+            or state.own_state is not None
+        ):
+            return "Recurrent beam search requires a static, slot-backed state pool."
+        conv_only = state is not None and state.pool.mamba_cache.temporal.numel() == 0
+        if conv_only and (
+            self.token_to_kv_pool_allocator.storage is not None
+            or not get_memory().disable_radix_cache
+            or state.short_conv_pool.enabled
+            or state.ngram_pool.enabled
+        ):
+            return "Conv-only beam search requires a static pool without radix caching or sibling state pools."
+        if state is None and self.tree_cache.supports_mamba():
+            return "Beam search requires slot-backed state for recurrent models."
 
         if req.session_id is not None or recv_req.session_params is not None:
             return "Beam search is not supported for session requests."
@@ -227,25 +316,82 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         stop_token_ids = self._collect_stop_token_ids(
             req, user_params, vocab_size=self.model_config.vocab_size
         )
+        fixed_length = self.trie_constraint is not None or (
+            state is not None and not conv_only and not stop_token_ids
+        )
+        read_only_terminal_state = (
+            self.read_only_terminal_state
+            and not paged
+            and state is not None
+            and not conv_only
+            and not stop_token_ids
+            and self.trie_constraint is None
+        )
+        packed_plan = None
+        member_slots = 0
+        required_slots = 0
+        if state is not None:
+            fresh_slots = state.fresh_request_slots(self.req_to_token_pool)
+            if self.use_packed_beam_replay and read_only_terminal_state:
+                packed_plan = plan_packed_beam_replay(
+                    width=beam_width,
+                    max_new_tokens=max_new_tokens,
+                    state=state,
+                    fresh_slots=fresh_slots,
+                )
+            if packed_plan is not None:
+                member_slots = packed_plan.member_slots
+            else:
+                member_slots = (
+                    0
+                    if max_new_tokens <= 1
+                    or (read_only_terminal_state and max_new_tokens == 2)
+                    else (beam_width - 1)
+                )
+            required_slots = member_slots + fresh_slots
+            if required_slots > state.slots.size:
+                return (
+                    f"beam_width ({beam_width}) needs {required_slots} recurrent state "
+                    f"slots but the pool holds only {state.slots.size}. Increase "
+                    "--max-mamba-cache-size or reduce beam_width."
+                )
+        # A short, fixed-length suffix is budgeted in full and can skip orphan compaction.
+        defer_kv_reclaim = (
+            1 < max_new_tokens <= 4
+            and not paged
+            and not stop_token_ids
+            and (state is None or conv_only)
+            and get_memory().disable_radix_cache
+            and self.token_to_kv_pool_allocator.storage is None
+        )
+        if paged or fixed_length or conv_only or defer_kv_reclaim:
+            if paged:
+                required_kv_slots = ceil_align(
+                    prompt_len, page_size
+                ) + BeamGroup.paged_decode_budget(
+                    prompt_len=prompt_len,
+                    allocated_len=prompt_len,
+                    max_new_tokens=max_new_tokens,
+                    width=beam_width,
+                    page_size=page_size,
+                )
+            else:
+                required_kv_slots = prompt_len + beam_width * (max_new_tokens - 1)
+            if required_kv_slots + self.token_to_kv_pool_allocator.page_size >= (
+                self.token_to_kv_pool_allocator.size
+            ):
+                return (
+                    f"beam_width ({beam_width}) with prompt length {prompt_len} and "
+                    f"max_new_tokens {max_new_tokens} needs up to {required_kv_slots} "
+                    f"KV slots, but the pool holds only "
+                    f"{self.token_to_kv_pool_allocator.size}."
+                )
         if self.trie_constraint is not None:
             config = self.trie_constraint.config
             if max_new_tokens != config.num_codebooks:
                 return (
                     "Trie-conditioned beam output requires max_new_tokens == "
                     f"{config.num_codebooks}; got {max_new_tokens}."
-                )
-            # Trie groups always decode max_new_tokens steps, so this bound is exact.
-            required_kv_slots = (
-                prompt_len
-                + beam_width * max(max_new_tokens - 1, 0)
-                + self.token_to_kv_pool_allocator.page_size
-            )
-            if required_kv_slots >= self.token_to_kv_pool_allocator.size:
-                return (
-                    f"beam_width ({beam_width}) with prompt length {prompt_len} and "
-                    f"max_new_tokens {max_new_tokens} needs up to {required_kv_slots} "
-                    f"KV slots, but the pool holds only "
-                    f"{self.token_to_kv_pool_allocator.size}."
                 )
             expandable_capacity = min(self.trie_constraint.level_cardinalities[1:])
             if beam_width > expandable_capacity:
@@ -269,7 +415,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Frontier state lives on device: selection consumes device top-2k
             # tensors in place; only k-sized results ever reach the host.
             device=self.req_to_token_pool.device,
-            device_history=self.trie_constraint is not None,
+            device_history=fixed_length,
+            read_only_terminal_state=read_only_terminal_state,
+            packed_replay_plan=packed_plan,
+            defer_kv_reclaim=defer_kv_reclaim,
+            page_size=page_size,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -287,6 +437,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         neutral.no_stop_trim = user_params.no_stop_trim
         req.sampling_params = neutral
         req.beam_group = group
+        if state is not None:
+            req.kv.beam_mamba_slot_count = member_slots
         # The leader's decode suffix is a beam path, never a tree entry; this
         # also skips the prefill-time unfinished insert.
         req.skip_radix_cache_insert = True
@@ -347,6 +499,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     capture.leader_rows if capture is not None else ()
                 )
             }
+            state_forks: list[_StateFork] = []
             for i, req in enumerate(batch.reqs):
                 group = req.beam_group
                 if (
@@ -362,9 +515,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     "beam leader prefill logits were not captured pre-sample "
                     "(worker capture_pre_sample_logits wiring)"
                 )
-                self.select_leader_prefill(
+                state_fork = self.select_leader_prefill(
                     req, leader_pos[i], logits_output, tick=batch.forward_iter
                 )
+                if state_fork is not None:
+                    state_forks.append(state_fork)
+            self._copy_state_forks(state_forks)
 
     def select_leader_prefill(
         self,
@@ -372,7 +528,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         pos: int,
         logits_output: LogitsProcessorOutput,
         tick: int = 0,
-    ) -> None:
+    ) -> Optional[_StateFork]:
         """Launch half of the leader's prefill tick: first selection, member-row
         spawn, and the relay overwrite (the sampled token is void)."""
         group: BeamGroup = req.beam_group
@@ -395,10 +551,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 device=self.req_to_token_pool.device,
             )
             self._stash_next_tokens(rows, next_tokens[:1])
-            return
-        self._spawn_member_rows(group, req)
+            return None
+        state_fork = self._spawn_member_rows(group, req)
         req.output_ids.append(0)  # length placeholder; DAG owns history
         self._stash_next_tokens(group.all_rows, next_tokens)
+        return state_fork
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
         """Deferred half of the leader's prefill tick: fold the staged selection
@@ -411,7 +568,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if group.commit_pending(up_to_tick):
             self._finish_group(group)
 
-    def _spawn_member_rows(self, group: BeamGroup, leader: Req) -> None:
+    def _spawn_member_rows(self, group: BeamGroup, leader: Req) -> Optional[_StateFork]:
         rows = self._storage().take_rows(group.beam_width - 1)
         assert rows is not None, (
             f"Beam member spawn needs {group.beam_width - 1} req-to-token slots "
@@ -435,6 +592,46 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             [leader.kv.req_pool_idx], dtype=torch.int64, device=device
         )
         group.all_rows = torch.cat([leader_row, member_rows])
+        if group.page_size > 1:
+            self._qsa_pool().fork_beam_indexer_rows(
+                src=leader_row.expand_as(member_rows),
+                dst=member_rows,
+                seq_len=group.prompt_len,
+            )
+        state = self.token_to_kv_pool_allocator.state
+        if state is not None:
+            pool = self.req_to_token_pool
+            assert isinstance(pool, HybridReqToTokenPool)
+            member_slots = leader.kv.beam_mamba_slots
+            leader_slot = leader.kv.mamba_pool_idx
+            assert leader_slot is not None
+            mapping = pool.req_index_to_mamba_index_mapping
+            if (plan := group.packed_replay_plan) is not None:
+                assert member_slots is not None
+                ckpt_members, ssm_arena, conv_arena = member_slots.split(
+                    (plan.checkpoint_slots, plan.ssm_slots, plan.conv_slots)
+                )
+                checkpoints = leader_slot.view(1)
+                if plan.checkpoint_slots:
+                    checkpoints = torch.cat((checkpoints, ckpt_members))
+                group.packed_tok_replay = PackedTokBeamReplay(
+                    checkpoints,
+                    ssm_arena,
+                    plan.ssm_per_slot,
+                    conv_arena,
+                    plan.conv_per_slot,
+                    group.beam_width,
+                    plan.steps,
+                )
+                mapping[member_rows] = leader_slot.to(torch.int32)
+                return None
+            if group.terminal_state_is_read_only():
+                mapping[member_rows] = leader_slot.to(torch.int32)
+                return None
+            assert member_slots is not None
+            mapping[member_rows] = member_slots.to(torch.int32)
+            return leader_slot.expand_as(member_slots), member_slots
+        return None
 
     def select_and_relay_decode(
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
@@ -445,33 +642,75 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if tail is None:
             return
         capture = logits_output.beam
+        batch_topk = self._uniform_decode_topk(tail, capture)
+        state_forks: list[_StateFork] = []
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if group.retired or group.state != BeamGroupState.DECODING:
                 continue
-            pieces = [
-                capture.leader_logits[gi : gi + 1],
-                capture.tail_logits[entry.start : entry.end],
-            ]
-            normalizers = self._capture_normalizers(
-                capture,
-                leader_slice=slice(gi, gi + 1),
-                tail_slice=slice(entry.start, entry.end),
-            )
             selected = None
-            if self._trie_selection_graph_cache is not None:
-                selected = self._trie_selection_graph_cache.select(
-                    self, group, pieces, normalizers, batch.forward_iter
+            if batch_topk is not None:
+                leaders, members = batch_topk
+                top_logprobs, top_tokens = (
+                    torch.cat((leader[gi : gi + 1], member[entry.start : entry.end]))
+                    for leader, member in zip(leaders, members, strict=True)
                 )
+            else:
+                pieces = [
+                    capture.leader_logits[gi : gi + 1],
+                    capture.tail_logits[entry.start : entry.end],
+                ]
+                normalizers = self._capture_normalizers(
+                    capture,
+                    leader_slice=slice(gi, gi + 1),
+                    tail_slice=slice(entry.start, entry.end),
+                )
+                if self._trie_selection_graph_cache is not None:
+                    selected = self._trie_selection_graph_cache.select(
+                        self, group, pieces, normalizers, batch.forward_iter
+                    )
+                if selected is None:
+                    top_logprobs, top_tokens = self.group_topk_logprobs(
+                        group, pieces, normalizers
+                    )
             if selected is None:
-                top_logprobs, top_tokens = self.group_topk_logprobs(
-                    group, pieces, normalizers
-                )
                 selected = self.select_group(
                     group, top_logprobs, top_tokens, batch.forward_iter
                 )
             next_tokens, parent_idx = selected
-            self._apply_survivors(group, next_tokens, parent_idx, batch.forward_iter)
+            state_fork = self._apply_survivors(
+                group, next_tokens, parent_idx, batch.forward_iter
+            )
+            if state_fork is not None:
+                state_forks.append(state_fork)
+        self._copy_state_forks(state_forks)
+
+    def _uniform_decode_topk(
+        self, tail: BeamTail, capture: BeamLogitsCapture
+    ) -> Optional[
+        tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    ]:
+        if (
+            self.trie_constraint is not None
+            or len(tail.entries) < 2
+            or not capture.tail_logits.is_cuda
+        ):
+            return None
+        width = tail.entries[0].group.beam_width
+        if width * (
+            len(tail.entries) + capture.tail_logits.shape[0]
+        ) > _MAX_BATCHED_TOPK_CANDIDATES or any(
+            not entry.group.use_streamed_selection or entry.group.beam_width != width
+            for entry in tail.entries
+        ):
+            return None
+        candidates = max(
+            self._dense_candidate_count(entry.group) for entry in tail.entries
+        )
+        return (
+            _streamed_topk_logprobs(capture.leader_logits, candidates),
+            _streamed_topk_logprobs(capture.tail_logits, candidates),
+        )
 
     def commit_decode(self, reqs: List[Req], forward_iter: int) -> None:
         """Deferred half: fold staged selections into the DAG and apply
@@ -504,7 +743,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # parent_idx is None on a final step: every selection finishes, so
             # no row moves onto another's slots.
             fsel = select_final_topk(
-                group.frontier_cum_logprobs, top_logprobs, top_tokens, k
+                group.frontier_cum_logprobs,
+                top_logprobs,
+                top_tokens,
+                group.num_return
+                if group.use_streamed_selection and self.trie_constraint is None
+                else k,
             )
             group.advance_final_frontier(fsel, tick)
             return fsel.tokens, None
@@ -514,9 +758,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             top_tokens,
             group.stop_token_ids,
             k,
-            num_output_candidates=(
-                k if self.trie_constraint is not None else group.num_candidates
-            ),
+            num_output_candidates=k
+            if group.use_streamed_selection
+            else group.num_candidates,
         )
         group.advance_frontier(sel, tick)
         if self.trie_constraint is not None:
@@ -550,7 +794,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         normalizers=None,
     ):
         if self.trie_constraint is None:
-            return _rows_topk_logprobs(pieces, group.num_candidates)
+            return _rows_topk_logprobs(
+                pieces,
+                self._dense_candidate_count(group),
+                stream_normalizer=group.use_streamed_selection,
+            )
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.
         assert group.num_generated < self.trie_constraint.config.num_codebooks
@@ -562,31 +810,94 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             normalizers,
         )
 
+    @staticmethod
+    def _dense_candidate_count(group: BeamGroup) -> int:
+        if not group.use_streamed_selection:
+            return group.num_candidates
+        # At termination no extra candidate is needed for the next frontier.
+        return group.num_return if group.next_step_is_final() else group.beam_width
+
     def _apply_survivors(
         self,
         group: BeamGroup,
         next_tokens: torch.Tensor,
         parent_idx: Optional[torch.Tensor],
         tick: int,
-    ) -> None:
+    ) -> Optional[_StateFork]:
         rows = group.all_rows
+        state_fork = None
         if parent_idx is not None:
             # Final steps skip this: their KV is never read again. Orphans are
             # staged, not freed here -- the set difference must not block launch.
-            old_map, new_map = remap_kv_mapping(
-                self.req_to_token_pool.req_to_token,
-                rows=rows,
-                parent_idx=parent_idx,
-                prefix_len=group.prompt_len,
-                # All rows are synchronized; the leader's committed length
-                # covers the KV computed through this step.
-                seq_len=group.leader.kv.kv_committed_len,
-            )
-            group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            table = self.req_to_token_pool.req_to_token
+            seq_len = group.leader.kv.kv_committed_len
+            if group.page_size > 1:
+                pool = self._qsa_pool()
+                old_map, new_map = remap_paged_kv(
+                    group=group,
+                    req_to_token=table,
+                    pool=pool,
+                    parents=parent_idx,
+                    seq_len=seq_len,
+                )
+                pool.fork_beam_indexer_rows(
+                    src=rows[parent_idx], dst=rows, seq_len=seq_len
+                )
+            else:
+                old_map, new_map = remap_kv_mapping(
+                    table,
+                    rows=rows,
+                    parent_idx=parent_idx,
+                    prefix_len=group.prompt_len,
+                    seq_len=seq_len,
+                )
+            retained = group.retained_kv_columns
+            if retained is None:
+                group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            else:
+                assert len(retained) + 1 == old_map.shape[1]
+                retained.append(old_map[:, -1])
+            state = self.token_to_kv_pool_allocator.state
+            if state is not None:
+                pool = self.req_to_token_pool
+                assert isinstance(pool, HybridReqToTokenPool)
+                mapping = pool.req_index_to_mamba_index_mapping
+                if group.packed_tok_replay is not None:
+                    state_fork = group.packed_tok_replay.advance(group, parent_idx)
+                else:
+                    if group.terminal_state_is_read_only():
+                        # The upcoming decode reads shared parents without updating them.
+                        slots = mapping[rows[parent_idx]]
+                    else:
+                        slots, src, dst = plan_state_forks(
+                            slots=mapping[rows], parents=parent_idx
+                        )
+                        state_fork = src, dst
+                    # The leader's original slot remains its allocation for teardown;
+                    # only the working row-to-slot bindings follow the new frontier.
+                    mapping[rows] = slots
             # Length placeholder only; the DAG owns history and member rows
             # have no host state.
             group.leader.output_ids.append(0)
-        self._stash_next_tokens(rows, next_tokens)
+        self._stash_next_tokens(rows[: next_tokens.numel()], next_tokens)
+        return state_fork
+
+    def _qsa_pool(self) -> QSATokenToKVPool:
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        assert isinstance(pool, QSATokenToKVPool)
+        return pool
+
+    def _copy_state_forks(self, forks: list[_StateFork]) -> None:
+        if not forks:
+            return
+        state = self.token_to_kv_pool_allocator.state
+        assert state is not None
+        # Distinct groups own disjoint slots, so one copy can precede the next forward.
+        src, dst = zip(*forks, strict=True)
+        state.pool.copy_beam_slots(
+            src=src[0] if len(src) == 1 else torch.cat(src),
+            dst=dst[0] if len(dst) == 1 else torch.cat(dst),
+        )
 
     def _reclaim_orphans(
         self, group: BeamGroup, up_to_tick: Optional[int] = None
@@ -611,7 +922,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         for entry in staged:
             orphans = collect_orphan_slots(entry.old_mapping, entry.new_mapping)
             if orphans.numel():
-                group.slots_freed += orphans.numel()
+                group.slots_freed += orphans.numel() * group.page_size
                 storage.free_tokens(orphans)
 
     def _finish_group(self, group: BeamGroup) -> None:

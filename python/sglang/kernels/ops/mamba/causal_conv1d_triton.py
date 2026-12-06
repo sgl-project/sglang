@@ -14,6 +14,7 @@ import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.beam_replay_layout import GDN_BEAM_REPLAY_WINDOW
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 logger = logging.getLogger(__name__)
@@ -890,6 +891,9 @@ def _causal_conv1d_update_kernel(
     retrieve_next_token_ptr,
     retrieve_next_sibling_ptr,
     retrieve_parent_token_ptr,
+    read_only_state_rows,
+    beam_conv_replay_rows_ptr,
+    beam_conv_records_ptr,
     o_ptr,  # (batch, dim, seqlen)
     # Matrix dimensions
     batch: int,
@@ -921,6 +925,7 @@ def _causal_conv1d_update_kernel(
     stride_o_seq: tl.constexpr,
     stride_o_dim: tl.constexpr,
     stride_o_token: tl.constexpr,
+    stride_conv_rec_slot: tl.constexpr,
     # others
     pad_slot_id: tl.constexpr,
     # Meta-parameters
@@ -934,6 +939,9 @@ def _causal_conv1d_update_kernel(
     USE_PAD_SLOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SAVE_INTERMEDIATE: tl.constexpr,
+    HAS_READ_ONLY_STATE_ROWS: tl.constexpr,
+    HAS_BEAM_CONV_REPLAY: tl.constexpr,
+    CONV_RECORDS_PER_SLOT: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
     USE_GDC: tl.constexpr = False,
     DEDUP_CONV_WINDOW: tl.constexpr = False,
@@ -963,6 +971,28 @@ def _causal_conv1d_update_kernel(
             ).to(tl.int64)
     else:
         conv_state_batch_coord = idx_seq
+    is_conv_replay = tl.full((), False, tl.int1)
+    conv_out_idx = tl.full((), -1, tl.int64)
+    hist0 = tl.full((), -1, tl.int64)
+    hist1 = tl.full((), -1, tl.int64)
+    hist2 = tl.full((), -1, tl.int64)
+    hist_len = tl.full((), 0, tl.int32)
+    if HAS_BEAM_CONV_REPLAY:
+        replay_row = beam_conv_replay_rows_ptr + idx_seq * 5
+        replay_anchor = tl.load(replay_row).to(tl.int64)
+        conv_out_idx = tl.load(replay_row + 1).to(tl.int64)
+        hist0 = tl.load(replay_row + 2).to(tl.int64)
+        hist1 = tl.load(replay_row + 3).to(tl.int64)
+        hist2 = tl.load(replay_row + 4).to(tl.int64)
+        is_conv_replay = replay_anchor >= 0
+        conv_state_batch_coord = tl.where(
+            is_conv_replay, replay_anchor, conv_state_batch_coord
+        )
+        hist_len = (
+            (hist0 >= 0).to(tl.int32)
+            + (hist1 >= 0).to(tl.int32)
+            + (hist2 >= 0).to(tl.int32)
+        )
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
             # not processing as this is not the actual sequence
@@ -996,17 +1026,97 @@ def _causal_conv1d_update_kernel(
 
     prior_tokens = conv_states_base + conv_state_token_offset * stride_conv_state_tok
     if KERNEL_WIDTH >= 2:
-        conv_states_ptrs = prior_tokens  # [BLOCK_N]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        if HAS_BEAM_CONV_REPLAY:
+            q0 = hist_len
+            fr0 = is_conv_replay & (q0 >= (KERNEL_WIDTH - 1))
+            ro0 = q0 - (KERNEL_WIDTH - 1)
+            ri0 = tl.where(ro0 == 0, hist0, tl.where(ro0 == 1, hist1, hist2))
+            a0 = tl.load(
+                prior_tokens + tl.where(is_conv_replay, q0, 0) * stride_conv_state_tok,
+                mask_w & ~fr0,
+                0.0,
+            )
+            r0 = tl.load(
+                beam_conv_records_ptr
+                + (ri0 // CONV_RECORDS_PER_SLOT) * stride_conv_rec_slot
+                + (ri0 % CONV_RECORDS_PER_SLOT) * dim
+                + idx_feats,
+                mask_w & fr0,
+                0.0,
+            )
+            col0 = tl.where(fr0, r0, a0)
+        else:
+            conv_states_ptrs = prior_tokens  # [BLOCK_N]
+            col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
     if KERNEL_WIDTH >= 3:
-        conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
-        col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        if HAS_BEAM_CONV_REPLAY:
+            q1 = 1 + hist_len
+            fr1 = is_conv_replay & (q1 >= (KERNEL_WIDTH - 1))
+            ro1 = q1 - (KERNEL_WIDTH - 1)
+            ri1 = tl.where(ro1 == 0, hist0, tl.where(ro1 == 1, hist1, hist2))
+            a1 = tl.load(
+                prior_tokens + tl.where(is_conv_replay, q1, 1) * stride_conv_state_tok,
+                mask_w & ~fr1,
+                0.0,
+            )
+            r1 = tl.load(
+                beam_conv_records_ptr
+                + (ri1 // CONV_RECORDS_PER_SLOT) * stride_conv_rec_slot
+                + (ri1 % CONV_RECORDS_PER_SLOT) * dim
+                + idx_feats,
+                mask_w & fr1,
+                0.0,
+            )
+            col1 = tl.where(fr1, r1, a1)
+        else:
+            conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
+            col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
     if KERNEL_WIDTH >= 4:
-        conv_states_ptrs = prior_tokens + 2 * stride_conv_state_tok  # [BLOCK_N]
-        col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        if HAS_BEAM_CONV_REPLAY:
+            q2 = 2 + hist_len
+            fr2 = is_conv_replay & (q2 >= (KERNEL_WIDTH - 1))
+            ro2 = q2 - (KERNEL_WIDTH - 1)
+            ri2 = tl.where(ro2 == 0, hist0, tl.where(ro2 == 1, hist1, hist2))
+            a2 = tl.load(
+                prior_tokens + tl.where(is_conv_replay, q2, 2) * stride_conv_state_tok,
+                mask_w & ~fr2,
+                0.0,
+            )
+            r2 = tl.load(
+                beam_conv_records_ptr
+                + (ri2 // CONV_RECORDS_PER_SLOT) * stride_conv_rec_slot
+                + (ri2 % CONV_RECORDS_PER_SLOT) * dim
+                + idx_feats,
+                mask_w & fr2,
+                0.0,
+            )
+            col2 = tl.where(fr2, r2, a2)
+        else:
+            conv_states_ptrs = prior_tokens + 2 * stride_conv_state_tok  # [BLOCK_N]
+            col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
     if KERNEL_WIDTH == 5:
-        conv_states_ptrs = prior_tokens + 3 * stride_conv_state_tok  # [BLOCK_N]
-        col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        if HAS_BEAM_CONV_REPLAY:
+            q3 = 3 + hist_len
+            fr3 = is_conv_replay & (q3 >= (KERNEL_WIDTH - 1))
+            ro3 = q3 - (KERNEL_WIDTH - 1)
+            ri3 = tl.where(ro3 == 0, hist0, tl.where(ro3 == 1, hist1, hist2))
+            a3 = tl.load(
+                prior_tokens + tl.where(is_conv_replay, q3, 3) * stride_conv_state_tok,
+                mask_w & ~fr3,
+                0.0,
+            )
+            r3 = tl.load(
+                beam_conv_records_ptr
+                + (ri3 // CONV_RECORDS_PER_SLOT) * stride_conv_rec_slot
+                + (ri3 % CONV_RECORDS_PER_SLOT) * dim
+                + idx_feats,
+                mask_w & fr3,
+                0.0,
+            )
+            col3 = tl.where(fr3, r3, a3)
+        else:
+            conv_states_ptrs = prior_tokens + 3 * stride_conv_state_tok  # [BLOCK_N]
+            col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
 
     # STEP 2: assume state_len > seqlen
     idx_tokens = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
@@ -1056,6 +1166,48 @@ def _causal_conv1d_update_kernel(
         conv_state_base + (idx_tokens * stride_conv_state_tok)[:, None]
     )  # [BLOCK_M, BLOCK_N]
     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
+    if HAS_BEAM_CONV_REPLAY:
+        x_single = tl.load(x_base, mask=mask_w & is_conv_replay, other=0.0)
+        rec_write_mask = mask_w & is_conv_replay & (conv_out_idx >= 0)
+        out_slot = conv_out_idx // CONV_RECORDS_PER_SLOT
+        out_sub = conv_out_idx % CONV_RECORDS_PER_SLOT
+        tl.store(
+            beam_conv_records_ptr
+            + out_slot * stride_conv_rec_slot
+            + out_sub * dim
+            + idx_feats,
+            x_single,
+            mask=rec_write_mask,
+        )
+        fold_row = is_conv_replay & (conv_out_idx < 0)
+        if KERNEL_WIDTH == 2:
+            fold_state = tl.broadcast_to(x_single[None, :], (NP2_STATELEN, BLOCK_N))
+        elif KERNEL_WIDTH == 3:
+            fold_state = tl.where(
+                (idx_tokens == 0)[:, None], col1[None, :], x_single[None, :]
+            )
+        elif KERNEL_WIDTH == 4:
+            fold_state = tl.where(
+                (idx_tokens == 0)[:, None],
+                col1[None, :],
+                tl.where((idx_tokens == 1)[:, None], col2[None, :], x_single[None, :]),
+            )
+        elif KERNEL_WIDTH == 5:
+            fold_state = tl.where(
+                (idx_tokens == 0)[:, None],
+                col1[None, :],
+                tl.where(
+                    (idx_tokens == 1)[:, None],
+                    col2[None, :],
+                    tl.where(
+                        (idx_tokens == 2)[:, None], col3[None, :], x_single[None, :]
+                    ),
+                ),
+            )
+        new_conv_state = tl.where(fold_row, fold_state, new_conv_state)
+        mask &= ~(is_conv_replay & (conv_out_idx >= 0))
+    if HAS_READ_ONLY_STATE_ROWS:
+        mask &= ~tl.load(read_only_state_rows + idx_seq)
     tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: init accumulator
@@ -1336,6 +1488,11 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    *,
+    read_only_state_rows: Optional[torch.Tensor] = None,
+    beam_conv_replay_rows: Optional[torch.Tensor] = None,
+    beam_conv_records: Optional[torch.Tensor] = None,
+    conv_records_per_slot: int = 0,
 ):
     """
     x: (batch, dim) or (batch, dim, seqlen)
@@ -1374,6 +1531,35 @@ def causal_conv1d_update(
         # make it (batch, dim, seqlen) with seqlen == 1
         x = x.unsqueeze(-1)
     batch, dim, seqlen = x.shape
+    if read_only_state_rows is not None:
+        assert seqlen == 1 and intermediate_conv_window is None
+        assert read_only_state_rows.shape == (batch,)
+        assert read_only_state_rows.dtype == torch.bool
+        assert (
+            read_only_state_rows.is_contiguous()
+            and read_only_state_rows.device == x.device
+        )
+    has_beam_conv_replay = beam_conv_replay_rows is not None
+    stride_conv_rec_slot = 0
+    if has_beam_conv_replay:
+        assert (
+            seqlen == 1
+            and intermediate_conv_window is None
+            and num_accept_tokens is None
+        )
+        assert beam_conv_records is not None and conv_records_per_slot >= 1
+        assert beam_conv_replay_rows.shape == (batch, GDN_BEAM_REPLAY_WINDOW + 2)
+        assert beam_conv_replay_rows.dtype == torch.int32
+        assert (
+            beam_conv_replay_rows.is_contiguous()
+            and beam_conv_replay_rows.device == x.device
+        )
+        assert (
+            beam_conv_records.ndim == 2 and beam_conv_records.dtype == conv_state.dtype
+        )
+        assert beam_conv_records.stride(1) == 1 and beam_conv_records.device == x.device
+        assert beam_conv_records.shape[1] >= conv_records_per_slot * dim
+        stride_conv_rec_slot = beam_conv_records.stride(0)
     _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1
     num_cache_lines, _, state_len = conv_state.size()
@@ -1493,6 +1679,9 @@ def causal_conv1d_update(
         retrieve_next_token,
         retrieve_next_sibling,
         retrieve_parent_token,
+        read_only_state_rows,
+        beam_conv_replay_rows,
+        beam_conv_records,
         out,
         # Matrix dimensions
         batch,
@@ -1524,6 +1713,7 @@ def causal_conv1d_update(
         stride_o_seq,
         stride_o_dim,
         stride_o_token,
+        stride_conv_rec_slot,
         # others
         pad_slot_id,
         # META
@@ -1537,6 +1727,9 @@ def causal_conv1d_update(
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=256,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
+        HAS_READ_ONLY_STATE_ROWS=read_only_state_rows is not None,
+        HAS_BEAM_CONV_REPLAY=has_beam_conv_replay,
+        CONV_RECORDS_PER_SLOT=max(1, conv_records_per_slot),
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
         DEDUP_CONV_WINDOW=dedup_conv_window,
         NP2_WINDOW_COLS=(

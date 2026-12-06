@@ -17,12 +17,11 @@ Members are not requests: each is one physical req_to_token row spawned
 decode-ready after the leader's prefill -- no member prefill; its first
 decode step computes the selected token's KV like normal decode.
 
-- alias: members share the leader's prompt KV mapping read-only; each member
-  owns only its decode suffix, which standard alloc_for_decode extends.
-- reparent: a survivor's history IS its parent's, so reparenting only remaps
-  req_to_token onto the parent's slots -- no KV data copy. Slots nobody
-  inherits are reclaimed separately (collect_orphan_slots), off the launch
-  path because that set difference has a data-dependent shape.
+- alias: members share immutable prompt KV. With paged QSA, each row needs
+  its own writable copy of an unaligned prompt tail.
+- reparent: remap req_to_token onto the parent's immutable history, and copy
+  the last partial QSA page when siblings would otherwise write the same page.
+  Reclaim orphaned slots or pages off the launch path.
 - free: sharing means several rows can name one slot, so the decode region is
   owned by the GROUP and released once, deduped; the aliased prompt stays the
   leader's.
@@ -30,9 +29,13 @@ decode step computes the selected token's KV like normal decode.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.srt.beam_search.beam_group import BeamGroup
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
 
 class StagedOrphans(NamedTuple):
@@ -90,10 +93,28 @@ def free_member_rows(group, storage) -> None:
     start = group.prompt_len
     end = leader.kv.kv_allocated_len
     if end > start:
-        # The rewind below is required: without it the leader's own per-Req
-        # release frees this decode region a second time.
-        slots = storage.requests.req_to_token[group.all_rows, start:end]
-        storage.free_tokens(slots.flatten().unique())
+        page_size = group.page_size
+        page_start = start // page_size * page_size
+        table = storage.requests.req_to_token
+        retained = group.retained_kv_columns
+        if retained is None:
+            slots = table[group.all_rows, page_start:end:page_size]
+            storage.free_tokens(slots.flatten().unique())
+            if group.prompt_tail_slots is not None:
+                table[leader.kv.req_pool_idx, page_start:start] = (
+                    group.prompt_tail_slots
+                )
+                group.prompt_tail_slots = None
+        else:
+            unremapped = start + len(retained)
+            assert unremapped <= end
+            parts = retained
+            if unremapped < end:
+                slots = table[group.all_rows, unremapped:end]
+                parts = [*retained, slots.flatten()]
+            storage.free_tokens(torch.cat(parts) if len(parts) > 1 else parts[0])
+            retained.clear()
+        # The leader's own release must not free the suffix a second time.
         leader.kv.set_row_len(start)
     storage.release_rows(group.member_rows_cpu.tolist())
     group.member_rows = None
@@ -112,11 +133,84 @@ def remap_kv_mapping(
     surviving row references any more."""
     # Rows are length-synchronized, so a survivor's history is exactly its
     # parent's window, including the token just computed at seq_len-1.
-    window = req_to_token[rows, prefix_len:seq_len]
-    old_mapping = window.clone()
+    old_mapping = req_to_token[rows, prefix_len:seq_len]
     new_mapping = old_mapping[parent_idx]
     req_to_token[rows, prefix_len:seq_len] = new_mapping
     return old_mapping, new_mapping
+
+
+def clone_paged_prompt_tail(
+    *,
+    group: BeamGroup,
+    req_to_token: torch.Tensor,
+    pool: QSATokenToKVPool,
+    new_slots: torch.Tensor,
+) -> None:
+    page_size = group.page_size
+    tail_len = group.prompt_len % page_size
+    start = group.prompt_len - tail_len
+    rows = group.all_rows
+    assert tail_len and rows is not None and group.prompt_tail_slots is None
+    original = req_to_token[
+        group.leader.kv.req_pool_idx, start : group.prompt_len
+    ].clone()
+    target = new_slots.view(group.beam_width, page_size)[:, :tail_len]
+    pool.copy_beam_page_prefix(src=original.expand_as(target), dst=target)
+    group.prompt_tail_slots = original
+    req_to_token[rows, start : group.prompt_len] = target.to(req_to_token.dtype)
+
+
+def remap_paged_kv(
+    *,
+    group: BeamGroup,
+    req_to_token: torch.Tensor,
+    pool: QSATokenToKVPool,
+    parents: torch.Tensor,
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    page_size = group.page_size
+    rows = group.all_rows
+    start = group.prompt_len // page_size * page_size
+    tail_start = seq_len // page_size * page_size
+    complete = req_to_token[rows, start:tail_start]
+    inherited = complete[parents]
+    req_to_token[rows, start:tail_start] = inherited
+    if tail_start < seq_len:
+        # Complete pages can alias; the next token appends into the partial page.
+        old_tail = req_to_token[rows, tail_start]
+        new_tail, _, _ = plan_state_forks(slots=old_tail, parents=parents)
+        offsets = torch.arange(seq_len - tail_start, device=rows.device)
+        target = new_tail[:, None] + offsets
+        pool.copy_beam_page_prefix(src=old_tail[parents, None] + offsets, dst=target)
+        req_to_token[rows, tail_start:seq_len] = target.to(req_to_token.dtype)
+    return complete[:, ::page_size], inherited[:, ::page_size]
+
+
+def plan_state_forks(
+    *,
+    slots: torch.Tensor,
+    parents: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Give one child each parent's slot and use dead slots for its siblings."""
+    width = slots.numel()
+    rows = torch.arange(width, dtype=parents.dtype, device=parents.device)
+    first_child = torch.full_like(rows, width).scatter_reduce_(
+        0, parents, rows, reduce="amin"
+    )
+    inherits = first_child[parents] == rows
+    dead = first_child == width
+    # Pack dead rows by prefix sum without synchronizing for a dynamic shape.
+    dead_rank = dead.cumsum(0) - 1
+    dead_rows = rows.new_zeros(width + 1)
+    dead_rows.scatter_(0, torch.where(dead, dead_rank, width), rows)
+    clone_rank = (~inherits).cumsum(0) - 1
+    src = slots[parents]
+    dst = slots[dead_rows[clone_rank.clamp_min(0)]]
+    return (
+        torch.where(inherits, src, dst),
+        torch.where(inherits, 0, src),
+        torch.where(inherits, 0, dst),
+    )
 
 
 def collect_orphan_slots(old_mapping: torch.Tensor, new_mapping: torch.Tensor):

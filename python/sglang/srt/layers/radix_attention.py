@@ -82,6 +82,7 @@ class RadixAttention(nn.Module):
         pack_gqa: Optional[bool] = None,
         window_anchor_at_start: bool = False,
         strided_lse: bool = False,
+        beam_shared_relative_bias: bool = False,
     ):
         super().__init__()
         self.tp_q_head_num = num_heads
@@ -96,6 +97,7 @@ class RadixAttention(nn.Module):
         self.pack_gqa = pack_gqa
         self.window_anchor_at_start = window_anchor_at_start
         self.strided_lse = strided_lse
+        self.beam_shared_relative_bias = beam_shared_relative_bias
         self.layer_id = layer_id
         self._graph_layer_id = graph_layer_id
         self.logit_cap = logit_cap

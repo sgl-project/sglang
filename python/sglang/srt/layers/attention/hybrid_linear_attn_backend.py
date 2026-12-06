@@ -1255,6 +1255,14 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             use_triton_causal_conv or get_memory().enable_page_major_kv_layout
         )
         layer_cache = self.state_layer_cache(layer_id)
+        beam = forward_batch.beam
+        read_only_rows = None if beam is None else beam.read_only_state_rows
+        beam_replay = None if beam is None else beam.replay
+        state_write_options = {}
+        if read_only_rows is not None:
+            state_write_options["read_only_state_rows"] = read_only_rows
+        if beam_replay is not None:
+            state_write_options["beam_replay"] = beam_replay
         mixer_out, intermediate_states, track_states = mixer.forward(
             hidden_states=hidden_states,
             output=output,
@@ -1262,6 +1270,7 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             metadata=self.forward_metadata,
             mup_vector=mup_vector,
             use_triton_causal_conv=use_triton_causal_conv,
+            **state_write_options,
         )
 
         if forward_batch.mamba_track_mask is not None:
@@ -1569,6 +1578,11 @@ class HybridLinearAttnBackend(AttentionBackend):
             layer_id = layer.layer_id
         assert layer_id is not None, "either layer or layer_id must be provided"
         return layer_id in self.full_attn_layers
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        if not self._is_full_attn(layer):
+            return None
+        return self.full_attn_backend.get_fused_kv_write_buffers(layer, forward_batch)
 
     def init_forward_metadata_out_graph(
         self,

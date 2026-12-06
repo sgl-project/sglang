@@ -1885,7 +1885,7 @@ class ModelRunner:
             BeamDecodeCudaGraphRunner,
         )
 
-        if BeamDecodeCudaGraphRunner.enabled(self.spec_algorithm):
+        if BeamDecodeCudaGraphRunner.enabled(self):
             return BeamDecodeCudaGraphRunner
 
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (

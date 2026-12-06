@@ -133,10 +133,43 @@ def beam_launch_complete(req: Req) -> bool:
     return group is not None and group.launch_complete()
 
 
-def num_beam_member_rows(reqs) -> int:
-    """Extra decode-slot demand: one slot per member row per step (beam
-    requires page_size == 1)."""
-    return sum(r.beam_group.num_member_rows for r in reqs if r.beam_group is not None)
+def extra_beam_decode_tokens(reqs, *, page_size: int) -> int:
+    tokens = 0
+    for req in reqs:
+        group = req.beam_group
+        if group is None or group.member_rows is None:
+            continue
+        end = req.kv.kv_allocated_len
+        if end % page_size == 0:
+            tokens += group.num_member_rows * page_size
+        elif end == group.prompt_len:
+            tokens += group.beam_width * page_size
+    return tokens
+
+
+def prepare_paged_beam_decode(batch: ScheduleBatch) -> None:
+    from sglang.srt.beam_search.fork import clone_paged_prompt_tail
+    from sglang.srt.mem_cache.allocation import alloc_token_slots
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+    tail = batch.beam_tail
+    assert tail is not None
+    allocator = batch.token_to_kv_pool_allocator
+    pool = allocator.get_kvcache()
+    assert isinstance(pool, QSATokenToKVPool)
+    for entry in tail.entries:
+        group = entry.group
+        if group.prompt_tail_slots is None and group.prompt_len % group.page_size:
+            assert group.leader.kv.kv_allocated_len == group.prompt_len
+            slots = alloc_token_slots(
+                batch.tree_cache, group.beam_width * group.page_size
+            )
+            clone_paged_prompt_tail(
+                group=group,
+                req_to_token=batch.req_to_token_pool.req_to_token,
+                pool=pool,
+                new_slots=slots,
+            )
 
 
 def is_beam_only_batch(batch: ScheduleBatch) -> bool:

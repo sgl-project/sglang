@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
-from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor, is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,7 +57,8 @@ from sglang.srt.beam_search.batch_tail import (
     append_beam_tail,
     beam_launch_complete,
     beam_retraction_order,
-    num_beam_member_rows,
+    extra_beam_decode_tokens,
+    prepare_paged_beam_decode,
     strip_beam_tail,
 )
 from sglang.srt.beam_search.fork import free_member_rows
@@ -210,8 +211,16 @@ def set_mamba_track_indices_from_reqs(
         device=mapping.device,
     )
     batch.mamba_track_indices = _gather_mamba_track_indices(
-        mapping, batch.req_pool_indices, positions
+        mapping, batch.req_pool_indices[: len(batch.reqs)], positions
     )
+    extra_rows = len(batch.req_pool_indices) - len(batch.reqs)
+    if extra_rows:
+        batch.mamba_track_indices = torch.cat(
+            [
+                batch.mamba_track_indices,
+                batch.mamba_track_indices.new_zeros(extra_rows),
+            ]
+        )
 
 
 def unresumable_abort_message() -> str:
@@ -1403,7 +1412,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return sum(
             ceil_align(target, page_size) - ceil_align(allocated, page_size)
             for allocated, target in zip(allocated_lens, target_lens)
-        ) + num_beam_member_rows(requests)
+        ) + extra_beam_decode_tokens(requests, page_size=page_size)
 
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
@@ -1721,6 +1730,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # tensors before allocation so alloc_for_decode covers them too.
         strip_beam_tail(self)
         append_beam_tail(self)
+        if self.beam_tail is not None and self.token_to_kv_pool_allocator.page_size > 1:
+            prepare_paged_beam_decode(self)
 
         # input_ids is set at end of previous run_batch (placeholder for
         # overlap; next_token_ids cast for non-overlap).
@@ -1754,8 +1765,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if get_exec().mamba.enable_mamba_decode_tracking:
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
-            track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
+            track_remainders_cpu = (
+                self.seq_lens_cpu[: len(self.reqs)] % mamba_track_interval
+            )
             track_mask_cpu = track_remainders_cpu == 0
+            track_next_cpu = track_remainders_cpu == mamba_track_interval - 1
+            if self.beam_tail is not None:
+                # Beam suffixes are never inserted into the prefix cache.
+                trackable = torch.tensor(
+                    [req.beam_group is None for req in self.reqs], dtype=torch.bool
+                )
+                track_mask_cpu = track_mask_cpu & trackable
+                track_next_cpu = track_next_cpu & trackable
 
             if len(self.reqs) == 0:
                 self.mamba_track_indices = torch.empty(
@@ -1771,7 +1792,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             self.mamba_track_mask_next_cpu = (
-                (track_remainders_cpu == mamba_track_interval - 1).tolist()
+                track_next_cpu.tolist()
                 if get_schedule().launches_before_result
                 else None
             )
@@ -1781,10 +1802,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_decode_batch_idx_cpu = [
                 req.decode_batch_idx for req in self.reqs
             ]
-            # async H2D
-            self.mamba_track_mask = track_mask_cpu.pin_memory().to(
-                device=self.device, non_blocking=True
-            )
+            if self.beam_tail is not None:
+                track_mask_cpu = torch.cat(
+                    [
+                        track_mask_cpu,
+                        track_mask_cpu.new_zeros(
+                            len(self.seq_lens_cpu) - len(self.reqs)
+                        ),
+                    ]
+                )
+            self.mamba_track_mask = async_h2d_tensor(track_mask_cpu, self.device)
         elif self.mamba_track_mask is not None or self.mamba_track_mask_cpu is not None:
             # An intact prefill batch can still point at its prompt checkpoint.
             self.mamba_track_mask = None

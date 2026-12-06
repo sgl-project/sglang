@@ -3081,7 +3081,15 @@ class KVCacheConfigurator:
             device=self.device,
             mamba_pool=state_pool,
             enable_memory_saver=get_exec().features.enable_memory_saver,
-            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            enable_kv_cache_copy=(
+                get_spec().speculative_algorithm is not None
+                or (
+                    qsa_profile is not None
+                    and get_platform().is_cuda
+                    and get_memory().disable_radix_cache
+                    and not get_schedule().launches_before_result
+                )
+            ),
             start_layer=self.layer_info.start_layer,
             full_kv_pool_class=full_pool_class,
             quant_method=quant_method,
@@ -3594,7 +3602,13 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None:
             ratio = self._calculate_mamba_ratio()
             mamba_cap = get_schedule().max_mamba_cache_size // ratio
-            if mamba_cap < max_num_reqs:
+            allow_packed_beam_oversub = (
+                envs.SGLANG_ENABLE_BEAM_STATE_REPLAY.get()
+                and get_schedule().max_mamba_cache_size is not None
+                and get_schedule().max_mamba_cache_size > 0
+                and get_memory().disable_radix_cache
+            )
+            if mamba_cap < max_num_reqs and not allow_packed_beam_oversub:
                 capped_by_mamba = True
                 logger.warning(
                     "max_running_requests is capped to %d by the mamba state "
@@ -3606,7 +3620,14 @@ class KVCacheConfigurator:
                     get_schedule().max_mamba_cache_size,
                     ratio,
                 )
-            max_num_reqs = min(max_num_reqs, mamba_cap)
+                max_num_reqs = min(max_num_reqs, mamba_cap)
+            elif mamba_cap < max_num_reqs and allow_packed_beam_oversub:
+                logger.info(
+                    "Allowing max_running_requests=%d > max_mamba_cache_size=%d "
+                    "for slot-compressed beam recurrent replay.",
+                    max_num_reqs,
+                    get_schedule().max_mamba_cache_size,
+                )
 
             if max_num_reqs <= 0:
                 raise RuntimeError(

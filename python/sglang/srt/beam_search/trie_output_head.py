@@ -57,7 +57,12 @@ def configure_model_trie_output_heads(
     config = get_beam_trie_config(model_config)
     if config is None:
         return False
-    from sglang.srt.layers.logits_processor import LogitsProcessor
+    from sglang.srt.configs.inkling2 import Inkling2ModelConfig
+    from sglang.srt.layers.logits_processor import (
+        LogitsProcessor,
+        should_apply_lm_head_quant_method,
+    )
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
     from sglang.srt.runtime_context import get_exec, get_parallel
 
     reason = None
@@ -65,20 +70,30 @@ def configure_model_trie_output_heads(
         reason = "device is not CUDA"
     elif get_parallel().tp_size != 1:
         reason = "TP size is not 1"
-    elif model_config.quantization is not None:
-        reason = "the LM head is quantized"
     elif lora_enabled:
         reason = "LoRA is enabled"
     elif get_exec().deterministic.rl_on_policy_target is not None:
         reason = "an RL on-policy target is set"
     elif get_exec().overlap.enable_two_batch_overlap:
         reason = "two-batch overlap is enabled"
+    elif model_config.quantization is not None:
+        # Inkling quantizes the experts, not its vocabulary projection.
+        if not isinstance(model_config.hf_text_config, Inkling2ModelConfig):
+            reason = "the LM head is quantized"
+        else:
+            lm_head = model.lm_head
+            if not isinstance(lm_head, VocabParallelEmbedding) or (
+                should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+            ):
+                reason = "the LM head is quantized"
     enabled = reason is None
     configured = 0
     for module in model.modules():
         if isinstance(module, LogitsProcessor):
             module.beam_trie_output_head = (
-                BeamTrieOutputHead(config, module.vocab_size) if enabled else None
+                BeamTrieOutputHead(config, module.beam_trie_vocab_size)
+                if enabled
+                else None
             )
             configured += 1
     if enabled and configured == 0:
@@ -150,7 +165,9 @@ def compute_beam_trie_logits(
         depths,
         project,
         transform,
-        use_grouped_projection=not processor.use_fp32_lm_head,
+        use_grouped_projection=not (
+            processor.use_fp32_lm_head or processor.use_fp32_lm_head_output
+        ),
     )
     # Match the dense path: logit_scale runs in the LM-head dtype, then
     # scoring and softcapping consume FP32 logits.
@@ -163,24 +180,30 @@ def _project_lm_head(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
 ) -> torch.Tensor:
+    if (
+        (processor.use_fp32_lm_head or processor.use_fp32_lm_head_output)
+        and hidden_states.is_cuda
+        and hidden_states.dtype == weight.dtype
+        and weight.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
     if processor.use_fp32_lm_head:
-        use_mm_out_dtype = (
-            hidden_states.is_cuda
-            and hidden_states.dtype == weight.dtype
-            and hidden_states.dtype in (torch.float16, torch.bfloat16)
-        )
-        if use_mm_out_dtype:
-            return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
         return torch.matmul(hidden_states.to(torch.float32), weight.to(torch.float32).T)
     return torch.matmul(hidden_states.to(weight.dtype), weight.T)
 
 
 def _transform_logits(processor: LogitsProcessor, logits: torch.Tensor) -> torch.Tensor:
+    if processor.beam_trie_prescale_softcap:
+        logits = _softcap(logits, processor.beam_trie_prescale_softcap)
     if processor.logit_scale is not None and processor.logit_scale != 1.0:
         logits.mul_(processor.logit_scale)
     softcap = processor.final_logit_softcapping
     if softcap is None:
         return logits
+    return _softcap(logits, softcap)
+
+
+def _softcap(logits: torch.Tensor, softcap: float) -> torch.Tensor:
     logits = logits.float()
     if not (is_npu() or is_cpu()):
         softcap_inplace_logits(logits, softcap)

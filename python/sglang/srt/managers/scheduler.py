@@ -3278,6 +3278,15 @@ class Scheduler(
         self.deferred_responses.defer(req, completion)
 
     def init_beam_coordinator(self) -> None:
+        from sglang.srt.beam_search.recurrent import resolve_beam_state_optimizations
+
+        read_only_terminal_state, use_packed_beam_replay = (
+            resolve_beam_state_optimizations(
+                model_runner=self.tp_worker.model_runner,
+                state=self.token_to_kv_pool_allocator.state,
+                static_storage=self.token_to_kv_pool_allocator.storage is None,
+            )
+        )
         self.beam_coordinator = BeamCoordinator(
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
@@ -3287,6 +3296,8 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             future_map=self.future_map,
+            read_only_terminal_state=read_only_terminal_state,
+            use_packed_beam_replay=use_packed_beam_replay,
         )
 
     def init_request_retirer(self) -> None:
@@ -4988,8 +4999,8 @@ class Scheduler(
         )
         res = min(pp_budget, row_budget)
         if beam_width is not None:
-            # A beam candidate owns beam_width rows once decoding.
-            res = min(res, row_budget // beam_width)
+            # Earlier beams already had their member rows subtracted above.
+            res = min(res, max(row_budget - (beam_width - 1), 0))
 
         return res
 
@@ -6206,7 +6217,7 @@ class Scheduler(
                 batch_result = self.model_worker.forward_batch_generation(
                     batch, **kwargs
                 )
-                if batch_result.has_sampled_token_ids:
+                if batch_result.has_sampled_token_ids or is_beam_only_batch(batch):
                     # Non-spec: relay via future_map, gathered next iter.
                     self._relay_forward_payload(
                         batch, batch.req_pool_indices, batch_result

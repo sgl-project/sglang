@@ -33,8 +33,13 @@ import torch
 from sglang.srt.beam_search.fork import StagedOrphans
 from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.recurrent import (
+        PackedBeamReplayPlan,
+        PackedTokBeamReplay,
+    )
     from sglang.srt.managers.req import Req
 
 
@@ -75,11 +80,17 @@ class BeamGroup:
         num_return: Optional[int] = None,
         device: torch.device | str = "cpu",
         device_history: bool = False,
+        read_only_terminal_state: bool = False,
+        packed_replay_plan: Optional[PackedBeamReplayPlan] = None,
+        defer_kv_reclaim: bool = False,
+        page_size: int = 1,
     ):
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
         self.length_penalty = length_penalty
         self.max_new_tokens = max_new_tokens
+        self.page_size = page_size
+        self.prompt_tail_slots: Optional[torch.Tensor] = None
         self.num_return = num_return if num_return is not None else beam_width
         self.stop_token_ids = torch.tensor(
             sorted(stop_token_ids), dtype=torch.int64, device=device
@@ -94,7 +105,11 @@ class BeamGroup:
         self.num_committed = 0
         self.completed: List[CompletedBeam] = []
         self.state = BeamGroupState.DECODING
-        self.device_history = device_history
+        self.device_history = device_history or defer_kv_reclaim
+        self.use_streamed_selection = device_history
+        self.read_only_terminal_state = read_only_terminal_state
+        self.packed_replay_plan = packed_replay_plan
+        self.packed_tok_replay: PackedTokBeamReplay | None = None
         self._device_tokens: List[torch.Tensor] = []
         self._device_parents: List[torch.Tensor] = []
         self._device_final_tokens: Optional[torch.Tensor] = None
@@ -118,6 +133,10 @@ class BeamGroup:
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
         self.pending_orphans: List[StagedOrphans] = []
+        # A retained column owns the original allocations, not the reparented rows.
+        self.retained_kv_columns: Optional[List[torch.Tensor]] = (
+            [] if defer_kv_reclaim else None
+        )
         # Running total the GC has returned, so held KV is a host-side
         # arithmetic (allocated - freed) rather than a tensor read.
         self.slots_freed = 0
@@ -143,24 +162,65 @@ class BeamGroup:
             return 0
         end = self.leader.kv.kv_allocated_len
         start = self.prompt_len
+        page_size = self.page_size
+        if page_size > 1 and end > start:
+            page_start = start // page_size * page_size
+            page_end = ceil_align(end, page_size)
+            prompt_tail = page_size if start % page_size else 0
+            return (
+                (self.beam_width - 1) * (page_end - page_start)
+                + prompt_tail
+                - self.slots_freed
+            )
         # Host-side arithmetic, not distinct slots off req_to_token: that would
         # read the launch half's staged tensors, unsafe on the checker's stream.
         held = self.beam_width * (end - start) - self.slots_freed
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated decode slots needed to finish, for fixed-length (trie)
-        groups that never stop early; None defers to the generic estimate,
-        also once the group has retired."""
-        if not self.device_history or self.retired:
+        """Unallocated suffix slots when admission reserves the full decode."""
+        if self.retired:
+            return None
+        if self.page_size > 1:
+            end = self.leader.kv.kv_allocated_len
+            return self.paged_decode_budget(
+                prompt_len=self.prompt_len,
+                allocated_len=end,
+                max_new_tokens=self.max_new_tokens,
+                width=self.beam_width,
+                page_size=self.page_size,
+            )
+        if not self.device_history:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
         return self.beam_width * remaining_steps
 
+    @staticmethod
+    def paged_decode_budget(
+        *,
+        prompt_len: int,
+        allocated_len: int,
+        max_new_tokens: int,
+        width: int,
+        page_size: int,
+    ) -> int:
+        final_len = prompt_len + max_new_tokens - 1
+        if max_new_tokens <= 1 or allocated_len >= final_len:
+            return 0
+        first_page_start = (
+            prompt_len // page_size * page_size
+            if allocated_len <= prompt_len
+            else ceil_align(allocated_len, page_size)
+        )
+        return width * (ceil_align(final_len, page_size) - first_page_start)
+
     def next_step_is_final(self) -> bool:
         """The upcoming selection hits max_new_tokens (decided host-side)."""
         return self.num_generated + 1 >= self.max_new_tokens
+
+    def terminal_state_is_read_only(self) -> bool:
+        return self.read_only_terminal_state and self.next_step_is_final()
 
     def launch_complete(self) -> bool:
         """Whether the launch half has already staged the terminal selection."""
@@ -256,8 +316,9 @@ class BeamGroup:
     def _commit_final(self, sel: FinalSelect) -> bool:
         new_len = self.num_committed + 1
         if self.device_history:
-            parent_idx = sel.parent_idx
-            reversed_tokens = [sel.tokens]
+            # Fixed-length final candidates are already in descending score order.
+            parent_idx = sel.parent_idx[: self.num_return]
+            reversed_tokens = [sel.tokens[: self.num_return]]
             for tokens, parents in zip(
                 reversed(self._device_tokens),
                 reversed(self._device_parents),
@@ -268,7 +329,7 @@ class BeamGroup:
                 list(reversed(reversed_tokens)),
                 dim=1,
             )
-            self._device_final_cum_logprobs = sel.cum_logprobs
+            self._device_final_cum_logprobs = sel.cum_logprobs[: self.num_return]
             self._device_tokens.clear()
             self._device_parents.clear()
             self.num_committed = new_len
@@ -309,14 +370,14 @@ class BeamGroup:
         return cum_logprob / (num_tokens**self.length_penalty)
 
     def finalize(self) -> List[BeamResult]:
-        """Materialize the top beam_width sequences, best score first."""
+        """Materialize the best sequences in descending score order."""
         assert self.state == BeamGroupState.FINISHED
         if self.device_history:
             assert self._device_final_tokens is not None
             assert self._device_final_cum_logprobs is not None
             token_rows = self._device_final_tokens.tolist()
             cum_logprobs = self._device_final_cum_logprobs.tolist()
-            results = [
+            return [
                 BeamResult(
                     tokens=tokens,
                     cum_logprob=cum_logprob,
@@ -325,8 +386,6 @@ class BeamGroup:
                 )
                 for tokens, cum_logprob in zip(token_rows, cum_logprobs)
             ]
-            results.sort(key=lambda r: r.beam_score, reverse=True)
-            return results[: self.beam_width]
 
         results = [
             BeamResult(

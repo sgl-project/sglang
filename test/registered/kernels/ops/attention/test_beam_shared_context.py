@@ -26,6 +26,9 @@ from sglang.kernels.ops.attention.beam_shared_context_split_kv import (
     partial_buffers,
     shared_context_attention_split_kv,
 )
+from sglang.kernels.ops.attention.fla.fused_recurrent import (
+    fused_recurrent_gated_delta_rule_packed_decode,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -168,6 +171,143 @@ def _run(kernel, case, *, poison_partials=False, **kwargs):
 
 
 class TestBeamSharedContextAttention(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_qsa_full_context_head_layouts_match_reference(self):
+        for q_heads in (16, 24):
+            with self.subTest(q_heads=q_heads):
+                case = _case(
+                    {64: ([1024, 2048], [2, 3])},
+                    q_heads=q_heads,
+                    kv_heads=2,
+                    head_dim=256,
+                )
+                actual = _run(shared_context_attention, case)
+                torch.testing.assert_close(
+                    actual.float(), case.reference, atol=3e-3, rtol=2e-2
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_ragged_mla_suffix_matches_independent_attention(self):
+        torch.manual_seed(0)
+        device = "cuda"
+        width = 73
+        q = torch.randn(2 * width, 4, 576, dtype=torch.bfloat16, device=device)
+        k = torch.randn(503, 2, 576, dtype=q.dtype, device=device)
+        v = k[:, :, :512]
+        rows = torch.randperm(2 * width, device=device).reshape(2, width)
+        slots = torch.randperm(k.shape[0], device=device, dtype=torch.int32)
+        prompts = (slots[:65], slots[65:211])
+        suffix = slots[211:].reshape(2, 2, width)
+        out = shared_context_attention(
+            q,
+            k,
+            v,
+            rows,
+            slots[:211],
+            torch.tensor([0, 65, 211], dtype=torch.int32, device=device),
+            suffix.reshape(2, -1),
+            torch.tensor([1, 2], dtype=torch.int32, device=device),
+            softmax_scale=q.shape[-1] ** -0.5,
+        )
+
+        expected = q.new_empty((2 * width, q.shape[1], v.shape[-1]))
+        for group, (prompt, decode_len) in enumerate(zip(prompts, (1, 2), strict=True)):
+            beam_slots = torch.cat(
+                [prompt.expand(width, -1), suffix[group, :decode_len].T], dim=1
+            ).long()
+            query = q[rows[group]].unsqueeze(2).float()
+            keys, values = (
+                buf[beam_slots].transpose(1, 2).repeat_interleave(2, dim=1).float()
+                for buf in (k, v)
+            )
+            expected[rows[group]] = (
+                torch.nn.functional.scaled_dot_product_attention(query, keys, values)
+                .squeeze(2)
+                .to(q.dtype)
+            )
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=5e-3)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_wide_gdn_batch_matches_split_launch(self):
+        torch.manual_seed(0)
+        width, hv, k, v = 5120, 16, 16, 48
+        state = torch.randn(width, hv, v, k, device="cuda")
+        qkv = torch.randn(width, 8 * k + hv * v, device="cuda", dtype=torch.bfloat16)
+        a, b = torch.randn(2, width, hv, device="cuda", dtype=qkv.dtype)
+        a_log, dt_bias = torch.randn(2, hv, device="cuda")
+        slots = torch.randperm(width, device="cuda")
+
+        def decode(chunk_size):
+            cache = state.clone()
+            out = qkv.new_empty((width, 1, hv, v))
+            for start in range(0, width, chunk_size):
+                s = slice(start, start + chunk_size)
+                fused_recurrent_gated_delta_rule_packed_decode(
+                    qkv[s], a[s], b[s], a_log, dt_bias, k**-0.5, cache, out[s], slots[s]
+                )
+            return out, cache
+
+        torch.testing.assert_close(decode(width), decode(width // 2), rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_relative_bias_preserves_paged_softmax_tiles(self):
+        if torch.version.hip is not None or torch.cuda.get_device_capability() != (
+            9,
+            0,
+        ):
+            self.skipTest("Matches the Hopper paged relative-bias reduction order")
+        from sglang.kernels.ops.attention.inkling2_decode_attention_sm90 import (
+            decode_partials,
+        )
+
+        # Neither the window start nor the prompt/suffix boundary aligns to a tile.
+        case = _case({64: ([259], [2])}, q_heads=8, kv_heads=8, head_dim=128)
+        (bucket,) = case.buckets
+        rows = bucket.row_indices.flatten().long()
+        bias = case.q.new_empty((*case.q.shape[:2], 192)).normal_()
+        output = torch.empty_like(case.q, dtype=torch.float32)
+        maximum = output.new_empty(output.shape[:2])
+        total = torch.empty_like(maximum)
+        shared_context_attention(
+            case.q,
+            case.k_buffer,
+            case.v_buffer,
+            bucket.row_indices,
+            bucket.context_slots,
+            bucket.context_cu_seqlens,
+            bucket.decode_slots,
+            bucket.decode_lens,
+            output=output,
+            softmax_scale=case.softmax_scale,
+            rel_bias=bias,
+            window_left=198,
+            softmax_partials=(maximum, total),
+        )
+        page_table = torch.cat(
+            (
+                bucket.context_slots.expand(64, -1),
+                bucket.decode_slots.view(-1, 64)[:2].T,
+            ),
+            dim=1,
+        )
+        seq_lens = page_table.new_full((64,), page_table.shape[1])
+        paged_out, paged_max, paged_sum = decode_partials(
+            case.q[rows],
+            case.k_buffer[:, None],
+            case.v_buffer[:, None],
+            page_table,
+            seq_lens,
+            bias[rows],
+            case.softmax_scale,
+            window_size_left=198,
+        )
+        for shared, paged in (
+            (output, paged_out),
+            (maximum, paged_max),
+            (total, paged_sum),
+        ):
+            torch.testing.assert_close(shared[rows], paged[0, :, 0], atol=0, rtol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_kernels_match_fp32_reference(self):
         """Each kernel writes only its buckets' rows. Split-KV also with empty
