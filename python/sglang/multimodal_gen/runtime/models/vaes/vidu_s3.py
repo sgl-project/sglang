@@ -116,21 +116,23 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         )
 
     def encode(self, pixels, *, image=False):
-        pixels = pixels.to(self.encoder_mean)
         rank, size = dist.get_rank(self.group), dist.get_world_size(self.group)
         h, w = pixels.shape[-2:]
         pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
         axis = -1 if pad_w <= pad_h else -2
         pad = min(pad_h, pad_w)
         original = pixels.size(axis) // 16
-        pixels = F.pad(
-            pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad)
-        )
-        width = pixels.size(axis) // (16 * size)
+        width = (pixels.size(axis) + 16 * pad) // (16 * size)
         start = rank * width
         left = min(max(start - 1, 0), max(0, width * size - width - 2))
         end = min(left + width + 2, width * size)
-        local = pixels.narrow(axis, left * 16, (end - left) * 16)
+        # Include the neighboring encoder tiles before moving the local pixels.
+        slab = slice(left * 16, end * 16)
+        local = pixels[..., slab] if axis == -1 else pixels[..., slab, :]
+        missing = (end - left) * 16 - local.size(axis)
+        local = local.to(self.encoder_mean)
+        if missing:
+            local = F.pad(local, (0, missing) if axis == -1 else (0, 0, 0, missing))
         if not self.use_tiling or (
             image and local.size(-2) * local.size(-1) <= 1376 * 224
         ):
@@ -138,6 +140,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         else:
             z = self._encode_tiles(local)
         z = z.narrow(axis, start - left, width).contiguous()
+        if size == 1:
+            return z.float()
         parts = [torch.empty_like(z) for _ in range(size)]
         dist.all_gather(parts, z, group=self.group)
         return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()

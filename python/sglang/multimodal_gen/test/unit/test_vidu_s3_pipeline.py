@@ -291,3 +291,45 @@ def test_editing_source_cache_is_scoped_to_one_window(reuse):
     assert cached_inputs == (
         [None, "frame A", None, "frame B"] if reuse else [None] * 4
     )
+
+
+@pytest.mark.parametrize("axis", [-2, -1])
+@pytest.mark.parametrize(
+    "rank,left,right", [(0, 0, 4), (1, 1, 5), (2, 3, 7), (3, 4, 8)]
+)
+def test_vae_encode_rank_pixels_with_halo_and_padding(
+    monkeypatch, axis, rank, left, right
+):
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3
+
+    h, w = (112, 96) if axis == -2 else (96, 112)
+    pixels = torch.arange(h * w, dtype=torch.float32).view(1, 1, 1, h, w)
+    padded = torch.nn.functional.pad(
+        pixels.bfloat16(), (0, 16) if axis == -1 else (0, 0, 0, 16)
+    )
+    expected_latents = padded[..., ::16, ::16]
+
+    def encode_tile(local):
+        expected = padded.narrow(axis, left * 16, (right - left) * 16)
+        torch.testing.assert_close(local, expected, rtol=0, atol=0)
+        return local[..., ::16, ::16]
+
+    def gather(parts, shard, group):
+        shards = expected_latents.chunk(4, dim=axis)
+        torch.testing.assert_close(shard, shards[rank], rtol=0, atol=0)
+        for part, value in zip(parts, shards):
+            part.copy_(value)
+
+    monkeypatch.setattr(vidu_s3.dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(vidu_s3.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(vidu_s3.dist, "all_gather", gather)
+    codec = SimpleNamespace(
+        encoder_mean=torch.empty(0, dtype=torch.bfloat16),
+        group=None,
+        use_tiling=False,
+        _encode_tile=encode_tile,
+    )
+    actual = vidu_s3.ViduS3VideoCodec.encode(codec, pixels)
+    torch.testing.assert_close(
+        actual, pixels[..., ::16, ::16].bfloat16().float(), rtol=0, atol=0
+    )
