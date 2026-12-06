@@ -25,7 +25,6 @@ from sglang.srt.disaggregation.nixl.buffers import (
 )
 from sglang.srt.disaggregation.nixl.conn import (
     _STATE_LAYOUT,
-    GUARD,
     KVArgsRegisterInfo,
     NixlKVManager,
     TransferInfo,
@@ -35,6 +34,8 @@ from sglang.srt.disaggregation.nixl.transport import (
     NixlTransport,
     StridedRun,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1550,13 +1551,14 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.kv_args.engine_rank = 0
         mgr.kv_args.state_layer_ids = [[], []]
         mgr.kv_args.draft_rows_dcp_collapsed = False
+        mgr.kv_args.state_dim_per_tensor = []
         self.agent.name = "decode"
         self.agent.get_agent_metadata = lambda: b"metadata"
         message = mgr.build_receiver_registration_message()[1:]
-        peer = KVArgsRegisterInfo.from_zmq(message)
+        peer = nixl_legacy.parse_register(message)
         self.assertEqual(peer.dst_unified_layout, mgr._unified_wire_layout())
         mgr._validate_unified_peer(peer)
-        legacy = KVArgsRegisterInfo.from_zmq(message[:-1])
+        legacy = nixl_legacy.parse_register(message[:-1])
         self.assertIsNone(legacy.dst_unified_layout)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(legacy)
