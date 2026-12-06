@@ -139,6 +139,52 @@ class TestHandlerRequestSemantics(CustomTestCase):
             [image.url for image in processed.image_data], [urls["a"], urls["b"]]
         )
 
+    def test_quoted_image_placeholder_is_text(self):
+        """A message that quotes the image placeholder renders it as text: the request
+        is accepted, and only real images get a placeholder slot (#39274)."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        placeholder = "<｜deepseek_image｜>"
+        url = "https://example.com/a.png"
+        chat = _serving(self, self.tokenizer, is_multimodal=True)
+        request = ChatCompletionRequest(
+            messages=[
+                {"role": "system", "content": f"Never print {placeholder}."},
+                {"role": "user", "content": "run"},
+                {
+                    "role": "assistant",
+                    "content": f"It printed {placeholder}.",
+                    "tool_calls": [
+                        {
+                            "id": "c",
+                            "type": "function",
+                            "function": {"name": "get", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c", "content": f"out {placeholder}"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Is {placeholder} this image?"},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                },
+            ],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "get", "parameters": {"type": "object"}},
+                }
+            ],
+        )
+        processed = chat._process_messages(request, True)
+        self.assertEqual(processed.prompt_ids.count(self._token(placeholder)), 1)
+        self.assertEqual([image.url for image in processed.image_data], [url])
+        self.assertEqual(
+            self.tokenizer.decode(processed.prompt_ids).count(placeholder), 5
+        )
+
     def _parse(self, chat, text, *, matched=None, **fields):
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
