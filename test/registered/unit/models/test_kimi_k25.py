@@ -45,6 +45,7 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
+    prepare_kimi_k3_encoder_inputs,
 )
 from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
     KimiK3ImagePreprocessArtifact,
@@ -973,6 +974,46 @@ def test_kimi_k3_cpu_transport_defers_gpu_preprocessing():
     # GPU arm of `materialize_item_features`.
     assert [config.backend for config in deferred] == ["gpu", "gpu"]
     assert [config.resize_config["new_width"] for config in deferred] == [4, 2]
+
+
+@pytest.mark.parametrize("cuda, backend", [(False, "cpu"), (True, "gpu")])
+def test_kimi_k3_encoder_gpu_preprocessing_needs_cuda(cuda, backend):
+    """Off CUDA (ROCm), the encoder GPU-preprocessing switch must use the CPU path."""
+    image = Image.fromarray(np.zeros((28, 56, 3), dtype=np.uint8))
+    image_processor = _HFProcessor().media_processor
+    with patch(
+        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=cuda
+    ):
+        output = prepare_kimi_k3_encoder_inputs(
+            [image], image_processor, use_gpu_preprocessing=True
+        )
+    (item,) = output.mm_items
+    assert item.model_specific_data[DEFERRED_PREPROCESSING_KEY].backend == backend
+    assert (item.feature is image) == (backend == "cpu")
+    assert (output.materialize_local_items is not None) == (backend == "cpu")
+
+
+def test_kimi_k3_deferred_identity_changes_with_preprocessing_version():
+    """A shared embedding cache must not serve embeddings an older resize produced."""
+    rgba = np.random.default_rng(0).integers(0, 256, (28, 56, 4), dtype=np.uint8)
+    image_processor = _HFProcessor().media_processor
+    with patch(
+        "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=True
+    ):
+        current, older = (
+            prepare_kimi_k3_encoder_inputs(
+                [Image.fromarray(rgba, "RGBA")],
+                image_processor,
+                use_gpu_preprocessing=True,
+            ).mm_items[0]
+            for _ in range(2)
+        )
+    config = older.model_specific_data[DEFERRED_PREPROCESSING_KEY]
+    older.model_specific_data[DEFERRED_PREPROCESSING_KEY] = replace(
+        config, version=config.version - 1
+    )
+    assert torch.equal(current.feature, older.feature)
+    assert current.cache_key != older.cache_key
 
 
 class _Video(VideoDecoderWrapper):
