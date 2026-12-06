@@ -246,7 +246,10 @@ def handle_kv4_compatibility(server_args: Any) -> None:
         ):
             raise RuntimeError(
                 "--kv-cache-dtype=nvfp4 requires Blackwell SM100 or SM120. "
-                "Use --kv-cache-dtype=fp4_mx_block16 for the block-size-16 FP4 recipe."
+                "Use --kv-cache-dtype=fp4_mx_block16 for the block-size-16 FP4 recipe, "
+                "which dequantizes the whole KV pool on every attention read, so "
+                "decode is much slower than BF16; see "
+                "https://docs.sglang.io/docs/advanced_features/quantized_kv_cache#fp4-format"
             )
         if cfg.enable_unified_memory:
             raise ValueError(
@@ -433,6 +436,16 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                         f"KV4 MHA expects attention_backend to be one of "
                         f"{KV4_ATTENTION_MHA_BACKEND_CHOICES}, but got {attention_backend}"
                     )
+
+        # The MLA FP4 pool and the fp4_mx_block16 MHA pool both dequantize the
+        # whole layer buffer on each read (issue 55477); nvfp4 on MHA does not.
+        if uses_mla or cfg.kv_cache_dtype == "fp4_mx_block16":
+            logger.warning(
+                f"--kv-cache-dtype={cfg.kv_cache_dtype} dequantizes the whole KV "
+                "pool on every attention read, so decode time per token grows "
+                "with the pool size. See "
+                "https://docs.sglang.io/docs/advanced_features/quantized_kv_cache#fp4-format"
+            )
     else:
         raise RuntimeError("KV4 is not tested on non-CUDA platforms.")
 
