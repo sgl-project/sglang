@@ -37,7 +37,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import eagle_sample
 
 if TYPE_CHECKING:
-    from sglang.kernels.plugin_kernels.nvidia.spec import LocalKeysFn
+    from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)

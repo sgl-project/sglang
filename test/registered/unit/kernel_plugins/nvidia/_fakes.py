@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Feature,
     MegakernelSpec,
     Numerics,
@@ -58,7 +58,7 @@ def _build(model, hf_config, context):
 
 SPEC = MegakernelSpec(
     name="fake",
-    requires=Requirements(isas=frozenset({ISA}), tp_sizes=frozenset({4})),
+    requires=Requirements(device_targets=frozenset({ISA}), tp_sizes=frozenset({4})),
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     numerics=Numerics(kind=NumericsKind.BITWISE),
     max_rows=8,
