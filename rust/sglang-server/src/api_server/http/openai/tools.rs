@@ -22,7 +22,9 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
-use sglang_processor::{ToolConstraint, parse_tool_calls, tool_constraint};
+use sglang_processor::{
+    ToolConstraint, parse_json_array_tool_calls, parse_tool_calls_with_prefix, tool_constraint,
+};
 
 use crate::api_server::core::CoreOutput;
 use crate::message::sampling::SamplingParams;
@@ -35,8 +37,68 @@ pub(super) fn apply_tool_constraint(
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
 ) -> Result<(), String> {
+    apply_tool_constraint_with_renderer(
+        sampling,
+        parser,
+        tool_choice,
+        tools,
+        parallel_tool_calls,
+        false,
+    )
+}
+
+/// Like [`apply_tool_constraint`], honoring `renderer_handles_response_format`
+/// (`entrypoints/openai/protocol.py:1300-1318`, `serving_kimi_k3.py:112`).
+pub(super) fn apply_tool_constraint_with_renderer(
+    sampling: &mut SamplingParams,
+    parser: Option<&str>,
+    tool_choice: &DynamoToolChoice,
+    tools: &[ToolDefinition],
+    parallel_tool_calls: Option<bool>,
+    renderer_handles_response_format: bool,
+) -> Result<(), String> {
     let constraint = tool_constraint(parser, tool_choice, tools, parallel_tool_calls)
         .map_err(|error| error.to_string())?;
+    let is_forced = matches!(
+        tool_choice,
+        DynamoToolChoice::Required | DynamoToolChoice::Named(_)
+    );
+    if constraint.is_some()
+        && is_forced
+        && renderer_handles_response_format
+        && sampling.json_schema.is_some()
+        && sampling.regex.is_none()
+        && sampling.ebnf.is_none()
+        && sampling.structural_tag.is_none()
+    {
+        sampling.json_schema = None;
+    }
+    let has_existing = sampling.regex.is_some()
+        || sampling.ebnf.is_some()
+        || sampling.structural_tag.is_some()
+        || sampling.json_schema.is_some();
+    if constraint.is_some() && has_existing {
+        if is_forced {
+            return Err(
+                "tool_choice 'required' or a named tool cannot be combined with \
+                 response_format, regex, or ebnf: the tool-call constraint and the \
+                 output constraint cannot both be honored."
+                    .into(),
+            );
+        }
+        if parser == Some("beam")
+            && (sampling.regex.is_some()
+                || sampling.ebnf.is_some()
+                || sampling.structural_tag.is_some())
+        {
+            return Err(
+                "Beam strict tools or parallel_tool_calls=false cannot be combined with \
+                 regex, ebnf, or structural_tag."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
     match constraint {
         Some(ToolConstraint::StructuralTag(tag)) => sampling.structural_tag = Some(tag),
         Some(ToolConstraint::JsonSchema(schema)) => sampling.json_schema = Some(schema),
@@ -72,16 +134,31 @@ pub(super) fn chat_delta(
 /// the content passes through untouched. With a parser, a successful parse
 /// returns the leftover non-tool text and the calls; `parallel_tool_calls`
 /// false truncates the batch to the first call, mirroring Python.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn parse_chat_tool_calls(
     content: String,
     parser: Option<&str>,
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
+    parse_chat_tool_calls_with_prefix(content, parser, tools, parallel_tool_calls, false, "").await
+}
+
+/// Parse tool calls out of a completed (unary) generation's content, enabling
+/// constrained-grammar shielding and prompt-prefix priming when `constrained`
+/// (`parser/response_template.py`).
+pub(crate) async fn parse_chat_tool_calls_with_prefix(
+    content: String,
+    parser: Option<&str>,
+    tools: Option<&[ToolDefinition]>,
+    parallel_tool_calls: bool,
+    constrained: bool,
+    prefix: &str,
+) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
     let Some(parser) = parser else {
         return (content, None);
     };
-    match parse_tool_calls(parser, &content, tools).await {
+    match parse_tool_calls_with_prefix(parser, &content, tools, constrained, prefix).await {
         Ok((mut calls, normal)) if !calls.is_empty() => {
             if !parallel_tool_calls {
                 calls.truncate(1);
@@ -104,8 +181,39 @@ pub(crate) async fn parse_chat_tool_calls(
                 ),
             )
         }
+        Ok((_, Some(normal))) if parser == "beam" => (normal, None),
         _ => (content, None),
     }
+}
+
+/// Parse a forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
+/// `[{"name": ..., "parameters": ...}]`) when Beam's `required`/named choice fell back
+/// from native XML to `json_schema` (`entrypoints/openai/serving_chat.py:3365-3409`).
+pub(crate) fn parse_chat_json_array_tool_calls(
+    content: String,
+    parallel_tool_calls: bool,
+) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
+    let Some(mut calls) = parse_json_array_tool_calls(&content) else {
+        return (content, None);
+    };
+    if !parallel_tool_calls {
+        calls.truncate(1);
+    }
+    let tool_calls = (!calls.is_empty()).then(|| {
+        calls
+            .into_iter()
+            .map(|call| ChatCompletionMessageToolCall {
+                id: call.id,
+                r#type: FunctionType::Function,
+                function: FunctionCall {
+                    name: call.function.name,
+                    arguments: call.function.arguments,
+                },
+                custom: None,
+            })
+            .collect()
+    });
+    (String::new(), tool_calls)
 }
 
 /// Map the scheduler's finish kind onto the OpenAI wire values. Length and
@@ -125,7 +233,10 @@ pub(crate) fn chat_finish_reason(output: &CoreOutput) -> Option<OpenAIFinishReas
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_delta, chat_finish_reason, parse_chat_tool_calls};
+    use super::{
+        ToolDefinition, chat_delta, chat_finish_reason, parse_chat_tool_calls,
+        parse_chat_tool_calls_with_prefix,
+    };
     use crate::api_server::core::CoreOutput;
     use futures::{StreamExt, stream};
     use sglang_processor::dynamo_parsers::tool_calling::jail::{
@@ -394,6 +505,34 @@ mod tests {
             parse_chat_tool_calls("<|python_tag|>call".into(), None, None, true).await;
         assert_eq!(content, "<|python_tag|>call");
         assert!(calls.is_none());
+    }
+
+    #[tokio::test]
+    async fn unconstrained_beam_unary_preserves_prefilled_tool_prefix() {
+        let tools = vec![ToolDefinition {
+            name: "bash".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"]
+            })),
+            strict: Some(false),
+        }];
+        let prefix = "<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"cmd\">\npre";
+        let (content, calls) = parse_chat_tool_calls_with_prefix(
+            "fix\n</rfl:parameter><|call|>".into(),
+            Some("beam"),
+            Some(&tools),
+            true,
+            false,
+            prefix,
+        )
+        .await;
+        assert!(content.is_empty());
+        let calls = calls.expect("prefilled beam tool call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "bash");
+        assert_eq!(calls[0].function.arguments, r#"{"cmd": "prefix"}"#);
     }
 
     #[test]

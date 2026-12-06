@@ -23,9 +23,16 @@ use super::wire::{
     unary_reply,
 };
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
+use crate::beam_format::{
+    BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
+    CONTENT_OPEN, beam_answer_rest_structural_tag_for_prefix, beam_json_param_keys,
+    beam_starts_message, settle_beam_stop,
+};
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
-use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{
+    ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
+};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -203,7 +210,7 @@ impl ChatModel {
             self.model_type.as_deref(),
             Some("gemma4" | "gemma4_unified")
         ) || self.is_kimi_k3()
-            || reasoning_parser == Some("kimi_k3")
+            || matches!(reasoning_parser, Some("kimi_k3" | "beam"))
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -411,7 +418,20 @@ const GENERIC_ROLES: &[&str] = &[
     "function",
     "developer",
     "latest_reminder",
+    "root",
 ];
+
+fn flatten_text_content(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| (p["type"] == "text").then(|| p["text"].as_str()).flatten())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
 
 /// Lower a chat body into a `/generate` body, as
 /// `OpenAIServingChat._convert_to_internal_request` does. `render` returns the
@@ -422,6 +442,27 @@ pub fn lower_chat(
     settings: &OpenAiSettings,
     model: &ChatModel,
     render: impl FnOnce(&Value) -> Option<Vec<u32>>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
+    lower_chat_with_prompt(
+        body,
+        headers,
+        settings,
+        model,
+        |request| render(request).map(|ids| (ids, None)),
+        tokenizer,
+    )
+}
+
+/// Like [`lower_chat`], when `render` also returns the rendered prompt text
+/// (including any continuation suffix) for prefix-aware Beam grammar and tool
+/// detector priming (`entrypoints/openai/serving_chat.py:1416, 3310`).
+pub fn lower_chat_with_prompt(
+    body: &[u8],
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<(Vec<u32>, Option<String>)>,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
@@ -496,7 +537,7 @@ pub fn lower_chat(
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
+    let (prompt_ids, rendered_prompt) = render(&original).ok_or(Unsupported("render"))?;
 
     let kwargs = template_kwargs(
         request.chat_template_kwargs.take().unwrap_or_default(),
@@ -519,22 +560,28 @@ pub fn lower_chat(
         },
         _ => None,
     };
-    let previous_content = match request.messages.last() {
-        Some(last)
-            // Roles are compared lowercased, as Pydantic normalizes them.
-            if request.continue_final_message
-                && last["role"]
-                    .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant")) =>
-        {
-            // Python's reasoning parser raises on null content.
-            if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
-                return Err(Unsupported("invalid_request"));
-            }
-            Some(last["content"].as_str().unwrap_or_default().to_owned())
-        }
-        _ => None,
-    };
+    // `ReasoningParser`: a continued assistant turn's string content is its
+    // previous content; list-form content stays `None` for non-Beam parsers
+    // (`reasoning_parser.py:2579-2586`, `:107-117`), while Beam's synthetic prefix
+    // fallback flattens text parts when `rendered_prompt` is absent.
+    let continuation_message = request.messages.last().filter(|last| {
+        // Roles are compared lowercased, as Pydantic normalizes them.
+        request.continue_final_message
+            && last["role"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+    });
+    if let Some(last) = continuation_message
+        && last["content"].is_null()
+        && parser.is_some()
+        && request.separate_reasoning
+    {
+        // Python's reasoning parser raises on null content.
+        return Err(Unsupported("invalid_request"));
+    }
+    let previous_content = continuation_message
+        .and_then(|last| last["content"].as_str())
+        .map(str::to_owned);
 
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
@@ -550,6 +597,145 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
+    let is_beam =
+        reasoning_parser == Some("beam") || (tool_call_parser == Some("beam") && tools.is_some());
+    if is_beam {
+        // `configure_response_template_request`: response templates disable spacing.
+        sampling.spaces_between_special_tokens = Some(false);
+    }
+    let beam_fallback_prev =
+        continuation_message.map(|last| flatten_text_content(&last["content"]));
+    let beam_prompt_prefix =
+        rendered_prompt.unwrap_or_else(|| match beam_fallback_prev.as_deref() {
+            Some(prev) if !prev.is_empty() && reasoning_parser == Some("beam") => {
+                format!("{BEAM_MESSAGE_START_SUFFIX}{CONTENT_OPEN}{prev}")
+            }
+            Some(prev) if !prev.is_empty() => format!("{BEAM_MESSAGE_START_SUFFIX}{prev}"),
+            _ => BEAM_MESSAGE_START_SUFFIX.to_owned(),
+        });
+    let beam_starts = beam_starts_message(&beam_prompt_prefix);
+    let mut beam_grammar_start: Option<BeamGrammarStart> = None;
+    let mut beam_tool_grammar = false;
+    let extract_beam_tools = || -> Vec<(&str, Option<&Value>, bool)> {
+        tool_definitions
+            .as_ref()
+            .filter(|_| tools.is_some() && tool_call_parser == Some("beam"))
+            .map(|defs| {
+                defs.iter()
+                    .filter_map(|def| {
+                        let func = def.get("function")?;
+                        let name = func.get("name")?.as_str()?;
+                        let params = func.get("parameters").filter(|v| !v.is_null());
+                        let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                        Some((name, params, strict))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let set_reasoning_in_grammar = |sampling: &mut SamplingParams| {
+        let mut params = sampling
+            .custom_params
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+            .unwrap_or_default();
+        params.insert(
+            crate::beam_format::REASONING_IN_GRAMMAR_KEY.to_owned(),
+            Value::Bool(true),
+        );
+        sampling.custom_params = Some(serde_json::to_string(&params).expect("JSON object"));
+    };
+    let mut clear_require_reasoning = false;
+    let no_output_constraint = [
+        &sampling.regex,
+        &sampling.ebnf,
+        &sampling.json_schema,
+        &sampling.structural_tag,
+    ]
+    .iter()
+    .all(|value| value.as_deref().is_none_or(str::is_empty));
+    let explicit_non_parallel =
+        tool_call_parser == Some("beam") && tools.is_some() && !parallel_tool_calls;
+    if explicit_non_parallel
+        && [
+            !sampling.regex.as_deref().is_none_or(str::is_empty),
+            !sampling.ebnf.as_deref().is_none_or(str::is_empty),
+            !sampling.structural_tag.as_deref().is_none_or(str::is_empty),
+        ]
+        .into_iter()
+        .any(|set| set)
+    {
+        return Err(Unsupported("tool_choice"));
+    }
+    if reasoning_parser == Some("beam")
+        && thinking
+        && sampling.structural_tag.is_none()
+        && let Some(schema) = sampling.json_schema.as_deref().filter(|s| !s.is_empty())
+    {
+        let beam_tools = extract_beam_tools();
+        let mut from_start = beam_starts;
+        let mut tag = crate::beam_format::beam_json_answer_structural_tag(
+            schema,
+            &beam_tools,
+            parallel_tool_calls,
+            from_start,
+        )
+        .map_err(|_| Unsupported("invalid_request"))?;
+        if tag.is_none() && from_start {
+            from_start = false;
+            tag = crate::beam_format::beam_json_answer_structural_tag(
+                schema,
+                &beam_tools,
+                parallel_tool_calls,
+                false,
+            )
+            .map_err(|_| Unsupported("invalid_request"))?;
+        }
+        if let Some(tag) = tag {
+            beam_grammar_start = Some(BeamGrammarStart::AtAnswer);
+            sampling.json_schema = None;
+            sampling.structural_tag = Some(tag);
+            if from_start {
+                set_reasoning_in_grammar(sampling);
+            }
+        } else {
+            beam_grammar_start = Some(BeamGrammarStart::AfterReasoning);
+        }
+    } else if reasoning_parser == Some("beam")
+        && !thinking
+        && sampling.structural_tag.is_none()
+        && sampling
+            .json_schema
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        beam_grammar_start = Some(BeamGrammarStart::FromStart);
+    } else if tool_call_parser == Some("beam")
+        && no_output_constraint
+        && (explicit_non_parallel
+            || (settings.grammar_backend.as_deref() == Some("xgrammar")
+                && settings.enable_response_template_turn_grammar != Some(false)))
+    {
+        if let Some(rest_tag) = beam_answer_rest_structural_tag_for_prefix(&beam_prompt_prefix) {
+            sampling.structural_tag = Some(rest_tag);
+            beam_tool_grammar = true;
+            clear_require_reasoning = true;
+        } else {
+            let beam_tools = extract_beam_tools();
+            let include_thinking = thinking && reasoning_parser == Some("beam") && beam_starts;
+            let tag = crate::beam_format::beam_turn_structural_tag(
+                &beam_tools,
+                parallel_tool_calls,
+                include_thinking,
+            )
+            .map_err(|_| Unsupported("invalid_request"))?;
+            sampling.structural_tag = Some(tag);
+            beam_tool_grammar = true;
+            if include_thinking {
+                set_reasoning_in_grammar(sampling);
+            }
+        }
+    }
     if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
         && tool_parser == "kimi_k3"
         && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
@@ -576,8 +762,42 @@ pub fn lower_chat(
         }
         sampling.stop = Some(OneOrList::List(stops).into());
     }
+    if clear_require_reasoning {
+        lowered.require_reasoning = Some(false);
+    }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
+    let beam_constrained =
+        beam_tool_grammar || beam_grammar_start == Some(BeamGrammarStart::AtAnswer);
+    let beam_json_keys = if beam_constrained {
+        tool_parsing
+            .as_ref()
+            .map(|(_, defs)| beam_json_param_keys(defs))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let caller_stop_token_ids = request
+        .stop_token_ids
+        .as_ref()
+        .map(|l| l.items.clone())
+        .unwrap_or_default();
+    let beam_call_token_id = (tool_call_parser == Some("beam"))
+        .then(|| {
+            tokenizer
+                .as_ref()
+                .and_then(|t| t.token_id(BEAM_TOOL_CLOSE_TOKEN))
+                .map(i64::from)
+        })
+        .flatten();
+    let beam_settlement = BeamStopSettlementConfig {
+        tool_grammar: beam_tool_grammar,
+        grammar_start: beam_grammar_start,
+        no_stop_trim: request.no_stop_trim,
+        call_token_id: beam_call_token_id,
+        caller_stop_token_ids,
+        prompt_prefix: beam_prompt_prefix.clone(),
+    };
     let reasoning = parser
         .filter(|_| request.separate_reasoning)
         .map(|config| ReasoningConfig {
@@ -586,8 +806,12 @@ pub fn lower_chat(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
+                rendered_prefix: Some(beam_prompt_prefix),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
+                beam_constrained,
+                beam_json_keys,
+                beam_grammar_start,
             },
         });
     let history_tool_calls = request
@@ -625,6 +849,8 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
+        beam_settlement,
+        beam_raw_output: HashMap::new(),
     };
     Ok((lowered, responder))
 }
@@ -758,8 +984,9 @@ fn valid_effort(effort: &Value) -> bool {
     }
 }
 
-/// `ChatCompletionRequest.normalize_reasoning_inputs`: lift `reasoning` into
-/// `reasoning_effort` and return the `thinking` it implies.
+/// `ChatCompletionRequest.normalize_reasoning_inputs`: lift `reasoning` and
+/// `thinking` into `reasoning_effort` (`thinking.effort` wins) and return the
+/// `thinking` toggle it implies (`protocol.py:1145-1196`).
 fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Value>, Unsupported> {
     let mut thinking = None;
     if let Some(Value::Object(reasoning)) = raw.get("reasoning").cloned() {
@@ -796,11 +1023,31 @@ fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Val
             thinking = Some(Value::Bool(true));
         }
     }
+    let mut thinking_type = None;
+    if let Some(Value::Object(thinking_cfg)) = raw.get("thinking").cloned() {
+        if let Some(effort) = thinking_cfg.get("effort").filter(|e| !e.is_null()) {
+            match effort {
+                Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
+                    raw.insert("reasoning_effort".into(), effort.clone());
+                }
+                Value::Number(n) => {
+                    raw.insert("reasoning_effort".into(), json!(n.as_f64()));
+                }
+                _ => return Err(Unsupported("invalid_request")),
+            }
+        }
+        thinking_type = thinking_cfg.get("type").filter(|t| !t.is_null()).cloned();
+    }
     if let Some(effort) = raw.get("reasoning_effort").filter(|e| !e.is_null()) {
         if effort.is_boolean() {
             return Err(Unsupported("invalid_request"));
         }
         thinking = Some(Value::Bool(effort != "none"));
+    }
+    if let Some(kind) = thinking_type {
+        thinking = Some(Value::Bool(kind != "disabled"));
+    } else if raw.get("thinking").is_some_and(Value::is_object) && thinking.is_none() {
+        thinking = Some(Value::Bool(true));
     }
     Ok(thinking)
 }
@@ -842,9 +1089,19 @@ fn validate(
 }
 
 /// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
+/// text-only content (shared with `/v1/tokenize`, where system messages may carry tools).
+pub fn valid_chat_message(message: &Value) -> bool {
+    valid_message_inner(message, true)
+}
+
+/// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
 /// text-only content. The renderer drops content parts it does not know, so
 /// any other message goes to the engine, which validates it as Python does.
 fn valid_message(message: &Value) -> bool {
+    valid_message_inner(message, false)
+}
+
+fn valid_message_inner(message: &Value, allow_message_tools: bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;
     };
@@ -870,9 +1127,11 @@ fn valid_message(message: &Value) -> bool {
                         .as_array()
                         .is_some_and(|calls| calls.iter().all(valid_tool_call))
                 })
-                // Non-empty tools never get here.
                 && optional(message, "tools", |tools| {
-                    tools.as_array().is_some_and(Vec::is_empty)
+                    tools.as_array().is_some_and(|items| {
+                        items.is_empty()
+                            || (allow_message_tools && items.iter().all(valid_tool_definition))
+                    })
                 })
         }
         _ => false,
@@ -902,6 +1161,37 @@ fn valid_tool_call(call: &Value) -> bool {
             .is_some_and(|function| {
                 optional(function, "name", Value::is_string)
                     && optional(function, "arguments", |a| a.is_string() || a.is_object())
+            })
+}
+
+/// Pydantic v2 lax `bool` (`render/models/pydantic_dump.rs:pydantic_bool`).
+fn is_pydantic_bool(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(n) => matches!(n.as_f64(), Some(0.0 | 1.0)),
+        Value::String(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "0" | "1" | "off" | "on" | "f" | "t" | "false" | "true" | "n" | "y" | "no" | "yes"
+        ),
+        _ => false,
+    }
+}
+
+/// `protocol.py:Tool`: `type` defaults to `"function"` (non-null string) and `function.name` is required.
+pub fn valid_tool_definition(tool: &Value) -> bool {
+    let Some(tool) = tool.as_object() else {
+        return false;
+    };
+    tool.get("type").is_none_or(Value::is_string)
+        && optional(tool, "defer_loading", is_pydantic_bool)
+        && tool
+            .get("function")
+            .and_then(Value::as_object)
+            .is_some_and(|function| {
+                function.get("name").is_some_and(Value::is_string)
+                    && optional(function, "description", Value::is_string)
+                    && optional(function, "strict", is_pydantic_bool)
+                    && optional(function, "defer_loading", is_pydantic_bool)
             })
 }
 
@@ -1079,6 +1369,9 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
+    beam_settlement: BeamStopSettlementConfig,
+    /// Accumulated raw text per choice for Beam stop-token settlement.
+    beam_raw_output: HashMap<u64, String>,
 }
 
 impl ChatResponder {
@@ -1096,8 +1389,9 @@ impl ChatResponder {
             let logprobs = self.logprobs.then(|| {
                 json!({"content": self.token_logprobs(meta.output_token_logprobs.as_ref().map_or(&[], |p| &p.entries), &meta.output_top_logprobs)})
             });
-            let (reasoning, text, calls) = self.parse_output(item);
             let (mut finish_type, mut matched_stop) = finish_fields(meta.finish_reason.as_ref());
+            let (reasoning, text, calls) =
+                self.parse_output(item, finish_type.as_deref(), &matched_stop);
             let mut tool_calls = Value::Null;
             if !calls.is_empty() {
                 let calls = calls
@@ -1139,19 +1433,45 @@ impl ChatResponder {
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
     /// text parsers' calls as `_process_tool_calls` parses them.
-    fn parse_output(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
+    fn parse_output(
+        &self,
+        item: &GenerateResponse,
+        finish_type: Option<&str>,
+        matched_stop: &Value,
+    ) -> (String, String, Vec<ToolCallItem>) {
         if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
             return deepseek.unary(item);
         }
         let (reasoning_config, tools) = self.parsing.text_parsers();
         let mut text = item.text.clone();
+        let tool_defs = tools.map_or(&[][..], |(_, defs)| defs.as_slice());
+        if self.beam_settlement.active() {
+            let full_raw = text.clone();
+            settle_beam_stop(
+                &self.beam_settlement,
+                &mut text,
+                &full_raw,
+                finish_type,
+                matched_stop.as_i64(),
+                tool_defs,
+            );
+        }
         let mut reasoning = String::new();
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
-            (reasoning, text) = ThinkDetector::new(config.think, &config.options).parse(&text);
+            let mut detector = ThinkDetector::new(config.think, &config.options);
+            (reasoning, text) = detector.parse(&text);
+            answer_opened = detector.answer_opened();
         }
         let mut calls = Vec::new();
-        if let Some((parser, tools)) = tools
-            && let Some(detector) = tool_detector(parser, tools)
+        if !answer_opened
+            && let Some((parser, tools)) = tools
+            && let Some(detector) = tool_detector_with_prefix(
+                parser,
+                tools,
+                self.beam_settlement.holds_calls(),
+                &self.beam_settlement.prompt_prefix,
+            )
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1219,7 +1539,7 @@ impl ChatResponder {
                 return vec![event];
             }
             self.finish_reasons
-                .push((index, finish_type.clone(), matched_stop));
+                .push((index, finish_type.clone(), matched_stop.clone()));
         }
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
@@ -1240,7 +1560,7 @@ impl ChatResponder {
             events.extend(self.token_output_chunks(index, delta, logprobs));
             return events;
         }
-        let (reasoning_config, tools) = self.parsing.text_parsers();
+        let (reasoning_config, _) = self.parsing.text_parsers();
         // `_generate_stream_content`.
         let text = content.text.as_str();
         let mut delta = match self.settings.incremental_streaming_output {
@@ -1255,6 +1575,29 @@ impl ChatResponder {
             }
         };
         let mut remaining_logprobs = logprobs;
+        if self.beam_settlement.active() {
+            let full_raw = {
+                let full = self.beam_raw_output.entry(index).or_default();
+                full.push_str(&delta);
+                finish_type.is_some().then(|| full.clone())
+            };
+            if let Some(full_raw) = full_raw {
+                let tool_defs = self
+                    .parsing
+                    .text_parsers()
+                    .1
+                    .map_or(&[][..], |(_, defs)| defs.as_slice());
+                settle_beam_stop(
+                    &self.beam_settlement,
+                    &mut delta,
+                    &full_raw,
+                    finish_type.as_deref(),
+                    matched_stop.as_i64(),
+                    tool_defs,
+                );
+            }
+        }
+        let mut answer_opened = false;
         if let Some(config) = reasoning_config {
             let detector = self
                 .detectors
@@ -1266,6 +1609,7 @@ impl ChatResponder {
                 reasoning.push_str(&end_reasoning);
                 normal.push_str(&end_normal);
             }
+            answer_opened = detector.answer_opened();
             delta = normal;
             if !reasoning.is_empty() {
                 let usage = self.chunk_usage(index);
@@ -1277,11 +1621,15 @@ impl ChatResponder {
                 ));
             }
         }
-        if let Some(tools) = tools {
+        let (_, tools) = self.parsing.text_parsers();
+        if let Some(tools) = tools.filter(|_| !answer_opened) {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
+            let constrained = self.beam_settlement.holds_calls();
+            let prefix = &self.beam_settlement.prompt_prefix;
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector(&tools.0, &tools.1).expect("checked when lowering")
+                tool_detector_with_prefix(&tools.0, &tools.1, constrained, prefix)
+                    .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
@@ -1392,7 +1740,11 @@ impl ChatResponder {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
                     self.chunk_json(index, json!({"reasoning_content": null}), None, None);
-                let tool_calls = self.has_tool_calls.contains(&index);
+                let tool_calls = self.has_tool_calls.contains(&index)
+                    && !self
+                        .tool_detectors
+                        .get(&index)
+                        .is_some_and(|d| d.has_incomplete_calls());
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
                 } else {
@@ -1756,5 +2108,345 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
+    }
+
+    /// Literal Beam tool-call syntax inside a constrained `<|channel|>final<|message|>`
+    /// answer must stay literal content (`answer_started` / `_ends_at_answer`).
+    #[test]
+    fn constrained_beam_final_answer_suppresses_tool_parsing() {
+        let quoted = "Example:  to=f<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter><|call|>";
+        let output = format!(
+            "<|channel|>analysis<|message|>plan<|end|><|start|>assistant<|channel|>final<|message|>{quoted}"
+        );
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("beam".into()),
+            tool_call_parser: Some("beam".into()),
+            grammar_backend: Some("xgrammar".into()),
+            ..OpenAiSettings::default()
+        };
+        let model = ChatModel {
+            always_thinks: true,
+            ..ChatModel::default()
+        };
+        let tools = json!([{
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}
+        }]);
+        for (separate_reasoning, stream) in [(true, false), (true, true), (false, false)] {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools,
+                "separate_reasoning": separate_reasoning,
+                "stream": stream,
+            });
+            let (_, mut responder) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            let frame: GenerateResponse = serde_json::from_value(json!({
+                "text": output,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": {"type": "stop", "matched": 200002},
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                },
+            }))
+            .unwrap();
+            if stream {
+                let mut events = responder.stream_data(Ok(frame)).unwrap();
+                events.extend(responder.stream_end());
+                let chunks: Vec<Value> = events
+                    .iter()
+                    .filter_map(|e| serde_json::from_str(e.strip_prefix("data: ")?).ok())
+                    .collect();
+                assert!(
+                    chunks
+                        .iter()
+                        .all(|c| c["choices"][0]["delta"].get("tool_calls").is_none()),
+                    "stream emitted spurious tool_calls: {chunks:?}"
+                );
+                let content: String = chunks
+                    .iter()
+                    .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+                    .collect();
+                assert!(content.contains("to=f"), "{content:?}");
+                assert!(
+                    chunks
+                        .iter()
+                        .any(|c| c["choices"][0]["finish_reason"] == "stop"),
+                    "{chunks:?}"
+                );
+            } else {
+                let reply = responder.unary(vec![frame]).unwrap();
+                let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+                assert!(parsed["choices"][0]["message"].get("tool_calls").is_none());
+                assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+                assert!(
+                    parsed["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("to=f")
+                );
+            }
+        }
+    }
+
+    /// Tool-only Beam without effective tools must not disable `spaces_between_special_tokens`,
+    /// and `thinking.effort` outranks `reasoning.effort`.
+    #[test]
+    fn tool_only_beam_detokenization_and_thinking_effort() {
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("beam".into()),
+            ..OpenAiSettings::default()
+        };
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let (generate, _) = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &ChatModel::default(),
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let Some(sampling_params_or_list::Value::One(sampling)) =
+            generate.sampling_params.and_then(|p| p.value)
+        else {
+            panic!("expected sampling params");
+        };
+        assert_eq!(sampling.spaces_between_special_tokens, Some(true));
+
+        let with_tools = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+        });
+        let (generate_tools, _) = lower_chat(
+            &serde_json::to_vec(&with_tools).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &ChatModel::default(),
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let Some(sampling_params_or_list::Value::One(sampling_tools)) =
+            generate_tools.sampling_params.and_then(|p| p.value)
+        else {
+            panic!("expected sampling params");
+        };
+        assert_eq!(sampling_tools.spaces_between_special_tokens, Some(false));
+
+        let mut raw = serde_json::from_value::<Map<String, Value>>(json!({
+            "reasoning_effort": "low",
+            "reasoning": {"effort": "medium"},
+            "thinking": {"effort": "high"}
+        }))
+        .unwrap();
+        assert_eq!(
+            normalize_reasoning_inputs(&mut raw).unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(raw["reasoning_effort"], json!("high"));
+    }
+
+    /// Array-part continuation prefix, `root` role, message-level `tools` validation,
+    /// and `AtAnswer` keeping `tool_grammar == false`.
+    #[test]
+    fn beam_continuation_roles_and_json_answer_settlement_flags() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("beam".into()),
+            tool_call_parser: Some("beam".into()),
+            grammar_backend: Some("xgrammar".into()),
+            enable_response_template_turn_grammar: Some(true),
+            ..OpenAiSettings::default()
+        };
+        // Beam array-part continuation builds a flattened fallback prefix and clears `require_reasoning`.
+        let cont_body = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "messages": [
+                {"role": "root", "content": "sys"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Part 1"}, {"type": "text", "text": "Part 2"}]}
+            ]
+        });
+        let (gen_cont, _) = lower_chat(
+            &serde_json::to_vec(&cont_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &ChatModel::default(),
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(gen_cont.require_reasoning, Some(false));
+
+        // Invalid message-level `tools` element is rejected while valid `Tool` is accepted.
+        assert!(!valid_message_inner(
+            &json!({"role": "system", "content": "s", "tools": [null]}),
+            true
+        ));
+        assert!(!valid_message_inner(
+            &json!({"role": "system", "content": "s", "tools": [{}]}),
+            true
+        ));
+        assert!(valid_message_inner(
+            &json!({"role": "root", "content": "s", "tools": [{"type": "function", "function": {"name": "f"}}]}),
+            true
+        ));
+        // Pydantic lax booleans accepted; invalid bool strings rejected.
+        assert!(valid_tool_definition(&json!({
+            "type": "function",
+            "defer_loading": "yes",
+            "function": {"name": "f", "strict": 1, "defer_loading": 0}
+        })));
+        assert!(!valid_tool_definition(&json!({
+            "type": "function",
+            "function": {"name": "f", "strict": "notabool"}
+        })));
+        assert!(!valid_tool_definition(&json!({
+            "type": "function",
+            "function": {"name": "f", "strict": " true "}
+        })));
+
+        // JSON-answer + tools keeps `tool_grammar == false` and `grammar_start == AtAnswer`.
+        let json_answer_body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}
+            }
+        });
+        let (_, resp) = lower_chat(
+            &serde_json::to_vec(&json_answer_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &ChatModel::default(),
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        assert!(!resp.beam_settlement.tool_grammar);
+        assert_eq!(
+            resp.beam_settlement.grammar_start,
+            Some(BeamGrammarStart::AtAnswer)
+        );
+        assert!(resp.beam_settlement.holds_calls());
+
+        // `lower_chat_with_prompt` primes Beam tool detection from the rendered
+        // prompt so `separate_reasoning: false` + continued answer suppresses tool calls.
+        let sep_false_cont = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "separate_reasoning": false,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Prefix "}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+        });
+        let (gen_sep_false, resp_sep_false) = lower_chat_with_prompt(
+            &serde_json::to_vec(&sep_false_cont).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &ChatModel::default(),
+            |_| {
+                Some((
+                    vec![1],
+                    Some("...<|start|>assistant<|channel|>final<|message|>Prefix ".to_owned()),
+                ))
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(gen_sep_false.require_reasoning, Some(false));
+        let literal = " to=f<|channel|>analysis <|constrain|>xml<|message|><|call|>";
+        let frame: GenerateResponse = serde_json::from_value(json!({
+            "text": literal,
+            "meta_info": {"finish_reason": {"type": "stop"}}
+        }))
+        .unwrap();
+        let reply = resp_sep_false.unary(vec![frame]).unwrap();
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], literal);
+        assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+
+        // Non-Beam parsers (`qwen3`) keep string-only `previous_content`, matching
+        // `reasoning_parser.py:2579-2586`: list-form content with `</think>` does
+        // not clear forced reasoning, while string content does.
+        let qwen_settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            ..OpenAiSettings::default()
+        };
+        let qwen_model = ChatModel {
+            always_thinks: true,
+            ..ChatModel::default()
+        };
+        let qwen_list_body = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "text", "text": "<think>\nx</think>\n\nThe answer"}]}
+            ]
+        });
+        let (_, qwen_list_resp) = lower_chat(
+            &serde_json::to_vec(&qwen_list_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &qwen_settings,
+            &qwen_model,
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let qwen_frame: GenerateResponse = serde_json::from_value(json!({
+            "text": "more</think>done",
+            "meta_info": {"finish_reason": {"type": "stop"}}
+        }))
+        .unwrap();
+        let list_reply: Value =
+            serde_json::from_str(&qwen_list_resp.unary(vec![qwen_frame.clone()]).unwrap().body)
+                .unwrap();
+        assert_eq!(
+            list_reply["choices"][0]["message"]["reasoning_content"],
+            "more"
+        );
+        assert_eq!(list_reply["choices"][0]["message"]["content"], "done");
+
+        let qwen_str_body = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<think>\nx</think>\n\nThe answer"}
+            ]
+        });
+        let (_, qwen_str_resp) = lower_chat(
+            &serde_json::to_vec(&qwen_str_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &qwen_settings,
+            &qwen_model,
+            |_| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        let str_reply: Value =
+            serde_json::from_str(&qwen_str_resp.unary(vec![qwen_frame]).unwrap().body).unwrap();
+        assert!(str_reply["choices"][0]["message"]["reasoning_content"].is_null());
+        assert_eq!(
+            str_reply["choices"][0]["message"]["content"],
+            "more</think>done"
+        );
     }
 }

@@ -68,11 +68,27 @@ pub fn split_reasoning<T: Copy + TryInto<u32>>(
     text: &str,
     token_ids: &[T],
 ) -> (String, String) {
+    let (reasoning, normal, _) = split_reasoning_with_state(name, options, text, token_ids);
+    (reasoning, normal)
+}
+
+/// Split a finished generation into `(reasoning_text, normal_text, answer_opened)`,
+/// where `answer_opened` reports whether a constrained Beam final answer channel opened
+/// (`parser/response_template.py:ResponseTemplateReasoningDetector.answer_started`).
+pub fn split_reasoning_with_state<T: Copy + TryInto<u32>>(
+    name: Option<&str>,
+    options: &ReasoningOptions,
+    text: &str,
+    token_ids: &[T],
+) -> (String, String, bool) {
     let Some(name) = name else {
-        return (String::new(), text.to_owned());
+        return (String::new(), text.to_owned(), false);
     };
     match Backend::new(name, options) {
-        Backend::Sglang(mut detector) => detector.parse(text),
+        Backend::Sglang(mut detector) => {
+            let (reasoning, normal) = detector.parse(text);
+            (reasoning, normal, detector.answer_opened())
+        }
         Backend::Dynamo(parser) => {
             let mut parser = parser.into_inner().unwrap_or_else(PoisonError::into_inner);
             // The one-shot parse ignores the seeded streaming state, so a forced
@@ -84,7 +100,7 @@ pub fn split_reasoning<T: Copy + TryInto<u32>>(
                 _ => std::borrow::Cow::Borrowed(text),
             };
             let split = parser.detect_and_parse_reasoning(&text, &u32_ids(token_ids));
-            (split.reasoning_text, split.normal_text)
+            (split.reasoning_text, split.normal_text, false)
         }
     }
 }
@@ -139,6 +155,12 @@ impl ReasoningStreamSplitter {
                 (tail.reasoning_text, tail.normal_text)
             }
         }
+    }
+
+    /// Whether a constrained Beam final-channel answer opened on this stream
+    /// (`parser/response_template.py:ResponseTemplateReasoningDetector.answer_started`).
+    pub fn answer_opened(&self) -> bool {
+        matches!(&self.backend, Some(Backend::Sglang(detector)) if detector.answer_opened())
     }
 }
 

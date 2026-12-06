@@ -90,13 +90,14 @@ def serving_chat(
             vocab_size=config.get("vocab_size")
             or config.get("text_config", {}).get("vocab_size"),
         ),
+        config_value=lambda name: None,
     )
     server.template_manager = TemplateManager()
     server.template_manager.load_chat_template(server.tokenizer_manager, None, model)
     server.tool_call_parser = tool_call_parser
     server.reasoning_parser = None
     server._reasoning_detector = None
-    server.is_gpt_oss = server.is_gemma4 = False
+    server.is_gpt_oss = server.is_gemma4 = server.is_gigachat4 = False
     server.is_minimax_m3 = config.get("model_type") == "minimax_m3_vl"
     server.chat_encoding_spec = chat_encoding.resolve_chat_encoding_spec(
         hf_config=hf_config,

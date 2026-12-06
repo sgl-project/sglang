@@ -5,6 +5,8 @@
 //! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+mod beam_format;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
@@ -29,6 +31,16 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+pub use beam_format::{
+    BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
+    REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag,
+    beam_answer_rest_structural_tag_for_prefix, beam_json_answer_structural_tag,
+    beam_json_output_started, beam_raw_open_tool_call_closer, beam_reasoning_closed,
+    beam_starts_message, beam_supports_tool_call_structural_tag,
+    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, beam_turn_structural_tag_opt,
+    prepend_beam_continuation_opener, settle_beam_stop,
+};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -44,9 +56,13 @@ pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
-    dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    split_reasoning, tool_call_stream, tool_constraint,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint,
+    beam_json_param_keys_from_defs, beam_open_tool_call_closer, chat_tool_definitions,
+    dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser,
+    parse_json_array_tool_calls, parse_tool_calls, parse_tool_calls_constrained,
+    parse_tool_calls_with_prefix, settle_beam_stop_with_defs, split_reasoning,
+    split_reasoning_with_state, tool_call_stream, tool_call_stream_with_prefix,
+    tool_call_stream_with_skip, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{

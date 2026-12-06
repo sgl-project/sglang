@@ -35,6 +35,12 @@ impl OpenAiTokenizer for FixtureTokenizer {
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.pieces.byte_level_bytes(id)
     }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        let encoding = self.tokenizer.encode(token).ok()?;
+        let ids = encoding.token_ids();
+        (ids.len() == 1).then_some(ids[0])
+    }
 }
 
 /// The cached checkpoint's renderer and tokenizer, as a host has them.
@@ -75,10 +81,13 @@ impl Checkpoint {
         if let Some(ids) = self.formatter.encode_request(request.clone(), &defaults) {
             return ids.ok();
         }
-        let (prompt, prefix) = self
+        let (prompt, mut prefix) = self
             .formatter
             .render_request(request.clone(), &defaults)
             .ok()?;
+        if settings.reasoning_parser.as_deref() == Some("beam") {
+            sglang_processor::prepend_beam_continuation_opener(prompt.as_str(), &mut prefix);
+        }
         let ids = |text: &str| self.tokenizer.encode(text).unwrap().token_ids().to_vec();
         let bos = ids("").first().copied();
         let mut out = ids(prompt.as_str());

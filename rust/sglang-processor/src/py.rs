@@ -150,6 +150,10 @@ const MAX_DEPTH: usize = 10_000;
 /// `sys.get_int_max_str_digits()`: Python's `int` reads at most this many digits.
 pub(crate) const MAX_INT_DIGITS: usize = 4300;
 
+/// `orjson 3.13.0` maximum container nesting depth (`entrypoints/openai/serving_chat.py:3370`).
+#[cfg(feature = "parser")]
+const ORJSON_MAX_DEPTH: usize = 1024;
+
 /// `json.dumps(json.loads(text), ensure_ascii=False)`, or `None` where
 /// `json.loads` raises. Integers keep their digits, as Python's `int` does; a
 /// duplicate key keeps its first position and last value. Lone surrogates,
@@ -160,9 +164,56 @@ pub(crate) fn python_json_reencode(text: &str) -> Option<String> {
         text,
         pos: 0,
         nodes: Vec::new(),
+        max_depth: MAX_DEPTH,
+        orjson_mode: false,
     };
     let root = scanner.document()?;
     Some(scanner.dump(root))
+}
+
+/// Parse a unary forced-tool JSON object or array using `orjson 3.13.0` limits
+/// (depth up to 1024, 64-bit integer -> `f64` overflow, RFC 8259 literals) and
+/// serialize each item's `parameters`/`arguments` with `json.dumps(..., ensure_ascii=False)`.
+#[cfg(feature = "parser")]
+pub(crate) fn python_orjson_tool_calls(text: &str) -> Option<Vec<(String, String)>> {
+    let mut scanner = PyJsonScanner {
+        text,
+        pos: 0,
+        nodes: Vec::new(),
+        max_depth: ORJSON_MAX_DEPTH,
+        orjson_mode: true,
+    };
+    let root = scanner.document()?;
+    let item_ids: Vec<usize> = match &scanner.nodes[root] {
+        Node::Array(items) => items.clone(),
+        Node::Object(_, index) if index.contains_key("name") => vec![root],
+        _ => return None,
+    };
+    let mut calls = Vec::with_capacity(item_ids.len());
+    for item_id in item_ids {
+        let Node::Object(entries, index) = &scanner.nodes[item_id] else {
+            return None;
+        };
+        let &name_entry = index.get("name")?;
+        let name_node = entries[name_entry].1;
+        let Node::Leaf(name_json) = &scanner.nodes[name_node] else {
+            return None;
+        };
+        if !name_json.starts_with('"') {
+            return None;
+        }
+        let name = serde_json::from_str::<String>(name_json).ok()?;
+        let param_node = index
+            .get("parameters")
+            .or_else(|| index.get("arguments"))
+            .map(|&entry| entries[entry].1);
+        let arguments = match param_node {
+            Some(node_id) => scanner.dump(node_id),
+            None => "{}".to_owned(),
+        };
+        calls.push((name, arguments));
+    }
+    Some(calls)
 }
 
 /// `json.dumps(dict(pairs), ensure_ascii=False)` over values already dumped: a
@@ -206,6 +257,8 @@ struct PyJsonScanner<'a> {
     text: &'a str,
     pos: usize,
     nodes: Vec<Node>,
+    max_depth: usize,
+    orjson_mode: bool,
 }
 
 impl PyJsonScanner<'_> {
@@ -239,7 +292,7 @@ impl PyJsonScanner<'_> {
         loop {
             let mut node = match self.rest().bytes().next()? {
                 open_byte @ (b'[' | b'{') => {
-                    if open.len() == MAX_DEPTH {
+                    if open.len() == self.max_depth {
                         return None;
                     }
                     self.pos += 1;
@@ -313,7 +366,12 @@ impl PyJsonScanner<'_> {
 
     /// A literal, string or number, dumped.
     fn scalar(&mut self) -> Option<String> {
-        for token in ["null", "true", "false", "NaN", "Infinity", "-Infinity"] {
+        let literals: &[&str] = if self.orjson_mode {
+            &["null", "true", "false"]
+        } else {
+            &["null", "true", "false", "NaN", "Infinity", "-Infinity"]
+        };
+        for &token in literals {
             if self.eat(token) {
                 return Some(token.into());
             }
@@ -412,11 +470,27 @@ impl PyJsonScanner<'_> {
         let literal = &self.text[self.pos..self.pos + end];
         self.pos += end;
         match end == int_end {
+            true if self.orjson_mode => {
+                if literal == "-0" {
+                    Some("0".into())
+                } else if literal.parse::<i64>().is_ok() || literal.parse::<u64>().is_ok() {
+                    Some(literal.into())
+                } else {
+                    let f: f64 = literal.parse().ok()?;
+                    f.is_finite().then(|| python_float(f))
+                }
+            }
             true if literal.trim_start_matches('-').len() > MAX_INT_DIGITS => None,
             // `int("-0")` is 0.
             true if literal == "-0" => Some("0".into()),
             true => Some(literal.into()),
-            false => Some(python_float(literal.parse().ok()?)),
+            false => {
+                let f: f64 = literal.parse().ok()?;
+                if self.orjson_mode && !f.is_finite() {
+                    return None;
+                }
+                Some(python_float(f))
+            }
         }
     }
 

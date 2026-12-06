@@ -43,6 +43,7 @@ pub(crate) fn preserve_messages(config: &mut Value, name: &str) -> String {
 pub(crate) struct PreservedRequest {
     pub tools: Option<Vec<Value>>,
     pub args: HashMap<String, Value>,
+    pub add_generation_prompt: bool,
 }
 
 impl OAIChatLikeRequest for PreservedRequest {
@@ -59,7 +60,7 @@ impl OAIChatLikeRequest for PreservedRequest {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        true
+        self.add_generation_prompt
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {

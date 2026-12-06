@@ -15,7 +15,7 @@ use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat,
+    Reply, TokenPieces, lower_chat_with_prompt,
 };
 use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
@@ -44,6 +44,7 @@ pub struct OpenAiChat {
 
 struct LogprobPieces {
     tokenizer: Tokenizer,
+    dynamo: Arc<DynamoTokenizer>,
     /// `None` for a tokenizer without `tokenizer.json` (tiktoken).
     pieces: Option<TokenPieces>,
 }
@@ -57,6 +58,12 @@ impl OpenAiTokenizer for LogprobPieces {
 
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.pieces.as_ref()?.byte_level_bytes(id)
+    }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        let ids =
+            sglang_processor::TextTokenizer::encode(self.dynamo.as_ref(), token, false).ok()?;
+        (ids.len() == 1).then(|| ids[0] as u32)
     }
 }
 
@@ -91,6 +98,7 @@ impl OpenAiChat {
         .map(|json| TokenPieces::from_tokenizer_json(&json));
         let pieces = Arc::new(LogprobPieces {
             tokenizer: tokenizer.tokenizer().clone(),
+            dynamo: tokenizer.clone(),
             pieces,
         });
         Self {
@@ -104,6 +112,10 @@ impl OpenAiChat {
                         .collect(),
                 ),
                 enable_cache_report: server_args.enable_cache_report,
+                enable_response_template_turn_grammar: Some(
+                    server_args.enable_response_template_turn_grammar,
+                ),
+                grammar_backend: server_args.grammar_backend.clone(),
                 incremental_streaming_output: server_args.incremental_streaming_output,
                 reasoning_parser: server_args.reasoning_parser.clone(),
                 served_model_name: Some(server_args.served_model_name.clone()),
@@ -122,19 +134,30 @@ impl OpenAiChat {
         }
     }
 
+    /// Resolved `<|call|>` token ID for Beam stop-token settlement
+    /// (`entrypoints/openai/serving_chat.py:tool_close_tokens`).
+    pub(super) fn beam_call_token_id(&self) -> Option<i64> {
+        if self.settings.tool_call_parser.as_deref() != Some("beam") {
+            return None;
+        }
+        self.pieces
+            .token_id(sglang_processor::BEAM_TOOL_CLOSE_TOKEN)
+            .map(i64::from)
+    }
+
     /// The prompt ids Python's chat layer encodes for `request`.
-    fn render(
+    fn render_with_prompt(
         &self,
         formatter: &ChatFormatter,
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<(Vec<u32>, Option<String>)> {
         if let Some(ids) = formatter.encode_request(request.clone(), defaults) {
-            return ids.ok();
+            return ids.ok().map(|ids| (ids, None));
         }
         // Only the template needs the typed request, so a body the SGLang path
         // renders need not fit Dynamo's stricter type.
-        let (prompt, continuation) = match formatter.render_request(request.clone(), defaults) {
+        let (prompt, mut continuation) = match formatter.render_request(request.clone(), defaults) {
             Err(TemplateError::NeedsRenderFallback { .. }) => {
                 let ChatBody { request: chat, raw } = ChatBody::deserialize(request).ok()?;
                 let args = TemplateArgs::new(&raw, defaults);
@@ -142,13 +165,20 @@ impl OpenAiChat {
             }
             rendered => rendered.ok()?,
         };
+        if self.settings.reasoning_parser.as_deref() == Some("beam") {
+            sglang_processor::prepend_beam_continuation_opener(prompt.as_str(), &mut continuation);
+        }
+        let full_prompt = format!("{}{}", prompt.as_str(), continuation.as_str());
         let rendered = RenderedChat {
             prompt,
             continuation,
             ids: None,
         };
         let ids = rendered.encode(&*self.tokenizer).ok()?;
-        Some(ids.into_iter().map(|id| id as u32).collect())
+        Some((
+            ids.into_iter().map(|id| id as u32).collect(),
+            Some(full_prompt),
+        ))
     }
 }
 
@@ -332,8 +362,8 @@ async fn lower(
             sglext_ids,
         };
         let defaults = &state.server_args.default_chat_template_kwargs;
-        let render = |request: &Value| openai.render(formatter, request, defaults);
-        lower_chat(
+        let render = |request: &Value| openai.render_with_prompt(formatter, request, defaults);
+        lower_chat_with_prompt(
             &body,
             &headers,
             &openai.settings,

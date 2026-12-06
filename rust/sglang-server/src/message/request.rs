@@ -647,6 +647,7 @@ pub enum TokenizeInput {
         add_special_tokens: bool,
     },
     Chat(Box<RenderedChat>),
+    ChatWithSpecials(Box<RenderedChat>),
 }
 
 /// A rendered chat prompt and the `continue_final_message` text after it.
@@ -665,6 +666,17 @@ impl RenderedChat {
         &self,
         tokenizer: &dyn sglang_processor::TextTokenizer,
     ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
+        self.encode_with_specials(tokenizer, false)
+    }
+
+    /// Like [`Self::encode`], passing `add_special_tokens` when encoding the prompt
+    /// while keeping Python's `_append_assistant_prefix_to_prompt_ids` encoding on
+    /// `continuation` (specials enabled minus one leading BOS).
+    pub fn encode_with_specials(
+        &self,
+        tokenizer: &dyn sglang_processor::TextTokenizer,
+        add_special_tokens: bool,
+    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
         if let Some(ids) = &self.ids {
             return Ok(ids.iter().map(|&id| id as i32).collect());
         }
@@ -674,7 +686,7 @@ impl RenderedChat {
                 true,
             )]
         });
-        tokenizer.encode_chat(&segments, &self.continuation)
+        tokenizer.encode_chat_with_specials(&segments, &self.continuation, add_special_tokens)
     }
 
     #[cfg(test)]
