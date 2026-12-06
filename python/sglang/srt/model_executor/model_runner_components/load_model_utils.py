@@ -461,6 +461,9 @@ def load_model_with_memory_saver(
                 model_config=model_config,
                 device_config=device_config,
             )
+        current_platform.post_load_model(model)
+        if is_draft_worker:
+            current_platform.post_load_draft_model(model)
         if hasattr(loader, "remote_instance_transfer_engine_weight_info"):
             remote_instance_weight_info = (
                 loader.remote_instance_transfer_engine_weight_info
