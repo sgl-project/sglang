@@ -1,4 +1,4 @@
-"""Unit tests for byte-bounded GPU chunking of Qwen-VL image preprocessing."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -11,7 +11,14 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
-from sglang.srt.multimodal.processors import qwen_vl
+from sglang.srt.managers import multimodal_processor
+from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import base_processor, qwen_vl
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
     _chunk_by_byte_budget,
@@ -133,6 +140,127 @@ class TestChunkedRun(CustomTestCase):
                 self._processor(), self._entries(2), {}, "cuda:0"
             )
         self.assertEqual([d for _, d in calls], ["cuda:0"])
+
+
+class TestPixelValuesTransportDtype(CustomTestCase):
+    def _make(self, model_dtype):
+        proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype, 0)
+        proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
+        proc.precompute_hash_before_cpu_transfer = False
+        proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos", "input_features"]
+        proc.processor_fingerprint = "test"
+        return proc
+
+    @staticmethod
+    def _pixels():
+        # Normalized 8-bit pixels, as the image processor emits; most are not
+        # representable in 16 bits, so the cast must round.
+        u8 = torch.randint(
+            0, 256, (64, 1536), generator=torch.Generator().manual_seed(0)
+        )
+        return (u8.to(torch.float32) / 255.0 - 0.5) / 0.5
+
+    def test_early_cast_matches_the_vision_tower_cast(self):
+        """Pixels cast before transport must reach the vision tower with the
+        bits the scheduler-side cast to the model dtype would have produced."""
+        pixels = self._pixels()
+        for dtype in (torch.bfloat16, torch.float16):
+            expected = materialize_multimodal_features(
+                [pixels], device=torch.device("cpu"), dtype=dtype
+            )
+            proc = self._make(dtype)
+            processor = SimpleNamespace(
+                image_processor=lambda **_: {
+                    "pixel_values": pixels,
+                    "image_grid_thw": torch.tensor([[1, 8, 8]]),
+                }
+            )
+            artifact_pixels, _ = proc._run_image_processor(processor, [], {}, None)
+            output = {
+                "pixel_values": pixels,
+                "pixel_values_videos": pixels,
+                "input_features": pixels,
+            }
+            proc._move_processor_output_to_cpu(output)
+            self.assertIs(output["input_features"], pixels)
+            items = [
+                MultimodalDataItem(modality=modality, feature=pixels)
+                for modality in (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
+            ]
+            image, video, audio = proc._postprocess_mm_items_before_transport(
+                items, images=None
+            )
+            for sent in (
+                artifact_pixels,
+                output["pixel_values"],
+                output["pixel_values_videos"],
+                image.feature,
+                video.feature,
+            ):
+                with self.subTest(dtype=dtype):
+                    self.assertEqual(sent.dtype, dtype)
+                    received = materialize_multimodal_features(
+                        [sent], device=torch.device("cpu"), dtype=dtype
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            received.view(torch.int16), expected.view(torch.int16)
+                        )
+                    )
+            self.assertIs(audio.feature, pixels)
+
+    def test_full_precision_model_keeps_fp32_pixels(self):
+        pixels = self._pixels()
+        for model_dtype in (torch.float32, None):
+            proc = self._make(model_dtype)
+            (item,) = proc._postprocess_mm_items_before_transport(
+                [MultimodalDataItem(modality=Modality.IMAGE, feature=pixels)],
+                images=None,
+            )
+            self.assertIs(item.feature, pixels)
+
+    def test_pre_sm80_gpu_keeps_fp32_pixels(self):
+        """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
+        rounded to bf16 first would reach the vision tower with other bits."""
+        with patch.object(base_processor, "is_cuda", return_value=True):
+            with patch.object(
+                base_processor, "get_device_sm", side_effect={0: 80, 1: 75}.__getitem__
+            ):
+                for dtype in (torch.bfloat16, torch.float16):
+                    self.assertIsNone(_pixel_values_transport_dtype(dtype, 1))
+            with patch.object(base_processor, "get_device_sm", return_value=80):
+                self.assertIs(
+                    _pixel_values_transport_dtype(torch.bfloat16, 0), torch.bfloat16
+                )
+
+    def test_get_mm_processor_binds_model_dtype_after_construction(self):
+        """A processor whose constructor takes no extra keyword arguments still
+        builds, and without the model dtype it silently keeps sending fp32."""
+
+        class ExplicitConstructor(QwenVLImageProcessor):
+            def __init__(self, hf_config, server_args, _processor, transport_mode):
+                pass
+
+        with (
+            patch.object(
+                multimodal_processor,
+                "get_mm_processor_cls",
+                return_value=ExplicitConstructor,
+            ),
+            patch.object(base_processor, "is_cuda", return_value=True),
+            patch.object(
+                base_processor, "get_device_sm", side_effect={0: 75, 1: 80}.__getitem__
+            ),
+        ):
+            proc = multimodal_processor.get_mm_processor(
+                hf_config=None,
+                server_args=SimpleNamespace(base_gpu_id=1),
+                processor=None,
+                transport_mode=None,
+                model_config=SimpleNamespace(dtype=torch.bfloat16),
+            )
+        self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":
