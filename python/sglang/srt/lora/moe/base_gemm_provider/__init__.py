@@ -110,6 +110,13 @@ def select_provider_cls(
                 if expert_major
                 else CuteDslNvFp4ContiguousProvider
             )
+        case "cutedsl_w4a16", "nvfp4":
+            # One provider: FlashInfer's row sort serves either plan layout.
+            from sglang.srt.lora.moe.base_gemm_provider.cutedsl_w4a16 import (
+                CuteDslNvFp4W4A16Provider,
+            )
+
+            return CuteDslNvFp4W4A16Provider
         case "cutedsl", "mxfp8":
             from sglang.srt.lora.moe.base_gemm_provider.cutedsl_blockscaled import (
                 CuteDslMxfp8ContiguousProvider,

@@ -2440,6 +2440,9 @@ def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
     """Whether ``backend`` keeps W4A16 NVFP4 MoE layers' 16-bit activations."""
     if backend.is_marlin() or backend.is_lora_marlin():
         return True
+    if backend == MoeRunnerBackend.LORA_CUTEDSL:
+        # Its W4A16 provider takes these layers (lora/moe/families.py).
+        return True
     if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
         return False
     # The CuTe DSL masked GEMM behind DeepEP has no W4A16 path.

@@ -36,25 +36,30 @@ def default_vendor(family: str) -> str:
     return _VENDORS[family][0]
 
 
-def resolve_vendor(family: str, vendor: str) -> str:
+def resolve_vendor(family: str, vendor: str, base_layer: FusedMoE) -> str:
     vendors = _VENDORS[family]
-    if vendor in vendors:
-        return vendor
-    fallback = _SAME_LAYOUT_VENDOR.get(family)
-    if fallback is None:
-        raise NotImplementedError(
-            f"{family.upper()} MoE LoRA has no base-GEMM vendor for "
-            f"--moe-runner-backend lora_{vendor}; use "
-            + " or ".join(f"lora_{v}" for v in vendors)
+    if vendor not in vendors:
+        fallback = _SAME_LAYOUT_VENDOR.get(family)
+        if fallback is None:
+            raise NotImplementedError(
+                f"{family.upper()} MoE LoRA has no base-GEMM vendor for "
+                f"--moe-runner-backend lora_{vendor}; use "
+                + " or ".join(f"lora_{v}" for v in vendors)
+            )
+        logger.info_once(
+            "MoE LoRA base-GEMM vendor %r serves no %s layers; this layer "
+            "family uses %r, which reads the same weight layout",
+            vendor,
+            family,
+            fallback,
         )
-    logger.info_once(
-        "MoE LoRA base-GEMM vendor %r serves no %s layers; this layer "
-        "family uses %r, which reads the same weight layout",
-        vendor,
-        family,
-        fallback,
-    )
-    return fallback
+        vendor = fallback
+    if family == "nvfp4" and vendor == "cutedsl":
+        from sglang.srt.lora.moe.quant_info import nvfp4_keeps_bf16_activations
+
+        if nvfp4_keeps_bf16_activations(base_layer.quant_method.quant_config):
+            return "cutedsl_w4a16"
+    return vendor
 
 
 # ModelConfig.quantization -> family; native fp8 means the 128-block layout.

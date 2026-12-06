@@ -197,7 +197,7 @@ class MoeLoraRunner:
         config = base_layer.moe_runner_config
         activation = ActivationFn.parse(config.activation)
         vendor = resolve_vendor(
-            family, get_moe_runner_backend().value.removeprefix("lora_")
+            family, get_moe_runner_backend().value.removeprefix("lora_"), base_layer
         )
         plans = {}
         base_rows = _BASE_ONLY_ROWS.values()

@@ -70,12 +70,12 @@ class MoeLoraFp8QuantInfo(msgspec.Struct, kw_only=True):
         return quant_info
 
 
-def admit_k_tiles(scheme: str, quant_info) -> None:
-    """Both hidden and intermediate widths must be 128-aligned because each becomes K."""
+def admit_k_tiles(scheme: str, quant_info, multiple: int = 128) -> None:
+    """Hidden and intermediate widths each become K: both must align to its tile."""
     for name in ("hidden_size", "intermediate_size"):
-        if getattr(quant_info, name) % 128:
+        if getattr(quant_info, name) % multiple:
             raise NotImplementedError(
-                f"{scheme} MoE LoRA requires {name} % 128 == 0, "
+                f"{scheme} MoE LoRA requires {name} % {multiple} == 0, "
                 f"got {getattr(quant_info, name)}"
             )
 
@@ -191,6 +191,7 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
         elements_per_byte: int,
         scale_attr: str = "weight_scale_inv",
         sf_vec_size: int = 32,
+        k_multiple: int = 128,
         **extra,
     ):
         quant_info = cls(
@@ -204,7 +205,7 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
             hidden_size=int(base_layer.hidden_size),
             **extra,
         )
-        admit_k_tiles(scheme, quant_info)
+        admit_k_tiles(scheme, quant_info, k_multiple)
         for name, scale, rows, k in (
             (
                 "w13_scale",
@@ -301,8 +302,9 @@ class MoeLoraNvFp4QuantInfo(MoeLoraBlockScaledQuantInfo):
     def from_layer(cls, base_layer: FusedMoE) -> MoeLoraNvFp4QuantInfo:
         if getattr(base_layer.quant_method.quant_config, "is_w4a16", False):
             raise ValueError(
-                "lora_cutedsl does not support W4A16_NVFP4 experts. "
-                "Use --moe-runner-backend lora_marlin."
+                "W4A16_NVFP4 experts carry no activation scales for the W4A4 "
+                "block-scaled GEMM; lora_cutedsl reads them with BF16 activations "
+                "(MoeLoraNvFp4A16QuantInfo)."
             )
         mode = nvfp4_activation_scale_mode(base_layer)
         recipe = None
@@ -330,6 +332,49 @@ class MoeLoraNvFp4QuantInfo(MoeLoraBlockScaledQuantInfo):
             act_scale_mode=mode,
             recipe=recipe,
             **input_scales,
+        )
+
+
+def nvfp4_keeps_bf16_activations(quant_config) -> bool:
+    """Whether lora_cutedsl serves an NVFP4 layer with BF16 activations (W4A16)."""
+    return bool(
+        getattr(quant_config, "is_w4a16", False)
+        or envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+    )
+
+
+class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
+    """ModelOpt NVFP4 experts read with BF16 activations: no activation scale, and one
+    FP32 global weight scale per expert that the gate and up halves share."""
+
+    w13_global_scale: torch.Tensor  # fp32 [E]
+    w2_global_scale: torch.Tensor  # fp32 [E]
+    top_k: int  # the input gather of the gate/up GEMM is compiled for it
+
+    @classmethod
+    def from_layer(cls, base_layer: FusedMoE) -> MoeLoraNvFp4A16QuantInfo:
+        num_local_experts = int(base_layer.num_local_experts)
+        w13_global = base_layer.w13_weight_scale_2.float().reshape(
+            num_local_experts, -1
+        )
+        untied = int((w13_global != w13_global[:, :1]).any(dim=1).sum())
+        if untied:
+            raise NotImplementedError(
+                f"{untied} of {num_local_experts} local experts have different gate "
+                "and up global weight scales; the W4A16 CuTe DSL GEMM applies one "
+                "per expert to both halves."
+            )
+        # Packed pairs take K % 16 for whole scale groups; the provider admits the rest.
+        return cls._from_layer(
+            base_layer,
+            scheme="NVFP4 W4A16",
+            elements_per_byte=2,
+            scale_attr="weight_scale",
+            sf_vec_size=16,
+            k_multiple=16,
+            w13_global_scale=w13_global[:, 0].contiguous(),
+            w2_global_scale=base_layer.w2_weight_scale_2.float().reshape(-1),
+            top_k=int(base_layer.moe_runner_config.top_k),
         )
 
 
