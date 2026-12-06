@@ -364,6 +364,7 @@ class TemplateManager:
                     roles=(template["user"], template["assistant"]),
                     sep_style=sep_style,
                     sep=template.get("sep", "\n"),
+                    sep2=template.get("sep2"),
                     stop_str=template["stop_str"],
                 ),
                 override=True,
