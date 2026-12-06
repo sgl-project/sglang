@@ -15,6 +15,7 @@ do not sit near the 1.5x threshold.
 
 import sys
 import unittest
+from unittest import mock
 
 import pytest
 import torch
@@ -22,6 +23,22 @@ import torch
 from sglang.multimodal_gen.test.quality_tier_admission import (
     assert_error_no_worse_than_reference,
 )
+
+
+class TestFusedLinearGeluPlatformAdmission(unittest.TestCase):
+    def test_musa_keeps_reference_path(self):
+        from sglang.kernels.ops.diffusion.sites import fused_linear_gelu_site
+
+        module = torch.nn.Module()
+        with mock.patch.object(
+            fused_linear_gelu_site, "platform_key", return_value="musa"
+        ):
+            fused_linear_gelu_site.FUSED_LINEAR_GELU.mark(module)
+
+        self.assertNotIn(
+            fused_linear_gelu_site.FUSED_LINEAR_GELU.marker_attr,
+            module.__dict__,
+        )
 
 
 def _dit_activations(rows: int, cols: int) -> torch.Tensor:

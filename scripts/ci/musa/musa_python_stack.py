@@ -9,6 +9,10 @@ import logging
 import re
 import site
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from packaging.tags import Tag
 
 CORE_DISTRIBUTIONS = (
     "torch",
@@ -29,6 +33,12 @@ OPTIONAL_VENDOR_DISTRIBUTIONS = (
 )
 
 OPTIONAL_STACK_DISTRIBUTIONS = ("setuptools",)
+
+# The MUSA Torch stack keeps NumPy below 2. datasets 4.1 and newer require
+# pyarrow 21 or newer, whose wheels import only with NumPy 2. Keep the last
+# compatible pair in the CI constraints so dependency resolution cannot upgrade
+# into a runtime-incompatible combination.
+NUMPY1_DATASETS_CONSTRAINTS = ("datasets==4.0.0", "pyarrow<16")
 
 # compressed-tensors 0.16+ requires Torch 2.10+, while the older MUSA runner
 # stack uses Torch 2.9. Keep this mapping explicit instead of globally pinning
@@ -87,6 +97,7 @@ def build_constraints() -> list[str]:
         pins.append(f"{name}=={version}")
 
     pins.append(f"compressed-tensors=={compressed_tensors_version(versions['torch'])}")
+    pins.extend(NUMPY1_DATASETS_CONSTRAINTS)
     return sorted(pins, key=str.casefold)
 
 
@@ -107,6 +118,26 @@ def validate_core_versions(versions: dict[str, str]) -> None:
             "Torch and Torch-MUSA lines do not match: "
             f"torch={versions['torch']}, torch-musa={versions['torch-musa']}"
         )
+
+
+def select_compatible_wheel(
+    wheels: list[Path],
+    *,
+    supported_tags: frozenset[Tag] | None = None,
+) -> Path | None:
+    from packaging.tags import sys_tags
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+
+    if supported_tags is None:
+        supported_tags = frozenset(sys_tags())
+    for wheel in wheels:
+        try:
+            _, _, _, wheel_tags = parse_wheel_filename(wheel.name)
+        except InvalidWheelFilename:
+            continue
+        if not wheel_tags.isdisjoint(supported_tags):
+            return wheel
+    return None
 
 
 def triton_metadata() -> dict[str, object]:
@@ -217,6 +248,9 @@ def parse_args() -> argparse.Namespace:
     constraints = subparsers.add_parser("constraints")
     constraints.add_argument("--output", type=Path, required=True)
 
+    select_wheel = subparsers.add_parser("select-compatible-wheel")
+    select_wheel.add_argument("wheels", type=Path, nargs="+")
+
     verify = subparsers.add_parser("verify")
     verify.add_argument("--expected-triton-version", required=True)
     verify.add_argument("--require-driver", action="store_true")
@@ -232,6 +266,11 @@ def main() -> None:
     try:
         if args.command == "constraints":
             write_constraints(args.output)
+        elif args.command == "select-compatible-wheel":
+            selected = select_compatible_wheel(args.wheels)
+            if selected is None:
+                raise SystemExit(1)
+            print(selected)
         else:
             verify_stack(
                 expected_triton_version=args.expected_triton_version,

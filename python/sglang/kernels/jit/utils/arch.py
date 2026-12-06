@@ -176,6 +176,15 @@ def resolve_compile_arch(
 
 def get_default_target_flags(arch: CompileArch | None = None) -> List[str]:
     """Default compile flags for `arch`, defaulting to the detected local GPU."""
+    if is_musa_runtime():
+        if arch is None:
+            arch = get_compile_arch()
+        return [
+            arch.jit_flag,
+            "-std=c++20",
+            "-O3",
+            "-DUSE_MUSA=1",
+        ]
     if is_hip_runtime():
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
         # Detect FP8 type based on GPU architecture
