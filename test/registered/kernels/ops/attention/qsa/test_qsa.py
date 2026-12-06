@@ -2353,5 +2353,125 @@ def test_qsa_large_fp8_prefill_float_reference(head_dim, heads):
         torch.testing.assert_close(actual[row].double(), expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("eager_mixed_as_extend", [False, True])
+def test_qsa_mixed_batch_allows_unaligned_decode_prefixes_and_compresses_ring(
+    eager_mixed_as_extend,
+):
+    """MIXED batches (and eager MIXED rewritten to EXTEND) carry 1-token decode
+    rows whose prefix_lens are not multiples of compress_ratio."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ratio, head_dim = COMPRESS_RATIO, 16
+    max_reqs, max_seq, max_compressed = 8, 20, 64
+
+    key_state_buf = torch.zeros(max_reqs * ratio, 1, head_dim, device=device)
+    rope_pos_buf = torch.zeros(max_reqs * ratio, 3, dtype=torch.long, device=device)
+    compressed_k_buf = torch.zeros(max_compressed, 1, head_dim, device=device)
+
+    class _Pool:
+        qsa_compress_ratio = ratio
+        qsa_block_topk = BLOCK_TOPK
+        qsa_compressed_page_size = 16
+        qsa_rope_position_buffer = rope_pos_buf
+
+        def get_qsa_key_state_buffer(self, layer_id):
+            return key_state_buf
+
+        def set_qsa_key_state_buffer(self, layer_id, slots, values):
+            key_state_buf[slots] = values
+
+        def set_qsa_rope_position_buffer(self, slots, positions):
+            if positions.ndim == 1:
+                positions = positions.long().unsqueeze(1).expand(-1, 3)
+            else:
+                positions = positions.long().transpose(0, 1)
+            rope_pos_buf[slots] = positions
+
+        def set_qsa_compressed_k_buffer(self, layer_id, locs, values):
+            compressed_k_buf[locs] = values
+
+    pool = _Pool()
+    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend.device = device
+    backend.compress_ratio = ratio
+    backend.qsa_profile = None
+    backend.req_to_token = (
+        torch.arange(max_reqs * max_seq, device=device, dtype=torch.int32).view(
+            max_reqs, max_seq
+        )
+        + 4
+    )
+    backend.token_to_kv_pool = pool
+    backend.should_reuse_mtp_sparse_indices = lambda fb: False
+    backend._can_defer_block_expansion = lambda mode: False
+    backend._is_speculative_paged_mode = lambda mode: False
+    backend._require_chain_speculation = lambda mode, spec: None
+
+    # Pre-populate pending ring for req_pool_idx=2 (prefix_len=9 -> 8 is pending)
+    # and req_pool_idx=3 (prefix_len=11 -> 8, 9, 10 are pending).
+    torch.manual_seed(7)
+    req2_k = torch.randn(10, 1, head_dim, device=device)
+    req3_k = torch.randn(12, 1, head_dim, device=device)
+    key_state_buf[2 * ratio + 0] = req2_k[8]
+    rope_pos_buf[2 * ratio + 0] = 8
+    for offset, pos in enumerate([8, 9, 10]):
+        key_state_buf[3 * ratio + offset] = req3_k[pos]
+        rope_pos_buf[3 * ratio + offset] = pos
+
+    req0_k = torch.randn(16, 1, head_dim, device=device)
+    token_k = torch.cat([req0_k, req2_k[9:10], req3_k[11:12]], dim=0)
+    positions = torch.cat(
+        [
+            torch.arange(16, device=device),
+            torch.tensor([9, 11], device=device),
+        ]
+    )
+
+    fb = SimpleNamespace(
+        forward_mode=(
+            ForwardMode.EXTEND if eager_mixed_as_extend else ForwardMode.MIXED
+        ),
+        eager_mixed_as_extend=eager_mixed_as_extend,
+        seq_lens=torch.tensor([16, 10, 12], device=device, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([16, 10, 12], dtype=torch.int32),
+        extend_seq_lens=torch.tensor([16, 1, 1], device=device, dtype=torch.int32),
+        extend_seq_lens_cpu=[16, 1, 1],
+        req_pool_indices=torch.tensor([1, 2, 3], device=device, dtype=torch.int32),
+        positions=positions,
+        mrope_positions=None,
+        input_ids=torch.zeros(18, device=device, dtype=torch.long),
+        out_cache_loc=torch.arange(18, device=device, dtype=torch.int32),
+    )
+
+    metadata = backend._metadata_from_forward_batch(fb).indexer_metadata
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    indexer = QSAIndexer.__new__(QSAIndexer)
+    indexer.layer_id = 0
+    indexer.compress_ratio = ratio
+    indexer._use_fused_compress = lambda _pool: False
+    indexer._rope_from_matrix = lambda pos: pos[:, 0]
+    indexer.normalize_compressed_keys = lambda pooled, rope_pos: (
+        pooled + rope_pos.to(pooled.dtype)[:, None, None]
+    )
+
+    indexer.update_key_state_and_compress(token_k, positions, positions, metadata)
+
+    # Req 0 (prefill 0..15): 4 groups written to slots (20+4)//4 ..
+    for b in range(4):
+        slot = int(backend.req_to_token[1, b * ratio]) // ratio
+        expected = req0_k[b * ratio : (b + 1) * ratio].mean(dim=0) + (b * ratio)
+        torch.testing.assert_close(compressed_k_buf[slot], expected)
+
+    # Req 2 (decode pos 9): buffered at ring slot 2*ratio + 1, no completed group.
+    torch.testing.assert_close(key_state_buf[2 * ratio + 1], req2_k[9])
+
+    # Req 3 (decode pos 11): buffered at ring slot 3*ratio + 3 and group [8..11] compressed.
+    torch.testing.assert_close(key_state_buf[3 * ratio + 3], req3_k[11])
+    req3_slot2 = int(backend.req_to_token[3, 8]) // ratio
+    expected_req3 = req3_k[8:12].mean(dim=0) + 8
+    torch.testing.assert_close(compressed_k_buf[req3_slot2], expected_req3)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

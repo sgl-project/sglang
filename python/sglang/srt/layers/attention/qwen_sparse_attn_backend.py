@@ -703,19 +703,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise ValueError("QSA extend write plan requires extend_seq_lens")
         extend_lens = extend_lens.long()[: lengths.numel()]
         prefix_lens = (lengths - extend_lens).clamp_min(0)
-        # Prefix sharing is page-granular and the page is a ratio
-        # multiple, so a matched prefix always covers whole groups. A
-        # misaligned prefix would leave a shared group half-written.
+        is_mixed = forward_batch.forward_mode.is_mixed() or getattr(
+            forward_batch, "eager_mixed_as_extend", False
+        )
+        # Prefix sharing is page-granular and the page is a ratio multiple, so
+        # pure extend chunks always start on a group boundary. MIXED batches
+        # also carry 1-token decode rows whose prefix_lens are arbitrary.
         # As in _qsa_write_plan, skip the CPU-fallback assertion on NPU.
         if not _is_npu:
-            torch._assert_async((prefix_lens % ratio == 0).all())
+            if is_mixed:
+                torch._assert_async(
+                    ((prefix_lens % ratio == 0) | (extend_lens == 1)).all()
+                )
+            else:
+                torch._assert_async((prefix_lens % ratio == 0).all())
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
         capacity = int(forward_batch.input_ids.numel()) // ratio + int(lengths.numel())
         row_token_starts = torch.cumsum(extend_lens, 0) - extend_lens
+        in_chunk_start_blocks = (prefix_lens + ratio - 1) // ratio
         return self._qsa_write_plan(
             token_slot_table=token_slot_table,
-            start_blocks=prefix_lens // ratio,
+            start_blocks=in_chunk_start_blocks,
             end_blocks=end_blocks,
             capacity=capacity,
             compress_ratio=ratio,
@@ -821,6 +830,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         decode_logical_positions = None
         pending_ring_slots = None
         compress_group_ring_locs = None
+        ring_write_locs = None
         extend_rope_matrix = None
         write_locs, group_positions, group_sequence_ids, group_member_rows = (
             self._qsa_build_write_plan(
@@ -831,6 +841,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         )
         decode_like = speculative_paged or forward_batch.forward_mode.is_decode()
+        is_mixed = not decode_like and (
+            forward_batch.forward_mode.is_mixed()
+            or getattr(forward_batch, "eager_mixed_as_extend", False)
+        )
+        mixed_prefix_lens = None
+        if is_mixed and forward_batch.extend_seq_lens is not None:
+            mixed_prefix_lens = (
+                sequence_lengths.long()
+                - forward_batch.extend_seq_lens.long()[: sequence_lengths.numel()]
+            ).clamp_min(0)
         if decode_like:
             decode_logical_positions = (
                 logical_positions.to(torch.int32)
@@ -861,9 +881,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
                 is_extend=group_member_rows is not None,
+                prefix_lens=mixed_prefix_lens,
             )
-            if write_locs.numel():
-                if group_member_rows is not None:
+            if group_member_rows is not None:
+                if write_locs.numel():
                     rope_source = (
                         forward_batch.mrope_positions
                         if forward_batch.mrope_positions is not None
@@ -872,13 +893,36 @@ class QwenSparseAttnBackend(AttentionBackend):
                     extend_rope_matrix = build_rope_position_matrix(
                         rope_source, token_to_batch_idx.numel()
                     )
-                else:
+                if mixed_prefix_lens is not None:
+                    ratio = self.token_to_kv_pool.qsa_compress_ratio
+                    ring_blocks = mixed_prefix_lens // ratio
+                    end_blocks = sequence_lengths.long() // ratio
+                    has_ring_complete = (mixed_prefix_lens % ratio != 0) & (
+                        end_blocks > ring_blocks
+                    )
+                    rows_idx = torch.arange(
+                        sequence_lengths.numel(),
+                        device=sequence_lengths.device,
+                        dtype=torch.long,
+                    )
+                    ring_write_locs = torch.where(
+                        has_ring_complete,
+                        token_slot_table[rows_idx, ring_blocks * ratio].long() // ratio,
+                        torch.zeros_like(ring_blocks),
+                    ).to(torch.int32)
                     compress_group_ring_locs = build_group_ring_slots(
                         req_pool_indices=row_req_pool_indices,
-                        group_end_positions=group_positions.long(),
-                        sequence_ids=group_sequence_ids.long(),
-                        compress_ratio=self.compress_ratio,
+                        group_end_positions=ring_blocks * ratio + (ratio - 1),
+                        sequence_ids=rows_idx,
+                        compress_ratio=ratio,
                     )
+            elif write_locs.numel():
+                compress_group_ring_locs = build_group_ring_slots(
+                    req_pool_indices=row_req_pool_indices,
+                    group_end_positions=group_positions.long(),
+                    sequence_ids=group_sequence_ids.long(),
+                    compress_ratio=self.compress_ratio,
+                )
         prefill_tp_layout = None
         if (
             _is_npu
@@ -917,6 +961,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             decode_logical_positions=decode_logical_positions,
             pending_ring_slots=pending_ring_slots,
             compress_group_ring_locs=compress_group_ring_locs,
+            ring_write_locs=ring_write_locs,
             extend_rope_matrix=extend_rope_matrix,
             defer_block_expansion=(
                 self._can_defer_block_expansion(forward_batch.forward_mode)
