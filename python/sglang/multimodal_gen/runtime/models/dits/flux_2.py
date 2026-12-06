@@ -102,6 +102,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
+_is_rocm = current_platform.is_rocm()
 
 _get_qkv_projections = get_qkv_projections
 
@@ -926,6 +927,15 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
+        # On ROCm, pass a caller-owned output buffer to opt in to the Triton
+        # head merge, which writes only into a given buffer; without one, the
+        # merge stays on the default path. The joint output is split into
+        # text and image afterwards, so any [B, S_local, H, D] buffer serves.
+        attn_output = None
+        if _is_rocm:
+            attn_output = query.new_empty(
+                (*query.shape[:2], self.local_heads, self.head_dim)
+            )
         hidden_states = self.attn(
             query,
             key,
@@ -933,6 +943,7 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
             num_replicated_prefix=num_replicated_prefix,
+            output=attn_output,
         )
 
         hidden_states = hidden_states.flatten(2, 3)
@@ -1137,13 +1148,16 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self.mlp_act_fn(mlp_hidden_states, out=gemm_input[..., attn_dim:])
 
         attn_out = None
-        if packed_input and attn_mask is None and attn_mask_meta is None:
+        if packed_input:
             attn_out = gemm_input[..., :attn_dim].unflatten(
                 -1, (self.local_heads, self.head_dim)
             )
-            if not self.attn.forward_into(query, key, value, attn_out):
-                attn_out = None
-        if attn_out is None:
+        if (
+            attn_out is None
+            or attn_mask is not None
+            or attn_mask_meta is not None
+            or not self.attn.forward_into(query, key, value, attn_out)
+        ):
             hidden_states = self.attn(
                 query,
                 key,
@@ -1151,10 +1165,11 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
                 num_replicated_prefix=num_replicated_prefix,
+                output=attn_out,
             )
             hidden_states = hidden_states.flatten(2, 3)
             hidden_states = hidden_states.to(query.dtype)
-            if packed_input:
+            if packed_input and hidden_states.data_ptr() != gemm_input.data_ptr():
                 gemm_input[..., :attn_dim].copy_(hidden_states)
 
         if packed_input:
