@@ -719,11 +719,37 @@ def is_local_media_path(value: str) -> bool:
     return _allow_local_media_files and os.path.exists(value)
 
 
+_ASCII_WHITESPACE = "\t\n\f\r "
+_DELETE_ASCII_WHITESPACE = str.maketrans("", "", _ASCII_WHITESPACE)
+
+
+# WHATWG forgiving-base64 (https://infra.spec.whatwg.org/#forgiving-base64-decode),
+# which browsers use for data: URLs; unlike the spec, partial padding ("QQ=") decodes.
+def _decode_forgiving_base64(value: str) -> Optional[bytes]:
+    if any(c in value for c in _ASCII_WHITESPACE):
+        value = value.translate(_DELETE_ASCII_WHITESPACE)
+    elif len(value) % 4 == 0:
+        # Already normalized, and the caller's strict decode of it failed.
+        return None
+    if len(value) % 4 == 1:
+        # No padding makes this valid, so skip the copy and the decode.
+        return None
+    value += "=" * (-len(value) % 4)
+    try:
+        return pybase64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+
+
 def _decode_bare_base64(value: str) -> bytes:
+    # Whitespace removal only shortens the input, so this charge stays an upper bound.
     charge_base64(value)
     try:
         return pybase64.b64decode(value, validate=True)
     except ValueError as e:
+        decoded = _decode_forgiving_base64(value)
+        if decoded is not None:
+            return decoded
         if not value.startswith("/"):
             raise
         # Neither base64 nor an existing local file: say both.
