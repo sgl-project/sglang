@@ -59,18 +59,43 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_gro
 _original_similarity = None
 
 
+def _mount_cache_adapter(
+    *,
+    transformer: torch.nn.Module,
+    adapter: BlockAdapter,
+    cache_config: Optional[DBCacheConfig] = None,
+    calibrator_config=None,
+) -> None:
+    # cache-dit <= 1.5.1 marks the pipe's class as cached, blocking later mounts
+    # drop once the pinned cache-dit marks the pipe instance instead
+    pipe_cls = type(adapter.pipe)
+    adapter.pipe.__class__ = type(pipe_cls.__name__, (pipe_cls,), {})
+    cache_dit.enable_cache(
+        adapter,
+        cache_config=cache_config,
+        calibrator_config=calibrator_config,
+        parallelism_config=None,
+    )
+    transformer._sglang_cache_dit_adapter = adapter
+
+
 def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Module:
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    # Only the primary records a dual mount; its adapter releases both transformers
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
     cache_dit.disable_cache(target)
     if target is not transformer:
         del transformer._sglang_cache_dit_adapter
-    for name in ("_is_parallelized", "_parallelism_config"):
-        if hasattr(transformer, name):
-            delattr(transformer, name)
     return transformer
+
+
+def _release_existing_mounts(*transformers: torch.nn.Module) -> None:
+    # Remounting in place keeps the old hooks and silently drops the new config
+    for module in transformers:
+        if hasattr(module, "_sglang_cache_dit_adapter"):
+            disable_cache_on_transformer(module)
 
 
 def _patch_cache_dit_similarity():
@@ -649,26 +674,24 @@ def enable_cache_on_transformer(
     ):
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config)
+    _release_existing_mounts(transformer)
 
-    # Custom path: pass a pre-built BlockAdapter, bypassing the registry.
-    # Standard path: let enable_cache discover the registered adapter.
-    target = transformer
     if custom_adapter is not None:
-        target = custom_adapter
+        adapter = custom_adapter
         logger.info(
             "Enabling cache-dit on %s via custom BlockAdapter (%s).",
             model_name,
             custom_adapter.forward_pattern,
         )
-    cache_dit.enable_cache(
-        target,
+    else:
+        adapter = BlockAdapterRegister.get_adapter(transformer)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=adapter,
         cache_config=cache_config,
         calibrator_config=calibrator_config,
-        parallelism_config=None,
     )
-    if custom_adapter is not None:
-        transformer._sglang_cache_dit_adapter = custom_adapter
+    _mark_transformer_parallelized(transformer, parallelism_config)
 
     if parallelism_config is not None:
         context_manager = getattr(transformer, "_context_manager", None)
@@ -857,9 +880,6 @@ def enable_cache_on_dual_transformer(
     if parallelism_config is not None:
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config)
-    _mark_transformer_parallelized(transformer_2, parallelism_config)
-
     transformer_blocks_attr, transformer_2_blocks_attr = adapter_spec.blocks_attr
     transformer_blocks = getattr(transformer, transformer_blocks_attr, None)
     transformer_2_blocks = getattr(transformer_2, transformer_2_blocks_attr, None)
@@ -872,8 +892,10 @@ def enable_cache_on_dual_transformer(
             f"{transformer_2_blocks_attr}: {transformer_2_blocks is not None}"
         )
 
-    cache_dit.enable_cache(
-        BlockAdapter(
+    _release_existing_mounts(transformer, transformer_2)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=BlockAdapter(
             transformer=[transformer, transformer_2],
             blocks=[transformer_blocks, transformer_2_blocks],
             blocks_name=adapter_spec.blocks_name,
@@ -883,8 +905,9 @@ def enable_cache_on_dual_transformer(
             check_num_outputs=adapter_spec.check_num_outputs,
             has_separate_cfg=adapter_spec.has_separate_cfg and has_separate_cfg,
         ),
-        parallelism_config=None,
     )
+    _mark_transformer_parallelized(transformer, parallelism_config)
+    _mark_transformer_parallelized(transformer_2, parallelism_config)
 
     if parallelism_config is not None:
         for t in [transformer, transformer_2]:
