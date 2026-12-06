@@ -413,6 +413,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._bind_packed_weight_loaders(self.in_proj_ba)
         self._fused_in_proj_weight: Optional[torch.Tensor] = None
         self._fused_in_proj_qkvz_width = 0
+        self._fused_in_proj_min_tokens = 0
+        self._fused_in_proj_ba_contiguous = False
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
         self._fused_in_proj_sources = None
@@ -722,7 +724,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         return query, key, value, z, b, a
 
-    def finalize_fused_in_proj(self) -> None:
+    def finalize_fused_in_proj(self, *, output_alignment: int = 1) -> None:
         """Prepare one BF16 or FP8 GEMM for both input projections.
 
         BF16 parameters alias the packed rows. FP8 keeps the original layouts
@@ -762,10 +764,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # CPU offload stages registered parameters, but this derived cache
             # would remain on the host. Keep the separate-projection path.
             return
-        fused = torch.cat([qkvz.weight.data, ba.weight.data], dim=0).contiguous()
-        self._fused_in_proj_qkvz_width = qkvz.weight.shape[0]
-        qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
-        ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
+        qkvz_width, ba_width = qkvz.weight.shape[0], ba.weight.shape[0]
+        parts = [qkvz.weight.data, ba.weight.data]
+        padding = (-(qkvz_width + ba_width)) % output_alignment
+        if padding:
+            # Align activation rows for the packed GEMM and strided consumers.
+            # Padding is outside the parameter views and stays zero on updates.
+            parts.append(ba.weight.new_zeros((padding, ba.weight.shape[1])))
+        fused = torch.cat(parts, dim=0).contiguous()
+        self._fused_in_proj_qkvz_width = qkvz_width
+        self._fused_in_proj_ba_width = ba_width
+        qkvz.weight.data = fused[:qkvz_width]
+        ba.weight.data = fused[qkvz_width : qkvz_width + ba_width]
         self._fused_in_proj_weight = fused
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
@@ -898,17 +908,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             not _use_aiter
             and self._fused_in_proj_weight is not None
             and hidden_states.dtype == torch.bfloat16
-            # Measured on cuBLAS above ~1k rows:
-            # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
-            and hidden_states.shape[0] <= 1024
+            # cuBLAS does not consistently favor packing above 1k rows;
+            # larger prefills keep the separate projections.
+            and self._fused_in_proj_min_tokens <= hidden_states.shape[0] <= 1024
         ):
             fused_out = bf16_gemm_dispatch(
                 hidden_states, self._fused_in_proj_weight, None
             )
-            return (
-                fused_out[:, : self._fused_in_proj_qkvz_width],
-                fused_out[:, self._fused_in_proj_qkvz_width :],
-            )
+            split = self._fused_in_proj_qkvz_width
+            ba_out = fused_out[:, split : split + self._fused_in_proj_ba_width]
+            if self._fused_in_proj_ba_contiguous:
+                # The prefill gate consumer should not walk activation-wide rows.
+                ba_out = ba_out.contiguous()
+            return fused_out[:, :split], ba_out
 
         if (
             _is_cpu
@@ -1898,6 +1910,31 @@ class Qwen3_5ForCausalLM(nn.Module):
                     mxfp4,
                 )
 
+        # Hopper packing is opt-in: its prefill gain depends on the workload.
+        cuda_27b = (
+            _is_cuda
+            and get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "False")
+            and self.config.model_type == "qwen3_5_text"
+            and self.config.hidden_size == 5120
+            and self.config.linear_num_key_heads == 16
+            and self.config.linear_num_value_heads == 48
+            and self.config.linear_key_head_dim == 128
+            and self.config.linear_value_head_dim == 128
+            and get_parallel().tp_size == 1
+            and torch.cuda.get_device_capability()[0] == 9
+        )
+        if cuda_27b:
+            packed = 0
+            for module in self.modules():
+                if isinstance(module, Qwen3_5GatedDeltaNet):
+                    module.finalize_fused_in_proj(output_alignment=256)
+                    module._fused_in_proj_min_tokens = 256
+                    module._fused_in_proj_ba_contiguous = True
+                    packed += int(module._fused_in_proj_weight is not None)
+            logger.info(
+                "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
+            )
+
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         self.layers_to_capture = layers_to_capture
         for layer_id in self.layers_to_capture:
@@ -2433,6 +2470,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         return self.model.get_hidden_dim(module_name, layer_idx)
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if _is_cuda:
+            self.model.prepare_before_cuda_graph_capture(model_runner)
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
