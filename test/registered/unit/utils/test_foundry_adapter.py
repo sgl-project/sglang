@@ -252,6 +252,7 @@ class TestFoundryAdapter(CustomTestCase):
             ("enable_unified_cache_external_linker", True),
             ("debug_cuda_graph", True),
             (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
+            (envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE, True),
         ):
             with self.subTest(rejected_at_resolution=field):
                 api = _fake_api()
