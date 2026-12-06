@@ -54,6 +54,9 @@ class MlxAttentionKVPool:
 
     def set_kv(self, layer_id: int, slots: mx.array, k: mx.array, v: mx.array) -> None:
         """Scatter K/V into *slots* for one layer."""
+        if k.dtype != self.dtype:
+            k = k.astype(self.dtype)
+            v = v.astype(self.dtype)
         self.k_buffer[layer_id][slots] = k
         self.v_buffer[layer_id][slots] = v
 

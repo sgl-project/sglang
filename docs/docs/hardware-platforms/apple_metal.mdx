@@ -98,6 +98,104 @@ The MLX backend supports two quantization paths on Apple Silicon:
    ```
    The MLX backend silently ignores `--quantization mlx_q4` when the model is already quantized in its HF config (path 1), so the same flag is safe to pass either way.
 
+## KV cache dtype
+
+By default the MLX backend derives the attention-KV dtype from the model: the dequantized projection output for quantized weights (the quantization `scales` dtype), or the weight dtype otherwise. `--kv-cache-dtype` overrides it, which is the cheapest way to raise the context budget when a checkpoint's compute dtype is wider than the cache needs:
+
+```bash
+SGLANG_USE_MLX=1 python -m sglang.launch_server \
+  --model-path openbmb/MiniCPM5-15B-A2.5B-MLX \
+  --kv-cache-dtype bf16 \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph
+```
+
+- Supported values: `auto` (default, keep the inference above), `bf16`/`bfloat16`, `fp16`/`float16`, `fp32`/`float32`. `fp8_*`, `int8` and `nvfp4` need kernels Apple Silicon does not have and are rejected at startup instead of silently falling back.
+- Pool bytes per token scale with the dtype, so halving the width doubles how many tokens fit in the same memory. Startup prints the computed budget:
+  ```
+  Auto-sized attention KV pool: ... bytes_per_slot=28672, pool_size=...
+  ```
+- Attention also runs in the cache dtype (the batched-decode path casts queries, the prefill path hooks the model's `scaled_dot_product_attention`), because MLX would otherwise promote each cached token back to the model dtype on every call.
+- When the dtype differs from the queries, the fused AOT RoPE + pool-scatter kernel is skipped and the fallback RoPE path runs, so `SGLANG_MLX_USE_CUSTOM_ROPE=1` gives no speedup on that combination.
+- The model's advertised context length is unchanged: `--kv-cache-dtype` buys capacity, and a request still cannot exceed the server's `max_total_tokens` (see the 400 "maximum context length" message, which reports the KV-derived number).
+
+## Compute dtype and lm_head
+
+MLX runs `mx.quantized_matmul` in fp16/float32, but a bf16 activation makes it
+upcast to float32. A 4-bit export whose quantization `scales` are float32
+therefore propagates float32 through the entire residual stream, roughly
+halving decode speed. `openbmb/MiniCPM5-15B-A2.5B-MLX` is such an export, and
+its bf16 `lm_head` (130560x2048) is additionally read in full every decode
+step. Two load-time switches fix both:
+
+```bash
+SGLANG_USE_MLX=1 \
+SGLANG_MLX_COMPUTE_DTYPE=fp16 \
+SGLANG_MLX_QUANT_LM_HEAD_BITS=8 \
+python -m sglang.launch_server \
+  --model-path openbmb/MiniCPM5-15B-A2.5B-MLX \
+  --context-length 131072 --max-total-tokens 131072 \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph
+```
+
+- `SGLANG_MLX_COMPUTE_DTYPE=fp16` casts every float tensor to fp16 at load
+  (packed 4-bit weights stay uint32, and the router's selection-only
+  `e_score_correction_bias` keeps its dtype so routing cannot flip on a
+  rounding edge). On the MiniCPM5 checkpoint this alone takes single-stream
+  decode from 19 to 43 tok/s.
+- `SGLANG_MLX_QUANT_LM_HEAD_BITS=8` quantizes `lm_head` to 8 (or 4) bits:
+  510 MB to 271 MB, and 43 to 49 tok/s. 4 bits reaches ~53 tok/s but leaves
+  less accuracy headroom.
+- Pair the cast with `--kv-cache-dtype auto`. An explicit KV dtype that
+  differs from the compute dtype makes every attention call promote the
+  cached prefix back to one of the two, which costs about 3x attention time
+  at long context; startup warns when the two disagree.
+
+## Vendored model architectures
+
+mlx-lm builds every model by importing `mlx_lm.models.<model_type>`, so a
+checkpoint whose architecture has not landed upstream fails with
+`Model type <x> not supported.` The backend keeps the missing
+architectures in `python/sglang/srt/hardware_backend/mlx/models/` and
+registers them under that import name right before `mlx_lm.load`, which
+means the HF repo id works as-is — no `model_file` entry copied into the
+checkpoint and no `--trust-remote-code`.
+
+| `model_type` | Checkpoint | Notes |
+| --- | --- | --- |
+| `minicpm5_moe` | `openbmb/MiniCPM5-15B-A2.5B-MLX` | 28 layers, gated attention, 160 routed experts (top-16) + 1 shared expert, DeepSeek-V3 sigmoid routing, 4-bit affine. Loads in ~8.6 GB |
+
+```bash
+SGLANG_USE_MLX=1 python -m sglang.launch_server \
+  --model-path openbmb/MiniCPM5-15B-A2.5B-MLX \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph
+```
+
+Startup prints `Registered vendored MLX model architectures: minicpm5_moe`.
+The port validates the checkpoint key schema and the fused q/gate output
+width during load, so an incomplete or re-exported checkpoint fails
+instead of serving wrong logits. On-the-fly `--quantization mlx_q4` /
+`mlx_q8` are not applied to it: the repo already carries 4-bit weights.
+
+The checkpoint's chat template answers inside `<think>...</think>` and also
+exposes the `enable_thinking` toggle, so add `--reasoning-parser auto` to
+serve the block as `reasoning_content` instead of plain `content`
+(detection resolves it to `qwen3`; `deepseek-r1` splits the same tags):
+
+```bash
+SGLANG_USE_MLX=1 python -m sglang.launch_server \
+  --model-path openbmb/MiniCPM5-15B-A2.5B-MLX \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph
+```
+
+Without the flag both parsers are `None` — the default for every backend —
+and `</think>` is returned verbatim as part of the answer. The template also
+defines an XML tool syntax, so
+`--tool-call-parser auto` (detected as `minicpm5`) turns it into real
+`tool_calls`; a call cut off by `max_tokens` is returned as raw XML text
+instead, so leave headroom for the whole block.
+
 ## Unlimited-OCR v2
 
 [Unlimited-OCR-2](/cookbook/autoregressive/Baidu/Unlimited-OCR-2) runs on the standard PyTorch MPS runtime, without `SGLANG_USE_MLX`. The BF16 checkpoint is supported; quantized checkpoints are rejected on this path. DASH routing and sparse attention, the per-step page metadata, Page2D RoPE and the MoE experts run Metal kernels compiled with `torch.mps.compile_shader`; the remaining layers run PyTorch MPS operators.

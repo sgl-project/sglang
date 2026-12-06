@@ -282,7 +282,20 @@ class MLXAttentionWrapper(nn.Module):
         cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
         window = self._window_size
 
-        if ctx.aot.rope is not None and window is None:
+        # ``--kv-cache-dtype``: the AOT RoPE kernel's pool-scatter epilogue
+        # writes the pool's storage dtype, so it can only run when the queries
+        # already share it (a bf16-KV override on a float32 model takes the
+        # fallback path below).  ``kv_pool`` is optional on the rope context,
+        # hence the guarded lookup.
+        rope_ctx = ctx.aot.rope
+        rope_pool = (
+            getattr(rope_ctx, "kv_pool", None) if rope_ctx is not None else None
+        )
+        if (
+            rope_ctx is not None
+            and window is None
+            and (rope_pool is None or rope_pool.dtype == queries.dtype)
+        ):
             # AOT path: real .metallib RoPE + fused scatter into this layer's
             # pool buffer.
             queries, keys = self._rope_custom_aot(
@@ -291,7 +304,7 @@ class MLXAttentionWrapper(nn.Module):
                 values,
                 offsets,
                 ctx.full_kv_pool_index_by_layer[layer_idx],
-                ctx.aot.rope,
+                rope_ctx,
             )
         else:
             # Fallback: MLX's built-in mx.fast.rope. Used when the AOT kernel
@@ -330,6 +343,12 @@ class MLXAttentionWrapper(nn.Module):
         keys_b = mx.concatenate(all_k, axis=0)
         values_b = mx.concatenate(all_v, axis=0)
 
+        if keys_b.dtype != queries.dtype:
+            # ``--kv-cache-dtype``: run attention in the cache dtype instead of
+            # letting MLX promote the whole cached prefix back to the model
+            # dtype on every call (measured ~3x slower at 32k context).
+            queries = queries.astype(keys_b.dtype)
+
         output = mx.fast.scaled_dot_product_attention(
             queries,
             keys_b,
@@ -341,7 +360,10 @@ class MLXAttentionWrapper(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
         if gate is not None:
-            output = output * mx.sigmoid(gate)
+            # Gate in float32 like the model's own attention: a chunked prefill
+            # and a decode of the same token must produce the same output.
+            gate = mx.sigmoid(gate.astype(mx.float32)).astype(output.dtype)
+            output = output * gate
         return inner.o_proj(output)
 
     @staticmethod

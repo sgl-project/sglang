@@ -29,10 +29,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import psutil
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm import load as mlx_lm_load
+from mlx_lm.utils import load_config as mlx_lm_load_config
 from mlx_lm.utils import quantize_model as mlx_lm_quantize_model
 
 from sglang.srt.environ import envs
@@ -57,6 +59,12 @@ from sglang.srt.hardware_backend.mlx.kv_cache import (
     patch_model_attention,
     set_context,
     uses_sliding_window_attention,
+)
+from sglang.srt.hardware_backend.mlx.models import (
+    install_vendored_model_architectures,
+)
+from sglang.srt.hardware_backend.mlx.models.attention_dtype import (
+    install_attention_compute_dtype,
 )
 from sglang.srt.hardware_backend.mlx.remote_code_gate import (
     ensure_remote_code_allowed,
@@ -150,6 +158,30 @@ _MLX_QUANTIZATION_PRESETS: dict[str, tuple[int, int]] = {
 }
 _MLX_KV_FLOAT_DTYPES = {mx.float16, mx.bfloat16, mx.float32}
 
+# --kv-cache-dtype: only the float dtypes MLX can store and attend in. fp8 /
+# int8 KV caches need kernels Apple Silicon does not have, so they are rejected
+# instead of silently falling back to the model dtype.
+_MLX_KV_CACHE_DTYPES: dict[str, mx.Dtype | None] = {
+    "auto": None,
+    "bf16": mx.bfloat16,
+    "bfloat16": mx.bfloat16,
+    "fp16": mx.float16,
+    "float16": mx.float16,
+    "fp32": mx.float32,
+    "float32": mx.float32,
+}
+
+
+def resolve_mlx_kv_cache_dtype(kv_cache_dtype: str) -> mx.Dtype | None:
+    """Map ``--kv-cache-dtype`` to the MLX pool dtype (None = infer)."""
+    try:
+        return _MLX_KV_CACHE_DTYPES[kv_cache_dtype]
+    except KeyError:
+        raise ValueError(
+            f"--kv-cache-dtype={kv_cache_dtype!r} is not supported by the MLX "
+            f"backend; supported: {', '.join(sorted(_MLX_KV_CACHE_DTYPES))}"
+        ) from None
+
 
 class MlxModelRunner:
     """MLX model runner with radix-cache prefix sharing."""
@@ -161,6 +193,8 @@ class MlxModelRunner:
     _enable_sampling = False
     _sanitize_nan = False
     _deterministic_seeding = False
+    # None = infer the pool dtype from the model (see _get_attn_config).
+    _kv_cache_dtype = None
 
     def __init__(
         self,
@@ -174,6 +208,7 @@ class MlxModelRunner:
         enable_sampling: bool = False,
         sampling_rng_seed: int = 0,
         deterministic_seeding: bool = False,
+        kv_cache_dtype: str = "auto",
     ):
         self.model_path = model_path
         self.trust_remote_code = trust_remote_code
@@ -201,6 +236,11 @@ class MlxModelRunner:
         # mlx_lm.load() detects the config and instantiates QuantizedLinear
         # modules directly.
         self._quantization: str | None = quantization
+        # --kv-cache-dtype: None keeps the inferred compute dtype (default),
+        # an explicit float dtype halves/quarters pool bytes per slot.
+        self._kv_cache_dtype: mx.Dtype | None = resolve_mlx_kv_cache_dtype(
+            kv_cache_dtype
+        )
 
         # Optionally cap the buffer cache (recycled GPU buffers). MLX never
         # returns freed buffers to the OS, so without a cap the process
@@ -297,9 +337,11 @@ class MlxModelRunner:
         for layer_idx in self._cache_layout.attention_layer_indices:
             window = self._cache_layout.window_size(layer_idx)
             cache[layer_idx] = (
-                WindowedAttentionKVCache(window)
+                WindowedAttentionKVCache(window, dtype=self._kv_cache_dtype)
                 if window is not None
-                else ContiguousAttentionKVCache(max_seq_len=self._max_seq_len)
+                else ContiguousAttentionKVCache(
+                    max_seq_len=self._max_seq_len, dtype=self._kv_cache_dtype
+                )
             )
         return cache
 
@@ -509,6 +551,37 @@ class MlxModelRunner:
         model_dir = resolve_model_directory(self.model_path, revision=self.revision)
         ensure_remote_code_allowed(model_dir, self.trust_remote_code)
 
+        # Architectures mlx-lm does not ship yet are vendored in
+        # ``sglang.srt.hardware_backend.mlx.models`` and registered under
+        # their ``mlx_lm.models.<model_type>`` import name, which is how
+        # mlx_lm.load resolves the class.  The checkpoint's own config.json
+        # gates the work, so ordinary models never import a port; no-op when
+        # a release ships the architecture.
+        try:
+            checkpoint_model_type = mlx_lm_load_config(model_dir).get("model_type")
+        except Exception:
+            checkpoint_model_type = None
+            logger.debug(
+                "Could not read MLX config from %s; skipping vendored "
+                "architecture lookup",
+                model_dir,
+                exc_info=True,
+            )
+        installed = install_vendored_model_architectures(checkpoint_model_type)
+        if installed:
+            logger.info(
+                "Registered vendored MLX model architectures: %s",
+                ", ".join(installed),
+            )
+
+        # --kv-cache-dtype: prefill runs through the model's own attention, so
+        # hook its SDPA to compute in the cache dtype; otherwise MLX promotes
+        # the cached prefix back to the model dtype on every call.
+        if self._kv_cache_dtype is not None and checkpoint_model_type:
+            install_attention_compute_dtype(
+                checkpoint_model_type, self._kv_cache_dtype
+            )
+
         # We need the config dict to pass into quantize_model so it knows tied/embedding
         # layout. return_config=True is cheap and ignored when no quantization is requested.
         loaded = mlx_lm_load(
@@ -563,6 +636,7 @@ class MlxModelRunner:
         # Force-evaluate weights so mx.get_active_memory() reflects
         # actual usage before attention KV pool sizing.
         mx.eval(self.model.parameters())
+        self._apply_load_time_precision()
 
         load_time = time.time() - start_time
         logger.info(f"MLX model loaded in {load_time:.2f}s")
@@ -592,6 +666,146 @@ class MlxModelRunner:
             logger.info(
                 f"MLX SwiGLU activation fusion enabled: patched {n_patched} blocks"
             )
+
+    # Arithmetic dtypes MLX can actually run quantized matmul in. bf16 is not
+    # one of them: mx.quantized_matmul upcasts bf16 activations to fp32, so a
+    # bf16 residual stream means fp32 kernels for the whole forward pass.
+    _MLX_COMPUTE_DTYPE_ALIASES = {
+        "fp16": mx.float16,
+        "float16": mx.float16,
+        "half": mx.float16,
+        "bf16": mx.bfloat16,
+        "bfloat16": mx.bfloat16,
+    }
+    # Kept out of the dtype cast: selection-only router bias, where a rounding
+    # flip can change which experts a token routes to.
+    _DTYPE_CAST_SKIP_SUFFIXES = ("e_score_correction_bias",)
+
+    # Float dtypes a quantized checkpoint can be stored in, i.e. the ones the
+    # cast rewrites. Packed 4-bit weights (uint32) are never touched.
+    _MLX_CASTABLE_DTYPES = (mx.float32, mx.float16, mx.bfloat16)
+    # lm_head bit widths that were measured on this path. Other widths work in
+    # MLX but are not validated end to end, so they are rejected instead.
+    _MLX_LM_HEAD_BITS = (4, 8)
+    _MLX_LM_HEAD_GROUP_SIZE = 64
+
+    @staticmethod
+    def _module_bytes(module: Any) -> int:
+        return sum(
+            p.size * p.itemsize for _, p in tree_flatten(module.parameters())
+        )
+
+    def _cast_float_parameters(self, target: mx.Dtype) -> list[str]:
+        """Rewrite every float parameter to *target*; returns the old dtypes."""
+        flat = tree_flatten(self.model.parameters())
+        before = sorted(
+            {str(p.dtype) for _, p in flat if p.dtype in self._MLX_CASTABLE_DTYPES}
+        )
+
+        def cast(name: str, array: mx.array) -> mx.array:
+            if array.dtype not in self._MLX_CASTABLE_DTYPES or array.dtype == target:
+                return array
+            if name.endswith(self._DTYPE_CAST_SKIP_SUFFIXES):
+                return array
+            return array.astype(target)
+
+        self.model.update(tree_unflatten([(n, cast(n, p)) for n, p in flat]))
+        mx.eval(self.model.parameters())
+        return before
+
+    def _quantize_lm_head(self, bits: int) -> None:
+        """Quantize ``lm_head`` in place, skipping models without one."""
+        head_name = "lm_head"
+        head = getattr(self.model, head_name, None)
+        if head is None:
+            logger.warning(
+                "Model %s has no `lm_head`; skipping lm_head quantization",
+                type(self.model).__name__,
+            )
+            return
+        if hasattr(head, "scales"):
+            logger.info("lm_head is already quantized; skipping")
+            return
+
+        before = self._module_bytes(head)
+        nn.quantize(
+            self.model,
+            group_size=self._MLX_LM_HEAD_GROUP_SIZE,
+            bits=bits,
+            class_predicate=lambda path, module: path == head_name,
+        )
+        mx.eval(self.model.parameters())
+
+        # quantize() mutates the tree in place (and returns None on some MLX
+        # releases), so success is confirmed by the module it produced.
+        quantized = getattr(self.model, head_name, None)
+        if not hasattr(quantized, "scales"):
+            logger.warning(
+                "lm_head quantization matched no module (MLX %s); keeping the "
+                "exported head",
+                mx.__version__,
+            )
+            return
+        after = self._module_bytes(quantized)
+        logger.info(
+            "lm_head quantized to %d bits: %.0f MB -> %.0f MB (%.1f%%)",
+            bits,
+            before / 1024**2,
+            after / 1024**2,
+            100 * (1 - after / max(before, 1)),
+        )
+
+    def _apply_load_time_precision(self):
+        """Optionally narrow the loaded weights' compute dtype and lm_head.
+
+        ``SGLANG_MLX_COMPUTE_DTYPE=fp16`` casts every float tensor (packed
+        4-bit weights stay uint32) so the residual stream, the quantized
+        matmuls and attention all run in one narrow dtype. This is the
+        difference between ~20 and ~43 tok/s on MiniCPM5-15B-A2.5B: its
+        quantization scales are float32, which MLX otherwise propagates
+        through the whole network.
+
+        ``SGLANG_MLX_QUANT_LM_HEAD_BITS=4|8`` quantizes the vocabulary head
+        in place. The head is the largest tensor a decode step reads in full
+        (bf16 130560x2048 = 0.5 GB), so it dominates per-token bytes on a
+        bandwidth-bound Apple GPU.
+        """
+        dtype_name = (envs.SGLANG_MLX_COMPUTE_DTYPE.get() or "").strip().lower()
+        if dtype_name:
+            target = self._MLX_COMPUTE_DTYPE_ALIASES.get(dtype_name)
+            if target is None:
+                raise ValueError(
+                    "SGLANG_MLX_COMPUTE_DTYPE="
+                    f"{dtype_name!r} is not supported; use fp16, float16, "
+                    "bf16 or bfloat16"
+                )
+            before = self._cast_float_parameters(target)
+            logger.info(
+                "MLX compute dtype: cast float tensors %s -> %s",
+                ",".join(before) or "none",
+                target,
+            )
+            if self._kv_cache_dtype is not None and self._kv_cache_dtype != target:
+                # The pool and the projections now disagree, so every attention
+                # call promotes the cached prefix back to one of the two; that
+                # costs ~3x attention time at long context. ``auto`` infers the
+                # compute dtype and is what this cast is meant to be used with.
+                logger.warning(
+                    "--kv-cache-dtype=%s differs from the compute dtype %s; "
+                    "attention will promote the cached prefix on every call. "
+                    "Use --kv-cache-dtype auto with SGLANG_MLX_COMPUTE_DTYPE.",
+                    self._kv_cache_dtype,
+                    target,
+                )
+
+        bits = envs.SGLANG_MLX_QUANT_LM_HEAD_BITS.get()
+        if bits:
+            if bits not in self._MLX_LM_HEAD_BITS:
+                raise ValueError(
+                    "SGLANG_MLX_QUANT_LM_HEAD_BITS must be one of "
+                    f"{self._MLX_LM_HEAD_BITS} or 0 to disable, got {bits}"
+                )
+            self._quantize_lm_head(bits)
 
     def _attention_module_for_layer(self, layer_idx: int) -> Any:
         attn = getattr(
@@ -664,7 +878,10 @@ class MlxModelRunner:
                     f"but layer {layer_idx} has {config}. "
                     "Heterogeneous attention KV needs per-layer pools."
                 )
-        return first_config
+        n_kv_heads, head_dim, dtype = first_config
+        if self._kv_cache_dtype is not None:
+            dtype = self._kv_cache_dtype
+        return n_kv_heads, head_dim, dtype
 
     def _compute_pool_size(self, explicit_size: int | None) -> int:
         """Determine pool slot count (auto-size from available memory if needed)."""
