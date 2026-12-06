@@ -196,6 +196,7 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     build_load_config,
     dist_barrier_after_load,
+    get_kv_cache_scale_fingerprint,
     load_kv_cache_scales,
     load_model_with_memory_saver,
     maybe_downgrade_dtype_for_legacy_gpu,
@@ -1542,6 +1543,11 @@ class ModelRunner:
             kv_cache_dtype=get_model().kv_cache_dtype,
             device=self.device,
         )
+        self.kv_cache_scale_fingerprint = None
+        if get_memory().enable_hierarchical_cache:
+            self.kv_cache_scale_fingerprint = get_kv_cache_scale_fingerprint(
+                self.model, kv_cache_dtype=get_model().kv_cache_dtype
+            )
 
         self.sliding_window_size = resolve_sliding_window_size(
             self.model, self.model_config

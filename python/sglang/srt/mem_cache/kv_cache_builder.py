@@ -455,6 +455,7 @@ def build_kv_cache(
         disable=disable_radix_cache,
         req_to_token_pool=req_to_token_pool,
         token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+        kv_cache_scale_fingerprint=tp_worker.model_runner.kv_cache_scale_fingerprint,
         # When dcp enabled, kv_pool_allocator.page_size is page_size * dcp_size.
         # TreeCache.page_size should keep the same as allocator.page_size to
         # avoid kv page eviction conflicts.

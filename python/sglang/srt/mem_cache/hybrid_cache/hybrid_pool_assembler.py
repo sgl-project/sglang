@@ -303,6 +303,7 @@ def _build_cache_controller(
         enable_storage_metrics=enable_storage_metrics,
         host_memory_mode=memory.hicache_host_memory_mode,
         kv_storage=kv_storage,
+        kv_cache_scale_fingerprint=params.kv_cache_scale_fingerprint,
     )
 
 

@@ -43,6 +43,11 @@ from sglang.srt.arg_groups.kv_shard_hook import check_kv_shard_storage
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
+from sglang.srt.mem_cache.cache_representation import (
+    native_linear_state_descriptor,
+    representation_fingerprint,
+    validate_representation_topology,
+)
 from sglang.srt.mem_cache.cpp_utils.native_hash import ensure_native_hash
 from sglang.srt.mem_cache.hicache_key_scheme import (
     UnifiedKVPlan,
@@ -67,8 +72,10 @@ def storage_model_name(
     model_name: Optional[str],
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
+    *,
+    cache_representation_fingerprint: Optional[str] = None,
 ) -> str:
-    """Namespace storage keys by page format and the server's logical KV dtype."""
+    """Namespace storage keys by page format, logical dtype and representation."""
     if not isinstance(kv_cache_dtype, torch.dtype):
         raise ValueError(
             "HiCache storage keys require a resolved logical KV cache dtype, "
@@ -79,6 +86,8 @@ def storage_model_name(
         host_pool.storage_format_tag,
         f"dtype_{normalize_dtype(kv_cache_dtype)}",
     ]
+    if cache_representation_fingerprint is not None:
+        parts.append(cache_representation_fingerprint)
     return "-".join(part for part in parts if part)
 
 
@@ -373,6 +382,7 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
+    kv_cache_scale_fingerprint = None
 
     def __init__(
         self,
@@ -393,12 +403,15 @@ class HiCacheController:
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
+        kv_cache_scale_fingerprint: Optional[str] = None,
     ):
         self.tp_group = tp_group
         self.host_memory_mode = host_memory_mode
         # A unified pool's storage: copies are recorded on it, so a page move
         # waits for the copies that touch its pages.
         self.kv_storage = kv_storage
+        self.kv_cache_scale_fingerprint = kv_cache_scale_fingerprint
+        self.cache_representation_fingerprint = None
         self.attn_cp_group = attn_cp_group
         self.attn_tp_group = attn_tp_group
         self.pp_group = pp_group
@@ -927,6 +940,33 @@ class HiCacheController:
             return False
         return not self.storage_config.is_storage_writer
 
+    def _linear_state_descriptors(self) -> list[dict]:
+        """Read metadata of native persistent state pools, not running states."""
+        from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+        from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+
+        descriptors = []
+        for entry in getattr(self.mem_pool_host, "entries", ()):
+            if not isinstance(entry.host_pool, MambaPoolHost):
+                # Packed page envelopes retain the existing plan format tag.
+                continue
+            infos = entry.device_pool.get_device_pool_infos()
+            state_infos = [
+                info
+                for info in infos
+                if isinstance(info.buffer_info, MambaStateBufferInfo)
+            ]
+            if len(state_infos) != 1:
+                raise ValueError("Cannot identify native linear checkpoint layers.")
+            descriptors.append(
+                native_linear_state_descriptor(
+                    entry.host_pool,
+                    pool_name=str(getattr(entry.name, "value", entry.name)),
+                    layer_ids=state_infos[0].layer_ids,
+                )
+            )
+        return descriptors
+
     def _generate_storage_config(
         self,
         model_name: Optional[str] = None,
@@ -986,10 +1026,29 @@ class HiCacheController:
 
         attn_cp_rank, attn_cp_size = self.get_attn_cp_rank_and_size()
         dcp_size = get_parallel().attn_dcp_size
+        representation = representation_fingerprint(
+            getattr(self, "kv_cache_scale_fingerprint", None),
+            HiCacheController._linear_state_descriptors(self),
+        )
+        if representation is not None:
+            validate_representation_topology(
+                tp_size=tp_size,
+                pp_size=parallel.pp_size,
+                cp_size=attn_cp_size,
+                dcp_size=dcp_size,
+            )
+        # Recompute state metadata on attach; calibration is model-owned and
+        # remains available across detach/attach of the storage backend.
+        self.cache_representation_fingerprint = representation
+        if representation is not None:
+            logger.info("HiCache cache representation: %s", representation)
         # Token KV views carry the server's resolved logical dtype, including
         # FP8 variants that share a uint8 backing buffer.
         model_name = storage_model_name(
-            model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
+            model_name,
+            self.storage_host_pool,
+            getattr(anchor, "dtype", None),
+            cache_representation_fingerprint=representation,
         )
         storage_writer_override = None
         if kv_sharded_store:

@@ -366,6 +366,7 @@ class HybridCacheController(BaseHiCacheController):
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
+        kv_cache_scale_fingerprint: Optional[str] = None,
     ):
         startup_storage_backend = storage_backend
         self.is_kv_sharded = isinstance(
@@ -399,6 +400,7 @@ class HybridCacheController(BaseHiCacheController):
             enable_storage_metrics=enable_storage_metrics,
             host_memory_mode=host_memory_mode,
             kv_storage=kv_storage,
+            kv_cache_scale_fingerprint=kv_cache_scale_fingerprint,
         )
         # Hybrid transfer IDs span every component pool, including holes for
         # uncached layers that the anchor pool alone cannot describe.
