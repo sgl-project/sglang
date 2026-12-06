@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,9 @@ class Pi05PipelineConfig(PipelineConfig):
     action_expert_variant: str = "gemma_300m"
     max_token_len: int = 200
     action_horizon: int = 50
+    # Explicit server-side override for checkpoints whose config.json records a
+    # chunk_size that differs from the reference policy recipe.
+    action_horizon_override: int | None = None
     action_dim: int = 32
     state_dim: int = 32
     output_action_dim: int = 32
@@ -100,8 +104,36 @@ class Pi05PipelineConfig(PipelineConfig):
     )
 
     def __post_init__(self) -> None:
+        self._validate_action_horizon_override()
+        if self.action_horizon_override is not None:
+            self.action_horizon = self.action_horizon_override
         self._validate_cuda_graph_config()
         self._validate_int8_config()
+
+    def _validate_action_horizon_override(self) -> None:
+        if self.action_horizon_override is None:
+            return
+        if (
+            isinstance(self.action_horizon_override, bool)
+            or not isinstance(self.action_horizon_override, int)
+            or self.action_horizon_override <= 0
+        ):
+            raise ValueError("action_horizon_override must be a positive integer")
+
+    @staticmethod
+    def add_pipeline_cli_args(parser: argparse.ArgumentParser) -> None:
+        if any(action.dest == "action_horizon_override" for action in parser._actions):
+            return
+        parser.add_argument(
+            "--action-horizon",
+            type=int,
+            default=None,
+            dest="action_horizon_override",
+            help=(
+                "Override the action horizon adopted from the checkpoint's "
+                "chunk_size. Use 10 for the OpenPI pi05_libero recipe."
+            ),
+        )
 
     def _validate_int8_config(self) -> None:
         from sglang.multimodal_gen.runtime.vla.pi05_int8 import validate_int8_components
@@ -163,7 +195,11 @@ class Pi05PipelineConfig(PipelineConfig):
         self.action_expert_variant = payload.get(
             "action_expert_variant", self.action_expert_variant
         )
-        self.action_horizon = int(payload.get("chunk_size", self.action_horizon))
+        self._validate_action_horizon_override()
+        if self.action_horizon_override is None:
+            self.action_horizon = int(payload.get("chunk_size", self.action_horizon))
+        else:
+            self.action_horizon = self.action_horizon_override
         self.n_action_steps = int(payload.get("n_action_steps", self.n_action_steps))
         self.action_dim = int(payload.get("max_action_dim", self.action_dim))
         self.state_dim = int(payload.get("max_state_dim", self.state_dim))

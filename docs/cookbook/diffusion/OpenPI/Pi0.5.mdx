@@ -31,6 +31,8 @@ Supported public checkpoints:
 | `lerobot/pi05_base` | `base_0_rgb`, `left_wrist_0_rgb`, `right_wrist_0_rgb` | 32 | 32 | 50 | 10 |
 | `lerobot/pi05_libero_base` | `image`, `image2`, one empty camera | 8 | 7 | 50 | 10 |
 
+`lerobot/pi05_libero_base` records `chunk_size=50` in its `config.json`, while OpenPI's `pi05_libero` recipe uses an action horizon of 10. Pass `--action-horizon 10` to serve the LIBERO checkpoint with the reference horizon; otherwise the native pipeline adopts the checkpoint's 50.
+
 References:
 
 - [OpenPI](https://github.com/Physical-Intelligence/openpi)
@@ -67,9 +69,12 @@ Serve the LIBERO checkpoint:
 ```bash Command
 sglang serve lerobot/pi05_libero_base \
   --model-type diffusion \
+  --action-horizon 10 \
   --host 127.0.0.1 \
   --port 30000
 ```
+
+The checkpoint's `config.json` stores `chunk_size=50`, but the OpenPI `pi05_libero` recipe uses 10 actions. `--action-horizon 10` overrides the checkpoint value for the server, the `/v1/actions/metadata` response, and the action noise shape. Without the flag the server keeps the checkpoint's 50.
 
 These registered LeRobot checkpoints dispatch to the native `multimodal_gen` Pi0.5 pipeline automatically. The `--pipeline` / `--pipeline-class-name` flag is only an advanced override for local or private checkpoints that cannot be resolved from the model registry. Pi0.5 serving does not start a second SRT LLM serving engine.
 
@@ -98,7 +103,7 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 | `input.observation.state` | array or tensor object | Robot state vector. Use the same normalization convention as the OpenPI / LeRobot checkpoint. |
 | `input.observation.noise` | array or tensor object, optional | Initial action noise with shape `[action_horizon, action_dim]`. Use this for deterministic debugging. |
 | `parameters.num_inference_steps` | integer, optional | Flow-matching denoise steps. Defaults to `10`. |
-| `parameters.action_horizon` | integer, optional | Output action horizon. Defaults to the checkpoint config. |
+| `parameters.action_horizon` | integer, optional | Output action horizon. Must match the server's action horizon; override the checkpoint's `chunk_size` with the server `--action-horizon` flag. |
 | `parameters.action_dim` | integer, optional | Internal padded action dimension. Defaults to the checkpoint config. |
 | `runtime.return_timing` | boolean, optional | Return stage timing fields. Defaults to `true`. |
 | `runtime.prefix_cache` | boolean or `"auto"`, optional | Enable exact full-prefix lookup for this request when the server has `enable_global_prefix_cache=true`. Defaults to `"auto"`. |

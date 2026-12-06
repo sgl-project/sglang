@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 import dataclasses
 import json
 from types import SimpleNamespace
@@ -403,6 +404,71 @@ def test_server_args_validation_adopts_checkpoint_camera_layout(tmp_path):
         server_args,
     )
     assert sorted(params.images) == ["image", "image2"]
+
+
+def test_action_horizon_follows_checkpoint_without_override(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(_LIBERO_CHECKPOINT_CONFIG))
+    config = Pi05PipelineConfig()
+    config.validate_server_args(
+        SimpleNamespace(model_path=str(tmp_path), revision=None)
+    )
+
+    assert config.action_horizon == 50
+    assert config.n_action_steps == 10
+    assert action_metadata(_server_args(config))["output"]["action_horizon"] == 50
+
+
+def test_action_horizon_override_wins_over_checkpoint_chunk_size(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(_LIBERO_CHECKPOINT_CONFIG))
+    config = Pi05PipelineConfig(action_horizon_override=10)
+    config.validate_server_args(
+        SimpleNamespace(model_path=str(tmp_path), revision=None)
+    )
+    server_args = _server_args(config)
+
+    assert config.action_horizon == 10
+    assert config.n_action_steps == 10
+    assert action_metadata(server_args)["output"]["action_horizon"] == 10
+
+    image = np.zeros((224, 224, 3), dtype=np.uint8)
+    params = build_action_sampling_params(
+        {
+            "prompt": "pick up the bowl",
+            "observation.images.image": image,
+            "observation.images.image2": image,
+            "state": np.zeros(8, dtype=np.float32),
+            "observation.noise": np.zeros((10, 32), dtype=np.float32),
+        },
+        server_args,
+    )
+    assert params.action_horizon == 10
+
+
+def test_action_horizon_override_cli_arg():
+    parser = argparse.ArgumentParser()
+    Pi05PipelineConfig.add_pipeline_cli_args(parser)
+
+    assert parser.parse_args(["--action-horizon", "10"]).action_horizon_override == 10
+    assert parser.parse_args([]).action_horizon_override is None
+
+
+def test_action_horizon_cli_arg_is_registered_for_pi05_checkpoint():
+    from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
+        add_resolved_pipeline_config_cli_args,
+    )
+
+    parser = argparse.ArgumentParser()
+    add_resolved_pipeline_config_cli_args(
+        parser, argv=["serve", "lerobot/pi05_libero_base"]
+    )
+
+    assert parser.parse_args(["--action-horizon", "10"]).action_horizon_override == 10
+
+
+@pytest.mark.parametrize("value", [0, -1, True])
+def test_action_horizon_override_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="action_horizon_override"):
+        Pi05PipelineConfig(action_horizon_override=value)
 
 
 def test_checkpoint_without_config_keeps_defaults(tmp_path):
