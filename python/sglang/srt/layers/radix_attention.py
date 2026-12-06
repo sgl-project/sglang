@@ -214,7 +214,11 @@ class RadixAttention(nn.Module):
                 kwargs.get("idx_q") is not None and kwargs.get("head_cls") is None
             )
             output, idx_output = allocate_attention_outputs(
-                self, q, v, kwargs.get("idx_q") if is_sparse else None
+                self,
+                q,
+                v,
+                kwargs.get("idx_q") if is_sparse else None,
+                gated=kwargs.get("gate_sink") is not None,
             )
             return_lse = not is_sparse and bool(
                 kwargs.get("return_lse") or forward_batch.mha_return_lse
