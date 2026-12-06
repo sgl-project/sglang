@@ -25,9 +25,11 @@ from sglang.srt.mem_cache.hicache_storage import (
     SidecarPoolSpec,
     disabled_l3_layout,
     l3_page_span,
+    pool_is_rank_keyed,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.observability.metrics_collector import StorageMetrics
 
@@ -562,6 +564,8 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    rank_keyed_mha_drafts = True
+
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -1095,8 +1099,6 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             hicache_object_layout (pools, key prefix and parallelism metadata).
             Unsupported rank-sharded layouts return enabled=False with a reason.
         """
-        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-
         pools = []
         layout = {
             "enabled": True,
@@ -1111,9 +1113,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "pp_size": self.pp_size,
             },
         }
-        # MHA keys embed the tp rank, which one scheduler cannot enumerate. MLA keys
-        # only embed the pp stage; merge_l3_layouts joins the stages.
-        if not self.is_mla_backend:
+        # Rank-keyed KV embeds the tp rank, which one scheduler cannot enumerate.
+        # Shared keys only embed the pp stage; merge_l3_layouts joins the stages.
+        if pool_is_rank_keyed(PoolName.KV, None, self.storage_config):
             layout.update(
                 enabled=False,
                 reason="External L3 lookup requires rank-replicated/MLA pools",
@@ -1172,21 +1174,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     )
                 entry["trailing_pages"] = window
             pools.append(entry)
-        draft_pool = self.registered_pools.get(PoolName.DRAFT)
-        draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
-        # These auxiliary pools use TP-rank suffixes even with an MLA primary.
-        if (
-            PoolName.MAMBA in self.registered_pools
-            or (
-                draft_pool is not None
-                and not isinstance(draft_pool, MLATokenToKVPoolHost)
-            )
-            or (
-                draft_swa_pool is not None
-                and not isinstance(
-                    draft_swa_pool, (DeepSeekV4PagedHostPool, MLATokenToKVPoolHost)
-                )
-            )
+        if any(
+            pool_is_rank_keyed(name, pool, self.storage_config)
+            for name, pool in self.registered_pools.items()
         ):
             layout.update(
                 enabled=False,
@@ -1195,6 +1185,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         elif not pools:
             layout.update(enabled=False, reason="No physical L3 pools are registered")
         return layout
+
+    def _pool_suffix(self, pool_name, host_pool) -> str:
+        if pool_is_rank_keyed(pool_name, host_pool, self.storage_config):
+            return self.mha_suffix
+        return self.mla_suffix
 
     def _get_hybrid_page_component_keys(
         self,
@@ -1225,47 +1220,28 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         # Suffix order must match get_page_buffer_meta() for one page, because
         # Mooncake zips object keys with registered buffer pointers.
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
         pool_name = transfer.name
+        suffix = self._pool_suffix(pool_name, host_pool)
         suffixes = []
         if pool_name == PoolName.KV:
-            suffixes = [f"_{self.mla_suffix}_k"]
+            suffixes = [f"_{suffix}_k"]
         elif pool_name == PoolName.MAMBA:
             # Mamba stores one temporal object plus one object per conv state.
             # conv-only models have no ssm state; drop the 0-element temporal
             # object (mooncake rejects 0-size puts). get_page_buffer_meta drops
             # its temporal pointer under the same condition to stay aligned.
             conv_num = len(getattr(host_pool, "conv_buffer", None) or [])
-            suffixes = [f"_{self.mha_suffix}_conv_{i}" for i in range(conv_num)]
+            suffixes = [f"_{suffix}_conv_{i}" for i in range(conv_num)]
             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
-                suffixes = [f"_{self.mha_suffix}_temporal"] + suffixes
+                suffixes = [f"_{suffix}_temporal"] + suffixes
         elif pool_name == PoolName.DRAFT:
-            # Draft pool's MLA/MHA layout is independent from the target
-            # (e.g. EAGLE-MHA draft on top of an MLA target), so pick the
-            # suffix scheme from the draft pool's own class. The `_draft`
-            # tag is what keeps these keys from colliding with target's
-            # `{rank}_k` / `{rank}_k` + `{rank}_v` keys.
-            draft_pool = self.registered_pools.get(PoolName.DRAFT)
-            if isinstance(draft_pool, MLATokenToKVPoolHost):
-                suffixes = [f"_{self.mla_suffix}_{PoolName.DRAFT}_k"]
-            else:
-                suffixes = [
-                    f"_{self.mha_suffix}_{PoolName.DRAFT}_k",
-                    f"_{self.mha_suffix}_{PoolName.DRAFT}_v",
-                ]
-        elif pool_name == PoolName.DRAFT_SWA:
-            from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-            from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
-
-            if isinstance(
-                host_pool,
-                (DeepSeekV4PagedHostPool, MLATokenToKVPoolHost),
-            ):
-                suffixes = [f"_{self.mla_suffix}_{pool_name}"]
-            elif isinstance(host_pool, MHATokenToKVPoolHost):
-                suffixes = [
-                    f"_{self.mha_suffix}_{pool_name}_k",
-                    f"_{self.mha_suffix}_{pool_name}_v",
-                ]
+            # The draft's MLA/MHA layout is independent from the target (e.g.
+            # EAGLE-MHA draft on an MLA target); `_draft` keeps it off target keys.
+            suffixes = [f"_{suffix}_{PoolName.DRAFT}_k"]
+            if isinstance(host_pool, MHATokenToKVPoolHost):
+                suffixes.append(f"_{suffix}_{PoolName.DRAFT}_v")
         elif pool_name in (
             PoolName.INDEXER,
             PoolName.DRAFT_INDEXER,
@@ -1287,25 +1263,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         ):
             # DSA indexer and DeepSeek V4 side pools are page-packed
             # single-object pools.
-            suffixes = [f"_{self.mla_suffix}_{pool_name}"]
-        elif pool_name == PoolName.SWA or str(pool_name).startswith("window"):
-            # A window host pool: `swa`, or a unified pool's window sub-pool,
-            # named by the sub-pool and keyed by that name.
-            if not self.is_mla_backend and hasattr(host_pool, "v_buffer"):
-                # Ordinary MHA SWA mirrors a K/V pool.
-                suffixes = [
-                    f"_{self.mha_suffix}_{pool_name}_k",
-                    f"_{self.mha_suffix}_{pool_name}_v",
-                ]
-            elif self.is_mla_backend:
-                suffixes = [f"_{self.mla_suffix}_{pool_name}"]
-        else:
-            from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-
-            if isinstance(host_pool, DeepSeekV4PagedHostPool):
-                # A compressed-KV pool's extra_host_regions are page-packed
-                # single-object pools too.
-                suffixes = [f"_{self.mla_suffix}_{pool_name}"]
+            suffixes = [f"_{suffix}_{pool_name}"]
+        elif pool_name in (PoolName.SWA, PoolName.DRAFT_SWA) or str(
+            pool_name
+        ).startswith("window"):
+            # A window host pool: `swa`, `draft_swa`, or a unified pool's
+            # window sub-pool, named by the sub-pool and keyed by that name.
+            if isinstance(host_pool, MHATokenToKVPoolHost):
+                suffixes = [f"_{suffix}_{pool_name}_k", f"_{suffix}_{pool_name}_v"]
+            elif self.is_mla_backend or isinstance(
+                host_pool, (DeepSeekV4PagedHostPool, MLATokenToKVPoolHost)
+            ):
+                suffixes = [f"_{suffix}_{pool_name}"]
+        elif isinstance(host_pool, DeepSeekV4PagedHostPool):
+            # A compressed-KV pool's extra_host_regions are page-packed
+            # single-object pools too.
+            suffixes = [f"_{suffix}_{pool_name}"]
 
         if not suffixes:
             raise ValueError(
@@ -1693,9 +1666,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def _get_mla_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = self.mem_pool_host.get_page_buffer_meta(indices)
-        key_list = []
-        for key_ in keys:
-            key_list.append(f"{key_}_{self.mla_suffix}_k")
+        suffix = self._pool_suffix(PoolName.KV, None)
+        key_list = [f"{key_}_{suffix}_k" for key_ in keys]
         ptr_list, element_size_list = self._pack_multi_buffer_meta(
             key_list, ptr_list, element_size_list
         )
@@ -2014,7 +1986,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             query_keys = self._unified_object_keys(keys)
             key_multiplier = len(self.unified_suffixes)
         elif self.is_mla_backend:
-            query_keys = [f"{key}_{self.mla_suffix}_k" for key in keys]
+            suffix = self._pool_suffix(PoolName.KV, None)
+            query_keys = [f"{key}_{suffix}_k" for key in keys]
             key_multiplier = 1
         else:
             query_keys = []

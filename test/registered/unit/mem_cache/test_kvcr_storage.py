@@ -2028,9 +2028,7 @@ class TestSharedReplicatedKV(CustomTestCase):
         # HiCache backs it up on every rank, keyed by rank, here too.
         controller.storage_backend = replica
         with patch(
-            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller."
-            "MHATokenToKVPoolHost",
-            _HostPool,
+            "sglang.srt.mem_cache.pool_host.mha.MHATokenToKVPoolHost", _HostPool
         ):
             controller.mem_pool_host = SimpleNamespace(
                 entry_map={
