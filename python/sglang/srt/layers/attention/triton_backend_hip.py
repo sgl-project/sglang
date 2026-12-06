@@ -94,6 +94,10 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         model_runner.is_draft_worker and model_runner.spec_algorithm.is_dspark()
     )
     arch = model_runner.model_config.hf_config.architectures[0]
+    # Inkling2's relative-bias extend kernels compute their row offsets in 64 bits from an
+    # int64 qo_indptr (15-30% slower on MI350X); int32 holds any chunked-prefill batch
+    # (row offsets overflow only past ~2.8M tokens at 6 heads x 128).
+    backend.int32_qo_indptr = arch.startswith(INKLING2_ARCHS)
     if (
         arch.startswith(INKLING2_ARCHS)
         and not backend.use_mla

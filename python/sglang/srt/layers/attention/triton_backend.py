@@ -421,6 +421,7 @@ class TritonAttnBackend(AttentionBackend):
 
         # ROCm Inkling2: cdiv(kv_len, N) decode splits per request
         self.decode_split_min_tokens = 0
+        self.int32_qo_indptr = False
         if _is_hip:
             _hip.init_inkling2_state(self, model_runner, max_bs)
 
@@ -457,7 +458,7 @@ class TritonAttnBackend(AttentionBackend):
         if not self.skip_prefill:
             self.qo_indptr = torch.zeros(
                 (max_bs + 1,),
-                dtype=torch.int32 if dllm_fa4 else torch.int64,
+                dtype=torch.int32 if dllm_fa4 or self.int32_qo_indptr else torch.int64,
                 device=model_runner.device,
             )
 

@@ -543,5 +543,27 @@ def test_verify_indptrs_matches_torch(bs, dtype, window):
     assert torch.equal(win, ref_win) and torch.equal(offsets, ref_offsets)
 
 
+@pytest.mark.parametrize("window", [None, 1023])
+def test_rel_extend_int32_indptr_is_bitwise(window):
+    """The extend kernel gives bitwise the same output and LSE from an int32 qo_indptr
+    (the Triton backend's dtype for Inkling2 on ROCm) as from an int64 one."""
+    from sglang.kernels.ops.attention import inkling2_attn_hip as attention_hip
+
+    prefix, ext = ((0, 300, 0), (2000, 600, 3000))
+    q, k_ext, v_ext, kc, vc, bias, qo, kvp, kvi, slots, seq = _paged_problem(
+        prefix, ext, window
+    )
+    outs = []
+    for indptr in (qo.long(), qo.int()):
+        o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+        lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+        attention_hip.rel_extend_attention(
+            q, k_ext, v_ext, kc, vc, bias, o, lse, indptr, kvp, kvi, max(ext), D**-0.5,
+            window=-1 if window is None else window, page_size=128,
+        )  # fmt: skip
+        outs.append((o, lse))
+    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
