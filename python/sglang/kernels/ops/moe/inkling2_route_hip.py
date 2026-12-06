@@ -77,7 +77,9 @@ def _topk_rows(
     selection = tl.div_rn(1.0, 1.0 + libdevice.exp(-logits))
     if HAS_BIAS:
         selection = selection + tl.load(Bias + cols, col_mask, other=0)[None, :]
-    selection = tl.where(col_mask[None, :], selection, float("-inf"))
+    # As _topk_row: NaN selections become -inf, so no row picks a padding column (id >= N).
+    is_nan = (selection.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+    selection = tl.where(col_mask[None, :] & ~is_nan, selection, float("-inf"))
     keys = fpval_to_key(selection.to(tl.uint32, bitcast=True)).to(tl.uint64) << 16
     keys = keys | (BLOCK_N - cols).to(tl.uint64)[None, :]
     top = tl.sort(tl.topk(keys, 8, dim=1), dim=1, descending=True)

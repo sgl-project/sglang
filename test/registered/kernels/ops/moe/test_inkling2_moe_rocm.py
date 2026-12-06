@@ -288,6 +288,29 @@ def test_router_matches_exact_sigmoid_selection():
         assert (w - w_ref).abs().max().item() < 1e-6
 
 
+@pytest.mark.parametrize("bad", ["neg_nan_row", "inf_minus_inf"])
+def test_route_topk_metadata_ids_stay_in_range_on_non_finite_rows(bad):
+    """route_topk_metadata (the ROCm decode router's multi-row top-k) keeps expert ids in [0, 384) on a
+    negative-NaN row (inf - inf across the split-K partials), and the batch's finite rows keep their
+    experts; route_topk's own case is in test_inkling_router_nonfinite.py."""
+    from sglang.kernels.ops.moe.inkling2_route_hip import route_topk_metadata
+
+    torch.manual_seed(0)
+    one = torch.ones((), device="cuda")
+    bias = torch.randn(384, device="cuda") * 0.1
+    partials = torch.randn(2, 4, 384, device="cuda")
+    if bad == "neg_nan_row":
+        neg_nan = torch.tensor(0xFFC00000 - (1 << 32), dtype=torch.int32)
+        partials[0, 2] = neg_nan.view(torch.float32).item()
+    else:
+        partials[0, 2], partials[1, 2] = float("inf"), -float("inf")
+    ids = route_topk_metadata(partials, bias, 8.0, one, 48, 48, 16)[1]
+    assert ((ids >= 0) & (ids < 384)).all(), ids[2].tolist()
+    finite = [0, 1, 3]
+    ref = (torch.sigmoid(partials.sum(0)[finite]) + bias).topk(8, dim=-1).indices
+    assert torch.equal(ids[finite].long().sort(-1).values, ref.sort(-1).values)
+
+
 def test_dynamic_conv_projection_partials():
     """On ROCm the global layers' dynamic conv projections (4 outputs per rank) take
     the paired split-K partials path, which uses_k_groups otherwise leaves to
