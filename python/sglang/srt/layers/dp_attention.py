@@ -37,11 +37,11 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu, is_xpu
 from sglang.srt.utils.common import ceil_align
 
-if is_xpu():
-    # custom_all_reduce_v2 imports tvm_ffi, absent on XPU; isinstance(x, ()) is False.
+if is_xpu() or is_npu():
+    # CustomAllReduceV2 uses GPU JIT kernels that require tvm_ffi.
     CustomAllReduceV2 = ()
 else:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
