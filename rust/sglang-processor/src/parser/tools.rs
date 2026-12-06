@@ -26,7 +26,7 @@ use crate::beam_format::{
     beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, hoist_json_schema_defs,
     settle_beam_stop,
 };
-use crate::py::{python_json, python_json_reencode};
+use crate::py::{python_json, python_json_reencode, python_orjson_tool_calls};
 use crate::tool_call::{
     ToolDetector, beam_open_tool_call_closer as open_beam_call_closer, tool_call_id, tool_detector,
     tool_detector_with_prefix,
@@ -367,32 +367,16 @@ fn forward_unknown_tools() -> bool {
 /// `[{"name": ..., "parameters": ...}]`) when `required`/named falls back from native
 /// structural tags to `json_schema` (`entrypoints/openai/serving_chat.py:3365-3409`).
 /// Preserves unknown tool names and matches Python's unary `orjson.loads` + `json.dumps`
-/// path (including 64-bit integer -> float overflow and quoted JSON strings).
+/// path (nesting up to 1024, 64-bit integer -> float overflow, and quoted JSON strings).
 pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> {
-    let parsed = serde_json::from_str::<Value>(text.trim()).ok()?;
-    let items = match parsed {
-        Value::Array(items) => items,
-        Value::Object(obj) if obj.get("name").and_then(Value::as_str).is_some() => {
-            vec![Value::Object(obj)]
-        }
-        _ => return None,
-    };
-    let mut calls = Vec::with_capacity(items.len());
-    for item in items {
-        let obj = item.as_object()?;
-        let name = obj.get("name")?.as_str()?.to_owned();
-        let params = obj
-            .get("parameters")
-            .or_else(|| obj.get("arguments"))
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Default::default()));
-        let arguments = python_json(&params, false);
-        calls.push(ToolCallResponse {
+    let calls = python_orjson_tool_calls(text.trim())?
+        .into_iter()
+        .map(|(name, arguments)| ToolCallResponse {
             id: tool_call_id(),
             tp: ToolCallType::Function,
             function: CalledFunction { name, arguments },
-        });
-    }
+        })
+        .collect();
     Some(calls)
 }
 
@@ -1584,6 +1568,16 @@ mod tests {
         assert_eq!(
             big_unary[0].function.arguments,
             "{\"counter\": 1.8446744073709552e+19}"
+        );
+        // R6-C: unary forced JSON handles >= 130 nesting levels (orjson accepts up to 1024).
+        let nested = format!("{}{}{}", "[".repeat(130), "1", "]".repeat(130));
+        let deep_json = format!(r#"[{{"name":"ok","parameters":{{"a":{nested}}}}}]"#);
+        let deep_unary = parse_json_array_tool_calls(&deep_json).expect("deep unary");
+        assert_eq!(deep_unary.len(), 1);
+        assert_eq!(deep_unary[0].function.name, "ok");
+        assert_eq!(
+            deep_unary[0].function.arguments,
+            format!("{{\"a\": {nested}}}")
         );
         let mut big_stream = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
         let mut big_args = String::new();

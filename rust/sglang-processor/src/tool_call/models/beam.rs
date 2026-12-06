@@ -274,6 +274,21 @@ impl BeamToolDetector {
                     body,
                     name_streamed,
                 } => {
+                    // `test_response_template.py:1072`: a call opened in the prompt
+                    // prefix emits its tool name delta on the first streaming step.
+                    if stream_names
+                        && !*name_streamed
+                        && (self.known_tools.contains_key(name.as_str()) || self.forward_unknown)
+                    {
+                        let idx = self.current_tool_id;
+                        calls.push(ToolCallItem {
+                            tool_index: idx,
+                            name: name.clone(),
+                            parameters: String::new(),
+                        });
+                        self.incomplete_calls.insert(idx);
+                        *name_streamed = true;
+                    }
                     let json_keys = self
                         .constrained
                         .then(|| self.json_keys.get(name.as_str()))
@@ -565,12 +580,15 @@ mod tests {
                 BeamToolDetector::new_with_prefix(&bash_tool(), constrained, completed_prefix);
             let (sn, sc) = sdet.parse_stream("<|call|>", true);
             assert!(sn.is_empty());
-            assert_eq!(sc.len(), 1);
+            assert_eq!(sc.len(), 2);
             assert_eq!(sc[0].name, "bash");
-            assert_eq!(sc[0].parameters, "{\"cmd\": \"pwd\"}");
+            assert!(sc[0].parameters.is_empty());
+            assert!(sc[1].name.is_empty());
+            assert_eq!(sc[1].parameters, "{\"cmd\": \"pwd\"}");
         }
 
-        // Parameter split across prompt (`pre`) and output (`fix`).
+        // Parameter split across prompt (`pre`) and output (`fix`): tool name delta
+        // arrives on the first streaming step (before `<|call|>`, `test_response_template.py:1072`).
         let split_prefix = "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>\
 <rfl:parameter name=\"cmd\">\npre";
         let suffix = "fix\n</rfl:parameter><|call|>";
@@ -581,10 +599,14 @@ mod tests {
 
         let mut sdet = BeamToolDetector::new_with_prefix(&bash_tool(), true, split_prefix);
         let (_, sc1) = sdet.parse_stream("fix\n</rfl:parameter>", false);
-        assert!(sc1.is_empty());
+        assert_eq!(sc1.len(), 1);
+        assert_eq!(sc1[0].name, "bash");
+        assert!(sc1[0].parameters.is_empty());
+        assert!(sdet.has_incomplete_calls());
         let (_, sc2) = sdet.parse_stream("<|call|>", true);
         assert_eq!(sc2.len(), 1);
-        assert_eq!(sc2[0].name, "bash");
+        assert!(sc2[0].name.is_empty());
         assert_eq!(sc2[0].parameters, "{\"cmd\": \"prefix\"}");
+        assert!(!sdet.has_incomplete_calls());
     }
 }

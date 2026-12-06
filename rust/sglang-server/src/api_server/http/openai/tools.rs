@@ -134,6 +134,7 @@ pub(super) fn chat_delta(
 /// the content passes through untouched. With a parser, a successful parse
 /// returns the leftover non-tool text and the calls; `parallel_tool_calls`
 /// false truncates the batch to the first call, mirroring Python.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn parse_chat_tool_calls(
     content: String,
     parser: Option<&str>,
@@ -232,7 +233,10 @@ pub(crate) fn chat_finish_reason(output: &CoreOutput) -> Option<OpenAIFinishReas
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_delta, chat_finish_reason, parse_chat_tool_calls};
+    use super::{
+        ToolDefinition, chat_delta, chat_finish_reason, parse_chat_tool_calls,
+        parse_chat_tool_calls_with_prefix,
+    };
     use crate::api_server::core::CoreOutput;
     use futures::{StreamExt, stream};
     use sglang_processor::dynamo_parsers::tool_calling::jail::{
@@ -501,6 +505,34 @@ mod tests {
             parse_chat_tool_calls("<|python_tag|>call".into(), None, None, true).await;
         assert_eq!(content, "<|python_tag|>call");
         assert!(calls.is_none());
+    }
+
+    #[tokio::test]
+    async fn unconstrained_beam_unary_preserves_prefilled_tool_prefix() {
+        let tools = vec![ToolDefinition {
+            name: "bash".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"]
+            })),
+            strict: Some(false),
+        }];
+        let prefix = "<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"cmd\">\npre";
+        let (content, calls) = parse_chat_tool_calls_with_prefix(
+            "fix\n</rfl:parameter><|call|>".into(),
+            Some("beam"),
+            Some(&tools),
+            true,
+            false,
+            prefix,
+        )
+        .await;
+        assert!(content.is_empty());
+        let calls = calls.expect("prefilled beam tool call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "bash");
+        assert_eq!(calls[0].function.arguments, r#"{"cmd": "prefix"}"#);
     }
 
     #[test]

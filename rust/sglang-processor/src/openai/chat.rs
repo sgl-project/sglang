@@ -1161,7 +1161,7 @@ fn is_pydantic_bool(value: &Value) -> bool {
         Value::Bool(_) => true,
         Value::Number(n) => matches!(n.as_f64(), Some(0.0 | 1.0)),
         Value::String(s) => matches!(
-            s.trim().to_ascii_lowercase().as_str(),
+            s.to_ascii_lowercase().as_str(),
             "0" | "1" | "off" | "on" | "f" | "t" | "false" | "true" | "n" | "y" | "no" | "yes"
         ),
         _ => false,
@@ -2303,6 +2303,10 @@ mod tests {
         assert!(!valid_tool_definition(&json!({
             "type": "function",
             "function": {"name": "f", "strict": "notabool"}
+        })));
+        assert!(!valid_tool_definition(&json!({
+            "type": "function",
+            "function": {"name": "f", "strict": " true "}
         })));
 
         // JSON-answer + tools keeps `tool_grammar == false` and `grammar_start == AtAnswer`.

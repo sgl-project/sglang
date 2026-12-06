@@ -41,7 +41,7 @@ use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
 use super::tools::{
     apply_tool_constraint, apply_tool_constraint_with_renderer, chat_delta, chat_finish_reason,
-    parse_chat_json_array_tool_calls, parse_chat_tool_calls, parse_chat_tool_calls_with_prefix,
+    parse_chat_json_array_tool_calls, parse_chat_tool_calls_with_prefix,
 };
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_audio_or_file,
@@ -1261,22 +1261,14 @@ async fn unary_chat_response_with(
                     (text, None)
                 } else if forced_beam_json_schema {
                     parse_chat_json_array_tool_calls(text, parallel_tool_calls)
-                } else if settlement.holds_calls() {
+                } else {
                     parse_chat_tool_calls_with_prefix(
                         text,
                         tool_parser.as_deref(),
                         tools.as_deref(),
                         parallel_tool_calls,
-                        true,
+                        settlement.holds_calls(),
                         &settlement.prompt_prefix,
-                    )
-                    .await
-                } else {
-                    parse_chat_tool_calls(
-                        text,
-                        tool_parser.as_deref(),
-                        tools.as_deref(),
-                        parallel_tool_calls,
                     )
                     .await
                 };
