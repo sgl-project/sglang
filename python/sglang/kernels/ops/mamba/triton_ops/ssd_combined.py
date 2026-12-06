@@ -13,10 +13,22 @@ import triton
 from einops import rearrange
 from packaging import version
 
-from .ssd_bmm import _bmm_chunk_fwd
-from .ssd_chunk_scan import _chunk_scan_fwd
-from .ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd, chunk_state_varlen
-from .ssd_state_passing import _state_passing_fwd
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.mamba import (
+        ssd_bmm_chunk_fwd as _bmm_chunk_fwd,
+        ssd_chunk_cumsum_fwd as _chunk_cumsum_fwd,
+        ssd_chunk_scan_fwd as _chunk_scan_fwd,
+        ssd_chunk_state_fwd as _chunk_state_fwd,
+        ssd_chunk_state_varlen as chunk_state_varlen,
+        ssd_state_passing_fwd as _state_passing_fwd,
+    )
+else:
+    from .ssd_bmm import _bmm_chunk_fwd
+    from .ssd_chunk_scan import _chunk_scan_fwd
+    from .ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd, chunk_state_varlen
+    from .ssd_state_passing import _state_passing_fwd
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
 
