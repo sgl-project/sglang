@@ -7939,6 +7939,15 @@ def run_scheduler_process(
         if scheduler.server_args.ep_join_mode in ("recover", "scale"):
             get_context().override("elastic_ep.joined", ep_join_mode=None)
 
+        if envs.SGLANG_SNAPSHOT_ENGINE.get():
+            from sglang.srt.engine_snapshot.startup import (
+                active_artifact_path,
+                scheduler_barrier,
+            )
+
+            if artifact_path := active_artifact_path():
+                scheduler_barrier(scheduler, artifact_path)
+
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
