@@ -8,8 +8,12 @@ import pytest
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.lora.moe.families import default_vendor, resolve_vendor
-from sglang.srt.lora.moe.quant_info import MoeLoraNvFp4A16QuantInfo
+from sglang.srt.lora.moe.quant_info import (
+    MoeLoraNvFp4A16QuantInfo,
+    MoeLoraNvFp4QuantInfo,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -147,6 +151,151 @@ def test_quant_info_takes_one_global_scale_per_expert_and_refuses_untied():
     with pytest.raises(NotImplementedError, match="1 of 2 local experts") as exc:
         MoeLoraNvFp4A16QuantInfo.from_layer(_layer(w13_global=untied))
     assert "lora_marlin" not in str(exc.value)
+
+
+def _cutedsl_nvfp4_layer(*, scale_stride=1, **layer_kwargs):
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+
+    src = _layer(**layer_kwargs)
+    method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+    method._implicit_cutlass = False
+    method._moe_runner_backend = MoeRunnerBackend.LORA_CUTEDSL
+    method.quant_config = src.quant_method.quant_config
+
+    layer = torch.nn.Module()
+    for attr, val in vars(src).items():
+        if attr.endswith("_weight_scale"):
+            val = torch.nn.Parameter(
+                val[:, :, ::scale_stride].view(torch.float8_e4m3fn).contiguous(),
+                requires_grad=False,
+            )
+        setattr(layer, attr, val)
+    layer.quant_method = method
+    layer.w13_blockscale_swizzled = None
+    layer.w2_blockscale_swizzled = None
+    return layer, method
+
+
+def test_lora_cutedsl_swizzles_nvfp4_scales_in_place(monkeypatch):
+    import ctypes
+
+    from sglang.kernels.ops.lora.moe.quant_blockscaled import pack_scale_atoms
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.model_loader import loader as loader_mod
+    from sglang.srt.model_loader.loader import RemoteInstanceModelLoader
+
+    te = SimpleNamespace(
+        batch_transfer_sync_read=lambda _s, dsts, srcs, lens: (
+            [ctypes.memmove(d, s, n) for d, s, n in zip(dsts, srcs, lens)],
+            0,
+        )[1]
+    )
+    te_loader = RemoteInstanceModelLoader(
+        LoadConfig(
+            load_format="remote_instance",
+            remote_instance_weight_loader_backend="transfer_engine",
+        )
+    )
+
+    # Aligned 128-row scales overwrite w*_weight_scale in place and alias
+    # w*_blockscale_swizzled; 64 gate-free rows bind the padded derived buffer.
+    for kwargs, in_place, quant_infos in (
+        (dict(inter=128), True, (MoeLoraNvFp4A16QuantInfo, MoeLoraNvFp4QuantInfo)),
+        (dict(gated=False), False, (MoeLoraNvFp4A16QuantInfo,)),
+    ):
+        layer, method = _cutedsl_nvfp4_layer(**kwargs)
+        names = ("w13", "w2")
+        expected = [
+            pack_scale_atoms(
+                getattr(layer, f"{name}_weight_scale").data.view(torch.uint8).clone()
+            )
+            for name in names
+        ]
+        loaded = [getattr(layer, f"{name}_weight_scale").data_ptr() for name in names]
+
+        method.process_weights_after_loading(layer)
+
+        # Remote-instance transfer_engine receiver must keep the same scales and params.
+        seed_info = {
+            k: (p.data_ptr(), p.numel(), p.element_size())
+            for k, p in layer.named_parameters()
+        }
+        monkeypatch.setattr(
+            loader_mod,
+            "get_remote_instance_transfer_engine_info_per_rank",
+            lambda *_, info=seed_info: ("sess", info),
+        )
+        recv, _ = _cutedsl_nvfp4_layer(**kwargs)
+        for name in names:
+            getattr(recv, f"{name}_weight_scale").data.zero_()
+        assert te_loader.load_model_from_remote_instance_by_transfer_engine(
+            recv, te, "http://seed:30000", tp_rank=0
+        )
+        assert [k for k, _ in recv.named_parameters()] == list(seed_info)
+
+        if in_place:
+            assert [
+                getattr(layer, f"{name}_blockscale_swizzled").data_ptr()
+                for name in names
+            ] == loaded
+        for candidate in (layer, recv):
+            swizzled = [
+                getattr(candidate, f"{name}_blockscale_swizzled") for name in names
+            ]
+            for quant_info in quant_infos:
+                for atoms, param, want in zip(
+                    quant_info.from_layer(candidate).packed_scales, swizzled, expected
+                ):
+                    assert atoms.data_ptr() == param.data_ptr()
+                    assert torch.equal(atoms, want)
+
+
+def test_presharded_cache_key_versions_lora_cutedsl_swizzled_scales(monkeypatch):
+    from sglang.srt.layers.moe import utils as moe_utils
+    from sglang.srt.model_loader.loader import PreshardedModelLoader
+    from sglang.srt.runtime_context import get_context
+
+    loader = object.__new__(PreshardedModelLoader)
+    monkeypatch.setattr(loader, "_compute_structural_signature", lambda _: "sig")
+    model_cfg = SimpleNamespace(quantization="modelopt_fp4", dtype=torch.bfloat16)
+    with get_context().override_server_args():
+        monkeypatch.setattr(
+            moe_utils, "get_moe_runner_backend", lambda: MoeRunnerBackend.LORA_MARLIN
+        )
+        other_cfg = loader._collect_shard_config(model_cfg)
+        monkeypatch.setattr(
+            moe_utils, "get_moe_runner_backend", lambda: MoeRunnerBackend.LORA_CUTEDSL
+        )
+        cutedsl_cfg = loader._collect_shard_config(model_cfg)
+    assert "lora_cutedsl_swizzled_blockscale" not in other_cfg
+    assert cutedsl_cfg["lora_cutedsl_swizzled_blockscale"] == "nvfp4"
+    assert loader._build_subfolder_name(cutedsl_cfg) != loader._build_subfolder_name(
+        other_cfg
+    )
+
+
+def test_group_size_32_scales_rejected_after_postload():
+    # Aligned group_size=32 scales pass postload swizzling and must be rejected
+    # by both NVFP4 quant infos instead of silently passing half-sized scales.
+    layer, method = _cutedsl_nvfp4_layer(inter=128, scale_stride=2)
+    method.process_weights_after_loading(layer)
+    for quant_info_cls in (MoeLoraNvFp4A16QuantInfo, MoeLoraNvFp4QuantInfo):
+        with pytest.raises(ValueError, match="w13_scale must be scale bytes"):
+            quant_info_cls.from_layer(layer)
+
+    # Small-K padding collision: with K=64, group_size=32 gives 2 K-scales that
+    # swizzle_blockscale pads to 4 (matching K=64, group_size=16). Validating
+    # the raw source shape still catches it on W4A16 (which admits K=64).
+    small_k, method = _cutedsl_nvfp4_layer(inter=64)
+    small_k.w2_weight_scale = torch.nn.Parameter(
+        small_k.w2_weight_scale.data[:, :, ::2].contiguous(), requires_grad=False
+    )
+    method.process_weights_after_loading(small_k)
+    assert small_k.w2_blockscale_swizzled.shape == (_E, _H, 4)
+    with pytest.raises(ValueError, match="w2_scale must be scale bytes"):
+        MoeLoraNvFp4A16QuantInfo.from_layer(small_k)
 
 
 if __name__ == "__main__":

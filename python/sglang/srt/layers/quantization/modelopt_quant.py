@@ -2890,6 +2890,41 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
 
+    def rebind_remote_instance_aliases(
+        self, layer: torch.nn.Module, *, allocate_padded: bool = False
+    ) -> None:
+        """Restore LORA_CUTEDSL swizzled scale aliases on remote_instance receivers."""
+        if self._moe_runner_backend != MoeRunnerBackend.LORA_CUTEDSL:
+            return
+        for name in ("w13", "w2"):
+            derived_name = f"{name}_blockscale_swizzled"
+            if getattr(layer, derived_name, None) is not None:
+                continue
+            scale = getattr(layer, f"{name}_weight_scale", None)
+            if not isinstance(scale, Parameter) or scale.ndim != 3:
+                continue
+            if scale.shape[1] % 128 == 0 and scale.shape[2] % 4 == 0:
+                setattr(layer, derived_name, scale)
+            elif allocate_padded:
+                setattr(
+                    layer,
+                    derived_name,
+                    Parameter(
+                        torch.empty(
+                            (
+                                scale.shape[0],
+                                round_up_to_multiple(scale.shape[1], 128),
+                                round_up_to_multiple(scale.shape[2], 4),
+                            ),
+                            dtype=scale.dtype,
+                            device=scale.device,
+                        ),
+                        requires_grad=False,
+                    ),
+                )
+            else:
+                copy_or_rebind_param(layer, derived_name, swizzle_blockscale(scale))
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
         if self._implicit_cutlass and layer.moe_runner_config.is_gated:
@@ -2916,7 +2951,14 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         elif moe_runner_backend.is_lora():
-            # lora_cutedsl reads the canonical weights and all scales as loaded.
+            if moe_runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+                for name in ("w13", "w2"):
+                    alias_or_bind_derived_param(
+                        layer,
+                        f"{name}_weight_scale",
+                        f"{name}_blockscale_swizzled",
+                        swizzle_blockscale(getattr(layer, f"{name}_weight_scale")),
+                    )
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
