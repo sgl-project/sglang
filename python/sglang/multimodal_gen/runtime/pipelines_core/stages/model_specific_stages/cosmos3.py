@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels import get_kernel
-from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     _inference_cache,
@@ -51,7 +51,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
-    use_vae_fast_path,
+    use_vae_decode_quality,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
@@ -2653,32 +2653,72 @@ class Cosmos3DecodingStage(PipelineStage):
     def _postprocess_tensor(decoded: torch.Tensor) -> torch.Tensor:
         return decoded.mul_(0.5).add_(0.5).clamp_(0, 1).float()
 
+    @staticmethod
+    def _postprocess_streamed_chunk(decoded: torch.Tensor) -> torch.Tensor:
+        return decoded.mul(0.5).add_(0.5).clamp_(0, 1).float()
+
+    def _streams_frames(self, batch: Req) -> bool:
+        return not (
+            not self.vae.supports_decode_on_frames
+            or (self._guardrails and batch.use_guardrails is not False)
+            or batch.action_latents is not None
+            or self._transfer_display_is_composed(batch)
+        )
+
     def _encode_while_decoding(
         self, batch: Req, server_args: ServerArgs
     ) -> EncodeWhileDecoding | None:
-        """An encoder fed by the decode, if the plain video frames go straight to the MP4."""
-        if (
-            not self.vae.supports_decode_on_frames
-            or (self._guardrails and batch.use_guardrails is not False)
-            or (self.sound_tokenizer is not None and batch.audio_latents is not None)
-            or batch.action_latents is not None
-            or batch.extra.get("transfer_plan") is not None
-        ):
+        if not self._streams_frames(batch):
             return None
         save_file_path = streamed_video_output_path(
             batch, server_args, int(batch.latents.shape[0])
         )
         if save_file_path is None:
             return None
+        has_audio = self.sound_tokenizer is not None and batch.audio_latents is not None
+        if has_audio:
+            if not diffusion_envs.SGLANG_USE_NVENC:
+                return None
+            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+                supports_nvenc,
+            )
+
+            if not supports_nvenc(batch.latents.device):
+                return None
         return EncodeWhileDecoding(
-            save_file_path, batch, finish_frames=self._postprocess_tensor
+            save_file_path,
+            batch,
+            finish_frames=self._postprocess_streamed_chunk,
+            use_nvenc=diffusion_envs.SGLANG_USE_NVENC,
         )
+
+    def _decode_audio(self, batch: Req, device: torch.device):
+        if self.sound_tokenizer is None or batch.audio_latents is None:
+            return None, None
+        with self.use_declared_component(
+            component_name="sound_tokenizer", module=self.sound_tokenizer
+        ) as sound_tokenizer:
+            assert sound_tokenizer is not None
+            with torch.no_grad():
+                decoded_audio = sound_tokenizer.decode(batch.audio_latents.to(device))
+        audio = decoded_audio.float().cpu()
+        audio_sample_rate = sound_tokenizer.sample_rate
+        self.log_debug(
+            "Decoded audio tensor shape: %s @ %s Hz",
+            tuple(audio.shape),
+            audio_sample_rate,
+        )
+        return audio, audio_sample_rate
 
     @staticmethod
     def _postprocess_video_np(video: torch.Tensor, is_image_gen: bool) -> np.ndarray:
         if is_image_gen:
             return video.squeeze(2).permute(0, 2, 3, 1).cpu().numpy()
         return video.permute(0, 2, 3, 4, 1).cpu().numpy()
+
+    @staticmethod
+    def _transfer_display_is_composed(batch: Req) -> bool:
+        return batch.extra.get("transfer_plan") is not None
 
     @staticmethod
     def _compose_transfer_display(output: torch.Tensor, batch: Req) -> torch.Tensor:
@@ -2765,6 +2805,17 @@ class Cosmos3DecodingStage(PipelineStage):
                 **action_metadata,
             )
 
+        pre_encoded_paths = batch.extra.pop("streamed_video_output_file_paths", None)
+        if pre_encoded_paths is not None:
+            return OutputBatch(
+                output=None,
+                output_file_paths=pre_encoded_paths,
+                action_pred=action_pred,
+                metrics=batch.metrics,
+                rollout_trajectory_data=batch.rollout_trajectory_data,
+                **action_metadata,
+            )
+
         is_image_gen = batch.data_type == DataType.IMAGE
         self.log_info(
             "Decoding latents to image..."
@@ -2780,10 +2831,7 @@ class Cosmos3DecodingStage(PipelineStage):
             with self.use_declared_component(component_name="vae", module=self.vae):
                 with (
                     torch.no_grad(),
-                    use_vae_fast_path(
-                        self.vae,
-                        quality_allows(batch.sampling_params.quality, "lossless"),
-                    ),
+                    use_vae_decode_quality(self.vae, batch.sampling_params.quality),
                 ):
                     try:
                         decoded = self._decode_latents(batch.latents, on_frames=stream)
@@ -2794,9 +2842,24 @@ class Cosmos3DecodingStage(PipelineStage):
                             stream.abort()
                         raise
             if output_file_paths is not None:
+                audio, audio_sample_rate = self._decode_audio(batch, device)
+                if audio is not None:
+                    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                        _maybe_mux_audio_into_mp4,
+                    )
+
+                    _maybe_mux_audio_into_mp4(
+                        save_file_path=output_file_paths[0],
+                        audio=audio,
+                        frames=range(int(decoded.shape[2])),
+                        fps=batch.fps,
+                        audio_sample_rate=audio_sample_rate,
+                    )
                 return OutputBatch(
                     output=None,
                     output_file_paths=output_file_paths,
+                    audio=audio,
+                    audio_sample_rate=audio_sample_rate,
                     metrics=batch.metrics,
                     rollout_trajectory_data=batch.rollout_trajectory_data,
                     **action_metadata,
@@ -2820,24 +2883,7 @@ class Cosmos3DecodingStage(PipelineStage):
         elif not is_image_gen:
             self.log_debug("Postprocessed video tensor shape: %s", output.shape)
 
-        audio = None
-        audio_sample_rate = None
-        if self.sound_tokenizer is not None and batch.audio_latents is not None:
-            with self.use_declared_component(
-                component_name="sound_tokenizer", module=self.sound_tokenizer
-            ) as sound_tokenizer:
-                assert sound_tokenizer is not None
-                with torch.no_grad():
-                    decoded_audio = sound_tokenizer.decode(
-                        batch.audio_latents.to(device)
-                    )
-            audio = decoded_audio.float().cpu()
-            audio_sample_rate = sound_tokenizer.sample_rate
-            self.log_debug(
-                "Decoded audio tensor shape: %s @ %s Hz",
-                tuple(audio.shape),
-                audio_sample_rate,
-            )
+        audio, audio_sample_rate = self._decode_audio(batch, device)
 
         return OutputBatch(
             output=output,
