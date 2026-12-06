@@ -451,6 +451,9 @@ def sample_generated_shared_prefix_requests(
         output_len,
         tokenizer,
     )
+    # HiCache caches groups of request tuples; the serving benchmark caches
+    # flat DatasetRow lists. They must not read each other's fixtures.
+    cache_path = cache_path.parent / "hicache" / cache_path.name
 
     # Try to load from cache first
     if cache_path.exists():
