@@ -6,6 +6,9 @@ bench="$root/benchmark/kernels/fused_moe_triton"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export PYTHONPATH="$root/python${PYTHONPATH:+:$PYTHONPATH}"
 model=${MODEL:-ibm-granite/granite-3.1-3b-a800m-instruct}
+if [[ -d "$model" ]]; then
+    model=$(realpath -- "$model")
+fi
 dtype=${DTYPE:-auto}
 results=$(mktemp -d "${TMPDIR:-/tmp}/sglang-moe-l2.XXXXXXXXXX")
 echo "Results: $results"
@@ -36,7 +39,7 @@ for mode in warm cold auto; do
             --dtype "$dtype" --batch-size 1 --tune --l2-state "$mode" \
             --search-space-file "$results/candidates.json" |& tee "$results/$mode.log"
         grep -q 'Valid configurations: 2/2' "$results/$mode.log" || \
-            echo "WARNING: fewer than two valid candidates; ranking is inconclusive" >&2
+            echo "WARNING: Could not confirm that both candidates compiled; ranking is inconclusive." >&2
         python - "$results/candidates.json" <<'PY'
 import json, sys
 from pathlib import Path
