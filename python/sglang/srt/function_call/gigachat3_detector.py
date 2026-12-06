@@ -169,8 +169,9 @@ class GigaChat3Detector(BaseFormatDetector):
             delta_args = cur_args[len(prev_args) :]
         else:
             logger.warning(
-                f"[GigaChat3] Arguments overlap mismatch. "
-                f"prev='{prev_args[:50]}...' cur='{cur_args[:50]}...'"
+                "[GigaChat3] Arguments overlap mismatch (prev_len=%d, cur_len=%d).",
+                len(prev_args),
+                len(cur_args),
             )
             return StreamingParseResult()
         if not delta_args:

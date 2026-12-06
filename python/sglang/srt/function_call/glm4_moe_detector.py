@@ -491,7 +491,8 @@ class Glm4MoeDetector(BaseFormatDetector):
             except (ValueError, AttributeError):
                 # Fallback to string if not a valid number
                 logger.warning(
-                    f"Failed to parse '{value}' as number, treating as string"
+                    "Failed to parse value (len=%d) as number, treating as string",
+                    len(str(value)),
                 )
                 return json.dumps(str(value), ensure_ascii=False)
         else:

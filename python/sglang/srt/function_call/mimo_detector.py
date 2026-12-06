@@ -69,10 +69,10 @@ def _convert_param_value(
             return int(param_value)
         except (ValueError, TypeError):
             logger.warning(
-                "Parsed value '%s' of parameter '%s' is not an "
-                "integer in tool '%s', degenerating to string.",
-                param_value,
+                "Parameter '%s' (len=%d) is not an integer in tool '%s', "
+                "degenerating to string.",
                 param_name,
+                len(param_value),
                 func_name,
             )
             return param_value
@@ -86,10 +86,10 @@ def _convert_param_value(
             )
         except (ValueError, TypeError):
             logger.warning(
-                "Parsed value '%s' of parameter '%s' is not a float "
-                "in tool '%s', degenerating to string.",
-                param_value,
+                "Parameter '%s' (len=%d) is not a float in tool '%s', "
+                "degenerating to string.",
                 param_name,
+                len(param_value),
                 func_name,
             )
             return param_value
@@ -97,11 +97,10 @@ def _convert_param_value(
         param_value = param_value.lower()
         if param_value not in ["true", "false"]:
             logger.warning(
-                "Parsed value '%s' of parameter '%s' is not a boolean "
-                "(`true` or `false`) in tool '%s', degenerating to "
-                "false.",
-                param_value,
+                "Parameter '%s' (len=%d) is not a boolean (`true` or `false`) "
+                "in tool '%s', degenerating to false.",
                 param_name,
+                len(param_value),
                 func_name,
             )
         return param_value == "true"
@@ -116,22 +115,20 @@ def _convert_param_value(
                 return param_value
             except (json.JSONDecodeError, TypeError, ValueError):
                 logger.warning(
-                    "Parsed value '%s' of parameter '%s' cannot be "
-                    "parsed with json.loads in tool '%s', will try "
-                    "other methods to parse it.",
-                    param_value,
+                    "Parameter '%s' (len=%d) cannot be parsed with json.loads "
+                    "in tool '%s', will try other methods to parse it.",
                     param_name,
+                    len(param_value),
                     func_name,
                 )
         try:
             param_value = safe_literal_eval(param_value)
         except (ValueError, SyntaxError, TypeError):
             logger.warning(
-                "Parsed value '%s' of parameter '%s' cannot be "
-                "converted via Python `ast.literal_eval()` in tool "
-                "'%s', degenerating to string.",
-                param_value,
+                "Parameter '%s' (len=%d) cannot be converted via Python "
+                "`ast.literal_eval()` in tool '%s', degenerating to string.",
                 param_name,
+                len(param_value),
                 func_name,
             )
         return param_value
