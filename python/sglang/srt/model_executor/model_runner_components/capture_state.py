@@ -21,8 +21,9 @@ def prepare_capture_state(
     is_draft_worker: bool,
     is_ep_scale_joiner: bool,
 ) -> None:
-    """Build the MoE dispatchers' buffers / expert maps and the logits all-gather state;
-    without persistence the first warmup forward builds the same objects."""
+    """Build the MoE dispatchers' buffers / expert maps, the logits all-gather state and
+    the rope caches cast at the first forward; without persistence the first warmup
+    forward builds the same objects."""
     if not get_foundry_adapter().enabled:
         return
     # Lazy imports keep the runner package free of a layers import cycle.
@@ -38,11 +39,12 @@ def prepare_capture_state(
         0 if is_draft_worker else prebuild_logits_gatherers(model, dtype=dtype)
     )
     _probe_flashinfer_norm_cluster_size()
-    if num_dispatchers or num_gatherers:
+    num_ropes = _prebuild_rope_caches(model, dtype)
+    if num_dispatchers or num_gatherers or num_ropes:
         log_info_on_rank0(
             logger,
             f"Prebuilt capture state: {num_dispatchers} MoE dispatchers, "
-            f"{num_gatherers} logits gatherers.",
+            f"{num_gatherers} logits gatherers, {num_ropes} rope caches.",
         )
 
 
@@ -54,3 +56,14 @@ def _probe_flashinfer_norm_cluster_size() -> None:
     except ImportError:
         return
     max_cluster_n(get_sm_version())
+
+
+def _prebuild_rope_caches(model: nn.Module, dtype: torch.dtype) -> int:
+    from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+    from sglang.srt.layers.rotary_embedding.rope_variant import FourierRotaryEmbedding
+
+    return sum(
+        module.prebuild_cos_sin_cache(dtype)
+        for module in model.modules()
+        if isinstance(module, (RotaryEmbedding, FourierRotaryEmbedding))
+    )
