@@ -2732,9 +2732,10 @@ class FlashInferMultiStepDraftBackend:
         max_bs = get_cuda_graph_max_batch_size(
             model_runner.req_to_token_pool.size * self.topk
         )
+        draft_steps = max(0, self.speculative_num_steps - 1)
         self.kv_indptr = torch.zeros(
             (
-                self.speculative_num_steps,
+                draft_steps,
                 max_bs + 1,
             ),
             dtype=torch.int32,
@@ -2754,7 +2755,7 @@ class FlashInferMultiStepDraftBackend:
         )
         self.window_kv_indptr = (
             torch.zeros(
-                (self.speculative_num_steps, max_bs + 1),
+                (draft_steps, max_bs + 1),
                 dtype=torch.int32,
                 device=model_runner.device,
             )
@@ -2799,6 +2800,9 @@ class FlashInferMultiStepDraftBackend:
         call_fn: Callable,
         window_kv_indices_buffer: Optional[torch.Tensor] = None,
     ):
+        draft_steps = max(0, self.speculative_num_steps - 1)
+        if draft_steps == 0:
+            return
         num_seqs = forward_batch.batch_size
         bs = self.topk * num_seqs
         seq_lens_sum = forward_batch.seq_lens_sum
@@ -2820,7 +2824,7 @@ class FlashInferMultiStepDraftBackend:
             table_width=self.max_kv_len,
             kv_lens_sum=seq_lens_sum,
             batch_size=num_seqs,
-            base_programs=self.speculative_num_steps * num_seqs * self.topk,
+            base_programs=draft_steps * num_seqs * self.topk,
             length_cap=(
                 self.draft_window_size + self.draft_sink_size
                 if self.draft_window_size > 0
@@ -2851,7 +2855,7 @@ class FlashInferMultiStepDraftBackend:
         # drops below its 512-token blocks.
         num_token_blocks = max(num_token_blocks, num_blocks)
         self.generate_draft_decode_kv_indices[
-            (self.speculative_num_steps * num_token_blocks, num_seqs, self.topk)
+            (draft_steps * num_token_blocks, num_seqs, self.topk)
         ](
             src.row_ids,
             src.ids,
@@ -2863,7 +2867,7 @@ class FlashInferMultiStepDraftBackend:
             kv_indices_buffer.shape[1],
             self.kv_indptr.shape[1],
             next_power_of_2(num_seqs),
-            next_power_of_2(self.speculative_num_steps),
+            next_power_of_2(draft_steps),
             next_power_of_2(bs),
             self.page_size,
             self.draft_window_size,
@@ -2874,11 +2878,8 @@ class FlashInferMultiStepDraftBackend:
             # A single token block without the host plan is the historical
             # launch; NUM_STEPS=0 keeps its 128-wide program instead of the
             # token-block specialization.
-            NUM_STEPS=(
-                self.speculative_num_steps
-                if num_token_blocks > 1 or use_host_indptr
-                else 0
-            ),
+            NUM_STEPS=(draft_steps if num_token_blocks > 1 or use_host_indptr else 0),
+            DRAFT_STRIDE=self.speculative_num_steps,
         )
 
         if self.window_rail:
@@ -2888,9 +2889,10 @@ class FlashInferMultiStepDraftBackend:
                 window_kv_indices_buffer,
                 self.window_kv_indptr,
                 topk=self.topk,
-                num_steps=self.speculative_num_steps,
+                num_steps=draft_steps,
                 page_size=self.page_size,
                 window=self.window_tokens,
+                draft_stride=self.speculative_num_steps,
             )
 
         assert forward_batch.spec_info is not None
@@ -2899,9 +2901,7 @@ class FlashInferMultiStepDraftBackend:
         # resolve_seq_lens_cpu already supplies the committed lengths after
         # acceptance/rollback. Do not drain the GPU queue to read them again.
         indptr_cpu_whole = (
-            _build_draft_indptr_host(
-                host_lengths, self.topk, self.speculative_num_steps
-            )
+            _build_draft_indptr_host(host_lengths, self.topk, draft_steps)
             if use_host_indptr
             else self.kv_indptr[:, : bs + 1].cpu()
         )
@@ -2911,7 +2911,7 @@ class FlashInferMultiStepDraftBackend:
                 _build_draft_window_indptr_host(
                     host_lengths,
                     self.topk,
-                    self.speculative_num_steps,
+                    draft_steps,
                     self.window_tokens,
                 )
                 if use_host_indptr
@@ -2941,11 +2941,12 @@ class FlashInferMultiStepDraftBackend:
             global_override_window_indptr_cpu = previous_window_override
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        draft_steps = max(0, self.speculative_num_steps - 1)
         kv_indices_width = draft_kv_indices_buffer_width(
             forward_batch.batch_size, self.topk, self.max_kv_len
         )
         kv_indices = torch.empty(
-            (self.speculative_num_steps, kv_indices_width),
+            (draft_steps, kv_indices_width),
             dtype=torch.int32,
             device="cuda",
         )
@@ -2954,7 +2955,7 @@ class FlashInferMultiStepDraftBackend:
             # zeros, not empty: a static pool translates the whole row.
             window_kv_indices = torch.zeros(
                 (
-                    self.speculative_num_steps,
+                    draft_steps,
                     forward_batch.batch_size * self.topk * self.window_tokens,
                 ),
                 dtype=torch.int32,
@@ -2989,17 +2990,18 @@ class FlashInferMultiStepDraftBackend:
         # generate_draft_decode_kv_indices packs topk per-branch sequences per row,
         # so the row needs the topk factor -- same as the eager init_forward_metadata
         # (batch_size * topk * max_kv_len). Dropping it overflows the buffer.
+        draft_steps = max(0, self.speculative_num_steps - 1)
         kv_indices_width = draft_kv_indices_buffer_width(
             max_bs, self.topk, self.max_kv_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
-            (self.speculative_num_steps, kv_indices_width),
+            (draft_steps, kv_indices_width),
             dtype=torch.int32,
             device="cuda",
         )
         if self.window_rail:
             self.cuda_graph_window_kv_indices = torch.zeros(
-                (self.speculative_num_steps, max_bs * self.topk * self.window_tokens),
+                (draft_steps, max_bs * self.topk * self.window_tokens),
                 dtype=torch.int32,
                 device="cuda",
             )
