@@ -78,6 +78,9 @@ def _derive_tree_links(
 
 
 class NGRAMWorker(BaseSpecWorker):
+    # eagle_sample's renorm ops run in this worker's verify path; the
+    # scheduler prewarms them at startup (sglang#43412).
+    verify_uses_eagle_sample = True
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
 
     def alloc_memory_pool(self, **kwargs):
