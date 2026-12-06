@@ -123,6 +123,16 @@ The support matrix is split into two parts: MHA (standard attention) and MLA (mu
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**ZenMargin**</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>64</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅ (own two-limb NVFP4)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**AITER (ROCm)**</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
@@ -294,7 +304,7 @@ Speculative decoding topk: `topk` is the number of draft tokens sampled per step
 Page size controls how many tokens are grouped into a KV cache block. For the prefix cache to take effect, the number of tokens must fill at least one complete page. For example, if your prompt is only 32 tokens and `page_size = 64`, it won't fill a complete page and cannot be matched in the prefix cache (pages cannot be padded). With 65 tokens and `page_size = 64`, only the first page of 64 tokens will be cached and matched; the remaining 1 token is discarded. Use `page_size = 1` for maximum prefix reuse (token-level matching). Note that higher page sizes generally improve attention kernel performance, so prefer `page_size > 1` when prefix cache reuse is not critical.
 </Tip>
 
-Many backends that do not natively operate on pages can emulate `page_size > 1` at the wrapper layer by expanding page tables to per-token indices. The "Page Size > 1 (native)" column indicates true in-kernel paging. Some backends require fixed native page sizes and cannot be reduced/emulated differently: TRTLLM MHA (16/32/64/128), TRTLLM MLA (32/64), CuteDSL MLA (32/64), FlashMLA (64), Ascend (128), HPC-Ops (64).
+Many backends that do not natively operate on pages can emulate `page_size > 1` at the wrapper layer by expanding page tables to per-token indices. The "Page Size > 1 (native)" column indicates true in-kernel paging. Some backends require fixed native page sizes and cannot be reduced/emulated differently: TRTLLM MHA (16/32/64/128), TRTLLM MLA (32/64), CuteDSL MLA (32/64), FlashMLA (64), Ascend (128), HPC-Ops (64), ZenMargin (64).
 
 MLA page-size constraints:
 - FlashInfer MLA: page_size = 1.
@@ -668,6 +678,17 @@ python3 -m sglang.launch_server \
   --kv-cache-dtype fp8_e4m3 \
   --page-size 64 \
   --trust-remote-code
+```
+
+- ZenMargin (4-bit attention and KV cache from [ZenMargin](https://github.com/wrencanfly/ZenMargin); SM120 only (RTX 50-series, RTX PRO Blackwell), requires the `zen_margin` package, page size 64, head_dim 128, q/kv head group 4, 6, 7 or 8). Every key and value is stored as two NVFP4 limbs (288 bytes per token and KV head, against 512 for bf16, no 16-bit copy), scores use the first limb and add the second only for 64-key stages within `SGLANG_ZENMARGIN_DELTA` logits of the running maximum. Quantisation scales are fixed per layer and KV head and come from a calibration file written once per model:
+```bash Command
+# 1. calibration: attention runs exactly, a few long prompts are sent (prefill only), scales go to the file
+SGLANG_ZENMARGIN_CALIBRATE=qwen3-8b.pt python3 -m sglang.launch_server \
+  --model Qwen/Qwen3-8B --attention-backend zenmargin --disable-radix-cache --chunked-prefill-size 32768
+
+# 2. serving
+SGLANG_ZENMARGIN_CALIB=qwen3-8b.pt python3 -m sglang.launch_server \
+  --model Qwen/Qwen3-8B --attention-backend zenmargin
 ```
 
 - FlashAttention 4 (MHA & MLA)
