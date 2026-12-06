@@ -220,9 +220,38 @@ class RotaryEmbedding(BaseFusedOp):
                 self.cos_sin_cache.device != query.device
                 or self.cos_sin_cache.dtype != query.dtype
             ):
-                self.cos_sin_cache = self.cos_sin_cache.to(
-                    query.device, dtype=query.dtype
-                )
+                self.cos_sin_cache = self._cast_cos_sin_cache(query)
+
+    def _cast_cos_sin_cache(self, query: torch.Tensor) -> torch.Tensor:
+        # The copy prebuild_cos_sin_cache built before graph capture, else a new cast.
+        memo = self._cos_sin_cache_cast
+        if (
+            memo is not None
+            and memo[0] is self.cos_sin_cache
+            and memo[1].dtype == query.dtype
+            and memo[1].device == query.device
+        ):
+            return memo[1]
+        return self.cos_sin_cache.to(query.device, dtype=query.dtype)
+
+    def prebuild_cos_sin_cache(self, dtype: torch.dtype) -> bool:
+        """Under CUDA graph persistence, before capture: build the ``dtype`` copy of
+        cos_sin_cache that the first forward would otherwise cast inside the first
+        captured graph. The forward switches to it without allocating; until then
+        cos_sin_cache stays as is for kernels that read it directly. Returns whether
+        this module's forward casts the cache."""
+        if not self._casts_cos_sin_cache():
+            return False
+        memo = self._cos_sin_cache_cast
+        if memo is None or memo[1].dtype != dtype:
+            cache = self.cos_sin_cache
+            self._cos_sin_cache_cast = (cache, cache.to(dtype))
+        return True
+
+    def _casts_cos_sin_cache(self) -> bool:
+        # On CUDA only the fallback kernel (and the bf16 rope store) reads the
+        # cache in the query dtype; the other paths read the fp32 cache.
+        return self.use_fallback_kernel
 
     def cos_sin_cache_as(self, dtype: torch.dtype) -> torch.Tensor:
         """cos_sin_cache in ``dtype``, for kernels that read it in the activation
@@ -523,9 +552,7 @@ class RotaryEmbedding(BaseFusedOp):
                         self.cos_sin_cache = self.cos_sin_cache.to(query.device)
                     cos_sin_cache = self.cos_sin_cache_as(query.dtype)
                 else:
-                    self.cos_sin_cache = self.cos_sin_cache.to(
-                        query.device, dtype=query.dtype
-                    )
+                    self.cos_sin_cache = self._cast_cos_sin_cache(query)
                     cos_sin_cache = self.cos_sin_cache
                 self.fallback_rotary_embedding(
                     positions,

@@ -294,6 +294,15 @@ class FourierRotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
+    def prebuild_cos_sin_cache(self, dtype: torch.dtype) -> bool:
+        """Under CUDA graph persistence, before capture: recompute cos_sin_cache from
+        the loaded coefficients, which the first forward would otherwise do inside
+        the first captured graph. The cache stays fp32 (``dtype`` is unused)."""
+        if not self.update_buffer:
+            self.cos_sin_cache = self._compute_cos_sin_cache()
+            self.update_buffer = True
+        return True
+
     def forward(
         self,
         positions: torch.Tensor,
