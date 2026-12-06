@@ -151,17 +151,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             # CUDA graph persistence: SAVE captures without warm-up forwards
             # and archives the segments and breaks; LOAD restores them and runs
             # no forward. ``capture`` is this backend's own capture body.
-            if (
-                self._debug_eager
-                or self._hicache_graph_events is not None
-                or self.deduped_cuda_graph is not None
-                or self._segment_capture is not None
-            ):
-                raise RuntimeError(
-                    "Foundry CUDA graph persistence does not support breakable graphs "
-                    "with debug-eager, HiCache graph events, graph dedup or the "
-                    "memory saver's graph capture"
-                )
+            had_output_buffer = self._shared_output_buffer is not None
             persisted = foundry.capture_one_breakable(
                 shape_key=shape_key,
                 capture=partial(self._capture_body, shape_key, forward_fn, None),
@@ -170,7 +160,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 self._graphs[shape_key], self._outputs[shape_key] = persisted
                 self._capture_inputs[shape_key] = capture_inputs
                 return
-            # None: Foundry fell back, capture natively.
+            # None: Foundry fell back, possibly after running the capture; a buffer
+            # that capture allocated belongs to its abandoned pool. Capture natively.
+            if not had_output_buffer:
+                self._shared_output_buffer = None
 
         warmup_out = None
         for _ in range(2):
