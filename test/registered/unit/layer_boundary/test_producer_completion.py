@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import test_declared_decoder_boundary as fixture
 import torch
 
@@ -32,7 +33,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class Nonplain(PlainAdd):
@@ -345,7 +346,11 @@ class TestProducerCompletion(CustomTestCase):
             InputContract,
             OutputContract,
         )
-        from sglang.srt.layers.layer_boundary.layout import Layout, TokenAxis
+        from sglang.srt.layers.layer_boundary.layout import (
+            CpTransportPolicy,
+            Layout,
+            TokenAxis,
+        )
 
         class Read(NormReadout):
             def bind(self, batch, context):
@@ -376,7 +381,14 @@ class TestProducerCompletion(CustomTestCase):
                     residual_rows,
                     residual_rows,
                 )
-                entry = bind_entry(edge, cp_moves=moves)
+                edge = msgspec.structs.replace(
+                    edge, cp_policy=CpTransportPolicy.MOE_CP_PADDED
+                )
+                with patch(
+                    "sglang.srt.layers.layer_boundary.boundary._bind_cp_moves",
+                    return_value=moves,
+                ):
+                    entry = bind_entry(edge)
                 with (
                     patch.object(
                         prepare,

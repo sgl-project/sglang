@@ -74,6 +74,8 @@ class _LoadBackMarker:
 class FlexKVRadixCache(RadixCache):
     """RadixCache extended with FlexKV host-tier IO."""
 
+    supports_media_prefix = False
+
     def __init__(
         self,
         params: CacheInitParams,
