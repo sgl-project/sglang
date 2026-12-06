@@ -773,6 +773,128 @@ class TestNativeToolLoading(CustomTestCase):
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
 
+    def test_strict_recursive_anyof_ref_and_defs_convert_across_protocols(self):
+        """Strict tool and json_schema output schemas using recursive `anyOf` `$ref`
+        with `$defs`/`definitions` convert across Chat, Responses, and Messages
+        without HTTP 400 and preserve normalized `$defs`/`definitions`."""
+        from unittest.mock import patch
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "label": STRING,
+                "child": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+                "tag": {"anyOf": [{"$ref": "#/$defs/Tag"}, {"type": "null"}]},
+                "meta": {"anyOf": [{"$ref": "#/definitions/Meta"}, {"type": "null"}]},
+            },
+            "required": ["label", "child", "tag", "meta"],
+            "additionalProperties": False,
+            "$defs": {"Tag": {"type": "object", "properties": {"k": STRING}}},
+            "definitions": {"Meta": {"type": "object", "properties": {"v": STRING}}},
+        }
+
+        def assert_preserved(parameters):
+            self.assertEqual(
+                parameters["properties"]["child"]["anyOf"],
+                [{"$ref": "#"}, {"type": "null"}],
+            )
+            self.assertIn("Tag", parameters.get("$defs", {}))
+            self.assertIn("Meta", parameters.get("definitions", {}))
+            self.assertFalse(parameters["$defs"]["Tag"]["additionalProperties"])
+            self.assertFalse(parameters["definitions"]["Meta"]["additionalProperties"])
+
+        chat = _serving(self, self.tokenizer)
+        tool_processed = chat._process_messages(
+            ChatCompletionRequest(
+                messages=[{"role": "user", "content": "tree"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "submit_tree",
+                            "strict": True,
+                            "parameters": schema,
+                        },
+                    }
+                ],
+            ),
+            False,
+        )
+        (rendered_tool,) = [
+            json.loads(line)
+            for line in _schemas(self.tokenizer.decode(tool_processed.prompt_ids))
+        ]
+        assert_preserved(rendered_tool["parameters"])
+        fmt_processed = chat._process_messages(
+            ChatCompletionRequest(
+                messages=[{"role": "user", "content": "tree"}],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "tree_out",
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+            ),
+            False,
+        )
+        fmt_prompt = self.tokenizer.decode(fmt_processed.prompt_ids)
+        self.assertIn('"$defs"', fmt_prompt)
+        self.assertIn('"definitions"', fmt_prompt)
+
+        respond, _, serving = self._responses()
+        native_prompts = []
+        prepare = serving.prepare_native_prompt
+
+        def capture_prompt(*args, **kwargs):
+            prompt = prepare(*args, **kwargs)
+            native_prompts.append(prompt)
+            return prompt
+
+        with patch.object(serving, "prepare_native_prompt", side_effect=capture_prompt):
+            response = respond(
+                "Done.",
+                tools=[
+                    SEARCH_TOOL,
+                    {
+                        "type": "function",
+                        "name": "submit_tree",
+                        "strict": True,
+                        "parameters": schema,
+                    },
+                ],
+                input="tree",
+            )
+        self.assertEqual(response.status, "completed")
+        resp_tool = next(
+            t for t in native_prompts[-1].tools if t.function.name == "submit_tree"
+        )
+        assert_preserved(resp_tool.function.parameters)
+
+        anthropic, _ = self._messages()
+        msg_tool = {
+            "name": "submit_tree",
+            "description": "Tree",
+            "input_schema": schema,
+            "strict": True,
+            "defer_loading": True,
+        }
+        found = _tool_result([{"type": "tool_reference", "tool_name": "submit_tree"}])
+        converted = anthropic._convert_to_chat_completion_request(
+            self._messages_request(
+                [ASK_TICKET, SEARCHED_DOCS, found],
+                tools=[SEARCH_DOCS_TOOL, msg_tool],
+                output_config={
+                    "format": {"type": "json_schema", "schema": schema},
+                },
+            )
+        )
+        anth_tool = next(t for t in converted.tools if t.function.name == "submit_tree")
+        assert_preserved(anth_tool.function.parameters)
+
 
 if __name__ == "__main__":
     unittest.main()
