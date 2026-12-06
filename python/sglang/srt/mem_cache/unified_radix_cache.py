@@ -1763,6 +1763,17 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.request_mamba_only and req.kv.holds_mamba:
             self.token_to_kv_pool_allocator.state.release(self.req_to_token_pool, req)
 
+    def existing_device_prefix_len(self, req: Req, up_to: int) -> int:
+        if self.disable or up_to <= 0:
+            return 0
+        key = RadixKey.from_req(
+            req,
+            req.full_untruncated_fill_ids[:up_to],
+            is_bigram=self.tree_core.is_eagle,
+        )
+        matched_len, _, _ = self.tree_core.match_full_device_prefix(key)
+        return matched_len
+
     @rank_consensus(same_params=["req.rid", "up_to"])
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):

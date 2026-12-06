@@ -570,17 +570,24 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 self.assertEqual(hicache_drops_late_swa_rows(), drops)
 
     def test_running_checkpoint_keeps_the_live_window(self):
-        """A request that recomputes a prefix another request restored from host
-        keeps its own window rows: the tree's copy lacks the decoder tail's."""
+        """Fresh prompt pages publish so later decode retirement does not drop
+        them; hold back the live window only when an existing device page would
+        replace it (a host restore lacks the decoder tail's rows)."""
         from sglang.srt.mem_cache.common import checkpoint_kv_cache
 
         tree_cache = MagicMock()
-        for held_back, extend_end, protected, up_to in (
-            (128, 256, 0, 128),
-            (128, 300, 256, 256),
-            (0, 256, 0, 256),
+        for held_back, extend_end, protected, existing, up_to in (
+            (128, 256, 0, 0, 256),  # cold 256-token prompt publishes its page
+            (128, 512, 256, 256, 512),  # fresh second page publishes
+            (128, 384, 0, 256, 384),  # existing page ends before live window
+            (128, 256, 0, 256, 128),  # existing page overlaps live window
+            (128, 300, 0, 256, 172),  # existing page reaches into live window
+            (128, 300, 256, 256, 256),  # holdback never drops below protected
+            (128, 512, 256, 512, 384),  # existing second page overlaps window
+            (0, 256, 0, 256, 256),  # no holdback configured
         ):
             tree_cache.checkpoint_holdback_tokens = held_back
+            tree_cache.existing_device_prefix_len.return_value = existing
             req = SimpleNamespace(
                 rid="r",
                 finished=lambda: False,
@@ -590,10 +597,37 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 kv=SimpleNamespace(cache_protected_len=protected),
             )
             tree_cache.checkpoint.reset_mock()
-            with self.subTest(held_back=held_back, extend_end=extend_end):
+            with self.subTest(
+                held_back=held_back,
+                extend_end=extend_end,
+                protected=protected,
+                existing=existing,
+            ):
                 checkpoint_kv_cache(req, tree_cache)
             tree_cache.checkpoint.assert_called_once_with(req, up_to=up_to)
             self.assertEqual(req.prefix_len, extend_end)
+
+    def test_existing_device_prefix_len_probes_full_device_tree(self):
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.disable = False
+        cache.tree_core = MagicMock(is_eagle=False)
+        cache.tree_core.match_full_device_prefix.return_value = (256, 1, 256)
+        req = SimpleNamespace(
+            full_untruncated_fill_ids=list(range(300)),
+            extra_key=None,
+            cache_salt=None,
+            _user_cache_salt=None,
+            media_prefix_identity=None,
+            cache_key_token_ids=lambda ids: ids,
+        )
+        self.assertEqual(cache.existing_device_prefix_len(req, 256), 256)
+        (key,) = cache.tree_core.match_full_device_prefix.call_args.args
+        self.assertEqual(len(key), 256)
+        self.assertEqual(cache.existing_device_prefix_len(req, 0), 0)
+        cache.disable = True
+        self.assertEqual(cache.existing_device_prefix_len(req, 256), 0)
 
     def test_host_tier_without_late_rows_sets_the_checkpoint_holdback(self):
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler

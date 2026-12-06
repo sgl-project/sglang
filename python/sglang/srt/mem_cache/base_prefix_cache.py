@@ -499,7 +499,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
-    # Tokens a running request's checkpoint leaves on its own rows.
+    # Tokens a running request's checkpoint holds back when an existing device
+    # page would replace them.
     checkpoint_holdback_tokens: int = 0
 
     def init_metrics_collector(self):
@@ -586,6 +587,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         per-chain base override this. See UnifiedTreeNode.rotation_base.
         """
         return None
+
+    def existing_device_prefix_len(self, req: Req, up_to: int) -> int:
+        """Length of ``req``'s prefix up to ``up_to`` already resident on device
+        in the tree, read-only."""
+        return up_to
 
     @abstractmethod
     def checkpoint(self, req: Req, *, up_to: int, **kwargs):

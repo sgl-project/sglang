@@ -285,10 +285,14 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
     if not req.skip_radix_cache_insert:
-        if held_back := tree_cache.checkpoint_holdback_tokens:
-            # The tree's copy of the live window may be a host restore without the
-            # decoder tail's rows (hicache_drops_late_swa_rows); keep it on the request.
-            up_to = max(up_to - held_back, req.kv.cache_protected_len)
+        if (
+            held_back := tree_cache.checkpoint_holdback_tokens
+        ) and up_to > req.kv.cache_protected_len:
+            # An existing device page in the live window may be a host restore
+            # without late SWA rows; hold back only when one would replace it.
+            window_start = up_to - held_back
+            if tree_cache.existing_device_prefix_len(req, up_to) > window_start:
+                up_to = max(window_start, req.kv.cache_protected_len)
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
