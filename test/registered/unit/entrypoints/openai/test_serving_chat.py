@@ -3205,7 +3205,9 @@ class ServingChatTestCase(CustomTestCase):
         ):
             raw = "Plan." + think_end + opener + answer + ending
             for stream, incremental in ((False, False), (True, False), (True, True)):
-                with self.subTest(effort=effort, stream=stream, incremental=incremental):
+                with self.subTest(
+                    effort=effort, stream=stream, incremental=incremental
+                ):
                     served = self._served(
                         self._stopped_on_token(raw, 1),
                         stream,
