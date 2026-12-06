@@ -617,3 +617,76 @@ test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating
   assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
   assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
 })
+
+test("LingBot-VLA-2.0 builder preserves single-GPU limits, precision/batching flags, quoted paths, and request schemas", () => {
+  const page = readFileSync(join(docs, "cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0.mdx"), "utf8")
+  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf('<a id="2-start-the-policy-server" />'))
+  assert.ok(page.indexOf('<a id="2-start-the-policy-server" />') < page.indexOf("<Deployment config={config} />"))
+  for (const id of ["1-model-introduction", "3-request-actions", "4-benchmark-action-latency", "5-validate-actions"]) {
+    assert.ok(page.includes(`<a id="${id}" />`), `missing legacy anchor #${id}`)
+  }
+
+  const lb = get("/LingBot-VLA/LingBot-VLA-2.0.mdx")
+  const limits = lb.commandBuilder.resource.limits
+  assert.equal(limits.nodes?.disabledValue, 1)
+  assert.equal(limits.gpus_per_node?.disabledValue, 1)
+  assert.equal(limits.nodes.disabledWhen(selection(lb)), true)
+  assert.equal(limits.gpus_per_node.disabledWhen(selection(lb)), true)
+  assert.ok(resolve(lb, { gpus_per_node: 2 }).builder.errors.length > 0)
+  assert.ok(resolve(lb, { nodes: 2 }).builder.errors.length > 0)
+  assert.ok(resolve(lb, { topology_mode: "manual", tp_size: 2 }).builder.errors.length > 0)
+
+  const rtDefault = resolve(lb)
+  assert.deepEqual(rtDefault.builder.errors, [])
+  assert.equal(rtDefault.verified, true)
+  assert.equal(rtDefault.builder.verification.serve, "verified")
+  assert.equal(rtDefault.builder.verification.request, "verified")
+  assert.ok(rtDefault.flags.includes("--model-path robbyant/lingbot-vla-v2-6b-robotwin"))
+  assert.ok(rtDefault.flags.includes("--dit-precision fp32"))
+  assert.ok(!rtDefault.flags.some((f) => f.includes("--batching-max-size") || f.includes("--pipeline-config-path")))
+
+  const baseDefault = resolve(lb, { weights: "base" })
+  assert.equal(baseDefault.verified, true)
+  assert.ok(baseDefault.flags.includes("--model-path robbyant/lingbot-vla-v2-6b"))
+  assert.ok(!baseDefault.flags.some((f) => f.includes("--dit-precision")))
+  assert.equal(lb.commandBuilder.resource.verifiedRecipes[0].dit_precision, undefined)
+
+  const strictRt = resolve(lb, { weights: "robotwin", dit_precision: "fp32_strict" })
+  assert.equal(strictRt.verified, true)
+  assert.ok(strictRt.flags.includes("--allow-cudnn-tf32 false"))
+  assert.equal(resolve(lb, { weights: "base", dit_precision: "fp32_strict" }).verified, false)
+
+  const multiNoDelay = resolve(lb, { weights: "base", batching: "multi4" })
+  assert.equal(multiNoDelay.verified, true)
+  assert.ok(multiNoDelay.flags.includes("--batching-max-size 4"))
+  assert.ok(!multiNoDelay.flags.some((f) => f.includes("--batching-delay-ms")))
+
+  const multiDelay5 = resolve(lb, { weights: "base", batching: "multi4_delay5" })
+  assert.equal(multiDelay5.verified, true)
+  assert.ok(multiDelay5.flags.includes("--batching-max-size 4"))
+  assert.ok(multiDelay5.flags.includes("--batching-delay-ms 5"))
+  assert.equal(resolve(lb, { weights: "base", batching: "multi4_delay5", cuda_graph: "off" }).verified, false)
+
+  const localEager = resolve(lb, { source: "local", cuda_graph: "off" })
+  assert.deepEqual(localEager.builder.errors, [])
+  assert.equal(localEager.verified, false)
+  assert.ok(localEager.flags.includes("--model-path '{{LOCAL_MODEL_PATH}}'"))
+  assert.ok(localEager.flags.includes("--pipeline-config-path '{{EAGER_CONFIG}}'"))
+
+  for (const hw of ["b200", "h100"]) {
+    const other = resolve(lb, { hw })
+    assert.deepEqual(other.builder.errors, [])
+    assert.equal(other.verified, false)
+    assert.equal(other.builder.verification.serve, "unverified")
+    assert.ok(other.builder.warnings.length > 0)
+  }
+
+  assert.match(curl(lb), /\/v1\/actions\/metadata$/)
+  const rtBody = body(lb, { weights: "robotwin", request_type: "generate" })
+  assert.equal(rtBody.input.observation.state.length, 14)
+  assert.deepEqual(Object.keys(rtBody.input.observation.images), ["cam_high", "cam_left_wrist", "cam_right_wrist"])
+  const baseBody = body(lb, { weights: "base", request_type: "generate" })
+  assert.equal(baseBody.input.observation.state.length, 55)
+  assert.deepEqual(Object.keys(baseBody.input.observation.images), ["camera_top", "camera_wrist_left", "camera_wrist_right"])
+})
