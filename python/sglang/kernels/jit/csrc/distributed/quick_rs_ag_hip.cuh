@@ -1,10 +1,11 @@
-// Row-block reduce-scatter and all-gather from sgl-kernel's quick all-reduce two-shot (kernels/aot/csrc/allreduce/,
-// included from there): the two phases of AllReduceTwoshot as separate kernels, with rank r owning the contiguous
-// rows [r * T / W, (r + 1) * T / W) of a (T, H) tensor instead of 1/W of every 32 KB tile. Same codecs and flag
-// protocol, but every tile has its own communication slot and flags (not one per workgroup): alone, a phase has no
-// second barrier, so a rank looping over tiles could otherwise overwrite a slot a slower rank has not read yet. Across
-// calls the same holds only while reduce-scatters and all-gathers alternate (each finishes only after every rank has
-// finished the previous one): QuickRsAg rejects two calls of one kind in a row. bf16 data reduced in the fp16 kernels.
+// Row-block reduce-scatter and all-gather from sgl-kernel's quick all-reduce two-shot, on the JIT copy of its codecs
+// (quick_all_reduce/quick_all_reduce_codecs.cuh): the two phases of AllReduceTwoshot as separate kernels, with rank r
+// owning the contiguous rows [r * T / W, (r + 1) * T / W) of a (T, H) tensor instead of 1/W of every 32 KB tile. Same
+// codecs and flag protocol, but every tile has its own communication slot and flags (not one per workgroup): alone, a
+// phase has no second barrier, so a rank looping over tiles could otherwise overwrite a slot a slower rank has not
+// read yet. Across calls the same holds only while reduce-scatters and all-gathers alternate (each finishes only after
+// every rank has finished the previous one): QuickRsAg rejects two calls of one kind in a row. bf16 data reduced in
+// the fp16 kernels.
 #pragma once
 
 #ifndef USE_ROCM
@@ -20,7 +21,7 @@
 #include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 
-#include "quick_all_reduce.cuh"
+#include "quick_all_reduce/quick_all_reduce_codecs.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,9 @@
   } while (0)
 
 namespace quickreduce {
+
+using aot::kAtoms;
+using aot::kTileSize;
 
 // Bytes of one rank's share of a tile: kRankAtoms atoms of 16 B per thread.
 template <class Codec>
@@ -64,7 +68,7 @@ __quickreduce_device_inline__ int32x4_t load_cast(BufferResource const& src, uin
         f.y *= kInv;
         h[j] = __float22half2_rn(f);
       } else {
-        h[j] = scaled_bfloat162_to_half2(bf[j], kInv);
+        h[j] = aot::scaled_bfloat162_to_half2(bf[j], kInv);
       }
     }
     v = *reinterpret_cast<const int32x4_t*>(h);
@@ -314,6 +318,25 @@ struct Comms {
   std::vector<uint8_t*> peers;
 };
 
+// Frees whatever c holds, continuing past a failed call so one error leaks nothing else; returns the first error.
+static hipError_t release(Comms* c) {
+  hipError_t first = hipSuccess;
+  auto keep = [&first](hipError_t err) {
+    if (first == hipSuccess) first = err;
+  };
+  for (int i = 0; i < static_cast<int>(c->peers.size()); i++) {
+    if (i != c->rank && c->peers[i] != nullptr) keep(hipIpcCloseMemHandle(c->peers[i]));
+  }
+  for (void* p :
+       {static_cast<void*>(c->rs_counters),
+        static_cast<void*>(c->ag_counters),
+        static_cast<void*>(c->dbuffer_list),
+        static_cast<void*>(c->dbuffer)}) {
+    if (p != nullptr) keep(hipFree(p));
+  }
+  return first;
+}
+
 // cast: the bf16 <-> fp16 scaled cast around the codec. An all-gather without it (kRaw) moves the bytes unchanged.
 template <class Codec, bool cast = true>
 static void launch(
@@ -384,19 +407,19 @@ static void dispatch(
   using namespace quickreduce;
   switch (level) {
     case kInt4:
-      launch<CodecQ4<half, W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
+      launch<aot::CodecQ4<W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
       break;
     case kInt6:
-      launch<CodecQ6<half, W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
+      launch<aot::CodecQ6<W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
       break;
     case kInt8:
-      launch<CodecQ8<half, W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
+      launch<aot::CodecQ8<W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
       break;
     case kRaw:
-      launch<CodecFP<half, W>, false>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
+      launch<aot::CodecFP<W>, false>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
       break;
     case kFP:
-      launch<CodecFP<half, W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
+      launch<aot::CodecFP<W>>(c, reduce, a, b, shard_bytes, halo_bytes, seg_bytes, stream);
       break;
     default:
       host::RuntimeCheck(false, "unknown quick reduce level ", level);
@@ -412,31 +435,13 @@ struct QuickRsAg {
     // the kernels address the buffer (two phases of about max_bytes) with 32-bit offsets
     host::RuntimeCheck(0 < max_bytes && max_bytes <= (int64_t{1} << 30), "max_bytes in (0, 1 GiB]");
     auto* c = new Comms();
-    c->world_size = static_cast<int>(world_size);
-    c->rank = static_cast<int>(rank);
-    c->max_bytes = max_bytes;
-    // tiles of the smallest per-rank share (INT4 / INT8 / FP alike: kRankAtoms = kAtoms / world_size atoms)
-    // + 1 MiB per rank for a reduce-scatter halo
-    c->max_tiles =
-        static_cast<uint32_t>(divceil(max_bytes / world_size + (1 << 20), kBlockSize * (kAtoms / world_size) * 16));
-    // CodecFP sends a whole tile uncompressed (kTileSize); the quantized codecs send less.
-    static_assert(
-        CodecFP<half, 2>::kTransmittedTileSize == kTileSize && CodecFP<half, 8>::kTransmittedTileSize == kTileSize);
-    static_assert(
-        CodecQ8<half, 8>::kTransmittedTileSize <= kTileSize && CodecQ6<half, 8>::kTransmittedTileSize <= kTileSize);
-    c->phase_bytes = int64_t{c->max_tiles} * kTileSize;
-    uint32_t flags_bytes = 2 * world_size * c->max_tiles * sizeof(uint32_t);
-    c->data_offset = flags_bytes;
-    QRSAG_CHECK(hipExtMallocWithFlags((void**)&c->dbuffer, flags_bytes + 2 * c->phase_bytes, hipDeviceMallocUncached));
-    QRSAG_CHECK(hipMemset(c->dbuffer, 0, flags_bytes));
-    std::vector<uint32_t> one(c->max_tiles, 1u);  // never the zeroed flags' color
-    for (uint32_t** p : {&c->rs_counters, &c->ag_counters}) {
-      QRSAG_CHECK(hipMalloc(p, c->max_tiles * sizeof(uint32_t)));
-      QRSAG_CHECK(hipMemcpy(*p, one.data(), c->max_tiles * sizeof(uint32_t), hipMemcpyHostToDevice));
+    try {
+      allocate(c, world_size, rank, max_bytes);
+    } catch (...) {
+      release(c);  // the allocation error is the one to report
+      delete c;
+      throw;
     }
-    QRSAG_CHECK(hipMalloc(&c->dbuffer_list, world_size * sizeof(uint8_t*)));
-    QRSAG_CHECK(hipIpcGetMemHandle(&c->handle, c->dbuffer));
-    c->peers.assign(world_size, nullptr);
     return reinterpret_cast<int64_t>(c);
   }
 
@@ -452,11 +457,17 @@ struct QuickRsAg {
     TensorMatcher({int64_t{c->world_size}, kHandleBytes}).with_dtype<uint8_t>().with_device<kDLCPU>().verify(handles);
     std::vector<hipIpcMemHandle_t> ipc(c->world_size);
     std::memcpy(ipc.data(), handles.data_ptr(), ipc.size() * kHandleBytes);
+    RuntimeCheck(
+        std::none_of(c->peers.begin(), c->peers.end(), [](uint8_t* p) { return p != nullptr; }),
+        "handles already opened");
     for (int i = 0; i < c->world_size; i++) {
       if (i == c->rank) {
         c->peers[i] = c->dbuffer;
       } else {
-        QRSAG_CHECK(hipIpcOpenMemHandle((void**)&c->peers[i], ipc[i], hipIpcMemLazyEnablePeerAccess));
+        // Recorded only once opened, so destroy closes exactly the handles a failed call left open.
+        void* peer = nullptr;
+        QRSAG_CHECK(hipIpcOpenMemHandle(&peer, ipc[i], hipIpcMemLazyEnablePeerAccess));
+        c->peers[i] = static_cast<uint8_t*>(peer);
       }
     }
     QRSAG_CHECK(hipMemcpy(c->dbuffer_list, c->peers.data(), c->world_size * sizeof(uint8_t*), hipMemcpyHostToDevice));
@@ -481,16 +492,12 @@ struct QuickRsAg {
     run(comm, shard, full, level, false, 0, segments);
   }
 
+  /// \brief Frees everything, past a failed call too; raises the first HIP error after the last free.
   static void destroy(int64_t comm) {
     auto* c = reinterpret_cast<Comms*>(comm);
-    for (int i = 0; i < c->world_size; i++) {
-      if (i != c->rank && c->peers[i] != nullptr) QRSAG_CHECK(hipIpcCloseMemHandle(c->peers[i]));
-    }
-    QRSAG_CHECK(hipFree(c->rs_counters));
-    QRSAG_CHECK(hipFree(c->ag_counters));
-    QRSAG_CHECK(hipFree(c->dbuffer_list));
-    QRSAG_CHECK(hipFree(c->dbuffer));
+    const hipError_t err = release(c);
     delete c;
+    QRSAG_CHECK(err);
   }
 
   static int64_t handle_bytes() {
@@ -498,6 +505,35 @@ struct QuickRsAg {
   }
 
  private:
+  static void allocate(Comms* c, int64_t world_size, int64_t rank, int64_t max_bytes) {
+    using namespace quickreduce;
+    c->world_size = static_cast<int>(world_size);
+    c->rank = static_cast<int>(rank);
+    c->max_bytes = max_bytes;
+    // tiles of the smallest per-rank share (INT4 / INT8 / FP alike: kRankAtoms = kAtoms / world_size atoms)
+    // + 1 MiB per rank for a reduce-scatter halo
+    c->max_tiles =
+        static_cast<uint32_t>(divceil(max_bytes / world_size + (1 << 20), kBlockSize * (kAtoms / world_size) * 16));
+    // CodecFP sends a whole tile uncompressed (kTileSize); the quantized codecs send less.
+    static_assert(
+        aot::CodecFP<2>::kTransmittedTileSize == kTileSize && aot::CodecFP<8>::kTransmittedTileSize == kTileSize);
+    static_assert(
+        aot::CodecQ8<8>::kTransmittedTileSize <= kTileSize && aot::CodecQ6<8>::kTransmittedTileSize <= kTileSize);
+    c->phase_bytes = int64_t{c->max_tiles} * kTileSize;
+    uint32_t flags_bytes = 2 * world_size * c->max_tiles * sizeof(uint32_t);
+    c->data_offset = flags_bytes;
+    QRSAG_CHECK(hipExtMallocWithFlags((void**)&c->dbuffer, flags_bytes + 2 * c->phase_bytes, hipDeviceMallocUncached));
+    QRSAG_CHECK(hipMemset(c->dbuffer, 0, flags_bytes));
+    std::vector<uint32_t> one(c->max_tiles, 1u);  // never the zeroed flags' color
+    for (uint32_t** p : {&c->rs_counters, &c->ag_counters}) {
+      QRSAG_CHECK(hipMalloc(p, c->max_tiles * sizeof(uint32_t)));
+      QRSAG_CHECK(hipMemcpy(*p, one.data(), c->max_tiles * sizeof(uint32_t), hipMemcpyHostToDevice));
+    }
+    QRSAG_CHECK(hipMalloc(&c->dbuffer_list, world_size * sizeof(uint8_t*)));
+    QRSAG_CHECK(hipIpcGetMemHandle(&c->handle, c->dbuffer));
+    c->peers.assign(world_size, nullptr);
+  }
+
   static void
   run(int64_t comm,
       const tvm::ffi::TensorView src,
@@ -514,12 +550,14 @@ struct QuickRsAg {
     auto N = SymbolicSize{"full_elements"};
     const tvm::ffi::TensorView& full = reduce ? src : dst;
     const tvm::ffi::TensorView& shard = reduce ? dst : src;
-    TensorMatcher({N}).with_dtype<bf16_t>().with_device(device).verify(full);
-    TensorMatcher({S}).with_dtype<bf16_t>().with_device(device).verify(shard);
+    // the kernels move 16 B atoms through buffer loads and stores
+    TensorMatcher({N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(full);
+    TensorMatcher({S}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(shard);
     const int64_t s = S.unwrap() - halo;
     RuntimeCheck(kFP <= level && level <= kRaw, "unknown quick reduce level ", level);
     RuntimeCheck(!(reduce && level == kRaw), "kRaw is an all-gather level only");
     RuntimeCheck(halo >= 0 && halo <= s, "halo: at most a row block");
+    RuntimeCheck(s > 0, "empty input: the row block has no elements");
     RuntimeCheck(N.unwrap() == s * c->world_size, "full must be world_size x (shard - halo)");
     RuntimeCheck((s * 2) % 16 == 0, "a row block must be a multiple of 16 bytes");
     // Halo rows are bitwise with their owner's only if every range cuts the rows into the same scale groups.
