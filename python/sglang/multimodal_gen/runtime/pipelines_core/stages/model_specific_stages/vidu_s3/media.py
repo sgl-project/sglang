@@ -158,11 +158,14 @@ def _reference_image(path):
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
-def _video(path, size, limit, source_size=None):
+def _video(path, size, limit, source_size=None, device=None):
     """Sample at 24 fps, then resize full-resolution frames in float.
 
     Each output timestamp takes the source frame at or before it, and frames
     are resized with antialiased bilinear interpolation, as in the reference.
+    ``device`` moves the RGB bytes there and resizes on it; a GPU resize
+    rounds differently from the CPU one (about 4e-5 at most), so callers pass
+    it only above quality="exact".
     """
     width, height = size
     if source_size is None:
@@ -186,6 +189,8 @@ def _video(path, size, limit, source_size=None):
         rgb = torch.frombuffer(bytearray(data), dtype=torch.uint8).view(
             -1, source_height, source_width, 3
         )
+        if device is not None:
+            rgb = rgb.to(device)
         for start in range(0, len(rgb), 8):
             chunk = torch.nn.functional.interpolate(
                 rgb[start : start + 8].permute(0, 3, 1, 2).float(),
@@ -201,7 +206,9 @@ def _video(path, size, limit, source_size=None):
     # The VAE consumes at least nine frames and then groups of four.
     padded = max(9, frames)
     padded += (1 - padded) % 4
-    pixels = torch.empty((1, 3, padded, height, width), dtype=torch.float32)
+    pixels = torch.empty(
+        (1, 3, padded, height, width), dtype=torch.float32, device=device
+    )
     start = 0
     for chunk in chunks:
         pixels[0, :, start : start + len(chunk)] = chunk.transpose(0, 1)

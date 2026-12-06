@@ -5,12 +5,16 @@ import os
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     cached_vae_call,
     conditioning_weights_epoch,
 )
-from sglang.multimodal_gen.runtime.distributed import get_replica_group
+from sglang.multimodal_gen.runtime.distributed import (
+    get_local_torch_device,
+    get_replica_group,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -265,8 +269,23 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             path = batch.video_path
             if isinstance(path, list):
                 path = path[0]
+            # The CPU resize took ~0.35 s of the ~0.75 s stage; the GPU one
+            # rounds differently, so quality="exact" keeps the CPU resize. Pro
+            # keeps it at every level: its MoE routing turns that rounding into
+            # a different sample (25 dB on the Editing example, 35 dB on Mini).
+            device = get_local_torch_device()
             src, frames = _video(
-                path, size, limit, source_size=batch.extra.get("vidu_source_size")
+                path,
+                size,
+                limit,
+                source_size=batch.extra.get("vidu_source_size"),
+                device=(
+                    device
+                    if device.type == "cuda"
+                    and quality_allows(batch.quality, "lossless")
+                    and (server_args.model_variant or "").endswith("-mini")
+                    else None
+                ),
             )
             refs = [_reference_image(path) for path in batch.reference_images]
         batch.extra.update(source=src, references=refs, valid_frames=frames)
