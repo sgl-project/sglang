@@ -82,6 +82,8 @@ class MarlinMoeQuantInfo(MoeQuantInfo):
     w2_global_scale: Optional[torch.Tensor] = None
     w13_bias: Optional[torch.Tensor] = None
     w2_bias: Optional[torch.Tensor] = None
+    # ScalarType id of the weights; None infers it from weight_bits and scales.
+    quant_type_id: Optional[int] = None
 
 
 @register_fused_func("none", "marlin")
@@ -167,6 +169,7 @@ def fused_experts_none_to_marlin(
         w2_bias=quant_info.w2_bias,
         workspace=workspace,
         num_bits=quant_info.weight_bits,
+        quant_type_id=quant_info.quant_type_id,
         is_k_full=quant_info.is_k_full,
         inplace=marlin_inplace,
         routed_scaling_factor=runner_config.routed_scaling_factor,
@@ -180,6 +183,7 @@ def fused_experts_none_to_marlin(
         is_gated=runner_config.is_gated,
         no_combine=runner_config.no_combine,
         no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
+        apply_router_weight_on_input=runner_config.apply_router_weight_on_input,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(
