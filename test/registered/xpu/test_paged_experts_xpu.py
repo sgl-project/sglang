@@ -1,5 +1,6 @@
-"""Paged experts on XPU match the unpaged model: prompt and greedy decode logprobs of each prompt,
-prefill planned on the host and decode captured, on XPU's default MoE kernel and on triton.
+"""Paged experts on XPU match the unpaged model: prompt and greedy decode logprobs of each prompt.
+Per commit, block-FP8 experts on XPU's default MoE kernel, on a model the XPU runners keep cached;
+bf16 (also on triton) and MXFP4, with decode captured, run nightly (``test_paged_experts_xpu_nightly``).
 
 Prompts go one at a time: XPU has no batch-invariant mode here, so a batch's logprobs depend on
 how the scheduler groups its prefills, paged or not."""
@@ -12,7 +13,7 @@ import requests
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import (
-    DEFAULT_MODEL_NAME_FOR_TEST_MXFP4_WITH_MOE,
+    DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
@@ -20,7 +21,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_xpu_ci(est_time=420, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=150, suite="extra-test-1-gpu-xpu")
 
 PROMPTS = [
     "Natalia sold clips to 48 of her friends in April, and then she sold half as many "
@@ -31,15 +32,12 @@ PROMPTS = [
 SERVER_ARGS = [
     "--attention-backend",
     "intel_xpu",
-    "--cuda-graph-backend-decode",
-    "full",
-    "--cuda-graph-max-bs-decode",
-    "1",
     "--disable-prefill-cuda-graph",
     "--skip-server-warmup",
     "--max-total-tokens",
     "4096",
-    # gpt-oss-20b's unpaged weights take 0.6 of a 24 GB B60; the token cap bounds the KV pool.
+    # The nightly gpt-oss-20b's unpaged weights take 0.6 of a 24 GB B60; the token cap bounds
+    # the KV pool.
     "--mem-fraction-static",
     "0.7",
     "--disable-radix-cache",
@@ -47,6 +45,13 @@ SERVER_ARGS = [
 # 16 slots: a multiple of 8, as XPU's default MoE kernel needs, and fewer than the experts.
 PAGED_ARGS = ["--enable-paged-experts", "--paged-experts-num-resident", "16"]
 _FOUR_LAYERS = ["--json-model-override-args", json.dumps({"num_hidden_layers": 4})]
+# Decode on the device-planned path, in a full XPU decode graph (off by default on XPU).
+DECODE_GRAPH = [
+    "--cuda-graph-backend-decode",
+    "full",
+    "--cuda-graph-max-bs-decode",
+    "1",
+]
 
 
 class _PagedMatchesUnpaged:
@@ -66,24 +71,12 @@ class _PagedMatchesUnpaged:
 
 
 @unittest.skipUnless(is_xpu(), "paged experts on XPU")
-class TestPagedExpertsXpuBf16(_PagedMatchesUnpaged, CustomTestCase):
-    """Unquantized experts on XPU's default kernel (sgl-kernel-xpu)."""
+class TestPagedExpertsXpuFp8Block(_PagedMatchesUnpaged, CustomTestCase):
+    """Block-FP8 experts (128x128 scales, 16 of 64 resident) on XPU's default kernel. Decode is
+    eager: the intel_xpu backend allocates its MLA decode workspace only outside a graph capture."""
 
-    model = "Qwen/Qwen3-30B-A3B"
-    server_args = _FOUR_LAYERS
-
-
-@unittest.skipUnless(is_xpu(), "paged experts on XPU")
-class TestPagedExpertsXpuBf16Triton(_PagedMatchesUnpaged, CustomTestCase):
-    model = "Qwen/Qwen3-30B-A3B"
-    server_args = [*_FOUR_LAYERS, "--moe-runner-backend", "triton"]
-
-
-@unittest.skipUnless(is_xpu(), "paged experts on XPU")
-class TestPagedExpertsXpuMxfp4(_PagedMatchesUnpaged, CustomTestCase):
-    """MXFP4 experts (16 of 32 resident), loaded from one tensor per layer and repacked."""
-
-    model = DEFAULT_MODEL_NAME_FOR_TEST_MXFP4_WITH_MOE
+    model = DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE
+    server_args = [*_FOUR_LAYERS, "--disable-shared-experts-fusion"]
 
 
 def _serve_and_score(model, other_args):
