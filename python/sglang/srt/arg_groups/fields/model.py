@@ -356,8 +356,9 @@ class Model(msgspec.Struct):
         (
             "Control startup weight loading relative to CUDA graph capture. "
             "'serial' preserves the existing startup order; 'overlap' stages "
-            "checkpoint files while CUDA graphs are captured and commits the "
-            "real weights afterward."
+            "checkpoint files during runtime setup and CUDA graph capture. "
+            "If FlashInfer autotune runs, the real weights are committed "
+            "before autotune and graph capture."
         ),
     ] = "serial"
     custom_weight_loader: A[
