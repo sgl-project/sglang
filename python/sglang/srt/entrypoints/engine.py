@@ -33,6 +33,8 @@ import tempfile
 import threading
 import time
 import types
+from contextlib import aclosing
+from functools import cached_property
 from typing import (
     Any,
     AsyncIterator,
@@ -518,20 +520,79 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
 
+        return self._run_generation(generator, stream)
+
+    def _run_generation(self, generator, stream):
         if stream:
 
             def generator_wrapper():
-                while True:
-                    try:
-                        chunk = self.loop.run_until_complete(generator.__anext__())
-                        yield chunk
-                    except StopAsyncIteration:
-                        break
+                try:
+                    while True:
+                        try:
+                            yield self.loop.run_until_complete(generator.__anext__())
+                        except StopAsyncIteration:
+                            break
+                finally:
+                    self.loop.run_until_complete(generator.aclose())
 
             return generator_wrapper()
         else:
-            ret = self.loop.run_until_complete(generator.__anext__())
-            return ret
+            return self.loop.run_until_complete(generator.__anext__())
+
+    @cached_property
+    def _chat_adapter(self):
+        if self.tokenizer_manager.tokenizer is None:
+            raise ValueError("Offline chat requires tokenizer initialization.")
+        return self.tokenizer_manager.serving_chat_class(
+            self.tokenizer_manager, self.template_manager
+        )
+
+    async def _generate_chat(self, messages, options):
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("Pass a conversation or a nonempty list of conversations.")
+        batched = isinstance(messages[0], list)
+        if batched and len(messages) > 1 and options.get("rid") is not None:
+            raise ValueError(
+                "A single request ID cannot identify a batch of conversations."
+            )
+        requests = await asyncio.to_thread(
+            self._chat_adapter.prepare_generations,
+            messages if batched else [messages],
+            **options,
+        )
+        if batched:
+            results = self.tokenizer_manager.generate_requests(requests)
+        else:
+            results = self.tokenizer_manager.generate_request(requests[0], None)
+        async with aclosing(results):
+            async for result in results:
+                yield result
+
+    def chat(
+        self,
+        messages: list[dict] | list[list[dict]],
+        *,
+        stream: bool = False,
+        **options,
+    ):
+        """Generate from one conversation or a batch using OpenAI chat options."""
+        return self._run_generation(
+            self._generate_chat(messages, {**options, "stream": stream}), stream
+        )
+
+    async def async_chat(
+        self,
+        messages: list[dict] | list[list[dict]],
+        *,
+        stream: bool = False,
+        **options,
+    ):
+        """Asynchronous version of :meth:`chat`, with the same native outputs."""
+        generator = self._generate_chat(messages, {**options, "stream": stream})
+        if stream:
+            return generator
+        async with aclosing(generator):
+            return await anext(generator)
 
     async def async_generate(
         self,

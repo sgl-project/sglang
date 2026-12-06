@@ -31,7 +31,7 @@ import time
 import traceback
 from array import array
 from collections import deque
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from datetime import datetime
 from enum import Enum
 from http import HTTPStatus
@@ -2966,7 +2966,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         batch_size = obj.batch_size
 
         generators = []
-        rids = []
         if getattr(obj, "parallel_sample_num", 1) == 1:
             if self._should_use_batch_tokenization(batch_size, obj):
                 tokenized_objs = await self._batch_tokenize_and_process(batch_size, obj)
@@ -2989,7 +2988,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             tmp_obj, request, state=request_states[tmp_obj.rid]
                         )
                     )
-                    rids.append(tmp_obj.rid)
             else:
                 # Sequential tokenization and processing
                 with (
@@ -3011,7 +3009,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         generators.append(
                             self._wait_one_response(tmp_obj, request, state=state)
                         )
-                        rids.append(tmp_obj.rid)
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
             if batch_size > 128:
@@ -3102,7 +3099,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     generators.append(
                         self._wait_one_response(tmp_obj, request, state=state)
                     )
-                    rids.append(tmp_obj.rid)
 
                 if objs[i].rid in initial_req_states:
                     initial_req_states[objs[i].rid].time_stats.set_finished_time()
@@ -3113,8 +3109,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             outputs = await self._collect_batch_responses(generators)
             yield outputs
         else:
-            async for response in self._stream_batch_responses(generators, rids):
+            async for response in self._stream_batch_responses(generators):
                 yield response
+
+    async def generate_requests(self, requests: List[GenerateReqInput]):
+        """Run independently rendered requests with common streaming and sample options."""
+        generators = [self.generate_request(request, None) for request in requests]
+        n = requests[0].sampling_params.get("n", 1)
+        if requests[0].stream:
+            async with aclosing(self._stream_batch_responses(generators, n)) as stream:
+                async for result in stream:
+                    yield result
+        else:
+            groups = await self._collect_batch_responses(generators)
+            yield [sample for group in groups for sample in group] if n > 1 else groups
 
     async def _collect_batch_responses(self, generators):
         tasks = [asyncio.create_task(gen.__anext__()) for gen in generators]
@@ -3130,9 +3138,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_exceptions=True,
             )
 
-    async def _stream_batch_responses(self, generators, rids):
-        rid_to_index = {rid: i for i, rid in enumerate(rids)}
-        task_map = {asyncio.create_task(gen.__anext__()): gen for gen in generators}
+    async def _stream_batch_responses(self, generators, samples_per_generator=1):
+        task_map = {
+            asyncio.create_task(gen.__anext__()): (i, gen)
+            for i, gen in enumerate(generators)
+        }
         try:
             while task_map:
                 done, _ = await asyncio.wait(
@@ -3140,13 +3150,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
                 for task in done:
-                    gen = task_map.pop(task)
+                    i, gen = task_map.pop(task)
                     try:
                         result = task.result()
-                        result["index"] = rid_to_index[result["meta_info"]["id"]]
+                        result["index"] = (
+                            i
+                            if samples_per_generator == 1
+                            else i * samples_per_generator + result["index"]
+                        )
                         yield result
                         new_task = asyncio.create_task(gen.__anext__())
-                        task_map[new_task] = gen
+                        task_map[new_task] = (i, gen)
                     except StopAsyncIteration:
                         pass
         finally:
