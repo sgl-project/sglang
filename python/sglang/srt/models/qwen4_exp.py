@@ -2222,6 +2222,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
+        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+            attention_kwargs["output_gate"] = gate
+            gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
             if attn_output.is_cuda:
