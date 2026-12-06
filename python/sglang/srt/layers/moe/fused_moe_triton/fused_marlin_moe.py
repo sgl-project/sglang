@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
+from sglang.srt.environ import envs
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
@@ -143,6 +144,17 @@ def swiglu_limit_func(
     output.copy_(F.silu(gate) * up)
 
 
+def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
+    return (
+        not envs.SGLANG_DISABLE_SM120_NVFP4_MOE_LOWM.get()
+        and hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+        and not torch.compiler.is_compiling()
+    )
+
+
 @register_custom_op(out_shape="hidden_states")
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
@@ -259,6 +271,43 @@ def fused_marlin_moe(
     N = w2.shape[1] * 16
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
+
+    if (
+        is_nvfp4_marlin
+        and _use_nvfp4_moe_lowm_sm120(hidden_states)
+        and 2 <= M <= 8
+        and (K, N, topk) == (2048, 512, 8)
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and expert_map is None
+        and w1_bias is None
+        and w2_bias is None
+        and g_idx1 is None
+        and g_idx2 is None
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and clamp_limit is None
+        and not no_combine
+        and routed_scaling_factor in (None, 1.0)
+    ):
+        from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
+
+        output = zero_copy_context.get_moe_output(hidden_states)
+        if output is None and inplace:
+            output = hidden_states
+        return nvfp4_moe_lowm_sm120(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale,
+            w1_global_scale,
+            w2,
+            w2_scale,
+            w2_global_scale,
+            out=output,
+        )
 
     # M block size selection logic
     # TODO: tune this further for specific models
