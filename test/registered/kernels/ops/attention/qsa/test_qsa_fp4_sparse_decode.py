@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Accuracy, determinism, and CUDA graph tests for in-place QSA sparse decode."""
 
+import sys
+
 import pytest
 import torch
 
@@ -127,3 +129,7 @@ def test_qsa_sparse_decode_cuda_graph():
         captured = qsa_fp4_sparse_decode(*args)
     g.replay()
     assert torch.equal(captured, expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
