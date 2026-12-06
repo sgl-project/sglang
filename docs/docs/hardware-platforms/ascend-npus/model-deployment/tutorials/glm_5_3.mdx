@@ -423,7 +423,6 @@ ROUTER_HOST_IP="<router-host-ip>"
 sgl-router \
     --model-id glm-5 \
     --no-tokenizer \
-    --policy round_robin \
     --worker-urls http://${P_MASTER_IP}:8000 http://${D_MASTER_IP}:8003 \
     --host "${ROUTER_HOST_IP}" \
     --port 6688

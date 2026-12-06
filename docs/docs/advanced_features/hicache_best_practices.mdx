@@ -59,7 +59,7 @@ Guidelines:
 --hicache-mem-layout layer_first
 ```
 **Layout Compatibility:**
-- `page_first`: Only compatible with `kernel` I/O backend, automatically switches to `layer_first` with `direct` backend
+- `page_first`: Only compatible with `kernel` I/O backend, automatically switches to `page_first_direct` with `direct` backend
 - `page_first_direct`: Specifically designed for `direct` I/O backend with optimized memory organization
 
 ### Heterogeneous TP Support (GQA/MHA models)
@@ -96,6 +96,23 @@ KV-sharded File storage requires the `unified` key scheme, which selects the `pa
 
 Unified keys identify layer and head chunks by their position in the model, so a page's new owner can read the same files. Sharded and unsharded workers using unified keys can share those files when their model identity, page size, KV dtype, and layer and head chunk boundaries match.
 
+### KV cache sharding with Mooncake
+
+Use Mooncake with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Both the default Rust radix tree and the Python radix tree support this setup. Follow the service setup in [Deployment with Mooncake](#deployment-with-mooncake) and use these flags on the prefill worker.
+
+```bash Command
+--enable-kv-cache-sharding \
+--enable-hierarchical-cache \
+--hicache-host-memory-mode cache \
+--hicache-io-backend kernel \
+--hicache-storage-backend mooncake \
+--hicache-storage-key-scheme unified
+```
+
+The unified key scheme selects the `page_unified` host layout. Each rank reads and writes only the pages it owns. Keys identify layer and head chunks by their position in the model, so a new owner can read the same objects. Sharded and unsharded Mooncake workers using unified keys can share objects when the model identity, page size, KV dtype, and layer and head chunk boundaries match.
+
+Runtime attachment requires the `page_unified` layout, the `unified` key scheme, `cache` host memory mode, and a single KV host pool. Omit `tp_lcm_size`. Use the unified layer and head partition options when you need to configure chunk boundaries.
+
 ### Prefetch Policies
 
 ```bash Command
@@ -106,6 +123,34 @@ Unified keys identify layer and head chunks by their position in the model, so a
 # Timeout: Balance between completion and best-effort
 --hicache-storage-prefetch-policy timeout
 ```
+
+### Host Buffer Mode (`buffer_only`)
+
+```bash Command
+# Host memory is only a staging buffer between the GPU and the storage backend
+--hicache-host-memory-mode buffer_only
+--hicache-storage-backend mooncake     # required in buffer_only mode
+```
+
+With the default `--hicache-host-memory-mode cache`, the host pool is a persistent L2 tier.
+With `buffer_only`, it only stages pages moving between the GPU and L3, so it can be much smaller (the default `--hicache-ratio` is 1.2 instead of 2.0).
+Every reuse that misses the GPU pool is then served from L3.
+
+**Anchor lock.** When an L3 hit is staged, the device prefix it extends (its anchor) is pinned from I/O commit until the request consumes the hit, so eviction cannot discard the anchor and waste the fetch.
+`SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP` (default `0.5`) bounds the tokens these pins may hold on each rank:
+
+```text
+anchor_lock_cap_tokens = max(0, min(CAP * device_pool_tokens, device_pool_tokens - context_length))
+```
+
+- The startup log prints `BufferModePipeline anchor_lock_cap_tokens=N`. If it prints `anchor_lock_cap_tokens=0`, `--context-length` is as large as the device pool and no prefetch is pinned.
+- When a new pin would exceed the cap, the prefetch waits if its anchor alone fits under the cap, or launches unpinned if it does not. Both cases log `HiCache anchor-lock cap reached ... parking` or `... launching unlocked`.
+- `0` disables pinning.
+
+Tuning:
+
+- Pinned anchors are not evictable. With long contexts (hundreds of thousands of tokens) and high concurrency, the pins plus running chunked prefills can leave nothing evictable, and the scheduler fails with `Prefill out of memory` while every radix node is locked (`full_evictable_size_=0`, see [#45989](https://github.com/sgl-project/sglang/issues/45989)). Lowering the cap, for example to `0.2`, reduces how often this happens.
+- A lower cap means more prefetches wait or launch unpinned. If `anchor-lock cap reached` warnings become frequent, the cap is too low for the workload.
 
 ### Integration with PD Disaggregation
 
@@ -244,6 +289,20 @@ python3 -m sglang.launch_server \
   --hicache-write-policy write_through \
   --hicache-storage-prefetch-policy timeout
 ```
+
+#### Lending engine HBM to the pool
+
+An engine can also lend the HBM it does not need for its own KV pool to Mooncake, so the prefix cache is pooled across engines. Set the same variable on every engine, prefill or decode:
+
+```bash Command
+export MOONCAKE_HBM_SEGMENT_SIZE=auto   # or bytes, "<n>gb", "<n>mb"
+```
+
+- An engine with a Mooncake storage backend (HiCache or the direct linker) mounts the lent HBM on its backend client; the backend config needs no extra key. An optional `hbm_segment_size` in that config overrides the variable for that engine.
+- An engine without one, such as a PD decode worker, mounts it through a client of its own, which reads the pool from `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and `MOONCAKE_DEVICE`.
+- `auto` lends the free memory beyond `total * (1 - mem_fraction_static)` after startup. Bound the engine's own KV pool with `--max-total-tokens`, sized for its running requests at peak concurrency.
+
+See [Lending engine HBM to the pool](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/mooncake_store/README.md#lending-engine-hbm-to-the-pool) for transports, requirements and sizing.
 
 
 ## Custom Storage Backend Integration

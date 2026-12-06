@@ -74,6 +74,7 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     _usp_output_all_to_all,
     _usp_output_all_to_all_varlen,
     ring_attn,
+    ulysses_attention_in_format,
     ulysses_head_group_pipelined_attention,
     uncached_a2a_staging,
 )
@@ -774,6 +775,8 @@ class LocalAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        native_masked_gqa: bool = False,
     ) -> torch.Tensor:
         """
         Apply local attention between query, key and value tensors.
@@ -805,7 +808,7 @@ class LocalAttention(nn.Module):
             v_ = v.transpose(1, 2)
             mask = prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
 
-            if q_.shape[1] != k_.shape[1]:
+            if q_.shape[1] != k_.shape[1] and not native_masked_gqa:
                 repeat_factor = q_.shape[1] // k_.shape[1]
                 k_ = k_.repeat_interleave(repeat_factor, dim=1)
                 v_ = v_.repeat_interleave(repeat_factor, dim=1)
@@ -821,6 +824,8 @@ class LocalAttention(nn.Module):
                 "is_causal": False,
                 "scale": self.softmax_scale,
             }
+            if native_masked_gqa:
+                attn_kwargs["enable_gqa"] = True
             with sdpa_context:
                 return torch.nn.functional.scaled_dot_product_attention(
                     q_,
@@ -838,6 +843,8 @@ class LocalAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        native_masked_gqa: bool = False,
     ) -> torch.Tensor:
         return _new_attention_output(q, v)
 
@@ -1567,6 +1574,15 @@ class USPAttention(nn.Module):
             sp_size > 1
             and not qkv_pre_all_to_all
             and get_ring_parallel_world_size() == 1
+        ):
+            out = self._forward_in_qkv_format(q, k, v)
+            if out is not None:
+                return out
+
+        if (
+            sp_size > 1
+            and not qkv_pre_all_to_all
+            and get_ring_parallel_world_size() == 1
             and not self.enable_packed_qkv_input_a2a
         ):
 
@@ -1642,6 +1658,29 @@ class USPAttention(nn.Module):
             out = _usp_output_all_to_all(out, head_dim=2)
 
         return out
+
+    def _forward_in_qkv_format(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
+
+        The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
+        fewer of them on the wire; None when the backend offers no format.
+        """
+        if (
+            not envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
+            or torch.compiler.is_compiling()
+            or get_request_skip_softmax_params() is not None
+        ):
+            return None
+        # duck-typed impls that are not AttentionImpl subclasses offer no format
+        offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+        if offer is None:
+            return None
+        qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        if qkv_format is None:
+            return None
+        return ulysses_attention_in_format(qkv_format, q, k, v)
 
     def _new_bcg_output(
         self,
