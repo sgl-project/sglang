@@ -36,7 +36,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 PROMPT = list(range(1, 17))
 
@@ -238,7 +238,6 @@ class _SpecRequest:
         self.req = req
         self.processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=None,
             model_config=SimpleNamespace(
                 think_end_ids=None, self_opened_think_start_ids=None
             ),
@@ -346,7 +345,6 @@ class _SpecRequest:
         )
         result.num_correct_drafts_per_req_cpu = [accept_len - 1]
         result.num_non_draft_tokens_per_req = 1
-        result.grammar_retained_tokens = None
         self.processor._handle_finish_state_updated_req(
             req, batch, result, 0, None, accept_len
         )

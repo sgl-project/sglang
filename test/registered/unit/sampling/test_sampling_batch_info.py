@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=26, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
 import dataclasses
@@ -171,12 +171,12 @@ class TestSamplingPipelineOrder(CustomTestCase):
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
         """Verify probes the target's logits, then runs sampling's order; the
-        custom processor, with the rows' draft prefixes, and sanitize also
+        custom processor, with the rows' uncommitted output ids, and sanitize also
         process the unwatermarked logits the watermark keeps for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
-        row_prefixes = [[], [0]]
+        uncommitted_output_ids = [[], [0]]
 
         def apply_watermark(logits, *, sampling_info, **kwargs):
             events.append("watermark")
@@ -187,6 +187,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 sampling_info=_make_info(
                     facts=SamplingFacts(custom_logit_processor=True)
                 ),
+                reqs=[],
                 req_pool_indices=None,
                 return_logprob=False,
                 forward_mode=SimpleNamespace(is_idle=lambda: False),
@@ -208,7 +209,11 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 side_effect=lambda t, info, **kwargs: events.append(
                     "custom "
                     + ("logits" if t is logits else "watermarked")
-                    + ("" if kwargs["row_prefixes"] is row_prefixes else " no prefix")
+                    + (
+                        ""
+                        if kwargs["uncommitted_output_ids"] is uncommitted_output_ids
+                        else " no uncommitted ids"
+                    )
                 ),
             ),
             patch(
@@ -228,7 +233,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
-                host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
+                host_tree=SimpleNamespace(
+                    uncommitted_output_ids=lambda pending: uncommitted_output_ids
+                ),
                 barrier=None,
             )
 
