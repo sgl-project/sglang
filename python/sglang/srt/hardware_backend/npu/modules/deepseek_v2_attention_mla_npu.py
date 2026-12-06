@@ -127,7 +127,9 @@ def forward_mha_prepare_npu(
     kv_a, _ = latent_cache.split([m.kv_lora_rank, m.qk_rope_head_dim], dim=-1)
     latent_cache = latent_cache.unsqueeze(1)
 
-    if m.use_deepseek_yarn_rope:
+    if m.use_deepseek_yarn_rope and not getattr(
+        m, "_disable_npu_fused_split_qk_norm", False
+    ):
         B, S = q.shape[0], 1
         cos, sin = m.rotary_emb.get_cos_sin_cache(
             positions, hidden_states.dtype, offsets=None

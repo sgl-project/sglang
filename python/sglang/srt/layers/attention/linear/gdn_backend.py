@@ -273,7 +273,71 @@ if is_cuda():
     causal_conv1d_fn = causal_conv1d_fn_cuda
 elif is_npu():
     from sgl_kernel_npu.operators.attention.gdn import fused_gdn_gating
-    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn as _causal_conv1d_fn_npu
+    from sgl_kernel_npu.operators.mamba import (
+        causal_conv1d_update as _causal_conv1d_update_npu,
+    )
+
+    def _conv_state_kernel_view(conv_states, weight):
+        # The NPU mamba pool stores GDN/KDA conv state window-major,
+        # [slots, window, channels], while the sgl-kernel-npu conv ops are
+        # written channels-major ([slots, channels, window]). Both update the
+        # pool in place, so hand them a transposed view and let the writes land
+        # in the original layout.
+        if (
+            conv_states is not None
+            and conv_states.ndim == 3
+            and conv_states.shape[-1] == weight.shape[0]
+            and conv_states.shape[-2] >= weight.shape[1] - 1
+        ):
+            return conv_states.transpose(-1, -2)
+        return conv_states
+
+    def causal_conv1d_fn(
+        x,
+        weight,
+        bias=None,
+        query_start_loc=None,
+        cache_indices=None,
+        has_initial_state=None,
+        conv_states=None,
+        activation="silu",
+        pad_slot_id=-1,
+        **kwargs,
+    ):
+        return _causal_conv1d_fn_npu(
+            x,
+            weight,
+            bias,
+            query_start_loc=query_start_loc,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            conv_states=_conv_state_kernel_view(conv_states, weight),
+            activation=activation,
+            pad_slot_id=pad_slot_id,
+            **kwargs,
+        )
+
+    def causal_conv1d_update(
+        x,
+        conv_state,
+        weight,
+        bias=None,
+        activation=None,
+        cache_seqlens=None,
+        conv_state_indices=None,
+        **kwargs,
+    ):
+        return _causal_conv1d_update_npu(
+            x,
+            _conv_state_kernel_view(conv_state, weight),
+            weight,
+            bias,
+            activation,
+            cache_seqlens,
+            conv_state_indices,
+            **kwargs,
+        )
 elif is_cpu():
     from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
 
