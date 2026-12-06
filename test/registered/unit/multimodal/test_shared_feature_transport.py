@@ -203,11 +203,24 @@ class TestSharedFeatureTransport(CustomTestCase):
         before = shared_feature._shared_bytes
         with patch.object(
             shared_feature.os,
-            "posix_fallocate",
+            "pwrite",
             side_effect=OSError(errno.ENOSPC, "No space left on device"),
         ):
             self.assertIsNone(share_feature(torch.ones(16)))
         self.assertEqual(shared_feature._shared_bytes, before)
+
+    def test_sharing_on_a_worker_thread_starts_no_thread_pool(self):
+        """Sharing on an I/O thread must not start an OpenMP pool there; one pool
+        per I/O thread grew the tokenizer to thousands of threads."""
+        threads = lambda: len(os.listdir("/proc/self/task"))
+        # Large enough for torch to copy it in parallel.
+        feature = torch.zeros(1 << 22)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            before = worker.submit(threads).result()
+            shared = worker.submit(share_feature, feature).result()
+            after = worker.submit(threads).result()
+        self.assertIsNotNone(shared)
+        self.assertEqual(after, before)
 
     def test_small_features_are_charged_whole_pages(self):
         """tmpfs gives each file whole pages, so the byte limit must count pages."""

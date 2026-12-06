@@ -116,9 +116,6 @@ def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
     registered = False
     try:
         os.ftruncate(fd, nbytes)
-        # Reserve the pages now, so a full /dev/shm fails here rather than
-        # with SIGBUS on first write.
-        os.posix_fallocate(fd, 0, nbytes)
         _write(fd, tensor)
         mapping = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
         # Registered before the name exists, so a kill right after the link
@@ -186,11 +183,12 @@ def _file_limit() -> int:
 
 
 def _write(fd: int, tensor: torch.Tensor) -> None:
-    writable = mmap.mmap(fd, tensor.numel() * tensor.element_size())
-    target = torch.frombuffer(writable, dtype=tensor.dtype).reshape(tensor.shape)
-    target.copy_(tensor)
-    del target
-    writable.close()
+    # The kernel copies on this thread; a torch copy would start an OpenMP
+    # pool of its own on every I/O thread that shares a feature.
+    data = memoryview(tensor.contiguous().reshape(-1).view(torch.uint8).numpy())
+    written = 0
+    while written < len(data):
+        written += os.pwrite(fd, data[written:], written)
 
 
 def _link(fd: int, name: str) -> None:
