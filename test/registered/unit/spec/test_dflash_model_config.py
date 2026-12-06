@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
@@ -204,6 +205,96 @@ def test_npu_attention_projects_qkv_once_per_forward(monkeypatch):
     monkeypatch.setattr(dflash, "_is_npu", True)
     torch.testing.assert_close(attention(positions, hidden, None), expected)
     assert len(projections) == 1
+
+
+def _serving_checkpoint(model, prefix=""):
+    # Serving exports store separate Q/K/V and gate/up projections.
+    checkpoint = []
+    for name, weight in model.named_parameters():
+        if ".qkv_proj." in name:
+            for projection, shard in zip(("q", "k", "v"), weight.split([8, 4, 4])):
+                checkpoint.append(
+                    (prefix + name.replace("qkv_proj", projection + "_proj"), shard)
+                )
+        elif ".gate_up_proj." in name:
+            for projection, shard in zip(("gate", "up"), weight.chunk(2)):
+                checkpoint.append(
+                    (prefix + name.replace("gate_up_proj", projection + "_proj"), shard)
+                )
+        else:
+            checkpoint.append((prefix + name, weight))
+    return checkpoint
+
+
+def _fill(model):
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(
+                torch.linspace(-0.2, 0.3, parameter.numel()).reshape_as(parameter)
+            )
+
+
+# A narrow draft runs at hidden_size=8 between a target of width 16.
+_NARROW = dict(target_hidden_size=16)
+
+
+@pytest.mark.parametrize("target_hidden_size", ["absent", None, 8])
+def test_full_width_draft_is_unchanged(target_hidden_size):
+    # Exported full-width drafts write `"target_hidden_size": null`.
+    overrides = (
+        {}
+        if target_hidden_size == "absent"
+        else {"target_hidden_size": target_hidden_size}
+    )
+    model = dflash.DFlashDraftModel(_config(**overrides))
+    assert isinstance(model.input_adapter, nn.Identity)
+    assert isinstance(model.output_adapter, nn.Identity)
+    assert model.input_embeds_hidden_size == 8
+    assert tuple(model.fc.weight.shape) == (8, 2 * 8)
+
+
+def test_narrow_draft_maps_target_width_in_and_out():
+    model = dflash.DFlashDraftModel(_config(**_NARROW))
+    _fill(model)
+    assert model.input_embeds_hidden_size == 16
+    context = torch.linspace(-2, 3, 3 * 2 * 16).reshape(3, 2 * 16)
+    assert tuple(model.project_target_hidden(context).shape) == (3, 8)
+
+    # Without decoder layers forward needs no attention backend.
+    model.layers = nn.ModuleList()
+    embeds = torch.linspace(-1, 1, 3 * 16).reshape(3, 16)
+    hidden = model(
+        input_ids=torch.zeros(3, dtype=torch.long),
+        positions=torch.arange(3),
+        forward_batch=None,
+        input_embeds=embeds,
+    ).hidden_states
+    expected = F.linear(
+        model.norm(F.linear(embeds, model.input_adapter.weight)),
+        model.output_adapter.weight,
+    )
+    torch.testing.assert_close(hidden, expected)
+
+
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_narrow_draft_loads_its_adapters(prefix):
+    source = dflash.DFlashDraftModel(_config(**_NARROW))
+    _fill(source)
+    loaded = dflash.DFlashDraftModel(_config(**_NARROW))
+    loaded.load_weights(_serving_checkpoint(source, prefix))
+    for name in ("input_adapter.weight", "output_adapter.weight", "fc.weight"):
+        torch.testing.assert_close(
+            loaded.get_parameter(name), source.get_parameter(name)
+        )
+
+
+@pytest.mark.parametrize("missing", ["input_adapter.weight", "output_adapter.weight"])
+def test_narrow_checkpoint_without_an_adapter_fails_to_load(missing):
+    """An unloaded adapter must not serve on its uninitialized weights."""
+    source = dflash.DFlashDraftModel(_config(**_NARROW))
+    checkpoint = [(n, w) for n, w in _serving_checkpoint(source) if n != missing]
+    with pytest.raises(ValueError, match=missing):
+        dflash.DFlashDraftModel(_config(**_NARROW)).load_weights(checkpoint)
 
 
 if __name__ == "__main__":
