@@ -111,6 +111,8 @@ class Schedule(msgspec.Struct):
             help="The scheduling policy of the requests.",
             choices=[
                 "lpm",
+                "peek-lpm",
+                "peek",
                 "random",
                 "fcfs",
                 "dfs-weight",

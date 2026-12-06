@@ -538,6 +538,14 @@ def build_kv_cache(
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names,
         enable_session_radix_cache=get_memory().enable_session_radix_cache,
+        # The peek-lpm / peek mirror needs the Python tree core's hooks;
+        # an explicit backend wins.
+        tree_core_backend=(
+            "python"
+            if get_schedule().schedule_policy in ("peek-lpm", "peek")
+            and not envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.is_set()
+            else None
+        ),
         enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
         decoder_swa_bounded_replay=get_exec().features.enable_decoder_swa_bounded_replay,
