@@ -274,6 +274,65 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
     )
 
 
+@pytest.mark.parametrize("split_prefill_decode", (False, True))
+def test_gemma3_image_mask_reaches_two_stage_kernel_non_causal(split_prefill_decode):
+    """Gemma 3 image tokens must see every token of their own image in prefill.
+
+    The two-stage kernel stops reading keys at its query-tile edge when causal,
+    so the image mask alone cannot admit later image keys. The mask must reach
+    the prefill backend even behind a prefill/decode split, a text-only request
+    in the same batch keeps causal rows, and the kernel must run non-causal.
+    """
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+    )
+    from sglang.srt.models.gemma3_mm import Gemma3ForConditionalGeneration
+
+    recorded = []
+
+    def record_two_stage(*args, **kwargs):
+        recorded.append((args[9], args[10], args[11]))
+
+    batch_size = 2
+    backend = _make_extend_backend(batch_size, deterministic=False)
+    backend.extend_attention_fwd = record_two_stage
+    image = SimpleNamespace(is_image=lambda: True, offsets=[(1, 4)])
+    forward_batch = SimpleNamespace(
+        batch_size=batch_size,
+        forward_mode=ForwardMode.EXTEND,
+        mha_one_shot=False,
+        out_cache_loc=torch.zeros(batch_size * 7, dtype=torch.int64),
+        extend_seq_lens=torch.tensor([7, 7]),
+        extend_prefix_lens=torch.tensor([0, 0]),
+        extend_seq_lens_cpu=[7, 7],
+        extend_prefix_lens_cpu=[0, 0],
+        mm_inputs=[SimpleNamespace(mm_items=[image]), None],
+    )
+    attn_backend = (
+        SimpleNamespace(prefill_backend=backend) if split_prefill_decode else backend
+    )
+    with forward_context(ForwardContext(attn_backend=attn_backend)):
+        Gemma3ForConditionalGeneration.prepare_attn_masks(
+            None,
+            forward_batch,
+            torch.zeros(batch_size * 7, dtype=torch.int64),
+            mask_dtype=torch.bool,
+        )
+    q = torch.zeros((batch_size * 7, 4))
+    backend.forward_extend(q, q, q, _make_layer(-1), forward_batch, save_kv_cache=False)
+
+    custom_mask, is_causal, mask_indptr = recorded[-1]
+    assert not is_causal
+    image_rows = custom_mask[mask_indptr[0] : mask_indptr[1]].view(7, 7)
+    text_rows = custom_mask[mask_indptr[1] : mask_indptr[2]].view(7, 7)
+    causal = torch.ones(7, 7, dtype=torch.bool).tril()
+    expected = causal.clone()
+    expected[1:5, 1:5] = True
+    assert torch.equal(image_rows, expected)
+    assert torch.equal(text_rows, causal)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 

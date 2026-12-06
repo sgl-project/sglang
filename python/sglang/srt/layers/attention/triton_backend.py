@@ -167,6 +167,9 @@ class ForwardMetadata:
     # Gemma 4 image masks apply only to sliding-window layers. Generic masks
     # (including speculative trees and DiffusionGemma) apply to every layer.
     custom_mask_sliding_layers_only: bool = False
+    # Set when the custom mask lets tokens attend to later tokens (e.g. image
+    # blocks), so the two-stage kernel must not stop at the causal tile edge.
+    custom_mask_allows_future_keys: bool = False
     # Every window rail of the forward, keyed by the sub-pool its window layers
     # read (`TritonAttnBackend.window_lengths`).
     windows: Dict[str, WindowRail] = field(default_factory=dict)
@@ -2029,6 +2032,12 @@ class TritonAttnBackend(AttentionBackend):
             return (o, lse) if return_lse else o
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
+        if (
+            custom_mask is not None
+            and self.forward_metadata.custom_mask_allows_future_keys
+        ):
+            # The causal tile bound would skip keys the mask allows.
+            causal = False
 
         # Normal mode: use original 2-stage kernel
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
