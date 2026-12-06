@@ -1149,6 +1149,16 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     )
 
 
+def _minimax_h3_laser_sp8_padding(
+    local_heads: int, tp_size: int, ulysses_size: int, ring_size: int
+) -> bool:
+    return (
+        (local_heads, tp_size, ulysses_size, ring_size) == (28, 2, 8, 1)
+        and current_platform.is_npu()
+        and envs.SGLANG_H3_LASER_SP8_PAD_HEADS
+    )
+
+
 def _minimax_h3_attention_core_impl(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
@@ -1175,6 +1185,27 @@ def _minimax_h3_attention_core_impl(
         cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
 
     _minimax_h3_bind_attention_backend(attention, q.dtype)
+
+    local_heads = q.shape[1]
+    if (
+        ulysses_active
+        and not ring_active
+        and attention._attention_backend_enum is AttentionBackendEnum.LASER_ATTN
+        and _minimax_h3_laser_sp8_padding(
+            local_heads, attention.tp_size, get_ulysses_ctx()[0], 1
+        )
+    ):
+        # Synthetic heads enter after RoPE and leave before the output projection.
+        q, k, v = (nn.functional.pad(tensor, (0, 0, 0, 4)) for tensor in (q, k, v))
+        return _minimax_h3_sequential_dense_attention(
+            attention,
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
+        )[:, :local_heads].contiguous()
 
     if (
         ulysses_active
@@ -1835,7 +1866,11 @@ class MiniMaxH3Attention(nn.Module):
         else:
             cos_sin_cache, positions = rope_cache
             if self._use_fused_qknorm_rope:
-                if ulysses_active and not ring_active:
+                if (
+                    ulysses_active
+                    and not ring_active
+                    and self.num_heads % get_ulysses_ctx()[0] == 0
+                ):
                     out = _minimax_h3_qknorm_rope_pipelined_attention(
                         self,
                         q,
@@ -2867,7 +2902,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         if ring_size <= 0:
             raise ValueError("MiniMax H3 ring size must be positive.")
         local_heads = arch.num_attention_heads // tp_size
-        if local_heads % ulysses_size:
+        if local_heads % ulysses_size and not _minimax_h3_laser_sp8_padding(
+            local_heads, tp_size, ulysses_size, ring_size
+        ):
             raise ValueError(
                 f"MiniMax H3 TP-local heads {local_heads} must be divisible by "
                 f"Ulysses size {ulysses_size} (total heads="
@@ -3727,7 +3764,12 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     f"(ulysses={ulysses_ws} x ring={ring_ws})"
                 )
             local_heads = self.num_attention_heads // get_tp_world_size()
-            if local_heads % ulysses_ws:
+            if local_heads % ulysses_ws and not (
+                self._resolved_attention_backend is AttentionBackendEnum.LASER_ATTN
+                and _minimax_h3_laser_sp8_padding(
+                    local_heads, get_tp_world_size(), ulysses_ws, ring_ws
+                )
+            ):
                 raise ValueError(
                     f"TP-local heads {local_heads} not divisible by Ulysses "
                     f"world size {ulysses_ws} (total heads="
