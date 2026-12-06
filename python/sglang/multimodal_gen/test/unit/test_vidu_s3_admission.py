@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import soundfile as sf
+import torch
+import torch.nn.functional as F
 from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3PipelineConfig
@@ -18,6 +20,9 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.entrypoints import diffusion_generator
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
+    _read_avatar_waveform,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.media import (
     _video,
 )
@@ -243,6 +248,52 @@ def test_editing_multipart_preserves_reference_order(
     assert response.status_code == 400
     assert "only image references" in response.json()["detail"]
     assert not queued
+
+
+@pytest.mark.parametrize(
+    "rate,channels,extra",
+    [
+        (48000, 2, 317),
+        (44100, 1, 0),
+        (8000, 3, 0),
+        (96000, 2, 0),
+        (22050, 2, 11),
+        (44100, 2, 1),
+        (47999, 2, 1),
+    ],
+)
+def test_avatar_audio_prefix_matches_full_interpolation(
+    tmp_path, rate, channels, extra, monkeypatch
+):
+    frames = 3 * rate + extra
+    rng = np.random.default_rng(42)
+    samples = rng.uniform(-1, 1, (frames, channels)).astype(np.float32)
+    path = tmp_path / "source.wav"
+    sf.write(path, samples, rate, subtype="FLOAT")
+    expected = torch.from_numpy(samples.T.copy())[None]
+    if rate != 48000:
+        expected = F.interpolate(
+            expected,
+            size=round(frames * 48000 / rate),
+            mode="linear",
+            align_corners=False,
+        )
+    expected = expected[:, :2].expand(-1, 2, -1)
+    read_frames = []
+    read = sf.SoundFile.read
+
+    def counted(file, *args, **kwargs):
+        result = read(file, *args, **kwargs)
+        read_frames.append(len(result))
+        return result
+
+    monkeypatch.setattr(sf.SoundFile, "read", counted)
+    for length in (24000, 48000, expected.shape[-1]):
+        assert torch.equal(_read_avatar_waveform(path, length), expected[..., :length])
+    if rate != 47999:
+        assert read_frames[0] < frames // 2
+    with pytest.raises(ValueError, match="shorter"):
+        _read_avatar_waveform(path, expected.shape[-1] + 1)
 
 
 @pytest.mark.parametrize("start", [0.5000005, 0.4999995])

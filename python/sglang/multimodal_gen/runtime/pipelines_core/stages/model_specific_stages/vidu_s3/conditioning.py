@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import soundfile as sf
 import torch
 import torch.nn.functional as F
 
@@ -17,7 +16,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
 )
 
-from .audio import _build_avatar_audio
+from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
 from .media import _image, _video
 
 
@@ -100,20 +99,9 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
 
     def forward(self, batch, server_args):
         duration = (batch.num_frames - 1) / 24
-        audio, sr = sf.read(batch.audio_path, always_2d=True, dtype="float32")
-        wave = torch.from_numpy(audio.T.copy())[None]
-        if sr != 48000:
-            wave = F.interpolate(
-                wave,
-                size=round(wave.size(-1) * 48000 / sr),
-                mode="linear",
-                align_corners=False,
-            )
-        wave = wave.expand(-1, 2, -1) if wave.size(1) == 1 else wave[:, :2]
-        samples = round(duration * 48000)
-        if wave.size(-1) < samples:
-            raise ValueError("Driving audio is shorter than requested Avatar video")
-        wave = wave[..., :samples]
+        wave = _read_avatar_waveform(
+            batch.audio_path, round(duration * _AUDIO_SAMPLE_RATE)
+        )
         with (
             self.use_declared_component(
                 component_name="audio_vae", module=self.modules["audio_vae"]

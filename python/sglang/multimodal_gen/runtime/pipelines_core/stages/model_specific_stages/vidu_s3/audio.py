@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Sequence
 
+import numpy as np
+import soundfile as sf
 import torch
 import torch.nn.functional as F
 
@@ -13,6 +16,51 @@ _AUDIO_SAMPLE_RATE = 48000
 _CHUNK_SAMPLES = 24000
 _CHUNK_TOKENS = 25
 _AUDIO_LATENT_CHANNELS = 64
+
+
+def _read_avatar_waveform(path, samples: int) -> torch.Tensor:
+    """Read the requested 48 kHz prefix on the original interpolation grid."""
+    scale_factor = None
+    with sf.SoundFile(path) as source:
+        rate = source.samplerate
+        total = len(source)
+        output_frames = round(total * _AUDIO_SAMPLE_RATE / rate)
+        if output_frames < samples:
+            raise ValueError("Driving audio is shorter than requested Avatar video")
+        frames = samples if rate == _AUDIO_SAMPLE_RATE else total
+        if rate != _AUDIO_SAMPLE_RATE and samples < output_frames:
+            # size-based linear interpolation uses float32(input) / float32(output)
+            # for its coordinates. Preserve that step when resampling a prefix.
+            step = float(np.float32(total) / np.float32(output_frames))
+            factor = 1.0 / step
+            prefix = math.ceil((samples + 1) * step) + 1
+            # Include the right-hand neighbor. Keep the full grid for very large
+            # indices or when a prefix would trigger PyTorch's same-size copy.
+            if (
+                max(samples, prefix) < 2**23
+                and prefix < total
+                and math.floor(prefix * factor) != prefix
+            ):
+                frames = prefix
+                scale_factor = factor
+        audio = source.read(frames=frames, dtype="float32", always_2d=True)
+    wave = torch.from_numpy(audio[:, :2].T.copy())[None]
+    if rate != _AUDIO_SAMPLE_RATE:
+        if len(audio) < frames:
+            scale_factor = None
+            output_frames = round(len(audio) * _AUDIO_SAMPLE_RATE / rate)
+            if output_frames < samples:
+                raise ValueError("Driving audio is shorter than requested Avatar video")
+        wave = F.interpolate(
+            wave,
+            size=output_frames if scale_factor is None else None,
+            scale_factor=scale_factor,
+            mode="linear",
+            align_corners=False,
+        )
+    if wave.shape[-1] < samples:
+        raise ValueError("Driving audio is shorter than requested Avatar video")
+    return wave.expand(-1, 2, -1)[..., :samples]
 
 
 def _fit_audio(audio: torch.Tensor, duration: float) -> torch.Tensor:
