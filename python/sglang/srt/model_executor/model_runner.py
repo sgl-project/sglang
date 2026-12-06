@@ -1633,46 +1633,21 @@ class ModelRunner:
         manager.setup(self.model)
 
     def _lora_load_config(self) -> LoadConfig:
-        """Return a checkpoint LoadConfig for LoRA adapters when the base model
-        loaded from a snapshot source (daemon, snapshot_store, or R-Fork)."""
-        import json
-
+        """Return a clean checkpoint LoadConfig for LoRA adapters when the base
+        model loaded from a snapshot source (daemon, snapshot_store, or R-Fork)."""
         from sglang.srt.configs.load_config import LoadFormat
 
         cfg = self.load_config
-        snapshot_formats = (
+        if cfg.load_format not in (
             LoadFormat.IPC_CACHE,
             LoadFormat.SNAPSHOT_STORE,
             LoadFormat.REMOTE_INSTANCE,
-        )
-        if cfg.load_format not in snapshot_formats:
+        ):
             return cfg
-        fallback = cfg.fallback_load_format
-        if fallback in snapshot_formats:
-            fallback = LoadFormat.AUTO
-        store_only_keys = (
-            "store",
-            "publish",
-            "fallback_load_format",
-            "store_threads",
-            "store_wait_s",
-        )
-        extra = cfg.model_loader_extra_config
-        if isinstance(extra, dict):
-            extra = {k: v for k, v in extra.items() if k not in store_only_keys}
-        elif isinstance(extra, str) and extra.strip():
-            try:
-                parsed = json.loads(extra)
-                if isinstance(parsed, dict):
-                    extra = {
-                        k: v for k, v in parsed.items() if k not in store_only_keys
-                    }
-            except ValueError:
-                extra = {}
         return LoadConfig(
-            load_format=fallback,
+            load_format=LoadFormat.AUTO,
             download_dir=cfg.download_dir,
-            model_loader_extra_config=extra,
+            model_loader_extra_config={},
             tp_rank=cfg.tp_rank,
         )
 

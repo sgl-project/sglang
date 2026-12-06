@@ -731,32 +731,51 @@ class TestStoreSource(_Case):
             ),
             ["--model-path", "/m", "--enable-lora", "--lora-paths", "a=/p"],
         )
-        # --lora-paths without --enable-lora implicitly enables LoRA on daemon too.
-        self.assertEqual(
-            _prepare_daemon_server_argv(["--model-path", "/m", "--lora-paths", "a=/p"]),
-            ["--model-path", "/m", "--lora-paths", "a=/p", "--enable-lora"],
-        )
+        # Non-empty --lora-paths without explicit --enable-lora resolves True
+        # in build_load_spec, while empty --lora-paths stays False.
+        with mock.patch.object(
+            wc_config,
+            "get_lora",
+            return_value=SimpleNamespace(enable_lora=None, lora_paths=["a=/p"]),
+        ):
+            self.assertTrue(
+                wc_config.build_load_spec(
+                    mc_target, checkpoint_id="rev1", device=torch.device("cpu")
+                ).enable_lora
+            )
+        with mock.patch.object(
+            wc_config,
+            "get_lora",
+            return_value=SimpleNamespace(enable_lora=None, lora_paths=[]),
+        ):
+            self.assertFalse(
+                wc_config.build_load_spec(
+                    mc_target, checkpoint_id="rev1", device=torch.device("cpu")
+                ).enable_lora
+            )
 
-        # 5. ModelRunner._lora_load_config strips snapshot/remote load formats
-        # and store keys so LoRA adapters always load from checkpoints.
+        # 5. ModelRunner._lora_load_config always uses clean AUTO + empty extra
+        # config for snapshot/remote base loaders so adapter loading never sees
+        # store/fastsafetensors/IPC_CACHE settings.
         from sglang.srt.model_executor.model_runner import ModelRunner
 
-        for base_cfg, want_fmt in (
-            (LoadConfig(load_format=LoadFormat.IPC_CACHE), LoadFormat.AUTO),
-            (
-                LoadConfig(
-                    load_format=LoadFormat.SNAPSHOT_STORE,
-                    fallback_load_format=LoadFormat.SAFETENSORS,
-                    model_loader_extra_config={"store": "/tmp/s", "publish": True},
-                ),
-                LoadFormat.SAFETENSORS,
+        for base_cfg in (
+            LoadConfig(load_format=LoadFormat.IPC_CACHE),
+            LoadConfig(
+                load_format=LoadFormat.SNAPSHOT_STORE,
+                fallback_load_format=LoadFormat.SAFETENSORS,
+                model_loader_extra_config={
+                    "store": "/tmp/s",
+                    "fallback_load_format": "fastsafetensors",
+                    "enable_gds": False,
+                },
             ),
-            (LoadConfig(load_format=LoadFormat.REMOTE_INSTANCE), LoadFormat.AUTO),
+            LoadConfig(load_format=LoadFormat.REMOTE_INSTANCE),
         ):
             runner = SimpleNamespace(load_config=base_cfg)
             lora_cfg = ModelRunner._lora_load_config(runner)
-            self.assertEqual(lora_cfg.load_format, want_fmt)
-            self.assertNotIn("store", lora_cfg.model_loader_extra_config)
+            self.assertEqual(lora_cfg.load_format, LoadFormat.AUTO)
+            self.assertEqual(lora_cfg.model_loader_extra_config, {})
 
 
 if __name__ == "__main__":
