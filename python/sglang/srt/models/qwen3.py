@@ -21,6 +21,7 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
+from sglang.srt.layers.qk_norm import apply_qk_norm_rope, can_use_jit_qk_norm_rope
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
@@ -48,11 +49,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import (
-    apply_qk_norm_rope,
-    can_use_jit_qk_norm_rope,
-    maybe_enable_silu_fp4_quant_fusion,
-)
+from sglang.srt.models.utils import maybe_enable_silu_fp4_quant_fusion
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,

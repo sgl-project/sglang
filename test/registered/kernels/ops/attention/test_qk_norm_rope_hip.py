@@ -15,15 +15,15 @@ import pytest
 import torch
 
 import sglang.kernels.ops.diffusion.rope.qknorm_rope_jit as qknorm_rope_jit
-import sglang.srt.models.utils as model_utils
+import sglang.srt.layers.qk_norm as qk_norm
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.models.utils import (
+from sglang.srt.layers.qk_norm import (
     apply_qk_norm,
     apply_qk_norm_rope,
     can_use_jit_qk_norm_rope,
 )
+from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -55,7 +55,7 @@ def _exec_config(
 
 @pytest.fixture(autouse=True)
 def exec_config(monkeypatch):
-    monkeypatch.setattr(model_utils, "get_exec", lambda: _exec_config())
+    monkeypatch.setattr(qk_norm, "get_exec", lambda: _exec_config())
 
 
 def _make_modules(
@@ -250,7 +250,7 @@ def test_gate_falls_back(monkeypatch, case):
         k_norm.float()
     elif case in _EXEC_OVERRIDES:
         config = _exec_config(**_EXEC_OVERRIDES[case])
-        monkeypatch.setattr(model_utils, "get_exec", lambda: config)
+        monkeypatch.setattr(qk_norm, "get_exec", lambda: config)
     with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(case == "deterministic"):
         use_jit = can_use_jit_qk_norm_rope(q_norm, k_norm, rotary_emb, head_dim, dtype)
         assert not use_jit

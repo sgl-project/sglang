@@ -20,8 +20,8 @@ if is_xpu():
     from sgl_kernel import fused_inplace_qknorm_rope
 
     from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.layers.qk_norm import apply_qk_norm
     from sglang.srt.layers.rotary_embedding import get_rope
-    from sglang.srt.models.utils import apply_qk_norm
 
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="XPU required")
 

@@ -145,7 +145,7 @@ def test_qknorm_packed_qkv(head_dim: int, dtype: torch.dtype) -> None:
 def test_apply_qk_norm_empty_batch() -> None:
     """An idle DP-attention rank passes zero tokens, which cannot be viewed per head."""
     from sglang.srt.layers.layernorm import RMSNorm
-    from sglang.srt.models.utils import apply_qk_norm
+    from sglang.srt.layers.qk_norm import apply_qk_norm
     from sglang.srt.runtime_context import publish
     from sglang.srt.server_args import ServerArgs
 

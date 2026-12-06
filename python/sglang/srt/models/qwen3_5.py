@@ -94,6 +94,10 @@ from sglang.srt.layers.parameter import (
     BlockQuantScaleParameter,
     PerTensorScaleParameter,
 )
+from sglang.srt.layers.qk_norm import (
+    fused_qk_gemma_rmsnorm,
+    fused_qk_gemma_rmsnorm_with_gate,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
@@ -128,12 +132,7 @@ from sglang.srt.models.qwen2_moe import (
 
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.utils import (
-    WeightsMapper,
-    fused_qk_gemma_rmsnorm,
-    fused_qk_gemma_rmsnorm_with_gate,
-    maybe_enable_silu_fp4_quant_fusion,
-)
+from sglang.srt.models.utils import WeightsMapper, maybe_enable_silu_fp4_quant_fusion
 from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
