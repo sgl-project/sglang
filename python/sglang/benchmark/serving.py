@@ -42,11 +42,11 @@ from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
 from sglang.benchmark.accuracy import (
-    ACCURACY_DATASET_NAMES,
+    cli_accuracy_mode,
     run_accuracy_eval,
     write_accuracy_result,
 )
-from sglang.benchmark.datasets import DATASET_RESULT_ARG_KEYS, DatasetRow, get_dataset
+from sglang.benchmark.datasets import DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
 from sglang.benchmark.goodput import (
     GOODPUT_SLO_METRICS,
@@ -61,7 +61,6 @@ from sglang.benchmark.utils import (
 )
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.environ import envs
 from sglang.srt.utils.auth import admin_auth_headers
 from sglang.srt.utils.network import resolve_base_url, resolve_host_port
 
@@ -72,6 +71,12 @@ TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) a
 )
 
 global args
+
+
+# don't want to import sglang package here
+def _get_bool_env_var(name: str, default: str = "false") -> bool:
+    value = os.getenv(name, default)
+    return value.lower() in ("true", "1")
 
 
 def _create_bench_client_session():
@@ -888,7 +893,7 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
 
                 output_dir = getattr(args, "profile_output_dir", None)
                 if output_dir is None:
-                    output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
+                    output_dir = os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")
                 output_dir = Path(os.path.abspath(os.path.normpath(output_dir))) / str(
                     time.time()
                 )
@@ -1100,10 +1105,6 @@ async def get_request(
     slowdown_factor: float = 1.0,
 ) -> AsyncGenerator[DatasetRow, None]:
     if use_trace_timestamps:
-        if any(request.timestamp is None for request in input_requests):
-            raise ValueError(
-                "--use-trace-timestamps requires every request to have a timestamp"
-            )
         print(
             f"Using trace timestamps for request generation with slowdown factor {slowdown_factor}."
         )
@@ -1388,17 +1389,6 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
     return f
 
 
-def _dataset_specific_args(args: argparse.Namespace) -> Dict[str, Any]:
-    """Return dataset-shaping args relevant to ``args.dataset_name``.
-
-    For programmatic/manual namespaces, missing dataset-relevant fields are
-    tolerated and surfaced as ``None`` instead of raising ``AttributeError``.
-    """
-    dataset_name = getattr(args, "dataset_name", None)
-    result_keys = DATASET_RESULT_ARG_KEYS.get(dataset_name, ())
-    return {key: getattr(args, key, None) for key in result_keys}
-
-
 async def benchmark(
     backend: str,
     api_url: str,
@@ -1536,7 +1526,7 @@ async def benchmark(
     # request-local prefix reuse. vLLM exposes a different, development-mode
     # endpoint for the same purpose.
     should_flush_cache = (
-        "sglang" in backend and envs.SGLANG_IS_IN_CI.get()
+        "sglang" in backend and _get_bool_env_var("SGLANG_IS_IN_CI")
     ) or flush_cache
     if should_flush_cache:
         flush_server_cache(
@@ -1587,12 +1577,7 @@ async def benchmark(
         )
         pbar_total *= args.mooncake_num_rounds
     else:
-        request_generator = get_request(
-            input_requests,
-            request_rate,
-            use_trace_timestamps=use_trace_timestamps,
-            slowdown_factor=mooncake_slowdown_factor,
-        )
+        request_generator = get_request(input_requests, request_rate)
 
     # Prepare LoRA request distribution parameters
     if lora_request_distribution == "distinct":
@@ -1888,7 +1873,10 @@ async def benchmark(
             "dataset_name": args.dataset_name,
             "request_rate": "trace" if use_trace_timestamps else request_rate,
             "max_concurrency": max_concurrency,
-            **_dataset_specific_args(args),
+            "sharegpt_output_len": args.sharegpt_output_len,
+            "random_input_len": args.random_input_len,
+            "random_output_len": args.random_output_len,
+            "random_range_ratio": args.random_range_ratio,
             # Information
             "server_info": server_info,
             # Results
@@ -2053,6 +2041,9 @@ def run_benchmark(args_: argparse.Namespace):
     if not hasattr(args, "mooncake_slowdown_factor"):
         args.mooncake_slowdown_factor = 1.0
 
+    if not hasattr(args, "mooncake_slowdown_factor"):
+        args.mooncake_slowdown_factor = 1.0
+
     if not hasattr(args, "mooncake_num_rounds"):
         args.mooncake_num_rounds = 1
 
@@ -2163,15 +2154,19 @@ def run_benchmark(args_: argparse.Namespace):
         print(f"{args.dataset_name} dataset is unsupported for embeddings benchmark")
         sys.exit(1)
 
-    if args.dataset_name in ACCURACY_DATASET_NAMES:
-        if not getattr(args, "eval_accuracy", False) and not getattr(
-            args, "accuracy_only", False
-        ):
-            print(
-                f"Dataset '{args.dataset_name}' is for accuracy evaluation; "
-                "pass --eval-accuracy or --accuracy-only."
-            )
-            sys.exit(1)
+    accuracy_mode = cli_accuracy_mode(
+        args.dataset_name,
+        eval_accuracy=getattr(args, "eval_accuracy", False),
+        accuracy_only=getattr(args, "accuracy_only", False),
+    )
+    if accuracy_mode == "refuse":
+        print(
+            f"Dataset '{args.dataset_name}' is for accuracy evaluation; "
+            "pass --eval-accuracy or --accuracy-only."
+        )
+        sys.exit(1)
+
+    if accuracy_mode == "score_and_exit":
         result = run_accuracy_eval(args, base_url=base_url)
         out_path = write_accuracy_result(result, getattr(args, "accuracy_output", None))
         print("\n{s:{c}^{n}}".format(s=" Accuracy Evaluation Result ", n=50, c="="))
@@ -2189,8 +2184,9 @@ def run_benchmark(args_: argparse.Namespace):
             )
         print("{:<40} {:<10}".format("Result file:", out_path))
         print("=" * 50)
-        if getattr(args, "accuracy_only", False):
-            return
+        # --eval-accuracy and --accuracy-only both stop after scoring; do not
+        # fall through into the throughput benchmark path.
+        return
 
     if args.dataset_name in ["image", "mmmu"]:
         args.apply_chat_template = True
@@ -2293,15 +2289,6 @@ def _finite_positive_float(value) -> float:
     return parsed
 
 
-def _parse_request_rate(value: str) -> float:
-    rate = float(value)
-    if not rate > 0:
-        raise argparse.ArgumentTypeError(
-            f"expected a positive rate or 'inf', got {value!r}"
-        )
-    return rate
-
-
 def _goodput_slo(pair: str) -> Tuple[str, float]:
     """argparse type for one --goodput KEY:VALUE entry; VALUE is in milliseconds."""
     name, _, value = pair.partition(":")
@@ -2400,6 +2387,7 @@ def cli_main():
             "speed-bench",
             "gsm8k",
             "gpqa",
+            "gpqa_diamond",
             "aime",
             "aime24",
             "aime25",
@@ -2530,7 +2518,7 @@ def cli_main():
     )
     parser.add_argument(
         "--request-rate",
-        type=_parse_request_rate,
+        type=float,
         default=float("inf"),
         help="Number of requests per second. If this is inf, then all the requests are sent at time 0. "
         "Otherwise, we use Poisson process to synthesize the request arrival times. Default is inf.",
@@ -2910,12 +2898,18 @@ def cli_main():
     parser.add_argument(
         "--eval-accuracy",
         action="store_true",
-        help="Run accuracy evaluation for gsm8k/gpqa/aime24/aime25/aime26/mmmu. Use --dataset-name aime24|aime25|aime26. Optional local file via --dataset-path.",
+        help=(
+            "Run accuracy evaluation then exit (no throughput fall-through). "
+            "Supports gsm8k/gpqa/aime24/aime25/aime26/mmmu. "
+            "gpqa uses sgl-eval GPQA-Diamond; aime25/aime26 use sgl-eval; "
+            "gsm8k/aime24/mmmu use legacy run_eval. "
+            "MMMU without this flag still runs the throughput path."
+        ),
     )
     parser.add_argument(
         "--accuracy-only",
         action="store_true",
-        help="Skip throughput benchmark; only run accuracy evaluation.",
+        help="Alias of --eval-accuracy: run accuracy scoring then exit.",
     )
     parser.add_argument(
         "--accuracy-output",

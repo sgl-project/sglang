@@ -8,10 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
+from sglang.test.sgl_eval_utils import SGL_EVAL_BENCHMARKS
+
+# Datasets that support --eval-accuracy / --accuracy-only.
 ACCURACY_DATASET_NAMES = frozenset(
     {
         "gsm8k",
         "gpqa",
+        "gpqa_diamond",
         "aime",
         "aime24",
         "aime25",
@@ -20,15 +24,42 @@ ACCURACY_DATASET_NAMES = frozenset(
     }
 )
 
+# Pure accuracy corpora: without --eval-accuracy/--accuracy-only the CLI refuses
+# them. ``mmmu`` is dual-use (throughput via MMMUDataset + accuracy via run_eval),
+# so it is intentionally excluded here.
+ACCURACY_ONLY_DATASET_NAMES = frozenset(
+    {
+        "gsm8k",
+        "gpqa",
+        "gpqa_diamond",
+        "aime",
+        "aime24",
+        "aime25",
+        "aime26",
+    }
+)
+
 _DATASET_TO_EVAL_NAME = {
     "gsm8k": "gsm8k",
+    # sgl-eval's ``gpqa`` benchmark is GPQA-Diamond (198 questions).
     "gpqa": "gpqa",
+    "gpqa_diamond": "gpqa",
     "aime": "aime25",
     "aime24": "aime24",
     "aime25": "aime25",
     "aime26": "aime26",
     "mmmu": "mmmu",
 }
+
+# The six acceptance datasets that must resolve to a supported scorer.
+REQUIRED_ACCURACY_DATASETS = (
+    "gsm8k",
+    "gpqa",
+    "aime24",
+    "aime25",
+    "aime26",
+    "mmmu",
+)
 
 
 @dataclass
@@ -66,7 +97,38 @@ def _local_data_path(args) -> Optional[str]:
 
 def resolve_eval_name(dataset_name: str) -> str:
     # Prefer explicit aime24/25/26 names; bare 'aime' maps to aime25.
-    return _DATASET_TO_EVAL_NAME[dataset_name]
+    # gpqa / gpqa_diamond both map to sgl-eval ``gpqa`` (Diamond subset).
+    try:
+        return _DATASET_TO_EVAL_NAME[dataset_name]
+    except KeyError as exc:
+        raise ValueError(
+            f"dataset '{dataset_name}' is not an accuracy dataset; "
+            f"choose one of {sorted(ACCURACY_DATASET_NAMES)}"
+        ) from exc
+
+
+def uses_sgl_eval(eval_name: str) -> bool:
+    """True when scoring must go through ``run_sgl_eval`` (not legacy ``run_eval``)."""
+    return eval_name in SGL_EVAL_BENCHMARKS
+
+
+def cli_accuracy_mode(
+    dataset_name: str, *, eval_accuracy: bool, accuracy_only: bool
+) -> str:
+    """
+    Decide how ``benchmark.serving`` should treat ``dataset_name``.
+
+    Returns:
+      - ``"refuse"``: pure accuracy corpus without an accuracy flag
+      - ``"score_and_exit"``: run accuracy scoring then return (no throughput)
+      - ``"throughput"``: continue into the serving throughput path
+    """
+    want_accuracy = bool(eval_accuracy or accuracy_only)
+    if dataset_name in ACCURACY_ONLY_DATASET_NAMES and not want_accuracy:
+        return "refuse"
+    if dataset_name in ACCURACY_DATASET_NAMES and want_accuracy:
+        return "score_and_exit"
+    return "throughput"
 
 
 def _build_run_eval_args(args, base_url: str, eval_name: str) -> SimpleNamespace:
@@ -107,7 +169,8 @@ def _build_run_eval_args(args, base_url: str, eval_name: str) -> SimpleNamespace
 
 def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
     """
-    Run dataset accuracy via sglang.test.run_eval (reuses simple_eval graders).
+    Run dataset accuracy via ``run_sgl_eval`` (gpqa / aime25 / aime26) or
+    legacy ``run_eval`` (gsm8k / aime24 / mmmu).
     """
     import os
 
@@ -116,6 +179,7 @@ def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
         os.environ["HF_ENDPOINT"] = hf_endpoint
 
     from sglang.test.run_eval import run_eval
+    from sglang.test.sgl_eval_utils import run_sgl_eval
 
     dataset_name = args.dataset_name
     if dataset_name not in ACCURACY_DATASET_NAMES:
@@ -126,11 +190,15 @@ def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
 
     eval_name = resolve_eval_name(dataset_name)
     eval_args = _build_run_eval_args(args, base_url, eval_name)
-    metrics = run_eval(eval_args)
 
-    score = metrics.get("score", metrics.get("mean_score"))
+    if uses_sgl_eval(eval_name):
+        metrics = run_sgl_eval(eval_args)
+    else:
+        metrics = run_eval(eval_args)
+
+    score = metrics.get("score", metrics.get("mean_score", metrics.get("accuracy")))
     if score is None:
-        raise KeyError("run_eval metrics missing score")
+        raise KeyError("accuracy metrics missing score")
 
     num_samples = metrics.get("num_examples")
     if num_samples is None:
@@ -149,7 +217,14 @@ def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
         extra={
             k: v
             for k, v in metrics.items()
-            if k not in {"score", "latency", "output_throughput", "mean_score"}
+            if k
+            not in {
+                "score",
+                "accuracy",
+                "latency",
+                "output_throughput",
+                "mean_score",
+            }
         },
     )
 
