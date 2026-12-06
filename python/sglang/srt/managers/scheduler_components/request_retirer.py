@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional
 
+from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
@@ -11,8 +12,10 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
+    evict_from_tree_cache,
     release_kv_cache,
 )
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg
 
 logger = logging.getLogger(__name__)
@@ -34,7 +37,9 @@ class RequestRetirer:
     step reports (sends the abort output), `retire_unadmitted` for one rejected
     before it was queued (streams its output), `release` for one its caller
     ended and sends. Each takes the request out of the list it is still in: a
-    request ended on its way between lists leaves for none."""
+    request ended on its way between lists leaves for none. `retract` frees a
+    retraction victim and resets it, leaving the caller to requeue it or end it
+    with `abort_retracted`."""
 
     def __init__(
         self,
@@ -114,8 +119,20 @@ class RequestRetirer:
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
-    def retract(self, req: Req, *, offload_kv: bool) -> bool:
-        """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+    def retract(self, req: Req, *, remaining_req_count: int, offload_kv: bool) -> bool:
+        """Release a retracted request's memory uncheckpointed (a beam leader's
+        member rows first), evict cache room for `remaining_req_count` requests'
+        next decode steps, and reset it; return whether it can resume."""
+        if req.beam_group is not None:
+            # Before the leader's release: the member rows are found through its
+            # lockstep allocated length.
+            free_member_rows(
+                req.beam_group,
+                kv_storage_of(
+                    self.tree_cache.req_to_token_pool,
+                    self.tree_cache.token_to_kv_pool_allocator,
+                ),
+            )
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
@@ -136,6 +153,11 @@ class RequestRetirer:
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
+        # NOTE(lsyin): we should use the newly evictable memory instantly.
+        num_tokens = remaining_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
+        evict_from_tree_cache(self.tree_cache, num_tokens)
+
+        req.reset_for_retract()
         return resumable
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
