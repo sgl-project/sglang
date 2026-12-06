@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.common import legacy, tv1
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.header import TransportId, WireCodec
 from sglang.srt.disaggregation.common.messages import (
@@ -55,10 +56,14 @@ from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
 )
-from sglang.srt.disaggregation.nixl.peer_info import (
-    TransferInfo as NixlTransferInfo,
+from sglang.srt.disaggregation.nixl.peer_info import TransferInfo as NixlTransferInfo
+from sglang.srt.disaggregation.nixl.wire.v1 import (
+    NixlExport,
+    NixlUnifiedLayout,
+    decode_export,
+    encode_export,
+    encode_register,
 )
-from sglang.srt.disaggregation.nixl.wire.v1 import NixlExport, NixlUnifiedLayout
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
@@ -2873,6 +2878,10 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
         )
 
 
+class _StopServing(Exception):
+    pass
+
+
 class TestNixlWireHv1Tv1(CustomTestCase):
     """NIXL's (hv1, tv1) frames parse to what its frozen legacy frames do."""
 
@@ -2996,11 +3005,119 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                     self.assertEqual(tv1_info.dst_state_indices, [[9], [], [1, 2]])
                     self.assertEqual(legacy_info.dst_aux_index, tv1_info.dst_aux_index)
 
+    def test_hv1_bytes_are_pinned(self):
+        """The exact frames NIXL's hv1/tv1 puts on the wire, which a round trip
+        alone does not catch a change to when both of its ends move together."""
+        manager = self._manager(staging=True, unified=True)
+        frames = {
+            "REGISTER": manager.build_registration_frames(version=self.HV1_TV1),
+            "TRANSFER": manager.build_transfer_frames(
+                version=self.HV1_TV1,
+                bootstrap_room=2**63 - 5,
+                required_dst_info_num=2,
+                kv_indices=np.array([3, 4, 5], dtype=np.int32),
+                aux_index=7,
+                state_indices=[[9], None, [1, 2]],
+                decode_prefix_len=128,
+                is_dummy=False,
+                device_kv_indices=np.array([8], dtype=np.int32),
+            ),
+            "KV_STATUS": manager.wire_codec.encode(
+                KvStatus(room=42, status=0, prefill_rank=3, failure_reason="boom"),
+                version=self.HV1_TV1,
+            ),
+        }
+        # Header: marker, Header Ver 1, NIXL, Msg Type, Transport Ver 1,
+        # Reserved; then the msgpack body, then one frame per blob. NIXL drops
+        # device KV indices, and a state component with none is an empty blob.
+        expected = {
+            "REGISTER": [
+                "ff 01 02 01 0001 0000"
+                " dc0015 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " 924040 9140 91920810 91920102 920001 91920001 01 00 c2 c0 c3"
+                " cd1000",
+                "98 ac6465636f64652d6167656e74 c40f006167656e742d6d65746164617461"
+                " 03 96 cd1000 cd2000 cd3000 cd4000 cd5000 cd9000"
+                " 92 a45652414d a44452414d 40 91 92 cd0100 cd0200"
+                " 93 10 91 a56d616d6261 91 c0",
+            ],
+            "TRANSFER": [
+                "ff 01 02 02 0001 0000"
+                " 99 cf7ffffffffffffffb a831302e302e302e32 cd1b58 02 c2 00 07"
+                " 93010203 cc80",
+                "03000000 04000000 05000000",
+                "09000000",
+                "",
+                "01000000 02000000",
+            ],
+            "KV_STATUS": ["ff 01 02 03 0001 0000 94 2a 00 03 a4626f6f6d"],
+        }
+        for name, sent in frames.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    [frame.hex() for frame in sent],
+                    [bytes.fromhex(frame).hex() for frame in expected[name]],
+                )
+
+    def test_malformed_message_is_dropped(self):
+        """An hv1 message that does not decode, or a REGISTER whose export does
+        not match its counts, is dropped and the control thread keeps serving."""
+        manager = self._manager()
+        body, (export_blob,) = encode_register(manager._registration())
+        export = decode_export(export_blob)
+
+        def register(export=export, **fields):
+            return manager.wire_codec.encode(
+                msgspec.structs.replace(body, **fields),
+                version=self.HV1_TV1,
+                blobs=[encode_export(export)],
+            )
+
+        def with_export(**fields):
+            return register(export=msgspec.structs.replace(export, **fields))
+
+        bad = {
+            # decode_ip is the lone byte 0xEB, which is not UTF-8.
+            "abort_not_utf8": [
+                bytes.fromhex("ff 01 02 04 0001 0000 94 01 a1eb cd1b58 c0")
+            ],
+            "export_not_utf8": register()[:1]
+            + [bytes.fromhex("96 a1eb c400 00 90 90 00")],
+            "bases_count": register(num_kv_buffers=3),
+            "negative_count": register(num_aux_buffers=-1),
+            # Without staging the bases still match, so only the sign rejects it.
+            "negative_staging_size": register(staging_total_size=-1),
+            "kv_item_lens": register(kv_item_lens=[64]),
+            "kv_mem_kinds_len": with_export(kv_mem_kinds=["VRAM"]),
+            "kv_mem_kind": with_export(kv_mem_kinds=["VRAM", "FLASH"]),
+            "state_data_lens": with_export(state_data_lens=[[256]]),
+        }
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        for name, msg in bad.items():
+            with self.subTest(name):
+                inbox = iter([msg, good])
+
+                def recv():
+                    msg = next(inbox, None)
+                    if msg is None:
+                        raise _StopServing
+                    return msg
+
+                handled = []
+                with self.assertRaises(_StopServing):
+                    NixlKVManager._serve_control_messages(
+                        recv, manager._parse_prefill_inbound, handled.append
+                    )
+                self.assertEqual(handled, [AbortNotification(room=2)])
+                self.assertEqual(manager._peer_agents, {})
+
     def test_tv1_export_is_frozen(self):
         """NIXL's Transport Ver 1 (tv1) is on the wire: it speaks exactly the
         shared tv1 bodies, whose schema the Mooncake test pins, plus its own
         export. Change either with a new Transport Ver."""
-        self.assertEqual(NixlKVManager.wire_bodies, tv1.SHARED_BODIES)
+        self.assertEqual(NixlKVManager.wire_bodies, common_v1.shared_bodies(1))
         self.assertEqual(
             {
                 "export": _describe_wire_struct(NixlExport),

@@ -14,7 +14,8 @@ import numpy.typing as npt
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common import legacy, tv1
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -3601,9 +3602,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         ValueError when it is to be dropped. Notes the version the sending
         decode rank speaks, which replies to it use."""
         if not has_wire_header(msg[0]):
-            body = nixl_legacy.parse_to_prefill(
-                msg, accept_staging=self.enable_staging
-            )
+            body = nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
             self._note_sender_wire_version(body, LEGACY_WIRE)
             return body
         inbound = self.wire_codec.decode(msg)
@@ -3637,7 +3636,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 return None
             if isinstance(body, WireTransfer):
                 return nixl_v1.parse_transfer(inbound, agent_name=agent_name)
-            return tv1.staging_to_prefill(body, peer_key=agent_name)
+            return common_v1.staging_to_prefill(body, peer_key=agent_name)
         return body
 
     def _on_prefill_inbound(self, body: nixl_legacy.PrefillInbound) -> None:
@@ -3678,7 +3677,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         """A message to this decode rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
         if has_wire_header(msg[0]):
-            return tv1.staging_to_decode(self.wire_codec.decode(msg).body)
+            return common_v1.staging_to_decode(self.wire_codec.decode(msg).body)
         return nixl_legacy.parse_to_decode(
             msg,
             accept_staging=self.enable_staging,
@@ -3788,7 +3787,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return self.build_receiver_metadata_message(
                 bootstrap_room=bootstrap_room, **fields
             )
-        body, blobs = tv1.encode_transfer(
+        body, blobs = common_v1.encode_transfer(
             room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
         )
         return self.wire_codec.encode(body, version=version, blobs=blobs)

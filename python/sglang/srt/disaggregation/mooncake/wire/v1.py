@@ -10,7 +10,7 @@ from typing import List, Tuple
 
 import msgspec
 
-from sglang.srt.disaggregation.common import tv1
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
     Inbound,
@@ -26,10 +26,10 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
-TRANSPORT_VER = tv1.TRANSPORT_VER
+TRANSPORT_VER = 1
 
 BODIES = {
-    **tv1.SHARED_BODIES,
+    **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
 }
 
@@ -112,31 +112,11 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     match the WireRegister's counts."""
     register: WireRegister = inbound.body
     export = decode_export(inbound.blob(register.export))
-    counts = [
-        register.num_kv_buffers,
-        register.num_aux_buffers,
-        *register.num_state_buffers,
-    ]
-    if min(counts) < 0:
-        raise WireError(f"REGISTER has a negative buffer count: {counts}")
-    has_staging = register.staging_total_size > 0
-    expected = sum(counts) + has_staging
-    bases = export.bases
-    if len(bases) != expected:
-        raise WireError(
-            f"REGISTER exports {len(bases)} buffers, its counts say {expected}"
-        )
-    num_kv, num_aux = register.num_kv_buffers, register.num_aux_buffers
-    kv, aux, i = bases[:num_kv], bases[num_kv : num_kv + num_aux], num_kv + num_aux
-    state = []
-    for n in register.num_state_buffers:
-        state.append(bases[i : i + n])
-        i += n
-    staging_base_ptr = bases[i] if has_staging else 0
+    bases = common_v1.split_register_bases(register, export.bases)
     staging = None
-    if has_staging:
+    if register.staging_total_size > 0:
         staging = StagingRegisterInfo(
-            base_ptr=staging_base_ptr,
+            base_ptr=bases.staging,
             total_size=register.staging_total_size,
             slot_layer_ids=list(register.staging_slot_layer_ids),
         )
@@ -144,12 +124,12 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         endpoint=register.host,
         dst_port=register.port,
         mooncake_session_id=export.session_id,
-        dst_kv_ptrs=kv,
-        dst_aux_ptrs=aux,
+        dst_kv_ptrs=bases.kv,
+        dst_aux_ptrs=bases.aux,
         dst_aux_item_lens=(
             None if register.aux_item_lens is None else list(register.aux_item_lens)
         ),
-        dst_state_data_ptrs=state,
+        dst_state_data_ptrs=bases.state,
         dst_tp_rank=register.tp_rank,
         dst_attn_tp_size=register.attn_tp_size,
         dst_kv_item_len=register.kv_item_len,
@@ -157,7 +137,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_kv_layer_ids=list(register.kv_layer_ids),
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-        staging_base_ptr=staging_base_ptr,
+        staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_dcp_size=register.dcp_size,
         dst_dcp_rank=register.dcp_rank,
@@ -176,7 +156,7 @@ def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
     """``session_id`` is the one the sender registered under: a WireTransfer
     names its sender by (host, port) only."""
     transfer: WireTransfer = inbound.body
-    indices = tv1.parse_transfer_indices(inbound)
+    indices = common_v1.parse_transfer_indices(inbound)
     return TransferInfo(
         room=transfer.room,
         endpoint=transfer.host,

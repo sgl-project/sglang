@@ -16,7 +16,8 @@ import torch
 from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common import legacy, tv1
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -3806,7 +3807,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return None
             if isinstance(body, WireTransfer):
                 return mooncake_v1.parse_transfer(inbound, session_id=session_id)
-            return tv1.staging_to_prefill(body, peer_key=session_id)
+            return common_v1.staging_to_prefill(body, peer_key=session_id)
         return body
 
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
@@ -3912,7 +3913,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """An hv1 message to this decode rank as its legacy parse would give it."""
         if isinstance(inbound.body, WireAuxData):
             return mooncake_v1.parse_aux_data(inbound)
-        return tv1.staging_to_decode(inbound.body)
+        return common_v1.staging_to_decode(inbound.body)
 
     def _on_decode_inbound(self, body: DecodeInbound) -> None:
         if isinstance(body, AuxData):
@@ -4166,7 +4167,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return self.build_receiver_metadata_message(
                 bootstrap_room=bootstrap_room, **fields
             )
-        body, blobs = tv1.encode_transfer(
+        body, blobs = common_v1.encode_transfer(
             room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
         )
         return self.wire_codec.encode(body, version=version, blobs=blobs)

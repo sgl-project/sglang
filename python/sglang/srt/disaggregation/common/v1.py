@@ -1,13 +1,15 @@
-"""The part of Transport Ver 1 (tv1) every backend shares: which body each
-shared message type carries, the TRANSFER blobs, and the conversions from the
-versioned staging bodies to the structs the staging handlers take. A backend's
-tv1 adds its REGISTER export and any message only it sends.
+"""The part of a backend's first Transport Ver that every backend shares:
+which body each shared message type carries, the REGISTER buffer counts, the
+TRANSFER blobs, and the conversions from the versioned staging bodies to the
+structs the staging handlers take. A backend binds these bodies to its own
+Transport Ver and adds its REGISTER export and any message only it sends.
 """
 
 from __future__ import annotations
 
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple, Type
 
+import msgspec
 import numpy as np
 import numpy.typing as npt
 
@@ -32,21 +34,73 @@ from sglang.srt.disaggregation.common.messages import (
     int32_blob,
 )
 
-TRANSPORT_VER = 1
-
-# Changing any of these bodies changes every adopting backend's tv1 wire.
-SHARED_BODIES = {
-    (MsgType.REGISTER, TRANSPORT_VER): WireRegister,
-    (MsgType.TRANSFER, TRANSPORT_VER): WireTransfer,
-    (MsgType.KV_STATUS, TRANSPORT_VER): KvStatus,
-    (MsgType.ABORT, TRANSPORT_VER): AbortNotification,
-    (MsgType.ABORT_ACK, TRANSPORT_VER): AbortAck,
-    (MsgType.CHUNK_READY, TRANSPORT_VER): WireChunkReady,
-    (MsgType.STAGING_REQ, TRANSPORT_VER): WireStagingReq,
-    (MsgType.STAGING_RSP, TRANSPORT_VER): WireStagingRsp,
-    (MsgType.WATERMARK, TRANSPORT_VER): WireWatermark,
-    (MsgType.BOOTSTRAP, TRANSPORT_VER): Bootstrap,
+# Changing any of these bodies changes the wire of every backend that binds them.
+SHARED_BODY_TYPES: Dict[MsgType, Type[msgspec.Struct]] = {
+    MsgType.REGISTER: WireRegister,
+    MsgType.TRANSFER: WireTransfer,
+    MsgType.KV_STATUS: KvStatus,
+    MsgType.ABORT: AbortNotification,
+    MsgType.ABORT_ACK: AbortAck,
+    MsgType.CHUNK_READY: WireChunkReady,
+    MsgType.STAGING_REQ: WireStagingReq,
+    MsgType.STAGING_RSP: WireStagingRsp,
+    MsgType.WATERMARK: WireWatermark,
+    MsgType.BOOTSTRAP: Bootstrap,
 }
+
+
+def shared_bodies(
+    transport_ver: int,
+) -> Dict[Tuple[MsgType, int], Type[msgspec.Struct]]:
+    """The shared bodies, keyed as a backend's ``wire_bodies`` is."""
+    return {(t, transport_ver): body for t, body in SHARED_BODY_TYPES.items()}
+
+
+# ======== REGISTER ========
+
+
+class RegisterBases(NamedTuple):
+    """A REGISTER export's buffer bases, split by the WireRegister's counts."""
+
+    kv: List[int]
+    aux: List[int]
+    state: List[List[int]]
+    # 0 when the decode rank registers no staging buffer.
+    staging: int
+
+
+def split_register_bases(register: WireRegister, bases: List[int]) -> RegisterBases:
+    """Raises WireError when ``bases`` does not match the counts."""
+    counts = [
+        register.num_kv_buffers,
+        register.num_aux_buffers,
+        *register.num_state_buffers,
+    ]
+    if min(counts) < 0:
+        raise WireError(f"REGISTER has a negative buffer count: {counts}")
+    # A negative size would still read as staging where the handlers test != 0.
+    if register.staging_total_size < 0:
+        raise WireError(
+            f"REGISTER has a negative staging size: {register.staging_total_size}"
+        )
+    has_staging = register.staging_total_size > 0
+    expected = sum(counts) + has_staging
+    if len(bases) != expected:
+        raise WireError(
+            f"REGISTER exports {len(bases)} buffers, its counts say {expected}"
+        )
+    num_kv, num_aux = register.num_kv_buffers, register.num_aux_buffers
+    i = num_kv + num_aux
+    state = []
+    for n in register.num_state_buffers:
+        state.append(list(bases[i : i + n]))
+        i += n
+    return RegisterBases(
+        kv=list(bases[:num_kv]),
+        aux=list(bases[num_kv : num_kv + num_aux]),
+        state=state,
+        staging=bases[i] if has_staging else 0,
+    )
 
 
 # ======== TRANSFER ========

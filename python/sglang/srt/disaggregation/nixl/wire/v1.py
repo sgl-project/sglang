@@ -1,4 +1,4 @@
-"""NIXL's Transport Ver 1 (tv1): the shared tv1 bodies, the REGISTER export,
+"""NIXL's Transport Ver 1 (tv1): the shared bodies, the REGISTER export,
 which travels as its own blob frame, and the conversions between the ``Wire*``
 bodies and what the handlers take (KVArgsRegisterInfo, TransferInfo), as
 ``wire.legacy`` does for legacy frames.
@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 import msgspec
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.common import tv1
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.messages import (
     Inbound,
     WireError,
@@ -24,9 +24,9 @@ from sglang.srt.disaggregation.nixl.peer_info import (
     normalize_kv_mem_kinds,
 )
 
-TRANSPORT_VER = tv1.TRANSPORT_VER
+TRANSPORT_VER = 1
 
-BODIES = dict(tv1.SHARED_BODIES)
+BODIES = common_v1.shared_bodies(TRANSPORT_VER)
 
 # The only unified-memory layout version tv1 carries; another needs a new
 # Transport Ver.
@@ -159,18 +159,7 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
 
 
 def _check_counts(register: WireRegister, export: NixlExport) -> None:
-    counts = [
-        register.num_kv_buffers,
-        register.num_aux_buffers,
-        *register.num_state_buffers,
-    ]
-    if min(counts) < 0:
-        raise WireError(f"REGISTER has a negative buffer count: {counts}")
-    expected = sum(counts) + (register.staging_total_size > 0)
-    if len(export.bases) != expected:
-        raise WireError(
-            f"REGISTER exports {len(export.bases)} buffers, its counts say {expected}"
-        )
+    """The NIXL-only lists the shared buffer counts also size."""
     if len(export.kv_mem_kinds) != register.num_kv_buffers:
         raise WireError(
             f"REGISTER has {len(export.kv_mem_kinds)} KV memory kinds "
@@ -197,6 +186,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     WireRegister's counts."""
     register: WireRegister = inbound.body
     export = decode_export(inbound.blob(register.export))
+    bases = common_v1.split_register_bases(register, export.bases)
     _check_counts(register, export)
     try:
         kv_mem_kinds = normalize_kv_mem_kinds(
@@ -204,24 +194,16 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         )
     except ValueError as e:
         raise WireError(f"REGISTER export: {e}") from e
-    bases = export.bases
-    num_kv, num_aux = register.num_kv_buffers, register.num_aux_buffers
-    kv, aux, i = bases[:num_kv], bases[num_kv : num_kv + num_aux], num_kv + num_aux
-    state = []
-    for n in register.num_state_buffers:
-        state.append(bases[i : i + n])
-        i += n
-    has_staging = register.staging_total_size > 0
     return KVArgsRegisterInfo(
         room="None",
         endpoint=register.host,
         dst_port=register.port,
         agent_name=export.agent_name,
         agent_metadata=export.agent_metadata,
-        dst_kv_ptrs=kv,
+        dst_kv_ptrs=bases.kv,
         dst_kv_mem_kinds=kv_mem_kinds,
-        dst_aux_ptrs=aux,
-        dst_state_data_ptrs=state,
+        dst_aux_ptrs=bases.aux,
+        dst_state_data_ptrs=bases.state,
         gpu_id=export.gpu_id,
         decode_tp_size=register.attn_tp_size,
         decode_tp_rank=register.tp_rank,
@@ -235,7 +217,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
         dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-        staging_base_ptr=bases[i] if has_staging else 0,
+        staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_state_data_lens=[list(lens) for lens in export.state_data_lens],
         dst_aux_item_lens=(
@@ -252,7 +234,7 @@ def parse_transfer(inbound: Inbound, *, agent_name: str) -> TransferInfo:
     """``agent_name`` is the one the sender registered under: a WireTransfer
     names its sender by (host, port) only."""
     transfer: WireTransfer = inbound.body
-    indices = tv1.parse_transfer_indices(inbound)
+    indices = common_v1.parse_transfer_indices(inbound)
     return TransferInfo(
         room=transfer.room,
         endpoint=transfer.host,
