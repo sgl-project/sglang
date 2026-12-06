@@ -37,7 +37,12 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
-from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_platform,
+    override_platform,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -1194,7 +1199,8 @@ def test_qkvr_3slice_prefill_parity_and_guards(monkeypatch):
 
 def test_sliced_qkvr_gate_by_platform_and_backend(monkeypatch):
     """SM90 slices under the auto and torch BF16 backends only, SM12x keeps its auto-only
-    gate, other platforms and batch-invariant mode keep the stacked GEMM."""
+    gate, other platforms and batch-invariant mode keep the stacked GEMM; SM90 row
+    thresholds of real kvqr shapes."""
     with _qkvr_target() as (_, attn):
         sm90 = attn.sm90_sliced_qkvr_min_tokens
         for facts, backend, want in (
@@ -1207,10 +1213,15 @@ def test_sliced_qkvr_gate_by_platform_and_backend(monkeypatch):
         ):
             monkeypatch.setattr(attn_mod, "get_bf16_gemm_backend", lambda b=backend: b)
             with override_platform(**{"is_sm90": False, "is_sm120": False, **facts}):
-                assert attn._sliced_qkvr_min_tokens() == want
+                assert attn._sliced_qkvr_min_tokens(get_platform()) == want
         assert attn._can_use_qkvr_fast_path()
         monkeypatch.setattr(attn_mod, "is_batch_invariant_mode_enabled", lambda: True)
         assert not attn._can_use_qkvr_fast_path()
+    # kvqr (rows, hidden) of Mini TP1, Small TP8, Mini TP4 and Small TP1.
+    assert [
+        attn_mod._sm90_sliced_qkvr_min_tokens(n * k)
+        for n, k in ((8600, 2304), (1896, 4608), (2152, 2304), (15152, 4608))
+    ] == [253, 573, 1009, 160]
 
 
 def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(

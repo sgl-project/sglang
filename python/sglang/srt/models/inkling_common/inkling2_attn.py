@@ -81,9 +81,16 @@ QKVR_PROJECTION_NAMES = (
 )
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
-# SM90 slices once rows x kvqr weight elements reach this; at or above every cold-L2
-# cuBLAS crossover measured on H100 and H200 (Mini TP1/TP4 and Small TP8 shapes).
-SM90_SLICED_QKVR_MIN_MACS = 4_500_000_000
+# SM90 cold-L2 crossovers in CUDA graphs on H100 and H200, Mini and Small attention-TP shapes:
+# large kvqr weights need 160 rows, small ones rows x weight elements >= 5e9.
+SM90_SLICED_QKVR_MIN_TOKENS = 160
+SM90_SLICED_QKVR_MIN_MACS = 5_000_000_000
+
+
+def _sm90_sliced_qkvr_min_tokens(weight_elements):
+    return max(
+        SM90_SLICED_QKVR_MIN_TOKENS, -(-SM90_SLICED_QKVR_MIN_MACS // weight_elements)
+    )
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -233,8 +240,8 @@ class Inkling2Attention(nn.Module):
         qkvr_pad_size = -sum(self.split_sizes) % 8
         if qkvr_pad_size:
             self.split_sizes.append(qkvr_pad_size)
-        self.sm90_sliced_qkvr_min_tokens = -(
-            -SM90_SLICED_QKVR_MIN_MACS // (sum(self.split_sizes) * config.hidden_size)
+        self.sm90_sliced_qkvr_min_tokens = _sm90_sliced_qkvr_min_tokens(
+            sum(self.split_sizes) * config.hidden_size
         )
         self.kvqr = MergedColumnParallelLinear(
             config.hidden_size,
@@ -576,9 +583,8 @@ class Inkling2Attention(nn.Module):
             or get_exec().deterministic.enable_deterministic_inference
         )
 
-    def _sliced_qkvr_min_tokens(self):
+    def _sliced_qkvr_min_tokens(self, platform):
         """Fewest rows for the per-source kvqr GEMMs; None keeps the stacked 3M-row GEMM."""
-        platform = get_platform()
         backend = get_bf16_gemm_backend()
         if platform.is_sm120 and backend.is_auto():
             return SLICED_QKVR_MIN_TOKENS
@@ -640,14 +646,21 @@ class Inkling2Attention(nn.Module):
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            min_tokens = self._sliced_qkvr_min_tokens()
-            if min_tokens is not None and self._can_use_qkvr_fast_path():
+            platform = get_platform()
+            sm120 = platform.is_sm120
+            min_tokens = self._sliced_qkvr_min_tokens(platform)
+            # Below the threshold only SM12x has another path, the three-source GEMV.
+            if (
+                min_tokens is not None
+                and (sm120 or sources.q.shape[0] >= min_tokens)
+                and self._can_use_qkvr_fast_path()
+            ):
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
                 if (
-                    get_platform().is_sm120
+                    sm120
                     and get_is_capture_mode()
                     and (
                         forward_mode is None
