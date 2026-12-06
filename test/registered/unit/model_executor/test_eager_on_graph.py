@@ -211,5 +211,56 @@ def test_run_eager_method_torch_compile():
     torch.testing.assert_close(compiled(x), layer(x))
 
 
+class _FakeSegmentGraph:
+    def __init__(self, source, keep_graph=False):
+        self.source = source
+        self.events = []
+
+    def capture_begin(self, pool, capture_error_mode):
+        self.events.append("begin")
+
+    def capture_end(self):
+        self.events.append("end")
+
+
+def _capture_two_segments(monkeypatch, cuda_graph, factory):
+    monkeypatch.setattr(bcg, "_install_wait_stream_hook", lambda: None)
+    monkeypatch.setattr(bcg, "_uninstall_wait_stream_hook", lambda: None)
+    monkeypatch.setattr(
+        bcg,
+        "get_device_module",
+        lambda: SimpleNamespace(current_stream=lambda device=None: None),
+    )
+    monkeypatch.setattr(
+        bcg,
+        "_device_graph_cls",
+        lambda: lambda **kw: _FakeSegmentGraph("default", **kw),
+    )
+    with bcg.BreakableCUDAGraphCapture(cuda_graph, segment_graph_factory=factory):
+        bcg.break_graph()
+    return cuda_graph._segments
+
+
+def test_segment_graph_factory_makes_every_segment(monkeypatch):
+    segments = _capture_two_segments(
+        monkeypatch, bcg.BreakableCUDAGraph(), lambda: _FakeSegmentGraph("factory")
+    )
+    assert [s.source for s in segments] == ["factory", "factory"]
+    assert all(s.events == ["begin", "end"] for s in segments)
+
+
+def test_dedup_registry_wins_over_segment_graph_factory(monkeypatch):
+    # Dedup needs the device graph class's raw graph, so it ignores the factory.
+    registered = []
+    dedup = SimpleNamespace(register=lambda g: registered.append(g) or g)
+    segments = _capture_two_segments(
+        monkeypatch,
+        bcg.BreakableCUDAGraph(dedup),
+        lambda: _FakeSegmentGraph("factory"),
+    )
+    assert [s.source for s in segments] == ["default", "default"]
+    assert registered == segments
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

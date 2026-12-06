@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -375,9 +376,10 @@ def handle_cuda_graph_persistence(server_args: Any):
         )
         _drop_cuda_graph_persistence(server_args)
         return
-    if cfg.enable_unified_memory:
+    unpersisted = _unpersisted_feature(cfg)
+    if unpersisted is not None:
         logger.warning(
-            "--cuda-graph-persistence does not support --enable-unified-memory; "
+            f"--cuda-graph-persistence does not support {unpersisted}; "
             "persistence is disabled and the server initializes natively."
         )
         _drop_cuda_graph_persistence(server_args)
@@ -385,6 +387,26 @@ def handle_cuda_graph_persistence(server_args: Any):
     from sglang.srt.utils.foundry_adapter import activate_foundry
 
     activate_foundry(server_args).pin_server_args(server_args)
+
+
+def _unpersisted_feature(cfg: Any) -> Optional[str]:
+    # Not captured through Foundry, or holding state it does not restore.
+    if cfg.enable_unified_memory:
+        return "--enable-unified-memory"
+    if cfg.is_embedding:
+        return "embedding models (--is-embedding)"
+    if cfg.enable_hierarchical_cache:
+        return "--enable-hierarchical-cache"
+    if cfg.enable_unified_cache_external_linker:
+        return "--enable-unified-cache-external-linker"
+    if cfg.debug_cuda_graph:
+        return "--debug-cuda-graph"
+    if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
+        return "graph dedup (SGLANG_ENABLE_CUDA_GRAPH_DEDUP)"
+    if envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.get():
+        # It runs its own FlashInfer tuning pass.
+        return "the PCIe IPC all-reduce (SGLANG_ENABLE_PCIE_IPC_ALLREDUCE)"
+    return None
 
 
 def _drop_cuda_graph_persistence(server_args: Any) -> None:
