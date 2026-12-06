@@ -133,10 +133,25 @@ class ViduS3RefineDecodeStage(PipelineStage):
             if path and output_rank
             else None
         )
-        runs = []
+        output = None
         replay_latents = []
         paths = None
         remaining = batch.num_frames
+
+        def emit_frames(frames, encoder):
+            nonlocal output, remaining
+            if not output_rank or not remaining:
+                return
+            run = marked_video(frames[:, :, :remaining])
+            if encoder is not None:
+                encoder(run)
+            else:
+                if output is None:
+                    shape = (*run.shape[:2], batch.num_frames, *run.shape[3:])
+                    output = torch.empty(shape, dtype=run.dtype, device="cpu")
+                output.narrow(2, batch.num_frames - remaining, run.size(2)).copy_(run)
+            remaining -= run.size(2)
+
         start = 0
         with self.use_declared_component(
             component_name="transformer_2", module=self.model
@@ -169,13 +184,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
                         reference = self.vae.encode(frames[:, :, -1:], image=True)
                     if path:
                         replay_latents.append(z.cpu())
-                    if output_rank and remaining:
-                        run = marked_video(frames[:, :, :remaining])
-                        if writer is not None:
-                            writer(run)
-                        else:
-                            runs.append(run.cpu())
-                        remaining -= run.size(2)
+                    emit_frames(frames, writer)
                     start += lr.size(2)
                 if writer is not None:
                     paths = writer.finish()
@@ -186,10 +195,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
                     for latent in replay_latents:
                         self.check_cancelled(batch)
                         frames = self.vae.decode_chunk(latent.to(windows[0].device))
-                        if output_rank and remaining:
-                            run = marked_video(frames[:, :, :remaining])
-                            runs.append(run.cpu())
-                            remaining -= run.size(2)
+                        emit_frames(frames, None)
             except BaseException:
                 if writer is not None:
                     writer.abort()
@@ -198,7 +204,9 @@ class ViduS3RefineDecodeStage(PipelineStage):
                 self.vae.decoder.reset_causal_decode_state()
                 self.model.reset()
         return OutputBatch(
-            output=torch.cat(runs, 2) if output_rank and paths is None else None,
+            output=output[:, :, : batch.num_frames - remaining]
+            if output is not None
+            else None,
             output_file_paths=paths,
             audio=extra["soundtrack"][None] if self.avatar else None,
             audio_sample_rate=48000 if self.avatar else None,
