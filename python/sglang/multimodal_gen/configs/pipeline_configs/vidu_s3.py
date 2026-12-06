@@ -59,13 +59,9 @@ class ViduS3PipelineConfig(PipelineConfig):
             raise ValueError(
                 "Select --model-variant avatar-mini, avatar-pro, editing-mini or editing-pro"
             )
-        if (
-            server_args.warmup_mode == "server"
-            or server_args.warmup_resolutions is not None
-        ):
+        if server_args.warmup_resolutions is not None:
             raise ValueError(
-                "Vidu S3 requires task media for warmup. Use --warmup-mode off "
-                "and omit --warmup-resolutions to disable synthetic warmup."
+                "Vidu S3 warms up on a synthetic 720p clip; omit --warmup-resolutions."
             )
         self.task_type = (
             ModelTaskType.S2V if variant.startswith("avatar-") else ModelTaskType.V2V

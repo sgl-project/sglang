@@ -118,20 +118,13 @@ def test_native_root_without_diffusers_metadata(tmp_path):
     assert info.pipeline_config_cls is ViduS3PipelineConfig
 
 
-@pytest.mark.parametrize(
-    ("variant", "mode", "resolutions"),
-    [
-        ("editing-mini", "server", None),
-        ("avatar-mini", "server", None),
-        ("editing-mini", "request", ["128x128"]),
-    ],
-)
-def test_synthetic_warmup_rejected_before_building_request(variant, mode, resolutions):
-    """Synthetic startup requests lack the task media and caption segments."""
+@pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
+def test_server_warmup_uses_synthetic_media_not_custom_resolutions(variant):
+    """Server warmup builds its own task media; custom warmup shapes cannot."""
     args = SimpleNamespace(
         model_variant=variant,
-        warmup_mode=mode,
-        warmup_resolutions=resolutions,
+        warmup_mode="server",
+        warmup_resolutions=None,
         nnodes=1,
         dp_size=1,
         pp_size=1,
@@ -141,11 +134,26 @@ def test_synthetic_warmup_rejected_before_building_request(variant, mode, resolu
         num_gpus=1,
     )
     config = ViduS3PipelineConfig()
-    with pytest.raises(ValueError, match="--warmup-mode off"):
-        config.validate_server_args(args)
-    args.warmup_mode = "off"
-    args.warmup_resolutions = None
     config.validate_server_args(args)
+    args.warmup_resolutions = ["128x128"]
+    with pytest.raises(ValueError, match="omit --warmup-resolutions"):
+        config.validate_server_args(args)
+
+
+@pytest.mark.parametrize("avatar", [False, True])
+def test_synthetic_warmup_request_is_admitted_like_a_request(avatar):
+    task = ModelTaskType.S2V if avatar else ModelTaskType.V2V
+    params = ViduS3SamplingParams(task_type=task)
+    req = SimpleNamespace(extra={}, prompt=None)
+    params.prepare_synthetic_warmup_request_for_queue(req, None)
+    assert len(req.extra["vidu_caption_segments"]) == 1
+    assert params.width % 32 == 0 and params.height % 32 == 0
+    if avatar:
+        assert params.num_frames == 49 and params.audio_path and params.image_path
+        assert params.height > params.width
+    else:
+        assert params.num_frames == 48 and len(params.reference_images) == 1
+        assert params.width > params.height
 
 
 def test_vidu_repo_requires_the_publisher_id():
