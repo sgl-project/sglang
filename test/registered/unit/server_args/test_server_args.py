@@ -3729,6 +3729,31 @@ class TestDecoupledSpecArgs(CustomTestCase):
             )
 
 
+class TestEagleSpecParamsArgs(CustomTestCase):
+    def test_topk_or_draft_tokens_without_num_steps_is_rejected(self):
+        """Topk or draft tokens without num steps must raise an error naming
+        --speculative-num-steps, not pass silently (python -O) or with no message."""
+        for flags in (
+            {"speculative_eagle_topk": 2},
+            {"speculative_num_draft_tokens": 6},
+        ):
+            with self.subTest(**flags):
+                args = ServerArgs(
+                    model_path="dummy",
+                    speculative_algorithm="EAGLE",
+                    device="cuda",
+                    **flags,
+                )
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["LlamaForCausalLM"],
+                        get_text_config=lambda: SimpleNamespace(),
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, "--speculative-num-steps"):
+                    handle_speculative_decoding(args)
+
+
 class TestAdaptiveSpecArgs(CustomTestCase):
     def test_adaptive_defaults_to_config_step_when_spec_params_omitted(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
