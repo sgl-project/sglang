@@ -42,7 +42,7 @@ from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 
 TOKENS = 7
@@ -60,6 +60,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 
@@ -151,9 +152,9 @@ def _round(bs, generator, vocab=VOCAB):
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
             facts=SamplingFacts(all_greedy=True),
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
-            sampling_seed=None,
+            sampling_seeds=None,
             watermark=None,
             temperatures=None,
             top_ks=None,
