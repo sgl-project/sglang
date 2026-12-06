@@ -31,3 +31,48 @@ cargo test -p sglang-api-types --test json_parity
 These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
+
+## api.v1 Decode stream resume
+
+Set `SGLANG_GRPC_DECODE_RESUME=1` on the native Decode listener. Check that
+`GetServerInfo.decode_resume` is true before using `Generate.enable_resume`.
+The opt-in accepts one streaming text sequence and sends incremental output.
+Apply the same P/D bootstrap and rank selection as for ordinary `Generate`.
+
+1. Read `Attached` and retain its opaque handle, fence, and confirmed cursor.
+   If the connection drops before this message, the outcome is unknown. Avoid
+   retrying `Generate` automatically.
+2. Commit each frame, including its terminal, before ACKing the highest
+   consecutive `sequence`. Deduplicate by `(handle, sequence)`. ACKs are
+   idempotent, including after the terminal was acknowledged.
+3. After a disconnect, call `ResumeGenerate` with the last confirmed cursor on
+   the same Decode instance and rank. Use the fence from the new `Attached`.
+   It invalidates the previous subscription, including its ACKs and aborts.
+   A cursor mismatch returns `FAILED_PRECONDITION` with the confirmed cursor
+   in `sglang-acknowledged-through` metadata. If that cursor is within the
+   client's committed range, retry resume there and deduplicate any replay.
+4. To cancel, pass the current lease to `Abort`. Ordinary RID and `abort_all`
+   selectors apply only to ordinary executions. The ACK and cancel requests
+   are scoped by the API bearer key when configured. Treat the handle as a
+   capability. Resume state ends when its listener exits.
+
+The limits below are per listener unless specified. Byte limits count the
+encoded frames, including space reserved for a terminal failure. At the
+execution limit, a new opt-in gets `RESOURCE_EXHAUSTED` before admission.
+Exhausting a live execution's replay budget retains a `REPLAY_LIMIT` terminal
+and cancels the original call. A terminal ACK releases the slot and payload
+while leaving a bounded record for retrying the ACK.
+
+| Environment variable | Default |
+| --- | --- |
+| `SGLANG_GRPC_RESUME_MAX_EXECUTIONS` | 32 |
+| `SGLANG_GRPC_RESUME_MAX_FRAMES` | 4,096 per execution |
+| `SGLANG_GRPC_RESUME_MAX_BYTES` | 4 MiB per execution |
+| `SGLANG_GRPC_RESUME_TOTAL_BYTES` | 64 MiB |
+| `SGLANG_GRPC_RESUME_LEASE_SECS` | 30 seconds detached |
+| `SGLANG_GRPC_RESUME_TERMINAL_SECS` | 30 seconds for terminal replay and ACK retries |
+| `SGLANG_GRPC_RESUME_EXECUTION_SECS` | 600 seconds of execution |
+
+Run the loopback Tonic tests with `cargo test --locked -p sglang-server --lib
+grpc_resume_`. `cargo run --locked -p sglang-server --example
+verify_decode_resume` prints the arguments for testing a native P/D pair.

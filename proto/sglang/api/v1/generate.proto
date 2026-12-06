@@ -91,6 +91,10 @@ message GenerateRequest {
   // already asked to encode this request's media, so the worker only registers
   // its receive address there. Requires unexpanded input_ids and a rid.
   optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
+  // Native gRPC Decode only. Requires one streaming text sequence. Check
+  // GetServerInfo for support and wait for GenerationAttached before using
+  // ResumeGenerate. If the handshake is lost the initial outcome is unknown.
+  optional bool enable_resume = 42;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and
@@ -259,14 +263,40 @@ message GenerateStreamError {
   optional uint32 index = 2;
 }
 
+// An opaque capability scoped to one listener's boot and DP rank.
+message GenerationHandle {
+  string id = 1;
+  string instance_id = 2;
+  uint32 dp_rank = 3;
+}
+
+message GenerationLease {
+  GenerationHandle handle = 1;
+  // Increases on every successful resume. Only the current fence can ACK or
+  // cancel this execution.
+  uint64 fence = 2;
+}
+
+message GenerationAttached {
+  GenerationLease lease = 1;
+  uint64 acknowledged_through = 2;
+}
+
 // One item of the gRPC Generate stream: a frame, or one request's failure
 // (the stream continues — other batch items may still be running). On HTTP
 // the same failure is an in-stream SSE error frame.
 message GenerateStreamItem {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_GRPC_ONLY;
   oneof item {
     GenerateResponse frame = 1;
     GenerateStreamError error = 2;
+    // The first message on an opted-in Generate or a successful resume.
+    GenerationAttached attached = 3;
   }
+  // One cursor per frame, including in-stream failures and terminal frames.
+  // Starts at 1 on resumable executions. Zero on the handshake and on all
+  // ordinary streams. A frame may contain any number of token IDs.
+  uint64 sequence = 4;
 }
 
 // ---- Media inputs ----------------------------------------------------------

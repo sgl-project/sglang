@@ -259,6 +259,7 @@ async fn send_grpc(mut client: GrpcClient, body: Value, base: Instant, output: &
         match stream.message().await {
             Ok(Some(api::GenerateStreamItem {
                 item: Some(api::generate_stream_item::Item::Frame(frame)),
+                ..
             })) => match serde_json::to_value(&frame) {
                 Ok(data) => state.feed_value(&data, start, output),
                 Err(error) => {
@@ -268,6 +269,7 @@ async fn send_grpc(mut client: GrpcClient, body: Value, base: Instant, output: &
             },
             Ok(Some(api::GenerateStreamItem {
                 item: Some(api::generate_stream_item::Item::Error(error)),
+                ..
             })) => {
                 let body = error.error.unwrap_or_default();
                 output.error = format!("{}: {}", body.code, body.message);

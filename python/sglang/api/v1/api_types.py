@@ -1544,6 +1544,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    enable_resume: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -1727,6 +1728,55 @@ class GenerateStreamError(msgspec.Struct, kw_only=True, frozen=True):
     def to_json_value(self) -> Dict[str, Any]:
         """Encode to a JSON-ready value (json.dumps-compatible)."""
         return encode_GenerateStreamError(self)
+
+
+class GenerationHandle(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.GenerationHandle: JSON object (unknown keys ignored)."""
+
+    id: str = ""
+    instance_id: str = ""
+    dp_rank: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "GenerationHandle":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_GenerationHandle(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_GenerationHandle(self)
+
+
+class GenerationLease(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.GenerationLease: JSON object (unknown keys ignored)."""
+
+    handle: Optional[GenerationHandle] = None
+    fence: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "GenerationLease":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_GenerationLease(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_GenerationLease(self)
+
+
+class GenerationAttached(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.GenerationAttached: JSON object (unknown keys ignored)."""
+
+    lease: Optional[GenerationLease] = None
+    acknowledged_through: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "GenerationAttached":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_GenerationAttached(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_GenerationAttached(self)
 
 
 class MediaRef(msgspec.Struct, kw_only=True, frozen=True):
@@ -4151,6 +4201,7 @@ class AbortRequest(msgspec.Struct, kw_only=True, frozen=True):
 
     rid: str = ""
     abort_all: bool = False
+    lease: Optional[GenerationLease] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "AbortRequest":
@@ -4175,6 +4226,53 @@ class AbortResponse(msgspec.Struct, kw_only=True, frozen=True):
     def to_json_value(self) -> Dict[str, Any]:
         """Encode to a JSON-ready value (json.dumps-compatible)."""
         return encode_AbortResponse(self)
+
+
+class ResumeGenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.ResumeGenerateRequest: JSON object (unknown keys ignored)."""
+
+    handle: Optional[GenerationHandle] = None
+    after_seq: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "ResumeGenerateRequest":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_ResumeGenerateRequest(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_ResumeGenerateRequest(self)
+
+
+class AckGenerationRequest(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.AckGenerationRequest: JSON object (unknown keys ignored)."""
+
+    lease: Optional[GenerationLease] = None
+    through_seq: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "AckGenerationRequest":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_AckGenerationRequest(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_AckGenerationRequest(self)
+
+
+class AckGenerationResponse(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.AckGenerationResponse: JSON object (unknown keys ignored)."""
+
+    acknowledged_through: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "AckGenerationResponse":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_AckGenerationResponse(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_AckGenerationResponse(self)
 
 
 class HealthCheckRequest(msgspec.Struct, kw_only=True, frozen=True):
@@ -4275,6 +4373,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     skip_tokenizer_init: bool = False
     num_reserved_tokens: int = 0
     instance_id: str = ""
+    decode_resume: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -7095,6 +7194,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "enable_resume":
+            kw["enable_resume"] = None if x is None else _expect_bool(x, expected="a boolean")
     return GenerateRequest(**kw)
 
 
@@ -7178,6 +7279,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.enable_resume is not None:
+        d["enable_resume"] = v.enable_resume
     return d
 
 
@@ -7533,6 +7636,65 @@ def encode_GenerateStreamError(v: GenerateStreamError) -> Dict[str, Any]:
         d["error"] = encode_ErrorBody(v.error)
     if v.index is not None:
         d["index"] = v.index
+    return d
+
+
+def decode_GenerationHandle(value: Any) -> GenerationHandle:
+    m = _expect_map(value, expected="struct GenerationHandle")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "id":
+            kw["id"] = _expect_str(x, expected="a string")
+        elif key == "instance_id":
+            kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "dp_rank":
+            kw["dp_rank"] = _expect_uint(x, expected="u32")
+    return GenerationHandle(**kw)
+
+
+def encode_GenerationHandle(v: GenerationHandle) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["id"] = v.id
+    d["instance_id"] = v.instance_id
+    d["dp_rank"] = v.dp_rank
+    return d
+
+
+def decode_GenerationLease(value: Any) -> GenerationLease:
+    m = _expect_map(value, expected="struct GenerationLease")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "handle":
+            kw["handle"] = None if x is None else decode_GenerationHandle(x)
+        elif key == "fence":
+            kw["fence"] = _expect_uint(x, expected="u64")
+    return GenerationLease(**kw)
+
+
+def encode_GenerationLease(v: GenerationLease) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.handle is not None:
+        d["handle"] = encode_GenerationHandle(v.handle)
+    d["fence"] = v.fence
+    return d
+
+
+def decode_GenerationAttached(value: Any) -> GenerationAttached:
+    m = _expect_map(value, expected="struct GenerationAttached")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "lease":
+            kw["lease"] = None if x is None else decode_GenerationLease(x)
+        elif key == "acknowledged_through":
+            kw["acknowledged_through"] = _expect_uint(x, expected="u64")
+    return GenerationAttached(**kw)
+
+
+def encode_GenerationAttached(v: GenerationAttached) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.lease is not None:
+        d["lease"] = encode_GenerationLease(v.lease)
+    d["acknowledged_through"] = v.acknowledged_through
     return d
 
 
@@ -12018,6 +12180,8 @@ def decode_AbortRequest(value: Any) -> AbortRequest:
             kw["rid"] = _expect_str(x, expected="a string")
         elif key == "abort_all":
             kw["abort_all"] = _expect_bool(x, expected="a boolean")
+        elif key == "lease":
+            kw["lease"] = None if x is None else decode_GenerationLease(x)
     return AbortRequest(**kw)
 
 
@@ -12025,6 +12189,8 @@ def encode_AbortRequest(v: AbortRequest) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["rid"] = v.rid
     d["abort_all"] = v.abort_all
+    if v.lease is not None:
+        d["lease"] = encode_GenerationLease(v.lease)
     return d
 
 
@@ -12040,6 +12206,59 @@ def decode_AbortResponse(value: Any) -> AbortResponse:
 def encode_AbortResponse(v: AbortResponse) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["success"] = v.success
+    return d
+
+
+def decode_ResumeGenerateRequest(value: Any) -> ResumeGenerateRequest:
+    m = _expect_map(value, expected="struct ResumeGenerateRequest")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "handle":
+            kw["handle"] = None if x is None else decode_GenerationHandle(x)
+        elif key == "after_seq":
+            kw["after_seq"] = _expect_uint(x, expected="u64")
+    return ResumeGenerateRequest(**kw)
+
+
+def encode_ResumeGenerateRequest(v: ResumeGenerateRequest) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.handle is not None:
+        d["handle"] = encode_GenerationHandle(v.handle)
+    d["after_seq"] = v.after_seq
+    return d
+
+
+def decode_AckGenerationRequest(value: Any) -> AckGenerationRequest:
+    m = _expect_map(value, expected="struct AckGenerationRequest")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "lease":
+            kw["lease"] = None if x is None else decode_GenerationLease(x)
+        elif key == "through_seq":
+            kw["through_seq"] = _expect_uint(x, expected="u64")
+    return AckGenerationRequest(**kw)
+
+
+def encode_AckGenerationRequest(v: AckGenerationRequest) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.lease is not None:
+        d["lease"] = encode_GenerationLease(v.lease)
+    d["through_seq"] = v.through_seq
+    return d
+
+
+def decode_AckGenerationResponse(value: Any) -> AckGenerationResponse:
+    m = _expect_map(value, expected="struct AckGenerationResponse")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "acknowledged_through":
+            kw["acknowledged_through"] = _expect_uint(x, expected="u64")
+    return AckGenerationResponse(**kw)
+
+
+def encode_AckGenerationResponse(v: AckGenerationResponse) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["acknowledged_through"] = v.acknowledged_through
     return d
 
 
@@ -12170,6 +12389,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["num_reserved_tokens"] = _expect_uint(x, expected="u64")
         elif key == "instance_id":
             kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "decode_resume":
+            kw["decode_resume"] = None if x is None else _expect_bool(x, expected="a boolean")
     return GetServerInfoResponse(**kw)
 
 
@@ -12194,6 +12415,8 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["skip_tokenizer_init"] = v.skip_tokenizer_init
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
+    if v.decode_resume is not None:
+        d["decode_resume"] = v.decode_resume
     return d
 
 
