@@ -17,6 +17,7 @@
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -142,8 +143,8 @@ __device__ __forceinline__ void build_routing_warp(const int* topk_ids, int rout
   int rank = 0;
 #pragma unroll
   for (int j = 0; j < 32; ++j) {
-    int const other = __shfl_sync(kFull, id, j);
-    bool const other_first = __shfl_sync(kFull, first, j);
+    int const other = device::warp::broadcast(id, j);
+    bool const other_first = device::warp::broadcast(first, j);
     rank += (other_first && other < id) ? 1 : 0;
   }
   int const pos = __popc(same & ((1u << lane) - 1u));
