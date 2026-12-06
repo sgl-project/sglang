@@ -10,13 +10,13 @@ from sglang.test.test_utils import (
     add_common_sglang_args_and_parse,
     select_sglang_backend,
 )
-from sglang.utils import download_and_cache_file, read_jsonl
+from sglang.utils import read_jsonl
 
 
 def get_one_example(lines, i, include_answer):
     ret = lines[i]["activity_label"] + ": " + lines[i]["ctx"] + " "
     if include_answer:
-        ret += lines[i]["endings"][lines[i]["label"]]
+        ret += lines[i]["endings"][int(lines[i]["label"])]
     return ret
 
 
@@ -33,23 +33,28 @@ def main(args):
 
     # Read data
     data_path = args.data_path
-    url = "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl"
     if not os.path.isfile(data_path):
-        data_path = download_and_cache_file(url)
+        raise FileNotFoundError(
+            f"Provide a local HellaSwag JSONL file with --data-path: {data_path}"
+        )
     lines = list(read_jsonl(data_path))
 
     # Construct prompts
     num_questions = args.num_questions
     num_shots = args.num_shots
+    if num_questions < 1 or not 0 <= num_shots < len(lines):
+        raise ValueError(
+            "Provide at least one evaluation row beyond the few-shot examples."
+        )
     few_shot_examples = get_few_shot_examples(lines, num_shots)
 
     questions = []
     choices = []
     labels = []
-    for i in range(len(lines[:num_questions])):
+    for i in range(num_shots, min(num_shots + num_questions, len(lines))):
         questions.append(get_one_example(lines, i, False))
         choices.append(lines[i]["endings"])
-        labels.append(lines[i]["label"])
+        labels.append(int(lines[i]["label"]))
     arguments = [{"question": q, "choices": c} for q, c in zip(questions, choices)]
 
     #####################################
@@ -91,9 +96,9 @@ def main(args):
             "num_gpus": 1,
             "latency": round(latency, 3),
             "accuracy": round(acc, 3),
-            "num_requests": args.num_questions,
+            "num_requests": len(arguments),
             "other": {
-                "num_questions": args.num_questions,
+                "num_questions": len(arguments),
                 "parallel": args.parallel,
             },
         }
