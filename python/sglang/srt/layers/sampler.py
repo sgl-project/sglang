@@ -42,6 +42,8 @@ if is_cuda():
         top_p_renorm_prob,
     )
 
+    sampling_from_logits = LazyImport("flashinfer.sampling", "sampling_from_logits")
+
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module; they default to the pytorch sampling backend.
     min_p_sampling_from_probs = LazyImport(
@@ -136,6 +138,9 @@ class Sampler(nn.Module):
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
         self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        self.use_flashinfer_logits_sampling = (
+            is_cuda() and get_exec().kernel.sampling_backend == "flashinfer"
+        )
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
@@ -234,7 +239,10 @@ class Sampler(nn.Module):
                 )
                 del logits_div_temperature
 
-            if self.use_ascend_backend:
+            if self._can_sample_from_logits(logits, sampling_info, return_logprob):
+                logits.div_(sampling_info.temperatures)
+                batch_next_token_ids = sampling_from_logits(logits)
+            elif self.use_ascend_backend:
                 # Ascend backend: sample from logits directly.
                 batch_next_token_ids, logprobs, sampling_mask_capture = (
                     self._forward_ascend_backend(
@@ -342,6 +350,32 @@ class Sampler(nn.Module):
 
         _trace_e2e_sampler("forward_returned")
         return batch_next_token_ids
+
+    def _can_sample_from_logits(
+        self,
+        logits: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        return_logprob: bool,
+    ) -> bool:
+        # Consumers of probabilities and request-keyed/deterministic RNG retain
+        # their existing path. FlashInfer's unseeded logits sampler reserves a
+        # different RNG stream from the probability samplers. The joint top-k/p
+        # logits API still materializes softmax, so keep its fused-temperature
+        # probability path as well.
+        return (
+            self.use_flashinfer_logits_sampling
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+            and logits.ndim == 2
+            and logits.shape[0] > 0
+            and logits.stride(1) == 1
+            and not return_logprob
+            and not self.enable_deterministic
+            and self.rl_on_policy_target is None
+            and sampling_info.sampling_seed is None
+            and sampling_info.sampling_mask_batch_indices is None
+            and not sampling_info.facts.truncates
+        )
 
     def _sample_from_probs(
         self,
