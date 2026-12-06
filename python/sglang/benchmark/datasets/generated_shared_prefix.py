@@ -141,7 +141,7 @@ def get_gen_prefix_cache_path(
     ordered: bool = False,
     fast_prepare: bool = False,
 ):
-    """Use a versioned key because legacy caches mixed ordered and fast modes."""
+    """Use a versioned key; v2 could contain an incompatible HiCache payload."""
     cache_dir = Path.home() / ".cache" / "sglang" / "benchmark"
 
     suffix = ""
@@ -158,7 +158,7 @@ def get_gen_prefix_cache_path(
         suffix += "_fast"
 
     cache_key = (
-        f"gen_shared_prefix_v2_{seed}_{num_groups}_{prompts_per_group}_"
+        f"gen_shared_prefix_v3_{seed}_{num_groups}_{prompts_per_group}_"
         f"{system_prompt_len}_{question_len}_{output_len}{suffix}_"
         f"{tokenizer.__class__.__name__}.pkl"
     )
