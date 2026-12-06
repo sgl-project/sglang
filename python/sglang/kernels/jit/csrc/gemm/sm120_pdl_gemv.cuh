@@ -21,6 +21,7 @@
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
 
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -36,43 +37,61 @@ constexpr int kVector = 16;         // BF16 values per lane load (32 bytes)
 constexpr int kSpan = 4 * kVector;  // K columns per fragment
 constexpr int kMaxRows = 16;
 
-struct alignas(32) u32x8 {
-  uint32_t v[8];
-};
+using u32x8 = device::AlignedStorage<uint32_t, 8>;
+
+// One 32-byte load per lane. ld.global.v8.b32 needs PTX ISA 8.8 (CUDA 12.9);
+// older toolkits issue the same bytes as two 16-byte loads with the same qualifiers.
+#if CUDA_VERSION >= 12090
+#define SM120_PDL_GEMV_LOAD(QUAL, r, ptr)                                         \
+  asm volatile("ld.global" QUAL ".v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];" \
+               : "=r"(r.data[0]),                                                 \
+                 "=r"(r.data[1]),                                                 \
+                 "=r"(r.data[2]),                                                 \
+                 "=r"(r.data[3]),                                                 \
+                 "=r"(r.data[4]),                                                 \
+                 "=r"(r.data[5]),                                                 \
+                 "=r"(r.data[6]),                                                 \
+                 "=r"(r.data[7])                                                  \
+               : "l"(ptr)                                                         \
+               : "memory")
+#else
+#define SM120_PDL_GEMV_LOAD(QUAL, r, ptr)                            \
+  asm volatile("ld.global" QUAL                                      \
+               ".v4.b32 {%0, %1, %2, %3}, [%8];\n\t"                 \
+               "ld.global" QUAL ".v4.b32 {%4, %5, %6, %7}, [%8+16];" \
+               : "=r"(r.data[0]),                                    \
+                 "=r"(r.data[1]),                                    \
+                 "=r"(r.data[2]),                                    \
+                 "=r"(r.data[3]),                                    \
+                 "=r"(r.data[4]),                                    \
+                 "=r"(r.data[5]),                                    \
+                 "=r"(r.data[6]),                                    \
+                 "=r"(r.data[7])                                     \
+               : "l"(ptr)                                            \
+               : "memory")
+#endif
 
 // Non-coherent streaming load (after the wait).
 __device__ __forceinline__ u32x8 load_weight(void const* ptr) {
   u32x8 r;
-  asm volatile(
-      "ld.global.nc.L1::no_allocate.L2::256B.v8.b32 "
-      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
-      : "l"(ptr)
-      : "memory");
+  SM120_PDL_GEMV_LOAD(".nc.L1::no_allocate.L2::256B", r, ptr);
   return r;
 }
 
 // Coherent variant issued before the PDL wait so ptxas keeps it ahead of it.
 __device__ __forceinline__ u32x8 load_weight_now(void const* ptr) {
   u32x8 r;
-  asm volatile(
-      "ld.global.L1::no_allocate.L2::256B.v8.b32 "
-      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
-      : "l"(ptr)
-      : "memory");
+  SM120_PDL_GEMV_LOAD(".L1::no_allocate.L2::256B", r, ptr);
   return r;
 }
 
 __device__ __forceinline__ u32x8 load_value(void const* ptr) {
   u32x8 r;
-  asm volatile(
-      "ld.global.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
-      : "l"(ptr)
-      : "memory");
+  SM120_PDL_GEMV_LOAD("", r, ptr);
   return r;
 }
+
+#undef SM120_PDL_GEMV_LOAD
 
 __device__ __forceinline__ void mma_step(float (&acc)[4], u32x8 const& lo, u32x8 const& hi, u32x8 const& b) {
 #pragma unroll
@@ -81,12 +100,12 @@ __device__ __forceinline__ void mma_step(float (&acc)[4], u32x8 const& lo, u32x8
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-        : "r"(lo.v[2 * i]),
-          "r"(hi.v[2 * i]),
-          "r"(lo.v[2 * i + 1]),
-          "r"(hi.v[2 * i + 1]),
-          "r"(b.v[2 * i]),
-          "r"(b.v[2 * i + 1]));
+        : "r"(lo.data[2 * i]),
+          "r"(hi.data[2 * i]),
+          "r"(lo.data[2 * i + 1]),
+          "r"(hi.data[2 * i + 1]),
+          "r"(b.data[2 * i]),
+          "r"(b.data[2 * i + 1]));
   }
 }
 
