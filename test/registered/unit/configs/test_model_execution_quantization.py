@@ -1,20 +1,27 @@
 """Each model's quantization method is resolved once and selected by its scope:
 a draft quantized differently from the target answers with its own method."""
 
+import tempfile
 import unittest
 
+from transformers import LlamaConfig
+
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
     draft_model_scope,
     model_role_scope,
+    resolve_model_execution_configs,
     target_model_quantization,
 )
 from sglang.srt.layers.moe.utils import (
     initialize_moe_config,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
+from sglang.srt.model_loader.loader import QuantizedRLModelLoader, get_model_loader
 from sglang.srt.runtime_context import (
     get_context,
     get_flags,
@@ -22,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     install_model_execution_configs,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -116,6 +124,84 @@ class TestQuantizationPerModel(CustomTestCase):
             self.assertFalse(should_use_flashinfer_cutlass_moe_fp4_allgather())
             with draft_model_scope():
                 self.assertTrue(should_use_flashinfer_cutlass_moe_fp4_allgather())
+
+
+def _unquantized_checkpoint(directory: str) -> str:
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_hidden_layers=2,
+        vocab_size=128,
+    ).save_pretrained(directory)
+    return directory
+
+
+class TestFlashRlQuantization(CustomTestCase):
+    """``--load-format flash_rl`` serves an unquantized checkpoint in FP8; that
+    method is resolved with the model config, not set later by its loader."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.checkpoint = _unquantized_checkpoint(directory.name)
+
+    def _model_config(self, is_draft_model=False, **args):
+        return ModelConfig.from_server_args(
+            ServerArgs(model_path=self.checkpoint, **args),
+            is_draft_model=is_draft_model,
+        )
+
+    def test_each_role_resolves_the_method_of_its_load_format(self):
+        self.assertIsNone(self._model_config().quantization)
+        self.assertEqual(self._model_config(load_format="flash_rl").quantization, "fp8")
+        # A draft loads with the target's format unless it names its own.
+        self.assertEqual(
+            self._model_config(
+                is_draft_model=True, load_format="flash_rl"
+            ).quantization,
+            "fp8",
+        )
+        self.assertIsNone(
+            self._model_config(
+                is_draft_model=True,
+                load_format="flash_rl",
+                speculative_draft_load_format="auto",
+            ).quantization
+        )
+        self.assertEqual(
+            self._model_config(
+                is_draft_model=True, speculative_draft_load_format="flash_rl"
+            ).quantization,
+            "fp8",
+        )
+
+    def test_entry_and_loader_agree_on_the_resolved_method(self):
+        model_config = self._model_config(load_format="flash_rl")
+        override = get_context().override_server_args(
+            model_path=self.checkpoint, load_format="flash_rl"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        initialize_moe_config()
+        entries = resolve_model_execution_configs({ModelRole.TARGET: model_config})
+        self.assertEqual(entries[ModelRole.TARGET].quantization, "fp8")
+        install_model_execution_configs(entries)
+        with model_role_scope(ModelRole.TARGET):
+            self.assertEqual(get_model().quantization, "fp8")
+
+        loader = get_model_loader(
+            LoadConfig(load_format=LoadFormat.FLASH_RL), model_config
+        )
+        self.assertIsInstance(loader, QuantizedRLModelLoader)
+        self.assertEqual(model_config.quantization, "fp8")
+
+    def test_loader_rejects_a_config_that_resolved_no_method(self):
+        unresolved = ModelConfig(model_path=self.checkpoint)
+        with self.assertRaisesRegex(ValueError, "resolved no quantization"):
+            get_model_loader(LoadConfig(load_format=LoadFormat.FLASH_RL), unresolved)
+        self.assertIsNone(unresolved.quantization)
 
 
 if __name__ == "__main__":

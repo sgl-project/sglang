@@ -41,6 +41,7 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -727,6 +728,7 @@ class ModelConfig:
         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
+        load_format: Optional[str] = None,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -1065,6 +1067,7 @@ class ModelConfig:
 
         # Verify quantization
         self._verify_quantization()
+        self._apply_load_format_quantization(load_format)
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(
@@ -1132,6 +1135,12 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        # A draft loads with its own format when one is named, else the target's.
+        load_format = (
+            (cfg.speculative_draft_load_format or cfg.load_format)
+            if is_draft_model
+            else cfg.load_format
+        )
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -1166,6 +1175,7 @@ class ModelConfig:
             ).default_context_length(),
             inkling2_loop_num_passes=cfg.inkling2_loop_num_passes,
             inkling2_loop_share_cache=cfg.inkling2_loop_share_cache,
+            load_format=load_format,
             **kwargs,
         )
 
@@ -2262,6 +2272,17 @@ class ModelConfig:
 
             return has_hf_quant_config(self.model_path)
         return True
+
+    def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
+        """A load format that quantizes an unquantized checkpoint itself
+        decides the method the model is built with: ``flash_rl`` serves it
+        with native FP8."""
+        if load_format == LoadFormat.FLASH_RL and not self.quantization:
+            logger.info(
+                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
+                "Model will be loaded with FP8 infrastructure"
+            )
+            self.quantization = "fp8"
 
     def _get_modelopt_quant_type(self) -> str:
         """Extract ModelOpt quantization type from unified quantization flag."""
