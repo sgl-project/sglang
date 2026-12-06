@@ -687,6 +687,11 @@ def _flash_attn_fwd(
     qhead_per_kvhead = num_head // num_head_kv
     if pack_gqa is None:
         pack_gqa = qhead_per_kvhead > 1
+    if arch == 89 and pack_gqa:
+        # sm80 varlen path never actually packs Q/O via pack_gqa_layout (the
+        # kernel's pack_gqa pointer math assumes the packed view and corrupts
+        # memory). pack_gqa is a perf-only optimization; disable it on sm89.
+        pack_gqa = False
     if pack_gqa:
         # pack_gqa reshapes SFQ's head/token layout, which the interleaved atom
         # can't express; fall back to the dense (non-interleaved) SFQ path.
@@ -869,6 +874,13 @@ def _flash_attn_fwd(
             tile_mn[0], tile_mn[1], fwd_cfg.mma_pv_is_rs, fwd_cfg.intra_wg_overlap
         )
     tile_m, tile_n = fwd_cfg.m_block_size, fwd_cfg.n_block_size
+    if arch == 89:
+        # sm89 (Ada consumer) exposes 100KB smem/SM vs A100's 164KB. The SM80
+        # path builds kernels with Q_in_regs=False, so smem = Q+K+V tiles:
+        # (128,128) needs 192KB, (128,64) needs 128KB -- both over the 99KB
+        # budget. (64,64) needs 96KB and fits.
+        tile_m = min(tile_m, 64)
+        tile_n = min(tile_n, 64)
     if fp8_kv_dequant:
         mma_pv_is_rs = True  # an explicit False was rejected above
     if mma_pv_is_rs is None:
