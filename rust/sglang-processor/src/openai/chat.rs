@@ -25,7 +25,11 @@ use super::wire::{
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
+
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+mod tools;
+
+use tools::RequestTools;
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -445,8 +449,15 @@ pub fn lower_chat(
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
+    let tools = RequestTools::parse(&raw)?;
+    if let Some(tools) = &tools
+        && (tools.choice.forces_call() || tools.strict())
+        && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
+    {
+        return Err(Unsupported("tool_choice"));
+    }
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, request_tools(&raw)?.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -464,7 +475,6 @@ pub fn lower_chat(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tools = request_tools(&raw)?;
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
@@ -565,6 +575,23 @@ pub fn lower_chat(
             sampling.structural_tag = Some(python_json(&tag, true));
         }
     }
+    if let Some(tools) = &tools
+        && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
+    {
+        let constrained = [
+            &sampling.regex,
+            &sampling.ebnf,
+            &sampling.structural_tag,
+            &sampling.json_schema,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
+        // `to_sampling_params` refuses a forced call next to another constraint.
+        if constrained {
+            return Err(Unsupported("invalid_request"));
+        }
+        sampling.json_schema = Some(python_json(&schema, true));
+    }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {
             Some(string_or_list::Value::Many(stops)) => stops.items,
@@ -627,43 +654,6 @@ pub fn lower_chat(
         has_tool_calls: HashSet::new(),
     };
     Ok((lowered, responder))
-}
-
-/// The names of the tools a request lets the model call, or `None` when
-/// `tool_choice` turns them off. Only `auto` without strict tools is served:
-/// it adds no constraint, while the others depend on the engine's xgrammar.
-fn request_tools(raw: &Map<String, Value>) -> Result<Option<Vec<String>>, Unsupported> {
-    let choice = raw.get("tool_choice").filter(|c| !c.is_null());
-    if choice.is_some_and(|c| c != "auto" && c != "none")
-        || raw
-            .get("parallel_tool_calls")
-            .is_some_and(|p| !p.is_boolean())
-    {
-        return Err(Unsupported("tool_choice"));
-    }
-    let tools = match raw.get("tools") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(tools)) => tools,
-        Some(_) => return Err(Unsupported("invalid_request")),
-    };
-    let mut names = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let function = &tool["function"];
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            && tool.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("strict").is_none_or(|s| s == false)
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null())
-            && (function["parameters"].is_null() || schema_is_standard(&function["parameters"]));
-        let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
-            return Err(Unsupported("tool_definition"));
-        };
-        names.push(name.to_owned());
-    }
-    let parse = !tools.is_empty() && choice.is_none_or(|c| c == "auto");
-    Ok(parse.then_some(names))
 }
 
 const SCHEMA_TYPES: &[&str] = &[
