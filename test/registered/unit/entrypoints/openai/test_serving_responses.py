@@ -375,76 +375,11 @@ class InputMessageConstructionTestCase(CustomTestCase):
         self.assertTrue(request._response_parser_answer_excludes_calls)
         self.assertTrue(request._response_parser_json_answer_channel)
 
-    def test_kimi_json_answer_empty_response_before_calls_non_stream(self):
-        """A Kimi text.format answer may close an empty response before the
-        calls; stream=false must return those calls, not their markup, with
-        compact JSON or not."""
-        serving = make_serving()
-        serving.tool_call_parser = "kimi_k3"
-        serving.default_chat_template_kwargs = {}
-        serving.template_manager.chat_template_name = None
-        serving.template_manager.jinja_template_content_format = "string"
-        tokenizer = serving.tokenizer_manager.tokenizer
-        tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        call = (
-            TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
-            '<|open|>argument key="path" type="string"<|sep|>note.txt'
-            "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
-        )
-        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
-        for compact in (False, True):
-            for raw in (opener + closer + call, closer + call):
-                with (
-                    self.subTest(compact=compact, raw=raw),
-                    get_context().override_server_args(
-                        constrained_json_disable_any_whitespace=compact
-                    ),
-                ):
-                    request = ResponsesRequest(
-                        model="x",
-                        input="Read note.txt, report the word.",
-                        store=False,
-                        tools=[
-                            {
-                                "type": "function",
-                                "name": "read_file",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {"path": {"type": "string"}},
-                                },
-                                "strict": True,
-                            }
-                        ],
-                        text={
-                            "format": {
-                                "type": "json_schema",
-                                "name": "answer",
-                                "schema": {
-                                    "type": "object",
-                                    "properties": {"word": {"type": "string"}},
-                                    "required": ["word"],
-                                },
-                            }
-                        },
-                    )
-                    asyncio.run(serving._make_request(request, None, tokenizer))
-                    _, content, calls, _ = serving._parse_text_output(
-                        request,
-                        raw,
-                        serving._response_tools_to_chat_tools(request),
-                        require_reasoning=False,
-                    )
-
-                    self.assertFalse(content)
-                    self.assertEqual(
-                        [(c.name, json.loads(c.parameters)) for c in calls],
-                        [("read_file", {"path": "note.txt"})],
-                    )
-
     def test_kimi_compact_json_answer_keeps_tools_callable(self):
         """With --constrained-json-disable-any-whitespace the Kimi grammar still
         holds both the calls and the text.format answer, so the request is not
-        refused for combining them."""
+        refused for combining them, and an empty response closed before the
+        calls parses as those calls with stream=false."""
         serving = make_serving()
         serving.tool_call_parser = "kimi_k3"
         serving.default_chat_template_kwargs = {}
@@ -457,6 +392,12 @@ class InputMessageConstructionTestCase(CustomTestCase):
             "properties": {"word": {"type": "string"}},
             "required": ["word"],
         }
+        call = (
+            TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
+            '<|open|>argument key="path" type="string"<|sep|>note.txt'
+            "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
+        )
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
         for compact in (False, True):
             with (
                 self.subTest(compact=compact),
@@ -505,12 +446,21 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 grammar = Grammar.from_structural_tag(params["structural_tag"])
                 spaced = '{\n"word": "hi"\n}'
                 self.assertEqual(
-                    _is_grammar_accept_string(
-                        grammar,
-                        "<|open|>response<|sep|>" + spaced + "<|close|>response<|sep|>",
-                    ),
+                    _is_grammar_accept_string(grammar, opener + spaced + closer),
                     not compact,
                 )
+                for raw in (opener + closer + call, closer + call):
+                    _, content, calls, _ = serving._parse_text_output(
+                        request,
+                        raw,
+                        serving._response_tools_to_chat_tools(request),
+                        require_reasoning=False,
+                    )
+                    self.assertFalse(content, raw)
+                    self.assertEqual(
+                        [(c.name, json.loads(c.parameters)) for c in calls],
+                        [("read_file", {"path": "note.txt"})],
+                    )
 
 
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):

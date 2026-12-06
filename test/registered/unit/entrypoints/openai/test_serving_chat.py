@@ -2319,36 +2319,17 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.tool_call_parser = "kimi_k3"
         self.template_manager.chat_template_name = None
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        tool = {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            },
-        }
         named = {"type": "function", "function": {"name": "read_file"}}
+        schema_format = self._json_answer_fields()["response_format"]
         for tool_choice in ("required", named):
-            for response_format in (
-                {"type": "json_object"},
-                {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "answer",
-                        "schema": self._WORD_ANSWER_SCHEMA,
-                    },
-                },
-            ):
+            for response_format in ({"type": "json_object"}, schema_format):
                 with self.subTest(
                     tool_choice=tool_choice, format=response_format["type"]
                 ):
                     request = ChatCompletionRequest(
                         model="x",
                         messages=[{"role": "user", "content": "Read note.txt."}],
-                        tools=[tool],
+                        tools=[self._READ_FILE_TOOL],
                         tool_choice=tool_choice,
                         response_format=response_format,
                     )
@@ -2848,14 +2829,16 @@ class ServingChatTestCase(CustomTestCase):
 
     def test_kimi_k3_framed_json_answer_keeps_quoted_markers_streamed_or_not(self):
         """A framed Kimi-K3 JSON answer that reaches the tool parser loses only
-        its own response markers, streamed or not; markers quoted inside the
-        JSON, including a closer, are answer text."""
+        its own response markers, streamed or not, also when the prompt opened
+        it; markers quoted inside the JSON, including a closer or a tools
+        opener, are answer text."""
         self.chat.tool_call_parser = "kimi_k3"
         opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
         answers = (
             '{"word": "' + opener + 'hi"}',
             '{"word": "a' + closer + 'b"}',
             '{"word": "x' + closer + '<|close|>message<|sep|>"}',
+            '{"word": "' + TOOLS_OPEN + '"}',
         )
         thinking = "Plan.<|close|>think<|sep|>"
         for reasoning_parser, prefix in ((None, ""), ("kimi_k3", thinking)):
@@ -2865,8 +2848,16 @@ class ServingChatTestCase(CustomTestCase):
             self.template_manager.reasoning_config = (
                 ReasoningToggleConfig(special_case="always") if prefix else None
             )
-            for answer in answers:
-                raw = prefix + opener + answer + closer + "<|close|>message<|sep|>"
+            for answer, opened in itertools.product(answers, (True, False)):
+                if not opened and prefix:
+                    continue
+                raw = (
+                    prefix
+                    + (opener if opened else "")
+                    + answer
+                    + closer
+                    + "<|close|>message<|sep|>"
+                )
                 for stream, incremental in (
                     (False, False),
                     (True, False),
@@ -2874,7 +2865,7 @@ class ServingChatTestCase(CustomTestCase):
                 ):
                     with self.subTest(
                         parser=reasoning_parser,
-                        answer=answer,
+                        raw=raw,
                         stream=stream,
                         incremental=incremental,
                     ):
@@ -2886,49 +2877,6 @@ class ServingChatTestCase(CustomTestCase):
                             **self._json_answer_fields(),
                         )
                         self.assertEqual(served, ("", answer, []))
-
-    def test_kimi_k3_json_answer_keeps_quoted_tools_opener_streamed_or_not(self):
-        """Once a Kimi-K3 JSON answer starts, <|open|>tools<|sep|> inside a
-        string is answer text, not a tools section, streamed or not."""
-        self.chat.tool_call_parser = "kimi_k3"
-        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
-        answer = '{"word": "' + TOOLS_OPEN + '"}'
-        cases = (
-            (None, "", answer + closer + "<|close|>message<|sep|>"),
-            (None, "", opener + answer + closer + "<|close|>message<|sep|>"),
-            (
-                "kimi_k3",
-                "Plan.<|close|>think<|sep|>",
-                "Plan.<|close|>think<|sep|>"
-                + opener
-                + answer
-                + closer
-                + "<|close|>message<|sep|>",
-            ),
-        )
-        for reasoning_parser, _, raw in cases:
-            self.chat.reasoning_parser = reasoning_parser
-            self.template_manager.force_reasoning = reasoning_parser is not None
-            self.template_manager.reasoning_config = (
-                ReasoningToggleConfig(special_case="always")
-                if reasoning_parser
-                else None
-            )
-            for stream, incremental in ((False, False), (True, False), (True, True)):
-                with self.subTest(
-                    parser=reasoning_parser,
-                    raw=raw,
-                    stream=stream,
-                    incremental=incremental,
-                ):
-                    served = self._served(
-                        self._stopped_on_token(raw, 1),
-                        stream,
-                        incremental=incremental,
-                        separate_reasoning=False,
-                        **self._json_answer_fields(),
-                    )
-                    self.assertEqual(served, ("", answer, []))
 
     def test_kimi_k3_json_answer_unseparated_keeps_thinking_before_calls(self):
         """With separate_reasoning=false and JSON response_format, Kimi-K3
