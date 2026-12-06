@@ -549,10 +549,20 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    allow_sink_fp8 = "triton_sparse_mla" in (
+        view.dsa_prefill_backend,
+        view.dsa_decode_backend,
+    )
+    valid_sink_dtypes = (
+        ("auto", "bf16", "bfloat16", "fp8_e4m3")
+        if allow_sink_fp8
+        else ("auto", "bf16", "bfloat16")
+    )
+    if has_attention_sinks and kv_cache_dtype not in valid_sink_dtypes:
         raise ValueError(
-            "Learnable DSA attention sinks require a bfloat16 KV cache; "
-            f"got kv_cache_dtype={kv_cache_dtype}."
+            "Learnable DSA attention sinks require a bfloat16 KV cache"
+            + (" (or fp8_e4m3 with triton_sparse_mla)" if allow_sink_fp8 else "")
+            + f"; got kv_cache_dtype={kv_cache_dtype}."
         )
     if kv_cache_dtype == "auto":
         # gfx950 reports capability 9.x, but its triton/tilelang DSA kernels
@@ -683,7 +693,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     import torch
 
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if kimi_k31:
         return _kimi_k31_dsa_backends(view)
 
@@ -701,6 +711,28 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     if getattr(hf_config, "learnable_sink", False):
         backend = "flashmla_sparse"
+        if (
+            model_arch == "HYV4FlashForConditionalGeneration"
+            and get_platform().is_cuda
+            and (major, minor) in ((12, 0), (12, 1))
+            and (
+                view.dsa_prefill_backend == "triton_sparse_mla"
+                or view.dsa_decode_backend == "triton_sparse_mla"
+            )
+        ):
+            if kv_cache_dtype not in ("bf16", "bfloat16", "fp8_e4m3"):
+                raise ValueError("Hy4-Flash SM120 sparse MLA requires BF16 or FP8 KV.")
+            if view.dsa_triton_union:
+                raise ValueError("Hy4-Flash sparse MLA does not support union.")
+            if view.speculative_algorithm is not None:
+                raise ValueError(
+                    "Hy4-Flash triton_sparse_mla does not support speculative decoding."
+                )
+            backend = "triton_sparse_mla"
+        if backend == "triton_sparse_mla" and view.dsa_triton_union:
+            raise ValueError(
+                "triton_sparse_mla does not support --dsa-triton-union with learnable attention sinks."
+            )
         declared = _pin_dsa_backends(
             view,
             backend,
