@@ -32,7 +32,7 @@ def supports_kv_only_prefill(model_runner: ModelRunner) -> bool:
         and args.dllm_algorithm == "LowConfidence"
         and args.dllm_fdfo
         and args.tp_size == args.pp_size == args.dp_size == args.attn_cp_size == 1
-        and args.attention_backend == "flashinfer"
+        and getattr(model_runner, "prefill_attention_backend_str", None) == "flashinfer"
         and args.moe_runner_backend == "triton"
         and not args.enable_lora
         and not args.enable_torch_compile
