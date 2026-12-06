@@ -25,6 +25,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_disagg,
     get_exec,
     get_parallel,
     get_platform,
@@ -1193,7 +1194,14 @@ class DeepseekSparseAttnBackend(
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
 
-        if "triton_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl):
+        disagg_mode = get_disagg().disaggregation_mode
+        triton_prefill_active = (
+            disagg_mode != "decode" and self.dsa_prefill_impl == "triton_sparse_mla"
+        )
+        triton_decode_active = (
+            disagg_mode != "prefill" and self.dsa_decode_impl == "triton_sparse_mla"
+        )
+        if triton_prefill_active or triton_decode_active:
             num_q_heads = self.num_q_heads
             if self._is_hy4_flash_sm120:
                 swa_heads = (
@@ -1203,11 +1211,7 @@ class DeepseekSparseAttnBackend(
             _validate_triton_sparse_mla_backend(
                 device_sm_major=self.device_sm_major,
                 num_q_heads=num_q_heads,
-                union=(
-                    self.dsa_triton_union
-                    if self.dsa_prefill_impl == "triton_sparse_mla"
-                    else 0
-                ),
+                union=self.dsa_triton_union if triton_prefill_active else 0,
                 index_kpool=self.dsa_index_kpool,
                 has_attention_sinks=bool(
                     getattr(
@@ -1221,7 +1225,7 @@ class DeepseekSparseAttnBackend(
                     and not self.dsa_kv_cache_store_fp8
                 ),
             )
-            if self.dsa_decode_impl == "triton_sparse_mla":
+            if triton_decode_active:
                 if (
                     uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                     and self.kv_cache_dtype == torch.float8_e4m3fn
