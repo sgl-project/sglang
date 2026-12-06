@@ -1124,6 +1124,48 @@ class TestReasoningParserAdvanced(CustomTestCase):
         parser = ReasoningParser("qwen3", request=request)
         self.assertTrue(parser.detector.continue_final_message)
 
+    def test_continue_final_message_with_none_and_list_content(self):
+        """Test continue_final_message handles None, text-only, and multimodal lists."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        img = {"type": "image_url", "image_url": {"url": "http://example.com/a.png"}}
+        cases = [
+            ("none", None, "", False),
+            (
+                "text_list",
+                [
+                    {"type": "text", "text": "<think>step 1"},
+                    {"type": "text", "text": "step 2"},
+                ],
+                "<think>step 1 step 2",
+                True,
+            ),
+            ("multimodal", [{"type": "text", "text": "<think>step 1"}, img], "", False),
+        ]
+        for label, content, exp_prev, exp_in_reasoning in cases:
+            with self.subTest(case=label):
+                req = ChatCompletionRequest(
+                    model="qwen3",
+                    messages=[
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": content},
+                    ],
+                    continue_final_message=True,
+                )
+                parser = ReasoningParser("qwen3", request=req)
+                self.assertEqual(parser.detector.previous_content, exp_prev)
+                self.assertEqual(parser.detector.in_reasoning, exp_in_reasoning)
+                if exp_in_reasoning:
+                    self.assertEqual(
+                        parser.parse_stream_chunk(" more</think>done"),
+                        (" more", "done"),
+                    )
+                elif content is None:
+                    self.assertEqual(
+                        parser.parse_non_stream("<think>plan</think>ok"),
+                        ("plan", "ok"),
+                    )
+
     def test_force_nonempty_content_via_chat_template_kwargs(self):
         """Test that force_nonempty_content is passed via chat_template_kwargs."""
         from sglang.srt.entrypoints.openai.protocol import (

@@ -64,6 +64,26 @@ class StreamingParseResult:
         self.reasoning_text = reasoning_text or ""
 
 
+def extract_text_content_parts(content: str | list | None) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, ChatCompletionMessageContentTextPart):
+                parts.append(part.text)
+            elif (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                parts.append(part["text"])
+            else:
+                return None
+        return " ".join(parts)
+    return None
+
+
 class BaseReasoningFormatDetector:
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
@@ -105,8 +125,8 @@ class BaseReasoningFormatDetector:
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
-            self.previous_content = previous_content
-            self.previous_count = len(previous_content)
+            self.previous_content = extract_text_content_parts(previous_content) or ""
+            self.previous_count = len(self.previous_content)
         else:
             self.previous_content = ""
             self.previous_count = 0
@@ -553,7 +573,7 @@ class Step5Detector(BaseReasoningFormatDetector):
             stream_reasoning=stream_reasoning,
             tool_start_token="<tool_call>",
             continue_final_message=continue_final_message,
-            previous_content=previous_content or "",
+            previous_content=previous_content,
             force_nonempty_content=force_nonempty_content,
         )
         if self._find_tool_start(self.previous_content) != -1:
@@ -2580,10 +2600,14 @@ class ReasoningParser:
             request is not None
             and isinstance(request, ChatCompletionRequest)
             and request.continue_final_message
+            and request.messages
             and request.messages[-1].role == "assistant"
         ):
             kwargs["continue_final_message"] = True
-            kwargs["previous_content"] = request.messages[-1].content
+            if request._continue_final_message_prefix is not None:
+                kwargs["previous_content"] = request._continue_final_message_prefix
+            else:
+                kwargs["previous_content"] = request.messages[-1].content
 
         if chat_template_kwargs.get("force_nonempty_content") is True:
             kwargs["force_nonempty_content"] = True
