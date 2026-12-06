@@ -218,6 +218,7 @@ def cutlass_fused_experts_fp8(
             rep_a_q,
             rep_a1_scales,
         )
+        del rep_a
     else:
         a_q, a1_scale = sglang_per_token_group_quant_fp8(a, 128)
         # One gather for both: the scale rows are 1/32 of the value rows, so
@@ -225,9 +226,9 @@ def cutlass_fused_experts_fp8(
         rep_a_q, rep_a1_scales = shuffle_rows_with_scales(
             a_q, a1_scale, a_map, m * topk
         )
+        del a_q, a1_scale
 
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=out_dtype)
-    c2 = torch.empty((m * topk, k), device=device, dtype=out_dtype)
 
     a_sf_layout = torch.empty((num_experts, 5), device=device, dtype=torch.int)
     w_sf_layout = torch.empty((num_experts, 5), device=device, dtype=torch.int)
@@ -279,6 +280,8 @@ def cutlass_fused_experts_fp8(
             workspace,
         )
 
+    del rep_a_q, rep_a1_scales
+
     intermediate = torch.empty((m * topk, n), device=device, dtype=out_dtype)
     if swiglu_limit is None:
         silu_and_mul(c1, intermediate)
@@ -286,6 +289,8 @@ def cutlass_fused_experts_fp8(
         from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 
         silu_and_mul_clamp(c1, intermediate, swiglu_limit)
+
+    del c1
 
     if use_mxfp8 and es_down:
         intemediate_q = torch.empty_like(intermediate, dtype=torch.float8_e4m3fn)
@@ -302,6 +307,9 @@ def cutlass_fused_experts_fp8(
         )
     else:
         intemediate_q, a2_scale = sglang_per_token_group_quant_fp8(intermediate, 128)
+
+    del intermediate
+    c2 = torch.empty((m * topk, k), device=device, dtype=out_dtype)
 
     if get_platform().is_sm90 and es_down:
         es_fp8_blockwise_scaled_grouped_mm(
@@ -349,6 +357,8 @@ def cutlass_fused_experts_fp8(
             expert_offsets[:-1],
             workspace,
         )
+
+    del intemediate_q, a2_scale
 
     if output is None:
         output = torch.empty((m, k), device=device, dtype=out_dtype)

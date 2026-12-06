@@ -199,7 +199,6 @@ def cutlass_w4a8_moe(
         )
 
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=torch.bfloat16)
-    c2 = torch.empty((m * topk, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c1,
@@ -216,6 +215,7 @@ def cutlass_w4a8_moe(
         128,
         topk,
     )
+    del gateup_input
 
     intermediate_q = torch.empty(
         (m * topk, n), dtype=torch.float8_e4m3fn, device=device
@@ -230,6 +230,9 @@ def cutlass_w4a8_moe(
         silu_mul_static_tensorwise_quant_for_cutlass_moe(
             c1, intermediate_q, a2_scale.float(), expert_offsets[-1:], m * topk, n
         )
+
+    del c1
+    c2 = torch.empty((m * topk, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c2,
@@ -246,6 +249,8 @@ def cutlass_w4a8_moe(
         128,
         topk,
     )
+
+    del intermediate_q
 
     output = torch.empty_like(a)
 
@@ -386,7 +391,6 @@ def cutlass_w4a8_moe_deepep_normal(
         k,
     )
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=torch.bfloat16)
-    c2 = torch.zeros((m * topk, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c1,
@@ -403,13 +407,17 @@ def cutlass_w4a8_moe_deepep_normal(
         128,
         topk,
     )
+    del gateup_input
     intermediate = torch.empty((m * topk, n), device=device, dtype=torch.bfloat16)
     silu_and_mul(c1, intermediate)
+    del c1
 
     intermediate_q = torch.empty(
         intermediate.shape, dtype=torch.float8_e4m3fn, device=device
     )
     per_tensor_quant_fp8(intermediate, intermediate_q, a2_scale.float(), True)
+    del intermediate
+    c2 = torch.zeros((m * topk, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c2,
@@ -426,6 +434,7 @@ def cutlass_w4a8_moe_deepep_normal(
         128,
         topk,
     )
+    del intermediate_q
     num_tokens = src2dst.shape[0] // topk
     output = torch.empty(
         (num_tokens, c2.shape[1]),
@@ -550,7 +559,6 @@ def cutlass_w4a8_moe_deepep_ll(
         expected_rows=expected_m,
     )
     c1 = torch.empty((num_experts, m, n * 2), device=device, dtype=torch.bfloat16)
-    c2 = torch.empty((num_experts, m, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c1,
@@ -567,6 +575,7 @@ def cutlass_w4a8_moe_deepep_ll(
         128,
         topk,
     )
+    del gateup_input
 
     intermediate_q = torch.empty(
         (num_experts, m, n), device=a_states.device, dtype=torch.float8_e4m3fn
@@ -574,6 +583,8 @@ def cutlass_w4a8_moe_deepep_ll(
     silu_and_mul_masked_post_per_tensor_quant_fwd(
         c1, intermediate_q, masked_m, a2_scale
     )
+    del c1
+    c2 = torch.empty((num_experts, m, k), device=device, dtype=torch.bfloat16)
     cutlass_w4a8_moe_mm(
         c2,
         intermediate_q,
@@ -590,4 +601,5 @@ def cutlass_w4a8_moe_deepep_ll(
         topk,
     )
 
+    del intermediate_q
     return c2
