@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device_memory_capacity
 
 logger = logging.getLogger(__name__)
@@ -208,9 +209,15 @@ def handle_gpu_memory_settings(server_args: Any):
 
     # Cover every batch one DP rank can run, so the default never runs eager.
     if decode_max_bs_is_default and cfg.max_running_requests is not None:
-        decode_cuda_graph_config.max_bs = max(
-            1, cfg.max_running_requests // cfg.attn_dp_size
-        )
+        per_rank_max_bs = max(1, cfg.max_running_requests // cfg.attn_dp_size)
+        if attn_dp_enabled_of(cfg):
+            # Width-1 decode graphs need a bucket aligned to attention TP (x2 with TBO),
+            # and the DP group width is always such a multiple.
+            alignment = cfg.tp_size // cfg.attn_dp_size
+            if cfg.enable_two_batch_overlap:
+                alignment *= 2
+            per_rank_max_bs = ceil_align(per_rank_max_bs, alignment)
+        decode_cuda_graph_config.max_bs = per_rank_max_bs
 
     from sglang.srt.arg_groups.model_overrides.qwen3_vl import (
         expand_multimodal_decode_graph_to_running_limit,
