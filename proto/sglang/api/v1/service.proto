@@ -13,6 +13,7 @@ import "sglang/api/v1/control.proto";
 import "sglang/api/v1/corpus.proto";
 import "sglang/api/v1/generate.proto";
 import "sglang/api/v1/hicache.proto";
+import "sglang/api/v1/kv_events.proto";
 import "sglang/api/v1/ollama.proto";
 import "sglang/api/v1/openai.proto";
 import "sglang/api/v1/parsers.proto";
@@ -174,6 +175,24 @@ service SglangService {
   rpc OpenAiRetrieveModel(OpenAiRetrieveModelRequest) returns (OpenAiModelCard);
 }
 
+// The scheduler's KV cache events (kv_events.proto), with the sequence
+// numbers of its ZMQ publisher.
+service KvEvents {
+  // Each Rust listener serves its own data-parallel rank's events.
+  //
+  // Batches arrive in increasing sequence-number order, each number at most
+  // once; a missed batch leaves a gap in the numbers, which the stream does
+  // not report. The stream is live only: it starts with the next batch the
+  // server forwards.
+  //
+  // Each batch is one message, however large; raise the client's receive
+  // limit above gRPC's default 4 MiB for long prompts.
+  //
+  // FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ.
+  // UNAVAILABLE: the relay stopped, or the server is shutting down.
+  rpc SubscribeKvEvents(SubscribeKvEventsRequest) returns (stream KvEventBatch);
+}
+
 message ListModelsRequest {}
 
 message ListModelsResponse {
@@ -311,6 +330,11 @@ message DeploymentInfo {
   // Every Rust listener this launch runs on this node, in port-offset order.
   // Each of them reports the same list, so one connection finds the rest.
   repeated NodeRustListener node_listeners = 20;
+
+  // The ranks this listener streams over `KvEvents`; endpoint and
+  // topic are empty. Kept apart from kv_event_sources, where clients reject a
+  // second source for one rank.
+  repeated KvEventSource grpc_kv_event_sources = 21;
 }
 
 // One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group

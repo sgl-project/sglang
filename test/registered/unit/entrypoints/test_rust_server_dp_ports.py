@@ -40,7 +40,8 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
         kv_events_publisher=SimpleNamespace(
             local_kv_event_sources=MagicMock(
                 return_value=[{"endpoint": "tcp://127.0.0.1:5557"}]
-            )
+            ),
+            local_kv_event_relay_endpoint=MagicMock(return_value=None),
         ),
         page_size=16,
         tree_cache=None,
