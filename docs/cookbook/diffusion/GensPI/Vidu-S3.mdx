@@ -317,7 +317,7 @@ async def stream(portrait: bytes, caption: str, pcm: bytes):
             ...  # frame_batch headers and RGB payloads, one chunk at a time
 ```
 
-On four H200s with FlashAttention 3, Avatar Mini at 768×1376 produced 2.19–2.32 chunks per second, above the 2.0 that real time needs. With speech sent at its own pace, each chunk arrived 0.6–0.7 s after its audio and the delay did not grow. The server keeps two chunks queued so frame transport overlaps the next chunk on the GPU. Streaming follows the reference live engine, which sees only the previous 0.5 s of speech per chunk, so its frames differ from an offline request on the same inputs.
+Add `--async-output-save` to the serve command for streaming. The server keeps two chunks queued, and with this flag the output GPU converts each chunk to RGB24 bytes and sends it on a background thread while the next chunk runs. Without the flag, the GPUs wait about 40 ms per chunk for that transfer. On four H200s with FlashAttention 3, Avatar Mini at 768×1376 produced 2.60 chunks per second with the flag and 2.44 without it; real time needs 2.0. The frames were identical in both cases. With speech sent at its own pace, each chunk arrived 0.5–0.7 s after its audio and the delay did not grow. Streaming follows the reference live engine, which sees only the previous 0.5 s of speech per chunk, so its frames differ from an offline request on the same inputs.
 
 ## 4. Run in ComfyUI
 
