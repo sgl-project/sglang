@@ -117,6 +117,7 @@ class TokenSpaceSGLangProcessor:
             allow_private_media_hosts=mm.allow_private_media_hosts,
             allowed_local_media_paths=mm.allowed_local_media_paths,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
+            run_mm_processor_inline=skip_mm_pool,
         )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,

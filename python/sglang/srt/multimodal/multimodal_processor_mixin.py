@@ -118,7 +118,11 @@ class MultimodalProcessorMixin:
             )
             self.mm_processor_worker_num = 1
         self.mm_processor_executor = None
-        if self.mm_processor_worker_num > 1:
+        if (
+            not processor_config.run_mm_processor_inline
+            and self.supports_mm_processor_concurrency
+            and self.mm_processor_worker_num >= 1
+        ):
             try:
                 # A callable, not the object: subclasses finish customizing
                 # `_processor` after this returns, and the workers must clone it
