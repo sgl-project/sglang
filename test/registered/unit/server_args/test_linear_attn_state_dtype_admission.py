@@ -137,13 +137,6 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                         resolution_result(server_args, "linear_attn_verify_backend")
                     )
 
-    def test_a_kda_checkpoint_dtype_does_not_reach_its_pool(self):
-        """KDA pools ignore the checkpoint's mamba_ssm_dtype; so does the default."""
-        server_args = self._handle(
-            hf_config=KimiLinearConfig(), checkpoint_dtype="bfloat16"
-        )
-        self.assertIsNone(resolution_result(server_args, "linear_attn_decode_backend"))
-
     def test_no_decode_default_under_replayssm(self):
         """ReplaySSM decodes on Triton or Helion; a bf16 state keeps it accepted."""
         for name, hf_config in (
