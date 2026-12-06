@@ -74,19 +74,13 @@ class OpenAIServingCompletion(OpenAIServingBase):
         raw_request: Request = None,
     ) -> tuple[GenerateReqInput, CompletionRequest]:
         """Convert OpenAI completion request to internal format"""
-        # NOTE: with openai API, the prompt's logprobs are always not computed
-        if request.echo and request.logprobs is not None:
-            logger.warning(
-                "Echo is not compatible with logprobs. "
-                "To compute logprobs of input prompt, please use the native /generate API."
-            )
         # Process prompt
         prompt = request.prompt
         if self.template_manager.completion_template_name is not None:
             prompt = generate_completion_prompt_from_request(request)
 
         # Set logprob start length based on echo and logprobs
-        if request.echo and request.logprobs:
+        if request.echo and request.logprobs is not None:
             logprob_start_len = 0
         else:
             logprob_start_len = -1
@@ -292,7 +286,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 logprobs = None
                 if request.logprobs is not None:
                     # The first chunk and echo is enabled.
-                    if is_first_chunk and request.echo and request.logprobs:
+                    if is_first_chunk and request.echo:
                         input_token_logprobs = content["meta_info"][
                             "input_token_logprobs"
                         ]
@@ -582,7 +576,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
             # Handle logprobs
             logprobs = None
             if request.logprobs is not None:
-                if echo and request.logprobs:
+                if echo:
                     input_token_logprobs = ret_item["meta_info"]["input_token_logprobs"]
                     input_top_logprobs = ret_item["meta_info"].get(
                         "input_top_logprobs", None

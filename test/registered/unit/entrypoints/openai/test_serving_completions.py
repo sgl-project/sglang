@@ -213,20 +213,21 @@ class ServingCompletionTestCase(unittest.TestCase):
 
     def test_echo_with_zero_logprobs_streaming(self):
         """logprobs=0 requests token logprobs without top-logprobs, so the
-        scheduler never fills the top-logprob keys. The echo branch must not
-        assume they are present."""
+        scheduler never fills the top-logprob keys. The echo branch must still
+        request and include input token logprobs without assuming top-logprob
+        keys are present."""
 
         async def _mock_generate(*args, **kwargs):
             yield {
                 "text": "Hello world",
                 "meta_info": {
                     "id": "cmpl-test",
-                    "prompt_tokens": 2,
+                    "prompt_tokens": 1,
                     "completion_tokens": 2,
                     "cached_tokens": 0,
                     "finish_reason": {"type": "stop"},
                     # top_logprobs_num == 0, so no input/output top-logprob keys.
-                    "input_token_logprobs": [],
+                    "input_token_logprobs": [(None, 1, "Hi")],
                     "output_token_logprobs": [
                         (-0.1, 3, "Hello"),
                         (-0.2, 4, " world"),
@@ -247,6 +248,9 @@ class ServingCompletionTestCase(unittest.TestCase):
             logprobs=0,
         )
         adapted_request, _ = self.sc._convert_to_internal_request(req)
+        self.assertTrue(adapted_request.return_logprob)
+        self.assertEqual(adapted_request.logprob_start_len, 0)
+        self.assertEqual(adapted_request.top_logprobs_num, 0)
 
         async def run_stream():
             return [
@@ -267,10 +271,10 @@ class ServingCompletionTestCase(unittest.TestCase):
         choice = json.loads(chunks[0][len("data: ") :])["choices"][0]
         self.assertTrue(choice["text"].startswith("Hi"))
         logprobs = choice["logprobs"]
-        # logprobs=0 asks for token logprobs but no top-logprobs, and the echoed
-        # prompt contributes none because input logprobs were never requested.
-        self.assertEqual(logprobs["tokens"], ["Hello", " world"])
-        self.assertEqual(logprobs["token_logprobs"], [-0.1, -0.2])
+        # logprobs=0 asks for chosen-token logprobs (including echoed prompt
+        # tokens) with no top-k alternatives.
+        self.assertEqual(logprobs["tokens"], ["Hi", "Hello", " world"])
+        self.assertEqual(logprobs["token_logprobs"], [None, -0.1, -0.2])
         self.assertEqual(logprobs["top_logprobs"], [])
 
     def test_echo_with_zero_logprobs_non_streaming(self):
@@ -287,12 +291,12 @@ class ServingCompletionTestCase(unittest.TestCase):
                 "text": " world",
                 "meta_info": {
                     "id": "cmpl-test",
-                    "prompt_tokens": 2,
+                    "prompt_tokens": 1,
                     "completion_tokens": 1,
                     "cached_tokens": 0,
                     "finish_reason": {"type": "stop"},
                     "weight_version": "v1",
-                    "input_token_logprobs": [],
+                    "input_token_logprobs": [(None, 1, "Hi")],
                     "output_token_logprobs": [(-0.1, 3, " world")],
                     "output_token_logprobs_length": 1,
                 },
@@ -302,7 +306,8 @@ class ServingCompletionTestCase(unittest.TestCase):
         response = self.sc._build_completion_response(req, ret, 1234567890)
 
         self.assertEqual(len(response.choices), 1)
-        self.assertEqual(response.choices[0].logprobs.token_logprobs, [-0.1])
+        self.assertEqual(response.choices[0].logprobs.tokens, ["Hi", " world"])
+        self.assertEqual(response.choices[0].logprobs.token_logprobs, [None, -0.1])
         self.assertEqual(response.choices[0].logprobs.top_logprobs, [])
 
     def test_streaming_token_ids_deltas_cover_output_exactly(self):
