@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import soundfile as sf
@@ -102,8 +103,14 @@ def _build_avatar_audio(
     audio_vae,
     wav2vec,
     device: torch.device,
+    max_workers: int = 1,
 ) -> torch.Tensor:
-    """Build ``[1, 832, 8 + 50 * duration]`` avatar audio conditioning (fp32)."""
+    """Build ``[1, 832, 8 + 50 * duration]`` avatar audio conditioning (fp32).
+
+    The head, each audio chunk and wav2vec are independent encoders. Up to
+    ``max_workers`` of them run at once. Each keeps its op shapes and the
+    intra-op thread count, so the result has the same bits as a serial run.
+    """
     if abs(duration * 2 - round(duration * 2)) > 1e-6:
         raise ValueError("avatar audio requires duration in 0.5 s steps")
     if (audio_vae.sample_rate, audio_vae.downsampling_ratio) != (48000, 960):
@@ -113,14 +120,19 @@ def _build_avatar_audio(
     boundaries = range(
         0, body.shape[-1] // audio_vae.downsampling_ratio + 1, _CHUNK_TOKENS
     )
-    latents = torch.cat(
-        [
-            audio_vae.encode(head),
-            _encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5),
-        ],
-        dim=2,
-    )
-    speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
+    chunks = list(itertools.pairwise(boundaries))
+    with ThreadPoolExecutor(max(1, min(max_workers, len(chunks) + 2))) as pool:
+        # Longest first: wav2vec, then the chunks, then the short head.
+        speech = pool.submit(wav2vec, torch.cat([head, body], dim=-1))
+        pieces = [
+            pool.submit(
+                _encode_audio_chunks, audio_vae, body, interval, overlap_tokens=5
+            )
+            for interval in chunks
+        ]
+        pieces.insert(0, pool.submit(audio_vae.encode, head))
+        latents = torch.cat([piece.result() for piece in pieces], dim=2)
+        speech = speech.result().transpose(1, 2)
     if latents.shape[-1] != speech.shape[-1]:
         raise ValueError(
             f"audio condition length mismatch: {latents.shape[-1]} != {speech.shape[-1]}"
