@@ -23,6 +23,7 @@ use sgl_router::{
             spawn_janitor, JanitorHandle, RouterInflightLoadRegistry, SystemTimeClock,
         },
     },
+    tls::TlsListener,
     tokenizer::TokenizerRegistry,
     workers::{
         control::{ExternalWorkerSource, WorkerControlService},
@@ -170,7 +171,11 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&listen_addr)
         .await
         .with_context(|| format!("bind {listen_addr}"))?;
-    tracing::info!("listening on {listen_addr}");
+    let scheme = match config.server.listener_tls {
+        Some(_) => "https",
+        None => "http",
+    };
+    tracing::info!("listening on {scheme}://{listen_addr}");
     let grpc_listener = match config.server.grpc_port {
         Some(port) => {
             let grpc_addr = format!("{}:{port}", config.server.host);
@@ -222,8 +227,9 @@ fn init_tracing(default_level: &str, format: LogFormat) -> Result<()> {
 }
 
 /// Make aws-lc-rs's FIPS module the process-wide rustls provider before any TLS
-/// client is built (reqwest and kube take the installed default), and refuse to
-/// start unless the module runs in FIPS mode.
+/// configuration is built (reqwest, kube and the HTTPS listener loaded by
+/// `into_config` take the installed default), and refuse to start unless the
+/// module runs in FIPS mode.
 #[cfg(feature = "fips")]
 fn install_fips_crypto_provider() -> Result<()> {
     rustls::crypto::default_fips_provider()
@@ -303,7 +309,11 @@ fn prefix_index_config(indexer: &KvIndexerEndpointConfig) -> PrefixIndexConfig {
 }
 
 fn start_engine_state_monitor(config: &Config, use_external_indexer: bool) -> Arc<KvEventIndex> {
-    let http = worker_client(Duration::from_secs(2), config.server.worker_auth.clone());
+    let http = worker_client(
+        Duration::from_secs(2),
+        config.server.worker_auth.clone(),
+        &config.server.worker_tls,
+    );
     if use_external_indexer {
         // External indexing still needs worker hash metadata and engine load, but no local KV tree.
         return KvEventIndex::new_metadata_only_with_http_and_oracle(http, BlockSizeOracle::new());
@@ -385,9 +395,12 @@ fn build_app_context(
 ) -> Result<AppContext> {
     let block_size_oracle = engine_state.block_size_oracle();
     let proxy = Arc::new(
-        Proxy::new(Duration::from_secs(config.proxy.request_timeout_secs))
-            .context("build proxy client")?
-            .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs)),
+        Proxy::new_with_worker_tls(
+            Duration::from_secs(config.proxy.request_timeout_secs),
+            &config.server.worker_tls,
+        )
+        .context("build proxy client")?
+        .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs)),
     );
 
     let mut app_context = AppContext::with_router_inflight_load(
@@ -491,14 +504,27 @@ async fn serve(
         })
     });
     let stop = grpc_stop.clone();
-    let mut result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal(sigterm, sigint, app_context, drain).await;
-            let _ = drain_tx.send(Some(Instant::now()));
-            stop.cancel();
-        })
-        .await
-        .context("axum serve");
+    let tls = app_context.config.server.listener_tls.clone();
+    let shutdown = async move {
+        shutdown_signal(sigterm, sigint, app_context, drain).await;
+        let _ = drain_tx.send(Some(Instant::now()));
+        stop.cancel();
+    };
+    // One serve path for both: HTTPS differs only in the listener, which hands
+    // over connections that have already completed the TLS handshake.
+    let served = match tls {
+        Some(tls) => {
+            axum::serve(TlsListener::new(listener, tls), app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+        None => {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+    };
+    let mut result = served.context("axum serve");
     grpc_stop.cancel();
     if let Some(grpc) = grpc {
         let grpc_result = grpc

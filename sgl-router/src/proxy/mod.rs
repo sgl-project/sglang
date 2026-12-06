@@ -12,6 +12,7 @@ pub use abort::AbortOnDrop;
 use crate::health::circuit_breaker::CircuitBreaker;
 use crate::server::error::ApiError;
 use crate::server::header_utils::should_forward_request_header;
+use crate::tls::WorkerTls;
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
@@ -143,8 +144,9 @@ pub struct Proxy {
 /// across protocols. The h2c variant pins HTTP/2 prior knowledge, which is
 /// what Granian's `HTTPModes.auto` serves on a plaintext port; plaintext has
 /// no ALPN, so prior knowledge is the only way to reach it.
-fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
-    let builder = Client::builder()
+fn build_client(protocol: WireProtocol, tls: &WorkerTls) -> Result<Client, anyhow::Error> {
+    let builder = tls
+        .apply(Client::builder())
         .pool_max_idle_per_host(64)
         // Under SGLang's default 5 s keep-alive, so idle connections close here first.
         .pool_idle_timeout(Duration::from_secs(3))
@@ -206,9 +208,18 @@ impl Proxy {
     /// selection — no per-request client construction, and no single shared
     /// client whose first writer decides the protocol for the whole fleet.
     pub fn new(request_timeout: Duration) -> Result<Self, anyhow::Error> {
+        Self::new_with_worker_tls(request_timeout, &WorkerTls::default())
+    }
+
+    /// As [`Proxy::new`], verifying `https://` workers with `tls` and presenting
+    /// its client certificate to those that ask for one.
+    pub fn new_with_worker_tls(
+        request_timeout: Duration,
+        tls: &WorkerTls,
+    ) -> Result<Self, anyhow::Error> {
         Ok(Self {
-            default_client: build_client(WireProtocol::Http1)?,
-            h2c_client: build_client(WireProtocol::H2c)?,
+            default_client: build_client(WireProtocol::Http1, tls)?,
+            h2c_client: build_client(WireProtocol::H2c, tls)?,
             request_timeout,
             stream_idle_timeout: None,
         })

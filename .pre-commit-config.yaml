@@ -18,6 +18,8 @@ repos:
       - id: check-merge-conflict
       - id: check-shebang-scripts-are-executable
       - id: detect-private-key
+        # Test-only keys for the sgl-router TLS tests; generate.sh there recreates them.
+        exclude: ^sgl-router/tests/fixtures/tls/
       - id: debug-statements
       - id: no-commit-to-branch
   - repo: https://github.com/PyCQA/isort

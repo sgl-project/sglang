@@ -414,6 +414,10 @@ unset fields inherit the CLI flags. See
 - **Worker management API key**: `--worker-management-api-key` enables and
   authenticates `POST`, `PUT`, and `DELETE` under `/workers`; it is independent
   from the engine API key.
+- **TLS**: `--tls-cert-path` / `--tls-key-path` serve HTTPS on `--port`;
+  `--ca-cert-paths` and `--client-cert-path` / `--client-key-path` trust a
+  private CA and present a client certificate to `https://` workers. See
+  [TLS](REFERENCE.md#tls).
 - **Sampling contract**: `--override-sampling-params '<json>'` pins sampling
   parameters fleet-wide; `--sampling-param-conflict reject|allow` decides what
   happens to requests that differ. See
@@ -434,8 +438,9 @@ unset fields inherit the CLI flags. See
 
 For deployments that require FIPS 140-validated cryptography, build with the
 opt-in `fips` cargo feature. The router then uses the aws-lc-rs FIPS module as
-its TLS provider (outbound connections to workers and the Kubernetes API) and
-exits at startup unless FIPS mode is active. Default builds are unchanged.
+its TLS provider (the HTTPS listener, and outbound connections to workers and
+the Kubernetes API) and exits at startup unless FIPS mode is active. Default
+builds are unchanged.
 
 ```bash
 cargo build --release --features fips

@@ -34,6 +34,7 @@ use tracing::warn;
 use url::Url;
 
 use crate::state::kv_events::EventConfig;
+use crate::tls::WorkerTls;
 
 /// Default timeout for `/server_info`. Conservative for a small JSON
 /// payload served by SGLang's HTTP server.
@@ -105,9 +106,14 @@ pub enum DisaggregationRole {
 }
 
 /// Client for the router's own requests to workers, sending `auth` (from
-/// `--worker-api-key`) as the `Authorization` header when set.
-pub fn worker_client(timeout: Duration, auth: Option<HeaderValue>) -> reqwest::Client {
-    reqwest::Client::builder()
+/// `--worker-api-key`) as the `Authorization` header when set and verifying
+/// `https://` workers with `tls`.
+pub fn worker_client(
+    timeout: Duration,
+    auth: Option<HeaderValue>,
+    tls: &WorkerTls,
+) -> reqwest::Client {
+    tls.apply(reqwest::Client::builder())
         .timeout(timeout)
         .default_headers(auth.map(|v| (AUTHORIZATION, v)).into_iter().collect())
         .build()
@@ -125,7 +131,7 @@ pub struct WorkerIntrospector {
 impl WorkerIntrospector {
     /// Build with an unauthenticated client and the given request timeout.
     pub fn new(timeout: Duration) -> Self {
-        Self::with_client(worker_client(timeout, None))
+        Self::with_client(worker_client(timeout, None, &WorkerTls::default()))
     }
 
     /// Reuse a caller-owned `reqwest::Client`. Useful in tests that want
@@ -236,11 +242,15 @@ impl WorkerIntrospector {
         for attempt in 1..=FETCH_MAX_ATTEMPTS {
             match client.get(url).send().await {
                 Err(e) => {
+                    // `{:#}` walks the source chain: the outer reqwest error reads
+                    // the same for a refused connection and for a TLS failure (an
+                    // untrusted issuer, a missing client certificate).
+                    let cause = anyhow::Error::new(e);
                     warn!(
                         worker_url = %worker_url,
                         url = %url,
                         attempt,
-                        error = %e,
+                        error = %format_args!("{cause:#}"),
                         "introspect: request failed; will retry"
                     );
                 }
@@ -550,7 +560,11 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let auth = Some(HeaderValue::from_static("Bearer k"));
-        let keyed = WorkerIntrospector::with_client(worker_client(Duration::from_secs(1), auth));
+        let keyed = WorkerIntrospector::with_client(worker_client(
+            Duration::from_secs(1),
+            auth,
+            &WorkerTls::default(),
+        ));
         assert_eq!(
             keyed.fetch(&url).await.served_model_name.as_deref(),
             Some("m")
