@@ -469,7 +469,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             self.assertFalse(tiny_gemm_mod._use_pdl(True))
             self.assertFalse(tiny_gemm_mod._use_pdl(False))
 
-    def test_get_pre_quant_handles_non_standard_dispatch_output(self):
+    def test_dispatch_output_pre_quant_getattr_handles_non_standard(self):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             StandardDispatchOutput,
         )
@@ -481,8 +481,10 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             topk_output=None,
             hidden_states_pre_quant=sentinel,
         )
-        self.assertIs(flashinfer_trtllm._get_pre_quant(std_out), sentinel)
-        self.assertIsNone(flashinfer_trtllm._get_pre_quant(SimpleNamespace()))
+        self.assertIs(getattr(std_out, "hidden_states_pre_quant", None), sentinel)
+        self.assertIsNone(
+            getattr(SimpleNamespace(), "hidden_states_pre_quant", None)
+        )
 
     def test_forward_router_experts_omits_pre_quant_kwarg_when_none(self):
         calls = []

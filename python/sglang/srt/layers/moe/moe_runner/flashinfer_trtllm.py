@@ -1233,7 +1233,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
             assert a_sf_t.dtype == torch.uint8
             assert a_sf_t.shape[1] == hidden_states.shape[1] // 32
         else:
-            pre_quant = _get_pre_quant(dispatch_output)
+            pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
             if isinstance(pre_quant, Fp8GroupQuantInputPreQuant):
                 assert pre_quant.x_q.shape[0] == hidden_states.shape[0]
                 _consume_pre_quant_ready(pre_quant, pre_quant.x_q, pre_quant.x_sf_t)
@@ -1965,14 +1965,6 @@ class Nvfp4PerTokenInputPreQuant(NamedTuple):
     ready: Optional[torch.cuda.Event] = None
 
 
-def _get_pre_quant(dispatch_output: Any) -> Any:
-    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
-
-    if isinstance(dispatch_output, StandardDispatchOutput):
-        return dispatch_output.hidden_states_pre_quant
-    return None
-
-
 def _consume_pre_quant_ready(pre_quant: Any, *tensors: torch.Tensor) -> None:
     if pre_quant.ready is not None:
         current_stream = torch.cuda.current_stream()
@@ -2132,7 +2124,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         hs_fp4 = hidden_states
         hs_scale_linear = hidden_states_scale
     elif quant_info.use_per_token_activation:
-        pre_quant = _get_pre_quant(dispatch_output)
+        pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
         if isinstance(pre_quant, Nvfp4PerTokenInputPreQuant):
             assert (
                 hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
@@ -2145,7 +2137,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
         per_token_scale = pre_quant.per_token_scale
     else:
-        pre_quant = _get_pre_quant(dispatch_output)
+        pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
         if isinstance(pre_quant, Nvfp4InputPreQuant):
             assert (
                 hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
