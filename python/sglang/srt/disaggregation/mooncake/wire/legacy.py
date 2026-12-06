@@ -1,12 +1,13 @@
 """Mooncake's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
 
-Frozen: build and parse them byte for byte as releases before the versioned
-wire format did. Parsers return what the handlers use (KVArgsRegisterInfo,
+Native frames are unchanged; opt-in KVServe appends its registration frame.
+Parsers return what the handlers use (KVArgsRegisterInfo,
 TransferInfo, AuxData); encoders take the sender's values.
 """
 
 from __future__ import annotations
 
+import json
 import struct
 from typing import Callable, List, Optional, Sequence, Union
 
@@ -106,7 +107,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         b"1" if info.dst_draft_rows_dcp_collapsed else b"0",
         b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
         b"1" if info.dst_needs_full_draft_kv else b"0",
-    ]
+    ] + ([] if info.kvserve is None else [json.dumps(info.kvserve).encode()])
 
 
 def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
@@ -122,6 +123,14 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             total_size=staging_total_size,
             slot_layer_ids=_unpack_u64s(msg[19]) if len(msg) > 19 and msg[19] else [],
         )
+    kvserve = None
+    if len(msg) > 24 and msg[24]:
+        try:
+            kvserve = json.loads(msg[24])
+        except ValueError as exc:
+            raise WireError("Invalid KVServe registration") from exc
+        if not isinstance(kvserve, dict):
+            raise WireError("Invalid KVServe registration")
     return KVArgsRegisterInfo(
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
@@ -154,6 +163,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         num_draft_entries=_int_or(msg, 22, None),
         dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
         staging=staging,
+        kvserve=kvserve,
     )
 
 
