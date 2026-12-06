@@ -195,6 +195,14 @@ def sample_generated_shared_prefix_requests(
     Zipf mode is cached on disk under a distinct key per (group_distribution,
     zipf_alpha) value.
     """
+    for name, value in (
+        ("num_groups", num_groups),
+        ("prompts_per_group", prompts_per_group),
+        ("num_turns", num_turns),
+    ):
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0, got {value}")
+
     if input_ids and num_turns > 1:
         raise ValueError("Token-id prompts require num_turns=1")
 
