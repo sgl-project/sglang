@@ -324,14 +324,30 @@ class MinimaxM3Detector(BaseFormatDetector):
         return True
 
     def _consume_scalar_param(self, calls: List[ToolCallItem]) -> bool:
-        end_token = self._parameter_end_token(self._current_param_name)
-        end = self._buffer.find(end_token)
-        if end == -1:
-            flush_length = self._flushable_prefix_length(self._buffer, end_token)
+        close_prefix = MINIMAX_NS_TOKEN + "</"
+        end = self._buffer.find(close_prefix)
+        gt = self._buffer.find(">", end + len(close_prefix)) if end != -1 else -1
+        if end == -1 or gt == -1:
+            flush_length = (
+                end
+                if end != -1
+                else self._flushable_prefix_length(self._buffer, close_prefix)
+            )
             text = self._buffer[:flush_length]
             self._buffer = self._buffer[flush_length:]
             self._stream_scalar_text(text, calls)
             return False
+
+        close_tag = self._buffer[end + len(close_prefix) : gt].strip()
+        end_token = self._buffer[end : gt + 1]
+        if close_tag in ("invoke", "tool_call"):
+            end_token = ""
+        elif close_tag != self._current_param_name:
+            logger.warning(
+                "lenient MiniMax M3 close: </%s> closes <%s>",
+                close_tag,
+                self._current_param_name,
+            )
 
         self._stream_scalar_text(self._buffer[:end], calls)
         if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
@@ -556,9 +572,18 @@ class MinimaxM3Detector(BaseFormatDetector):
                 if len(stack) == 1:
                     raise ValueError(f"unexpected closing tag: {tag}")
                 if stack[-1]["tag"] != tag:
-                    raise ValueError(
-                        f"mismatched closing tag: expected {stack[-1]['tag']}, got {tag}"
-                    )
+                    if not any(frame["tag"] == tag for frame in stack[1:]):
+                        logger.warning(
+                            "lenient MiniMax M3 close: </%s> closes <%s>",
+                            tag,
+                            stack[-1]["tag"],
+                        )
+                        tag = stack[-1]["tag"]
+                    while stack[-1]["tag"] != tag:
+                        frame = stack.pop()
+                        self._assign_child(
+                            stack[-1]["value"], frame["tag"], frame["value"]
+                        )
 
                 frame = stack.pop()
                 self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
@@ -588,6 +613,9 @@ class MinimaxM3Detector(BaseFormatDetector):
                     }
                 )
 
+        while len(stack) > 1:
+            frame = stack.pop()
+            self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
         return stack[0]["value"]
 
     def _is_untyped_schema(self, schema: Any) -> bool:
