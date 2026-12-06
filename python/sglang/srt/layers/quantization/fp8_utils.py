@@ -3202,7 +3202,8 @@ def apply_fp8_linear_deterministic(
         block_size_k=128,
         use_heuristic=False,
         num_warps=4,
-        num_stages=3,
+        # MUSA Triton miscompiles scaled_mm_kernel with num_stages >= 3.
+        num_stages=2 if _is_musa else 3,
     )
     return output.view(*output_shape)
 
