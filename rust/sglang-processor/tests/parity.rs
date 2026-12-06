@@ -84,15 +84,22 @@ fn check_case(
     let request = &case["request"];
     // A plain Jinja template has no SGLang request path; the server's `render_chat`
     // renders it through the template.
-    let rendered = if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
+    let rendered = if case["with_images"] == true {
+        (formatter.render_request_with_images(request.clone(), &defaults))
+            .map(|(prompt, prefix, images)| (prompt, prefix, Some(images)))
+            .map_err(|error| error.to_string())
+    } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
         serde_json::from_value(request.clone())
             .map_err(|error| error.to_string())
             .and_then(|typed| {
                 (formatter.render_template(&typed, &TemplateArgs::new(request, &defaults)))
+                    .map(|(prompt, prefix)| (prompt, prefix, None))
                     .map_err(|error| error.to_string())
             })
     } else {
-        (formatter.render_request(request.clone(), &defaults)).map_err(|error| error.to_string())
+        (formatter.render_request(request.clone(), &defaults))
+            .map(|(prompt, prefix)| (prompt, prefix, None))
+            .map_err(|error| error.to_string())
     };
     if !case["error"].is_null() {
         return match rendered {
@@ -100,7 +107,7 @@ fn check_case(
             Err(_) => Ok(()),
         };
     }
-    let (prompt, prefix) = rendered?;
+    let (prompt, prefix, images) = rendered?;
     let text = prompt.as_str().to_owned() + &prefix;
     if text != case["prompt"] {
         return Err(format!("prompt differs: {text}"));
@@ -108,7 +115,10 @@ fn check_case(
     // Multimodal fixtures also record each modality's URLs in the order the processor gets them.
     let messages = &request["messages"];
     for (key, urls) in [
-        ("image_data", extract_images(messages)),
+        (
+            "image_data",
+            images.map_or_else(|| extract_images(messages), Ok),
+        ),
         ("video_data", extract_videos(messages)),
     ] {
         if let Some(expected) = case.get(key)
