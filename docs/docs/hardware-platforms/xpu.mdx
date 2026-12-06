@@ -118,6 +118,27 @@ sglang serve                         \
     --page-size                      \   # intel_xpu attention backend supports [32, 64, 128]
 ```
 
+`intel_xpu` is the default attention backend for supported XPU MHA
+configurations, so you can omit `--attention-backend` for them. These
+configurations default to `triton` instead, because the XPU kernels do not serve
+them:
+
+- MLA models and speculative decoding.
+- A quantized KV cache, including one the checkpoint asks for under
+  `--kv-cache-dtype auto`.
+- Head dimensions outside `{64, 80, 96, 128, 192, 256, 512}`, asymmetric K/V
+  rows, or a GQA group above 16 in any full-attention or sliding-window layer.
+- Attention sinks at a head dimension other than 64, or together with
+  `--page-size 1`.
+- A nonzero attention logit soft cap at a head dimension other than 128 or 256.
+- Bidirectional image-block attention (multimodal Gemma 3 and Gemma 4) together
+  with `--page-size 1`.
+- `--page-size 1` together with CUDA graph capture.
+- `--enable-unified-memory` or `--enable-page-major-kv-layout`.
+- Grok's attention temperature scaling.
+
+Naming `intel_xpu` explicitly still forces it.
+
 To run the vision encoder and the language model of a multimodal model as separate servers, see [EPD disaggregation on Intel XPU](/docs/advanced_features/epd_disaggregation#intel-xpu).
 
 ## MXFP4 MoE Quantization

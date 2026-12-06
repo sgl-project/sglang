@@ -8,7 +8,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.device import is_mps
 
 logger = logging.getLogger(__name__)
@@ -403,6 +403,296 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+# Limits of the paged MHA kernels behind intel_xpu, read off the generated
+# prefill/decode head-dim sets (src/FMHAPrefillXe20.cmake, src/FMHADecodeXe20.cmake)
+# and the decode dispatch's q_group_size check in sgl-kernel-xpu v0.6.0. v0.7.0
+# instantiates its "sink is only supported for head_size == 64, got N" message for
+# exactly the other six sizes, so both sets still hold there.
+_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 80, 96, 128, 192, 256, 512)
+_INTEL_XPU_MAX_Q_GROUP_SIZE = 16
+_INTEL_XPU_SINK_HEAD_SIZE = 64
+# Every paged and no-page prefill/decode library of v0.6.0 and v0.7.0 carries
+# "logit soft-cap is only compiled for head_dim 128 and 256", so the soft-cap
+# variants are a subset of the head sizes above, on every page size.
+_INTEL_XPU_SOFT_CAP_HEAD_SIZES = (128, 256)
+
+# grok.py caps attention logits at 30.0 when attn_logit_softcapping is absent;
+# gemma2.py and flashattention_backend's has_softcap read an absent key as no
+# cap, so the architecture decides what absence means.
+_SOFT_CAP_WITHOUT_CONFIG_ARCHS = frozenset(
+    {"Grok1ForCausalLM", "Grok1ModelForCausalLM"}
+)
+
+# The archs whose prepare_attn_masks hands the XPU backend per-token image-block
+# ids: gemma3_mm.py, gemma4_mm.py (and its Gemma4Unified subclass) and
+# gemma4_diffusion.py, which calls Gemma4's.
+_BIDIRECTIONAL_IMAGE_BLOCK_ARCHS = frozenset(
+    {
+        "Gemma3ForConditionalGeneration",
+        "Gemma4ForConditionalGeneration",
+        "Gemma4UnifiedForConditionalGeneration",
+        "DiffusionGemmaForBlockDiffusion",
+    }
+)
+
+
+def _standalone_hf_quant_config(model_config) -> dict:
+    """The checkpoint's hf_quant_config.json, which ModelConfig reads but drops.
+
+    ModelConfig._parse_quant_hf_config already downloaded this file to the HF
+    cache (or read it in place), then kept only the quant method, so
+    hf_quant_config stays empty for checkpoints that declare quantization
+    nowhere else. get_quant_config reads the same file at load time, where its
+    kv_cache_quant_algo does reach configure_kv_cache_dtype. Only the local or
+    cached copy is read, so this pass never downloads.
+    """
+    import json
+    import os
+
+    path = model_config.model_path
+    if os.path.isdir(path):
+        candidate = os.path.join(path, "hf_quant_config.json")
+    else:
+        from huggingface_hub import try_to_load_from_cache
+
+        candidate = try_to_load_from_cache(
+            path, "hf_quant_config.json", revision=model_config.revision
+        )
+        # A miss is None, a known-absent file a sentinel object.
+        if not isinstance(candidate, str):
+            return {}
+    try:
+        with open(candidate) as f:
+            loaded = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _in_config_quant_metadata(model_config) -> dict:
+    """The quant config the weight loader resolves out of the HF config.
+
+    ModelConfig.hf_quant_config carries only hf_config.quantization_config, but
+    get_quant_config goes through resolve_checkpoint_quant_spec, which also reads
+    text_config.quantization_config and compressed-tensors' compression_config.
+    A kv_cache_scheme declared in either of those still reaches
+    configure_kv_cache_dtype, so this pass has to read the same three sources.
+    """
+    from sglang.srt.model_loader.checkpoint_quantization import (
+        resolve_checkpoint_quant_spec,
+    )
+
+    spec = resolve_checkpoint_quant_spec(model_config.hf_config)
+    return {} if spec is None else spec.config
+
+
+def _checkpoint_requests_fp8_kv_cache(model_config) -> bool:
+    """Whether the checkpoint makes --kv-cache-dtype auto resolve to an fp8 pool.
+
+    configure_kv_cache_dtype reads kv_cache_quant_algo off the quant config;
+    compressed-tensors derives that "FP8" from a kv_cache_scheme instead, so any
+    scheme counts here rather than restating the five clauses of
+    CompressedTensorsKVCacheMethod.is_supported_scheme.
+    """
+    from sglang.srt.configs.model_config import unwrap_modelopt_quantization_config
+
+    for raw in (
+        _in_config_quant_metadata(model_config),
+        _standalone_hf_quant_config(model_config),
+    ):
+        quant_config = unwrap_modelopt_quantization_config(raw or {})
+        algo = quant_config.get("kv_cache_quant_algo")
+        if isinstance(algo, str) and algo.upper() == "FP8":
+            return True
+        if isinstance(quant_config.get("kv_cache_scheme"), dict):
+            return True
+    return False
+
+
+def _intel_xpu_kv_cache_is_unquantized(cfg: Any, model_config) -> bool:
+    """Whether the KV pool lands in the compute dtype, which intel_xpu requires.
+
+    forward_extend hardcodes k_descale/v_descale to None and passes q uncast, so
+    the kernel's quantized-KV branch is unreachable from prefill and raises on an
+    fp8 pool. Mirrors configure_kv_cache_dtype: "auto" keeps the model dtype, and
+    an explicit bf16 pool needs a bf16 model to stay a no-op cast. A checkpoint
+    that calibrated fp8 KV scales is refused either way, since its quant method
+    still populates layer.k_scale.
+    """
+    import torch
+
+    if _checkpoint_requests_fp8_kv_cache(model_config):
+        return False
+    if cfg.kv_cache_dtype == "auto":
+        return True
+    return (
+        cfg.kv_cache_dtype in ("bf16", "bfloat16")
+        and model_config.dtype == torch.bfloat16
+    )
+
+
+def _intel_xpu_graphs_fully_disabled(cfg: Any) -> bool:
+    """Whether no phase captures graphs, which page_size 1 on intel_xpu requires.
+
+    Mirrors cuda_graph_fully_disabled, which reads the published exec context and
+    so is unavailable at resolution time. handle_cuda_graph_config and
+    handle_xpu_backends both settle the phase backends before this pass.
+    """
+    from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+
+    graph_config = cfg.cuda_graph_config
+    # Before handle_cuda_graph_config the phases are unknown; assume capture.
+    if not isinstance(graph_config, CudaGraphConfig):
+        return False
+    return (
+        graph_config.decode.backend == Backend.DISABLED
+        and graph_config.prefill.backend == Backend.DISABLED
+    )
+
+
+def _needs_xai_temperature_scaling(model_config) -> bool:
+    """Whether attention needs Grok's xai temperature scaling.
+
+    The triton kernels take xai_temperature_len and rescale the query; the XPU
+    kernels have no such parameter, so the scaling would be dropped silently and
+    the logits come out wrong rather than failing.
+    """
+    # Only Grok checkpoints declare this key; read as grok.py reads it.
+    length = getattr(model_config.hf_config, "attn_temperature_len", -1)
+    return isinstance(length, (int, float)) and length > 0
+
+
+def _needs_logit_soft_cap(model_config) -> bool:
+    """Whether attention will hand the kernel a nonzero logit soft-cap.
+
+    Mirrors flashattention_backend's has_softcap, plus the two archs that cap
+    without being told to. A zero or absent cap leaves the kernel's soft-cap
+    path unused, so those configs are not restricted.
+    """
+    cap = getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
+    if cap is None:
+        return model_config.hf_config.architectures[0] in _SOFT_CAP_WITHOUT_CONFIG_ARCHS
+    return isinstance(cap, (int, float)) and cap > 0.0
+
+
+def _needs_bidirectional_image_blocks(model_config) -> bool:
+    """Whether image prefill will hand the backend a bidirectional-block mask.
+
+    prepare_attn_masks only sets bidirectional_block_ids on an EXTEND batch
+    carrying images, and only for the archs that implement it, so a text-only
+    checkpoint or a Gemma 3 served without --enable-multimodal never does.
+    Whether the mask covers the sliding layers alone is decided per forward and
+    does not change that the kernel receives it.
+    """
+    return (
+        model_config.is_multimodal
+        and model_config.hf_config.architectures[0] in _BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
+    )
+
+
+def _intel_xpu_page_major_kv_layout(cfg: Any) -> bool:
+    """Whether the KV pool will be page-major, which no XPU kernel reads.
+
+    handle_page_major_kv_layout gates on enable_page_major_kv_layout and derives
+    it from enable_unified_memory, but that hook runs long after this pass, so
+    the implication is applied here too. Its MHA allow-list is triton, fa3, fa4,
+    flashinfer and trtllm_mha; intel_xpu would trip the assert at startup.
+    """
+    return bool(cfg.enable_page_major_kv_layout or cfg.enable_unified_memory)
+
+
+def _intel_xpu_max_gqa_group(cfg: Any, model_config) -> Optional[int]:
+    """The widest GQA group any attention layer gives the decode dispatch.
+
+    Attention shards over the TP group left after attention DP and CP. Full
+    layers take their Q-head count from get_max_num_attention_heads, which
+    covers num_attention_heads_per_layer; a hybrid-SWA checkpoint can give its
+    sliding layers their own K/V and Q head counts, and those layers reach the
+    same dispatch. None means the head metadata was unreadable.
+    """
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    full_q_heads = model_config.get_max_num_attention_heads()
+    # Optional on hf_text_config; same fallback gemma4_causal.py reads it with.
+    # get_swa_num_kv_heads already falls back to the full-attention KV count, so
+    # a model without sliding layers just repeats the full pair.
+    swa_q_heads = (
+        getattr(model_config.hf_text_config, "swa_num_attention_heads", None)
+        or full_q_heads
+    )
+    groups = []
+    for q_heads, kv_heads in (
+        (full_q_heads, model_config.get_num_kv_heads(attn_tp_size)),
+        (swa_q_heads, model_config.get_swa_num_kv_heads(attn_tp_size)),
+    ):
+        if not isinstance(q_heads, int) or not isinstance(kv_heads, int):
+            return None
+        if q_heads < 1 or kv_heads < 1:
+            return None
+        groups.append(max(1, q_heads // attn_tp_size) // kv_heads)
+    return max(groups)
+
+
+def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
+    """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
+
+    Each clause is a kernel limit that an unguarded default would hit at startup
+    or the first forward, or would silently compute the wrong thing (asymmetric
+    K/V, xai temperature scaling), so the default stays on triton instead. An
+    explicit --attention-backend intel_xpu is not routed through here and still
+    reaches the kernel.
+    """
+    if not _intel_xpu_kv_cache_is_unquantized(cfg, model_config):
+        return False
+    # SplitDecodeKernelRunner::initialize sizes V/O from params.d instead of
+    # params.dv, writing out of bounds when the two differ.
+    if model_config.has_asymmetric_kv:
+        return False
+    head_dims = {qk for qk, _vo in _attn_head_dim_pairs(model_config)}
+    if not head_dims.issubset(_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES):
+        return False
+    # sgl_kernel generates the soft-cap FMHA variants for two head sizes only;
+    # any other size raises inside torch.ops.sgl_kernel.fwd on the first forward.
+    if _needs_logit_soft_cap(model_config) and not head_dims.issubset(
+        _INTEL_XPU_SOFT_CAP_HEAD_SIZES
+    ):
+        return False
+    if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
+        return False
+    # page_size 1 routes through mha_fwd_nopage, which takes no sink pointer.
+    if model_config.has_attention_sinks and cfg.page_size == 1:
+        return False
+    # The same no-page path carries no block mask either: "bidirectional_block_ids
+    # (bidirectional-block mask) requires page_size > 1". The paged sizes keep it.
+    if cfg.page_size == 1 and _needs_bidirectional_image_blocks(model_config):
+        return False
+    if _needs_xai_temperature_scaling(model_config):
+        return False
+    if _intel_xpu_page_major_kv_layout(cfg):
+        return False
+    gqa_group = _intel_xpu_max_gqa_group(cfg, model_config)
+    if gqa_group is None or gqa_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
+        return False
+    # sgl_kernel serves MHA page_size 1 by compacting the page table and reading
+    # seqlens.max().item(), neither of which a graph records; page_size None
+    # resolves to 128 later and pages normally.
+    if cfg.page_size == 1 and not _intel_xpu_graphs_fully_disabled(cfg):
+        return False
+    # The hybrid-Mamba strategy resolves before this pass; its no_buffer arm
+    # makes _intel_xpu_page_constraint force page_size 1, which the XPU graph
+    # path rejects. extra_buffer pages normally and stays eligible.
+    if (
+        cfg.page_size is None
+        and cfg.uses_mamba_radix_cache
+        and cfg.mamba_radix_cache_strategy == "no_buffer"
+    ):
+        return False
+    return True
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -456,6 +746,14 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
             return "aiter"
+        elif (
+            get_platform().is_xpu
+            and cfg.speculative_algorithm is None
+            and intel_xpu_serves_model(cfg, model_config)
+        ):
+            # Spec decode keeps triton: intel_xpu moves page_size to 128, which
+            # eagle topk > 1 rejects, and topk is only resolved after this pass.
+            return "intel_xpu"
         elif is_mps():
             return "torch_native"
         else:
