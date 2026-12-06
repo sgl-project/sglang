@@ -131,14 +131,20 @@ def probe_source(path, *, avatar, frame_limit, requested=None, source_size=None)
     return (2 * low_width, 2 * low_height), frames
 
 
-def _image(path, size=None):
-    with Image.open(path) as source:
-        size = size or _size(*source.size)
-        rgb = np.asarray(
-            source.convert("RGB").resize(size, Image.Resampling.BICUBIC),
-            dtype=np.float32,
-        )
+def _bicubic(image, size):
+    rgb = np.asarray(image.resize(size, Image.Resampling.BICUBIC), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def _portrait(path, size=None):
+    """Return the Avatar portrait at ``size`` and at twice that size.
+
+    Both come from one decode; a large PNG takes about 50 ms to decode.
+    """
+    with Image.open(path) as source:
+        rgb = source.convert("RGB")
+    width, height = size or _size(*rgb.size)
+    return _bicubic(rgb, (width, height)), _bicubic(rgb, (2 * width, 2 * height))
 
 
 def _reference_image(path):

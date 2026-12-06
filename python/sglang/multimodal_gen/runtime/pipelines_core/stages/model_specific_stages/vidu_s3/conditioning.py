@@ -24,7 +24,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 
 from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
-from .media import _image, _reference_image, _video
+from .media import _portrait, _reference_image, _video
 from .realtime import (
     VIDU_REALTIME_CHUNK_FRAMES,
     VIDU_REALTIME_PCM_CONDITION,
@@ -256,9 +256,8 @@ class ViduS3MediaStage(_ViduS3SourceStage):
                 if isinstance(batch.image_path, list)
                 else batch.image_path
             )
-            src = _image(path, size)
-            h, w = src.shape[-2:]
-            refs = [_image(path, (2 * w, 2 * h))]
+            src, reference = _portrait(path, size)
+            refs = [reference]
             frames = batch.num_frames
         else:
             limit = (
@@ -301,9 +300,9 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             path = batch.image_path
             if isinstance(path, list):
                 path = path[0]
-            src = _image(path, size)
+            src, reference = _portrait(path, size)
             h, w = src.shape[-2:]
-            batch.extra.update(source=src, references=[_image(path, (2 * w, 2 * h))])
+            batch.extra.update(source=src, references=[reference])
             state.height, state.width = 2 * h, 2 * w
         batch.height, batch.width = state.height, state.width
         # The first window adds the portrait frame to the chunk's 12 frames.
