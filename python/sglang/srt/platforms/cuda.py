@@ -90,6 +90,11 @@ class CudaDeviceMixin(DeviceMixin):
         else:
             del os.environ["CUDA_VISIBLE_DEVICES"]
 
+    def assigned_device_id(self, device_id: int) -> int:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        entry = visible[device_id] if device_id < len(visible) else ""
+        return int(entry) if entry.isdigit() else device_id
+
     def get_torch_distributed_backend_str(self) -> str:
         return "nccl"
 
