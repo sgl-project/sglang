@@ -12,9 +12,13 @@ import abc
 class KVLayoutView(abc.ABC):
     """Per-layer token KV storage."""
 
+    supports_prefix_valid_kv = False
+
 
 class MHAKVView(KVLayoutView):
     """Separate K and V buffers per layer."""
+
+    supports_prefix_valid_kv = True
 
 
 class MLAKVView(KVLayoutView):
