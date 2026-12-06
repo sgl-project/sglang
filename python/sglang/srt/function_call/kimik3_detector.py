@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from typing import List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from xgrammar import StructuralTag
 
@@ -16,13 +16,17 @@ from sglang.srt.function_call.kimik3_format import (
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     RESPONSE_OPEN,
+    THINK_CLOSE,
+    THINK_THEN_RESPONSE,
     TOOLS_CLOSE,
     TOOLS_OPEN,
+    closing_markers_len,
     partial_suffix_len,
     strip_partial_marker_suffix,
     strip_response_wrappers,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_answer_structural_tag,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
 )
@@ -82,8 +86,11 @@ class KimiK3Detector(BaseFormatDetector):
         self._argument_count = 0
         self.incomplete_tool_call_indices: set[int] = set()
 
+    def _find_tools_open(self, text: str) -> int:
+        return text.find(self.bot_token)
+
     def has_tool_call(self, text: str) -> bool:
-        return self.bot_token in text
+        return self._find_tools_open(text) != -1
 
     def supports_structural_tag(self) -> bool:
         return True
@@ -106,6 +113,26 @@ class KimiK3Detector(BaseFormatDetector):
             tools or [],
             thinking_mode=thinking_mode,
             parallel_tool_calls=parallel_tool_calls,
+        )
+
+    def get_answer_structural_tag(
+        self,
+        tools: List[Tool],
+        answer_json_schema: Dict[str, Any],
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+        strict_arguments: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+    ) -> Optional[StructuralTag]:
+        return get_kimik3_answer_structural_tag(
+            tools,
+            answer_json_schema,
+            thinking_mode=thinking_mode,
+            parallel_tool_calls=parallel_tool_calls,
+            strict_arguments=strict_arguments,
+            any_whitespace=any_whitespace,
+            max_whitespace_cnt=max_whitespace_cnt,
         )
 
     def get_structural_tag(
@@ -153,7 +180,7 @@ class KimiK3Detector(BaseFormatDetector):
         ]
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        open_idx = text.find(self.bot_token)
+        open_idx = self._find_tools_open(text)
         if open_idx == -1:
             return StreamingParseResult(normal_text=strip_response_wrappers(text))
         # Computed outside the try so the error path can reuse it instead of
@@ -186,7 +213,7 @@ class KimiK3Detector(BaseFormatDetector):
     ) -> StreamingParseResult:
         self._buffer += new_text
         try:
-            open_idx = self._buffer.find(self.bot_token)
+            open_idx = self._find_tools_open(self._buffer)
             if open_idx == -1:
                 return StreamingParseResult(normal_text=self._emit_normal_text())
 
@@ -315,7 +342,7 @@ class KimiK3Detector(BaseFormatDetector):
         return calls
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        open_idx = self._buffer.find(self.bot_token)
+        open_idx = self._find_tools_open(self._buffer)
         if open_idx != -1:
             section = self._buffer[open_idx + len(self.bot_token) :]
             if not self._parse_calls(section):
@@ -343,3 +370,126 @@ class KimiK3Detector(BaseFormatDetector):
                 pending = pending.replace(marker, "")
         self._sent_normal_idx = limit
         return pending
+
+
+class KimiK3JsonAnswerDetector(KimiK3Detector):
+    """KimiK3Detector for a turn whose response channel holds a JSON answer:
+    only the channel's own opener and the closers that end it are markers, so
+    any others in the output are quoted text."""
+
+    def __init__(self, after_thinking: bool = False):
+        super().__init__()
+        # As the answer grammar lays it out, the opener starts the output or,
+        # when the output thinks first, follows the first think closer; that
+        # thinking is unconstrained, so it may also be skipped.
+        self._after_thinking = after_thinking
+        self._start_checked = False
+        self._answer_opener_seen = False
+        self._in_json_answer = False
+
+    def _scan_for_tools_open(self, text: str) -> tuple[int, bool]:
+        """Return `(tools_open_idx, json_answer_started)`. Once the JSON
+        answer begins, any later `<|open|>tools<|sep|>` is quoted text."""
+        pos = 0
+        if self._after_thinking:
+            tc_idx = text.find(THINK_CLOSE)
+            to_idx = text.find(self.bot_token)
+            ro_idx = text.find(RESPONSE_OPEN)
+            if (
+                to_idx != -1
+                and (tc_idx == -1 or to_idx < tc_idx)
+                and (ro_idx == -1 or to_idx < ro_idx)
+            ):
+                return to_idx, False
+            if ro_idx != -1 and (tc_idx == -1 or ro_idx < tc_idx):
+                pos = ro_idx
+            elif tc_idx != -1:
+                pos = tc_idx + len(THINK_CLOSE)
+            else:
+                return -1, False
+
+        def skip_space(pos: int) -> int:
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            return pos
+
+        pos = skip_space(pos)
+        if text.startswith(RESPONSE_OPEN, pos):
+            pos = skip_space(pos + len(RESPONSE_OPEN))
+            if not text.startswith(RESPONSE_CLOSE, pos):
+                if pos < len(text) and not RESPONSE_CLOSE.startswith(text[pos:]):
+                    return -1, True
+                return -1, False
+        if text.startswith(RESPONSE_CLOSE, pos):
+            # An empty response, opened above or by the prompt, may precede the
+            # calls; a JSON answer cannot start with a marker.
+            pos = skip_space(pos + len(RESPONSE_CLOSE))
+            if text.startswith(self.bot_token, pos):
+                return pos, False
+            if pos < len(text) and not self.bot_token.startswith(text[pos:]):
+                return -1, True
+            return -1, False
+        if text.startswith(self.bot_token, pos):
+            return pos, False
+        if pos < len(text) and not (
+            self.bot_token.startswith(text[pos:])
+            or RESPONSE_OPEN.startswith(text[pos:])
+            or RESPONSE_CLOSE.startswith(text[pos:])
+        ):
+            return -1, True
+        return -1, False
+
+    def opens_tool_calls(self, text: str) -> Optional[bool]:
+        """Whether output `text` is a turn that calls tools rather than
+        answers, or None while its start can still go either way."""
+        idx, json_answer_started = self._scan_for_tools_open(text)
+        if idx != -1:
+            return True
+        return False if json_answer_started else None
+
+    def _find_tools_open(self, text: str) -> int:
+        if text is self._buffer:
+            if self._in_json_answer:
+                return -1
+            idx, in_json = self._scan_for_tools_open(text)
+            if in_json:
+                self._in_json_answer = True
+            return idx
+        idx, _ = self._scan_for_tools_open(text)
+        return idx
+
+    def _emit_normal_text(self, limit: int | None = None) -> str:
+        # A given limit ends the text, so closers there end the answer; until
+        # then they are held, with any marker they run into, since quoted text
+        # may still follow them.
+        start = self._sent_normal_idx
+        end = len(self._buffer) if limit is None else limit
+        pending = self._buffer[start:end]
+        if limit is None:
+            if self._in_json_answer:
+                partial = 0
+            else:
+                partial = partial_suffix_len(
+                    pending, [self.bot_token, RESPONSE_OPEN, THINK_THEN_RESPONSE]
+                )
+            holdback = partial + closing_markers_len(pending[: len(pending) - partial])
+            pending = pending[: len(pending) - holdback]
+            self._sent_normal_idx = start + len(pending)
+        else:
+            pending = pending[: len(pending) - closing_markers_len(pending)]
+            self._sent_normal_idx = end
+        if self._answer_opener_seen or not pending:
+            return pending
+        if not self._start_checked:
+            self._start_checked = True
+            if pending.startswith(RESPONSE_OPEN) or not self._after_thinking:
+                self._answer_opener_seen = True
+                return pending.removeprefix(RESPONSE_OPEN)
+        idx = pending.find(THINK_CLOSE)
+        if idx == -1:
+            return pending
+        self._answer_opener_seen = True
+        idx += len(THINK_CLOSE)
+        if not pending.startswith(RESPONSE_OPEN, idx):
+            return pending
+        return pending[:idx] + pending[idx + len(RESPONSE_OPEN) :]

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -42,6 +43,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
+from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -342,6 +344,173 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 {"role": "assistant", "content": "done", "phase": "final_answer"},
             ],
         )
+
+    def test_make_request_keeps_the_thinking_end_for_output_parsing(self):
+        """The output is parsed from the Responses request, not the chat
+        request that rendered the prompt and saw the grammar."""
+        serving = make_serving()
+
+        def fake_process(chat_request, is_multimodal, **_):
+            chat_request._response_parser_thinking_end = "</think>"
+            chat_request._response_parser_answer_excludes_calls = True
+            chat_request._response_parser_json_answer_channel = True
+            return MessageProcessingResult(
+                prompt="prompt",
+                prompt_ids=[1, 2, 3],
+                image_data=None,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=[],
+            )
+
+        serving._process_messages = Mock(side_effect=fake_process)
+        request = ResponsesRequest(model="x", input="hi", store=False)
+
+        asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+
+        self.assertEqual(request._response_parser_thinking_end, "</think>")
+        self.assertTrue(request._response_parser_answer_excludes_calls)
+        self.assertTrue(request._response_parser_json_answer_channel)
+
+    def test_kimi_json_answer_empty_response_before_calls_non_stream(self):
+        """A Kimi text.format answer may close an empty response before the
+        calls; stream=false must return those calls, not their markup, with
+        compact JSON or not."""
+        serving = make_serving()
+        serving.tool_call_parser = "kimi_k3"
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "string"
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        call = (
+            TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
+            '<|open|>argument key="path" type="string"<|sep|>note.txt'
+            "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
+        )
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        for compact in (False, True):
+            for raw in (opener + closer + call, closer + call):
+                with (
+                    self.subTest(compact=compact, raw=raw),
+                    get_context().override_server_args(
+                        constrained_json_disable_any_whitespace=compact
+                    ),
+                ):
+                    request = ResponsesRequest(
+                        model="x",
+                        input="Read note.txt, report the word.",
+                        store=False,
+                        tools=[
+                            {
+                                "type": "function",
+                                "name": "read_file",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"path": {"type": "string"}},
+                                },
+                                "strict": True,
+                            }
+                        ],
+                        text={
+                            "format": {
+                                "type": "json_schema",
+                                "name": "answer",
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {"word": {"type": "string"}},
+                                    "required": ["word"],
+                                },
+                            }
+                        },
+                    )
+                    asyncio.run(serving._make_request(request, None, tokenizer))
+                    _, content, calls, _ = serving._parse_text_output(
+                        request,
+                        raw,
+                        serving._response_tools_to_chat_tools(request),
+                        require_reasoning=False,
+                    )
+
+                    self.assertFalse(content)
+                    self.assertEqual(
+                        [(c.name, json.loads(c.parameters)) for c in calls],
+                        [("read_file", {"path": "note.txt"})],
+                    )
+
+    def test_kimi_compact_json_answer_keeps_tools_callable(self):
+        """With --constrained-json-disable-any-whitespace the Kimi grammar still
+        holds both the calls and the text.format answer, so the request is not
+        refused for combining them."""
+        serving = make_serving()
+        serving.tool_call_parser = "kimi_k3"
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "string"
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        schema = {
+            "type": "object",
+            "properties": {"word": {"type": "string"}},
+            "required": ["word"],
+        }
+        for compact in (False, True):
+            with (
+                self.subTest(compact=compact),
+                get_context().override_server_args(
+                    constrained_json_disable_any_whitespace=compact
+                ),
+            ):
+                request = ResponsesRequest(
+                    model="x",
+                    input="Read note.txt, report the word.",
+                    store=False,
+                    tools=[
+                        {
+                            "type": "function",
+                            "name": "read_file",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"path": {"type": "string"}},
+                            },
+                            # Strict arguments compile without a tokenizer.
+                            "strict": True,
+                        }
+                    ],
+                    text={
+                        "format": {
+                            "type": "json_schema",
+                            "name": "answer",
+                            "schema": schema,
+                        }
+                    },
+                )
+                *_, processed = asyncio.run(
+                    serving._make_request(request, None, tokenizer)
+                )
+                params = request.to_sampling_params(
+                    None,
+                    {},
+                    stop=processed.stop,
+                    tool_call_constraint=processed.tool_call_constraint,
+                    tool_call_constraint_covers_answer=(
+                        processed.tool_call_constraint_covers_answer
+                    ),
+                )
+
+                self.assertNotIn("json_schema", params)
+                grammar = Grammar.from_structural_tag(params["structural_tag"])
+                spaced = '{\n"word": "hi"\n}'
+                self.assertEqual(
+                    _is_grammar_accept_string(
+                        grammar,
+                        "<|open|>response<|sep|>" + spaced + "<|close|>response<|sep|>",
+                    ),
+                    not compact,
+                )
 
 
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):
