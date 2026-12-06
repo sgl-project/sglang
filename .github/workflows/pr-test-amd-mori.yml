@@ -39,6 +39,9 @@ jobs:
     uses: ./.github/workflows/pr-gate.yml
     secrets: inherit
 
+  runner-maintenance:
+    uses: ./.github/workflows/_amd-runner-maintenance.yml
+
   # The other jobs here are label-only. gemm-ar also runs without its label on a
   # change to the adapter or to the pinned MORI_COMMIT, which is what it guards
   # against: a mori whose gemm_ar signatures moved breaks the fused path
@@ -71,7 +74,7 @@ jobs:
   # added, or for everything when that label is `run-ci`; any other label
   # would rerun the GPU jobs.
   mori-gemm-ar:
-    needs: [call-gate, check-changes]
+    needs: [call-gate, check-changes, runner-maintenance]
     if: |
       !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
@@ -80,13 +83,19 @@ jobs:
           needs.check-changes.outputs.gemm_ar == 'true' ||
           contains(github.event.pull_request.labels.*.name, 'run-mori-gemm-ar')))
       )
-    runs-on: linux-mi35x-gpu-8
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', 'linux-mi35x-gpu-8')) && 'ubuntu-latest' || 'linux-mi35x-gpu-8' }}
     timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', 'linux-mi35x-gpu-8'))
+        with:
+          runner: linux-mi35x-gpu-8
 
       - name: Ensure VRAM is clear
         run: bash scripts/ci/amd/ensure_vram_clear.sh rocm
@@ -123,7 +132,7 @@ jobs:
               registered/amd/test_mori_gemm_ar_collective.py
 
   mori-pd:
-    needs: [call-gate]
+    needs: [call-gate, runner-maintenance]
     if: |
       needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
@@ -131,13 +140,19 @@ jobs:
         ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
           contains(github.event.pull_request.labels.*.name, 'run-mori-pd'))
       )
-    runs-on: linux-mi35x-gpu-8.fabric
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', 'linux-mi35x-gpu-8.fabric')) && 'ubuntu-latest' || 'linux-mi35x-gpu-8.fabric' }}
     timeout-minutes: 90
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', 'linux-mi35x-gpu-8.fabric'))
+        with:
+          runner: linux-mi35x-gpu-8.fabric
 
       - name: Ensure VRAM is clear
         run: bash scripts/ci/amd/ensure_vram_clear.sh rocm
@@ -170,7 +185,7 @@ jobs:
             python3 registered/amd/disaggregation/test_mori_transfer_engine_e2e.py
 
   mori-hicache:
-    needs: [call-gate]
+    needs: [call-gate, runner-maintenance]
     if: |
       needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
@@ -178,13 +193,19 @@ jobs:
         ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
           contains(github.event.pull_request.labels.*.name, 'run-mori-hicache'))
       )
-    runs-on: linux-mi35x-gpu-8
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', 'linux-mi35x-gpu-8')) && 'ubuntu-latest' || 'linux-mi35x-gpu-8' }}
     timeout-minutes: 120
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', 'linux-mi35x-gpu-8'))
+        with:
+          runner: linux-mi35x-gpu-8
 
       - name: Ensure VRAM is clear
         run: bash scripts/ci/amd/ensure_vram_clear.sh rocm

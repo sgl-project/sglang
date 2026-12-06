@@ -63,6 +63,7 @@ def _filter_legacy_amd_job_rows(job_data: Dict[str, Dict]) -> Dict[str, Dict]:
             "pr-test-amd-extra-finish",
             "pr-test-amd-finish",
             "pr-test-amd-rocm720-finish",  # Legacy pre-canonicalization teardown
+            "runner-maintenance",
         }:
             continue
 
@@ -113,6 +114,7 @@ class SGLangFailuresAnalyzer:
             "pr-test-amd-finish",  # AMD workflow teardown
             "pr-test-amd-rocm720-finish",  # Legacy AMD teardown
             "call-gate",
+            "runner-maintenance",
             "pr-gate",
             "check-all-jobs",
         ]

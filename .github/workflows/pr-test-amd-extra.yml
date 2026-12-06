@@ -129,22 +129,31 @@ jobs:
       require-label: run-ci-amd-extra
     secrets: inherit
 
+  runner-maintenance:
+    uses: ./.github/workflows/_amd-runner-maintenance.yml
+
   # =============================================== extra-a (1-gpu-small) ===============================================
   # ~1.9h of tests in total; four shards keep each well under the step timeout.
   extra-a-test-1-gpu-small-amd:
     name: ${{ format('extra-a-test-1-gpu-small-amd ({0}, linux-{1}-1gpu-sglang, {2})', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [call-gate]
+    needs: [call-gate, runner-maintenance]
     if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1, 2, 3]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       # `inputs` is empty on pull_request events, so fall back explicitly to
       # the ROCm 10 PR default. Reusable callers can request another variant.
@@ -164,18 +173,24 @@ jobs:
   # three shards keep each well under the step timeout.
   extra-a-test-1-gpu-large-amd:
     name: ${{ format('extra-a-test-1-gpu-large-amd ({0}, linux-{1}-1gpu-sglang, {2})', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [call-gate]
+    needs: [call-gate, runner-maintenance]
     if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1, 2]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -192,18 +207,24 @@ jobs:
   # AMD pool.
   extra-a-test-2-gpu-large-amd:
     name: ${{ format('extra-a-test-2-gpu-large-amd ({0}, linux-{1}-2gpu-sglang, {2})', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [call-gate]
+    needs: [call-gate, runner-maintenance]
     if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1]
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -220,14 +241,20 @@ jobs:
   # base-c-test-4-gpu-amd job in pr-test-amd.yml.
   extra-b-test-4-gpu-amd:
     name: ${{ format('extra-b-test-4-gpu-amd ({0}, linux-{1}-4gpu-sglang)', inputs.rocm_version || 'rocm10', inputs.runner_arch || 'mi300') }}
-    needs: [call-gate]
+    needs: [call-gate, runner-maintenance]
     if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
-    runs-on: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -252,6 +279,7 @@ jobs:
     needs:
       [
         call-gate,
+        runner-maintenance,
         extra-a-test-1-gpu-small-amd,
         extra-a-test-1-gpu-large-amd,
         extra-a-test-2-gpu-large-amd,

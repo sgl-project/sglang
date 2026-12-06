@@ -130,12 +130,12 @@ jobs:
           set -euo pipefail
 
           # Parse the canonical multi-version AMD PR gate (exclude utility jobs)
-          # Excluded: call-gate, check-changes, finish, cancel, check-all-jobs,
+          # Excluded: call-gate, check-changes, runner-maintenance, finish, cancel, check-all-jobs,
           # plus the stage waits -- they run on ubuntu-latest, so the
           # self-hosted-only snapshot has nothing for them. Keep the extra call:
           # its delegated GPU jobs use the explicit caller name as their prefix.
           pr_jobs=$(yq -r '.jobs | keys | .[]' .github/workflows/pr-test-amd.yml | \
-            grep -v -E '^(call-gate|check-changes|pr-test-amd-finish|cancel|check-all-jobs|wait-for-base-[ab]-amd)$' | \
+            grep -v -E '^(call-gate|check-changes|runner-maintenance|pr-test-amd-finish|cancel|check-all-jobs|wait-for-base-[ab]-amd)$' | \
             jq -R -s -c 'split("\n") | map(select(length > 0))')
           echo "pr_jobs=$pr_jobs" >> $GITHUB_OUTPUT
           echo "PR jobs: $pr_jobs"
