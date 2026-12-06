@@ -1038,6 +1038,12 @@ impl TreeState {
     /// `d` blocks" means present at each of levels `1..=d`. A worker is frozen
     /// at the first level that omits it, so a `remove`d interior node stops the
     /// count at the hole instead of counting past it.
+    ///
+    /// Only level 1 admits a worker. `resolve_parent` hangs a chain under a
+    /// carrier its worker holds, or else under the root, so a worker listed
+    /// deeper but not at level 1 was `remove`d above: a hole, not an unseen
+    /// parent. An orphan chain starts at a root child, where
+    /// [`HashTree::prefix_depths`] walks it on its own.
     fn prefix_depths(
         &self,
         parent_hash: Option<i64>,
@@ -1664,11 +1670,16 @@ impl HashTree {
         best
     }
 
-    /// How many leading blocks of `block_hashes` each worker holds
-    /// contiguously, in one descent under one shard's read lock.
-    /// [`Self::match_prefix`] names only the deepest matched node's holders,
-    /// so it cannot answer this. Absent = none. Re-anchors past an unseen
-    /// prefix exactly as [`Self::match_prefix`] does, so the two depths agree.
+    /// How many leading blocks of `block_hashes` each worker holds, by the
+    /// rule of [`TreeState::prefix_depths`]. [`Self::match_prefix`] names only
+    /// the deepest matched node's holders, so it cannot answer this. Absent =
+    /// none. With no `parent_hash`, also walks from every later query block
+    /// that starts a chain: a chain whose first blocks the engine stored
+    /// before this router subscribed hangs under a shard root, and a block
+    /// hash names its whole prefix, so it holds the blocks before it. That
+    /// credit lasts until the chain itself is removed: a `BlockRemoved` for a
+    /// block the tree never saw stored for the worker is not recorded, since
+    /// the tree cannot tell which tiers still hold it.
     pub fn prefix_depths(
         &self,
         parent_hash: Option<i64>,
@@ -1680,7 +1691,9 @@ impl HashTree {
         let mut depths = self.descend_match_shard(parent_hash, block_hashes, |shard, parent| {
             shard.prefix_depths(parent, block_hashes)
         });
-        if parent_hash.is_some() || depths.values().any(|&d| d == block_hashes.len()) {
+        // No shortcut when one worker covers the query: another worker's
+        // orphan chain may cover it too.
+        if parent_hash.is_some() {
             return depths;
         }
         for (skip, shard) in self.chain_roots(block_hashes) {
@@ -1700,8 +1713,7 @@ impl HashTree {
 
     /// Each query block after the first that starts a chain, with the shard
     /// holding that chain. A chain is rooted in the shard of its first hash,
-    /// so each block costs one shard read lock and one map probe; skipped only
-    /// when the root-anchored match already covers the whole query.
+    /// so each block costs one shard read lock and one map probe.
     fn chain_roots<'a>(
         &'a self,
         block_hashes: &'a [i64],
@@ -3181,5 +3193,136 @@ mod tests {
             assert_eq!(m.matched_blocks, 2, "chain {r} must match fully");
             assert_eq!(m.workers(), workers(&[&a]));
         }
+    }
+
+    #[test]
+    fn prefix_depths_find_an_orphan_chain_at_its_full_depth() {
+        let a = worker("http://a", 0);
+        let tree = HashTree::new();
+        // The engine holds blocks 1..=6; the router subscribed after 1..=2.
+        tree.insert(&a, Some(2), &[3, 4, 5, 6]);
+        assert_eq!(
+            tree.prefix_depths(None, &[1, 2, 3, 4, 5, 6, 7]).get(&a),
+            Some(&6)
+        );
+        // Leaving the chain midway holds up to where it leaves.
+        assert_eq!(
+            tree.prefix_depths(None, &[1, 2, 3, 4, 99]).get(&a),
+            Some(&4)
+        );
+        // Only the blocks before the orphan: the tree cannot know.
+        assert!(tree.prefix_depths(None, &[1, 2, 98]).is_empty());
+    }
+
+    #[test]
+    fn prefix_depths_find_a_second_workers_orphan_when_one_covers_the_query() {
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 0);
+        let tree = HashTree::new();
+        tree.insert(&a, None, &[1, 2, 3]);
+        tree.insert(&b, Some(77), &[2, 3]);
+        let depths = tree.prefix_depths(None, &[1, 2, 3]);
+        assert_eq!(depths.get(&a), Some(&3));
+        assert_eq!(depths.get(&b), Some(&3));
+    }
+
+    #[test]
+    fn prefix_depths_stop_a_worker_at_an_interior_hole() {
+        let a = worker("http://a", 0);
+        let tree = HashTree::new();
+        tree.insert(&a, None, &[1, 2, 3, 4]);
+        tree.remove(&a, &[2]);
+        assert_eq!(tree.prefix_depths(None, &[1, 2, 3, 4]).get(&a), Some(&1));
+    }
+
+    #[test]
+    fn prefix_depths_do_not_splice_an_unrelated_chain_with_an_equal_hash() {
+        let a = worker("http://a", 0);
+        let tree = HashTree::new();
+        tree.insert(&a, None, &[1, 6]);
+        tree.insert(&a, None, &[22, 5]);
+        assert_eq!(tree.prefix_depths(None, &[1, 6, 5]).get(&a), Some(&2));
+    }
+
+    /// A worker `remove`d from the first block keeps its descendants, but the
+    /// hole is above them: it holds nothing of the query until it stores that
+    /// block again. Its chain is under the first block, not a chain root, so
+    /// no later walk reads it as an orphan.
+    #[test]
+    fn prefix_depths_do_not_count_past_a_removed_first_block() {
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 0);
+        let tree = HashTree::new();
+        tree.insert(&a, None, &[1, 2, 3]);
+        tree.remove(&a, &[1]);
+        assert!(tree.prefix_depths(None, &[1, 2, 3]).is_empty());
+
+        // Another worker on the whole path does not let it in deeper.
+        tree.insert(&b, None, &[1, 2, 3]);
+        let depths = tree.prefix_depths(None, &[1, 2, 3]);
+        assert_eq!(depths.get(&a), None);
+        assert_eq!(depths.get(&b), Some(&3));
+
+        tree.insert(&a, None, &[1]);
+        assert_eq!(tree.prefix_depths(None, &[1, 2, 3]).get(&a), Some(&3));
+    }
+
+    /// The rooted walk stopping a worker does not cap the depth its orphan
+    /// chain gives: the rooted chain lists only the tiers this router saw. B
+    /// cached block 10 on device before the router subscribed and stored 11
+    /// and 12 under it, so they hang under a chain root; 10's host backup,
+    /// stored later, lists B at the rooted 10 but not at the rooted 11.
+    #[test]
+    fn prefix_depths_keep_an_orphan_chain_past_where_the_rooted_walk_stops() {
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 0);
+        let tree = HashTree::new();
+        tree.insert_tiered(&b, Some(10), &[11, 12], Tiers::for_store(Some("GPU")));
+        tree.insert_tiered(&b, None, &[10], Tiers::for_store(Some("CPU_PINNED")));
+        tree.insert(&a, None, &[10, 11, 12]);
+        let depths = tree.prefix_depths(None, &[10, 11, 12]);
+        assert_eq!(depths.get(&a), Some(&3));
+        assert_eq!(depths.get(&b), Some(&3));
+    }
+
+    /// Nor does a removal from the rooted chain: it clears the tiers this
+    /// router saw there. B cached 10 and 11 on device before the router
+    /// subscribed, stored 12 on device under 11, and backed 10 and 11 up to
+    /// host after; the host then evicts 11, its leaf there. B still holds 11
+    /// on device, under which its engine stored 12.
+    #[test]
+    fn prefix_depths_keep_an_orphan_chain_past_a_removal_on_another_tier() {
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 0);
+        let host = Tiers::for_store(Some("CPU_PINNED"));
+        let tree = HashTree::new();
+        tree.insert_tiered(&b, Some(11), &[12], Tiers::for_store(Some("GPU")));
+        tree.insert_tiered(&b, None, &[10, 11], host);
+        tree.insert(&a, None, &[10, 11, 12]);
+        tree.remove_tiered(&b, &[11], Tiers::for_remove(Some("CPU_PINNED")));
+        let depths = tree.prefix_depths(None, &[10, 11, 12]);
+        assert_eq!(depths.get(&a), Some(&3));
+        assert_eq!(depths.get(&b), Some(&3));
+    }
+
+    /// A worker that leaves the path is frozen there and never rejoins, and
+    /// one listed only below a hole holds nothing, even once every worker
+    /// that started the walk has left.
+    #[test]
+    fn prefix_depths_neither_rejoin_nor_join_below_a_hole() {
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 0);
+        let tree = HashTree::new();
+        tree.insert(&a, None, &[1, 2, 3, 4]);
+        tree.insert(&b, None, &[1, 2, 3, 4, 5]);
+        tree.remove(&a, &[3]);
+        tree.remove(&b, &[1, 2, 3]);
+        // Levels 1..=5: A on 1, 2, 4; nobody on 3; B on 4, 5.
+        for h in [2, 3, 4, 5] {
+            assert!(!tree.shards[shard_of(h)].read().is_chain_root(h));
+        }
+        let depths = tree.prefix_depths(None, &[1, 2, 3, 4, 5]);
+        assert_eq!(depths.get(&a), Some(&2));
+        assert_eq!(depths.get(&b), None);
     }
 }

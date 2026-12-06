@@ -181,6 +181,33 @@ mod tests {
     }
 
     #[test]
+    fn an_orphan_chain_scores_its_full_depth() {
+        let tree = Arc::new(HashTree::new());
+        // The router subscribed after the engine stored block 0.
+        insert(&tree, "orphan", 0, 1, 2);
+        let ws = vec![worker("orphan")];
+
+        let model = ModelId("tiny".into());
+        let ids = tokens();
+        let ctx = SelectionContext::new(&model, None).with_request_tokens(Some(&ids));
+        assert_eq!(shares(&policy(tree), &ws, &ctx), vec![0.75]);
+    }
+
+    #[test]
+    fn a_chain_whose_first_block_was_removed_scores_nothing() {
+        let tree = Arc::new(HashTree::new());
+        insert(&tree, "holed", 0, 0, 4);
+        let all = compute_block_hashes(&tokens(), BLOCK);
+        tree.remove(&KvWorkerId::new("holed".into(), 0), &all[..1]);
+        let ws = vec![worker("holed")];
+
+        let model = ModelId("tiny".into());
+        let ids = tokens();
+        let ctx = SelectionContext::new(&model, None).with_request_tokens(Some(&ids));
+        assert_eq!(shares(&policy(tree), &ws, &ctx), vec![0.0]);
+    }
+
+    #[test]
     fn several_dp_ranks_of_one_worker_collapse_to_the_deepest() {
         let tree = Arc::new(HashTree::new());
         insert(&tree, "dp", 0, 0, 1);

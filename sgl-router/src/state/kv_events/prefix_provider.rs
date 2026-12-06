@@ -440,13 +440,25 @@ mod tests {
 
     /// Publish the first `blocks` blocks of `tokens` for `url` as KV events.
     fn confirm(provider: &RadixTreePrefixProvider, url: &str, tokens: &[u32], blocks: usize) {
+        confirm_from(provider, url, tokens, 0, blocks);
+    }
+
+    /// Publish blocks `from..blocks` only, naming block `from - 1` as parent:
+    /// what a router that subscribed after the engine stored `0..from` sees.
+    fn confirm_from(
+        provider: &RadixTreePrefixProvider,
+        url: &str,
+        tokens: &[u32],
+        from: usize,
+        blocks: usize,
+    ) {
         let hashes = provider
             .block_hashes(tokens, &CacheNamespace::default())
             .expect("hashes");
         let event = BlockStored {
-            block_hashes: hashes[..blocks].to_vec(),
-            parent_block_hash: None,
-            token_ids: tokens[..blocks * BLOCK as usize].to_vec(),
+            block_hashes: hashes[from..blocks].to_vec(),
+            parent_block_hash: from.checked_sub(1).map(|p| hashes[p]),
+            token_ids: tokens[from * BLOCK as usize..blocks * BLOCK as usize].to_vec(),
             block_size: BLOCK,
             lora_id: None,
             lora_name: None,
@@ -1086,5 +1098,45 @@ mod tests {
         }
         assert_eq!(provider.tree.pending().followed(), 0);
         assert_eq!(provider.tree.pending().capped(), 0);
+    }
+
+    #[test]
+    fn an_orphan_chain_is_matched_to_its_full_depth() {
+        let provider = provider(60_000, 0);
+        let prompt = tokens(8);
+        confirm_from(&provider, "http://w", &prompt, 2, 6);
+        assert_eq!(
+            depths(&lookup(&provider, &prompt)),
+            vec![("http://w".to_string(), 6)]
+        );
+        assert_eq!(
+            provider
+                .rank_depths(&prompt, &CacheNamespace::default(), "http://w")
+                .depths,
+            vec![(0, 6)]
+        );
+    }
+
+    /// The engine dropped block 0 and kept 1 and 2: the prompt's prefix is
+    /// gone from its cache, so the lookup matches nothing.
+    #[test]
+    fn a_chain_whose_first_block_was_removed_matches_nothing() {
+        let provider = provider(60_000, 0);
+        let prompt = tokens(3);
+        confirm(&provider, "http://w", &prompt, 3);
+        let hashes = provider
+            .block_hashes(&prompt, &CacheNamespace::default())
+            .expect("hashes");
+        provider
+            .tree
+            .remove(&KvWorkerId::new("http://w".to_owned(), 0), &hashes[..1]);
+        assert!(matches!(
+            lookup(&provider, &prompt).outcome,
+            PrefixOutcome::Empty
+        ));
+        assert!(provider
+            .rank_depths(&prompt, &CacheNamespace::default(), "http://w")
+            .depths
+            .is_empty());
     }
 }
