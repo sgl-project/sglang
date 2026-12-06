@@ -102,11 +102,10 @@ def should_run_flashinfer_autotune(
     )
 
 
-def runs_flashinfer_tuning_pass(
+def should_run_flashinfer_tuning_pass(
     model_runner: ModelRunner, *, for_speculative_draft: bool = False
 ) -> bool:
-    """Whether to run a tuning pass. CUDA graph persistence never does: SAVE captures
-    the tactics a plain start stored, a pass would allocate inside its recorded layout."""
+    # Graph persistence never tunes: a pass would allocate inside the recorded layout.
     return not get_foundry_adapter().enabled and should_run_flashinfer_autotune(
         model_runner, for_speculative_draft=for_speculative_draft
     )
@@ -190,8 +189,8 @@ def _kernels_take_flashinfer_tactics(
 def flashinfer_tactics_cache_for_persistence(
     model_runner: ModelRunner,
 ) -> Optional[str]:
-    """Where Foundry SAVE looks up the tuned tactics a plain start stored: the managed
-    store root or this rank's JSON file; None without persistence or tuned kernels."""
+    """Tactics Foundry SAVE reads: the managed store root or this rank's JSON file;
+    None without persistence or tuned kernels."""
     mr = model_runner
     if not get_foundry_adapter().enabled or not should_run_flashinfer_autotune(
         mr, for_speculative_draft=mr.is_draft_worker
@@ -418,10 +417,12 @@ def capture_with_flashinfer_replay(
         persisting = get_foundry_adapter().enabled
         capture()
         if persisting and uses_flashinfer_capture_replay(runner):
-            # Foundry SAVE fell back on a missing tactic and this shape was captured
-            # natively with the default; tune it so that the next SAVE finds it.
+            # Foundry SAVE fell back and captured this shape with the default tactic;
+            # tune it so that the next SAVE finds it.
             _tune_decode_shape(
-                _capture_store(runner.model_runner), forward_fn, post_warmup_hook
+                store=_capture_store(runner.model_runner),
+                forward_fn=forward_fn,
+                post_warmup_hook=post_warmup_hook,
             )
         return
     from flashinfer import autotune_v2
@@ -432,7 +433,9 @@ def capture_with_flashinfer_replay(
         return
     logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
     # The miss raised in an eager warmup or in capture, neither of which kept a graph.
-    _tune_decode_shape(store, forward_fn, post_warmup_hook)
+    _tune_decode_shape(
+        store=store, forward_fn=forward_fn, post_warmup_hook=post_warmup_hook
+    )
     miss = _capture_strictly(autotune_v2, store, capture)
     if miss is None:
         return
@@ -446,7 +449,7 @@ def capture_with_flashinfer_replay(
 
 
 def _capture_store(model_runner: ModelRunner) -> dict:
-    """The process's own store, selected for the capture contexts only."""
+    # The process's own store, selected for the capture contexts only.
     return dict(
         cache_root=_process_managed_cache_root(model_runner),
         cache_scope="context",
@@ -455,6 +458,7 @@ def _capture_store(model_runner: ModelRunner) -> dict:
 
 
 def _tune_decode_shape(
+    *,
     store: dict,
     forward_fn: Callable[[], object],
     post_warmup_hook: Optional[Callable[[], None]],
@@ -696,7 +700,7 @@ def maybe_flashinfer_autotune_speculative_draft(
     if (
         not mr.spec_algorithm.is_speculative()
         or not mr.is_draft_worker
-        or not runs_flashinfer_tuning_pass(mr, for_speculative_draft=True)
+        or not should_run_flashinfer_tuning_pass(mr, for_speculative_draft=True)
     ):
         return
 
