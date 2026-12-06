@@ -16,6 +16,8 @@ from sglang.kernels.ops.communication import sp_collective
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
+    lazy_selector_applies,
+    lazy_selector_walk_triton,
     selector_walk_triton,
 )
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
@@ -118,6 +120,12 @@ if _muse_gfx95_like:
         conv_finish_add_rmsnorm,
         conv_prepare,
     )
+if _is_cuda:
+    from sglang.kernels.ops.speculative.dflash_grouped_conv import (
+        dflash_grouped_conv_finish_add_rmsnorm,
+        dflash_grouped_conv_finish_applies,
+    )
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 # MI355X, TP4 Muse Spark draft (SGLANG_ROCM_MUSE_DFLASH_DENSE): the QKV [2560, 8192], MLP down [8192, 7168] and
 # gate/up [14336, 8192] weights on the row-major split-K GEMM at the widths it is tuned for (the ROW_MAJOR table);
@@ -971,6 +979,11 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        # NVIDIA CUDA: keep prepare() zero-copy (dflash_grouped_conv), and fuse the output convolution
+        # into the next residual add + plain BF16 RMSNorm.
+        self.fused_finish_norm = (
+            _is_cuda and envs.SGLANG_DFLASH_CUDA_FUSED_CONV_NORM.get()
+        )
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -1042,6 +1055,28 @@ class DFlashGroupedConv(nn.Module):
         """``norm(finish(hidden_states, coefficients), residual)``, in one kernel on the fused path."""
         if self._fused_applies(hidden_states) and _is_plain_rmsnorm(norm):
             return conv_finish_add_rmsnorm(
+                hidden_states,
+                coefficients,
+                self.base_kernel[1],
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                block_size=self.block_size,
+            )
+        if (
+            self.fused_finish_norm
+            and _is_plain_rmsnorm(norm)
+            and not is_batch_invariant_mode_enabled()
+            and dflash_grouped_conv_finish_applies(
+                hidden_states,
+                coefficients,
+                residual,
+                block_size=self.block_size,
+                taps=self.taps,
+                num_groups=self.num_groups,
+            )
+        ):
+            return dflash_grouped_conv_finish_add_rmsnorm(
                 hidden_states,
                 coefficients,
                 self.base_kernel[1],
@@ -1157,7 +1192,7 @@ class DFlashDecoderLayer(nn.Module):
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
+        if self.mlp_conv.fused or getattr(self.mlp_conv, "fused_finish_norm", False):
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
@@ -1910,6 +1945,63 @@ class CandidateSelector(nn.Module):
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
         return tokens, q_rows
+
+    def sample_path_lazy(
+        self,
+        *,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        uniforms: torch.Tensor,
+        temperatures: torch.Tensor,
+        greedy_mask: torch.Tensor,
+        return_walked_scores: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Single-launch lazy on-path walk avoiding full [B, slots, K, K] lattice."""
+        if (
+            _is_cuda
+            and envs.SGLANG_DFLASH_CUDA_LAZY_SELECTOR.get()
+            and lazy_selector_applies(
+                candidate_ids,
+                self.predecessor_codebook,
+                self.successor_codebook,
+            )
+        ):
+            hidden = self.hidden_projection(hidden_states)
+            return lazy_selector_walk_triton(
+                h_proj=hidden,
+                predecessor_codebook=self.predecessor_codebook,
+                successor_codebook=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                anchor_token_ids=anchor_token_ids,
+                uniforms=uniforms,
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                return_walked_scores=return_walked_scores,
+            )
+        scores = self.build_lattice(
+            candidate_ids=candidate_ids,
+            unary_logits=unary_logits,
+            hidden_states=hidden_states,
+            anchor_token_ids=anchor_token_ids,
+        )
+        tokens, q_rows = self.sample_path(
+            candidate_ids=candidate_ids,
+            scores=scores,
+            uniforms=uniforms,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+        )
+        walked_scores = None
+        if return_walked_scores:
+            path = (candidate_ids == tokens.unsqueeze(-1)).int().argmax(dim=-1)
+            rows = scores[:, 1:].gather(
+                2, path[:, :-1, None, None].expand(-1, -1, 1, scores.shape[-1])
+            )[:, :, 0]
+            walked_scores = torch.cat((scores[:, :1, 0], rows), dim=1)
+        return tokens, q_rows, walked_scores
 
 
 class DFlash2DraftModel(DFlashDraftModel):
