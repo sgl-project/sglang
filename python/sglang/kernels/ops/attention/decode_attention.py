@@ -302,34 +302,79 @@ def _extract_fp4_mx_scale_strides(
     return slot_stride, head_stride, slot_stride * page_size, slot_stride
 
 
+def _fp4_mx_is_aligned(
+    buf: Optional[torch.Tensor],
+    scale_buf: Optional[torch.Tensor],
+    buf_strides: Tuple[int, int, int, int],
+    scale_strides: Tuple[int, int, int, int],
+    block_d: int,
+) -> bool:
+    """Return True when packed KV and E8M0 scale rows satisfy vector-load alignment."""
+    if buf is None or scale_buf is None or block_d < 16:
+        return False
+    scale_align = min(16, block_d // 16)
+    buf_ok = buf.data_ptr() % 8 == 0 and all(s % 8 == 0 for s in buf_strides)
+    scale_ok = scale_align <= 1 or (
+        scale_buf.data_ptr() % scale_align == 0
+        and all(s % scale_align == 0 for s in scale_strides)
+    )
+    return buf_ok and scale_ok
+
+
 @triton.jit
 def _dequant_fp4_mx_block16(
     packed_u8,
     scale_u8,
-    nibble_shift,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     out_dtype: tl.constexpr,
 ):
-    """Dequantize packed ``fp4_mx_block16`` E2M1 nibbles + E8M0 block-16 scales in registers.
+    """Dequantize a contiguous ``[BLOCK_N, BLOCK_D // 2]`` packed ``fp4_mx_block16``
+    tile and its ``[BLOCK_N, BLOCK_D // 16]`` E8M0 scale tile into ``[BLOCK_N, BLOCK_D]``.
 
-    Matches ``FP4MXBlock16KVQuantizeUtil.batched_dequantize``:
-    - low nibble (shift=0) -> even head-dim index; high nibble (shift=4) -> odd index
-    - E2M1 magnitude: exp=0 -> 0.5*mant; exp>=1 -> (2 + mant) * 2^(exp - 2)
-    - sign bit 0x8 negates the magnitude
+    Matches ``FP4MXBlock16KVQuantizeUtil.batched_dequantize`` bit-for-bit:
+    - low nibble -> even head-dim index; high nibble -> odd head-dim index
+    - E2M1 magnitudes: {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0} with sign bit 0x8
     - per-16-element shared exponent scale: exp2(scale_u8 - 127)
     """
-    nibble = (packed_u8.to(tl.int32) >> nibble_shift) & 0x0F
-    mag = nibble & 0x07
-    exp = mag >> 1
-    mant = mag & 0x01
-    val_x4 = tl.where(exp == 0, mant << 1, (2 + mant) << exp)
-    val = val_x4.to(tl.float32) * 0.25
-    val = tl.where((nibble & 0x08) != 0, -val, val)
-    # Exact IEEE-754 E8M0 -> FP32 power-of-two conversion (avoids SFU ex2.approx ULP drift
-    # and matches torch.exp2(scale_u8.float() - 127.0) bit-for-bit across all 0..255).
+    lo = packed_u8 & 0x0F
+    hi = packed_u8 >> 4
+    n = tl.interleave(lo, hi).to(tl.int32)
+    mag = n & 0x07
     scale_i32 = scale_u8.to(tl.int32)
-    scale_bits = tl.where(scale_i32 == 0, 0x00400000, scale_i32 << 23)
-    scale = scale_bits.to(tl.float32, bitcast=True)
-    return (val * scale).to(out_dtype)
+    if out_dtype == tl.bfloat16:
+        # BF16 shares IEEE-754's exact 8-bit exponent with FP32 and has 7 mantissa bits
+        # (E2M1 needs 1), so constructing BF16 bits directly and multiplying by the exact
+        # BF16 power-of-two scale is bit-identical to FP32 dequant + cast across all
+        # scale_u8 in [0, 255] while avoiding int->fp32->bf16 conversions.
+        sign = (n & 0x08) << 12
+        val_bits = (tl.where(mag >= 2, 0x3F00 + (mag << 6), mag * 0x3F00) | sign).to(
+            tl.uint16
+        )
+        val = val_bits.to(tl.bfloat16, bitcast=True)
+        scale_bits = tl.where(scale_i32 == 0, 0x0040, scale_i32 << 7).to(tl.uint16)
+        scale = scale_bits.to(tl.bfloat16, bitcast=True)
+        out = tl.reshape(val, [BLOCK_N, BLOCK_D // 16, 16]) * scale[:, :, None]
+        return tl.reshape(out, [BLOCK_N, BLOCK_D])
+    else:
+        # FP16 has a narrower 5-bit exponent than E8M0, so dequantize in FP32 before
+        # casting to out_dtype.
+        sign = (n & 0x08) << 28
+        val_bits = (
+            tl.where(
+                mag >= 2,
+                0x3F000000 + (mag << 22),
+                tl.where(mag == 0, 0, 0x3F000000),
+            )
+            | sign
+        ).to(tl.uint32)
+        val = val_bits.to(tl.float32, bitcast=True)
+        scale_bits = tl.where(scale_i32 == 0, 0x00400000, scale_i32 << 23).to(tl.uint32)
+        scale = scale_bits.to(tl.float32, bitcast=True)
+        out = (tl.reshape(val, [BLOCK_N, BLOCK_D // 16, 16]) * scale[:, :, None]).to(
+            out_dtype
+        )
+        return tl.reshape(out, [BLOCK_N, BLOCK_D])
 
 
 @triton.jit
@@ -338,8 +383,7 @@ def _load_dequant_fp4_mx_block16(
     Scale_Buf,
     kv_loc,
     cur_kv_head,
-    offs_d,
-    mask,
+    mask_n,
     stride_bs,
     stride_h,
     stride_page,
@@ -348,63 +392,71 @@ def _load_dequant_fp4_mx_block16(
     stride_s_h,
     stride_s_page,
     stride_s_tok,
+    D_START: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    D_LIMIT: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     TRANSPOSED: tl.constexpr,
     out_dtype: tl.constexpr,
+    ALIGNED_LOAD: tl.constexpr = False,
 ):
-    """Gather packed ``fp4_mx_block16`` KV rows + block-16 scales and dequantize inline."""
-    kv_loc_i64 = kv_loc.to(tl.int64)
-    if TRANSPOSED:
-        d_byte = offs_d[:, None] >> 1
-        d_scale = offs_d[:, None] >> 4
-        nibble_shift = (offs_d[:, None] & 1) << 2
-        if PAGE_SIZE == 1:
-            offs_buf = kv_loc_i64[None, :] * stride_bs + cur_kv_head * stride_h + d_byte
-            offs_s = (
-                kv_loc_i64[None, :] * stride_s_bs + cur_kv_head * stride_s_h + d_scale
-            )
-        else:
-            page_id = kv_loc_i64 // PAGE_SIZE
-            tok_in_p = kv_loc_i64 % PAGE_SIZE
-            offs_buf = (
-                page_id[None, :] * stride_page
-                + tok_in_p[None, :] * stride_tok
-                + cur_kv_head * stride_h
-                + d_byte
-            )
-            offs_s = (
-                page_id[None, :] * stride_s_page
-                + tok_in_p[None, :] * stride_s_tok
-                + cur_kv_head * stride_s_h
-                + d_scale
-            )
+    """Gather one contiguous ``[BLOCK_N, BLOCK_D // 2]`` packed-byte tile and one
+    ``[BLOCK_N, BLOCK_D // 16]`` E8M0 scale tile, dequantize in registers, and
+    transpose in registers when ``TRANSPOSED=True``."""
+    cur_kv_head_i64 = cur_kv_head.to(tl.int64)
+    offs_d_byte = (D_START // 2) + tl.arange(0, BLOCK_D // 2)
+    offs_d_scale = (D_START // 16) + tl.arange(0, BLOCK_D // 16)
+    SCALE_ALIGN: tl.constexpr = 16 if BLOCK_D >= 256 else (BLOCK_D // 16)
+    if ALIGNED_LOAD:
+        offs_d_byte = tl.max_contiguous(
+            tl.multiple_of(offs_d_byte, BLOCK_D // 2), BLOCK_D // 2
+        )
+        offs_d_scale = tl.max_contiguous(
+            tl.multiple_of(offs_d_scale, BLOCK_D // 16), BLOCK_D // 16
+        )
+
+    if PAGE_SIZE == 1:
+        kv_loc_i64 = kv_loc.to(tl.int64)
+        row_buf_1d = kv_loc_i64 * stride_bs + cur_kv_head_i64 * stride_h
+        row_s_1d = kv_loc_i64 * stride_s_bs + cur_kv_head_i64 * stride_s_h
     else:
-        d_byte = offs_d[None, :] >> 1
-        d_scale = offs_d[None, :] >> 4
-        nibble_shift = (offs_d[None, :] & 1) << 2
-        if PAGE_SIZE == 1:
-            offs_buf = kv_loc_i64[:, None] * stride_bs + cur_kv_head * stride_h + d_byte
-            offs_s = (
-                kv_loc_i64[:, None] * stride_s_bs + cur_kv_head * stride_s_h + d_scale
-            )
-        else:
-            page_id = kv_loc_i64 // PAGE_SIZE
-            tok_in_p = kv_loc_i64 % PAGE_SIZE
-            offs_buf = (
-                page_id[:, None] * stride_page
-                + tok_in_p[:, None] * stride_tok
-                + cur_kv_head * stride_h
-                + d_byte
-            )
-            offs_s = (
-                page_id[:, None] * stride_s_page
-                + tok_in_p[:, None] * stride_s_tok
-                + cur_kv_head * stride_s_h
-                + d_scale
-            )
-    packed_u8 = tl.load(Buf + offs_buf, mask=mask, other=0)
-    scale_u8 = tl.load(Scale_Buf + offs_s, mask=mask, other=127)
-    return _dequant_fp4_mx_block16(packed_u8, scale_u8, nibble_shift, out_dtype)
+        page_id = (kv_loc // PAGE_SIZE).to(tl.int64)
+        tok_in_p = (kv_loc % PAGE_SIZE).to(tl.int64)
+        row_buf_1d = (
+            page_id * stride_page + tok_in_p * stride_tok + cur_kv_head_i64 * stride_h
+        )
+        row_s_1d = (
+            page_id * stride_s_page
+            + tok_in_p * stride_s_tok
+            + cur_kv_head_i64 * stride_s_h
+        )
+    if ALIGNED_LOAD:
+        row_buf_1d = tl.multiple_of(row_buf_1d, 8)
+        if SCALE_ALIGN > 1:
+            row_s_1d = tl.multiple_of(row_s_1d, SCALE_ALIGN)
+
+    if D_START + BLOCK_D <= D_LIMIT:
+        mask_byte = mask_n[:, None]
+        mask_scale = mask_n[:, None]
+    else:
+        mask_byte = mask_n[:, None] & (offs_d_byte[None, :] < (D_LIMIT // 2))
+        mask_scale = mask_n[:, None] & (offs_d_scale[None, :] < (D_LIMIT // 16))
+
+    packed_u8 = tl.load(
+        Buf + row_buf_1d[:, None] + offs_d_byte[None, :], mask=mask_byte, other=0
+    )
+    scale_u8 = tl.load(
+        Scale_Buf + row_s_1d[:, None] + offs_d_scale[None, :],
+        mask=mask_scale,
+        other=127,
+    )
+    out = _dequant_fp4_mx_block16(
+        packed_u8, scale_u8, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, out_dtype=out_dtype
+    )
+    if TRANSPOSED:
+        out = tl.trans(out)
+    return out
 
 
 @triton.jit
@@ -468,6 +520,7 @@ def _fwd_kernel_stage1(
     stride_sv_page=0,
     stride_sv_tok=0,
     IS_FP4_MX_BLOCK16: tl.constexpr = False,
+    IS_FP4_ALIGNED: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -526,8 +579,7 @@ def _fwd_kernel_stage1(
                     K_Scale_Buffer,
                     kv_loc,
                     cur_kv_head,
-                    offs_d,
-                    (offs_n[:, None] < split_kv_end) & (mask_d[None, :]),
+                    offs_n < split_kv_end,
                     stride_buf_kbs,
                     stride_buf_kh,
                     stride_buf_kpage,
@@ -536,9 +588,14 @@ def _fwd_kernel_stage1(
                     stride_sk_h,
                     stride_sk_page,
                     stride_sk_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_D=BLOCK_DMODEL,
+                    D_LIMIT=Lk,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
                     out_dtype=q.dtype,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
                 if PAGE_SIZE == 1:
@@ -594,8 +651,7 @@ def _fwd_kernel_stage1(
                     V_Scale_Buffer,
                     kv_loc,
                     cur_kv_head,
-                    offs_dv,
-                    (offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
+                    offs_n < split_kv_end,
                     stride_buf_vbs,
                     stride_buf_vh,
                     stride_buf_vpage,
@@ -604,9 +660,14 @@ def _fwd_kernel_stage1(
                     stride_sv_h,
                     stride_sv_page,
                     stride_sv_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_D=BLOCK_DV,
+                    D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
                     out_dtype=q.dtype,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
                 if PAGE_SIZE == 1:
@@ -720,6 +781,23 @@ def _decode_att_m_fwd(
     sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride = (
         _extract_fp4_mx_scale_strides(v_scale_buffer, kv_head_num, Lv, page_size)
     )
+    fp4_aligned = (
+        is_fp4_mx_block16
+        and _fp4_mx_is_aligned(
+            k_buffer,
+            k_scale_buffer,
+            (k_slot_stride, k_head_stride, k_page_stride, k_tok_stride),
+            (sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride),
+            BLOCK_DMODEL,
+        )
+        and _fp4_mx_is_aligned(
+            v_buffer,
+            v_scale_buffer,
+            (v_slot_stride, v_head_stride, v_page_stride, v_tok_stride),
+            (sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride),
+            BLOCK_DV,
+        )
+    )
 
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
@@ -778,6 +856,7 @@ def _decode_att_m_fwd(
         stride_sv_page=sv_page_stride,
         stride_sv_tok=sv_tok_stride,
         IS_FP4_MX_BLOCK16=is_fp4_mx_block16,
+        IS_FP4_ALIGNED=fp4_aligned,
     )
 
 
@@ -845,6 +924,7 @@ def _fwd_grouped_kernel_stage1(
     stride_sv_page=0,
     stride_sv_tok=0,
     IS_FP4_MX_BLOCK16: tl.constexpr = False,
+    IS_FP4_ALIGNED: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -973,8 +1053,7 @@ def _fwd_grouped_kernel_stage1(
                         K_Scale_Buffer,
                         kv_loc,
                         cur_kv_head,
-                        offs_d,
-                        (offs_n[None, :] < split_kv_end) & (mask_d[:, None]),
+                        offs_n < split_kv_end,
                         stride_buf_kbs,
                         stride_buf_kh,
                         stride_buf_kpage,
@@ -983,9 +1062,14 @@ def _fwd_grouped_kernel_stage1(
                         stride_sk_h,
                         stride_sk_page,
                         stride_sk_tok,
+                        D_START=0,
+                        BLOCK_N=BLOCK_N,
+                        BLOCK_D=BLOCK_DMODEL,
+                        D_LIMIT=Lk,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
                         out_dtype=q_k.dtype,
+                        ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
                     if PAGE_SIZE == 1:
@@ -1014,8 +1098,7 @@ def _fwd_grouped_kernel_stage1(
                             K_Scale_Buffer,
                             kv_loc,
                             cur_kv_head,
-                            offs_dpe,
-                            (offs_n[None, :] < split_kv_end) & (mask_dpe[:, None]),
+                            offs_n < split_kv_end,
                             stride_buf_kbs,
                             stride_buf_kh,
                             stride_buf_kpage,
@@ -1024,9 +1107,14 @@ def _fwd_grouped_kernel_stage1(
                             stride_sk_h,
                             stride_sk_page,
                             stride_sk_tok,
+                            D_START=BLOCK_DMODEL,
+                            BLOCK_N=BLOCK_N,
+                            BLOCK_D=BLOCK_DPE,
+                            D_LIMIT=Lk,
                             PAGE_SIZE=PAGE_SIZE,
                             TRANSPOSED=True,
                             out_dtype=qpe.dtype,
+                            ALIGNED_LOAD=IS_FP4_ALIGNED,
                         )
                     else:
                         if PAGE_SIZE == 1:
@@ -1084,8 +1172,7 @@ def _fwd_grouped_kernel_stage1(
                         V_Scale_Buffer,
                         kv_loc,
                         cur_kv_head,
-                        offs_dv,
-                        (offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
+                        offs_n < split_kv_end,
                         stride_buf_vbs,
                         stride_buf_vh,
                         stride_buf_vpage,
@@ -1094,9 +1181,14 @@ def _fwd_grouped_kernel_stage1(
                         stride_sv_h,
                         stride_sv_page,
                         stride_sv_tok,
+                        D_START=0,
+                        BLOCK_N=BLOCK_N,
+                        BLOCK_D=BLOCK_DV,
+                        D_LIMIT=Lv,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=False,
                         out_dtype=q_k.dtype,
+                        ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 elif V_TOKENS_LAST:
                     if PAGE_SIZE == 1:
@@ -1237,6 +1329,11 @@ def _decode_grouped_att_m_fwd(
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
         num_stages = 1
+    elif is_fp4_mx_block16 and Lk <= 256 and Lv <= 256:
+        # Packed fp4_mx_block16 tiles are ~3.6x smaller than BF16, so a larger N tile
+        # and deeper pipeline overlap HBM loads with register dequantization and MMA.
+        BLOCK = 64
+        num_stages = 3
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
@@ -1270,6 +1367,23 @@ def _decode_grouped_att_m_fwd(
     )
     sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride = (
         _extract_fp4_mx_scale_strides(v_scale_buffer, kv_head_num, Lv, page_size)
+    )
+    fp4_aligned = (
+        is_fp4_mx_block16
+        and _fp4_mx_is_aligned(
+            k_buffer,
+            k_scale_buffer,
+            (k_slot_stride, k_head_stride, k_page_stride, k_tok_stride),
+            (sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride),
+            BLOCK_DMODEL,
+        )
+        and _fp4_mx_is_aligned(
+            v_buffer,
+            v_scale_buffer,
+            (v_slot_stride, v_head_stride, v_page_stride, v_tok_stride),
+            (sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride),
+            BLOCK_DV,
+        )
     )
 
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
@@ -1343,6 +1457,7 @@ def _decode_grouped_att_m_fwd(
         stride_sv_page=sv_page_stride,
         stride_sv_tok=sv_tok_stride,
         IS_FP4_MX_BLOCK16=is_fp4_mx_block16,
+        IS_FP4_ALIGNED=fp4_aligned,
         **extra_kargs,
     )
 
