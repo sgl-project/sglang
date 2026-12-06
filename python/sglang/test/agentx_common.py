@@ -195,7 +195,7 @@ def _engine_cli_args(config: dict) -> list:
 
 
 # Mirrors toSglRouter in docs/src/snippets/_agentx.jsx: the dropped set and the
-# policy, request-timeout-secs and retry-max-retries branches must match. Unlike
+# policy, request-timeout-secs and retry branches must match. Unlike
 # the page, an arg in neither set raises here.
 # Args whose behavior is sgl-router's default, or that it has no counterpart for.
 _ROUTER_ARGS_DROPPED = {
@@ -203,7 +203,6 @@ _ROUTER_ARGS_DROPPED = {
     "request-id-headers",
     "connect-timeout-secs",
     "disable-health-check",
-    "disable-retries",
     "balance-abs-threshold",
     "retry-backoff-multiplier",
 }
@@ -228,6 +227,9 @@ def _router_cli_args(config: dict) -> list:
             args += ["--policy", _router_policy(config)]
         elif key == "retry-max-retries":
             args += ["--retry-max-attempts", str(int(value) + 1)]
+        elif key == "disable-retries":
+            if value is True:
+                args += ["--retry-max-attempts", "1"]
         elif key in _ROUTER_ARGS_PASSED:
             if value is True:
                 args.append(f"--{key}")

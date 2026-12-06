@@ -345,6 +345,15 @@ fn require_plain_workers(ctx: &AppContext, model: &ModelId, path: &str) -> Resul
     Ok(())
 }
 
+/// Whether a worker the request has not tried is registered. A retry with
+/// nowhere to go returns the last failure at once, without a backoff.
+fn has_untried_worker(ctx: &AppContext, model: &ModelId, excluded: &[WorkerId]) -> bool {
+    ctx.registry
+        .workers_for(model)
+        .iter()
+        .any(|w| !excluded.contains(&w.id))
+}
+
 /// A model's routing state, resolved before the request is prepared.
 enum ModelRouting<'a> {
     Legacy(Arc<dyn Policy>),
@@ -386,6 +395,9 @@ impl<'a> ModelRouting<'a> {
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
             if attempt > 0 {
+                if !has_untried_worker(ctx, &request.model, &excluded) {
+                    break;
+                }
                 // A retry never starts past the request's stale deadline, so the
                 // backoff is capped by what remains of it. Backing off before
                 // selecting lets the pick see fresh breaker and load state.

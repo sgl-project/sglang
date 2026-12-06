@@ -465,3 +465,25 @@ async fn retried_completions_keep_the_openai_response_format() {
         assert!(retries(&ctx) > 0);
     }
 }
+
+/// A lone failing worker leaves a retry nowhere to go: the failure returns at once.
+#[tokio::test]
+async fn a_retry_with_no_untried_worker_skips_the_backoff() {
+    for reorg in [false, true] {
+        let a =
+            MockWorker::start_returning_error(StatusCode::SERVICE_UNAVAILABLE, rejected()).await;
+        let mut ctx = router_ctx(&[("a", &a.url, WorkerMode::Plain)], 2, reorg);
+        let proxy = &mut Arc::get_mut(&mut ctx).unwrap().config.proxy;
+        proxy.initial_backoff_ms = 10_000;
+        proxy.max_backoff_ms = 10_000;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            build_router(ctx.clone()).oneshot(chat(false)),
+        )
+        .await
+        .expect("no backoff with nowhere to retry")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retries(&ctx), 0, "reorg={reorg}");
+    }
+}

@@ -163,8 +163,8 @@ export const AgentX = ({ data: input }) => {
   // replaces --prefill/--decode.
   // Flags whose behavior is sgl-router's default, or that it has no counterpart for.
   const ROUTER_FLAGS_DROPPED = new Set(["--pd-disaggregation", "--request-id-headers",
-    "--connect-timeout-secs", "--disable-health-check", "--disable-retries",
-    "--balance-abs-threshold", "--retry-backoff-multiplier"]);
+    "--connect-timeout-secs", "--disable-health-check", "--balance-abs-threshold",
+    "--retry-backoff-multiplier"]);
   // cache_aware learns prefixes only from the cache-owning workers' KV events. sgl-router finds
   // them through each worker's /server_info: one port per DP rank from the advertised base, and
   // with --load-publish-endpoint auto as many again for load reports. Workers sharing a node
@@ -203,6 +203,7 @@ export const AgentX = ({ data: input }) => {
       // the silence between chunks and the request lifetime separately.
       else if (a[0] === "--request-timeout-secs") rest.push(a, ["--stream-idle-timeout-secs", a[1]], ["--stale-request-timeout-secs", a[1]]);
       else if (a[0] === "--retry-max-retries") rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]);
+      else if (a[0] === "--disable-retries") rest.push(["--retry-max-attempts", "1"]);
       else if (!ROUTER_FLAGS_DROPPED.has(a[0])) rest.push(a);
     }
     const cacheAware = rest.some((a) => a[0] === "--policy" && a[1] === "cache_aware");
