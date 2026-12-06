@@ -186,6 +186,53 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         return hidden_states, None
 
 
+class NPUGroupedSwigluInt8Quant(BaseActivation):
+    """Clip gate/up before SiLU and quantize each output row to INT8 for GMM2."""
+
+    def __init__(self, limit: float):
+        self.limit = float(limit)
+
+    def _apply_activation(self, hidden_states, group_list, group_list_type):
+        # CANN 9.2 on A2/A3 requires grouped input width <= 7232 and aligned to 64.
+        width = hidden_states.shape[-1]
+        if (
+            hidden_states.ndim != 2
+            or hidden_states.dtype != torch.bfloat16
+            or width > 7232
+            or width % 64 != 0
+            or hidden_states.numel() == 0
+            or group_list.numel() == 0
+        ):
+            # A 3D expert-capacity tensor can have padding inside each expert.
+            return _clipped_swiglu_quant(
+                hidden_states, self.limit, group_list, group_list_type
+            )
+
+        counts = group_list.to(torch.int64)
+        if group_list_type == 0:
+            counts = torch.diff(counts, prepend=counts.new_zeros(1))
+        elif group_list_type != 1:
+            raise ValueError("group_list_type must be cumulative (0) or counts (1)")
+
+        q, scale = torch.ops.npu.npu_dequant_swiglu_quant(
+            hidden_states,
+            group_index=counts,
+            activate_left=True,
+            quant_mode=1,
+            swiglu_mode=2,
+            clamp_limit=self.limit,
+            glu_alpha=1.0,
+            glu_bias=0.0,
+        )
+        # CANN writes only the packed prefix and uses a zero scale on all-zero
+        # rows. Define both outputs for these cases, including empty graph replay.
+        rows = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+        clear = (rows >= counts.sum()) | (scale == 0)
+        q.masked_fill_(clear.unsqueeze(-1), 0)
+        scale.masked_fill_(clear, 1e-30)
+        return q, scale
+
+
 class NPUSitu(BaseActivation):
     """SiTU activation and optional INT8 requantization for grouped rows."""
 

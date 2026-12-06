@@ -13,6 +13,7 @@ from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_disp
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
     NPUGeluAndMul,
+    NPUGroupedSwigluInt8Quant,
     NPUSitu,
     NPUSituMXFP8Quant,
     NPUSwiglu,
@@ -37,7 +38,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
@@ -206,6 +207,13 @@ class AscendRunnerCore(MoeRunnerCore):
                         beta=beta,
                         linear_beta=config.gemm1_clamp_limit,
                     )
+            elif (
+                swiglu_limit is not None
+                and envs.SGLANG_NPU_MOE_SWIGLU_INT8_FUSED.get()
+                and is_npu_arch22()
+                and process_model_config().hf_config.model_type != "deepseek_v4"
+            ):
+                self.activation = NPUGroupedSwigluInt8Quant(swiglu_limit)
             else:
                 self.activation = NPUSwigluDeepEPKernel(
                     need_quant=is_quant_kernel,
@@ -301,6 +309,7 @@ class AscendRunnerCore(MoeRunnerCore):
                 self.activation,
                 (
                     NPUSwigluDeepEPKernel,
+                    NPUGroupedSwigluInt8Quant,
                     NPUSitu,
                     NPUSituMXFP8Quant,
                     NPUSwigluMxfp8Quant,
