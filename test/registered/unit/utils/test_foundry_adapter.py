@@ -116,6 +116,7 @@ def _hook_sa(**fields):
         enable_unified_memory=False,
         is_embedding=False,
         enable_hierarchical_cache=False,
+        enable_unified_cache_external_linker=False,
         debug_cuda_graph=False,
     )
     return SimpleNamespace(**{**defaults, **fields})
@@ -248,6 +249,7 @@ class TestFoundryAdapter(CustomTestCase):
             ("enable_unified_memory", True),
             ("is_embedding", True),
             ("enable_hierarchical_cache", True),
+            ("enable_unified_cache_external_linker", True),
             ("debug_cuda_graph", True),
             (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
         ):
