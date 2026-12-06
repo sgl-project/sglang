@@ -490,6 +490,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             prefill_backend.forward_metadata.custom_mask_sliding_layers_only = (
                 sliding_layers_only
             )
+            prefill_backend.forward_metadata.custom_mask_bidirectional = True
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         vt = self.vision_tower
