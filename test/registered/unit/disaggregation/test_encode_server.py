@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
 from sglang.srt.disaggregation.encoder.runtime import (
     _DP_RELEASE_AFTER_ENCODE,
     DPDispatcher,
+    EncoderScheduler,
     _retire_abandoned_encode,
     validate_encode_request,
 )
@@ -201,6 +202,8 @@ class TestEncoderCacheIdentity(CustomTestCase):
             encoder.preprocessor.model_type = encoder.model_type
             encoder.mm_cache = MultiModalStaticCache(4096)
             encoder.mm_cache_lock = asyncio.Lock()
+            encoder.forward_executor = concurrent.futures.ThreadPoolExecutor(1)
+            self.addCleanup(encoder.forward_executor.shutdown)
             grids = torch.tensor([[1, 2, 4], [1, 4, 2]])
             # Two rows per image: every fourth patch of its eight.
             forward = Mock(
@@ -475,6 +478,76 @@ class TestEncoderPreprocessDevice(CustomTestCase):
         )
         with envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.override(False):
             self.assertFalse(preprocess_images_on_device(None, Mock(), on_device))
+
+
+def _image_request(req_id):
+    return {
+        "req_id": req_id,
+        "modality": "IMAGE",
+        "mm_items": ["data:image/png;base64,"],
+        "num_parts": 1,
+        "part_idx": 0,
+    }
+
+
+class TestEncoderSchedulerPipeline(CustomTestCase):
+    """The scheduler overlaps batches: the next one loads and preprocesses while
+    the previous one is on the device."""
+
+    def _run(self, send_sockets, pipeline_depth):
+        async def run():
+            started, finish = [], asyncio.Event()
+
+            async def batch_encode(requests, modality):
+                started.append([r["req_id"] for r in requests])
+                await finish.wait()
+                return [(0, 0, 0, None, None)] * len(requests)
+
+            encoder = SimpleNamespace(
+                encode_dispatch_lock=asyncio.Lock(),
+                batch_encode=batch_encode,
+                release_request=AsyncMock(),
+            )
+            scheduler = EncoderScheduler(
+                encoder,
+                send_sockets,
+                max_batch_size=1,
+                pipeline_depth=pipeline_depth,
+            )
+            scheduler.start()
+            with patch.object(encoder_runtime, "sock_send"):
+                submits = [
+                    asyncio.create_task(scheduler.submit(_image_request(f"r{i}")))
+                    for i in range(3)
+                ]
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                overlapped = list(started)
+                finish.set()
+                results = await asyncio.gather(*submits)
+            await scheduler.stop()
+            return scheduler.pipeline_depth, overlapped, results
+
+        return asyncio.run(run())
+
+    def test_a_single_rank_encoder_overlaps_batches(self):
+        depth, overlapped, results = self._run([], pipeline_depth=2)
+        self.assertEqual(depth, 2)
+        # Two batches in flight; the third waits for a slot.
+        self.assertEqual(overlapped, [["r0"], ["r1"]])
+        self.assertEqual(len(results), 3)
+
+    def test_tp_followers_keep_batches_in_order(self):
+        """TP followers replay batches one at a time, so rank 0 does too."""
+        depth, overlapped, results = self._run([Mock()], pipeline_depth=2)
+        self.assertEqual(depth, 1)
+        self.assertEqual(overlapped, [["r0"]])
+        self.assertEqual(len(results), 3)
+
+    def test_depth_one_keeps_batches_in_order(self):
+        depth, overlapped, _ = self._run([], pipeline_depth=1)
+        self.assertEqual(depth, 1)
+        self.assertEqual(overlapped, [["r0"]])
 
 
 class TestEncoderLoadBalancing(CustomTestCase):

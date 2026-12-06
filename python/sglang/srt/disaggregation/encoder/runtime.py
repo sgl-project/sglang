@@ -141,6 +141,13 @@ def _resolve_encoder_batch_policy(
     return max_batch_size, coalesce_same_turn
 
 
+def _encoder_pipeline_depth(encoder: "MMEncoder") -> int:
+    """The global embedding cache keeps one batch at a time."""
+    if encoder.mm_global_cache_enabled:
+        return 1
+    return envs.SGLANG_ENCODER_PIPELINE_DEPTH.get()
+
+
 # Minimal 32x32 black PNG for health check dummy encode
 MINIMUM_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="
 
@@ -158,6 +165,7 @@ class EncoderScheduler:
         max_batch_size: int,
         coalesce_same_turn: bool = False,
         request_timeout: float = server_module.ENCODER_REQ_TIMEOUT,
+        pipeline_depth: int = 1,
     ):
         self.encoder = encoder
         self.send_sockets = send_sockets
@@ -166,6 +174,11 @@ class EncoderScheduler:
         self.request_timeout = max(1.0, float(request_timeout))
         self.pending_queue: asyncio.Queue[PendingRequest] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task] = None
+        # Above 1, the next batch loads and preprocesses while the last one is
+        # on the device. TP followers replay batches one at a time.
+        self.pipeline_depth = max(1, int(pipeline_depth)) if not send_sockets else 1
+        self._batch_slots = asyncio.Semaphore(self.pipeline_depth)
+        self._batch_tasks: Set[asyncio.Task] = set()
 
     def start(self) -> None:
         if self._worker_task is None:
@@ -173,7 +186,8 @@ class EncoderScheduler:
             logger.info(
                 "EncoderScheduler started with "
                 f"max_batch_size={self.max_batch_size}, "
-                f"coalesce_same_turn={self.coalesce_same_turn}"
+                f"coalesce_same_turn={self.coalesce_same_turn}, "
+                f"pipeline_depth={self.pipeline_depth}"
             )
 
     async def stop(self) -> None:
@@ -182,6 +196,9 @@ class EncoderScheduler:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
+        for task in list(self._batch_tasks):
+            task.cancel()
+        await asyncio.gather(*self._batch_tasks, return_exceptions=True)
         # Reject any requests still queued so their HTTP handlers don't hang.
         while True:
             try:
@@ -230,28 +247,45 @@ class EncoderScheduler:
 
     async def _batch_worker(self) -> None:
         while True:
-            batch: List[PendingRequest] = []
+            # Take a slot before collecting, so requests that arrive while
+            # every slot is busy join one larger batch.
+            await self._batch_slots.acquire()
             try:
                 batch = await self._collect_batch()
-                groups: Dict[Modality, List[PendingRequest]] = defaultdict(list)
-                for p in batch:
-                    groups[
-                        Modality.from_str(p.request.get("modality", "image"))
-                    ].append(p)
-                for modality, group in groups.items():
-                    await self._dispatch_group(group, modality)
-            except asyncio.CancelledError:
-                for p in batch:
-                    if not p.future.done():
-                        p.future.set_exception(RuntimeError("EncoderScheduler stopped"))
+            except BaseException:
+                self._batch_slots.release()
                 raise
-            except Exception as e:
-                logger.error(
-                    f"Error in EncoderScheduler batch worker: {e}", exc_info=True
-                )
-                for p in batch:
-                    if not p.future.done():
-                        p.future.set_exception(e)
+            if self.pipeline_depth == 1:
+                try:
+                    await self._run_batch(batch)
+                finally:
+                    self._batch_slots.release()
+                continue
+            task = asyncio.create_task(self._run_batch(batch))
+            self._batch_tasks.add(task)
+            task.add_done_callback(self._batch_done)
+
+    def _batch_done(self, task: asyncio.Task) -> None:
+        self._batch_tasks.discard(task)
+        self._batch_slots.release()
+
+    async def _run_batch(self, batch: List[PendingRequest]) -> None:
+        try:
+            groups: Dict[Modality, List[PendingRequest]] = defaultdict(list)
+            for p in batch:
+                groups[Modality.from_str(p.request.get("modality", "image"))].append(p)
+            for modality, group in groups.items():
+                await self._dispatch_group(group, modality)
+        except asyncio.CancelledError:
+            for p in batch:
+                if not p.future.done():
+                    p.future.set_exception(RuntimeError("EncoderScheduler stopped"))
+            raise
+        except Exception as e:
+            logger.error(f"Error in EncoderScheduler batch worker: {e}", exc_info=True)
+            for p in batch:
+                if not p.future.done():
+                    p.future.set_exception(e)
 
     async def _dispatch_group(
         self,
@@ -300,7 +334,13 @@ class EncoderScheduler:
             # the collective broadcast and rank-0 execution under the same
             # lock, while allowing concurrent HTTP handlers to enqueue before
             # waiting on their individual futures.
-            async with self.encoder.encode_dispatch_lock:
+            # Overlapped batches share no collectives (no TP followers), and
+            # the forward thread keeps their device work in submission order.
+            async with (
+                self.encoder.encode_dispatch_lock
+                if self.pipeline_depth == 1
+                else contextlib.nullcontext()
+            ):
                 for sock in self.send_sockets:
                     sock_send(
                         sock,
@@ -1613,6 +1653,7 @@ async def run_dp_worker(
         send_sockets=[],
         max_batch_size=max_batch_size,
         coalesce_same_turn=coalesce_same_turn,
+        pipeline_depth=_encoder_pipeline_depth(enc),
     )
 
     ctx = zmq.asyncio.Context(2)
@@ -1813,6 +1854,7 @@ def launch_local_runtime(server_args: ServerArgs) -> EncoderRuntime:
         send_sockets,
         max_batch_size=max_batch_size,
         coalesce_same_turn=coalesce_same_turn,
+        pipeline_depth=_encoder_pipeline_depth(encoder),
     )
     return EncoderRuntime(
         encoder=encoder,

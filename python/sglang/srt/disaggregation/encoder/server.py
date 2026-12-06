@@ -1,6 +1,8 @@
 import asyncio
 import concurrent.futures
+import contextvars
 import ctypes
+import functools
 import hashlib
 import logging
 import os
@@ -27,6 +29,7 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessResult,
     _convert,
     _mm_grid_attrs,
+    bind_thread_to_device,
 )
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
@@ -498,6 +501,20 @@ def _feature_rows(feature) -> torch.Tensor:
     return feature.reshape(-1, feature.shape[-1])
 
 
+def _start_host_copy(
+    embedding: torch.Tensor,
+) -> Tuple[torch.Tensor, Optional[torch.cuda.Event]]:
+    """Queue a CUDA embedding's copy into pinned host memory without waiting
+    for it; return the host tensor and the event that marks the copy done."""
+    if not embedding.is_cuda:
+        return embedding.cpu(), None
+    host = torch.empty(embedding.shape, dtype=embedding.dtype, pin_memory=True)
+    host.copy_(embedding, non_blocking=True)
+    done = torch.cuda.Event()
+    done.record()
+    return host, done
+
+
 def _normalize_aux_value(val):
     """Normalize aux values to pickle types compatible with safe_pickle_loads.
 
@@ -628,6 +645,7 @@ class MMEncoder:
             model_config=self.model_config,
             model_preprocessor=getattr(self.model, "preprocess_mm_for_encoder", None),
             encoder_media_processor_config=encoder_media_processor_config,
+            gpu_id=self.gpu_id,
         )
         self.cache_namespace = build_processor_fingerprint(
             self.preprocessor,
@@ -640,6 +658,14 @@ class MMEncoder:
         self.scheduler_send_sockets = {}
         self.scheduler_send_locks = {}
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+        # Model forwards and their device-to-host copies run on one thread so
+        # the event loop keeps accepting, preprocessing and sending meanwhile.
+        self.forward_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="encoder-forward",
+            initializer=bind_thread_to_device,
+            initargs=(self.device, self.gpu_id),
+        )
 
         embedding_cache_size = int(os.environ.get("SGLANG_VLM_CACHE_SIZE_MB", "4096"))
         self.mm_cache = MultiModalStaticCache(embedding_cache_size * 1024 * 1024)
@@ -1010,6 +1036,33 @@ class MMEncoder:
             )
             for index in range(len(preprocess_result.grid_thw))
         ]
+
+    async def _forward_on_host(self, get_feature_fn, mm_items) -> torch.Tensor:
+        """Forward on the forward thread; the thread only queues the copy to
+        host, so it can launch the next batch while this one finishes."""
+
+        def forward():
+            with torch.inference_mode():
+                return _start_host_copy(_feature_rows(get_feature_fn(mm_items)))
+
+        loop = asyncio.get_running_loop()
+        embedding, done = await loop.run_in_executor(
+            self.forward_executor,
+            functools.partial(contextvars.copy_context().run, forward),
+        )
+        if done is not None:
+            await loop.run_in_executor(None, done.synchronize)
+        return embedding
+
+    async def _forward_on_device(self, get_feature_fn, mm_items) -> torch.Tensor:
+        def forward():
+            with torch.inference_mode():
+                return _feature_rows(get_feature_fn(mm_items))
+
+        return await asyncio.get_running_loop().run_in_executor(
+            self.forward_executor,
+            functools.partial(contextvars.copy_context().run, forward),
+        )
 
     def _encode_missing(
         self,
@@ -1750,10 +1803,10 @@ class MMEncoder:
                     modality,
                 )
                 forward_start = time.perf_counter()
-                with torch.inference_mode():
-                    mm_embedding = _feature_rows(ctx.get_feature_fn(mm_items))
-                    if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
+                forward = (
+                    self._forward_on_device if keep_on_gpu else self._forward_on_host
+                )
+                mm_embedding = await forward(ctx.get_feature_fn, mm_items)
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
                     encoder_metrics_collector.observe_model_forward(
                         time.perf_counter() - forward_start, modality=modality_str
@@ -1807,15 +1860,22 @@ class MMEncoder:
         rows = [None if entry is None else entry.embedding for entry in cached]
         missing = [index for index, row in enumerate(rows) if row is None]
         if missing:
-            new_rows = self._encode_missing(
-                ctx.mm_feature,
-                ctx.preprocess_result,
-                missing,
-                ctx.modality,
-                ctx.get_feature_fn,
+            mm_items = self._build_model_mm_items(
+                ctx.mm_feature, ctx.preprocess_result, missing, ctx.modality
+            )
+            forward_start = time.perf_counter()
+            new_embeddings = await self._forward_on_host(ctx.get_feature_fn, mm_items)
+            if encoder_metrics_collector is not None:
+                encoder_metrics_collector.observe_model_forward(
+                    time.perf_counter() - forward_start, modality=modality_str
+                )
+            token_counts = ctx.preprocess_result.token_counts
+            new_rows = self.slice_embedding(
+                new_embeddings, (token_counts[index] for index in missing)
             )
             for index, row in zip(missing, new_rows):
-                rows[index] = row.cpu()
+                # The cache keeps rows; a view would pin the whole batch buffer.
+                rows[index] = row.clone()
         mm_embedding = torch.cat(rows)
         self._validate_embedding_token_count(ctx, mm_embedding)
 
