@@ -310,25 +310,19 @@ class TestAscendContract(CustomTestCase):
         self.assertEqual(config.num_local_experts, K)
         self.assertFalse(config.no_combine)
 
-    def test_rejects_graphs_and_nz_weights_at_startup(self):
-        """The contract refuses, before the checkpoint loads, what the MVP cannot serve:
-        CUDA graphs (no device-side wave planning) and NZ weights (the host store must
-        equal the GPU rows verbatim)."""
-        module = "sglang.srt.hardware_backend.npu.moe.paged_experts."
-        with patch(module + "cuda_graph_fully_disabled", return_value=False):
-            with self.assertRaisesRegex(
-                RuntimeError, "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
-            ):
-                AscendRunnerContract().validate(_exec())
-        with patch(module + "cuda_graph_fully_disabled", return_value=True):
-            with patch.dict(os.environ):
-                os.environ.pop("SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT", None)
-                with self.assertRaisesRegex(
-                    RuntimeError, "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"
-                ):
-                    AscendRunnerContract().validate(_exec())
-            with patch.dict(os.environ, {"SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1"}):
-                AscendRunnerContract().validate(_exec())  # accepted: eager, ND weights
+    def test_validate_allows_graphs_and_nz_weights(self):
+        """With NPU device-side kernels and FRACTAL_NZ support, AscendRunnerContract
+        accepts graph execution and NZ weights while still enforcing deterministic-inference
+        restrictions inherited from CombiningContract."""
+        AscendRunnerContract().validate(_exec())
+        with self.assertRaisesRegex(RuntimeError, "--enable-deterministic-inference"):
+            AscendRunnerContract().validate(
+                SimpleNamespace(
+                    deterministic=SimpleNamespace(
+                        enable_deterministic_inference=True
+                    )
+                )
+            )
 
 
 class _FakeCombining(CombiningContract):

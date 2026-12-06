@@ -22,7 +22,6 @@ import torch
 logger = logging.getLogger(__name__)
 
 _MAX_GROUP_ENTRIES = 256
-_INT64_MAX = (1 << 63) - 1
 _ACL_BASE_FORMATS = (0, 1, 2)  # NCHW, NHWC, ND
 _ACL_MEMCPY_HOST_TO_DEVICE = 1
 _ACL_MEMCPY_DEVICE_TO_HOST = 2
@@ -84,6 +83,7 @@ def _build_triton_kernels():
         lastuse = tl.load(SlotLastuse + k_idx, mask=k_mask, other=0).to(tl.int64)
         slot_expert = tl.load(SlotExpert + k_idx, mask=k_mask, other=-1).to(tl.int32)
 
+        int64_max = 9223372036854775807
         n_miss = 0
         for i in range(T):
             e = tl.load(Topk + i).to(tl.int32)
@@ -92,9 +92,9 @@ def _build_triton_kernels():
                 if s < 0:
                     # Pick LRU slot not used in this step (lastuse != now); break ties by lowest slot id.
                     avail = k_mask & (lastuse != now)
-                    score = tl.where(avail, (lastuse << 16) | k_idx.to(tl.int64), _INT64_MAX)
+                    score = tl.where(avail, (lastuse << 16) | k_idx.to(tl.int64), int64_max)
                     best = tl.min(score, axis=0)
-                    if best < _INT64_MAX:
+                    if best < int64_max:
                         victim = (best & 0xFFFF).to(tl.int32)
                         old = tl.load(SlotExpert + victim).to(tl.int32)
                         if old >= 0 and old < E:
@@ -192,6 +192,7 @@ def _build_triton_kernels():
                 if sl >= 0 and sl < K:
                     keep_slot = keep_slot | (k_idx == sl)
 
+        int64_max = 9223372036854775807
         work3 = logits
         n = 0
         skipped = 0
@@ -204,9 +205,9 @@ def _build_triton_kernels():
                 sl = tl.load(ExpertSlot + idx).to(tl.int32)
                 if margin > MARGIN and sl < 0:
                     avail = k_mask & (~keep_slot)
-                    score = tl.where(avail, (lastuse << 16) | k_idx.to(tl.int64), _INT64_MAX)
+                    score = tl.where(avail, (lastuse << 16) | k_idx.to(tl.int64), int64_max)
                     best = tl.min(score, axis=0)
-                    if best < _INT64_MAX:
+                    if best < int64_max:
                         victim = (best & 0xFFFF).to(tl.int32)
                         old = tl.load(SlotExpert + victim).to(tl.int32)
                         if old >= 0 and old < E:
@@ -279,36 +280,67 @@ def _get_kernels():
     return _KERNELS
 
 
+def _query_dva(ptr: int, pinned: Optional[torch.Tensor] = None) -> int:
+    """Resolve the device-visible address (DVA) for a registered host pointer."""
+    # 1. Try sgl-kernel-npu's host_memory table (used by AclHostMemoryBackend / MemfabricHostMemoryBackend).
+    try:
+        from sgl_kernel_npu.operators.mem_cache.memfabric import host_memory as hm
+
+        for fn_name in ("get_device_pointer", "get_dva"):
+            fn = getattr(hm, fn_name, None)
+            if fn is not None:
+                arg = pinned if (pinned is not None and fn_name == "get_device_pointer") else ptr
+                dva = int(fn(arg))
+                if dva > 0:
+                    return dva
+    except Exception:
+        pass
+
+    # 2. Try ACL runtime DVA lookup (valid for aclrtHostRegister-mapped memory).
+    try:
+        import acl
+
+        ret = acl.rt.host_get_device_pointer(ptr, 0)
+        if isinstance(ret, tuple):
+            dev_ptr, rc = ret[0], ret[1]
+            if rc == 0 and dev_ptr:
+                return int(dev_ptr)
+        elif ret:
+            return int(ret)
+    except Exception:
+        pass
+
+    # 3. Only query memfabric_hybrid.offload when the MemFabric host-memory backend is active,
+    #    avoiding noisy GetDva C++ errors on ACL-registered buffers.
+    try:
+        from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+            memfabric_host_memory_enabled,
+        )
+
+        if memfabric_host_memory_enabled():
+            from memfabric_hybrid import offload
+
+            dva = int(offload.get_dva(ptr))
+            if dva > 0:
+                return dva
+    except Exception:
+        pass
+
+    return 0
+
+
 def alloc_pinned_npu_host(shape, dtype: torch.dtype) -> torch.Tensor:
-    """Allocate pinned host memory on NPU, registering DVA when MemFabric is available."""
+    """Allocate pinned host memory on NPU, registering DVA when available."""
     nbytes = math.prod(shape) * dtype.itemsize
     if nbytes == 0:
         return torch.empty(shape, dtype=dtype, device="cpu")
-    try:
-        from memfabric_hybrid import offload  # noqa: F401
-        import acl
-
-        # Prefer torch_npu's pinned host allocator (aclrtMallocHost) and try to
-        # query/register DVA if supported; fallback transparently to plain pinned.
-        tensor = torch.empty(shape, dtype=dtype, pin_memory=True)
-        ptr = tensor.data_ptr()
-        try:
-            dva = int(offload.get_dva(ptr))
-            if dva > 0:
-                _HOST_DVA_MAP[ptr] = dva
-        except Exception:
-            try:
-                dev_ptr = acl.rt.host_get_device_pointer(ptr, 0)
-                if isinstance(dev_ptr, tuple):
-                    dev_ptr = dev_ptr[0]
-                if dev_ptr:
-                    _HOST_DVA_MAP[ptr] = int(dev_ptr)
-            except Exception:
-                pass
+    tensor = torch.empty(shape, dtype=dtype, pin_memory=True)
+    ptr = tensor.data_ptr()
+    dva = _query_dva(ptr, tensor)
+    if dva > 0:
+        _HOST_DVA_MAP[ptr] = dva
         weakref.finalize(tensor, _HOST_DVA_MAP.pop, ptr, None)
-        return tensor
-    except Exception:
-        return torch.empty(shape, dtype=dtype, pin_memory=True)
+    return tensor
 
 
 def npu_host_device_pointer(pinned: torch.Tensor) -> int:
@@ -316,25 +348,11 @@ def npu_host_device_pointer(pinned: torch.Tensor) -> int:
     ptr = pinned.data_ptr()
     if ptr in _HOST_DVA_MAP:
         return _HOST_DVA_MAP[ptr]
-    try:
-        from memfabric_hybrid import offload
-
-        dva = int(offload.get_dva(ptr))
-        if dva > 0:
-            _HOST_DVA_MAP[ptr] = dva
-            return dva
-    except Exception:
-        pass
-    try:
-        import acl
-
-        ret = acl.rt.host_get_device_pointer(ptr, 0)
-        dev_ptr = ret[0] if isinstance(ret, tuple) else ret
-        if dev_ptr:
-            _HOST_DVA_MAP[ptr] = int(dev_ptr)
-            return int(dev_ptr)
-    except Exception:
-        pass
+    dva = _query_dva(ptr, pinned)
+    if dva > 0:
+        _HOST_DVA_MAP[ptr] = dva
+        weakref.finalize(pinned, _HOST_DVA_MAP.pop, ptr, None)
+        return dva
     # Fallback to host pointer (valid for host-side ACL batch copies or unified setups).
     return ptr
 
