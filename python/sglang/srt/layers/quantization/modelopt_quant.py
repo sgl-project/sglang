@@ -2426,6 +2426,61 @@ def _compute_gemm1_alphas(
     return g1_alphas, g1_alphas_up
 
 
+def _pad_nvfp4_gated_moe_weights_for_swizzle(
+    w13_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+    *,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pad each logical w13 half and the matching w2 input channels.
+
+    ``swizzle_blockscale`` aligns the fused w13 row dimension to 128. Gated
+    activations split those rows into two equal projections, so each half must
+    be aligned to 64 before swizzling to keep the gate/up boundary intact.
+    """
+    total_rows = w13_weight.shape[1]
+    if total_rows % 2 != 0:
+        raise ValueError(f"Expected an even gated w13 row count, got {total_rows}.")
+    if w13_weight_scale.shape[1] != total_rows:
+        raise ValueError(
+            "w13 weight and block-scale rows must match before NVFP4 padding, "
+            f"got {total_rows} and {w13_weight_scale.shape[1]}."
+        )
+
+    intermediate_size = total_rows // 2
+    if w2_weight.shape[-1] * 2 != intermediate_size:
+        raise ValueError(
+            "w2 packed-weight width does not match the w13 intermediate size: "
+            f"{w2_weight.shape[-1]} * 2 != {intermediate_size}."
+        )
+    if w2_weight_scale.shape[-1] * group_size != intermediate_size:
+        raise ValueError(
+            "w2 block-scale width does not match the w13 intermediate size: "
+            f"{w2_weight_scale.shape[-1]} * {group_size} != {intermediate_size}."
+        )
+
+    padded_intermediate_size = round_up(intermediate_size, 64)
+    pad_size = padded_intermediate_size - intermediate_size
+    if pad_size == 0:
+        return w13_weight, w13_weight_scale, w2_weight, w2_weight_scale
+
+    def _pad_w13_halves(tensor: torch.Tensor) -> torch.Tensor:
+        halves = tensor.split(intermediate_size, dim=1)
+        return torch.cat(
+            [torch.nn.functional.pad(half, (0, 0, 0, pad_size)) for half in halves],
+            dim=1,
+        )
+
+    return (
+        _pad_w13_halves(w13_weight),
+        _pad_w13_halves(w13_weight_scale),
+        torch.nn.functional.pad(w2_weight, (0, pad_size // 2)),
+        torch.nn.functional.pad(w2_weight_scale, (0, pad_size // group_size)),
+    )
+
+
 def _worker_device_capability() -> Tuple[int, int]:
     # The GPU this worker runs on, which is not device 0 under --base-gpu-id.
     return get_device_capability(torch.cuda.current_device())
@@ -2446,23 +2501,6 @@ def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
     return backend.is_flashinfer_megamoe() or (
         backend.is_flashinfer_cutedsl() and not get_moe_a2a_backend().is_deepep()
     )
-
-
-def _check_implicit_cutlass_gated_rows(intermediate_size_per_partition: int) -> None:
-    # swizzle_blockscale pads the 2 x I gate/up rows to a multiple of 128, and
-    # CUTLASS weight prep cannot pad a gated layer's halves separately.
-    if intermediate_size_per_partition % 64 != 0:
-        raise ValueError(
-            "NVFP4 MoE layers run on flashinfer_cutlass here without "
-            "flashinfer_cutlass being passed for this model (--moe-runner-backend, "
-            "or --speculative-moe-runner-backend for a draft model), and it needs "
-            "each rank's gate/up rows to be a multiple of 128, so an intermediate "
-            "size per rank that is a multiple of 64, not "
-            f"{intermediate_size_per_partition}. Padding gated layers for "
-            "FlashInfer CUTLASS is a pending fix; until it lands, choose a tensor "
-            "parallel size, or an expert parallel size equal to it, that gives a "
-            "per-rank intermediate size that is a multiple of 64."
-        )
 
 
 def _check_implicit_cutlass_global_scales(w13_weight_scale_2: torch.Tensor) -> None:
@@ -2514,9 +2552,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
         # Weight prep and the runner both follow this one resolution of auto.
         self._moe_runner_backend = self._resolve_moe_runner_backend(moe_runner_backend)
-        # A CUTLASS backend the user did not pick for this model, target or
-        # draft (auto, the modelopt_fp4 default on SM110/SM120, a model
-        # default), must not take layers it cannot run yet.
+        # Implicit CUTLASS must reject checkpoints with separate gate/up
+        # global scales because the runner applies one scale to both halves.
         self._implicit_cutlass = (
             self._moe_runner_backend.is_flashinfer_cutlass()
             and not is_moe_runner_backend_explicit(backend=self._moe_runner_backend)
@@ -2538,7 +2575,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         """The explicit backend, or what ``auto`` means on this worker's GPU for
         W4A4 and W4A16 layers alike: Marlin on SM80 to SM99, TRT-LLM on
         SM100-family GPUs and FlashInfer CUTLASS on SM11x and SM12x.
-        Layers that an unrequested CUTLASS cannot run yet stop at load."""
+        """
         backend = moe_runner_backend
         if backend.is_auto():
             capability = _worker_device_capability() if is_cuda() else (0, 0)
@@ -2670,8 +2707,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "flashinfer_cutlass does not support per-token NVFP4 activation "
                 "scales; unset SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION."
             )
-        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
-            _check_implicit_cutlass_gated_rows(intermediate_size_per_partition)
         # TODO(ch-wan): check if this is needed
         layer.intermediate_size_per_partition = intermediate_size_per_partition
         layer.params_dtype = params_dtype
@@ -3118,6 +3153,27 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 )
             }
         )
+
+        if layer.moe_runner_config.is_gated and self.enable_flashinfer_cutlass_moe:
+            padded_weights = _pad_nvfp4_gated_moe_weights_for_swizzle(
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                group_size=self.quant_config.group_size,
+            )
+            for name, padded_weight in zip(
+                (
+                    "w13_weight",
+                    "w13_weight_scale",
+                    "w2_weight",
+                    "w2_weight_scale",
+                ),
+                padded_weights,
+            ):
+                if padded_weight is not getattr(layer, name):
+                    copy_or_rebind_param(layer, name, padded_weight)
+
         block_size = 16
         # Validate weight scales
         assert_dim = 2 if layer.moe_runner_config.is_gated else 1
@@ -3202,11 +3258,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             w13_weight = layer.w13_weight
             intermediate_size_pad = w13_blockscale_swizzled.size(1) - w13_weight.size(1)
             if intermediate_size_pad:
-                # padding gated activations will require to split w1 and w3
-                # and pad them individually
                 assert not layer.moe_runner_config.is_gated, (
-                    "The intermediate size required padding, "
-                    "but padding is also implemented for gated activations"
+                    "Gated NVFP4 MoE requires separate gate/up padding before swizzling."
                 )
 
                 copy_or_rebind_param(
