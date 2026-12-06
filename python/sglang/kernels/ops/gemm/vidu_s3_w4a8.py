@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from Vidu S3 (transformer/triton_ops/w4a8.py).
-"""W4A8 inference: rowwise activation quantization and an INT8 tensor-core GEMM.
+"""W4A8 inference with rowwise activation quantization and an integer dot product.
 
 Weights are sign-magnitude G16 values in planar K128 storage. Each output
 channel has one FP32 scale; each input channel has one FP32 inverse smoothing
@@ -43,6 +43,33 @@ def quantize_rows(
     tl.store(ROW_SCALE + row, scale)
 
 
+# 2**17 products of (-128) * (-128) would reach the signed INT32 limit.
+INT32_DOT_K_LIMIT = 1 << 17
+
+
+@triton.jit
+def expand_w4a8(nibble, scale, SINGLE_K_TILE: tl.constexpr):
+    magnitude = (nibble & 7) * scale
+    if SINGLE_K_TILE:
+        # A single K tile can make Triton move the sign predicate through
+        # shared memory. Use a byte-representable sign for that layout.
+        return (magnitude * (1 - 2 * (nibble >> 3))).to(tl.int8)
+    return tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
+
+
+@triton.jit
+def add_w4a8_tile(a, b, accumulator, EXACT_BF16_DOT: tl.constexpr):
+    if EXACT_BF16_DOT:
+        # BF16 represents each signed byte, and FP32 represents every K128
+        # partial sum (at most 2**21 in magnitude). Add each tile in INT32
+        # because the full projection can exceed the exact FP32 integer range.
+        tl.static_assert(a.shape[1] == 128)
+        partial = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16), out_dtype=tl.float32)
+        return accumulator + partial.to(tl.int32)
+    else:
+        return tl.dot(a, b, accumulator, out_dtype=tl.int32)
+
+
 @triton.jit
 def packed_matmul(
     QUANTIZED,
@@ -57,6 +84,7 @@ def packed_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    EXACT_BF16_DOT: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -87,9 +115,8 @@ def packed_matmul(
             columns[None, :] < N,
             other=0,
         ).to(tl.int32)
-        magnitude = (nibble & 7) * scale
-        b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
-        accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+        b = expand_w4a8(nibble, scale, PADDED_K == BLOCK_K)
+        accumulator = add_w4a8_tile(a, b, accumulator, EXACT_BF16_DOT)
 
     row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
     channel_scale = tl.load(CHANNEL_SCALE + columns, columns < N, other=0)
@@ -133,6 +160,7 @@ def packed_matmul_into(
 ) -> None:
     m, n = output.shape
     block_m, block_n, stages = 16, 64, 3
+    exact_bf16_dot = False
     if (
         m >= 128
         and n >= 1024
@@ -140,6 +168,7 @@ def packed_matmul_into(
     ):
         # Reuse each unpacked K128 weight tile across more video tokens on B300.
         block_m, block_n, stages = 64, 128, 2
+        exact_bf16_dot = quantized.shape[1] < INT32_DOT_K_LIMIT
     packed_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         row_scale,
@@ -153,6 +182,7 @@ def packed_matmul_into(
         block_m,
         block_n,
         128,
+        EXACT_BF16_DOT=exact_bf16_dot,
         num_warps=4,
         num_stages=stages,
         enable_fp_fusion=False,

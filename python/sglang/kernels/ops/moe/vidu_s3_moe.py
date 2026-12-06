@@ -10,6 +10,12 @@ import triton.language as tl
 from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
+from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
+    INT32_DOT_K_LIMIT,
+    add_w4a8_tile,
+    expand_w4a8,
+)
+
 
 class ExpertRouting(NamedTuple):
     token_indices: Tensor
@@ -19,8 +25,8 @@ class ExpertRouting(NamedTuple):
     tile_offsets: Tensor  # [experts + 1], exclusive prefix of row tiles.
 
 
-def expert_tile_rows(rows: int, experts: int) -> int:
-    if rows >= 48 * experts:
+def expert_tile_rows(rows: int, experts: int, *, sm103: bool = False) -> int:
+    if rows >= (16 if sm103 else 48) * experts:
         return 64
     return 32 if rows >= 16 * experts else 16
 
@@ -128,7 +134,11 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
             cursors,
             num_experts,
             triton.next_power_of_2(num_experts),
-            expert_tile_rows(routes, num_experts),
+            expert_tile_rows(
+                routes,
+                num_experts,
+                sm103=torch.cuda.get_device_capability(indices.device) == (10, 3),
+            ),
         )
         if routes:
             scatter_routes[(triton.cdiv(routes, 256),)](
@@ -197,6 +207,7 @@ def grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    EXACT_BF16_DOT: tl.constexpr = False,
 ):
     tile = tl.program_id(1 if BLOCK_M == 64 else 0)
     if tile < tl.load(TILE_OFFSETS + EXPERTS):
@@ -241,9 +252,8 @@ def grouped_matmul(
                 columns[None, :] < N,
                 other=0,
             ).to(tl.int32)
-            magnitude = (nibble & 7) * scale
-            b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
-            accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+            b = expand_w4a8(nibble, scale, PADDED_K == BLOCK_K)
+            accumulator = add_w4a8_tile(a, b, accumulator, EXACT_BF16_DOT)
         row_scale = tl.load(ROW_SCALE + rows, rows < last_row, other=0)
         channel_scale = tl.load(
             CHANNEL_SCALE + expert * N + columns, columns < N, other=0
@@ -342,9 +352,14 @@ def grouped_w4a8_linear(
     x = x.contiguous()
     output = torch.empty((rows, n), device=x.device, dtype=x.dtype)
     if rows:
-        block_m = expert_tile_rows(rows, experts)
+        sm103 = torch.cuda.get_device_capability(x.device) == (10, 3)
+        block_m = expert_tile_rows(rows, experts, sm103=sm103)
+        exact_bf16_dot = (
+            sm103 and block_m == 64 and n >= 512 and 512 <= padded_k < INT32_DOT_K_LIMIT
+        )
+        block_n = 128 if exact_bf16_dot else 64
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
-        col_tiles = triton.cdiv(n, 64)
+        col_tiles = triton.cdiv(n, block_n)
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
         with torch.cuda.device(x.device):
             quantized, row_scale = quantize_grouped_rows(
@@ -364,8 +379,9 @@ def grouped_w4a8_linear(
                 padded_k,
                 experts.bit_length(),
                 block_m,
-                64,
+                block_n,
                 128,
+                EXACT_BF16_DOT=exact_bf16_dot,
                 num_warps=4,
                 num_stages=3,
                 enable_fp_fusion=False,

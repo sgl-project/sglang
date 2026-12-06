@@ -52,6 +52,49 @@ class TestViduS3MoE(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "positive"):
             dispatch(ids, 0)
 
+    def test_grouped_w4a8_cancellation_with_uneven_experts(self):
+        for k in (128, 4096):
+            with self.subTest(k=k):
+                self._check_grouped_w4a8_cancellation(k)
+
+    def _check_grouped_w4a8_cancellation(self, k):
+        tokens, experts, n = 129, 4, 513
+        ids = torch.tensor([0] * 70 + [2] * 57 + [3] * 2, device="cuda")[:, None]
+        routing = dispatch(ids, experts)
+        x = torch.full((tokens, k), 127.0, device="cuda")
+        x[:, -1] = torch.arange(tokens, device="cuda") % 128
+        packed = torch.full(
+            (experts, n, k // 2), 0x11, dtype=torch.uint8, device="cuda"
+        )
+        if k == 128:
+            packed.fill_(0x91)
+        else:
+            packed[:, :, k // 4 :] = 0x99
+        scales = torch.full(
+            (experts, n, k // 16), 127, dtype=torch.uint8, device="cuda"
+        )
+        channels = (
+            torch.arange(1, experts + 1, device="cuda", dtype=torch.float32)[:, None]
+            .expand(experts, n)
+            .contiguous()
+        )
+        channels[:, -1] *= 0.5
+        # Every positive weight in the first half cancels its negative in the
+        # second half, except at the modified last input. One expert is empty.
+        expected = (127 - x[:, -1:]) * 127 * channels[ids[:, 0]]
+        out = grouped_w4a8_linear(
+            x,
+            packed,
+            scales,
+            channels,
+            torch.ones(experts, k, device="cuda"),
+            routing,
+            gather=True,
+        )
+        torch.testing.assert_close(
+            out[routing.reverse_indices[:, 0].long()], expected, rtol=0, atol=0
+        )
+
     def test_dispatch_grouped_linear_and_combine_match_per_expert(self):
         gen = torch.Generator(device="cuda").manual_seed(47)
         experts, tokens, k, n = 4, 9, 135, 17

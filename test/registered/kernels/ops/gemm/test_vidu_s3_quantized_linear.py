@@ -4,7 +4,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_linear, int8_matmul
-from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_linear
+from sglang.kernels.ops.gemm.vidu_s3_w4a8 import packed_matmul_into, w4a8_linear
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -14,21 +14,23 @@ register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-la
 class TestViduS3QuantizedLinear(CustomTestCase):
     def test_w4a8_planar_sign_magnitude_and_zero_padding(self):
         # Include partial edge tiles on both the small and large projection paths.
-        for m, n in ((5, 19), (129, 1025)):
-            with self.subTest(m=m, n=n):
-                self._check_w4a8(m, n)
+        for m, n, k in ((5, 19, 128), (5, 19, 193), (129, 1025, 193)):
+            with self.subTest(m=m, n=n, k=k):
+                self._check_w4a8(m, n, k)
 
-    def _check_w4a8(self, m, n):
+    def _check_w4a8(self, m, n, k):
         # K=193 exercises both nibble planes and a partial final K128 block.
-        k = 193
+        padded = (k + 127) // 128 * 128
         gen = torch.Generator().manual_seed(42)
-        w = torch.randint(-7, 8, (n, 256), generator=gen)
+        w = torch.randint(-7, 8, (n, padded), generator=gen)
         nibble = w.abs() | ((w < 0).int() << 3)
-        low, high = nibble.reshape(n, 2, 128).chunk(2, dim=-1)
+        low, high = nibble.reshape(n, -1, 128).chunk(2, dim=-1)
         packed = (low | (high << 4)).byte().reshape(n, -1).cuda()
-        scale = torch.randint(1, 12, (n, 16), generator=gen, dtype=torch.uint8)
+        scale = torch.randint(
+            1, 12, (n, padded // 16), generator=gen, dtype=torch.uint8
+        )
         channel = torch.rand(n, generator=gen) / 128
-        smooth = torch.rand(256, generator=gen) + 1
+        smooth = torch.rand(padded, generator=gen) + 1
         x = torch.randn(m, k, generator=gen).bfloat16()
         values = x.float() * smooth[:k]
         row = values.abs().amax(1, keepdim=True).clamp_min(1e-8) * (1 / 127)
@@ -39,6 +41,36 @@ class TestViduS3QuantizedLinear(CustomTestCase):
             x.cuda(), packed, scale.cuda(), channel.cuda(), smooth.cuda()
         )
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    def test_w4a8_integer_accumulation_across_k_tiles(self):
+        m, n, k = 129, 1025, 4096
+        # The first half alone exceeds 2**24. Cancellation brings the final
+        # sum back to 127, exposing any loss of low bits between K tiles.
+        a = torch.full((m, k), 127, dtype=torch.int8)
+        a[0, -1] = 126
+        a[-1, ::2] = -128
+        packed = torch.full((n, k // 2), 0x11, dtype=torch.uint8)
+        packed[:, k // 4 :] = 0x99
+        group = torch.full((n, k // 16), 127, dtype=torch.uint8)
+        # The INT8 dequantization cast wraps 128 to -128 in both nibble planes.
+        packed[-1] = 0x11
+        group[-1] = 128
+        weights = torch.full((2, k), 127, dtype=torch.int32)
+        weights[0, k // 2 :] = -127
+        weights[1] = -128
+        rows, cols = [0, 1, m - 1], [0, n - 1]
+        expected = (a[rows].int() @ weights.T).float()
+        self.assertEqual(expected[0, 0].item(), 127)
+        out = torch.empty((m, n), device="cuda", dtype=torch.float32)
+        packed_matmul_into(
+            a.cuda(),
+            torch.ones(m, device="cuda"),
+            packed.cuda(),
+            group.cuda(),
+            torch.ones(n, device="cuda"),
+            out,
+        )
+        torch.testing.assert_close(out[rows][:, cols].cpu(), expected, rtol=0, atol=0)
 
     def test_w8a8_independent_scales_per_k_group(self):
         for m, n in ((7, 13), (513, 129)):
