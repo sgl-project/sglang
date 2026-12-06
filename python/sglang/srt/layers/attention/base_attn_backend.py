@@ -160,6 +160,16 @@ class AttentionBackend(ABC):
         reads and writes must follow the swap."""
         return self.token_to_kv_pool.layer_router
 
+    def get_fused_rope_q_dtype(
+        self, layer, forward_batch, key_cache, value_cache
+    ) -> Optional[torch.dtype]:
+        """Request a prepared Q from the fused writer, or keep its input dtype.
+
+        Only the consuming backend may opt into a different Q representation.
+        Backends that delegate attention must delegate this request identically.
+        """
+        return None
+
     def get_fused_kv_write_buffers(
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:

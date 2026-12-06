@@ -105,6 +105,11 @@ class HybridAttnBackend(AttentionBackend):
         backend = self._select_backend(forward_batch.forward_mode)
         return backend._snapshot_prefill_shared_reads(forward_batch)
 
+    def get_fused_rope_q_dtype(self, layer, forward_batch, key_cache, value_cache):
+        return self._select_backend(forward_batch.forward_mode).get_fused_rope_q_dtype(
+            layer, forward_batch, key_cache, value_cache
+        )
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         return self._select_backend(
             forward_batch.forward_mode
