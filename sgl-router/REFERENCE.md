@@ -266,7 +266,7 @@ and fan-out requests go to decode at once.
 
 ### Retries
 
-`--retry-max-attempts N` (default 1, which disables retries; 3 is typical) lets
+`--retry-max-attempts N` (default 2; 1 disables retries) lets
 a request that fails before any response reaches the client be sent again to a
 worker it has not tried yet. A failure is a transport error, an open circuit
 breaker, a 5xx, a 429, or a timeout: `--request-timeout-secs` bounds a whole
@@ -285,7 +285,8 @@ Each retry first waits out a jittered exponential backoff: a random delay in
 `[d/2, d]`, where `d` starts at `--retry-initial-backoff-ms` (default 50),
 doubles per retry, and is capped at `--retry-max-backoff-ms` (default 2000).
 Set the initial backoff to 0 to retry immediately. A backoff never waits past
-the request's stale deadline.
+the request's stale deadline, and none is taken when no untried worker is
+registered: the last failure returns at once.
 
 Separately, a send whose pooled HTTP/1.1 connection the worker closed before
 answering (reset, broken pipe or EOF) is repeated once, immediately, on the same

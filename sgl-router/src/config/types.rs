@@ -25,6 +25,7 @@ pub struct ProxyConfig {
     /// Maximum silence between streamed upstream chunks before the stream fails.
     pub stream_idle_timeout_secs: u64,
     /// Dispatch attempts per request, including the first; 1 disables retries.
+    /// Defaults to 2: one retry on a worker the request has not tried.
     pub max_attempts: NonZeroU32,
     /// Backoff before the first retry, doubling per retry up to `max_backoff_ms`.
     pub initial_backoff_ms: u64,
@@ -65,7 +66,7 @@ impl Default for ProxyConfig {
         Self {
             request_timeout_secs: default_proxy_request_timeout_secs(),
             stream_idle_timeout_secs: 180,
-            max_attempts: NonZeroU32::MIN,
+            max_attempts: NonZeroU32::new(2).unwrap(),
             initial_backoff_ms: 50,
             max_backoff_ms: 2000,
             decode_dispatch_limit: None,
