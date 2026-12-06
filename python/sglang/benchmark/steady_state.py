@@ -87,8 +87,8 @@ def find_steady_state_window(
         if next_time > event_time:
             intervals.append((event_time, next_time, concurrency))
 
-    peak_concurrency = max((item[2] for item in intervals), default=0)
-    threshold = max(1, int(np.ceil(peak_concurrency * concurrency_ratio)))
+    run_peak_concurrency = max((item[2] for item in intervals), default=0)
+    threshold = max(1, int(np.ceil(run_peak_concurrency * concurrency_ratio)))
 
     spans: List[Tuple[float, float]] = []
     span_start: Optional[float] = None
@@ -109,12 +109,17 @@ def find_steady_state_window(
 
     # max() keeps the first span when durations tie, making selection deterministic.
     window_start, window_end = max(spans, key=lambda span: span[1] - span[0])
+    window_peak_concurrency = max(
+        active_requests
+        for start, end, active_requests in intervals
+        if start < window_end and end > window_start
+    )
     return SteadyStateWindow(
         start=window_start,
         end=window_end,
         duration=window_end - window_start,
         concurrency_threshold=threshold,
-        peak_concurrency=peak_concurrency,
+        peak_concurrency=window_peak_concurrency,
     )
 
 
