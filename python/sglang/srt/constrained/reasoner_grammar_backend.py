@@ -16,7 +16,7 @@
 import logging
 from collections import OrderedDict
 from concurrent.futures import Future
-from typing import Callable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
@@ -128,6 +128,8 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self._implicit_end_rejected: List[Optional[bool]] = [None] * len(
             self._implicit_end_matchers
         )
+        # Whether the inner grammar rejects each respelling probed for the mask.
+        self._respelling_rejected: Dict[Tuple[int, ...], bool] = {}
 
     def maybe_init_reasoning(self, reasoning: bool):
         self._matched_think_end_tokens = 0
@@ -296,19 +298,39 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self.reasoning_in_grammar or self.grammar is None:
             return []
         blocked: List[int] = []
-        matches, _ = self._implicit_end_state
+        matches, recent = self._implicit_end_state
         for i, ids in enumerate(self._implicit_end_ids):
-            if matches[i] != len(ids) - 1:
-                continue
-            if self._implicit_end_rejected[i] is None:
-                # While thinking the inner grammar has consumed nothing, so a copy
-                # probes its start state without touching it.
-                self._implicit_end_rejected[
-                    i
-                ] = not self.grammar.copy().try_accept_tokens(list(ids))
-            if self._implicit_end_rejected[i]:
+            if matches[i] == len(ids) - 1:
+                if self._implicit_end_rejected[i] is None:
+                    # While thinking the inner grammar has consumed nothing, so a
+                    # copy probes its start state without touching it.
+                    self._implicit_end_rejected[
+                        i
+                    ] = not self.grammar.copy().try_accept_tokens(list(ids))
+                if self._implicit_end_rejected[i]:
+                    blocked.append(ids[-1])
+            elif self._next_respells_rejected_implicit_end(i, recent):
+                # The reasoning parser would end the thinking at this spelling
+                # too, so its last token is masked like the encoded one's.
                 blocked.append(ids[-1])
         return blocked
+
+    def _next_respells_rejected_implicit_end(
+        self, index: int, recent: Optional[Tuple[int, ...]]
+    ) -> bool:
+        """Whether the implicit end's last token would complete another spelling
+        of it that the inner grammar rejects."""
+        ids = self._implicit_end_ids[index]
+        if recent is None or recent[0] != ids[0] or len(recent) >= self._respelling_cap:
+            return False
+        spelling = (*recent, ids[-1])
+        if spelling == ids or not self._respells_implicit_end(index, spelling):
+            return False
+        rejected = self._respelling_rejected.get(spelling)
+        if rejected is None:
+            rejected = not self.grammar.copy().try_accept_tokens(list(spelling))
+            self._respelling_rejected[spelling] = rejected
+        return rejected
 
     def rollback_state(self):
         if self._is_thinking():
@@ -505,6 +527,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         new_obj._implicit_end_history = list(self._implicit_end_history)
         new_obj._tool_start_prefix_len = self._tool_start_prefix_len
         new_obj._implicit_end_rejected = list(self._implicit_end_rejected)
+        new_obj._respelling_rejected = dict(self._respelling_rejected)
         new_obj._finished = self._finished
         new_obj.current_token = self.current_token
         new_obj.reasoning_in_grammar = self.reasoning_in_grammar

@@ -1225,6 +1225,39 @@ class TestRespelledImplicitEnd(CustomTestCase):
         self.assertTrue(obj._is_thinking())
         self.assertEqual(obj.grammar.tokens, [])
 
+    class _RejectingGrammar(_RecordingGrammar):
+        """Rejects its rejected token in copies too, as a real grammar would."""
+
+        def copy(self):
+            result = type(self)()
+            result.tokens = list(self.tokens)
+            result.rejected_token = self.rejected_token
+            return result
+
+    def test_mask_blocks_the_last_token_of_a_rejected_respelling(self):
+        """A split channel name the inner grammar rejects must be masked like the
+        encoded one, or the parser ends thinking while the grammar stays out."""
+        for rejected, prefix, blocked in (
+            (self._RES, [self._OPEN, self._RES, self._PONSE], [self._SEP]),
+            (self._RESPONSE, [self._OPEN, self._RESPONSE], [self._SEP]),
+            (self._RES, [self._OPEN, self._RES], []),
+            (self._RES, [self._OPEN, self._PONSE], []),
+            (None, [self._OPEN, self._RES, self._PONSE], []),
+        ):
+            with self.subTest(rejected=rejected, prefix=prefix):
+                obj = self._make_object()
+                obj.grammar = self._RejectingGrammar()
+                obj.grammar.rejected_token = rejected
+                obj.accept_token(self._OTHER)
+                for token in prefix:
+                    obj.accept_token(token)
+                self.assertTrue(obj._is_thinking())
+                self.assertEqual(obj._rejected_implicit_end_next_tokens(), blocked)
+                # A copy, as the scheduler makes, masks the same way.
+                self.assertEqual(
+                    obj.copy()._rejected_implicit_end_next_tokens(), blocked
+                )
+
     def test_rollback_matches_fresh_replay(self):
         """Every sequence over the marker tokens, rolled back by any amount,
         leaves the state a fresh replay of the kept tokens reaches."""
