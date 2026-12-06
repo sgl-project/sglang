@@ -22,7 +22,7 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
-use sglang_processor::{ToolConstraint, parse_tool_calls, tool_constraint};
+use sglang_processor::{ToolConstraint, parse_tool_calls_constrained, tool_constraint};
 
 use crate::api_server::core::CoreOutput;
 use crate::message::sampling::SamplingParams;
@@ -37,6 +37,24 @@ pub(super) fn apply_tool_constraint(
 ) -> Result<(), String> {
     let constraint = tool_constraint(parser, tool_choice, tools, parallel_tool_calls)
         .map_err(|error| error.to_string())?;
+    let has_existing = sampling.regex.is_some()
+        || sampling.ebnf.is_some()
+        || sampling.structural_tag.is_some()
+        || sampling.json_schema.is_some();
+    if constraint.is_some() && has_existing {
+        if matches!(
+            tool_choice,
+            DynamoToolChoice::Required | DynamoToolChoice::Named(_)
+        ) {
+            return Err(
+                "tool_choice 'required' or a named tool cannot be combined with \
+                 response_format, regex, or ebnf: the tool-call constraint and the \
+                 output constraint cannot both be honored."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
     match constraint {
         Some(ToolConstraint::StructuralTag(tag)) => sampling.structural_tag = Some(tag),
         Some(ToolConstraint::JsonSchema(schema)) => sampling.json_schema = Some(schema),
@@ -78,10 +96,22 @@ pub(crate) async fn parse_chat_tool_calls(
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
+    parse_chat_tool_calls_constrained(content, parser, tools, parallel_tool_calls, false).await
+}
+
+/// Parse tool calls out of a completed (unary) generation's content, enabling
+/// constrained-grammar shielding when `constrained` (`parser/response_template.py`).
+pub(crate) async fn parse_chat_tool_calls_constrained(
+    content: String,
+    parser: Option<&str>,
+    tools: Option<&[ToolDefinition]>,
+    parallel_tool_calls: bool,
+    constrained: bool,
+) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
     let Some(parser) = parser else {
         return (content, None);
     };
-    match parse_tool_calls(parser, &content, tools).await {
+    match parse_tool_calls_constrained(parser, &content, tools, constrained).await {
         Ok((mut calls, normal)) if !calls.is_empty() => {
             if !parallel_tool_calls {
                 calls.truncate(1);
@@ -104,6 +134,7 @@ pub(crate) async fn parse_chat_tool_calls(
                 ),
             )
         }
+        Ok((_, Some(normal))) if parser == "beam" => (normal, None),
         _ => (content, None),
     }
 }

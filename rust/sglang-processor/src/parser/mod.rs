@@ -29,8 +29,9 @@ pub use self::reasoning::{
     GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
 };
 pub use self::tools::{
-    ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
-    parse_tool_calls, tool_call_stream, tool_constraint,
+    ToolConstraint, beam_json_param_keys_from_defs, beam_open_tool_call_closer,
+    chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name, parse_tool_calls,
+    parse_tool_calls_constrained, tool_call_stream, tool_constraint,
 };
 use self::tools::{post_tool_terminal_markers, tool_call_delta};
 

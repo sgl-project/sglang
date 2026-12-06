@@ -5,6 +5,8 @@
 //! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+mod beam_format;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
@@ -29,6 +31,11 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+pub use beam_format::{
+    REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag, beam_json_answer_structural_tag,
+    beam_tool_choice_structural_tag, beam_turn_structural_tag, prepend_beam_continuation_opener,
+};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -44,9 +51,10 @@ pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint,
+    beam_json_param_keys_from_defs, beam_open_tool_call_closer, chat_tool_definitions,
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    split_reasoning, tool_call_stream, tool_constraint,
+    parse_tool_calls_constrained, split_reasoning, tool_call_stream, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{

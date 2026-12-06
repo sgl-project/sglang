@@ -1,0 +1,348 @@
+//! SGLang's `BeamDetector` (`function_call/beam_detector.py`, `parser/response_template.py`).
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::beam_format::{
+    TOOL_CLOSES, beam_json_param_keys, closer_prefix_at_eof, coerce_xml_value,
+    find_beam_tool_closer, find_tool_opener, parse_xml_parameters_with_json_keys,
+    partial_tool_opener_len, resolve_property_schema, schema_types,
+};
+use crate::py::python_dict;
+use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
+
+#[derive(Debug, Clone)]
+enum ToolState {
+    Outside,
+    InCall {
+        name: String,
+        body: String,
+        name_streamed: bool,
+    },
+}
+
+/// Beam XML tool-call detector (`function_call/beam_detector.py:BeamDetector`).
+#[derive(Debug, Clone)]
+pub(crate) struct BeamToolDetector {
+    known_tools: HashMap<String, Option<Value>>,
+    constrained: bool,
+    json_keys: HashMap<String, HashSet<String>>,
+    forward_unknown: bool,
+    state: ToolState,
+    buf: String,
+    current_tool_id: i64,
+    incomplete_calls: HashSet<i64>,
+}
+
+impl BeamToolDetector {
+    /// Construct a Beam tool detector over OpenAI request `tools`
+    /// (`parser/response_template.py:ResponseTemplateToolDetector.__init__`).
+    pub(crate) fn new_constrained(tools: &[Value], constrained: bool) -> Self {
+        let mut known_tools = HashMap::with_capacity(tools.len());
+        for tool in tools {
+            if let Some(name) = tool["function"]["name"].as_str() {
+                let params = tool["function"]
+                    .get("parameters")
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                known_tools.insert(name.to_owned(), params);
+            }
+        }
+        let json_keys = if constrained {
+            beam_json_param_keys(tools)
+        } else {
+            HashMap::new()
+        };
+        let forward_unknown = std::env::var("SGLANG_FORWARD_UNKNOWN_TOOLS")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+        Self {
+            known_tools,
+            constrained,
+            json_keys,
+            forward_unknown,
+            state: ToolState::Outside,
+            buf: String::new(),
+            current_tool_id: 0,
+            incomplete_calls: HashSet::new(),
+        }
+    }
+
+    /// Closer to append when a Beam call is left open at EOF
+    /// (`parser/response_template.py:ResponseTemplateToolDetector.open_call_closer`).
+    pub(crate) fn open_call_closer(
+        text: &str,
+        tools: &[Value],
+        constrained: bool,
+    ) -> Option<&'static str> {
+        let mut detector = Self::new_constrained(tools, constrained);
+        let mut normal = String::new();
+        let mut calls = Vec::new();
+        detector.feed(text, false, &mut normal, &mut calls);
+        match detector.state {
+            ToolState::InCall { ref body, .. }
+                if closer_prefix_at_eof(body, TOOL_CLOSES).is_none() =>
+            {
+                Some(TOOL_CLOSES[1])
+            }
+            _ => None,
+        }
+    }
+
+    fn accepts_tool(&self, name: &str) -> bool {
+        self.known_tools.contains_key(name) || self.forward_unknown
+    }
+
+    /// Parse XML parameter tags and coerce values against the tool's JSON schema
+    /// (`parser/chat_parsing/response_parser.py:_coerce`, `_coerce_tool_calls`).
+    fn parse_arguments(&self, name: &str, body: &str) -> String {
+        let json_keys = self.constrained.then(|| self.json_keys.get(name)).flatten();
+        let raw_pairs = parse_xml_parameters_with_json_keys(body, json_keys);
+        let root_schema = self.known_tools.get(name).and_then(Option::as_ref);
+        let props = root_schema
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object);
+        let pairs = raw_pairs.into_iter().map(|(key, raw)| {
+            let dumped = match (props.and_then(|p| p.get(&key)), root_schema) {
+                (Some(prop_schema), Some(root)) => {
+                    let resolved = resolve_property_schema(prop_schema, root);
+                    let types = schema_types(&resolved);
+                    coerce_xml_value(&raw, &types)
+                }
+                _ => coerce_xml_value(&raw, &[]),
+            };
+            (key, dumped)
+        });
+        python_dict(pairs)
+    }
+
+    fn feed(
+        &mut self,
+        chunk: &str,
+        stream_names: bool,
+        normal: &mut String,
+        calls: &mut Vec<ToolCallItem>,
+    ) {
+        match &mut self.state {
+            ToolState::Outside => self.buf.push_str(chunk),
+            ToolState::InCall { body, .. } => body.push_str(chunk),
+        }
+        loop {
+            match &mut self.state {
+                ToolState::Outside => {
+                    if let Some((start, name, end)) = find_tool_opener(&self.buf) {
+                        // `ResponseParser._can_grow`: regex delimiters ending at the
+                        // buffer edge wait for one more byte or EOF before committing.
+                        if stream_names && end == self.buf.len() {
+                            normal.push_str(&self.buf[..start]);
+                            self.buf.drain(..start);
+                            break;
+                        }
+                        normal.push_str(&self.buf[..start]);
+                        let name = name.to_owned();
+                        let rest = self.buf.split_off(end);
+                        self.buf.clear();
+                        let name_streamed = if stream_names && self.accepts_tool(&name) {
+                            let idx = self.current_tool_id;
+                            calls.push(ToolCallItem {
+                                tool_index: idx,
+                                name: name.clone(),
+                                parameters: String::new(),
+                            });
+                            self.incomplete_calls.insert(idx);
+                            true
+                        } else {
+                            false
+                        };
+                        self.state = ToolState::InCall {
+                            name,
+                            body: rest,
+                            name_streamed,
+                        };
+                    } else {
+                        let keep = partial_tool_opener_len(&self.buf);
+                        let emit_len = self.buf.len() - keep;
+                        if emit_len > 0 {
+                            normal.push_str(&self.buf[..emit_len]);
+                            self.buf.drain(..emit_len);
+                        }
+                        break;
+                    }
+                }
+                ToolState::InCall {
+                    name,
+                    body,
+                    name_streamed,
+                } => {
+                    let json_keys = self
+                        .constrained
+                        .then(|| self.json_keys.get(name.as_str()))
+                        .flatten();
+                    if let Some((close_pos, close_len)) =
+                        find_beam_tool_closer(body, self.constrained, json_keys)
+                    {
+                        let call_name = std::mem::take(name);
+                        let streamed = *name_streamed;
+                        let call_body = body[..close_pos].to_owned();
+                        let rest = body[close_pos + close_len..].to_owned();
+                        self.state = ToolState::Outside;
+                        self.buf = rest;
+                        self.emit_closed_call(&call_name, &call_body, streamed, calls);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finalize(&mut self, normal: &mut String, calls: &mut Vec<ToolCallItem>) {
+        let state = std::mem::replace(&mut self.state, ToolState::Outside);
+        match state {
+            ToolState::Outside => {
+                // An opener held at the buffer edge (`_can_grow`) opens and ends
+                // unclosed at EOF, so it is dropped without streaming a tool name
+                // (`route_tool_events`: `unusable_opens`).
+                let tail = std::mem::take(&mut self.buf);
+                if let Some((start, _, _)) = find_tool_opener(&tail) {
+                    normal.push_str(&tail[..start]);
+                } else {
+                    normal.push_str(&tail);
+                }
+            }
+            ToolState::InCall {
+                name,
+                body,
+                name_streamed,
+            } => {
+                if let Some(cut) = closer_prefix_at_eof(&body, TOOL_CLOSES) {
+                    let call_body = &body[..body.len() - cut];
+                    self.emit_closed_call(&name, call_body, name_streamed, calls);
+                } else if name_streamed {
+                    self.current_tool_id += 1;
+                }
+            }
+        }
+    }
+
+    fn emit_closed_call(
+        &mut self,
+        name: &str,
+        body: &str,
+        name_streamed: bool,
+        calls: &mut Vec<ToolCallItem>,
+    ) {
+        if !self.accepts_tool(name) {
+            return;
+        }
+        let parameters = self.parse_arguments(name, body);
+        let idx = self.current_tool_id;
+        calls.push(ToolCallItem {
+            tool_index: idx,
+            name: if name_streamed {
+                String::new()
+            } else {
+                name.to_owned()
+            },
+            parameters,
+        });
+        if name_streamed {
+            self.incomplete_calls.remove(&idx);
+        }
+        self.current_tool_id += 1;
+    }
+}
+
+impl ToolDetector for BeamToolDetector {
+    fn has_tool_call(&self, text: &str) -> bool {
+        find_tool_opener(text).is_some()
+    }
+
+    fn parse_non_stream(&self, text: &str) -> Parsed {
+        let mut detector = Self {
+            known_tools: self.known_tools.clone(),
+            constrained: self.constrained,
+            json_keys: self.json_keys.clone(),
+            forward_unknown: self.forward_unknown,
+            state: ToolState::Outside,
+            buf: String::new(),
+            current_tool_id: 0,
+            incomplete_calls: HashSet::new(),
+        };
+        let mut normal = String::new();
+        let mut calls = Vec::new();
+        detector.feed(text, false, &mut normal, &mut calls);
+        detector.finalize(&mut normal, &mut calls);
+        (normal, calls)
+    }
+
+    fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed {
+        let mut normal = String::new();
+        let mut calls = Vec::new();
+        self.feed(text, true, &mut normal, &mut calls);
+        if flush {
+            self.finalize(&mut normal, &mut calls);
+        }
+        (normal, calls)
+    }
+
+    fn has_incomplete_calls(&self) -> bool {
+        !self.incomplete_calls.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn bash_tool() -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"},
+                        "timeout": {"type": "integer"}
+                    }
+                }
+            }
+        })]
+    }
+
+    #[test]
+    fn opener_at_eof_suppresses_streaming_name() {
+        let mut det = BeamToolDetector::new_constrained(&bash_tool(), false);
+        let (normal, calls) = det.parse_stream(
+            " to=bash<|channel|>analysis <|constrain|>xml<|message|>",
+            true,
+        );
+        assert!(normal.is_empty());
+        assert!(
+            calls.is_empty(),
+            "expected no call emitted when opener ends at EOF: {calls:?}"
+        );
+        assert!(!det.has_incomplete_calls());
+    }
+
+    #[test]
+    fn multi_chunk_unclosed_call_tracks_incomplete_state() {
+        let mut det = BeamToolDetector::new_constrained(&bash_tool(), false);
+        let (_, calls1) = det.parse_stream(
+            " to=bash<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"cmd\">\nls",
+            false,
+        );
+        assert_eq!(calls1.len(), 1);
+        assert_eq!(calls1[0].name, "bash");
+        assert!(det.has_incomplete_calls());
+        let (_, calls2) = det.parse_stream("", true);
+        assert!(calls2.is_empty());
+        assert!(det.has_incomplete_calls());
+    }
+}

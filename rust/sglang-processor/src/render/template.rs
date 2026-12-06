@@ -19,6 +19,7 @@ pub struct TemplateArgs {
     kwargs: HashMap<String, Value>,
     continuing: Result<bool, String>,
     tools: Option<Value>,
+    add_generation_prompt: Option<bool>,
 }
 
 impl TemplateArgs {
@@ -47,7 +48,14 @@ impl TemplateArgs {
             kwargs,
             continuing: continues_final_message(body),
             tools: jinja_tools(body),
+            add_generation_prompt: None,
         }
+    }
+
+    /// Override `add_generation_prompt` for `/v1/tokenize` (`entrypoints/openai/serving_tokenize.py`).
+    pub fn with_add_generation_prompt(mut self, add_generation_prompt: Option<bool>) -> Self {
+        self.add_generation_prompt = add_generation_prompt;
+        self
     }
 }
 
@@ -63,16 +71,25 @@ impl ChatFormatter {
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
+        if continuing && args.add_generation_prompt == Some(false) {
+            return Err(TemplateError::Renderer {
+                message:
+                    "continue_final_message cannot be combined with add_generation_prompt=False"
+                        .into(),
+            });
+        }
         let (messages, continuation) = match self {
             ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
+            _ if args.add_generation_prompt.is_some() && !continuing => None,
             _ => last_assistant_message(request, continuing)?,
         }
         .unzip();
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
+                | ChatFormatter::Beam { .. }
                 | ChatFormatter::Glm53(_)
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
@@ -83,6 +100,7 @@ impl ChatFormatter {
             args: args.kwargs.clone(),
             messages,
             tools: jinja.then(|| args.tools.clone()),
+            add_generation_prompt: args.add_generation_prompt,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))

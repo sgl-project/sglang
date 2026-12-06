@@ -4,11 +4,15 @@
 
 mod models;
 
+use std::collections::{HashMap, HashSet};
+
 #[cfg(feature = "openai")]
 use serde_json::{Map, Value};
 
-use self::models::KimiK3Detector;
 pub(crate) use self::models::think_config;
+use self::models::{BeamThinkDetector, KimiK3Detector};
+#[cfg(feature = "openai")]
+use crate::beam_format;
 #[cfg(feature = "openai")]
 use crate::kimi_k3_format;
 
@@ -21,6 +25,12 @@ pub struct ReasoningOptions {
     /// The final assistant message continued under `continue_final_message`.
     pub previous_content: Option<String>,
     pub force_nonempty_content: bool,
+    /// Whether Beam's tool structural tag constrains this request (`parser/response_template.py`).
+    pub beam_constrained: bool,
+    /// JSON-typed tool parameter keys per tool when constrained (`parser/chat_parsing/response_parser.py:ResponseParser._json_keys`).
+    pub beam_json_keys: HashMap<String, HashSet<String>>,
+    /// Whether Beam's JSON-schema answer tag owns the final channel (`parser/response_template.py:GRAMMAR_AT_ANSWER`).
+    pub beam_json_answer: bool,
 }
 
 impl Default for ReasoningOptions {
@@ -30,6 +40,9 @@ impl Default for ReasoningOptions {
             stream_reasoning: true,
             previous_content: None,
             force_nonempty_content: false,
+            beam_constrained: false,
+            beam_json_keys: HashMap::new(),
+            beam_json_answer: false,
         }
     }
 }
@@ -41,6 +54,8 @@ pub(crate) enum ThinkConfig {
     Tags(TagConfig),
     /// `KimiK3Detector`, which overrides the base splitting.
     KimiK3,
+    /// `BeamReasoningDetector`, which parses Harmony channels and passes tool regions verbatim.
+    Beam,
 }
 
 #[cfg(feature = "openai")]
@@ -50,6 +65,7 @@ impl ThinkConfig {
         match self {
             ThinkConfig::Tags(tags) => tags.reasoning_default,
             ThinkConfig::KimiK3 => ReasoningDefault::on_unless("thinking"),
+            ThinkConfig::Beam => ReasoningDefault::always(),
         }
     }
 
@@ -58,6 +74,7 @@ impl ThinkConfig {
         match self {
             ThinkConfig::Tags(tags) => [tags.start, tags.end],
             ThinkConfig::KimiK3 => [kimi_k3_format::THINK_OPEN, kimi_k3_format::THINK_CLOSE],
+            ThinkConfig::Beam => [beam_format::THINK_OPEN, beam_format::THINK_END],
         }
     }
 }
@@ -67,6 +84,7 @@ impl ThinkConfig {
 pub(crate) enum ThinkDetector {
     Tags(TagDetector),
     KimiK3(KimiK3Detector),
+    Beam(BeamThinkDetector),
 }
 
 impl ThinkDetector {
@@ -74,6 +92,7 @@ impl ThinkDetector {
         match config {
             ThinkConfig::Tags(tags) => Self::Tags(TagDetector::new(tags, options)),
             ThinkConfig::KimiK3 => Self::KimiK3(KimiK3Detector::new(options)),
+            ThinkConfig::Beam => Self::Beam(BeamThinkDetector::new(options)),
         }
     }
 
@@ -82,6 +101,7 @@ impl ThinkDetector {
         match self {
             Self::Tags(detector) => detector.parse(text),
             Self::KimiK3(detector) => detector.parse(text),
+            Self::Beam(detector) => detector.parse(text),
         }
     }
 
@@ -90,6 +110,7 @@ impl ThinkDetector {
         match self {
             Self::Tags(detector) => detector.push(text),
             Self::KimiK3(detector) => detector.push(text),
+            Self::Beam(detector) => detector.push(text),
         }
     }
 
@@ -98,6 +119,7 @@ impl ThinkDetector {
         match self {
             Self::Tags(detector) => detector.finish(),
             Self::KimiK3(detector) => detector.finish(),
+            Self::Beam(detector) => detector.finish(),
         }
     }
 }
@@ -133,9 +155,21 @@ impl ReasoningDefault {
         Self { kwarg, on: false }
     }
 
+    /// `BeamReasoningDetector.reasoning_default = "always"`.
+    #[cfg(feature = "openai")]
+    pub(crate) const fn always() -> Self {
+        Self {
+            kwarg: "",
+            on: true,
+        }
+    }
+
     /// `_get_reasoning_from_request` for a template without a reasoning config.
     #[cfg(feature = "openai")]
     pub(crate) fn enabled(&self, kwargs: &Map<String, Value>) -> bool {
+        if self.kwarg.is_empty() {
+            return self.on;
+        }
         match kwargs.get(self.kwarg) {
             Some(Value::Bool(enabled)) => *enabled,
             _ => self.on,

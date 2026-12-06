@@ -23,11 +23,31 @@ pub(super) fn render_chat(
     request: &CreateChatCompletionRequest,
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, TemplateError> {
-    let args = TemplateArgs::new(&body, defaults);
-    let ids = formatter
-        .encode_request(body.clone(), defaults)
-        .transpose()?;
-    let (rendered, ids) = match formatter.render_request(body, defaults) {
+    render_chat_with_generation_prompt(formatter, body, request, defaults, None)
+}
+
+/// Render a chat request with an optional `/v1/tokenize` `add_generation_prompt`
+/// override (`serving_tokenize.py`).
+pub(super) fn render_chat_with_generation_prompt(
+    formatter: &ChatFormatter,
+    body: Value,
+    request: &CreateChatCompletionRequest,
+    defaults: &ChatTemplateKwargs,
+    add_generation_prompt: Option<bool>,
+) -> Result<RenderedChat, TemplateError> {
+    let args = TemplateArgs::new(&body, defaults).with_add_generation_prompt(add_generation_prompt);
+    let ids = if add_generation_prompt.is_none() {
+        formatter
+            .encode_request(body.clone(), defaults)
+            .transpose()?
+    } else {
+        None
+    };
+    let (rendered, ids) = match formatter.render_request_with_generation_prompt(
+        body,
+        defaults,
+        add_generation_prompt,
+    ) {
         Err(TemplateError::NeedsRenderFallback { .. }) => {
             (formatter.render_template(request, &args), None)
         }

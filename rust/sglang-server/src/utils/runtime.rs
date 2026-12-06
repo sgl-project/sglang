@@ -507,6 +507,17 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
+        // `detokenizer_manager.py:tool_close_token_ids`: keep Beam's `<|call|>` stop token in decoded text.
+        let preserved_stop_token_ids: Vec<i64> = if cfg.server_args.tool_call_parser.as_deref()
+            == Some("beam")
+            && let Some(t) = &tokenizer
+            && let Ok(ids) = sglang_processor::TextTokenizer::encode(t.as_ref(), "<|call|>", false)
+            && ids.len() == 1
+        {
+            vec![i64::from(ids[0])]
+        } else {
+            Vec::new()
+        };
         let backend = detokenizer_backend;
         // Each shard owns its receiver outright (one consumer per shard), so the
         // owned `detok_rx` Vec is moved out element-by-element via the iterator.
@@ -519,6 +530,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 backend.clone(),
                 abort_tx.clone(),
             )
+            .with_preserved_stop_token_ids(preserved_stop_token_ids.clone())
         });
     }
 

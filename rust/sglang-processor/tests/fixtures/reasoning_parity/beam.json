@@ -1,0 +1,751 @@
+{
+  "parser": "beam",
+  "inputs": [
+    {
+      "chunks": [
+        "<|channel|>analy", "sis<|message|>Le", "t me think.<|end", "|><|start|>assis",
+        "tant<|channel|>f", "inal<|message|>T", "he answer is 4.<", "|return|>"
+      ],
+      "force_nonempty_content": true
+    },
+    {
+      "chunks": [
+        "<|channel|>analysis<|message|><|end|><|start|>assistant",
+        "<|channel|>final<|message|>Empty thinking.<|return|>"
+      ]
+    },
+    {
+      "chunks": [
+        "<|channel|>analysis<|message|>Call weather.<|end|><|start|>assistant",
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "chunks": [
+        "<|channel|>anal", "ysis<|message|>", "Need two tools.", "<|end|><|start|",
+        ">assistant to=a", "<|channel|>anal", "ysis <|constrai", "n|>xml<|message",
+        "|><rfl:paramete", "r name=\"x\">\n1\n<", "/rfl:parameter>", "<|end|><|start|",
+        ">assistant to=b", "<|channel|>anal", "ysis <|constrai", "n|>xml<|message",
+        "|><rfl:paramete", "r name=\"y\">\n2\n<", "/rfl:parameter>", "<|call|>"
+      ]
+    },
+    {
+      "chunks": ["<|channel|>analysis<|message|>Cut off mid thinking <|end|><|sta"],
+      "force_nonempty_content": true
+    },
+    {"chunks": ["<|channel|>analysis<|message|>Still thinking"], "force_nonempty_content": true},
+    {
+      "chunks": ["<|channel|>final<|message|>Direct answer without thinking<|return|>"],
+      "force_nonempty_content": true
+    },
+    {"chunks": ["<|channel|>final<|message|>Answer ending with end<|end|>"]},
+    {"chunks": ["<|channel|>final<|message|>Answer ending with call<|call|>"]},
+    {"chunks": ["<|channel|>final<|message|>Truncated <|ret"]},
+    {"chunks": ["Plain text without markers"], "force_nonempty_content": true},
+    {
+      "chunks": [
+        "<|channel|>analysis<|message|>unicode 思考 🙂<|end|><|start|>assistant",
+        "<|channel|>final<|message|>答案 ✓<|return|>"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [
+        ["", ""],
+        ["Le", ""],
+        ["t me think.", ""],
+        ["", ""],
+        ["", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [
+        ["", ""],
+        ["Le", ""],
+        ["t me think.", ""],
+        ["", ""],
+        ["", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["Let me think.", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["Let me think.", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [
+        ["", ""],
+        ["Le", ""],
+        ["t me think.", ""],
+        ["", ""],
+        ["", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [
+        ["", ""],
+        ["Le", ""],
+        ["t me think.", ""],
+        ["", ""],
+        ["", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["Let me think.", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["Let me think.", ""],
+        ["", "T"],
+        ["", "he answer is 4."],
+        ["", ""],
+        ["", ""]
+      ],
+      "unary": ["Let me think.", "The answer is 4."]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["", "Empty thinking."], ["", ""]],
+      "unary": ["", "Empty thinking."]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", "Empty thinking."], ["", ""]],
+      "unary": ["", "Empty thinking."]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", "Empty thinking."], ["", ""]],
+      "unary": ["", "Empty thinking."]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", "Empty thinking."], ["", ""]],
+      "unary": ["", "Empty thinking."]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [
+        ["Call weather.", ""],
+        ["", ""],
+        [
+          "",
+          " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+        ],
+        ["", ""]
+      ],
+      "unary": [
+        "Call weather.",
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [
+        ["Call weather.", ""],
+        ["", ""],
+        [
+          "",
+          " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+        ],
+        ["", ""]
+      ],
+      "unary": [
+        "Call weather.",
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [
+        ["Call weather.", ""],
+        ["", ""],
+        [
+          "",
+          " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+        ],
+        ["", ""]
+      ],
+      "unary": [
+        "Call weather.",
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [
+        ["Call weather.", ""],
+        ["", ""],
+        [
+          "",
+          " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+        ],
+        ["", ""]
+      ],
+      "unary": [
+        "Call weather.",
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["Need two tools.", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"x\">\n1\n"],
+        ["", "</rfl:parameter>"],
+        ["", ""],
+        ["", "<|end|><|start|>assistant"],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"y\">\n2\n"],
+        ["", "</rfl:parameter>"],
+        ["", "<|call|>"],
+        ["", ""]
+      ],
+      "unary": [
+        "Need two tools.",
+        " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter><|end|><|start|>assistant to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"y\">\n2\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["Need two tools.", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"x\">\n1\n"],
+        ["", "</rfl:parameter>"],
+        ["", ""],
+        ["", "<|end|><|start|>assistant"],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"y\">\n2\n"],
+        ["", "</rfl:parameter>"],
+        ["", "<|call|>"],
+        ["", ""]
+      ],
+      "unary": [
+        "Need two tools.",
+        " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter><|end|><|start|>assistant to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"y\">\n2\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["Need two tools.", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"x\">\n1\n"],
+        ["", "</rfl:parameter>"],
+        ["", ""],
+        ["", "<|end|><|start|>assistant"],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"y\">\n2\n"],
+        ["", "</rfl:parameter>"],
+        ["", "<|call|>"],
+        ["", ""]
+      ],
+      "unary": [
+        "Need two tools.",
+        " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter><|end|><|start|>assistant to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"y\">\n2\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "steps": [
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["Need two tools.", ""],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"x\">\n1\n"],
+        ["", "</rfl:parameter>"],
+        ["", ""],
+        ["", "<|end|><|start|>assistant"],
+        ["", ""],
+        ["", ""],
+        ["", ""],
+        ["", " to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:paramete"],
+        ["", "r name=\"y\">\n2\n"],
+        ["", "</rfl:parameter>"],
+        ["", "<|call|>"],
+        ["", ""]
+      ],
+      "unary": [
+        "Need two tools.",
+        " to=a<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter><|end|><|start|>assistant to=b<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"y\">\n2\n</rfl:parameter><|call|>"
+      ]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": true,
+      "steps": [["Cut off mid thinking ", ""], ["", ""]],
+      "unary": ["Cut off mid thinking ", ""]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Cut off mid thinking ", ""], ["", "Cut off mid thinking "]],
+      "unary": ["", "Cut off mid thinking "]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["Cut off mid thinking ", ""]],
+      "unary": ["Cut off mid thinking ", ""]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "Cut off mid thinking "]],
+      "unary": ["", "Cut off mid thinking "]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": true,
+      "steps": [["Cut off mid thinking ", ""], ["", ""]],
+      "unary": ["Cut off mid thinking ", ""]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Cut off mid thinking ", ""], ["", "Cut off mid thinking "]],
+      "unary": ["", "Cut off mid thinking "]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["Cut off mid thinking ", ""]],
+      "unary": ["Cut off mid thinking ", ""]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "Cut off mid thinking "]],
+      "unary": ["", "Cut off mid thinking "]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "steps": [["Still thinking", ""], ["", ""]],
+      "unary": ["Still thinking", ""]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Still thinking", ""], ["", "Still thinking"]],
+      "unary": ["", "Still thinking"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["Still thinking", ""]],
+      "unary": ["Still thinking", ""]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "Still thinking"]],
+      "unary": ["", "Still thinking"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "steps": [["Still thinking", ""], ["", ""]],
+      "unary": ["Still thinking", ""]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["Still thinking", ""], ["", "Still thinking"]],
+      "unary": ["", "Still thinking"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["Still thinking", ""]],
+      "unary": ["Still thinking", ""]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "Still thinking"]],
+      "unary": ["", "Still thinking"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", "Direct answer without thinking"], ["", ""]],
+      "unary": ["", "Direct answer without thinking"]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": true,
+      "steps": [["", "Answer ending with end"], ["", ""]],
+      "unary": ["", "Answer ending with end"]
+    },
+    {
+      "input": 7,
+      "force": true,
+      "stream": false,
+      "steps": [["", "Answer ending with end"], ["", ""]],
+      "unary": ["", "Answer ending with end"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Answer ending with end"], ["", ""]],
+      "unary": ["", "Answer ending with end"]
+    },
+    {
+      "input": 7,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Answer ending with end"], ["", ""]],
+      "unary": ["", "Answer ending with end"]
+    },
+    {
+      "input": 8,
+      "force": true,
+      "stream": true,
+      "steps": [["", "Answer ending with call"], ["", ""]],
+      "unary": ["", "Answer ending with call"]
+    },
+    {
+      "input": 8,
+      "force": true,
+      "stream": false,
+      "steps": [["", "Answer ending with call"], ["", ""]],
+      "unary": ["", "Answer ending with call"]
+    },
+    {
+      "input": 8,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Answer ending with call"], ["", ""]],
+      "unary": ["", "Answer ending with call"]
+    },
+    {
+      "input": 8,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Answer ending with call"], ["", ""]],
+      "unary": ["", "Answer ending with call"]
+    },
+    {
+      "input": 9,
+      "force": true,
+      "stream": true,
+      "steps": [["", "Truncated "], ["", "<|ret"]],
+      "unary": ["", "Truncated <|ret"]
+    },
+    {
+      "input": 9,
+      "force": true,
+      "stream": false,
+      "steps": [["", "Truncated "], ["", "<|ret"]],
+      "unary": ["", "Truncated <|ret"]
+    },
+    {
+      "input": 9,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Truncated "], ["", "<|ret"]],
+      "unary": ["", "Truncated <|ret"]
+    },
+    {
+      "input": 9,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Truncated "], ["", "<|ret"]],
+      "unary": ["", "Truncated <|ret"]
+    },
+    {"input": 10, "force": true, "stream": true, "steps": [["", ""], ["", ""]], "unary": ["", ""]},
+    {
+      "input": 10,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""]],
+      "unary": ["", ""]
+    },
+    {"input": 10, "force": true, "stream": false, "steps": [["", ""], ["", ""]], "unary": ["", ""]},
+    {
+      "input": 10,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""]],
+      "unary": ["", ""]
+    },
+    {"input": 10, "force": false, "stream": true, "steps": [["", ""], ["", ""]], "unary": ["", ""]},
+    {
+      "input": 10,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""]],
+      "unary": ["", ""]
+    },
+    {"input": 10, "force": false, "stream": false, "steps": [["", ""], ["", ""]], "unary": ["", ""]},
+    {
+      "input": 10,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", ""]],
+      "unary": ["", ""]
+    },
+    {
+      "input": 11,
+      "force": true,
+      "stream": true,
+      "steps": [["unicode 思考 🙂", ""], ["", "答案 ✓"], ["", ""]],
+      "unary": ["unicode 思考 🙂", "答案 ✓"]
+    },
+    {
+      "input": 11,
+      "force": true,
+      "stream": false,
+      "steps": [["unicode 思考 🙂", ""], ["", "答案 ✓"], ["", ""]],
+      "unary": ["unicode 思考 🙂", "答案 ✓"]
+    },
+    {
+      "input": 11,
+      "force": false,
+      "stream": true,
+      "steps": [["unicode 思考 🙂", ""], ["", "答案 ✓"], ["", ""]],
+      "unary": ["unicode 思考 🙂", "答案 ✓"]
+    },
+    {
+      "input": 11,
+      "force": false,
+      "stream": false,
+      "steps": [["unicode 思考 🙂", ""], ["", "答案 ✓"], ["", ""]],
+      "unary": ["unicode 思考 🙂", "答案 ✓"]
+    }
+  ]
+}

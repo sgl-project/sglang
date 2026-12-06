@@ -1,0 +1,231 @@
+{
+  "parser": "beam",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "metric": {"type": "boolean"}},
+          "required": ["city"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "search",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "number"},
+            "filters": {"type": "object"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "cursor": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run_code",
+        "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}
+      }
+    },
+    {"type": "function", "function": {"name": "no_params"}}
+  ],
+  "inputs": [
+    ["Hello world!"],
+    ["Plain text with < and to= not a tool call."],
+    [
+      " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"city\">\nParis\n</rfl:parameter>",
+      "<rfl:parameter name=\"days\">\n3\n</rfl:parameter>",
+      "<rfl:parameter name=\"metric\">\ntrue\n</rfl:parameter><|call|>"
+    ],
+    [
+      " to=get_weat", "her<|channel|>", "analysis <|con", "strain|>xml<|m", "essage|><rfl:p",
+      "arameter name=", "\"city\">\nTokyo\n", "</rfl:paramete", "r><rfl:paramet",
+      "er name=\"days\"", ">\n2\n</rfl:para", "meter><|call|>"
+    ],
+    [
+      " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|end|><|start|>assistant",
+      " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"city\">\nLondon\n</rfl:parameter><|call|>"
+    ],
+    [
+      " to=search<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"query\">\nrust\n</rfl:parameter>\n",
+      "<rfl:parameter name=\"limit\">\n1.5\n</rfl:parameter>\n",
+      "<rfl:parameter name=\"filters\">\n{\"lang\": \"en\", \"active\": true}\n</rfl:parameter>\n",
+      "<rfl:parameter name=\"tags\">\n[\"a\", \"b\"]\n</rfl:parameter>\n",
+      "<rfl:parameter name=\"cursor\">\nnull\n</rfl:parameter><|call|>"
+    ],
+    [
+      " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"city\">\nParis\n<rfl:parameter name=\"days\">\n4\n</rfl:parameter><|call|>"
+    ],
+    [
+      " to=run_code<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"code\">\nline 1\nline 2\n\n</rfl:parameter><|call|>"
+    ],
+    [" to=no_params<|channel|>analysis <|constrain|>xml<|message|><|call|>"],
+    [
+      " to=unknown_fn<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"x\">\n1\n</rfl:parameter><|call|>"
+    ],
+    [
+      " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+      "<rfl:parameter name=\"city\">\nCut off"
+    ],
+    [
+      " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nCut off same chunk"
+    ]
+  ],
+  "cases": [
+    {"chunks": ["Hello world!"], "steps": [["Hello world!", []]], "unary": ["Hello world!", []]},
+    {
+      "chunks": ["Plain text with < and to= not a tool call."],
+      "steps": [["Plain text with < and to= not a tool call.", []]],
+      "unary": ["Plain text with < and to= not a tool call.", []]
+    },
+    {
+      "chunks": [
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"city\">\nParis\n</rfl:parameter>",
+        "<rfl:parameter name=\"days\">\n3\n</rfl:parameter>",
+        "<rfl:parameter name=\"metric\">\ntrue\n</rfl:parameter><|call|>"
+      ],
+      "steps": [
+        ["", []],
+        ["", [[0, "get_weather", ""]]],
+        ["", []],
+        ["", [[0, null, "{\"city\": \"Paris\", \"days\": 3, \"metric\": true}"]]]
+      ],
+      "unary": ["", [[0, "get_weather", "{\"city\": \"Paris\", \"days\": 3, \"metric\": true}"]]]
+    },
+    {
+      "chunks": [
+        " to=get_weat", "her<|channel|>", "analysis <|con", "strain|>xml<|m", "essage|><rfl:p",
+        "arameter name=", "\"city\">\nTokyo\n", "</rfl:paramete", "r><rfl:paramet",
+        "er name=\"days\"", ">\n2\n</rfl:para", "meter><|call|>"
+      ],
+      "steps": [
+        ["", []],
+        ["", []],
+        ["", []],
+        ["", []],
+        ["", [[0, "get_weather", ""]]],
+        ["", []],
+        ["", []],
+        ["", []],
+        ["", []],
+        ["", []],
+        ["", []],
+        ["", [[0, null, "{\"city\": \"Tokyo\", \"days\": 2}"]]]
+      ],
+      "unary": ["", [[0, "get_weather", "{\"city\": \"Tokyo\", \"days\": 2}"]]]
+    },
+    {
+      "chunks": [
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|end|><|start|>assistant",
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"city\">\nLondon\n</rfl:parameter><|call|>"
+      ],
+      "steps": [
+        ["", []],
+        ["", [[0, "get_weather", ""], [0, null, "{\"city\": \"Paris\"}"]]],
+        ["", []],
+        ["", [[1, "get_weather", ""], [1, null, "{\"city\": \"London\"}"]]]
+      ],
+      "unary": [
+        "",
+        [[0, "get_weather", "{\"city\": \"Paris\"}"], [1, "get_weather", "{\"city\": \"London\"}"]]
+      ]
+    },
+    {
+      "chunks": [
+        " to=search<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"query\">\nrust\n</rfl:parameter>\n",
+        "<rfl:parameter name=\"limit\">\n1.5\n</rfl:parameter>\n",
+        "<rfl:parameter name=\"filters\">\n{\"lang\": \"en\", \"active\": true}\n</rfl:parameter>\n",
+        "<rfl:parameter name=\"tags\">\n[\"a\", \"b\"]\n</rfl:parameter>\n",
+        "<rfl:parameter name=\"cursor\">\nnull\n</rfl:parameter><|call|>"
+      ],
+      "steps": [
+        ["", []],
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", []],
+        ["", []],
+        [
+          "",
+          [
+            [
+              0, null,
+              "{\"query\": \"rust\", \"limit\": 1.5, \"filters\": {\"lang\": \"en\", \"active\": true}, \"tags\": [\"a\", \"b\"], \"cursor\": null}"
+            ]
+          ]
+        ]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"query\": \"rust\", \"limit\": 1.5, \"filters\": {\"lang\": \"en\", \"active\": true}, \"tags\": [\"a\", \"b\"], \"cursor\": null}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"city\">\nParis\n<rfl:parameter name=\"days\">\n4\n</rfl:parameter><|call|>"
+      ],
+      "steps": [["", []], ["", [[0, "get_weather", ""], [0, null, "{\"city\": \"Paris\", \"days\": 4}"]]]],
+      "unary": ["", [[0, "get_weather", "{\"city\": \"Paris\", \"days\": 4}"]]]
+    },
+    {
+      "chunks": [
+        " to=run_code<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"code\">\nline 1\nline 2\n\n</rfl:parameter><|call|>"
+      ],
+      "steps": [["", []], ["", [[0, "run_code", ""], [0, null, "{\"code\": \"line 1\\nline 2\\n\"}"]]]],
+      "unary": ["", [[0, "run_code", "{\"code\": \"line 1\\nline 2\\n\"}"]]]
+    },
+    {
+      "chunks": [" to=no_params<|channel|>analysis <|constrain|>xml<|message|><|call|>"],
+      "steps": [["", [[0, "no_params", ""], [0, null, "{}"]]]],
+      "unary": ["", [[0, "no_params", "{}"]]]
+    },
+    {
+      "chunks": [
+        " to=unknown_fn<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"x\">\n1\n</rfl:parameter><|call|>"
+      ],
+      "steps": [["", []], ["", []]],
+      "unary": ["", []]
+    },
+    {
+      "chunks": [
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|>",
+        "<rfl:parameter name=\"city\">\nCut off"
+      ],
+      "steps": [["", []], ["", [[0, "get_weather", ""]]]],
+      "unary": ["", []]
+    },
+    {
+      "chunks": [
+        " to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nCut off same chunk"
+      ],
+      "steps": [["", [[0, "get_weather", ""]]]],
+      "unary": ["", []]
+    }
+  ]
+}

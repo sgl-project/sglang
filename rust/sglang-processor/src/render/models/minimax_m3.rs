@@ -115,7 +115,11 @@ pub(crate) fn render(
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
-        .render(&PreservedRequest { tools, args })
+        .render(&PreservedRequest {
+            tools,
+            args,
+            add_generation_prompt: true,
+        })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
 }

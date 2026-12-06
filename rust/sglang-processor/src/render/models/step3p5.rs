@@ -106,14 +106,18 @@ pub(crate) fn render(
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
-        .render(&PreservedRequest { tools, args })
+        .render(&PreservedRequest {
+            tools,
+            args,
+            add_generation_prompt: true,
+        })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
 }
 
 /// `_validate_request`'s `tool_choice` checks, over the request's tools and the
 /// tools `root`, `system` and `developer` messages carry (`_effective_tools`).
-fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), String> {
+pub(super) fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), String> {
     let message_tools: Vec<&Value> = messages
         .iter()
         .filter(|message| {
@@ -161,7 +165,10 @@ fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), Strin
 /// The request's kwargs over the server's defaults that `apply_chat_template`
 /// rejects, a 400 in Python rather than a different render; `_validate_request`
 /// rejects the request's own `chat_template` unless the server trusts it.
-fn failing_kwargs(request: &Value, defaults: &HashMap<String, Value>) -> Result<(), String> {
+pub(super) fn failing_kwargs(
+    request: &Value,
+    defaults: &HashMap<String, Value>,
+) -> Result<(), String> {
     let own = request["chat_template_kwargs"].as_object();
     if own.is_some_and(|kwargs| kwargs.contains_key("chat_template")) {
         return Err("Request-supplied chat_template is not allowed.".into());
@@ -184,7 +191,7 @@ fn failing_kwargs(request: &Value, defaults: &HashMap<String, Value>) -> Result<
 /// first, as `normalize_reasoning_inputs` reads it): a tier, or a float in
 /// [0, 0.99], numeric strings included. The float reaches the template, which
 /// cannot print it unless a kwargs effort replaces it.
-fn coerce_effort(request: &mut Value) -> Result<(), String> {
+pub(super) fn coerce_effort(request: &mut Value) -> Result<(), String> {
     let Some(effort) = requested_effort(request).cloned() else {
         return Ok(());
     };

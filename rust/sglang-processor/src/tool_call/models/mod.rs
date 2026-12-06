@@ -1,6 +1,7 @@
 //! Parser names SGLang ports from Python, where Dynamo's parsers split output
 //! differently. Every other name goes to Dynamo.
 
+mod beam;
 mod kimi_k3;
 mod qwen3_coder;
 
@@ -10,13 +11,34 @@ use super::ToolDetector;
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
+    tool_detector_constrained(tool_parser, tools, false)
+}
+
+/// The detector a `--tool-call-parser` name selects, with constrained-grammar
+/// parsing enabled when `constrained` is set (`parser/response_template.py`).
+pub(crate) fn tool_detector_constrained(
+    tool_parser: &str,
+    tools: &[Value],
+    constrained: bool,
+) -> Option<Box<dyn ToolDetector>> {
     Some(match tool_parser {
+        "beam" => Box::new(beam::BeamToolDetector::new_constrained(tools, constrained)),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.
         "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec())),
         _ => return None,
     })
+}
+
+/// Closer to append when a Beam call is left open at EOF
+/// (`parser/response_template.py:ResponseTemplateToolDetector.open_call_closer`).
+pub(crate) fn beam_open_tool_call_closer(
+    text: &str,
+    tools: &[Value],
+    constrained: bool,
+) -> Option<&'static str> {
+    beam::BeamToolDetector::open_call_closer(text, tools, constrained)
 }
 
 #[cfg(test)]

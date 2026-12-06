@@ -4,7 +4,9 @@
 
 mod models;
 
-pub(crate) use self::models::tool_detector;
+pub(crate) use self::models::{
+    beam_open_tool_call_closer, tool_detector, tool_detector_constrained,
+};
 
 /// One parsed call: `ToolCallItem`.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +26,11 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn parse_non_stream(&self, text: &str) -> Parsed;
     /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed;
+    /// Whether any streamed tool call was cut off before closing
+    /// (`parser/response_template.py:ResponseTemplateToolDetector.incomplete_tool_call_indices`).
+    fn has_incomplete_calls(&self) -> bool {
+        false
+    }
 }
 
 /// Python's `call_` id: 24 hex digits of a UUID4.

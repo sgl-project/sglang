@@ -104,6 +104,10 @@ impl OpenAiChat {
                         .collect(),
                 ),
                 enable_cache_report: server_args.enable_cache_report,
+                enable_response_template_turn_grammar: Some(
+                    server_args.enable_response_template_turn_grammar,
+                ),
+                grammar_backend: server_args.grammar_backend.clone(),
                 incremental_streaming_output: server_args.incremental_streaming_output,
                 reasoning_parser: server_args.reasoning_parser.clone(),
                 served_model_name: Some(server_args.served_model_name.clone()),
@@ -134,7 +138,7 @@ impl OpenAiChat {
         }
         // Only the template needs the typed request, so a body the SGLang path
         // renders need not fit Dynamo's stricter type.
-        let (prompt, continuation) = match formatter.render_request(request.clone(), defaults) {
+        let (prompt, mut continuation) = match formatter.render_request(request.clone(), defaults) {
             Err(TemplateError::NeedsRenderFallback { .. }) => {
                 let ChatBody { request: chat, raw } = ChatBody::deserialize(request).ok()?;
                 let args = TemplateArgs::new(&raw, defaults);
@@ -142,6 +146,9 @@ impl OpenAiChat {
             }
             rendered => rendered.ok()?,
         };
+        if self.settings.reasoning_parser.as_deref() == Some("beam") {
+            sglang_processor::prepend_beam_continuation_opener(prompt.as_str(), &mut continuation);
+        }
         let rendered = RenderedChat {
             prompt,
             continuation,

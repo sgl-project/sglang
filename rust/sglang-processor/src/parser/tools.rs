@@ -20,7 +20,11 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::tool_call::{ToolDetector, tool_call_id, tool_detector};
+use crate::beam_format::{beam_json_param_keys, tool_choice_structural_tag};
+use crate::tool_call::{
+    ToolDetector, beam_open_tool_call_closer as open_beam_call_closer, tool_call_id, tool_detector,
+    tool_detector_constrained,
+};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -114,6 +118,39 @@ pub fn tool_constraint(
     let Some(parser) = parser else {
         return Ok(None);
     };
+    if parser == "beam" {
+        let selected: Vec<(&str, Option<&Value>, bool)> = match tool_choice {
+            ToolChoice::Required => tools
+                .iter()
+                .map(|t| {
+                    (
+                        t.name.as_str(),
+                        t.parameters.as_ref(),
+                        t.strict.unwrap_or(false),
+                    )
+                })
+                .collect(),
+            ToolChoice::Named(name) => tools
+                .iter()
+                .filter(|t| t.name == *name)
+                .map(|t| {
+                    (
+                        t.name.as_str(),
+                        t.parameters.as_ref(),
+                        t.strict.unwrap_or(false),
+                    )
+                })
+                .collect(),
+            _ => return Ok(None),
+        };
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let parallel =
+            parallel_tool_calls != Some(false) && !matches!(tool_choice, ToolChoice::Named(_));
+        let tag = tool_choice_structural_tag(&selected, parallel)?;
+        return Ok(Some(ToolConstraint::StructuralTag(tag)));
+    }
     let parser = dynamo_tool_parser_name(parser);
     let config = get_tool_parser_map()
         .get(parser)
@@ -198,10 +235,28 @@ fn tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
         .map(|tool| {
             serde_json::json!({
                 "type": "function",
-                "function": {"name": tool.name, "parameters": tool.parameters},
+                "function": {"name": tool.name, "parameters": tool.parameters, "strict": tool.strict},
             })
         })
         .collect()
+}
+
+/// Non-string JSON-typed parameter keys per tool for constrained Beam requests
+/// (`parser/chat_parsing/response_parser.py:ResponseParser._json_keys`).
+pub fn beam_json_param_keys_from_defs(
+    tools: Option<&[ToolDefinition]>,
+) -> HashMap<String, HashSet<String>> {
+    beam_json_param_keys(&tool_values(tools))
+}
+
+/// Closer to append when a constrained Beam call is left open on a stop token
+/// (`parser/response_template.py:ResponseTemplateToolDetector.open_call_closer`).
+pub fn beam_open_tool_call_closer(
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+    constrained: bool,
+) -> Option<&'static str> {
+    open_beam_call_closer(text, &tool_values(tools), constrained)
 }
 
 /// Parse tool calls out of OpenAI stream chunks: SGLang's port for the names
@@ -236,7 +291,10 @@ where
             for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
                 let detector = detectors
                     .entry(choice.index)
-                    .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
+                    .or_insert_with(|| {
+                        tool_detector_constrained(&parser, &tool_values, uses_tool_call_structural_tag)
+                            .expect("checked")
+                    });
                 let text = match choice.delta.content.take() {
                     Some(ChatCompletionMessageContent::Text(text)) => text,
                     _ => String::new(),
@@ -262,7 +320,10 @@ where
                     });
                     choice.delta.tool_calls = Some(calls.collect());
                 }
-                if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+                if choice.finish_reason == Some(FinishReason::Stop)
+                    && called.contains(&choice.index)
+                    && !detector.has_incomplete_calls()
+                {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
             }
@@ -278,7 +339,18 @@ pub async fn parse_tool_calls(
     text: &str,
     tools: Option<&[ToolDefinition]>,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
+    parse_tool_calls_constrained(parser, text, tools, false).await
+}
+
+/// Parse a whole output's tool calls with constrained-grammar shielding when `constrained`
+/// (`parser/response_template.py:ResponseTemplateToolDetector.detect_and_parse`).
+pub async fn parse_tool_calls_constrained(
+    parser: &str,
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+    constrained: bool,
+) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+    let Some(detector) = tool_detector_constrained(parser, &tool_values(tools), constrained) else {
         let parser = dynamo_tool_parser_name(parser);
         return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await
