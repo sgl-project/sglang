@@ -403,12 +403,12 @@ def get_encoder_data_parallel_group() -> GroupCoordinator | None:
 
 def _init_single_rank_model_parallel() -> None:
     """Every parallel axis spans the same worker and borrows the world's groups."""
-    global _DP, _CFG, _PP, _SP, _TP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
+    global _DP, _CFG, _PP, _SP, _TP, _TP_SP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
     from .parallel_groups import PROCESS_GROUP
 
     world = get_world_group()
     assert _DP is None, "data parallel group is already initialized"
-    _DP = _CFG = _PP = _TP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
+    _DP = _CFG = _PP = _TP = _TP_SP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
     _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = world.device_group
     _SP = SequenceParallelGroupCoordinator.over_group(world, world.device_group)
     _sync_srt_tp_group()
