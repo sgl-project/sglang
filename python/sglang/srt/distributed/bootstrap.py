@@ -301,12 +301,18 @@ def _set_shm_master_env(dist_init_method: Optional[str]) -> None:
         os.environ.setdefault("MASTER_PORT", port)
 
 
+def _has_cpu_threads_env_op() -> bool:
+    # macOS arm64 is arm64 but ships no sgl_kernel CPU ops; checked at call
+    # time because the ops register when sgl_kernel is imported.
+    return hasattr(torch.ops.sgl_kernel, "init_cpu_threads_env")
+
+
 def _init_cpu_threads_env(
     *,
     local_omp_cpuid: Optional[List[int]],
     dist_init_method: Optional[str] = None,
 ) -> None:
-    if _is_cpu_amx_available or _is_cpu_arm64:
+    if _is_cpu_amx_available or (_is_cpu_arm64 and _has_cpu_threads_env_op()):
         parallel = get_parallel()
         # Bind OpenMP threads to CPU cores
         torch.ops.sgl_kernel.init_cpu_threads_env(local_omp_cpuid)
