@@ -183,6 +183,45 @@ class TestGrpcSend(CustomTestCase):
         context.set_code.assert_called_once_with(grpc.StatusCode.INTERNAL)
         servicer.encoder.release_request.assert_not_called()
 
+    def test_encode_to_scheduler_without_staged_embedding_reports_error(self):
+        # The zmq_to_scheduler multi-port fan-out must not report success or
+        # release the request when a staged embedding is missing on a port.
+        servicer = SGLangEncoderServer.__new__(SGLangEncoderServer)
+        servicer.encoder = SimpleNamespace(
+            send=AsyncMock(side_effect=[True, False]),
+            release_request=AsyncMock(),
+            encode_dispatch_lock=asyncio.Lock(),
+        )
+        servicer._dispatch_encode = AsyncMock(
+            return_value=(0, 0, 0, None, None)
+        )
+        context = Mock()
+        request = encoder_pb2.EncodeRequest(
+            req_id="r",
+            num_parts=1,
+            part_idx=0,
+            embedding_port=[6001, 6002],
+            prefill_host="h",
+        )
+
+        async def _await_task(task, _):
+            return await task
+
+        with patch(
+            "sglang.srt.disaggregation.encoder.grpc_server.validate_encode_request",
+            return_value=None,
+        ), patch(
+            "sglang.srt.disaggregation.encoder.grpc_server.get_disagg",
+            return_value=SimpleNamespace(encoder_transfer_backend="zmq_to_scheduler"),
+        ), patch(
+            "sglang.srt.disaggregation.encoder.grpc_server.await_task_completion_on_cancel",
+            new=_await_task,
+        ):
+            asyncio.run(servicer.Encode(request, context))
+
+        context.set_code.assert_called_once_with(grpc.StatusCode.INTERNAL)
+        servicer.encoder.release_request.assert_not_called()
+
 
 class TestEncoderCacheIdentity(CustomTestCase):
     def test_direct_embedding_reuses_combined_identity(self):
