@@ -231,12 +231,15 @@ mod tests {
 
     #[test]
     fn public_media_budget_cannot_exceed_server_limit() {
-        use sglang_mm::driver::DEFAULT_MAX_REQUEST_BYTES;
+        let server_limit = sglang_mm::driver::max_request_bytes().unwrap();
+        if server_limit == u64::MAX {
+            return;
+        }
 
         // Shared allocations let the request exceed the aggregate limit without
         // allocating one buffer per item.
         let chunk = Bytes::from(vec![0; 1 << 20]);
-        let count = DEFAULT_MAX_REQUEST_BYTES as usize / chunk.len() + 1;
+        let count = usize::try_from(server_limit / chunk.len() as u64 + 1).unwrap();
         let work = MmData {
             audio_data: vec![src("file:///sample.wav"); count],
             prefetched: vec![chunk; count],
