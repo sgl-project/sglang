@@ -1153,24 +1153,30 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
 
 
 class TestRocmDefaultAttentionBackend(unittest.TestCase):
-    def _default_backend(self, *, gfx1151: bool) -> str | None:
+    def _default_backend(self, *, arch: str) -> str | None:
         platform = "sglang.multimodal_gen.runtime.platforms.current_platform"
         with (
             patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
             mock_cuda_platform(),
             patch(f"{platform}.is_cuda", return_value=False),
             patch(f"{platform}.is_rocm", return_value=True),
-            patch(f"{platform}.is_gfx1151", return_value=gfx1151),
+            patch(f"{platform}.get_gcn_arch_name", return_value=arch, create=True),
         ):
             return ServerArgs.from_dict(
                 {"model_path": "/data/my-model"}
             ).attention_backend
 
-    def test_gfx1151_sets_no_global_default(self):
-        self.assertIsNone(self._default_backend(gfx1151=True))
-
-    def test_other_rocm_archs_keep_aiter(self):
-        self.assertEqual(self._default_backend(gfx1151=False), "aiter")
+    def test_default_backend_follows_arch(self):
+        for arch, expected in (
+            ("gfx942", "aiter"),
+            ("gfx950", "aiter"),
+            ("gfx1250", "aiter"),
+            ("gfx1100", "torch_sdpa"),
+            ("gfx1151", "torch_sdpa"),
+            ("gfx1201", "torch_sdpa"),
+        ):
+            with self.subTest(arch=arch):
+                self.assertEqual(self._default_backend(arch=arch), expected)
 
 
 class TestWarmupModeNormalization(unittest.TestCase):
