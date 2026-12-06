@@ -13,6 +13,7 @@ pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 #[cfg(feature = "openai")]
 use crate::beam_format;
+use crate::beam_format::BeamGrammarStart;
 #[cfg(feature = "openai")]
 use crate::kimi_k3_format;
 
@@ -29,8 +30,9 @@ pub struct ReasoningOptions {
     pub beam_constrained: bool,
     /// JSON-typed tool parameter keys per tool when constrained (`parser/chat_parsing/response_parser.py:ResponseParser._json_keys`).
     pub beam_json_keys: HashMap<String, HashSet<String>>,
-    /// Whether Beam's JSON-schema answer tag owns the final channel (`parser/response_template.py:GRAMMAR_AT_ANSWER`).
-    pub beam_json_answer: bool,
+    /// Where a constrained JSON-schema grammar begins in a Beam response
+    /// (`parser/response_template.py:GRAMMAR_*`).
+    pub beam_grammar_start: Option<BeamGrammarStart>,
 }
 
 impl Default for ReasoningOptions {
@@ -42,7 +44,7 @@ impl Default for ReasoningOptions {
             force_nonempty_content: false,
             beam_constrained: false,
             beam_json_keys: HashMap::new(),
-            beam_json_answer: false,
+            beam_grammar_start: None,
         }
     }
 }

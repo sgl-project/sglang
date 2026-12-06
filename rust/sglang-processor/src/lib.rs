@@ -33,13 +33,13 @@ mod tool_call;
 
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use beam_format::{
-    BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamStopSettlementConfig,
+    BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
     REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag,
     beam_answer_rest_structural_tag_for_prefix, beam_json_answer_structural_tag,
-    beam_json_output_started, beam_raw_open_tool_call_closer, beam_starts_message,
-    beam_supports_tool_call_structural_tag, beam_tool_choice_structural_tag_opt,
-    beam_turn_structural_tag, beam_turn_structural_tag_opt, prepend_beam_continuation_opener,
-    settle_beam_stop,
+    beam_json_output_started, beam_raw_open_tool_call_closer, beam_reasoning_closed,
+    beam_starts_message, beam_supports_tool_call_structural_tag,
+    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, beam_turn_structural_tag_opt,
+    prepend_beam_continuation_opener, settle_beam_stop,
 };
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{

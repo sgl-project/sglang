@@ -148,7 +148,7 @@ pub fn tool_constraint(
             }
             ToolChoice::Named(name) => {
                 // `beam_detector.py:39-42`: named calls fall back if ANY declared tool cannot use native format.
-                if beam_supports_tool_call_structural_tag(&all_tools)? {
+                if beam_supports_tool_call_structural_tag(&all_tools) {
                     let selected: Vec<(&str, Option<&Value>, bool)> = all_tools
                         .into_iter()
                         .filter(|&(tool_name, _, _)| tool_name == name)
@@ -215,6 +215,33 @@ pub fn tool_constraint(
         ToolChoice::Named(name) => tools.iter().filter(|tool| tool.name == *name).collect(),
         _ => return Ok(None),
     };
+    // Lift `$defs` / `definitions` to the root schema (`function_call/utils.py:_get_tool_schema_defs`).
+    let mut root_defs = serde_json::Map::new();
+    let mut root_definitions = serde_json::Map::new();
+    for tool in &selected {
+        let Some(params) = tool.parameters.as_ref().and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, target) in [
+            ("$defs", &mut root_defs),
+            ("definitions", &mut root_definitions),
+        ] {
+            let Some(defs) = params.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            for (name, def) in defs {
+                if let Some(existing) = target.get(name) {
+                    if existing != def {
+                        return Err(ProcessorError::InvalidRequest(format!(
+                            "Tool definition '{name}' has multiple schemas, which is not supported."
+                        )));
+                    }
+                } else {
+                    target.insert(name.clone(), def.clone());
+                }
+            }
+        }
+    }
     let schemas = selected
         .into_iter()
         .map(|tool| {
@@ -237,6 +264,12 @@ pub fn tool_constraint(
     let mut schema = serde_json::json!({"type": "array", "minItems": 1, "items": items});
     if parallel_tool_calls == Some(false) {
         schema["maxItems"] = serde_json::json!(1);
+    }
+    if !root_defs.is_empty() {
+        schema["$defs"] = Value::Object(root_defs);
+    }
+    if !root_definitions.is_empty() {
+        schema["definitions"] = Value::Object(root_definitions);
     }
     Ok(Some(ToolConstraint::JsonSchema(schema.to_string())))
 }
@@ -306,18 +339,42 @@ pub fn settle_beam_stop_with_defs(
     );
 }
 
-/// Parse a generic forced-tool JSON array `[{"name": ..., "parameters": ...}]`
-/// when `required`/named falls back from native structural tags to `json_schema`
-/// (`entrypoints/openai/serving_chat.py:_process_tool_calls`).
-pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> {
+fn forward_unknown_tools() -> bool {
+    std::env::var("SGLANG_FORWARD_UNKNOWN_TOOLS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Parse a generic forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
+/// `[{"name": ..., "parameters": ...}]`) when `required`/named falls back from native
+/// structural tags to `json_schema` (`entrypoints/openai/serving_chat.py:3372-3374`,
+/// `function_call/base_format_detector.py:86-91`).
+pub fn parse_json_array_tool_calls(
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+) -> Option<Vec<ToolCallResponse>> {
     let trimmed = text.trim();
-    let Value::Array(items) = serde_json::from_str::<Value>(trimmed).ok()? else {
-        return None;
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    let items = match parsed {
+        Value::Array(items) => items,
+        Value::Object(obj) if obj.get("name").and_then(Value::as_str).is_some() => {
+            vec![Value::Object(obj)]
+        }
+        _ => return None,
     };
+    let known: Option<HashSet<&str>> =
+        tools.map(|defs| defs.iter().map(|t| t.name.as_str()).collect());
+    let forward_unknown = forward_unknown_tools();
     let mut calls = Vec::with_capacity(items.len());
     for item in items {
         let obj = item.as_object()?;
         let name = obj.get("name")?.as_str()?.to_owned();
+        if let Some(known) = &known
+            && !forward_unknown
+            && !known.contains(name.as_str())
+        {
+            continue;
+        }
         let params = obj
             .get("parameters")
             .or_else(|| obj.get("arguments"))
@@ -333,7 +390,490 @@ pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> 
             function: CalledFunction { name, arguments },
         });
     }
-    (!calls.is_empty()).then_some(calls)
+    Some(calls)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonTopState {
+    Start,
+    InArray,
+    InObject { is_array: bool },
+    Done,
+    NotToolJson,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonFieldState {
+    ExpectKeyOrEnd,
+    ExpectColon(JsonKeyKind),
+    ExpectNameValue,
+    ExpectParamsStart,
+    StreamComposite {
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+    },
+    StreamString,
+    StreamLiteral,
+    SkipValue {
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+        started: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonKeyKind {
+    Name,
+    Parameters,
+    Other,
+}
+
+/// Incremental JSON object/array tool-call stream parser (`function_call/base_format_detector.py:249`).
+struct JsonToolStreamParser {
+    known_tools: Option<HashSet<String>>,
+    forward_unknown: bool,
+    buf: String,
+    pos: usize,
+    top: JsonTopState,
+    field: JsonFieldState,
+    next_tool_index: u32,
+    emitted_any: bool,
+    cur_index: Option<u32>,
+    cur_name: Option<String>,
+    cur_skip: bool,
+    cur_args_buf: String,
+    cur_args_started: bool,
+}
+
+impl JsonToolStreamParser {
+    fn new(tools: Option<&[ToolDefinition]>) -> Self {
+        Self {
+            known_tools: tools.map(|defs| defs.iter().map(|t| t.name.clone()).collect()),
+            forward_unknown: forward_unknown_tools(),
+            buf: String::new(),
+            pos: 0,
+            top: JsonTopState::Start,
+            field: JsonFieldState::ExpectKeyOrEnd,
+            next_tool_index: 0,
+            emitted_any: false,
+            cur_index: None,
+            cur_name: None,
+            cur_skip: false,
+            cur_args_buf: String::new(),
+            cur_args_started: false,
+        }
+    }
+
+    fn accepts_tool(&self, name: &str) -> bool {
+        self.forward_unknown
+            || self
+                .known_tools
+                .as_ref()
+                .is_none_or(|known| known.contains(name))
+    }
+
+    fn skip_ws(&mut self) {
+        let bytes = self.buf.as_bytes();
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn scan_json_string(&self, start: usize) -> Option<(String, usize)> {
+        let bytes = self.buf.as_bytes();
+        if start >= bytes.len() || bytes[start] != b'"' {
+            return None;
+        }
+        let mut i = start + 1;
+        let mut escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                let decoded = serde_json::from_str::<String>(&self.buf[start..=i]).ok()?;
+                return Some((decoded, i + 1));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn reset_current_object(&mut self) {
+        self.cur_index = None;
+        self.cur_name = None;
+        self.cur_skip = false;
+        self.cur_args_buf.clear();
+        self.cur_args_started = false;
+        self.field = JsonFieldState::ExpectKeyOrEnd;
+    }
+
+    fn emit_args_delta(&mut self, delta: &str, out: &mut Vec<ChatCompletionMessageToolCallChunk>) {
+        if delta.is_empty() || self.cur_skip {
+            return;
+        }
+        if let Some(index) = self.cur_index {
+            out.push(ChatCompletionMessageToolCallChunk {
+                index,
+                id: None,
+                r#type: None,
+                function: Some(FunctionCallStream {
+                    name: None,
+                    arguments: Some(delta.to_owned()),
+                }),
+                custom: None,
+            });
+        } else {
+            self.cur_args_buf.push_str(delta);
+        }
+    }
+
+    fn feed(&mut self, chunk: &str) -> Vec<ChatCompletionMessageToolCallChunk> {
+        self.buf.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            match self.top {
+                JsonTopState::Done | JsonTopState::NotToolJson => break,
+                JsonTopState::Start => {
+                    self.skip_ws();
+                    let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                        break;
+                    };
+                    if b == b'[' {
+                        self.pos += 1;
+                        self.top = JsonTopState::InArray;
+                    } else if b == b'{' {
+                        self.pos += 1;
+                        self.reset_current_object();
+                        self.top = JsonTopState::InObject { is_array: false };
+                    } else {
+                        self.top = JsonTopState::NotToolJson;
+                        break;
+                    }
+                }
+                JsonTopState::InArray => {
+                    self.skip_ws();
+                    let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                        break;
+                    };
+                    match b {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            self.top = JsonTopState::Done;
+                            break;
+                        }
+                        b'{' => {
+                            self.pos += 1;
+                            self.reset_current_object();
+                            self.top = JsonTopState::InObject { is_array: true };
+                        }
+                        _ => {
+                            self.top = JsonTopState::NotToolJson;
+                            break;
+                        }
+                    }
+                }
+                JsonTopState::InObject { is_array } => match self.field {
+                    JsonFieldState::ExpectKeyOrEnd => {
+                        self.skip_ws();
+                        let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                            break;
+                        };
+                        match b {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                if let Some(index) = self.cur_index
+                                    && !self.cur_args_started
+                                    && !self.cur_skip
+                                {
+                                    out.push(ChatCompletionMessageToolCallChunk {
+                                        index,
+                                        id: None,
+                                        r#type: None,
+                                        function: Some(FunctionCallStream {
+                                            name: None,
+                                            arguments: Some("{}".to_owned()),
+                                        }),
+                                        custom: None,
+                                    });
+                                }
+                                self.reset_current_object();
+                                self.top = if is_array {
+                                    JsonTopState::InArray
+                                } else {
+                                    JsonTopState::Done
+                                };
+                            }
+                            b'"' => {
+                                let Some((key, next)) = self.scan_json_string(self.pos) else {
+                                    break;
+                                };
+                                self.pos = next;
+                                let kind = match key.as_str() {
+                                    "name" => JsonKeyKind::Name,
+                                    "parameters" | "arguments" => JsonKeyKind::Parameters,
+                                    _ => JsonKeyKind::Other,
+                                };
+                                self.field = JsonFieldState::ExpectColon(kind);
+                            }
+                            _ => {
+                                self.top = JsonTopState::NotToolJson;
+                                break;
+                            }
+                        }
+                    }
+                    JsonFieldState::ExpectColon(kind) => {
+                        self.skip_ws();
+                        let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                            break;
+                        };
+                        if b != b':' {
+                            self.top = JsonTopState::NotToolJson;
+                            break;
+                        }
+                        self.pos += 1;
+                        self.field = match kind {
+                            JsonKeyKind::Name => JsonFieldState::ExpectNameValue,
+                            JsonKeyKind::Parameters => JsonFieldState::ExpectParamsStart,
+                            JsonKeyKind::Other => JsonFieldState::SkipValue {
+                                depth: 0,
+                                in_string: false,
+                                escape: false,
+                                started: false,
+                            },
+                        };
+                    }
+                    JsonFieldState::ExpectNameValue => {
+                        self.skip_ws();
+                        let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                            break;
+                        };
+                        if b != b'"' {
+                            self.top = JsonTopState::NotToolJson;
+                            break;
+                        }
+                        let Some((name, next)) = self.scan_json_string(self.pos) else {
+                            break;
+                        };
+                        self.pos = next;
+                        if self.accepts_tool(&name) {
+                            let idx = self.next_tool_index;
+                            self.next_tool_index += 1;
+                            self.cur_index = Some(idx);
+                            self.cur_name = Some(name.clone());
+                            self.emitted_any = true;
+                            out.push(ChatCompletionMessageToolCallChunk {
+                                index: idx,
+                                id: Some(tool_call_id()),
+                                r#type: Some(FunctionType::Function),
+                                function: Some(FunctionCallStream {
+                                    name: Some(name),
+                                    arguments: Some(String::new()),
+                                }),
+                                custom: None,
+                            });
+                            if !self.cur_args_buf.is_empty() {
+                                let buffered = std::mem::take(&mut self.cur_args_buf);
+                                out.push(ChatCompletionMessageToolCallChunk {
+                                    index: idx,
+                                    id: None,
+                                    r#type: None,
+                                    function: Some(FunctionCallStream {
+                                        name: None,
+                                        arguments: Some(buffered),
+                                    }),
+                                    custom: None,
+                                });
+                            }
+                        } else {
+                            self.cur_skip = true;
+                            self.cur_args_buf.clear();
+                        }
+                        self.field = JsonFieldState::ExpectKeyOrEnd;
+                    }
+                    JsonFieldState::ExpectParamsStart => {
+                        self.skip_ws();
+                        let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                            break;
+                        };
+                        self.cur_args_started = true;
+                        match b {
+                            b'{' | b'[' => {
+                                self.field = JsonFieldState::StreamComposite {
+                                    depth: 0,
+                                    in_string: false,
+                                    escape: false,
+                                };
+                            }
+                            b'"' => self.field = JsonFieldState::StreamString,
+                            _ => self.field = JsonFieldState::StreamLiteral,
+                        }
+                    }
+                    JsonFieldState::StreamComposite {
+                        mut depth,
+                        mut in_string,
+                        mut escape,
+                    } => {
+                        let start = self.pos;
+                        let bytes = self.buf.as_bytes();
+                        let mut finished = false;
+                        while self.pos < bytes.len() {
+                            let b = bytes[self.pos];
+                            self.pos += 1;
+                            if in_string {
+                                if escape {
+                                    escape = false;
+                                } else if b == b'\\' {
+                                    escape = true;
+                                } else if b == b'"' {
+                                    in_string = false;
+                                }
+                            } else {
+                                match b {
+                                    b'"' => in_string = true,
+                                    b'{' | b'[' => depth += 1,
+                                    b'}' | b']' => {
+                                        depth = depth.saturating_sub(1);
+                                        if depth == 0 {
+                                            finished = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let delta = self.buf[start..self.pos].to_owned();
+                        self.emit_args_delta(&delta, &mut out);
+                        if finished {
+                            self.field = JsonFieldState::ExpectKeyOrEnd;
+                        } else {
+                            self.field = JsonFieldState::StreamComposite {
+                                depth,
+                                in_string,
+                                escape,
+                            };
+                            break;
+                        }
+                    }
+                    JsonFieldState::StreamString => {
+                        let Some((decoded, next)) = self.scan_json_string(self.pos) else {
+                            break;
+                        };
+                        self.pos = next;
+                        self.emit_args_delta(&decoded, &mut out);
+                        self.field = JsonFieldState::ExpectKeyOrEnd;
+                    }
+                    JsonFieldState::StreamLiteral => {
+                        let start = self.pos;
+                        let bytes = self.buf.as_bytes();
+                        while self.pos < bytes.len()
+                            && !matches!(
+                                bytes[self.pos],
+                                b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'
+                            )
+                        {
+                            self.pos += 1;
+                        }
+                        if self.pos >= bytes.len() {
+                            self.pos = start;
+                            break;
+                        }
+                        let lit = self.buf[start..self.pos].to_owned();
+                        self.emit_args_delta(&lit, &mut out);
+                        self.field = JsonFieldState::ExpectKeyOrEnd;
+                    }
+                    JsonFieldState::SkipValue {
+                        mut depth,
+                        mut in_string,
+                        mut escape,
+                        mut started,
+                    } => {
+                        if !started {
+                            self.skip_ws();
+                            let Some(&b) = self.buf.as_bytes().get(self.pos) else {
+                                break;
+                            };
+                            started = true;
+                            if !matches!(b, b'{' | b'[' | b'"') {
+                                let bytes = self.buf.as_bytes();
+                                while self.pos < bytes.len()
+                                    && !matches!(
+                                        bytes[self.pos],
+                                        b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'
+                                    )
+                                {
+                                    self.pos += 1;
+                                }
+                                if self.pos >= bytes.len() {
+                                    break;
+                                }
+                                self.field = JsonFieldState::ExpectKeyOrEnd;
+                                continue;
+                            }
+                        }
+                        let bytes = self.buf.as_bytes();
+                        let mut finished = false;
+                        while self.pos < bytes.len() {
+                            let b = bytes[self.pos];
+                            self.pos += 1;
+                            if in_string {
+                                if escape {
+                                    escape = false;
+                                } else if b == b'\\' {
+                                    escape = true;
+                                } else if b == b'"' {
+                                    in_string = false;
+                                    if depth == 0 {
+                                        finished = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                match b {
+                                    b'"' => in_string = true,
+                                    b'{' | b'[' => depth += 1,
+                                    b'}' | b']' => {
+                                        depth = depth.saturating_sub(1);
+                                        if depth == 0 {
+                                            finished = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if finished {
+                            self.field = JsonFieldState::ExpectKeyOrEnd;
+                        } else {
+                            self.field = JsonFieldState::SkipValue {
+                                depth,
+                                in_string,
+                                escape,
+                                started,
+                            };
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    fn finish_fallback(&self, tools: Option<&[ToolDefinition]>) -> Option<Vec<ToolCallResponse>> {
+        if self.emitted_any || self.top == JsonTopState::Done {
+            return None;
+        }
+        parse_json_array_tool_calls(&self.buf, tools)
+    }
 }
 
 /// Parse tool calls out of OpenAI stream chunks: SGLang's port for the names
@@ -377,18 +917,26 @@ where
     );
     if parser == "beam" && is_forced && !uses_tool_call_structural_tag {
         return Box::pin(async_stream::stream! {
-            let mut buffers: HashMap<u32, String> = HashMap::new();
+            let mut parsers: HashMap<u32, JsonToolStreamParser> = HashMap::new();
             futures::pin_mut!(stream);
             while let Some(mut item) = stream.next().await {
                 for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
-                    if let Some(ChatCompletionMessageContent::Text(text)) = choice.delta.content.take() {
-                        buffers.entry(choice.index).or_default().push_str(&text);
-                    }
+                    let state = parsers
+                        .entry(choice.index)
+                        .or_insert_with(|| JsonToolStreamParser::new(tools.as_deref()));
+                    let mut deltas = if let Some(ChatCompletionMessageContent::Text(text)) =
+                        choice.delta.content.take()
+                    {
+                        state.feed(&text)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut emitted = state.emitted_any;
                     if choice.finish_reason.is_some() {
-                        let raw = buffers.remove(&choice.index).unwrap_or_default();
-                        if let Some(calls) = parse_json_array_tool_calls(&raw) {
-                            let chunks = calls.into_iter().enumerate().map(|(i, call)| {
-                                ChatCompletionMessageToolCallChunk {
+                        if let Some(calls) = state.finish_fallback(tools.as_deref()) {
+                            for (i, call) in calls.into_iter().enumerate() {
+                                emitted = true;
+                                deltas.push(ChatCompletionMessageToolCallChunk {
                                     index: i as u32,
                                     id: Some(call.id),
                                     r#type: Some(FunctionType::Function),
@@ -397,15 +945,22 @@ where
                                         arguments: Some(call.function.arguments),
                                     }),
                                     custom: None,
-                                }
-                            });
-                            choice.delta.tool_calls = Some(chunks.collect());
-                            if choice.finish_reason == Some(FinishReason::Stop) {
-                                choice.finish_reason = Some(FinishReason::ToolCalls);
+                                });
                             }
-                        } else if !raw.is_empty() {
-                            choice.delta.content = Some(ChatCompletionMessageContent::Text(raw));
+                        } else if !emitted
+                            && state.top != JsonTopState::Done
+                            && !state.buf.is_empty()
+                        {
+                            choice.delta.content =
+                                Some(ChatCompletionMessageContent::Text(state.buf.clone()));
                         }
+                        parsers.remove(&choice.index);
+                    }
+                    if !deltas.is_empty() {
+                        choice.delta.tool_calls = Some(deltas);
+                    }
+                    if emitted && choice.finish_reason == Some(FinishReason::Stop) {
+                        choice.finish_reason = Some(FinishReason::ToolCalls);
                     }
                 }
                 yield item;
@@ -696,12 +1251,96 @@ mod tests {
             Some(ToolConstraint::StructuralTag(tag)) if !tag.contains("\"type\": \"star\"")
         ));
 
-        // JSON array fallback parser extracts name and Python-formatted arguments.
-        let parsed =
-            parse_json_array_tool_calls(r#"[{"name":"ok","parameters":{"city":"Paris"}}]"#)
-                .expect("parsed array");
+        // JSON array and single-object fallback parser extracts name and filters unknown tools.
+        let parsed = parse_json_array_tool_calls(
+            r#"[{"name":"ok","parameters":{"city":"Paris"}},{"name":"ghost","parameters":{}}]"#,
+            Some(std::slice::from_ref(&ok_tool)),
+        )
+        .expect("parsed array");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].function.name, "ok");
         assert_eq!(parsed[0].function.arguments, "{\"city\": \"Paris\"}");
+
+        let single = parse_json_array_tool_calls(
+            r#"{"name":"ok","parameters":{"city":"Lyon"}}"#,
+            Some(std::slice::from_ref(&ok_tool)),
+        )
+        .expect("parsed object");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].function.arguments, "{\"city\": \"Lyon\"}");
+
+        // R2-8: named choice with an unselected unencodable tool name still builds a tag.
+        let bad_name = ToolDefinition {
+            name: "bad\nname".into(),
+            parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
+            strict: Some(false),
+        };
+        assert!(matches!(
+            tool_constraint(
+                Some("beam"),
+                &ToolChoice::Named("ok".into()),
+                &[ok_tool.clone(), bad_name],
+                None
+            )
+            .unwrap(),
+            Some(ToolConstraint::StructuralTag(_))
+        ));
+
+        // R2-1.2: `$defs` lifted to root schema; conflicting `$defs` errors.
+        let with_defs = ToolDefinition {
+            name: "with_defs".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "$defs": {"Code": {"type": "string"}},
+                "properties": {"c": {"$ref": "#/$defs/Code"}},
+                "additionalProperties": {"type": "string"}
+            })),
+            strict: Some(true),
+        };
+        let lifted = json_schema(
+            tool_constraint(
+                Some("beam"),
+                &ToolChoice::Required,
+                std::slice::from_ref(&with_defs),
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(lifted["$defs"]["Code"]["type"], "string");
+        let conflicting_defs = ToolDefinition {
+            name: "other".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "$defs": {"Code": {"type": "integer"}},
+                "properties": {"c": {"$ref": "#/$defs/Code"}}
+            })),
+            strict: Some(false),
+        };
+        assert!(
+            tool_constraint(
+                Some("beam"),
+                &ToolChoice::Required,
+                &[with_defs, conflicting_defs],
+                None
+            )
+            .is_err()
+        );
+
+        // R2-1.3: incremental JSON stream parser emits tool name before args finish and
+        // streams argument chunks incrementally while dropping unknown tools.
+        let mut stream_parser = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
+        let d1 = stream_parser.feed(r#"[{"name": "ok", "parameters": {"ci"#);
+        assert_eq!(d1.len(), 2);
+        assert_eq!(d1[0].function.as_ref().unwrap().name.as_deref(), Some("ok"));
+        assert_eq!(
+            d1[1].function.as_ref().unwrap().arguments.as_deref(),
+            Some(r#"{"ci"#)
+        );
+        let d2 = stream_parser.feed(r#"ty": "NYC"}}, {"name": "ghost", "parameters": {"a": 1}}]"#);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(
+            d2[0].function.as_ref().unwrap().arguments.as_deref(),
+            Some(r#"ty": "NYC"}"#)
+        );
     }
 }

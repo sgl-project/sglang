@@ -55,6 +55,16 @@ impl CoreHandle {
             .await
     }
 
+    /// Encode a rendered chat prompt with `add_special_tokens = true` on the prompt
+    /// while preserving Python's continuation encoding (`_append_assistant_prefix_to_prompt_ids`).
+    pub(crate) async fn tokenize_chat_with_specials(
+        &self,
+        chat: RenderedChat,
+    ) -> Result<TokenIds, CoreError> {
+        self.tokenize_input(TokenizeInput::ChatWithSpecials(Box::new(chat)))
+            .await
+    }
+
     async fn tokenize_input(&self, input: TokenizeInput) -> Result<TokenIds, CoreError> {
         let mut call = self.submit(RequestKind::Tokenize(input)).await?;
         match call.recv().await {

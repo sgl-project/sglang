@@ -256,11 +256,6 @@ impl ChatFormatter {
                     "add_generation_prompt is supported only with a Jinja chat template.".into(),
                 ))
             }
-            // Non-Beam Jinja request renderers assume `add_generation_prompt=true`;
-            // explicit overrides fall through to `render_template`.
-            _ if add_generation_prompt.is_some() => Err(RenderError::Declined(
-                "add_generation_prompt override".into(),
-            )),
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
@@ -275,7 +270,7 @@ impl ChatFormatter {
                     .map_err(RenderError::Failed)
             }
             ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
+                render_glm53(formatter, request, default_kwargs, add_generation_prompt).map(text)
             }
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
@@ -290,13 +285,21 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                add_generation_prompt,
             )
             .map(text),
             ChatFormatter::Qwen38 {
                 formatter,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs).map(text),
+            } => render_qwen38(
+                formatter,
+                *content_parts,
+                request,
+                default_kwargs,
+                add_generation_prompt,
+            )
+            .map(text),
             ChatFormatter::Step3p5 {
                 formatter,
                 content_parts,
@@ -308,6 +311,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                add_generation_prompt,
             )
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),

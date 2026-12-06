@@ -183,35 +183,35 @@ pub(crate) async fn parse_chat_tool_calls_constrained(
     }
 }
 
-/// Parse a forced-tool JSON array `[{"name": ..., "parameters": ...}]` when
-/// Beam's `required`/named choice fell back from native XML to `json_schema`.
+/// Parse a forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
+/// `[{"name": ..., "parameters": ...}]`) when Beam's `required`/named choice fell back
+/// from native XML to `json_schema`.
 pub(crate) fn parse_chat_json_array_tool_calls(
     content: String,
+    tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
-    let Some(mut calls) = parse_json_array_tool_calls(&content) else {
+    let Some(mut calls) = parse_json_array_tool_calls(&content, tools) else {
         return (content, None);
     };
     if !parallel_tool_calls {
         calls.truncate(1);
     }
-    (
-        String::new(),
-        Some(
-            calls
-                .into_iter()
-                .map(|call| ChatCompletionMessageToolCall {
-                    id: call.id,
-                    r#type: FunctionType::Function,
-                    function: FunctionCall {
-                        name: call.function.name,
-                        arguments: call.function.arguments,
-                    },
-                    custom: None,
-                })
-                .collect(),
-        ),
-    )
+    let tool_calls = (!calls.is_empty()).then(|| {
+        calls
+            .into_iter()
+            .map(|call| ChatCompletionMessageToolCall {
+                id: call.id,
+                r#type: FunctionType::Function,
+                function: FunctionCall {
+                    name: call.function.name,
+                    arguments: call.function.arguments,
+                },
+                custom: None,
+            })
+            .collect()
+    });
+    (String::new(), tool_calls)
 }
 
 /// Map the scheduler's finish kind onto the OpenAI wire values. Length and

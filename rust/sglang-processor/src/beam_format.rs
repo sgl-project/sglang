@@ -185,14 +185,23 @@ enum RawRegionState {
     InToolCall { tool_name: String },
 }
 
+/// Where a constrained JSON-schema grammar begins in a Beam response
+/// (`parser/response_template.py:GRAMMAR_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeamGrammarStart {
+    FromStart,
+    AfterReasoning,
+    AtAnswer,
+}
+
 /// Scan the tail of `prefix` (after the last `START_ANCHOR`) plus `output` across Beam's
-/// regions, returning `(final_state, remaining_tail, content_opened)`.
+/// regions, returning `(final_state, remaining_tail, content_opened, reasoning_closed)`.
 fn scan_beam_regions(
     prefix: &str,
     output: &str,
     json_keys: &HashMap<String, HashSet<String>>,
     constrained: bool,
-) -> (RawRegionState, String, bool) {
+) -> (RawRegionState, String, bool, bool) {
     let tail = match prefix.rfind(START_ANCHOR) {
         Some(idx) => &prefix[idx + START_ANCHOR.len()..],
         None => prefix,
@@ -203,6 +212,7 @@ fn scan_beam_regions(
     let mut pos = 0usize;
     let mut state = RawRegionState::Outside;
     let mut content_opened = false;
+    let mut reasoning_closed = false;
     while pos < text.len() {
         let slice = &text[pos..];
         match &state {
@@ -240,6 +250,7 @@ fn scan_beam_regions(
             RawRegionState::InThinking => {
                 if let Some((p, len)) = find_earliest_literal(slice, THINK_CLOSES) {
                     pos += p + len;
+                    reasoning_closed = true;
                     state = RawRegionState::Outside;
                 } else {
                     break;
@@ -264,14 +275,19 @@ fn scan_beam_regions(
             }
         }
     }
-    (state, text[pos..].to_owned(), content_opened)
+    (
+        state,
+        text[pos..].to_owned(),
+        content_opened,
+        reasoning_closed,
+    )
 }
 
 /// Whether `prefix` ends inside an unclosed final-channel answer, returning the
 /// answer-rest structural tag if so (`parser/beam.py:BeamReasoningDetector.answer_rest_structural_tag`).
 pub fn beam_answer_rest_structural_tag_for_prefix(prefix: &str) -> Option<String> {
     let empty = HashMap::new();
-    let (state, _, _) = scan_beam_regions(prefix, "", &empty, false);
+    let (state, _, _, _) = scan_beam_regions(prefix, "", &empty, false);
     (state == RawRegionState::InContent).then(beam_answer_rest_structural_tag)
 }
 
@@ -279,8 +295,17 @@ pub fn beam_answer_rest_structural_tag_for_prefix(prefix: &str) -> Option<String
 /// (`parser/response_template.py:ResponseTemplateReasoningDetector.json_output_started`).
 pub fn beam_json_output_started(prefix: &str, output: &str) -> bool {
     let empty = HashMap::new();
-    let (_, _, content_opened) = scan_beam_regions(prefix, output, &empty, false);
+    let (_, _, content_opened, _) = scan_beam_regions(prefix, output, &empty, false);
     content_opened
+}
+
+/// Whether `output` (after `prefix`) has closed a reasoning block
+/// (`parser/response_template.py:ResponseTemplateReasoningDetector.json_output_started`
+/// under `GRAMMAR_AFTER_REASONING`).
+pub fn beam_reasoning_closed(prefix: &str, output: &str) -> bool {
+    let empty = HashMap::new();
+    let (_, _, _, reasoning_closed) = scan_beam_regions(prefix, output, &empty, false);
+    reasoning_closed
 }
 
 /// Closer to append when a Beam tool call is left open in raw `output` after `prefix`
@@ -296,7 +321,7 @@ pub fn beam_raw_open_tool_call_closer(
     } else {
         HashMap::new()
     };
-    let (state, tail, _) = scan_beam_regions(prefix, output, &json_keys, constrained);
+    let (state, tail, _, _) = scan_beam_regions(prefix, output, &json_keys, constrained);
     match state {
         RawRegionState::InToolCall { .. } if closer_prefix_at_eof(&tail, TOOL_CLOSES).is_none() => {
             Some(BEAM_TOOL_CLOSE_TOKEN)
@@ -310,8 +335,7 @@ pub fn beam_raw_open_tool_call_closer(
 #[derive(Debug, Clone, Default)]
 pub struct BeamStopSettlementConfig {
     pub tool_grammar: bool,
-    pub json_answer: bool,
-    pub json_from_start: bool,
+    pub grammar_start: Option<BeamGrammarStart>,
     pub no_stop_trim: bool,
     pub call_token_id: Option<i64>,
     pub caller_stop_token_ids: Vec<i64>,
@@ -320,7 +344,12 @@ pub struct BeamStopSettlementConfig {
 
 impl BeamStopSettlementConfig {
     pub fn active(&self) -> bool {
-        self.tool_grammar || self.json_answer || self.json_from_start
+        self.tool_grammar || self.grammar_start.is_some()
+    }
+
+    /// Whether the active Beam grammar holds native XML calls (`grammar_holds_calls`).
+    pub fn holds_calls(&self) -> bool {
+        self.tool_grammar || self.grammar_start == Some(BeamGrammarStart::AtAnswer)
     }
 }
 
@@ -362,13 +391,22 @@ pub fn settle_beam_stop(
                     .is_none()
             })
     } else {
-        config.json_from_start
+        config.grammar_start == Some(BeamGrammarStart::FromStart)
     };
     if !is_call_closer || config.no_stop_trim || !text.ends_with(BEAM_TOOL_CLOSE_TOKEN) {
         return;
     }
     let should_trim = if !config.tool_grammar && !trim {
-        beam_json_output_started(&config.prompt_prefix, full_raw_output)
+        match config.grammar_start {
+            Some(BeamGrammarStart::AtAnswer) => {
+                beam_json_output_started(&config.prompt_prefix, full_raw_output)
+            }
+            Some(BeamGrammarStart::AfterReasoning) => {
+                beam_reasoning_closed(&config.prompt_prefix, full_raw_output)
+            }
+            Some(BeamGrammarStart::FromStart) => true,
+            None => false,
+        }
     } else {
         trim
     };
@@ -903,12 +941,16 @@ fn unicode_decimal_digit(ch: char) -> Option<u8> {
         return Some((ch as u8) - b'0');
     }
     let cp = ch as u32;
-    // Common Unicode Nd (Decimal_Number) blocks accepted by Python's `int()`.
+    // All Unicode Nd (Decimal_Number) 10-codepoint blocks accepted by Python's `int()`.
     const ND_BASES: &[u32] = &[
         0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
         0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0,
         0x1A80, 0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0,
-        0xAA50, 0xABF0, 0xFF10,
+        0xAA50, 0xABF0, 0xFF10, 0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0,
+        0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950,
+        0x11BF0, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70,
+        0x1CCF0, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E5F1,
+        0x1E950, 0x1FBF0,
     ];
     for &base in ND_BASES {
         if (base..base + 10).contains(&cp) {
@@ -988,8 +1030,17 @@ fn parse_python_float(raw: &str) -> Option<f64> {
     clean.parse::<f64>().ok()
 }
 
+/// Strict RFC 8259 integer grammar (`-?(0|[1-9][0-9]*)`) within Python's digit limit.
+fn is_strict_json_int(raw: &str) -> bool {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    !digits.is_empty()
+        && digits.len() <= MAX_INT_STR_DIGITS
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+}
+
 fn raw_json_matches_type(raw: &str, type_name: &str) -> bool {
-    if parse_python_int(raw).is_some() && !raw.contains('_') && !raw.starts_with('+') {
+    if is_strict_json_int(raw) {
         return type_name == "integer" || type_name == "number";
     }
     let Ok(decoded) = serde_json::from_str::<Value>(raw) else {
@@ -1009,10 +1060,7 @@ fn raw_json_matches_type(raw: &str, type_name: &str) -> bool {
 }
 
 fn raw_is_valid_json(raw: &str) -> bool {
-    if parse_python_int(raw).is_some() && !raw.contains('_') && !raw.starts_with('+') {
-        return true;
-    }
-    serde_json::from_str::<Value>(raw).is_ok()
+    is_strict_json_int(raw) || serde_json::from_str::<Value>(raw).is_ok()
 }
 
 /// Coerce a raw XML parameter string against `types` and return its Python-formatted JSON
@@ -1743,14 +1791,16 @@ fn beam_tool_calls_elements_opt(
 }
 
 /// Whether all declared tools support Beam's native structural tag
-/// (`function_call/beam_detector.py:BeamDetector.supports_structural_tag`).
-pub fn beam_supports_tool_call_structural_tag(
-    tools: &[(&str, Option<&Value>, bool)],
-) -> Result<bool, ProcessorError> {
+/// (`function_call/beam_detector.py:BeamDetector.supports_structural_tag`,
+/// `function_call/response_template_structural_tag.py:supports_tool_call_structural_tag`).
+pub fn beam_supports_tool_call_structural_tag(tools: &[(&str, Option<&Value>, bool)]) -> bool {
     if tools.is_empty() {
-        return Ok(false);
+        return false;
     }
-    Ok(beam_tool_calls_elements_opt(tools, true, true)?.is_some())
+    match beam_tool_calls_elements_opt(tools, true, true) {
+        Ok(opt) => opt.is_some(),
+        Err(_) => true,
+    }
 }
 
 /// Build Beam's xgrammar structural tag for `required` or named `tool_choice`,
@@ -1957,7 +2007,7 @@ mod tests {
         let tools = [json!({"type": "function", "function": {"name": "f"}})];
         // Non-<|call|> stop token never trims literal `<|call|>` at end of JSON answer.
         let cfg = BeamStopSettlementConfig {
-            json_answer: true,
+            grammar_start: Some(BeamGrammarStart::AtAnswer),
             call_token_id: Some(200012),
             ..Default::default()
         };
@@ -1969,6 +2019,43 @@ mod tests {
         // Matched `<|call|>` token trims `<|call|>` after JSON answer.
         settle_beam_stop(&cfg, &mut raw, &full, Some("stop"), Some(200012), &tools);
         assert_eq!(raw, "<|channel|>final<|message|>{\"s\":\"<|call|>\"}");
+
+        // R2-7: `AtAnswer` with `tool_grammar: false` does not restore a closer on EOS,
+        // even when a tool call was left open before the answer.
+        let mut at_answer_open = "<|channel|>analysis<|message|>ok<|end|><|start|>assistant to=f<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"x\">\n1\n</rfl:parameter>".to_owned();
+        let full_at_answer_open = at_answer_open.clone();
+        settle_beam_stop(
+            &cfg,
+            &mut at_answer_open,
+            &full_at_answer_open,
+            Some("stop"),
+            Some(200002),
+            &tools,
+        );
+        assert_eq!(at_answer_open, full_at_answer_open);
+
+        // `AfterReasoning` trims `<|call|>` only after thinking closed.
+        let after_cfg = BeamStopSettlementConfig {
+            grammar_start: Some(BeamGrammarStart::AfterReasoning),
+            call_token_id: Some(200012),
+            ..Default::default()
+        };
+        let mut after_think =
+            "<|channel|>analysis<|message|>ok<|end|><|start|>assistant[{\"name\":\"f\"}]<|call|>"
+                .to_owned();
+        let full_after = after_think.clone();
+        settle_beam_stop(
+            &after_cfg,
+            &mut after_think,
+            &full_after,
+            Some("stop"),
+            Some(200012),
+            &tools,
+        );
+        assert_eq!(
+            after_think,
+            "<|channel|>analysis<|message|>ok<|end|><|start|>assistant[{\"name\":\"f\"}]"
+        );
 
         // EOS inside an open tool call restores `<|call|>`, but ignores literal syntax in final answer.
         let tool_cfg = BeamStopSettlementConfig {
@@ -2005,16 +2092,23 @@ mod tests {
     fn coerce_xml_value_python_int_and_partial_header_edge_cases() {
         assert_eq!(coerce_xml_value("1_000", &["integer".into()]), "1000");
         assert_eq!(coerce_xml_value("１２", &["integer".into()]), "12");
+        assert_eq!(coerce_xml_value("𝟙𝟚", &["integer".into()]), "12");
         let huge = "9".repeat(4301);
         assert_eq!(
             coerce_xml_value(&huge, &["integer".into()]),
             format!("\"{huge}\"")
         );
         let big_u128 = "99999999999999999999";
-        assert_eq!(
-            coerce_xml_value(big_u128, &["string".into(), "integer".into()]),
-            big_u128
-        );
+        let mixed = ["string".into(), "integer".into()];
+        assert_eq!(coerce_xml_value(big_u128, &mixed), big_u128);
+        assert_eq!(coerce_xml_value("0012", &mixed), "\"0012\"");
+        assert_eq!(coerce_xml_value("-01", &mixed), "\"-01\"");
+        assert_eq!(coerce_xml_value("１２", &mixed), "\"１２\"");
         assert!(closer_inside_xml_content("<rfl:para", 9, None));
+        // R2-8: name-encoding ValueError in `supports_structural_tag` returns true.
+        assert!(beam_supports_tool_call_structural_tag(&[
+            ("ok", None, false),
+            ("bad\nname", None, false),
+        ]));
     }
 }

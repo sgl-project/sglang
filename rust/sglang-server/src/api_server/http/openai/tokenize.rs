@@ -155,18 +155,10 @@ async fn tokenize(
                 && body.add_special_tokens
                 && rendered.ids.is_none()
             {
-                let mut tokens = match state.core.tokenize(rendered.prompt.into_text(), true).await
-                {
-                    Ok(tokens) => tokens,
-                    Err(error) => return core_error(error, "tokenization"),
+                return match state.core.tokenize_chat_with_specials(rendered).await {
+                    Ok(tokens) => Json(one(tokens)).into_response(),
+                    Err(error) => core_error(error, "tokenization"),
                 };
-                if !rendered.continuation.is_empty() {
-                    match state.core.tokenize(rendered.continuation, false).await {
-                        Ok(suffix) => tokens.extend(suffix),
-                        Err(error) => return core_error(error, "tokenization"),
-                    }
-                }
-                return Json(one(tokens)).into_response();
             }
             return match state.core.tokenize_chat(rendered).await {
                 Ok(tokens) => Json(one(tokens)).into_response(),
@@ -376,6 +368,14 @@ mod tests {
                         let text = chat.as_ref().clone().into_text();
                         ResponseItem::TokenIds(
                             text.split_whitespace().map(|w| w.len() as i64).collect(),
+                        )
+                    }
+                    RequestKind::Tokenize(TokenizeInput::ChatWithSpecials(chat)) => {
+                        let text = chat.as_ref().clone().into_text();
+                        ResponseItem::TokenIds(
+                            std::iter::once(0)
+                                .chain(text.split_whitespace().map(|w| w.len() as i64))
+                                .collect(),
                         )
                     }
                     RequestKind::Detokenize {

@@ -20,7 +20,19 @@ pub trait TextTokenizer: Send + Sync {
         prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
         continuation: &str,
     ) -> Result<Vec<i32>, Error> {
-        let mut ids = self.encode_segments(prompt, false)?;
+        self.encode_chat_with_specials(prompt, continuation, false)
+    }
+
+    /// Like [`Self::encode_chat`], controlling `add_special_tokens` on the prompt
+    /// while preserving Python's `_append_assistant_prefix_to_prompt_ids` behavior
+    /// (encode continuation with specials enabled, strip one leading BOS).
+    fn encode_chat_with_specials(
+        &self,
+        prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
+        continuation: &str,
+        add_special_tokens: bool,
+    ) -> Result<Vec<i32>, Error> {
+        let mut ids = self.encode_segments(prompt, add_special_tokens)?;
         if !continuation.is_empty() {
             let suffix = self.encode(continuation, true)?;
             let bos = self.bos_token_id();

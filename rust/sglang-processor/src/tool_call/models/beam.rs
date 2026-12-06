@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::beam_format::{
-    CONTENT_OPEN, TOOL_CLOSES, beam_json_param_keys, closer_prefix_at_eof, coerce_xml_value,
-    find_beam_tool_closer, find_tool_opener, longest_literal_prefix_hold,
-    parse_xml_parameters_with_json_keys, partial_tool_opener_len, resolve_property_schema,
-    schema_types,
+    CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, beam_json_param_keys,
+    closer_prefix_at_eof, coerce_xml_value, find_beam_tool_closer, find_earliest_literal,
+    find_tool_opener, longest_literal_prefix_hold, parse_xml_parameters_with_json_keys,
+    partial_tool_opener_len, resolve_property_schema, schema_types,
 };
 use crate::py::python_dict;
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
@@ -16,6 +16,7 @@ use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
 #[derive(Debug, Clone)]
 enum ToolState {
     Outside,
+    InThinking,
     InCall {
         name: String,
         body: String,
@@ -135,60 +136,98 @@ impl BeamToolDetector {
             return;
         }
         match &mut self.state {
-            ToolState::Outside => self.buf.push_str(chunk),
+            ToolState::Outside | ToolState::InThinking => self.buf.push_str(chunk),
             ToolState::InCall { body, .. } => body.push_str(chunk),
         }
         loop {
             match &mut self.state {
                 ToolState::Outside => {
+                    let think_pos = self
+                        .constrained
+                        .then(|| self.buf.find(THINK_OPEN))
+                        .flatten();
                     let answer_pos = self
                         .constrained
                         .then(|| self.buf.find(CONTENT_OPEN))
                         .flatten();
                     let tool_match = find_tool_opener(&self.buf);
-                    if let Some(ans) = answer_pos
-                        && tool_match.is_none_or(|(start, _, _)| ans < start)
-                    {
-                        self.ended_at_answer = true;
-                        normal.push_str(&self.buf);
-                        self.buf.clear();
-                        break;
-                    }
-                    if let Some((start, name, end)) = tool_match {
-                        // `ResponseParser._can_grow`: regex delimiters ending at the
-                        // buffer edge wait for one more byte or EOF before committing.
-                        if stream_names && end == self.buf.len() {
-                            normal.push_str(&self.buf[..start]);
-                            self.buf.drain(..start);
+                    let earliest = [
+                        think_pos.map(|p| (p, 0u8)),
+                        answer_pos.map(|p| (p, 1u8)),
+                        tool_match.map(|(p, _, _)| (p, 2u8)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|&(p, k)| (p, k));
+                    match earliest {
+                        Some((pos, 0)) => {
+                            let end = pos + THINK_OPEN.len();
+                            normal.push_str(&self.buf[..end]);
+                            self.buf.drain(..end);
+                            self.state = ToolState::InThinking;
+                        }
+                        Some((_, 1)) => {
+                            self.ended_at_answer = true;
+                            normal.push_str(&self.buf);
+                            self.buf.clear();
                             break;
                         }
-                        normal.push_str(&self.buf[..start]);
-                        let name = name.to_owned();
-                        let rest = self.buf.split_off(end);
-                        self.buf.clear();
-                        let name_streamed = if stream_names && self.accepts_tool(&name) {
-                            let idx = self.current_tool_id;
-                            calls.push(ToolCallItem {
-                                tool_index: idx,
-                                name: name.clone(),
-                                parameters: String::new(),
-                            });
-                            self.incomplete_calls.insert(idx);
-                            true
-                        } else {
-                            false
-                        };
-                        self.state = ToolState::InCall {
-                            name,
-                            body: rest,
-                            name_streamed,
-                        };
-                    } else {
-                        let mut keep = partial_tool_opener_len(&self.buf);
-                        if self.constrained {
-                            keep =
-                                keep.max(longest_literal_prefix_hold(&self.buf, &[CONTENT_OPEN]));
+                        Some((start, 2)) => {
+                            let (_, name, end) = tool_match.expect("matched tool opener");
+                            // `ResponseParser._can_grow`: regex delimiters ending at the
+                            // buffer edge wait for one more byte or EOF before committing.
+                            if stream_names && end == self.buf.len() {
+                                normal.push_str(&self.buf[..start]);
+                                self.buf.drain(..start);
+                                break;
+                            }
+                            normal.push_str(&self.buf[..start]);
+                            let name = name.to_owned();
+                            let rest = self.buf.split_off(end);
+                            self.buf.clear();
+                            let name_streamed = if stream_names && self.accepts_tool(&name) {
+                                let idx = self.current_tool_id;
+                                calls.push(ToolCallItem {
+                                    tool_index: idx,
+                                    name: name.clone(),
+                                    parameters: String::new(),
+                                });
+                                self.incomplete_calls.insert(idx);
+                                true
+                            } else {
+                                false
+                            };
+                            self.state = ToolState::InCall {
+                                name,
+                                body: rest,
+                                name_streamed,
+                            };
                         }
+                        _ => {
+                            let mut keep = partial_tool_opener_len(&self.buf);
+                            if self.constrained {
+                                keep = keep.max(longest_literal_prefix_hold(
+                                    &self.buf,
+                                    &[CONTENT_OPEN, THINK_OPEN],
+                                ));
+                            }
+                            let emit_len = self.buf.len() - keep;
+                            if emit_len > 0 {
+                                normal.push_str(&self.buf[..emit_len]);
+                                self.buf.drain(..emit_len);
+                            }
+                            break;
+                        }
+                    }
+                }
+                ToolState::InThinking => {
+                    if let Some((pos, len)) = find_earliest_literal(&self.buf, THINK_CLOSES) {
+                        let end = pos + len;
+                        normal.push_str(&self.buf[..end]);
+                        self.buf.drain(..end);
+                        self.state = ToolState::Outside;
+                    } else {
+                        let keep = longest_literal_prefix_hold(&self.buf, THINK_CLOSES);
                         let emit_len = self.buf.len() - keep;
                         if emit_len > 0 {
                             normal.push_str(&self.buf[..emit_len]);
@@ -238,6 +277,9 @@ impl BeamToolDetector {
                     normal.push_str(&tail);
                 }
             }
+            ToolState::InThinking => {
+                normal.push_str(&std::mem::take(&mut self.buf));
+            }
             ToolState::InCall {
                 name,
                 body,
@@ -283,16 +325,38 @@ impl BeamToolDetector {
 
 impl ToolDetector for BeamToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
-        let Some((start, _, _)) = find_tool_opener(text) else {
-            return false;
-        };
-        if self.constrained
-            && let Some(ans) = text.find(CONTENT_OPEN)
-            && ans < start
-        {
-            return false;
+        if !self.constrained {
+            return find_tool_opener(text).is_some();
         }
-        true
+        let mut rest = text;
+        while !rest.is_empty() {
+            let think_pos = rest.find(THINK_OPEN);
+            let answer_pos = rest.find(CONTENT_OPEN);
+            let tool_match = find_tool_opener(rest);
+            let earliest = [
+                think_pos.map(|p| (p, 0u8)),
+                answer_pos.map(|p| (p, 1u8)),
+                tool_match.map(|(p, _, _)| (p, 2u8)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(p, k)| (p, k));
+            match earliest {
+                Some((pos, 0)) => {
+                    let after_open = &rest[pos + THINK_OPEN.len()..];
+                    let Some((close_pos, close_len)) =
+                        find_earliest_literal(after_open, THINK_CLOSES)
+                    else {
+                        return false;
+                    };
+                    rest = &after_open[close_pos + close_len..];
+                }
+                Some((_, 1)) => return false,
+                Some((_, 2)) => return true,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
@@ -379,5 +443,30 @@ mod tests {
         let (_, calls2) = det.parse_stream("", true);
         assert!(calls2.is_empty());
         assert!(det.has_incomplete_calls());
+    }
+
+    #[test]
+    fn constrained_ignores_answer_marker_quoted_inside_thinking() {
+        let raw = "<|channel|>analysis<|message|>Thinking about <|channel|>final<|message|> marker.<|end|>\
+<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>\
+<rfl:parameter name=\"cmd\">\npwd\n</rfl:parameter><|call|>";
+        let det = BeamToolDetector::new_constrained(&bash_tool(), true);
+        assert!(det.has_tool_call(raw));
+        let (_, calls) = det.parse_non_stream(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].parameters, "{\"cmd\": \"pwd\"}");
+
+        let mut stream_det = BeamToolDetector::new_constrained(&bash_tool(), true);
+        let mut streamed = Vec::new();
+        for chunk in raw.as_bytes().chunks(7) {
+            let (_, c) = stream_det.parse_stream(std::str::from_utf8(chunk).unwrap(), false);
+            streamed.extend(c);
+        }
+        let (_, end_c) = stream_det.parse_stream("", true);
+        streamed.extend(end_c);
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed[0].name, "bash");
+        assert_eq!(streamed[1].parameters, "{\"cmd\": \"pwd\"}");
     }
 }

@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::beam_format::{
-    CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, closer_prefix_at_eof,
-    find_beam_tool_closer, find_earliest_literal, find_tool_opener, longest_literal_prefix_hold,
-    partial_tool_opener_len,
+    BeamGrammarStart, CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES,
+    closer_prefix_at_eof, find_beam_tool_closer, find_earliest_literal, find_tool_opener,
+    longest_literal_prefix_hold, partial_tool_opener_len,
 };
 use crate::think::ReasoningOptions;
 
@@ -15,6 +15,7 @@ enum State {
     InThinking,
     InContent,
     InToolCall { tool_name: String },
+    Verbatim,
 }
 
 /// Streaming and one-shot Beam reasoning splitter (`parser/beam.py:BeamReasoningDetector`).
@@ -27,7 +28,7 @@ pub(crate) struct BeamThinkDetector {
     force_nonempty_content: bool,
     constrained: bool,
     json_keys: HashMap<String, HashSet<String>>,
-    json_answer: bool,
+    grammar_start: Option<BeamGrammarStart>,
     answer_opened: bool,
     buffered_reasoning: String,
     open_reasoning: String,
@@ -37,20 +38,26 @@ impl BeamThinkDetector {
     /// Construct a Beam reasoning detector from request `options`
     /// (`parser/response_template.py:ResponseTemplateReasoningDetector.__init__`).
     pub(crate) fn new(options: &ReasoningOptions) -> Self {
+        let initial_state = if options.beam_grammar_start == Some(BeamGrammarStart::FromStart) {
+            State::Verbatim
+        } else {
+            State::Outside
+        };
         let mut detector = Self {
-            state: State::Outside,
+            state: initial_state,
             buf: String::new(),
             prefix_tail: 0,
             stream_reasoning: options.stream_reasoning,
             force_nonempty_content: options.force_nonempty_content,
             constrained: options.beam_constrained,
             json_keys: options.beam_json_keys.clone(),
-            json_answer: options.beam_json_answer,
+            grammar_start: options.beam_grammar_start,
             answer_opened: false,
             buffered_reasoning: String::new(),
             open_reasoning: String::new(),
         };
-        if let Some(prev) = options.previous_content.as_deref()
+        if options.beam_grammar_start != Some(BeamGrammarStart::FromStart)
+            && let Some(prev) = options.previous_content.as_deref()
             && !prev.is_empty()
         {
             let primed = format!("{CONTENT_OPEN}{prev}");
@@ -65,7 +72,8 @@ impl BeamThinkDetector {
     /// Whether the final answer channel opened under a constrained grammar
     /// (`parser/response_template.py:ResponseTemplateReasoningDetector.answer_started`).
     pub(crate) fn answer_opened(&self) -> bool {
-        (self.constrained || self.json_answer) && self.answer_opened
+        (self.constrained || self.grammar_start == Some(BeamGrammarStart::AtAnswer))
+            && self.answer_opened
     }
 
     fn generated_slice(&self, start: usize, end: usize) -> &str {
@@ -106,6 +114,20 @@ impl BeamThinkDetector {
         loop {
             match &self.state {
                 State::Outside => {
+                    if self.grammar_start == Some(BeamGrammarStart::AfterReasoning) {
+                        if let Some(pos) = self.buf.find(THINK_OPEN) {
+                            self.drain_buf(pos + THINK_OPEN.len());
+                            self.state = State::InThinking;
+                        } else {
+                            let keep = longest_literal_prefix_hold(&self.buf, &[THINK_OPEN]);
+                            let drop_len = self.buf.len() - keep;
+                            if drop_len > 0 {
+                                self.drain_buf(drop_len);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
                     let think_pos = self.buf.find(THINK_OPEN);
                     let content_pos = self.buf.find(CONTENT_OPEN);
                     let tool_match = find_tool_opener(&self.buf);
@@ -125,7 +147,11 @@ impl BeamThinkDetector {
                         Some((pos, 1)) => {
                             self.drain_buf(pos + CONTENT_OPEN.len());
                             self.answer_opened = true;
-                            self.state = State::InContent;
+                            self.state = if self.grammar_start == Some(BeamGrammarStart::AtAnswer) {
+                                State::Verbatim
+                            } else {
+                                State::InContent
+                            };
                         }
                         Some((pos, 2)) => {
                             let (_, name, end) = tool_match.expect("matched tool opener");
@@ -165,7 +191,12 @@ impl BeamThinkDetector {
                             self.open_reasoning.clear();
                         }
                         self.drain_buf(pos + len);
-                        self.state = State::Outside;
+                        self.state = if self.grammar_start == Some(BeamGrammarStart::AfterReasoning)
+                        {
+                            State::Verbatim
+                        } else {
+                            State::Outside
+                        };
                     } else {
                         let keep = longest_literal_prefix_hold(&self.buf, THINK_CLOSES);
                         let emit_len = self.buf.len() - keep;
@@ -177,15 +208,15 @@ impl BeamThinkDetector {
                         break;
                     }
                 }
-                State::InContent => {
-                    if self.json_answer {
-                        let emit_len = self.buf.len();
-                        if emit_len > 0 {
-                            normal.push_str(self.generated_slice(0, emit_len));
-                            self.drain_buf(emit_len);
-                        }
-                        break;
+                State::Verbatim => {
+                    let emit_len = self.buf.len();
+                    if emit_len > 0 {
+                        normal.push_str(self.generated_slice(0, emit_len));
+                        self.drain_buf(emit_len);
                     }
+                    break;
+                }
+                State::InContent => {
                     if let Some((pos, len)) = find_earliest_literal(&self.buf, CONTENT_CLOSES) {
                         normal.push_str(self.generated_slice(0, pos));
                         self.drain_buf(pos + len);
@@ -259,7 +290,7 @@ impl BeamThinkDetector {
                     reasoning.clear();
                 }
             }
-            State::InContent | State::InToolCall { .. } => {
+            State::InContent | State::InToolCall { .. } | State::Verbatim => {
                 let start = prefix_tail.min(tail.len());
                 normal.push_str(&tail[start..]);
             }
@@ -359,5 +390,34 @@ mod tests {
         assert_eq!(r1, "truncated reasoning");
         assert!(r2.is_empty());
         assert_eq!(format!("{c1}{c2}"), "truncated reasoning");
+    }
+
+    #[test]
+    fn grammar_after_reasoning_and_from_start_emit_json_verbatim() {
+        let opts = ReasoningOptions {
+            force_reasoning: Some(true),
+            beam_grammar_start: Some(BeamGrammarStart::AfterReasoning),
+            ..Default::default()
+        };
+        let mut det = BeamThinkDetector::new(&opts);
+        let input = format!(
+            "{THINK_OPEN}plan<|end|><|start|>assistant[{{\"name\":\"f\",\"parameters\":{{\"x\":1}}}}]"
+        );
+        let (mut r, mut c) = det.push(&input);
+        let (rt, ct) = det.finish();
+        r.push_str(&rt);
+        c.push_str(&ct);
+        assert_eq!(r, "plan");
+        assert_eq!(c, "[{\"name\":\"f\",\"parameters\":{\"x\":1}}]");
+        assert!(!det.answer_opened());
+
+        let from_start = ReasoningOptions {
+            beam_grammar_start: Some(BeamGrammarStart::FromStart),
+            ..Default::default()
+        };
+        let mut det2 = BeamThinkDetector::new(&from_start);
+        let (r2, c2) = det2.parse("{\"name\":\"f\",\"parameters\":{}}");
+        assert!(r2.is_empty());
+        assert_eq!(c2, "{\"name\":\"f\",\"parameters\":{}}");
     }
 }

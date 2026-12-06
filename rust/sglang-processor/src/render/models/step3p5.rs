@@ -67,6 +67,7 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    add_generation_prompt: Option<bool>,
 ) -> Result<(String, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -91,7 +92,13 @@ pub(crate) fn render(
         .into_iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let continuing = continues_final_message(&request)?;
+    if continuing && add_generation_prompt == Some(false) {
+        return Err(
+            "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
+        );
+    }
+    let prefix = split_continuation(&mut messages, continuing);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -109,7 +116,7 @@ pub(crate) fn render(
         .render(&PreservedRequest {
             tools,
             args,
-            add_generation_prompt: true,
+            add_generation_prompt: add_generation_prompt.unwrap_or(true),
         })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
@@ -465,5 +472,28 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn add_generation_prompt_override_preserves_validation() {
+        let formatter = formatter(&format!(
+            "{MARKERS}{{% for m in messages %}}{{{{ m.content }}}}{{% endfor %}}{{% if add_generation_prompt %}}<gen>{{% endif %}}"
+        ));
+        let (prompt, _) = formatter
+            .render_request_with_generation_prompt(
+                json!({"messages": [{"role": "user", "content": "Hi"}]}),
+                &HashMap::new(),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(prompt.as_str(), "Hi");
+        assert!(matches!(
+            formatter.render_request_with_generation_prompt(
+                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"}),
+                &HashMap::new(),
+                Some(false),
+            ),
+            Err(TemplateError::Renderer { .. })
+        ));
     }
 }
