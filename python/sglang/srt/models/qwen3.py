@@ -33,6 +33,7 @@ from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -317,6 +318,23 @@ class Qwen3Attention(nn.Module):
             )
             and self.head_dim in (64, 128, 256)
         )
+        # The ordinary NHD pool can consume the table kernel's direct KV
+        # stores. Keep other devices/layouts and inherited model contracts on
+        # their existing writer, including speculative and unified-memory pools.
+        self.use_table_qk_norm_rope_kv = (
+            self.use_table_qk_norm_rope
+            and type(self) is Qwen3Attention
+            and type(self.rotary_emb) is RotaryEmbedding
+            and current_arch().is_sm(9)
+            and self.head_dim == 128
+            and self.rotary_emb.is_neox_style
+            and self.rotary_emb.rotary_dim == self.head_dim
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+            and quant_config is None
+            and attn_tp_size == 1
+            and get_spec().speculative_algorithm is None
+            and attention_backends()[0] in ("triton", "fa3", "flashinfer")
+        )
         self.table_rope_positions_ndim = (
             2 if type(self.rotary_emb) is MRotaryEmbedding else 1
         )
@@ -371,6 +389,36 @@ class Qwen3Attention(nn.Module):
             )
         return self._fused_kv_scales
 
+    def _table_decode_kv_cache(self, qkv, forward_batch):
+        if not self.use_table_qk_norm_rope_kv or not qkv.is_contiguous():
+            return None
+        slots = getattr(forward_batch, "out_cache_loc", None)
+        if slots is None:
+            return None
+        layer = get_kv_layers().layer(self.attn.layer_id)
+        # Composite/window/unified pools may translate write ids or maintain
+        # additional state. Only the exact ordinary pool has this contract.
+        if not layer.plain or type(layer.view) is not MHATokenToKVPool:
+            return None
+        key, value = layer.kv()
+        if (
+            key.ndim != 3
+            or key.shape != value.shape
+            or key.shape[1:] != (self.num_kv_heads, self.head_dim)
+            or key.dtype != torch.bfloat16
+            or value.dtype != torch.bfloat16
+            or not key.is_contiguous()
+            or not value.is_contiguous()
+            or key.device != qkv.device
+            or value.device != qkv.device
+            or slots.shape != (qkv.shape[0],)
+            or slots.device != qkv.device
+            or slots.dtype not in (torch.int32, torch.int64)
+            or not slots.is_contiguous()
+        ):
+            return None
+        return key, value
+
     def forward_prepare_native(self, positions, hidden_states, forward_batch):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -387,6 +435,7 @@ class Qwen3Attention(nn.Module):
             if positions.ndim == 2:
                 axis_map = self.rotary_emb.axis_map
                 self.rotary_emb._match_cos_sin_cache_dtype(qkv)
+            kv_cache = self._table_decode_kv_cache(qkv, forward_batch)
             table_qk_norm_rope_(
                 qkv,
                 positions,
@@ -399,7 +448,13 @@ class Qwen3Attention(nn.Module):
                 self.q_norm.variance_epsilon,
                 match_cuda=True,
                 axis_map=axis_map,
+                kv_cache=kv_cache,
+                slot_mapping=forward_batch.out_cache_loc
+                if kv_cache is not None
+                else None,
             )
+            if kv_cache is not None:
+                return q, None, None
         elif (
             self.use_prefill_qk_norm_rope
             and forward_batch.forward_mode == ForwardMode.EXTEND
@@ -521,6 +576,8 @@ class Qwen3Attention(nn.Module):
                 # use fused kernel for decode
                 forward_batch=forward_batch,
             )
+            if k is None:
+                save_kv_cache = False
         else:
             q, k, v = self.forward_prepare_npu(
                 positions=positions,
