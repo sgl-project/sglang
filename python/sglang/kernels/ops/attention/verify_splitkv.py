@@ -36,7 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_hip
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx942_supported, is_hip
 
 _MIN_BLOCK_KV = 32
 
@@ -44,6 +45,7 @@ _MIN_BLOCK_KV = 32
 # Triton rejects these kwargs, so only pass them on ROCm. The kernel itself is
 # dispatched on CUDA and on gfx950 (see TritonAttnBackend).
 _IS_HIP = is_hip()
+_IS_GFX942 = _IS_HIP and is_gfx942_supported()
 _AMD_LAUNCH_KWARGS = {"waves_per_eu": 4, "matrix_instr_nonkdim": 16} if _IS_HIP else {}
 
 # Block-size config keyed on head_dim. The (BLOCK_N, num_warps) tile that best
@@ -61,9 +63,45 @@ _BLOCK_CONFIG = {
 }
 
 
+# gfx942 (MI300X): head_dim -> (BLOCK_N, num_warps, waves_per_eu). waves_per_eu=4
+# caps the prefix kernel at 128 VGPRs, which spills at head_dim >= 256 (Triton
+# 3.8: 42 VGPRs at 256, 152 at 512 with the default tile); these tiles compile
+# without scratch. Head dims not listed keep the default tile at waves_per_eu=4.
+_BLOCK_CONFIG_GFX942 = {
+    256: (32, 8, 4),
+    512: (32, 8, 2),
+}
+# gfx942: the combine kernel holds [N_SPLITS, L_EXT, Dv] fp32 partials; with one
+# warp that spills at head_dim 512 (234 VGPRs at 16 splits x 4 rows).
+_COMBINE_NUM_WARPS_GFX942 = 4
+
+# FP8 split-KV wins across the tested hd512 verify layouts and 8K/32K/64K
+# contexts up to this batch-size times KV-head count. Larger batches retain
+# extend attention; BF16 is unaffected by this FP8-only performance cutoff.
+GFX942_FP8_SPLITKV_MAX_BS_KV_HEADS = 28
+
+
+def _gfx942_enabled():
+    return _IS_GFX942 and envs.SGLANG_ROCM_GFX942_SPLITKV_VERIFY.get()
+
+
 def block_config(head_dim):
     """Return (BLOCK_N, num_warps) for a head_dim; default for untuned dims."""
-    return _BLOCK_CONFIG.get(head_dim, (DEFAULT_BLOCK_N, DEFAULT_NUM_WARPS))
+    return launch_config(head_dim)[:2]
+
+
+def launch_config(head_dim):
+    """Return (BLOCK_N, num_warps, waves_per_eu, combine_num_warps) for a
+    head_dim; waves_per_eu is None off HIP."""
+    if _gfx942_enabled():
+        block_n, num_warps, waves_per_eu = _BLOCK_CONFIG_GFX942.get(
+            head_dim, (DEFAULT_BLOCK_N, DEFAULT_NUM_WARPS, 4)
+        )
+        return block_n, num_warps, waves_per_eu, _COMBINE_NUM_WARPS_GFX942
+    block_n, num_warps = _BLOCK_CONFIG.get(
+        head_dim, (DEFAULT_BLOCK_N, DEFAULT_NUM_WARPS)
+    )
+    return block_n, num_warps, _AMD_LAUNCH_KWARGS.get("waves_per_eu"), 1
 
 
 # ---------------------------------------------------------------------------
@@ -440,9 +478,19 @@ class VerifySplitKV:
         l_ext,
         device="cuda",
         n_splits=DEFAULT_N_SPLITS,
-        block_n=DEFAULT_BLOCK_N,
-        num_warps=DEFAULT_NUM_WARPS,
+        block_n=None,
+        num_warps=None,
+        waves_per_eu=None,
+        combine_num_warps=None,
     ):
+        default_block_n, default_num_warps, default_wpe, default_combine_warps = (
+            launch_config(head_dim)
+        )
+        block_n = default_block_n if block_n is None else block_n
+        num_warps = default_num_warps if num_warps is None else num_warps
+        waves_per_eu = default_wpe if waves_per_eu is None else waves_per_eu
+        if combine_num_warps is None:
+            combine_num_warps = default_combine_warps
         self.h_q = h_q
         self.h_kv = h_kv
         self.group = h_q // h_kv
@@ -454,6 +502,10 @@ class VerifySplitKV:
         self.n_splits = n_splits
         self.block_n = block_n
         self.num_warps = num_warps
+        self.combine_num_warps = combine_num_warps
+        self.prefix_launch_kwargs = dict(_AMD_LAUNCH_KWARGS)
+        if _IS_HIP and waves_per_eu is not None:
+            self.prefix_launch_kwargs["waves_per_eu"] = waves_per_eu
         self._alloc(max_bs)
 
     def _alloc(self, max_bs):
@@ -524,7 +576,7 @@ class VerifySplitKV:
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
             num_warps=self.num_warps,
             num_stages=1,
-            **_AMD_LAUNCH_KWARGS,
+            **self.prefix_launch_kwargs,
         )
 
     def _run_combine_kernel(
@@ -564,7 +616,7 @@ class VerifySplitKV:
             BLOCK_DMODEL=triton.next_power_of_2(self.head_dim),
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             HAS_SINK=sinks is not None,
-            num_warps=1,
+            num_warps=self.combine_num_warps,
             num_stages=1,
         )
 
@@ -637,7 +689,6 @@ def _get_vk(
     key = (h_q, h_kv, head_dim, v_head_dim, l_ext, str(device), n_splits)
     vk = _VK_CACHE.get(key)
     if vk is None:
-        block_n, num_warps = block_config(head_dim)
         vk = VerifySplitKV(
             max_bs,
             h_q,
@@ -647,8 +698,6 @@ def _get_vk(
             l_ext,
             device=device,
             n_splits=n_splits,
-            block_n=block_n,
-            num_warps=num_warps,
         )
         _VK_CACHE[key] = vk
     else:
@@ -725,6 +774,13 @@ def can_handle(
     # gate purely on static shapes/dtypes/python scalars.
     bs = qo_indptr.shape[0] - 1
     if bs < 1:
+        return False
+    if (
+        _gfx942_enabled()
+        and k_buffer.dtype
+        in (torch.float8_e4m3fnuz, torch.float8_e4m3fn, torch.float8_e5m2)
+        and bs * h_kv > GFX942_FP8_SPLITKV_MAX_BS_KV_HEADS
+    ):
         return False
     # max_len_extend must be a known positive python int (it is the static
     # server_args.speculative_num_draft_tokens for the verify path). For
