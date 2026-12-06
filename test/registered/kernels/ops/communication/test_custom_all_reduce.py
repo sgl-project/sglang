@@ -121,7 +121,10 @@ def _precompile_kernels(num_gpus: List[int]) -> None:
     """
     ctx = multiprocessing.get_context("spawn")
     procs: list[tuple[torch.dtype, int, SpawnProcess]] = []
-    for dtype, world_size in itertools.product(TEST_DTYPES, num_gpus):
+    # Also compile W=16 (grouped 1-shot + W=16 split/multicast instantiations)
+    # even on <=8-GPU runners so template regressions are caught in CI.
+    compile_world_sizes = list(dict.fromkeys([*num_gpus, 16]))
+    for dtype, world_size in itertools.product(TEST_DTYPES, compile_world_sizes):
         p = ctx.Process(target=_compile_one, args=(dtype, world_size))
         p.start()
         procs.append((dtype, world_size, p))
