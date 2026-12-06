@@ -10,13 +10,37 @@ from torch import nn
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
+from sglang.kernels.ops.diffusion.norm.gated_residual_layernorm_modulate_triton import (
+    can_use_gated_residual_layernorm_modulate,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
     apply_convrot_int8_shared_input,
     convrot_int8_shares_input,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+_is_rocm = current_platform.is_rocm()
+
+
+def rocm_lossless() -> bool:
+    # The ROCm Triton fast paths are not bit-exact (LayerNorm reduction order), so they need the lossless tier.
+    return _is_rocm and not torch.compiler.is_compiling() and request_allows_lossless()
+
+
+def rocm_gated_residual_operands_ok(
+    residual: torch.Tensor, update: torch.Tensor, *per_batch: torch.Tensor
+) -> bool:
+    return (
+        update.shape == residual.shape
+        and update.dtype == residual.dtype
+        and update.is_contiguous()
+        and can_use_gated_residual_layernorm_modulate(residual, *per_batch)
+    )
 
 
 def modulate(
