@@ -2,7 +2,9 @@ import torch
 
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.ops.attention.inkling2_attn_res import attn_res
-from sglang.kernels.ops.layernorm.inkling2_attn_res_norm_sm90 import attn_res_norm_sm90
+from sglang.kernels.ops.layernorm.inkling2_attn_res_norm_sm90 import (
+    attn_res_norm_sm90 as fused,
+)
 from sglang.kernels.ops.layernorm.inkling2_rms_norm import rms_norm
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -25,10 +27,6 @@ def unfused(blocks, partial, addend, queries, weights):
     return out
 
 
-def fused(blocks, partial, addend, queries, weights):
-    return attn_res_norm_sm90(blocks, partial, addend, queries, weights)
-
-
 @marker.parametrize("hidden", [4608, 2304], [4608])
 @marker.parametrize("seam", list(SEAMS), ["qkv"])
 @marker.parametrize("tokens", [1, 8, 64, 512, 8192], [1, 64])
@@ -37,9 +35,9 @@ def benchmark(tokens: int, seam: str, hidden: int, impl: str):
     if torch.cuda.get_device_capability() != (9, 0):
         return marker.skip("SM90 only")
     n_blocks, n_q, has_addend = SEAMS[seam]
-    blocks = torch.randn(n_blocks + 2, tokens, hidden, device="cuda").bfloat16()
-    blocks, partial, addend = list(blocks[:n_blocks]), blocks[-2], blocks[-1]
-    addend = addend if has_addend else None
+    rows = torch.randn(n_blocks + 2, tokens, hidden, device="cuda").bfloat16()
+    blocks, partial = list(rows[:n_blocks]), rows[-2]
+    addend = rows[-1] if has_addend else None
     queries = torch.randn(n_q, hidden, device="cuda") * hidden**-0.5
     weights = torch.randn(n_q, hidden, device="cuda").bfloat16()
     args = (blocks, partial, addend, queries, weights)

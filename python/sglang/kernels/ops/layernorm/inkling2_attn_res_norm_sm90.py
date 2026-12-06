@@ -11,11 +11,11 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-HIDDEN_SIZES = (2304, 4608)
 MAX_BLOCKS = 8
 # CTAs per row (a thread block cluster above 1), the fastest on 1x H100 of 1, 2, 3 and 6 for 4608
 # and of 1 and 3 for 2304 (2 and 6 do not divide its rows into whole warps).
 CLUSTER = {2304: 1, 4608: 2}
+HIDDEN_SIZES = tuple(CLUSTER)
 
 
 @cache_once

@@ -58,13 +58,9 @@ def _reference(blocks, partial, addend, queries, weights):
 @pytest.mark.parametrize("tokens", [1, 37, 1031])
 def test_matches_fp64_reference(hidden, n_blocks, n_q, addend, tokens):
     inputs = _inputs(hidden, n_blocks, n_q, addend, tokens, seed=n_blocks * 31 + tokens)
+    blocks, partial, extra, queries, weights = inputs
     assert fused.can_use_attn_res_norm_sm90(
-        inputs[0],
-        inputs[1],
-        inputs[3],
-        inputs[4],
-        normalize_values=True,
-        addend=inputs[2],
+        blocks, partial, queries, weights, normalize_values=True, addend=extra
     )
     out = fused.attn_res_norm_sm90(*inputs, eps=EPS, norm_eps=EPS)
     ref = _reference(*inputs)
@@ -83,9 +79,7 @@ def test_guard_rejects_unsupported_inputs():
     assert not ok(blocks, partial, q3, w1)
     assert not ok(blocks + blocks[:1], partial, q1, w1)
     assert not ok(blocks, partial, q1, w1, pre_weight=w1)
-    assert not fused.can_use_attn_res_norm_sm90(
-        blocks, partial, q1, w1, normalize_values=False
-    )
+    assert not ok(blocks, partial, q1, w1, normalize_values=False)
     narrow = [b[:, :2048] for b in blocks]
     assert not ok(narrow[:-1], narrow[-1].contiguous(), q1[:2048], w1[:2048])
     assert not ok([b.float() for b in blocks], partial, q1, w1)

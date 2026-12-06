@@ -78,9 +78,9 @@ VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
 def _fused_attn_res_norm():
     """(can_use, run) of the fused block attn_res + RMSNorm on this GPU, or None.
 
-    One contract, a kernel per arch: SM120's covers hidden 2304 (up to 4 blocks and 64 tokens, in the module of
-    the looped-pass controllers), SM90's covers 2304 and 4608 (up to 8 blocks, any token count). What `can_use`
-    refuses runs the unfused chain.
+    One contract, a kernel per arch: SM120's covers hidden 2304 (up to 4 blocks and
+    64 tokens, in the module of the looped-pass controllers), SM90's covers 2304 and
+    4608 (up to 8 blocks, any token count). What `can_use` refuses runs the unfused chain.
     """
     platform = get_platform()
     if platform.is_sm120:
@@ -575,8 +575,9 @@ class Inkling2CausalLLM(nn.Module):
         return hidden
 
     def prepare_loop(self) -> None:
-        """After loading, stack the q/k/v input-norm weights of global layers (each param becomes a row),
-        for the fused attn_res + RMSNorm; then stack the message controllers and scale their queries.
+        """After loading, stack the q/k/v input-norm weights of global layers
+        (each param becomes a row), for the fused attn_res + RMSNorm;
+        then stack the message controllers and scale their queries.
         Reloads update both in place, so captured graphs keep their pointers."""
         if _fused_attn_res_norm() is not None:
             for layer in self.layers:
