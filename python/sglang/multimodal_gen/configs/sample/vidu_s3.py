@@ -243,7 +243,21 @@ class ViduS3SamplingParams(SamplingParams):
         super()._adjust(server_args)
 
     def _validate_with_pipeline_config(self, config):
-        super()._validate_with_pipeline_config(config)
+        # Realtime Avatar chunks carry their driving audio as PCM instead of a
+        # file; satisfy the generic audio-input check without a path.
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.realtime import (
+            VIDU_REALTIME_PCM_CONDITION,
+        )
+
+        live = VIDU_REALTIME_PCM_CONDITION in (self.condition_inputs or {})
+        if live and self.audio_path is None:
+            self.audio_path = ""
+            try:
+                super()._validate_with_pipeline_config(config)
+            finally:
+                self.audio_path = None
+        else:
+            super()._validate_with_pipeline_config(config)
         if self.enable_frame_interpolation or self.enable_upscaling:
             raise ValueError(
                 "Vidu S3 uses its built-in refiner and does not support "

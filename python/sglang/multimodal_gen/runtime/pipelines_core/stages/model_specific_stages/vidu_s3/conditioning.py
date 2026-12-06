@@ -21,6 +21,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 
 from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
 from .media import _image, _reference_image, _video
+from .realtime import (
+    VIDU_REALTIME_CHUNK_FRAMES,
+    VIDU_REALTIME_PCM_CONDITION,
+    ViduS3RealtimeState,
+    audio_condition,
+    pcm_waveform,
+    silent_head,
+)
 
 
 def _cpu_encoder_slots() -> int:
@@ -72,8 +80,37 @@ class ViduS3TextEncodingStage(_ViduS3SourceStage):
         return super().parallelism_type
 
     def forward(self, batch, server_args):
+        if getattr(batch, "session", None) is not None:
+            return self._forward_realtime(batch, server_args)
         segments = batch.extra.pop("vidu_caption_segments")
         prompts = [s.prompt for s in segments]
+        batch.prompt_embeds, batch.prompt_attention_mask = self._encode(prompts)
+        batch.extra["caption_intervals"] = [(s.start, s.end) for s in segments]
+        return batch
+
+    def _forward_realtime(self, batch, server_args):
+        # A live prompt holds until the client replaces it; encode only changes.
+        state = batch.session.get_or_create_state(ViduS3RealtimeState)
+        caption = batch.prompt
+        if isinstance(caption, list):
+            caption = caption[0]
+        changed = caption != state.caption
+        if changed:
+            embeds, masks = self._encode([caption])
+            state.caption, state.prompt_embeds, state.prompt_mask = (
+                caption,
+                embeds,
+                masks,
+            )
+        batch.prompt_embeds, batch.prompt_attention_mask = (
+            state.prompt_embeds,
+            state.prompt_mask,
+        )
+        batch.extra["vidu_prompt_changed"] = changed
+        batch.extra["caption_intervals"] = [(0.0, float("inf"))]
+        return batch
+
+    def _encode(self, prompts):
         encoder = self.modules["text_encoder"]
 
         def encode_prompts():
@@ -96,7 +133,7 @@ class ViduS3TextEncodingStage(_ViduS3SourceStage):
                 [mask[i : i + 1, :n].contiguous() for i, n in enumerate(lengths)],
             )
 
-        batch.prompt_embeds, batch.prompt_attention_mask = cached_encoder_call(
+        result = cached_encoder_call(
             encoder,
             (tuple(prompts),),
             {},
@@ -107,14 +144,15 @@ class ViduS3TextEncodingStage(_ViduS3SourceStage):
         self.finish_unused_declared_component(
             component_name="text_encoder", module=encoder
         )
-        batch.extra["caption_intervals"] = [(s.start, s.end) for s in segments]
-        return batch
+        return result
 
 
 class ViduS3AudioEncodingStage(_ViduS3SourceStage):
     component_names = ("audio_vae", "audio_encoder")
 
     def forward(self, batch, server_args):
+        if getattr(batch, "session", None) is not None:
+            return self._forward_realtime(batch)
         duration = (batch.num_frames - 1) / 24
         wave = _read_avatar_waveform(
             batch.audio_path, round(duration * _AUDIO_SAMPLE_RATE)
@@ -163,6 +201,30 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
         batch.extra["soundtrack"] = F.pad(wave[0], (2000, 0))
         return batch
 
+    def _forward_realtime(self, batch):
+        state = batch.session.get_or_create_state(ViduS3RealtimeState)
+        pcm = batch.condition_inputs.get(VIDU_REALTIME_PCM_CONDITION)
+        if not isinstance(pcm, (bytes, bytearray)):
+            raise ValueError("Vidu S3 realtime chunks need 0.5 s of PCM audio")
+        wave = pcm_waveform(bytes(pcm))
+        dac, speech = self.modules["audio_vae"], self.modules["audio_encoder"]
+        with (
+            self.use_declared_component(component_name="audio_vae", module=dac),
+            self.use_declared_component(component_name="audio_encoder", module=speech),
+        ):
+            if batch.block_idx == 0:
+                # The session opens on the portrait with a silent head.
+                silence = silent_head()
+                head = audio_condition(dac, speech, silence, None)
+                batch.extra["head_audio_ref"], batch.extra["head_speech_cond"] = head
+                state.previous_wave = silence
+            audio_ref, speech_cond = audio_condition(
+                dac, speech, wave, state.previous_wave
+            )
+        state.previous_wave = wave
+        batch.extra["audio_ref"], batch.extra["speech_cond"] = audio_ref, speech_cond
+        return batch
+
 
 class ViduS3MediaStage(_ViduS3SourceStage):
     @property
@@ -173,6 +235,8 @@ class ViduS3MediaStage(_ViduS3SourceStage):
         return StageParallelismType.REPLICATED
 
     def forward(self, batch, server_args):
+        if getattr(batch, "session", None) is not None:
+            return self._forward_realtime(batch)
         size = None
         if batch.width is not None and batch.height is not None:
             size = (batch.width // 2, batch.height // 2)
@@ -199,6 +263,26 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             refs = [_reference_image(path) for path in batch.reference_images]
         batch.extra.update(source=src, references=refs, valid_frames=frames)
         batch.height, batch.width = src.size(-2) * 2, src.size(-1) * 2
+        return batch
+
+    def _forward_realtime(self, batch):
+        state = batch.session.get_or_create_state(ViduS3RealtimeState)
+        if batch.block_idx == 0:
+            size = None
+            if batch.width is not None and batch.height is not None:
+                size = (batch.width // 2, batch.height // 2)
+            path = batch.image_path
+            if isinstance(path, list):
+                path = path[0]
+            src = _image(path, size)
+            h, w = src.shape[-2:]
+            batch.extra.update(source=src, references=[_image(path, (2 * w, 2 * h))])
+            state.height, state.width = 2 * h, 2 * w
+        batch.height, batch.width = state.height, state.width
+        # The first window adds the portrait frame to the chunk's 12 frames.
+        batch.extra["valid_frames"] = VIDU_REALTIME_CHUNK_FRAMES + (
+            batch.block_idx == 0
+        )
         return batch
 
 
@@ -230,6 +314,9 @@ class ViduS3VisualEncodingStage(PipelineStage):
         )
 
     def forward(self, batch, server_args):
+        if getattr(batch, "session", None) is not None and batch.block_idx != 0:
+            batch.extra["reference_latents"] = []
+            return batch
         batch.latents = self._encode(batch.extra.pop("source"), image=self.avatar)
         batch.extra["reference_latents"] = [
             self._encode(ref, image=True) for ref in batch.extra.pop("references")

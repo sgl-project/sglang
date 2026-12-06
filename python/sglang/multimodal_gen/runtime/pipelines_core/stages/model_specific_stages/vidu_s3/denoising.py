@@ -17,6 +17,8 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3.requests import (
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 
+from .realtime import ViduS3RealtimeState
+
 
 class ViduS3BackboneStage(PipelineStage):
     def __init__(self, model, avatar):
@@ -33,7 +35,56 @@ class ViduS3BackboneStage(PipelineStage):
             )
         ]
 
+    def _forward_realtime(self, batch):
+        # One live chunk: the first also prefills the portrait with a silent
+        # head. The backbone keeps its caches until the session is released.
+        extra = batch.extra
+        state = batch.session.get_or_create_state(ViduS3RealtimeState)
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        first = batch.block_idx == 0
+        base = ViduS3AvatarBackboneRequest(
+            resolution=(batch.height // 2, batch.width // 2), seed=seed
+        )
+        changed = extra.pop("vidu_prompt_changed", first)
+        outputs = []
+        with self.use_declared_component(
+            component_name="transformer", module=self.model
+        ):
+            if first:
+                self.model.reset()
+                prefill = replace(
+                    base,
+                    mode="prefill",
+                    cond_video_latent=batch.latents,
+                    audio_ref=extra.pop("head_audio_ref"),
+                    speech_cond=extra.pop("head_speech_cond"),
+                    prompt=batch.prompt_embeds[0],
+                    prompt_mask=batch.prompt_attention_mask[0],
+                )
+                with set_forward_context(0, None, batch, quality=batch.quality):
+                    outputs.append(self.model.infer(prefill))
+            supply = changed and not first
+            decode = replace(
+                base,
+                audio_ref=extra["audio_ref"],
+                speech_cond=extra.pop("speech_cond"),
+                prompt=batch.prompt_embeds[0] if supply else None,
+                prompt_mask=batch.prompt_attention_mask[0] if supply else None,
+            )
+            with set_forward_context(
+                batch.block_idx + 1, None, batch, quality=batch.quality
+            ):
+                outputs.append(
+                    self.model.infer(
+                        decode, on_step=lambda: self.check_cancelled(batch)
+                    )
+                )
+        extra["windows"] = [torch.cat(outputs, dim=2)]
+        return batch
+
     def forward(self, batch, server_args):
+        if getattr(batch, "session", None) is not None and self.avatar:
+            return self._forward_realtime(batch)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
         if self.avatar:
@@ -107,6 +158,47 @@ class ViduS3RefineDecodeStage(PipelineStage):
             ComponentUse(stage, "vae"),
         ]
 
+    def _forward_realtime(self, batch, marked_video):
+        # Refine and decode one live window; the refiner and the causal VAE
+        # decoder keep their state until the session is released.
+        extra = batch.extra
+        state = batch.session.get_or_create_state(ViduS3RealtimeState)
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        (window,) = extra.pop("windows")
+        output_rank = get_replica_group().rank_in_group == 0
+        with self.use_declared_component(
+            component_name="transformer_2", module=self.model
+        ):
+            manager = self._component_residency_manager
+            if manager is not None:
+                manager.ensure_ready(
+                    self._declared_component_use(component_name="vae"), module=self.vae
+                )
+            if batch.block_idx == 0:
+                self.model.reset()
+                self.vae.decoder.reset_causal_decode_state()
+                state.reference_latent = extra.pop("reference_latents")[0].cpu()
+                state.latent_start = 0
+            req = ViduS3AvatarRefinerRequest(
+                window,
+                extra["audio_ref"],
+                state.reference_latent.to(window.device),
+                state.latent_start,
+                seed,
+            )
+            with set_forward_context(
+                batch.block_idx, None, batch, quality=batch.quality
+            ):
+                z = self.model.infer(req)
+            frames = self.vae.decode_chunk(z)
+            state.latent_start += window.size(2)
+        batch.num_frames = frames.size(2)
+        return OutputBatch(
+            output=marked_video(frames).cpu() if output_rank else None,
+            fps=24,
+            metrics=batch.metrics,
+        )
+
     def forward(self, batch, server_args):
         from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
             EncodeWhileDecoding,
@@ -116,6 +208,8 @@ class ViduS3RefineDecodeStage(PipelineStage):
 
         from .presentation import marked_video
 
+        if getattr(batch, "session", None) is not None and self.avatar:
+            return self._forward_realtime(batch, marked_video)
         extra = batch.extra
         seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
         windows = extra.pop("windows")
