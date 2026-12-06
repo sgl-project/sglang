@@ -202,7 +202,7 @@ class Inkling2DecoderLayer(nn.Module):
             )
         )
 
-    def _attention_input_fused(self, state, messages):
+    def _attention_input_cuda(self, state, messages):
         fused = _fused_attn_res_norm()
         if fused is None or not state.blocks:
             return None, None
@@ -264,7 +264,7 @@ class Inkling2DecoderLayer(nn.Module):
             return out[0], None
         return AttentionSources(*out.unbind(0)), None
 
-    def _mlp_input_fused(self, state, attention, messages, mlp_msg):
+    def _mlp_input_cuda(self, state, attention, messages, mlp_msg):
         fused = _fused_attn_res_norm()
         if fused is None or self.mlp_norm.pre_weight is not None:
             return None
@@ -328,7 +328,7 @@ class Inkling2DecoderLayer(nn.Module):
         if fused_norms:
             attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
         else:
-            attn_input, mlp_msg = self._attention_input_fused(state, messages)
+            attn_input, mlp_msg = self._attention_input_cuda(state, messages)
         if attn_input is None:
             attn_input = self._attention_input(
                 state.attention_input(self.layer_id), messages
@@ -352,7 +352,7 @@ class Inkling2DecoderLayer(nn.Module):
         if fused_norms:
             mlp_input = inkling2_hip.mlp_input(self, state, attention)
         elif rows is None:
-            mlp_input = self._mlp_input_fused(state, attention, messages, mlp_msg)
+            mlp_input = self._mlp_input_cuda(state, attention, messages, mlp_msg)
         else:
             mlp_input = None
         if mlp_input is None:
@@ -575,8 +575,9 @@ class Inkling2CausalLLM(nn.Module):
         return hidden
 
     def prepare_loop(self) -> None:
-        """Stack the message controllers and scale their queries after loading,
-        updating in place on reload so captured graphs keep their pointers."""
+        """After loading, stack the q/k/v input-norm weights of global layers (each param becomes a row),
+        for the fused attn_res + RMSNorm; then stack the message controllers and scale their queries.
+        Reloads update both in place, so captured graphs keep their pointers."""
         if _fused_attn_res_norm() is not None:
             for layer in self.layers:
                 if not layer.is_local and layer._qkv_norm_weight is None:

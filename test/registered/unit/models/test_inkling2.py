@@ -631,7 +631,7 @@ def test_fused_attn_res_norm_kernel_by_platform(monkeypatch):
         )
         rows = torch.zeros(1, 8)
         state = SimpleNamespace(blocks=[rows], partial=rows)
-        fallback = Inkling2DecoderLayer._attention_input_fused(
+        fallback = Inkling2DecoderLayer._attention_input_cuda(
             layer, state, messages=object()
         )
     with override_platform(is_sm90=False, is_sm120=True):

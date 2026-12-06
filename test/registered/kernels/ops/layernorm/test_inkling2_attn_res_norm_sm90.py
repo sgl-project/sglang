@@ -54,7 +54,8 @@ def _reference(blocks, partial, addend, queries, weights):
 @pytest.mark.parametrize("hidden", fused.HIDDEN_SIZES)
 @pytest.mark.parametrize("n_blocks", range(fused.MAX_BLOCKS + 1))
 @pytest.mark.parametrize("n_q,addend", [(1, False), (1, True), (3, False)])
-@pytest.mark.parametrize("tokens", [1, 37])
+# 37 rows fit in one wave of CTAs; 1031 need several even at 7 CTAs of 9 warps per SM on 132 SMs.
+@pytest.mark.parametrize("tokens", [1, 37, 1031])
 def test_matches_fp64_reference(hidden, n_blocks, n_q, addend, tokens):
     inputs = _inputs(hidden, n_blocks, n_q, addend, tokens, seed=n_blocks * 31 + tokens)
     assert fused.can_use_attn_res_norm_sm90(
