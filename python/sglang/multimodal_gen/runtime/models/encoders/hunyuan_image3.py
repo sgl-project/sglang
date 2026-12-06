@@ -1,30 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-import torch.nn.functional as F
 from transformers import Siglip2VisionConfig
 
 from sglang.srt.models.siglip2 import Siglip2Model
-
-
-class _PerImageSDPA(torch.nn.Module):
-    """Keep independent images separate without a quadratic packed-sequence mask."""
-
-    def forward(self, q, k, v, cu_seqlens, **kwargs):
-        boundaries = cu_seqlens.tolist()
-        output = torch.empty_like(q)
-        for start, end in zip(boundaries[:-1], boundaries[1:]):
-            output[start:end] = (
-                F.scaled_dot_product_attention(
-                    q[start:end].transpose(0, 1).unsqueeze(0),
-                    k[start:end].transpose(0, 1).unsqueeze(0),
-                    v[start:end].transpose(0, 1).unsqueeze(0),
-                    is_causal=False,
-                )
-                .squeeze(0)
-                .transpose(0, 1)
-            )
-        return output
 
 
 class HunyuanImage3VisionModel(Siglip2Model):
@@ -39,8 +18,6 @@ class HunyuanImage3VisionModel(Siglip2Model):
             qkv_backend="sdpa",
             use_data_parallel=True,
         )
-        for layer in self.vision_model.encoder.layers:
-            layer.self_attn.attn.qkv_backend = _PerImageSDPA()
 
     def forward(self, pixel_values, attention_mask, spatial_shapes):
         batch_size, max_patches, _ = pixel_values.shape
