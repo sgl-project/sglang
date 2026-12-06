@@ -15,6 +15,7 @@ from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache import prefill_budget
 from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
     SWATokenToKVPoolAllocator,
@@ -787,7 +788,6 @@ class TestRunningDecodeReservation(CustomTestCase):
             req_to_token_pool=cache.req_to_token_pool,
             token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
             forward_mode=ForwardMode.DECODE,
-            enable_overlap=True,
         )
 
         def held():
