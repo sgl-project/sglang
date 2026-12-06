@@ -1932,20 +1932,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
-    def _extend_mask(
+    def _bidirectional_mask(
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> Tuple[bool, int]:
-        """The causal flag and left window of the layer's prefill kernel."""
-        # The prefill kernels take a left window only, so a bidirectional window
-        # layer runs without one, and only when every key is inside its window.
-        causal = self._extend_is_causal(
+        """The causal flag and left window of a bidirectional layer's prefill
+        kernel."""
+        # The prefill kernels take a left window only, so a window layer runs
+        # without one, and only when every key is inside its window.
+        if self._extend_is_causal(
             layer,
             forward_batch,
             two_sided_window=self.forward_metadata.bidirectional_window_fits,
-        )
-        if not causal and layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL:
-            return False, -1
-        return causal, layer.sliding_window_size
+        ):
+            return True, layer.sliding_window_size
+        return False, -1
 
     def _two_sided_window_plan(
         self, layer: RadixAttention, forward_batch: ForwardBatch
@@ -1977,7 +1977,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "Native NVFP4 TRT-LLM prefill does not yet support context parallelism."
             )
 
-        two_sided_plan = self._two_sided_window_plan(layer, forward_batch)
+        # Only bidirectional layers need more than their attention type to pick
+        # a mask, so the other layers skip these checks.
+        bidirectional = layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL
+        two_sided_plan = (
+            self._two_sided_window_plan(layer, forward_batch) if bidirectional else None
+        )
         two_sided_out = None
         if two_sided_plan is not None:
             # K and V are read before the cache write, which can divide them by
@@ -2046,11 +2051,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             or forward_batch.forward_mode.is_draft_extend_v2()
         )
         # Verify runs the decode kernels, which take no causal flag.
-        causal, window_left = (
-            (True, layer.sliding_window_size)
-            if uses_decode_kernel
-            else self._extend_mask(layer, forward_batch)
-        )
+        if bidirectional and not uses_decode_kernel:
+            causal, window_left = self._bidirectional_mask(layer, forward_batch)
+        else:
+            causal = layer.attn_type != AttentionType.ENCODER_ONLY
+            window_left = layer.sliding_window_size
 
         q_scale = 1.0
         if uses_native_fp4:

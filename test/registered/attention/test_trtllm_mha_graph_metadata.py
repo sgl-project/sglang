@@ -520,6 +520,7 @@ def test_prefill_past_the_window_runs_window_layers_two_sided(
         [
             trtllm_mha_backend.AttentionType.DECODER_BIDIRECTIONAL,
             trtllm_mha_backend.AttentionType.DECODER,
+            trtllm_mha_backend.AttentionType.ENCODER_ONLY,
         ],
     )
 
@@ -533,8 +534,9 @@ def test_prefill_past_the_window_runs_window_layers_two_sided(
     expected[4 + 0 * 5 + 4] = expected[4 + 4 * 5 + 0] = False
     [mask] = planned
     assert torch.equal(mask, expected)
-    # An ordinary window layer of the same batch keeps the TRT-LLM kernel.
-    assert masks == [("causal", 3)]
+    # The batch's other window layers keep the TRT-LLM kernel and the mask of
+    # their attention type.
+    assert masks == [("causal", 3), ("padding", 3)]
 
 
 def test_two_sided_plan_reads_v_before_the_fp8_cache_write(

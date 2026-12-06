@@ -381,12 +381,12 @@ class TestTRTLLMBidirectionalWindow(CustomTestCase):
 
         # Every key is inside the window, so the kernel needs none.
         self.assertEqual(
-            self._backend(fits=True)._extend_mask(layer, _EXTEND), (False, -1)
+            self._backend(fits=True)._bidirectional_mask(layer, _EXTEND), (False, -1)
         )
         # The kernels have no right window, so without the two-sided plan a
         # longer request stays causal.
         self.assertEqual(
-            self._backend(fits=False)._extend_mask(layer, _EXTEND), (True, 511)
+            self._backend(fits=False)._bidirectional_mask(layer, _EXTEND), (True, 511)
         )
 
     def test_only_window_layers_run_on_the_two_sided_plan(self):
@@ -440,22 +440,6 @@ class TestTRTLLMBidirectionalWindow(CustomTestCase):
         self.assertEqual(
             self._plan([3, 4], mode=ForwardMode.DLLM_EXTEND, allow_bidirectional=False),
             (False, ("two-sided", [3, 4])),
-        )
-
-    def test_other_window_layers_keep_their_mask(self):
-        backend = self._backend(fits=True)
-
-        self.assertEqual(
-            backend._extend_mask(
-                _layer(AttentionType.DECODER, sliding_window_size=511), _EXTEND
-            ),
-            (True, 511),
-        )
-        self.assertEqual(
-            backend._extend_mask(
-                _layer(AttentionType.ENCODER_ONLY, sliding_window_size=127), _EXTEND
-            ),
-            (False, 127),
         )
 
     def test_a_request_fits_when_it_spans_window_plus_one_tokens(self):
