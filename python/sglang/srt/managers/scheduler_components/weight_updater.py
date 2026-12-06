@@ -70,7 +70,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_flags, get_model, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -141,6 +141,7 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    _weight_updates: int = 0
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
@@ -178,6 +179,17 @@ class SchedulerWeightUpdaterManager:
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
+        self.move_storage_keys(weight_version)
+
+    def move_storage_keys(self, weight_version: Optional[str]) -> None:
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        # Storage keys follow the weights: an update without a new version
+        # string still moves them, and servers updated alike still share them.
+        self._weight_updates += 1
+        get_flags().storage.weight_epoch = f"{self._weight_updates}:{weight_version}"
+        if isinstance(self.scheduler.tree_cache, UnifiedRadixCache):
+            self.scheduler.tree_cache.sync_storage_weight_epoch()
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
@@ -196,6 +208,8 @@ class SchedulerWeightUpdaterManager:
                 target_updated |= role == "target"
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
+            elif target_updated:
+                self.move_storage_keys(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
@@ -341,6 +355,8 @@ class SchedulerWeightUpdaterManager:
                 target_updated |= role == "target"
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
+            elif target_updated:
+                self.move_storage_keys(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
@@ -422,6 +438,9 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
+        if run_post_load and not group_errors:
+            # P2P/RDMA writers changed the weights without a load call.
+            self.move_storage_keys(None)
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
