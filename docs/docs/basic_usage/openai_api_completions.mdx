@@ -214,22 +214,17 @@ SGLang does not restrict values to -100 to 100; it only requires them to be fini
 
 #### Getting Token IDs
 
-To use `logit_bias` effectively, you need to know the token IDs for the words you want to bias. Here's how to get token IDs:
+To find token IDs for `logit_bias`, send the text to `/v1/tokenize` on the SGLang server that will generate the response. Include any leading space that is part of the text you want to bias.
 
 ```python Example
-# Get tokenizer to find token IDs
-import tiktoken
+import requests
 
-# For OpenAI models, use the appropriate encoding
-tokenizer = tiktoken.encoding_for_model("gpt-3.5-turbo")  # or your model
-
-# Get token IDs for specific words
-word = "sunny"
-token_ids = tokenizer.encode(word)
-print(f"Token IDs for '{word}': {token_ids}")
-
-# For SGLang models, you can access the tokenizer through the client
-# and get token IDs for bias
+response = requests.post(
+    f"http://127.0.0.1:{port}/v1/tokenize",
+    json={"prompt": " sunny", "add_special_tokens": False},
+)
+response.raise_for_status()
+print(response.json()["tokens"])
 ```
 <Tip>
 **Important:** The `logit_bias` parameter uses token IDs as string keys, not the actual words.
