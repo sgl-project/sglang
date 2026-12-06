@@ -250,21 +250,19 @@ class L2TransferEngine:
             completion,
         ):
             primary = transfers[0] if transfers else None
+            # Enqueued before the first layer's event, so every layer event covers them.
+            loaded = self._load_whole_transfers(
+                transfers, primary, transfer_layer_id_max
+            )
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
             for layer_id in range(transfer_layer_id_max):
                 if delay_cycles:
                     torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
-                    )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
+                for i, transfer in enumerate(transfers):
+                    if i in loaded:
+                        continue
+                    local_layer_id = self._local_layer_id(transfer, primary, layer_id)
+                    if local_layer_id is None:
                         continue
                     transfer.host_pool.load_to_device_per_layer_physical(
                         transfer.device_pool,
@@ -277,6 +275,44 @@ class L2TransferEngine:
                 if on_layer_done is not None:
                     on_layer_done(layer_id)
         return completion
+
+    @staticmethod
+    def _local_layer_id(
+        transfer: L2Transfer, primary: L2Transfer | None, layer_id: int
+    ) -> int | None:
+        """The host-pool layer ``transfer`` loads at transfer layer ``layer_id``."""
+        if transfer.layer_mapper is not None:
+            return transfer.layer_mapper(layer_id)
+        if transfer is not primary and layer_id >= transfer.host_pool.layer_num:
+            return None
+        return layer_id
+
+    def _load_whole_transfers(
+        self, transfers: list[L2Transfer], primary, num_layers: int
+    ) -> set[int]:
+        """Positions of the transfers whose host pool loaded all their layers at once."""
+        loaded = set()
+        for i, transfer in enumerate(transfers):
+            layers = [
+                layer
+                for layer_id in range(num_layers)
+                if (layer := self._local_layer_id(transfer, primary, layer_id))
+                is not None
+            ]
+            # The pool takes one contiguous layer range per launch.
+            if len(layers) < 2 or layers != list(
+                range(layers[0], layers[0] + len(layers))
+            ):
+                continue
+            if transfer.host_pool.load_to_device_layers_physical(
+                transfer.device_pool,
+                transfer.host_indices,
+                transfer.device_indices,
+                range(layers[0], layers[0] + len(layers)),
+                self.io_backend,
+            ):
+                loaded.add(i)
+        return loaded
 
     @staticmethod
     def _start_event(start_event):
