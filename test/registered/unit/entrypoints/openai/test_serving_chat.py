@@ -2311,6 +2311,64 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertIn("json_schema", params)
                 self.assertNotIn(TOOLS_CLOSE, params["stop"] or ())
 
+    def test_kimi_k3_forced_call_keeps_tools_stop_with_json_format(self):
+        """A forced call replaces a JSON format the renderer states, so the
+        tools closer ends the turn as it does without the format."""
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat._encoding_adapter = self.chat._build_chat_encoding_adapter()
+        self.chat.tool_call_parser = "kimi_k3"
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+        named = {"type": "function", "function": {"name": "read_file"}}
+        for tool_choice in ("required", named):
+            for response_format in (
+                {"type": "json_object"},
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "answer",
+                        "schema": self._WORD_ANSWER_SCHEMA,
+                    },
+                },
+            ):
+                with self.subTest(
+                    tool_choice=tool_choice, format=response_format["type"]
+                ):
+                    request = ChatCompletionRequest(
+                        model="x",
+                        messages=[{"role": "user", "content": "Read note.txt."}],
+                        tools=[tool],
+                        tool_choice=tool_choice,
+                        response_format=response_format,
+                    )
+                    processed = self.chat._process_messages(
+                        request, is_multimodal=False
+                    )
+                    params = request.to_sampling_params(
+                        stop=processed.stop,
+                        model_generation_config={},
+                        tool_call_constraint=processed.tool_call_constraint,
+                        renderer_handles_response_format=(
+                            self.chat._renders_response_format()
+                        ),
+                        tool_call_constraint_covers_answer=(
+                            processed.tool_call_constraint_covers_answer
+                        ),
+                    )
+                    self.assertNotIn("json_schema", params)
+                    self.assertIn(TOOLS_CLOSE, params["stop"] or ())
+
     def test_glm_auto_tools_with_json_answer_follows_effective_reasoning(self):
         """GLM-5.3 thinks even with enable_thinking=false, so the answer grammar
         must admit the thinking block the reasoning parser expects."""

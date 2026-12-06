@@ -2035,8 +2035,21 @@ class OpenAIServingChat(OpenAIServingBase):
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser
                 # A JSON answer format holds the whole output, alone or with the
-                # calls, so the closer can only be quoted text in the JSON.
-                if self.chat_encoding_spec == "kimi_k3" and answer_json_schema is None:
+                # calls, so the closer can only be quoted text in the JSON. A
+                # forced call replaces a format the renderer states (see
+                # to_sampling_params), so the closer ends the turn again.
+                forced_call_replaces_format = (
+                    tool_call_constraint is not None
+                    and tool_call_constraint[0] != "full_assistant_ebnf"
+                    and (
+                        request.tool_choice == "required"
+                        or isinstance(request.tool_choice, ToolChoice)
+                    )
+                    and self._renders_response_format()
+                )
+                if self.chat_encoding_spec == "kimi_k3" and (
+                    answer_json_schema is None or forced_call_replaces_format
+                ):
                     tool_call_stop = parser.detector.eot_token
             if (
                 tool_call_constraint is None
