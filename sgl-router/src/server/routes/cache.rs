@@ -398,11 +398,15 @@ mod tests {
     }
 
     async fn post_flush(ctx: Arc<AppContext>) -> (StatusCode, Value) {
+        flush_with(ctx, "POST").await
+    }
+
+    async fn flush_with(ctx: Arc<AppContext>, method: &str) -> (StatusCode, Value) {
         let app = crate::server::app::build_router(ctx);
         let res = app
             .oneshot(
                 Request::builder()
-                    .method("POST")
+                    .method(method)
                     .uri("/flush_cache")
                     .body(Body::empty())
                     .unwrap(),
@@ -424,6 +428,17 @@ mod tests {
         assert_eq!(body["total_workers"], 2);
         assert_eq!(body["successful"].as_array().unwrap().len(), 2);
         assert!(body["failed"].as_array().unwrap().is_empty());
+    }
+
+    /// SGLang's `/flush_cache` takes GET as well as POST; the router fans a
+    /// GET out the same way.
+    #[tokio::test]
+    async fn get_flushes_like_post() {
+        let (u1, _s1) = spawn_fake_flush_worker(StatusCode::OK).await;
+        let (status, body) = flush_with(ctx_with_workers(&[&u1]), "GET").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total_workers"], 1);
+        assert_eq!(body["successful"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
