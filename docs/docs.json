@@ -1742,6 +1742,7 @@
                       "cookbook/diffusion/Cosmos/Cosmos3",
                       "cookbook/diffusion/SANA-Video/SANA-Video",
                       "cookbook/diffusion/SANA-WM/SANA-WM",
+                      "cookbook/diffusion/SANA-Robot/SANA-Robot",
                       "cookbook/diffusion/LongLive/LongLive-2.0"
                     ]
                   },

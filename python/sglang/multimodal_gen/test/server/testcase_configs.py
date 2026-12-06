@@ -565,6 +565,24 @@ FLUX3_ACTION_CI_sampling_params = DiffusionSamplingParams(
 )
 
 
+# SANA-Robot-AR LIBERO policy, first call of an episode: one frame per camera and the 17-value state. The server
+# returns the actions of the next 16 control steps, 10 values each.
+SANA_ROBOT_ACTION_CI_sampling_params = DiffusionSamplingParams(
+    prompt="put the bowl on the plate",
+    extras={
+        "action_horizon": 16,
+        "action_dim": 10,
+        "state_dim": 17,
+        "image_height": 256,
+        "image_width": 256,
+        "camera_order": ("image", "wrist_image"),
+        "observation_rows": 1,
+        "num_inference_steps": 2,
+        "seed": 0,
+    },
+)
+
+
 # Praxis-1 first call of an episode: one frame per view and one pose8 row per arm, so
 # the server returns 21 command rows. The video guidance is the checkpoint default.
 PRAXIS_DROID_CI_sampling_params = DiffusionSamplingParams(

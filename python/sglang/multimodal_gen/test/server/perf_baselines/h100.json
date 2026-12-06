@@ -562,6 +562,18 @@
             "expected_median_denoise_ms": 0.0,
             "estimated_full_test_time_s": 100
         },
+        "sana_robot_action_http": {
+            "expected_load_ms": 50905.84,
+            "stages_ms": {
+                "SanaRobotPolicyStage": 215.14,
+                "VLAActionPostprocessStage": 0.05
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 216.75,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "estimated_full_test_time_s": 90
+        },
         "flux3_action_http": {
             "expected_load_ms": 46252.88,
             "stages_ms": {},
