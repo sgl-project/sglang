@@ -58,6 +58,8 @@ class RadixLinearAttention(nn.Module):
         A_log: Optional[torch.Tensor] = None,
         dt_bias: Optional[torch.Tensor] = None,
         lower_bound: Optional[float] = None,
+        # GDN beta = beta_scale * sigmoid(b); 2.0 allows negative eigenvalues.
+        beta_scale: float = 1.0,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -78,6 +80,7 @@ class RadixLinearAttention(nn.Module):
         self.A_log = A_log
         self.dt_bias = dt_bias
         self.lower_bound = lower_bound
+        self.beta_scale = beta_scale
 
     def refresh_conv_weights(self, weight: torch.Tensor) -> None:
         """Rebuild the cached convolution view after replacing its parameter."""
