@@ -175,12 +175,21 @@ def _validate_export(directory: Path, task: str, kind: str) -> None:
     manifest = json.loads((directory / "export_manifest.json").read_text())
     config = json.loads((directory / "config.json").read_text())
     precision = "w4a8" if kind == "pro" else "int8"
+
+    # Mini exports use gemm_backend. Pro and refiner manifests use precision,
+    # while their configs use gemm_backend. Older exports use precision in both.
+    def matches_precision(metadata):
+        values = [
+            metadata[key] for key in ("gemm_backend", "precision") if key in metadata
+        ]
+        return bool(values) and all(value == precision for value in values)
+
     if (
         manifest.get("task") != task
         or manifest.get("kind") != kind
         or config.get("task") != task
-        or config.get("precision") != precision
-        or manifest.get("precision") != precision
+        or not matches_precision(config)
+        or not matches_precision(manifest)
     ):
         raise ValueError(f"{directory}: expected {task} {kind} {precision} weights")
 

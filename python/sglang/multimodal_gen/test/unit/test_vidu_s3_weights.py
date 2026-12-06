@@ -47,10 +47,11 @@ def test_vae_combines_teacher_encoder_with_ema_decoder(tmp_path):
 def write_export(path, task, kind, precision):
     path.mkdir(parents=True)
     (path / "config.json").write_text(
-        json.dumps({"task": task, "precision": precision})
+        json.dumps({"task": task, "gemm_backend": precision})
     )
     shard = "model-00001-of-00001.safetensors"
-    manifest = {"task": task, "kind": kind, "precision": precision, "shards": [shard]}
+    backend_key = "gemm_backend" if kind == "mini" else "precision"
+    manifest = {"task": task, "kind": kind, backend_key: precision, "shards": [shard]}
     (path / "export_manifest.json").write_text(json.dumps(manifest))
     (path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"weight": shard}})
@@ -76,6 +77,29 @@ def test_loads_only_selected_partition_with_its_refiner(editing_pro):
     snapshot = ViduS3Checkpoint.from_snapshot(editing_pro, "editing-pro")
     assert snapshot.backbone == editing_pro / "partition-1/backbone/quantized"
     assert snapshot.refiner == refiner
+
+
+@pytest.mark.parametrize(
+    ("metadata", "valid"),
+    [
+        ({"precision": "int8"}, True),
+        ({"precision": "bf16"}, False),
+        ({"precision": "bf16", "gemm_backend": "int8"}, False),
+        ({}, False),
+    ],
+)
+def test_refiner_export_backend(editing_pro, metadata, valid):
+    refiner = editing_pro / "refiner/editing/quantized"
+    write_export(refiner, "editing", "refiner", "int8")
+    (refiner / "config.json").write_text(json.dumps({"task": "editing", **metadata}))
+    if valid:
+        assert (
+            ViduS3Checkpoint.from_snapshot(editing_pro, "editing-pro").refiner
+            == refiner
+        )
+    else:
+        with pytest.raises(ValueError, match="expected editing refiner int8"):
+            ViduS3Checkpoint.from_snapshot(editing_pro, "editing-pro")
 
 
 def test_hub_switches_variant_and_repairs_partial_cache(tmp_path, monkeypatch):
