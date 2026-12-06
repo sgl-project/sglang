@@ -258,10 +258,25 @@ def _qwen3_5_stage_facts(
     )
 
 
+# Single-launch fused QK-GemmaRMSNorm + partial-RoPE + gate-deinterleave kernel,
+# the same Triton kernel the CUDA path uses. It replaces the aiter/HIP 2-kernel
+# prepare (fused_qk_gemma_rmsnorm_with_gate + rotary_emb). Enabled on gfx950 only,
+# where it was measured; elsewhere the name stays None and _prepare_qkv_gate keeps
+# the 2-kernel path, as it does when a ROCm Triton cannot import the kernel.
+# (aiter's fused_qk_norm_rope_gate_fp8_quant is NOT a fit: it takes
+# 1-D positions only -> no mrope, and always emits an FP8 prefill suffix.)
+fused_qk_gemma_rmsnorm_rope_gate = None
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
     )
+elif _use_aiter and _is_gfx95:
+    try:
+        from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
+            fused_qk_gemma_rmsnorm_rope_gate,
+        )
+    except Exception:
+        pass
 
 if _is_cpu:
     _fused_sigmoid_mul_cpu = torch.ops.sgl_kernel.fused_sigmoid_mul_cpu
@@ -1460,6 +1475,15 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def forward_prepare_cuda_fused(self, positions, hidden_states):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
+        # The aiter fused AR+RMSNorm(+quant) path hands down a (bf16, fp8, scale)
+        # tuple; unpack it to the side qkv_proj consumes, exactly as
+        # forward_prepare_native / forward_prepare_fused_gate do. No-op on CUDA
+        # (where _use_aiter is False), required on HIP where this path is now
+        # reached with fused AR enabled.
+        if _use_aiter and isinstance(hidden_states, tuple):
+            hidden_states = _select_fused_ar_input_for_linear(
+                hidden_states, self.qkv_proj
+            )
         qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
@@ -1482,7 +1506,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
         )
-        seq_len = hidden_states.shape[0]
+        # hidden_states may be an (fp8, scale) tuple on the fused AR quant path.
+        seq_len = q_out.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
         gate = gate_out.view(seq_len, -1) if gate_out is not None else None
@@ -1593,6 +1618,20 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if _is_cuda and self.attn_output_gate:
+            return self.forward_prepare_cuda_fused(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
+        if (
+            _use_aiter
+            and self.attn_output_gate
+            and fused_qk_gemma_rmsnorm_rope_gate is not None
+            # RL on-policy forces the native RoPE to match the trainer bitwise.
+            and not self.rotary_emb._force_native
+        ):
+            # One fused Triton kernel (norm + partial RoPE + gate) in place of
+            # fused_qk_gemma_rmsnorm_with_gate + rotary_emb. gfx950 only; the
+            # import leaves the name None on other HIP GPUs.
             return self.forward_prepare_cuda_fused(
                 positions=positions,
                 hidden_states=hidden_states,
