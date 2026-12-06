@@ -75,6 +75,11 @@ class ViduS3TransformerLoader(ComponentLoader):
             )
         if component_name == "transformer_2":
             return ViduS3DenseRefiner(**kwargs, cp_group=group)
+        if task == "avatar":
+            kwargs.update(
+                i0_renoise_t=server_args.pipeline_config.i0_renoise_t,
+                sink_clean=server_args.pipeline_config.sink_clean,
+            )
         if variant == "mini":
             return ViduS3DenseBackbone(
                 **kwargs,

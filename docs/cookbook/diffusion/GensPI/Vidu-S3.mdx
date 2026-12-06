@@ -257,6 +257,18 @@ Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. S
 [[0, 1, "Look at the camera."], [1, 2, "Wave at the camera."]]
 ```
 
+For offline Avatar Mini and Pro, `--image-path` supplies the initial portrait. To condition generation on additional objects, pass up to three ordered paths with `--reference-images`. Refer to them in the caption as `<Image1>`, `<Image2>`, and `<Image3>`.
+
+To change references during the clip, use `--reference-timeline` instead. Each entry replaces the whole active set at the first half-second body boundary at or after `start`. Pass an empty list to clear the set.
+
+```bash
+--reference-timeline '[{"start":0,"images":["mug.png"]},{"start":1,"images":["fan.png","bag.png"]},{"start":2,"images":[]}]'
+```
+
+The CLI also accepts a JSON file path, resolving its image paths relative to that file. With the Python or HTTP API, pass the array directly as `reference_timeline` or supply static paths as `reference_images`. Use image paths readable by the inference process.
+
+The first native precision baseline uses `--i0-renoise-t 0` and `--sink-clean`. Set `--i0-renoise-t 0.1` to prepare an alternative portrait video KV at prefill and use it once the history window fills. The output portrait and cached audio are preserved. By default, the backbone writes sink body KV from a separate forward at timestep zero after denoising. Pass `--no-sink-clean` to commit KV from the last denoising evaluation.
+
 ### Text encoder placement and precision
 
 On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on CPU by default. With eight CPU threads, its token IDs, masks and ten text hidden states matched the author's standalone CPU encoder running in the same Python and PyTorch environment for the 30-second example. The first native SGLang implementation and the current implementation produced the same 721-frame MP4 with seed 42.
@@ -265,6 +277,8 @@ On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on
 | --- | ---: | ---: | ---: |
 | Native default, CPU | 30.11 s | 128.18 s | 40,066 MB |
 | `--component-residency text_encoder=resident`, B200 | 0.57 s | 94.70 s | 57,448 MB |
+
+To run T5Gemma on the replica's first GPU while it encodes the captions and move it back to host memory before denoising, set `--component-residency text_encoder=component-offload`. To keep it on that GPU throughout the request, use `text_encoder=resident`. For either GPU placement, run the precision comparison with the same placement on both versions.
 
 Each row is one full generation with BF16 weights and Torch SDPA. Moving the encoder to the GPU changed the video (23.53 dB RGB PSNR against the default) and preserved the decoded audio samples. On the same host, using 16 or 24 CPU threads also changed all ten hidden states. Use the same device and thread count on both sides of a precision comparison.
 

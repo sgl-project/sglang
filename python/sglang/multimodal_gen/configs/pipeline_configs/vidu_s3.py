@@ -38,6 +38,8 @@ class ViduS3PipelineConfig(PipelineConfig):
     should_use_guidance: bool = False
     vae_precision: str = "bf16"
     reference_preprocessing: bool = False
+    i0_renoise_t: float = 0.0
+    sink_clean: bool = True
     native_only_components: tuple[str, ...] = (
         "transformer",
         "transformer_2",
@@ -53,6 +55,35 @@ class ViduS3PipelineConfig(PipelineConfig):
     @property
     def supports_realtime_variant(self) -> bool:
         return self.task_type == ModelTaskType.S2V
+
+    @staticmethod
+    def add_pipeline_cli_args(parser):
+        from argparse import BooleanOptionalAction
+
+        group = parser.add_argument_group("Vidu S3 Avatar")
+        group.add_argument(
+            "--reference-images",
+            nargs="+",
+            default=None,
+            help="Ordered reference images.",
+        )
+        group.add_argument(
+            "--reference-timeline",
+            default=None,
+            help="Reference image changes as a JSON array or local JSON file.",
+        )
+        group.add_argument(
+            "--i0-renoise-t",
+            type=float,
+            default=None,
+            help="Noise level for the replacement portrait video KV (0 disables replacement).",
+        )
+        group.add_argument(
+            "--sink-clean",
+            action=BooleanOptionalAction,
+            default=None,
+            help="Commit Avatar sink KV at t=0 after denoising.",
+        )
 
     def validate_server_args(self, server_args):
         variant = server_args.model_variant

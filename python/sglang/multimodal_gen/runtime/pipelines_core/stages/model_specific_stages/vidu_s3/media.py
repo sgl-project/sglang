@@ -144,6 +144,23 @@ def _image(path, size=None):
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
+def load_avatar_reference(path):
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        side = 512
+        scale = math.sqrt(side**2 / (image.width * image.height))
+        width = max(1, round(image.width * scale / 16)) * 16
+        height = max(1, round(image.height * scale / 16)) * 16
+        if width * height > 2 * side**2:
+            raise ValueError(
+                f"Avatar reference aspect ratio cannot fit the backbone grid: {path}"
+            )
+        pixels = np.asarray(
+            image.resize((width, height), Image.Resampling.BILINEAR), dtype=np.float32
+        )
+    return torch.from_numpy(pixels / 127.5 - 1.0).permute(2, 0, 1)[None, :, None]
+
+
 def _video(path, size, limit):
     width, height = size
     frame_bytes = width * height * 3

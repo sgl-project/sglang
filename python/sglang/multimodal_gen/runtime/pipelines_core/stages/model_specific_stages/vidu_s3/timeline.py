@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -12,6 +13,51 @@ class PromptSegment:
     start: float
     end: float
     prompt: str
+
+
+def parse_avatar_reference_timeline(
+    timeline: str | list, duration: float
+) -> list[tuple[float, tuple[str, ...]]]:
+    # File entries are relative to the timeline, inline entries to the caller.
+    base = Path.cwd()
+    if isinstance(timeline, str):
+        if timeline.lstrip().startswith("["):
+            timeline = json.loads(timeline)
+        else:
+            path = Path(timeline)
+            base = path.parent
+            timeline = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(timeline, list):
+        raise ValueError("Avatar reference timeline must be a JSON array")
+    changes = []
+    previous = -1.0
+    for item in timeline:
+        if not isinstance(item, dict) or item.keys() != {"start", "images"}:
+            raise ValueError(
+                "Avatar reference timeline entries require start and images"
+            )
+        start, images = item["start"], item["images"]
+        if (
+            type(start) not in (int, float)
+            or not math.isfinite(start)
+            or start <= previous
+            or start < 0
+        ):
+            raise ValueError(
+                "Avatar reference start times must be finite, nonnegative and strictly increasing"
+            )
+        if (
+            not isinstance(images, list)
+            or len(images) > 3
+            or not all(isinstance(s, str) and s.strip() for s in images)
+        ):
+            raise ValueError(
+                "Each Avatar reference set accepts up to three image paths"
+            )
+        previous = start
+        if start < duration:
+            changes.append((start, tuple(str((base / s).resolve()) for s in images)))
+    return changes
 
 
 def parse_prompt_timeline(

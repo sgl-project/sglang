@@ -67,8 +67,28 @@ def test_cli_and_http_admit_the_same_request(
         common["audio_path"] = str(audio)
         portrait = str(tmp_path / "portrait.png")
         Image.new("RGB", (16, 16)).save(portrait)
-        offline = {**common, "image_path": portrait}
-        online = {**common, "input_reference": portrait, "seconds": 2}
+        ref = tmp_path / "object.png"
+        Image.new("RGB", (32, 48)).save(ref)
+        timeline = tmp_path / "references.json"
+        timeline.write_text(
+            json.dumps(
+                [{"start": 0.1, "images": [ref.name]}, {"start": 1, "images": []}]
+            )
+        )
+        offline = {
+            **common,
+            "image_path": portrait,
+            "reference_timeline": str(timeline),
+        }
+        online = {
+            **common,
+            "input_reference": portrait,
+            "seconds": 2,
+            "reference_timeline": [
+                {"start": 0.1, "images": [str(ref)]},
+                {"start": 1, "images": []},
+            ],
+        }
     else:
         refs = [str(tmp_path / name) for name in ("first.png", "second.png")]
         for ref in refs:
@@ -110,6 +130,21 @@ def test_cli_and_http_admit_the_same_request(
         cli_req.extra["vidu_caption_segments"]
         == http_req.extra["vidu_caption_segments"]
     )
+
+    if avatar:
+        assert (
+            cli_req.extra["avatar_reference_changes"]
+            == http_req.extra["avatar_reference_changes"]
+        )
+        assert [paths for _, paths in http_req.extra["avatar_reference_changes"]] == [
+            (str(ref),),
+            (),
+        ]
+        # A client supplies data, not a JSON file to read from the HTTP server.
+        response = client.post(
+            "/v1/videos", json={**online, "reference_timeline": str(timeline)}
+        )
+        assert response.status_code == 400
 
     invalid = (
         {"num_frames": 73}

@@ -19,8 +19,12 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
 from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_backbone import (
     ViduS3DenseBackbone,
 )
+from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import renoise_avatar_head
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
     denoising,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.timeline import (
+    parse_avatar_reference_timeline,
 )
 
 
@@ -692,9 +696,90 @@ def test_vidu_native_precision_defaults():
 
     assert ViduS3SamplingParams().quality == "exact"
     assert ViduS3SamplingParams(quality="lossless").quality == "lossless"
-    assert not ViduS3PipelineConfig().reference_preprocessing
+    config = ViduS3PipelineConfig()
+    assert not config.reference_preprocessing
+    assert config.sink_clean and config.i0_renoise_t == 0
     for setting, expected in [("auto", False), ("replicate", False), ("fold", True)]:
         assert (
             fold_text_encoder(SimpleNamespace(num_gpus=4, encoder_parallel=setting))
             is expected
         )
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [{"start": -1, "images": []}],
+        [{"start": 0.5, "images": []}, {"start": 0.5, "images": []}],
+        [{"start": float("nan"), "images": []}],
+        [{"start": 0, "images": ["a", "b", "c", "d"]}],
+        [{"start": 0, "images": "a.png"}],
+    ],
+)
+def test_invalid_avatar_reference_timeline(entries):
+    with pytest.raises(ValueError, match="Avatar reference"):
+        parse_avatar_reference_timeline(entries, 2.0)
+
+
+def test_avatar_changes_reference_set_on_body_boundaries(monkeypatch):
+    class Backbone:
+        def __init__(self):
+            self.active = []
+
+        def reset(self):
+            pass
+
+        def infer(self, request, *, on_step):
+            self.active.append(request.references)
+            return torch.zeros(1, 1, 1, 1, 1)
+
+    refs = {key: torch.tensor(i) for i, key in enumerate(("fan", "bag"))}
+    changes = [
+        (0, ("bag",)),
+        (0.1, ("fan",)),
+        (0.2, ("bag", "fan")),
+        (1.5, ()),
+    ]
+    model = Backbone()
+    stage = denoising.ViduS3BackboneStage(model, True)
+    monkeypatch.setattr(stage, "check_cancelled", lambda batch: None)
+    batch = SimpleNamespace(
+        seed=42,
+        height=64,
+        width=64,
+        quality="exact",
+        latents=None,
+        prompt_embeds=[None],
+        prompt_attention_mask=[None],
+        extra={
+            "valid_frames": 49,
+            "avatar_reference_changes": changes,
+            "avatar_reference_latents": refs,
+            "caption_intervals": [(0, 2)],
+            "audio_ref": None,
+            "speech_cond": None,
+        },
+    )
+    stage.forward(batch, None)
+    assert model.active == [
+        (refs["bag"],),
+        (refs["bag"],),
+        (refs["bag"], refs["fan"]),
+        (refs["bag"], refs["fan"]),
+        (),
+    ]
+    assert model.active[0] is model.active[1]
+    assert model.active[2] is model.active[3]
+
+
+def test_avatar_renoise_uses_a_separate_token_ordered_rng():
+    tokens = torch.arange(24, dtype=torch.float32).view(2, 3, 4)
+    seed = 123
+    state = torch.get_rng_state()
+    expected_noise = torch.randn(
+        tokens.shape, generator=torch.Generator().manual_seed(seed + 1)
+    )
+    torch.testing.assert_close(
+        renoise_avatar_head(tokens, 0.1, seed), 0.9 * tokens + 0.1 * expected_noise
+    )
+    assert torch.equal(state, torch.get_rng_state())

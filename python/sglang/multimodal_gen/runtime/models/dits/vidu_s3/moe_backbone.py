@@ -27,7 +27,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 
-from .layers import CaptionEmbedding, TimestepEmbedding
+from .layers import (
+    CaptionEmbedding,
+    TimestepEmbedding,
+    renoise_avatar_head,
+    validate_i0_renoise_t,
+)
 from .moe import (
     AvatarCaptionKV,
     AvatarPositions,
@@ -71,6 +76,8 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         timesteps: Sequence[float] | None = None,
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
+        i0_renoise_t: float = 0.0,
+        sink_clean: bool = True,
         tp_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__()
@@ -87,6 +94,10 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             else torch.device(device or "cuda")
         )
         avatar = task == "avatar"
+        self.i0_renoise_t = validate_i0_renoise_t(i0_renoise_t) if avatar else 0.0
+        if not isinstance(sink_clean, bool):
+            raise ValueError("sink_clean must be boolean")
+        self.sink_clean = sink_clean
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
         self.timesteps = tuple(float(t) for t in timesteps)
@@ -201,7 +212,12 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         # Load the unchanged checkpoint on CPU, then release its large modulation
         # matrices before moving the remaining weights and small tables to CUDA.
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
+            schedule = (
+                (*self.timesteps, self.i0_renoise_t)
+                if self.i0_renoise_t
+                else self.timesteps
+            )
+            times = torch.tensor(schedule, dtype=torch.float32, device="cpu")
             self.timestep_indices = {
                 time: index for index, time in enumerate(times.tolist())
             }
@@ -217,6 +233,7 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
 
     def reset(self) -> None:
         self.history = tuple(() for _ in self.vidu_blocks)
+        self.pending_i0_video_kv: tuple[tuple[Tensor, Tensor], ...] | None = None
         self.chunk_index = 0
         self.generator = self.grid = self.prompt = None
         self.caption_cache: list[AvatarCaptionKV] = []
@@ -298,20 +315,55 @@ class ViduS3MoEBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             if not avatar:
                 self.references = refs
         if head is not None:
-            self.forward_with_context(
+            _, clean_history = self.forward_step(
                 head,
                 prompt,
-                0.0,
+                0,
                 audio=audio,
                 source=None,
                 references=refs,
-                commit=True,
-                caption_cache=caption_cache,
+                save_kv=True,
+                caption_pending=caption_cache,
             )
+            if self.i0_renoise_t:
+                noisy = renoise_avatar_head(
+                    head.movedim(1, -1), self.i0_renoise_t, request.seed
+                ).movedim(-1, 1)
+                _, noisy_history = self.forward_step(
+                    noisy,
+                    prompt,
+                    len(self.timesteps),
+                    audio=audio,
+                    source=None,
+                    references=refs,
+                    save_kv=True,
+                    caption_kv=caption_cache,
+                )
+                self.pending_i0_video_kv = tuple(
+                    (layer[0][0], layer[0][1]) for layer in noisy_history
+                )
+            self.history = clean_history
+            self.chunk_index = 1
             video = head
         else:
             frames = 3 if avatar else 1
-            clean_sink = avatar and self.chunk_index <= (self.sink_frames - 1) // frames
+            # Keep the clean I0 until the rolling window has filled once.
+            if (
+                self.pending_i0_video_kv is not None
+                and self.chunk_index == 1 + (self.cache_frames - 1) // frames
+            ):
+                self.history = tuple(
+                    ((key, value, *history[0][2:]), *history[1:])
+                    for (key, value), history in zip(
+                        self.pending_i0_video_kv, self.history, strict=True
+                    )
+                )
+                self.pending_i0_video_kv = None
+            clean_sink = (
+                avatar
+                and self.sink_clean
+                and self.chunk_index <= (self.sink_frames - 1) // frames
+            )
             height, width = grid
             noise = torch.randn(
                 (frames * height * width, channels),

@@ -142,6 +142,20 @@ def fused_rmsnorm_scale(
     return out
 
 
+def validate_i0_renoise_t(t: float | None) -> float:
+    if t is None:
+        return 0.0
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t <= 1:
+        raise ValueError("i0_renoise_t must be a number in [0, 1]")
+    return float(t)
+
+
+def renoise_avatar_head(tokens: Tensor, t: float, seed: int) -> Tensor:
+    rng = torch.Generator(device="cpu").manual_seed((seed + 1) % (2**64))
+    noise = torch.randn(tokens.shape, generator=rng, device="cpu", dtype=torch.float32)
+    return (1 - t) * tokens + t * noise.to(tokens.device)
+
+
 class ViduS3BackboneBlock(nn.Module):
     def forward(self, operation, *args, **kwargs):
         # Condition prefill and denoising share weights. Both must enter

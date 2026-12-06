@@ -24,7 +24,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 
 from .audio import _AUDIO_SAMPLE_RATE, _build_avatar_audio, _read_avatar_waveform
-from .media import _image, _portrait, _reference_image, _reference_video, _video
+from .media import (
+    _image,
+    _portrait,
+    _reference_image,
+    _reference_video,
+    _video,
+    load_avatar_reference,
+)
 from .realtime import (
     VIDU_REALTIME_CHUNK_FRAMES,
     VIDU_REALTIME_PCM_CONDITION,
@@ -258,6 +265,14 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             )
             src, reference = _portrait(path, size)
             refs = [reference]
+            paths = dict.fromkeys(
+                path
+                for _, images in batch.extra.get("avatar_reference_changes", ())
+                for path in images
+            )
+            batch.extra["avatar_reference_pixels"] = {
+                path: load_avatar_reference(path) for path in paths
+            }
             frames = batch.num_frames
         else:
             limit = (
@@ -366,6 +381,13 @@ class ViduS3VisualEncodingStage(PipelineStage):
         batch.latents = self._encode(
             batch.extra.pop("source"), image=self.avatar, batch_tiles=batch_tiles
         )
+        if self.avatar:
+            batch.extra["avatar_reference_latents"] = {
+                path: self._encode(pixels, image=True, batch_tiles=batch_tiles)
+                for path, pixels in batch.extra.pop(
+                    "avatar_reference_pixels", {}
+                ).items()
+            }
         batch.extra["reference_latents"] = [
             self._encode(ref, image=True, batch_tiles=batch_tiles)
             for ref in batch.extra.pop("references")

@@ -16,15 +16,22 @@ class ViduS3SamplingParams(SamplingParams):
     adjust_frames: bool = False
     negative_prompt: str | None = None
     reference_images: list[str] = field(default_factory=list)
+    reference_timeline: str | list[dict] | None = None
 
     @classmethod
     def video_request_extra_fields(cls):
-        return frozenset({"audio_path", "reference_images"})
+        return frozenset({"audio_path", "reference_images", "reference_timeline"})
 
     @classmethod
     def lower_video_request_kwargs(cls, request, kwargs):
         # The generic video endpoint derives frames from a default four seconds.
         # Editing uses the whole source by default; Avatar counts its portrait.
+        if kwargs.get("reference_timeline") is not None and not isinstance(
+            kwargs["reference_timeline"], list
+        ):
+            raise ValueError(
+                "Pass the Avatar reference timeline as a JSON array in an HTTP request"
+            )
         if request.fps is None:
             kwargs.pop("fps", None)
         if request.num_frames is None:
@@ -44,6 +51,7 @@ class ViduS3SamplingParams(SamplingParams):
             probe_source,
         )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.timeline import (
+            parse_avatar_reference_timeline,
             parse_prompt_timeline,
         )
 
@@ -96,8 +104,21 @@ class ViduS3SamplingParams(SamplingParams):
         probe_limit = 1 if self.save_output else None
         if "num_frames" in explicit:
             probe_limit = self.num_frames
-        for index, path in enumerate(self.reference_images, start=1):
-            image_size(path, f"Editing reference image {index}")
+        if avatar:
+            timeline = self.reference_timeline
+            if timeline is None:
+                timeline = (
+                    [{"start": 0, "images": self.reference_images}]
+                    if self.reference_images
+                    else []
+                )
+            changes = parse_avatar_reference_timeline(timeline, duration)
+            for path in dict.fromkeys(path for _, images in changes for path in images):
+                image_size(path, "Avatar reference image")
+            req.extra["avatar_reference_changes"] = changes
+        else:
+            for index, path in enumerate(self.reference_images, start=1):
+                image_size(path, f"Editing reference image {index}")
         source_size = []
         (self.width, self.height), frames = probe_source(
             self.image_path if avatar else self.video_path,
@@ -303,6 +324,8 @@ class ViduS3SamplingParams(SamplingParams):
                 "Vidu S3 output dimensions must be positive multiples of 32"
             )
         if config.task_type == ModelTaskType.V2V:
+            if self.reference_timeline is not None:
+                raise ValueError("A reference timeline requires Avatar")
             if isinstance(self.video_path, list) and len(self.video_path) != 1:
                 raise ValueError("Editing takes one source video")
             if (
@@ -315,9 +338,12 @@ class ViduS3SamplingParams(SamplingParams):
                 raise ValueError(
                     "Editing accepts up to two ordered reference image paths"
                 )
+        elif self.reference_images and self.reference_timeline is not None:
+            raise ValueError(
+                "Supply either reference_images or a reference_timeline for Avatar"
+            )
         elif (
-            self.reference_images
-            or (isinstance(self.image_path, list) and len(self.image_path) != 1)
+            (isinstance(self.image_path, list) and len(self.image_path) != 1)
             or self.video_path
             or self.num_frames < 25
             or (self.num_frames - 1) % 12
