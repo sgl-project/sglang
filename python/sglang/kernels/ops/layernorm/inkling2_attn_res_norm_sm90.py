@@ -13,11 +13,13 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 HIDDEN_SIZES = (2304, 4608)
 MAX_BLOCKS = 8
+# CTAs per row (a thread block cluster above 1), the fastest of 1, 2, 3 and 6 on 1x H100.
+CLUSTER = {2304: 1, 4608: 2}
 
 
 @cache_once
-def _module(hidden: int):
-    args = make_cpp_args(hidden)
+def _module(hidden: int, cluster: int):
+    args = make_cpp_args(hidden, cluster)
     return load_jit(
         "inkling2_attn_res_norm_sm90",
         *args,
@@ -87,7 +89,8 @@ def attn_res_norm_sm90(
     partial = partial.contiguous()
     out = partial.new_empty((queries.shape[0], *partial.shape))
     slots = [b.contiguous() for b in blocks] + [None] * (MAX_BLOCKS - len(blocks))
-    _module(partial.shape[1]).attn_res_norm(
+    hidden = partial.shape[1]
+    _module(hidden, CLUSTER[hidden]).attn_res_norm(
         *slots,
         partial,
         addend.contiguous() if addend is not None else None,
