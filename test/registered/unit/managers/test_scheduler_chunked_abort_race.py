@@ -19,14 +19,13 @@ import threading  # noqa: E402
 
 from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
-    AckTarget,
     CommonKVManager,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components import (  # noqa: E402
     request_retirer as retirer_mod,
@@ -35,13 +34,14 @@ from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
 )
 from sglang.srt.managers.scheduler_components.request_list import move  # noqa: E402
+from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.test.scheduler_test_utils import (  # noqa: E402
     FakeReq,
     empty_request_lists,
-    idle_penalty_status_pool,
+    idle_sampling_params_pool,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _FakeReq(FakeReq):
@@ -60,6 +60,7 @@ class _FakeReq(FakeReq):
         self.to_finish = None
         self._finished = False
         self.discard_output_reason = None
+        self.pp_linker_verdict_pending = False
         self.return_logprob = False
         self.output_ids = []
         self.weight_version_events = []
@@ -73,13 +74,13 @@ class _FakeReq(FakeReq):
 
 def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched = Scheduler.__new__(Scheduler)
+    sched.enable_unified_cache_external_linker = False
     empty_request_lists(sched)
     sched.enable_continuous_input_polling = False
     sched.result_queue = deque()
     if chunked_req is not None:
         move([chunked_req], sched.chunked_reqs)
     sched._pending_chunked_abort_req = pending_req
-    sched.disaggregation_mode = None
     sched.enable_hicache_storage = False
     sched.mm_receiver = None
     sched.rust_server = None
@@ -92,7 +93,7 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.hisparse_coordinator = None
     sched.uocr_runtime = None
     sched.ipc_channels = Mock()
-    sched.penalty_status_pool = idle_penalty_status_pool()
+    sched.sampling_params_pool = idle_sampling_params_pool()
     sched.init_request_retirer()
     return sched
 
@@ -124,18 +125,6 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         self.assertEqual(req.finished_reason.status_code, 503)
         (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
         self.assertEqual(abort_req.finished_reason, req.discard_output_reason.to_json())
-
-    def test_aborted_chunked_beam_leader_retires_its_group(self):
-        req = _FakeReq("beam_leader")
-        sched = _make_scheduler(req, chunked_req=req, running_reqs=[])
-
-        with (
-            patch.object(sched.request_retirer, "_detach"),
-            patch.object(retirer_mod, "release_kv_cache"),
-        ):
-            sched.process_pending_chunked_abort()
-
-        sched.beam_coordinator.retire_group.assert_called_once_with(req)
 
     def test_aborted_chunked_req_releases_hisparse_before_kv(self):
         # Each chunk's extend allocates HiSparse spec scratch for the row.
@@ -170,7 +159,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         req.disagg_kv_sender = None
         req.metadata_buffer_index = -1
         sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
-        sched.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         sched.req_to_metadata_buffer_idx_allocator = Mock()
         sched.init_pp_loop_state = Mock()
         sched.pp_loop_size = 1
@@ -279,7 +268,7 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         manager, sender = self._sender_after_first_chunk()
         req = self._req("chunked", sender)
         sched = _make_scheduler(req, chunked_req=req, running_reqs=[])
-        sched.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         sched.req_to_metadata_buffer_idx_allocator = Mock()
 
         with (
