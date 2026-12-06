@@ -186,6 +186,37 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_checkpoint_template_thinking_aliases_switch_thinking(self):
+        """The V4.1 checkpoint template reads `thinking_mode` and `enable_thinking`
+        as aliases of `thinking`; either must open or close the thinking block
+        whatever SGLANG_DEFAULT_THINKING says, with the grammar gate agreeing."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        think_start = self._token("<think>")
+        cases = [
+            ({"enable_thinking": True}, True),
+            ({"enable_thinking": False}, False),
+            ({"thinking_mode": "thinking"}, True),
+            ({"thinking_mode": "chat"}, False),
+            ({"thinking_mode": "chat", "thinking": True}, False),
+            ({"thinking": True, "enable_thinking": False}, True),
+        ]
+        for default_thinking in (True, False):
+            with envs.SGLANG_DEFAULT_THINKING.override(default_thinking):
+                chat = _serving(self, self.tokenizer)
+                for kwargs, thinking in cases:
+                    with self.subTest(default_thinking=default_thinking, **kwargs):
+                        request = ChatCompletionRequest(
+                            messages=[{"role": "user", "content": "hi"}],
+                            chat_template_kwargs=kwargs,
+                        )
+                        processed = chat._process_messages(request, False)
+                        self.assertEqual(
+                            processed.prompt_ids[-1] == think_start, thinking
+                        )
+                        self.assertEqual(processed.require_reasoning, thinking)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
