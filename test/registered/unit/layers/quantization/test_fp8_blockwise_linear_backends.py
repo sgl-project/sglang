@@ -254,7 +254,7 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
         for backend in (Fp8GemmRunnerBackend.AUTO, Fp8GemmRunnerBackend.DEEP_GEMM):
             with (
                 mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend),
-                mock.patch.object(fp8_utils, "_is_h20", return_value=False),
+                mock.patch.object(fp8_utils, "is_h20", return_value=False),
             ):
                 self.assertIs(
                     fp8_utils.dispatch_w8a8_block_fp8_linear([128, 128]),
@@ -297,12 +297,12 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
                     weight_block_size=[128, 128]
                 )
 
-        with mock.patch.object(fp8_utils, "_is_h20", return_value=True):
+        with mock.patch.object(fp8_utils, "is_h20", return_value=True):
             self.assertIs(
                 _auto(),
                 fp8_utils.flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback,
             )
-        with mock.patch.object(fp8_utils, "_is_h20", return_value=False):
+        with mock.patch.object(fp8_utils, "is_h20", return_value=False):
             self.assertIs(
                 _auto(), fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback
             )
@@ -314,7 +314,7 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
     def test_h20_opt_out_keeps_deep_gemm(self):
         """A feature that needs one kernel for every M keeps DeepGEMM on H20."""
         with (
-            mock.patch.object(fp8_utils, "_is_h20", return_value=True),
+            mock.patch.object(fp8_utils, "is_h20", return_value=True),
             mock.patch.object(fp8_utils, "_h20_swapab_opt_out", return_value=True),
             mock.patch.object(
                 fp8_utils,
@@ -336,7 +336,7 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
             "get_fp8_gemm_runner_backend",
             return_value=Fp8GemmRunnerBackend.DEEP_GEMM,
         ):
-            with mock.patch.object(fp8_utils, "_is_h20", return_value=True):
+            with mock.patch.object(fp8_utils, "is_h20", return_value=True):
                 fn = fp8_utils.dispatch_w8a8_block_fp8_linear(
                     weight_block_size=[128, 128]
                 )
