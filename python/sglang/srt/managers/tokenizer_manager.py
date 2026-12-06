@@ -3499,6 +3499,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "id": rid,
                 "finish_reason": recv_obj.finished_reasons[i],
                 "prompt_tokens": request_stats.prompt_tokens,
+                "cached_tokens": request_stats.cached_tokens,
                 "weight_version": self.config_value("weight_version"),
                 "num_retractions": request_stats.retraction_count,
             }
@@ -3534,7 +3535,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     {
                         "reasoning_tokens": recv_obj.reasoning_tokens[i],
                         "completion_tokens": recv_obj.completion_tokens[i],
-                        "cached_tokens": request_stats.cached_tokens,
                     }
                 )
                 if (
