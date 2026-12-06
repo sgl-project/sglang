@@ -561,6 +561,30 @@ class TestCliGuide(CustomTestCase):
                 self.assertIn(message, stderr)
                 self.assertIn("launching it with the default flags", stderr)
 
+    def test_a100_80gb_detection_excludes_40gb_mig_and_a1000(self):
+        for device, expected in (
+            ("NVIDIA A100-SXM4-80GB", ("a100",)),
+            ("NVIDIA A100 80GB PCIe", ("a100",)),
+            ("NVIDIA A100-SXM4-40GB", ()),
+            ("NVIDIA A100 80GB PCIe MIG 1g.10gb", ()),
+            ("NVIDIA RTX A1000 80GB", ()),
+        ):
+            with self.subTest(device=device):
+                self.assertEqual(interactive._hardware_ids(device), expected)
+        model = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
+        for device, hw in (
+            ("NVIDIA A100-SXM4-80GB", "a100"),
+            ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "rtxpro6000"),
+        ):
+            with self.subTest(hw=hw):
+                recipe = _recipe(model, hw, "balanced")
+                execvpe, _, _, exit = self._guide(model, device=device, gpus=1)
+                self.assertIsNone(exit)
+                self.assertEqual(
+                    execvpe.call_args.args[1],
+                    _launch_argv(command_argv(recipe["command"])),
+                )
+
     def test_dry_run_prints_without_launching(self):
         recipe = _recipe(QWEN, "h200", "low-latency")
         for answers in (None, [""]):
