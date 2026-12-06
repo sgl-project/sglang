@@ -50,6 +50,76 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
                     f"mode={mode!r} is_draft=False",
                 )
 
+    def test_post_load_hooks_run_inside_weights_memory_saver_region(self):
+        from contextlib import contextmanager
+
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils as lmu,
+        )
+
+        events = []
+
+        class _FakeAdapter:
+            @contextmanager
+            def region(self, tag, *, enable_cpu_backup=False):
+                events.append(("enter", tag, enable_cpu_backup))
+                try:
+                    yield
+                finally:
+                    events.append(("exit", tag))
+
+        fake_model = nn.Linear(4, 4)
+        fake_loader = mock.MagicMock()
+        fake_loader.load_model.return_value = fake_model
+        fake_platform = mock.MagicMock()
+        fake_platform.post_load_model.side_effect = lambda m: events.append(
+            ("post_load_model", m)
+        )
+        fake_platform.post_load_draft_model.side_effect = lambda m: events.append(
+            ("post_load_draft_model", m)
+        )
+        fake_exec = SimpleNamespace(
+            features=SimpleNamespace(
+                enable_weights_cpu_backup=False,
+                enable_draft_weights_cpu_backup=True,
+            ),
+            offload=SimpleNamespace(ple_offload_embedding=False),
+        )
+        fake_model_ctx = SimpleNamespace(
+            weight_cache_mode="off",
+            is_startup_weight_load_overlap=False,
+        )
+
+        with (
+            mock.patch.object(lmu, "monkey_patch_vllm_parallel_state"),
+            mock.patch.object(lmu, "get_exec", return_value=fake_exec),
+            mock.patch.object(lmu, "get_model", return_value=fake_model_ctx),
+            mock.patch.object(lmu, "get_model_loader", return_value=fake_loader),
+            mock.patch.object(lmu, "current_platform", fake_platform),
+            mock.patch.object(lmu, "_is_npu", False),
+        ):
+            lmu.load_model_with_memory_saver(
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[]),
+                    hf_text_config=SimpleNamespace(),
+                ),
+                load_config=SimpleNamespace(),
+                device="cpu",
+                gpu_id=0,
+                memory_saver_adapter=_FakeAdapter(),
+                is_draft_worker=True,
+            )
+
+        self.assertEqual(
+            events,
+            [
+                ("enter", lmu.GPU_MEMORY_TYPE_WEIGHTS, True),
+                ("post_load_model", fake_model),
+                ("post_load_draft_model", fake_model),
+                ("exit", lmu.GPU_MEMORY_TYPE_WEIGHTS),
+            ],
+        )
+
 
 @unittest.skipUnless(
     is_npu() and torch.npu.is_available() and is_npu_arch35(),
