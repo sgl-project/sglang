@@ -180,7 +180,7 @@ class TestFlashInferAvailability(CustomTestCase):
                     installed=installed,
                     enabled=enabled,
                 ),
-                patch.object(device, "current_platform", platform),
+                patch.object(device.platforms, "current_platform", platform),
                 patch.object(
                     device, "find_spec", return_value=object() if installed else None
                 ),
@@ -207,7 +207,7 @@ class TestFlashInferAvailability(CustomTestCase):
         for platform, expected in cases:
             with (
                 self.subTest(platform=type(platform).__name__),
-                patch.object(device, "current_platform", platform),
+                patch.object(device.platforms, "current_platform", platform),
                 patch.object(device, "find_spec", return_value=object()),
                 patch.object(torch.cuda, "is_available", return_value=True),
                 patch.object(torch.version, "cuda", "12.8"),
@@ -440,7 +440,7 @@ class TestPinMemoryAvailability(CustomTestCase):
 
         platform = P()
         device = torch.device("cuda", 0)
-        with patch.object(device_utils, "current_platform", platform):
+        with patch.object(device_utils.platforms, "current_platform", platform):
             self.assertTrue(device_utils.is_pin_memory_available(device))
 
         self.assertEqual(platform.calls, [device])
@@ -461,7 +461,7 @@ class TestPinMemoryAvailability(CustomTestCase):
                 return True
 
         platform = P()
-        with patch.object(device_utils, "current_platform", platform):
+        with patch.object(device_utils.platforms, "current_platform", platform):
             self.assertTrue(device_utils.is_pin_memory_available())
 
         self.assertEqual(platform.calls, [None])
@@ -475,7 +475,7 @@ class TestPinMemoryAvailability(CustomTestCase):
             device_type = "custom"
 
         with (
-            patch.object(device_utils, "current_platform", P()),
+            patch.object(device_utils.platforms, "current_platform", P()),
             patch("torch.cuda.is_available", return_value=True) as mock_cuda_available,
         ):
             self.assertFalse(device_utils.is_pin_memory_available())
@@ -678,7 +678,7 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
                 platform = _resolve_platform()
                 self.assertIsInstance(platform, expected)
                 is_cpu.cache_clear()
-                with patch("sglang.srt.utils.device.current_platform", platform):
+                with patch("sglang.srt.platforms.current_platform", platform):
                     self.assertEqual(is_cpu(), expected is CpuSRTPlatform)
 
     def test_legacy_cpu_flag_does_not_override_active_platform_plugin(self):
@@ -701,7 +701,7 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
         self.assertIsInstance(platform, CudaSRTPlatform)
         is_cpu.cache_clear()
         self.addCleanup(is_cpu.cache_clear)
-        with patch("sglang.srt.utils.device.current_platform", platform):
+        with patch("sglang.srt.platforms.current_platform", platform):
             self.assertFalse(is_cpu())
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
