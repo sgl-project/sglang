@@ -89,6 +89,14 @@ def test_load_request_manifest_resolves_inputs_and_preserves_overrides(tmp_path)
             {"prompt": "test", "image_paths": []},
             "image_paths must be a non-empty",
         ),
+        (
+            {"prompt": "test", "image_paths": [""]},
+            "image_paths must be a non-empty",
+        ),
+        (
+            {"prompt": "test", "image_paths": ""},
+            "image_paths must be a non-empty",
+        ),
     ],
 )
 def test_load_request_manifest_rejects_invalid_records(tmp_path, record, error):
