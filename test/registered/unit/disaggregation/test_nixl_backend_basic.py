@@ -15,6 +15,8 @@ import requests
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG, WATERMARK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -23,12 +25,8 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
 )
-from sglang.srt.disaggregation.nixl.conn import (
-    _STATE_LAYOUT,
-    KVArgsRegisterInfo,
-    NixlKVManager,
-    TransferInfo,
-)
+from sglang.srt.disaggregation.nixl.conn import _STATE_LAYOUT, NixlKVManager
+from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
     NixlTransport,
@@ -1611,6 +1609,55 @@ class TestNixlUnifiedMemory(CustomTestCase):
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+
+
+class _StopServing(Exception):
+    pass
+
+
+class TestNixlLegacyControlMessages(CustomTestCase):
+    def test_malformed_frames_are_dropped_and_the_listener_keeps_serving(self):
+        """A truncated or misaligned frame must be dropped, not end the
+        listener thread with IndexError or struct.error."""
+        transfer = nixl_legacy.encode_transfer(
+            room=5,
+            host="127.0.0.1",
+            port=1234,
+            agent_name="decode",
+            kv_indices=np.arange(4, dtype=np.int32),
+            aux_index=0,
+            state_indices=[[1, 2]],
+            required_dst_info_num=1,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+        misaligned = list(transfer)
+        misaligned[8] = b"\x01"
+        inbox = iter(
+            [
+                [],
+                [GUARD, b"None", b"127.0.0.1"],
+                transfer[:4],
+                misaligned,
+                [WATERMARK_TAG],
+                [ABORT_TAG, b"7"],
+            ]
+        )
+
+        def recv():
+            msg = next(inbox, None)
+            if msg is None:
+                raise _StopServing
+            return msg
+
+        handled = []
+        with self.assertRaises(_StopServing):
+            NixlKVManager._serve_control_messages(
+                recv,
+                lambda msg: nixl_legacy.parse_to_prefill(msg, accept_staging=True),
+                handled.append,
+            )
+        self.assertEqual(handled, [AbortNotification(room=7)])
 
 
 class TestNixlPrefillComplete(CustomTestCase):

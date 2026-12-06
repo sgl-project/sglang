@@ -3601,7 +3601,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         ValueError when it is to be dropped. Notes the version the sending
         decode rank speaks, which replies to it use."""
         if not has_wire_header(msg[0]):
-            body = nixl_legacy.parse_to_prefill(msg)
+            body = nixl_legacy.parse_to_prefill(
+                msg, accept_staging=self.enable_staging
+            )
             self._note_sender_wire_version(body, LEGACY_WIRE)
             return body
         inbound = self.wire_codec.decode(msg)
@@ -3679,6 +3681,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return tv1.staging_to_decode(self.wire_codec.decode(msg).body)
         return nixl_legacy.parse_to_decode(
             msg,
+            accept_staging=self.enable_staging,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
         )
