@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Vidu S3 Avatar realtime contracts: adapter events, audio chunks, admission."""
 
+import asyncio
+
 import numpy as np
 import pytest
 import torch
@@ -48,7 +50,7 @@ def _event(session, kind, payload=None):
 
 def test_adapter_events_become_half_second_chunks():
     server_args = type("Args", (), {"pipeline_config": ViduS3PipelineConfig()})()
-    assert isinstance(get_realtime_model_adapter(server_args), ViduS3RealtimeAdapter)
+    assert get_realtime_model_adapter(server_args).max_inflight_chunks == 2
 
     session = _session()
     state = session.adapter_state
@@ -63,12 +65,27 @@ def test_adapter_events_become_half_second_chunks():
     # End pads the partial chunk to 0.5 s.
     assert [len(pcm) for pcm, _ in state.chunks] == [CHUNK, CHUNK]
     inputs = session.adapter.sample_chunk_inputs(
-        session, None, session.new_chunk(), 13
+        session, None, session.new_pipelined_chunk(), 13
     )
     assert inputs.prompt == "wave"
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+def test_end_after_the_last_chunk_stops_the_pipelined_producer():
+    session = _session()
+    _event(session, "audio", {"pcm": b"\x00" * CHUNK})
+    first = session.new_pipelined_chunk()
+    session.adapter.sample_chunk_inputs(session, None, first, 13)
+    assert session.request.max_chunks is None
+    assert session.submitted_chunk_cnt == 1 and session.generate_chunk_cnt == 0
+    _event(session, "end")
+    asyncio.run(session.adapter.wait_for_next_chunk(session))
+    assert session.request.max_chunks == 1
+    assert session.submitted_max_chunks() and not session.reached_max_chunks()
+    session.dispose()
+    assert session.submitted_chunk_cnt == 0
 
 
 def test_audio_condition_follows_the_live_engine_context():

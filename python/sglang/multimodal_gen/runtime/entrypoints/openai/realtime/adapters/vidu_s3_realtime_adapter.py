@@ -98,6 +98,10 @@ class ViduS3RealtimeState:
 
 
 class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
+    # The worker runs a session's chunks in order; queuing the next one hides
+    # the previous chunk's frame transport from the GPU.
+    max_inflight_chunks = 2
+
     def create_state(self) -> ViduS3RealtimeState:
         return ViduS3RealtimeState()
 
@@ -155,6 +159,9 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
         while not state.ready():
             state.available.clear()
             await state.available.wait()
+        if state.ended and not state.chunks and session.request is not None:
+            # End arrived after the last audio chunk was submitted.
+            session.request.max_chunks = max(1, session.submitted_chunk_cnt)
 
     def get_chunk_size(
         self,
@@ -177,7 +184,7 @@ class ViduS3RealtimeAdapter(BaseRealtimeModelAdapter):
         pcm, event_id = state.chunks.popleft()
         state.latest_event_id = event_id
         if state.ended and not state.chunks and session.request is not None:
-            session.request.max_chunks = session.generate_chunk_cnt + 1
+            session.request.max_chunks = chunk.index + 1
         return RealtimeChunkInputs(
             prompt=state.caption,
             condition_inputs={VIDU_REALTIME_PCM_CONDITION: pcm},
