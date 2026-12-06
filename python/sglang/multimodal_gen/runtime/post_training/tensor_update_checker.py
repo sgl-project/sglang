@@ -8,6 +8,7 @@ from collections.abc import Iterable
 import torch
 from torch.distributed.tensor import DTensor
 
+from sglang.multimodal_gen.runtime.layers.linear import iter_checkpoint_layout_tensors
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     iter_materialized_weights,
 )
@@ -198,7 +199,11 @@ class TensorUpdateChecker:
         expected_name_set = set(expected_names)
         seen_names: set[str] = set()
 
-        for name, tensor in iter_materialized_weights(module):
+        # Linear weights stored as [in, out] are compared in the [out, in]
+        # checkpoint layout that the expected checksums describe.
+        for name, tensor in iter_checkpoint_layout_tensors(
+            module, iter_materialized_weights(module)
+        ):
             if name not in expected_name_set:
                 continue
             seen_names.add(name)
