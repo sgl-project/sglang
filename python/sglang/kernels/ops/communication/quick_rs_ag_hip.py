@@ -1,0 +1,156 @@
+"""Row-block reduce-scatter and all-gather on ROCm from quick all-reduce's two phases (JIT, csrc/distributed/
+quick_rs_ag_hip.cuh). Rank r owns rows [r * T / W, (r + 1) * T / W) of a (T, H) bf16 tensor; reduce_scatter
+returns that block of the group sum, all_gather reassembles the blocks. Each phase quantizes at the given level
+(sgl-kernel's QuickReduceQuantLevel), so all_gather(reduce_scatter(x)) has the error of one quick all-reduce.
+
+Coverage: world size 2, 4 or 8 on one node, bf16 data (any dtype for the RAW all-gather), at most 1 GiB per call.
+"""
+
+import os
+from typing import Optional
+
+import torch
+import torch.distributed as dist
+
+from sglang.kernels.jit.utils import cache_once, load_jit
+
+_ENTRY_POINTS = (
+    "init",
+    "get_handle",
+    "open_handles",
+    "reduce_scatter",
+    "all_gather",
+    "destroy",
+    "handle_bytes",
+)
+FP, INT8, INT6, INT4, RAW = 0, 1, 2, 3, 4  # RAW: exact byte all-gather only
+_LEVELS = (FP, INT8, INT6, INT4, RAW)
+_AOT_QR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+    "aot",
+    "csrc",
+    "allreduce",
+)
+
+
+@cache_once
+def _module():
+    return load_jit(
+        "quick_rs_ag_hip",
+        cuda_files=["distributed/quick_rs_ag_hip.cuh"],
+        cuda_wrappers=[
+            (name, f"quick_rs_ag_hip::QuickRsAg::{name}") for name in _ENTRY_POINTS
+        ],
+        extra_include_paths=[_AOT_QR],
+        extra_cuda_cflags=[
+            "-D__HIP_NO_HALF_OPERATORS__=1",
+            "-D__HIP_NO_HALF_CONVERSIONS__=1",
+        ],
+    )
+
+
+def _check_level(level: int) -> None:
+    if level not in _LEVELS:
+        raise ValueError(
+            f"unknown quick reduce level {level}, expected one of {_LEVELS}"
+        )
+
+
+class QuickRsAg:
+    """One rank's row-block reduce-scatter / all-gather over ``group`` (a non-NCCL group of one node).
+
+    Reduce-scatters and all-gathers on one instance must alternate (rs, ag, rs, ...; either may come first):
+    every tile has one slot per phase, and only the other kind's call proves that all ranks have read it. A
+    second call of the same kind raises RuntimeError before launching; a captured graph must also alternate
+    across its replay boundary. ``close()`` (or leaving the ``with`` block) frees the buffers; peers map them,
+    so close every rank together after its last call has completed.
+    """
+
+    def __init__(self, group, max_bytes: int, level: int = INT4):
+        _check_level(level)
+        self.group, self.level = group, level
+        self.rank, self.world_size = dist.get_rank(group), dist.get_world_size(group)
+        self._ptr = 0
+        self._ptr = _module().init(self.world_size, self.rank, max_bytes)
+        # Host tensors whatever the default device (the server sets it to the GPU).
+        handle = torch.empty(_module().handle_bytes(), dtype=torch.uint8, device="cpu")
+        _module().get_handle(self._ptr, handle)
+        handles = [None] * self.world_size
+        dist.all_gather_object(handles, handle, group=group)
+        _module().open_handles(self._ptr, torch.stack([h.cpu() for h in handles]))
+
+    def reduce_scatter(
+        self,
+        full: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        halo_rows: int = 0,
+    ) -> torch.Tensor:
+        """(T, H) per rank -> (T / W + halo_rows, H) rows of the sum: this rank's block preceded by halo_rows rows
+        (rank 0: followed by them), bitwise equal to those rows on the rank that owns them. T divisible by W; with
+        a halo, (T / W) * H and halo_rows * H must be multiples of 64 elements. Must follow an all_gather (or be
+        the first call)."""
+        if full.ndim != 2 or not full.is_contiguous():
+            raise ValueError("reduce_scatter takes a contiguous (T, H) tensor")
+        t, h = full.shape
+        if t % self.world_size != 0:
+            raise ValueError(
+                f"T={t} is not divisible by the world size {self.world_size}"
+            )
+        if out is None:
+            out = torch.empty(
+                (t // self.world_size + halo_rows, h),
+                dtype=full.dtype,
+                device=full.device,
+            )
+        _module().reduce_scatter(
+            self._ptr, full.view(-1), out.view(-1), self.level, halo_rows * h
+        )
+        return out
+
+    def all_gather(
+        self,
+        shard: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        level: Optional[int] = None,
+    ) -> torch.Tensor:
+        """(T / W, H) row block per rank -> (T, H), blocks in rank order; a stacked (n, T / W, H) block gathers into
+        (n, T, H). level=RAW copies the bytes exactly and takes any dtype whose rows are a multiple of 16 bytes per
+        block segment (e.g. packed MX data); other levels take bf16 only. Must follow a reduce_scatter (or be the
+        first call)."""
+        if shard.ndim not in (2, 3) or not shard.is_contiguous():
+            raise ValueError("all_gather takes a contiguous (S, H) or (n, S, H) tensor")
+        level = self.level if level is None else level
+        _check_level(level)
+        segments = shard.shape[0] if shard.ndim == 3 else 1
+        s, h = shard.shape[-2:]
+        if out is None:
+            out = torch.empty(
+                (*shard.shape[:-2], s * self.world_size, h),
+                dtype=shard.dtype,
+                device=shard.device,
+            )
+        if level == RAW and shard.dtype != torch.bfloat16:
+            shard = shard.view(-1).view(torch.uint8).view(torch.bfloat16)
+            flat_out = out.view(-1).view(torch.uint8).view(torch.bfloat16)
+        else:
+            flat_out = out.view(-1)
+        _module().all_gather(self._ptr, shard.view(-1), flat_out, level, segments)
+        return out
+
+    def close(self) -> None:
+        if self._ptr:
+            ptr, self._ptr = self._ptr, 0
+            _module().destroy(ptr)
+
+    def __enter__(self) -> "QuickRsAg":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self):
+        # At interpreter exit the module or the HIP runtime may already be gone.
+        try:
+            self.close()
+        except Exception:
+            pass
