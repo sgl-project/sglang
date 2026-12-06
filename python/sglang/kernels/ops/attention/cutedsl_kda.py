@@ -24,9 +24,16 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 logger = logging.getLogger(__name__)
 
-_compiled_kernels: Dict[Tuple, object] = {}
+# Compiled without TVM-FFI: callers pass cute tensors, as at compile time.
+_compiled_kernels = get_jit_cache(
+    "cutedsl_kda_decode",
+    source_paths=(__file__,),
+    enable_tvm_ffi=False,
+)
 _cu_seqlens_cache: Dict[Tuple, torch.Tensor] = {}
 
 TILE_K = 128
@@ -1250,8 +1257,6 @@ def _get_compiled_kernel(
     memory / page-major, slot stride(0) != HV*V*K) compile against their true
     slot pitch. The cache key carries the strides alongside the shape.
     """
-    global _compiled_kernels
-
     pool_size = h0_source.shape[0]
     key = (
         N,
@@ -1265,9 +1270,18 @@ def _get_compiled_kernel(
         use_small_batch,
         is_varlen_decode,
     )
-    if key in _compiled_kernels:
-        return _compiled_kernels[key]
+    return _compiled_kernels.compile(
+        key,
+        lambda: _compile_kernel(
+            N, H, HV, K, V, h0_source, dt_bias_dtype, use_small_batch, is_varlen_decode
+        ),
+    )
 
+
+def _compile_kernel(
+    N, H, HV, K, V, h0_source, dt_bias_dtype, use_small_batch, is_varlen_decode
+):
+    pool_size = h0_source.shape[0]
     cu_seqlens = torch.zeros(N + 1, dtype=torch.int32, device="cuda")
 
     if is_varlen_decode:
@@ -1337,7 +1351,6 @@ def _get_compiled_kernel(
         stream=stream,
     )
 
-    _compiled_kernels[key] = compiled_kernel
     logger.info(
         "CuTe DSL KDA kernel compiled: "
         f"N={N}, H={H}, HV={HV}, K={K}, V={V}, pool_size={pool_size}, "

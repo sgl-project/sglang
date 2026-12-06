@@ -11,9 +11,16 @@ import torch
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 logger = logging.getLogger(__name__)
 
-_compiled_kernels: Dict[Tuple, object] = {}
+# Compiled without TVM-FFI: callers pass cute tensors, as at compile time.
+_compiled_kernels = get_jit_cache(
+    "cutedsl_gdn_decode",
+    source_paths=(__file__,),
+    enable_tvm_ffi=False,
+)
 _cu_seqlens_cache: Dict[Tuple, torch.Tensor] = {}
 TILE_K = 128
 # K-contiguous smem rows; the 8-float pad makes each warp's 8 K x 4 V reads
@@ -1277,12 +1284,16 @@ def _get_jit_functions():
 
 def _get_compiled_kernel(N, H, HV, K, V, pool_size, use_small_batch, is_varlen_decode):
     """Get or compile the kernel for given dimensions."""
-    global _compiled_kernels
-
     key = (N, H, HV, K, V, pool_size, use_small_batch, is_varlen_decode)
-    if key in _compiled_kernels:
-        return _compiled_kernels[key]
+    return _compiled_kernels.compile(
+        key,
+        lambda: _compile_kernel(
+            N, H, HV, K, V, pool_size, use_small_batch, is_varlen_decode
+        ),
+    )
 
+
+def _compile_kernel(N, H, HV, K, V, pool_size, use_small_batch, is_varlen_decode):
     cu_seqlens = torch.zeros(N + 1, dtype=torch.int32, device="cuda")
 
     if is_varlen_decode:
@@ -1363,7 +1374,6 @@ def _get_compiled_kernel(N, H, HV, K, V, pool_size, use_small_batch, is_varlen_d
         stream=stream,
     )
 
-    _compiled_kernels[key] = compiled_kernel
     logger.info(
         f"CuTe DSL GDN kernel compiled: N={N}, H={H}, HV={HV}, K={K}, V={V}, pool_size={pool_size}, small_batch={use_small_batch}, varlen={is_varlen_decode}"
     )
