@@ -402,7 +402,7 @@ def _export_toy_manifest(
     metas = {
         str(sid): StorageMeta(
             nbytes=entry.nbytes,
-            device=entry.where,
+            device="cpu",
             sharing="shared_ro",
             digest=f"blake3:{entry.digest.hex()}",
         )
@@ -883,7 +883,13 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
                 }
 
             def prepare_hotswap(
-                self, *, model=None, runner=None, target_version=None, allow_delta=True
+                self,
+                *,
+                model=None,
+                runner=None,
+                draft_worker=None,
+                target_version=None,
+                allow_delta=True,
             ):
                 ver = target_version or "v1"
                 calls.append(("prepare", ver, allow_delta))
@@ -1033,37 +1039,54 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
 class TestAuditR1Regressions(unittest.TestCase):
     """Targeted regression tests for every P0/P1 finding from GPT-6.2 R1 audit."""
 
-    def test_streaming_zero_clone_acks_only_after_consumer_and_requires_expected_keys(
+    def test_streaming_mandatory_clone_deferred_dict_and_daemon_expected_keys(
         self,
     ):
+        # clone_to_daemon=False is explicitly forbidden because deferred-read
+        # loaders (e.g. DeepSeek dict(weights)) read tensors after iteration.
+        with self.assertRaises(ValueError):
+            StreamingWeightReceiver([], clone_to_daemon=False)
+
         staging = torch.zeros(4, dtype=torch.float32)
         acked: list[int] = []
-        observed: list[float] = []
 
         def producer():
             staging.fill_(3.0)
             yield StreamBucket(bucket_id=0, weights=[("w0", staging)])
-            # Overwrite staging immediately when producer resumes after yield
             self.assertEqual(acked, [0])
             staging.fill_(99.0)
+            yield StreamBucket(bucket_id=1, weights=[("w1", staging)])
             yield StreamBucket(
-                bucket_id=1, weights=[], is_end=True, expected_keys=["w0"]
+                bucket_id=2, weights=[], is_end=True, expected_keys=["w0", "w1"]
             )
 
+        # Deferred read via dict(receiver) still sees [3.0, 99.0] despite reuse!
         receiver = StreamingWeightReceiver(
             producer(),
             ack_fn=lambda bid: acked.append(bid),
-            clone_to_daemon=False,
             sync_fn=lambda: None,
+            expected_keys=["w0", "w1"],
         )
-        for _, tensor in receiver:
-            # Before ACK fires, tensor must still contain 3.0 (not 99.0)
-            self.assertEqual(acked, [])
-            observed.append(float(tensor[0].item()))
-        self.assertEqual(observed, [3.0])
-        self.assertEqual(acked, [0, 1])
+        collected = dict(receiver)
+        self.assertTrue(receiver.completed)
+        self.assertEqual(float(collected["w0"][0].item()), 3.0)
+        self.assertEqual(float(collected["w1"][0].item()), 99.0)
 
-        # Missing expected_keys on END_OF_STREAM raises by default
+        # Producer omitting k_proj even if it lies on EOS expected_keys is caught
+        # by the daemon's independent expected_keys inventory!
+        lying_producer = StreamingWeightReceiver(
+            [
+                StreamBucket(bucket_id=0, weights=[("q_proj", torch.ones(2))]),
+                StreamBucket(
+                    bucket_id=1, weights=[], is_end=True, expected_keys=["q_proj"]
+                ),
+            ],
+            expected_keys=["q_proj", "k_proj"],
+        )
+        with self.assertRaises(StreamingIngestError):
+            list(lying_producer)
+
+        # Missing expected_keys on both daemon and EOS raises by default
         no_keys = StreamingWeightReceiver(
             [
                 StreamBucket(bucket_id=0, weights=[("w0", torch.ones(2))]),
@@ -1125,7 +1148,11 @@ class TestAuditR1Regressions(unittest.TestCase):
 
     def test_same_expert_map_wake_does_not_call_adopt_with_none(self):
         m0, storages = _export_toy_manifest(weight_val=1.0, version="v0")
-        live = _ToyRLModel(hidden=8)
+        with torch.device("meta"):
+            skeleton = _ToyRLModel(hidden=8)
+        live = load_diff.install(
+            skeleton=skeleton, manifest=m0, storages=storages, include_expert_map=False
+        )
         with (
             mock.patch(
                 "sglang.srt.weight_cache.expert_map.check_expert_map",
@@ -1276,19 +1303,323 @@ class TestAuditR1Regressions(unittest.TestCase):
         self.assertIn(100, drv.live_handles)
         self.assertNotIn(200, drv.live_handles)
 
-    def test_derived_cache_gate_rejects_eagle_hot_token_and_cutedsl(self):
+    def test_derived_cache_gate_rejects_real_eagle_cutedsl_and_dcp_attrs(self):
         m = _ToyRLModel()
-        m.hot_token_id = torch.tensor([0, 1])
-        draft_runner = SimpleNamespace(is_draft_worker=True)
-        err = check_hotswap_derived_caches(m, runner=draft_runner)
+        # EAGLE hot_token_id lives on draft_worker even when selector == "target"
+        draft_worker = SimpleNamespace(hot_token_id=torch.tensor([0, 1]))
+        err = check_hotswap_derived_caches(m, draft_worker=draft_worker)
         self.assertIsNotNone(err)
         self.assertIn("hot_token_id", err)
 
+        # FlashInfer CuTe-DSL MoE actual attribute: layer._cutedsl_scales
         m2 = _ToyRLModel()
-        m2.use_flashinfer_cutedsl_moe = True
+        m2.linear._cutedsl_scales = (torch.ones(1), torch.ones(1), torch.ones(1))
         err2 = check_hotswap_derived_caches(m2)
         self.assertIsNotNone(err2)
-        self.assertIn("CuTe-DSL", err2)
+        self.assertIn("_cutedsl_scales", err2)
+
+        # DCP replicated Q-proj actual attribute: module.q_b_proj_qrep_weight
+        m3 = _ToyRLModel()
+        m3.linear.q_b_proj_qrep_weight = torch.ones(4, 4)
+        err3 = check_hotswap_derived_caches(m3)
+        self.assertIsNotNone(err3)
+        self.assertIn("q_b_proj_qrep_weight", err3)
+
+    def test_live_rope_expanded_model_passes_validation_while_detached_weight_fails(
+        self,
+    ):
+        class _FakeRotary(nn.Module):
+            __module__ = "sglang.srt.layers.rotary_embedding.base"
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("cos_sin_cache", torch.ones(4, 4))
+
+        class _RopeModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8, bias=False)
+                self.rotary_emb = _FakeRotary()
+
+        model = _RopeModel()
+        base = load_diff.record_construction(model)
+        with torch.no_grad():
+            model.linear.weight.fill_(2.0)
+        spec = _make_toy_spec()
+        storages, ld = load_diff.export(model=model, constructed=base, spec=spec)
+        decoded = decode_manifest(ld)
+        metas = {
+            str(sid): StorageMeta(
+                nbytes=e.nbytes,
+                device="cpu",
+                sharing="shared_ro",
+                digest=f"blake3:{e.digest.hex()}",
+            )
+            for sid, e in enumerate(decoded.storages)
+            if e.nbytes > 0
+        }
+        manifest = SnapshotManifest(
+            version="v1",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages=metas,
+            load_diff=ld,
+            attestation=b"",
+        )
+        with torch.device("meta"):
+            skel = _RopeModel()
+        live = load_diff.install(
+            skeleton=skel, manifest=manifest, storages=storages, include_expert_map=False
+        )
+        # Simulate reserve_rope_cache_for_long_sequences replacing cos_sin_cache
+        live.rotary_emb.cos_sin_cache = torch.ones(16, 4)
+        validate_post_hotswap(live, storages, manifest, include_expert_map=False)
+
+        # Now detach linear.weight to an unverified tensor -> MUST fail!
+        live.linear.weight = nn.Parameter(torch.full((8, 8), 2.0))
+        with self.assertRaises(HotswapIncompatibleError):
+            validate_post_hotswap(live, storages, manifest, include_expert_map=False)
+
+    def test_real_tp1_reload_from_path_impl_and_tp2_single_rank_failure(self):
+        """End-to-end test of production WeightCacheDaemon._reload_from_path_impl
+        (real on_model_constructed import, real export_snapshot, real pinned pack,
+        atomic _on_registry_stage BEFORE show(), parent_version check, and TP2
+        single-rank load failure returning cleanly on both ranks without hang)."""
+        from sglang.srt.configs.device_config import DeviceConfig
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.model_loader.utils import notify_model_constructed
+        from sglang.srt.weight_cache import coordinator
+        from sglang.srt.weight_cache.daemon_loader import CacheDaemonLoader
+
+        spec = _make_toy_spec()
+        tag = spec.digest()
+
+        class _FakeRawLoader:
+            def __init__(self, fill_val: float, fail: bool = False):
+                self.fill_val = fill_val
+                self.fail = fail
+
+            def load_model(self, *, model_config, device_config):
+                if self.fail:
+                    raise RuntimeError("simulated checkpoint read error")
+                m = _ToyRLModel(hidden=8)
+                notify_model_constructed(m)
+                with torch.no_grad():
+                    m.linear.weight.fill_(self.fill_val)
+                    m.scale_buf.fill_(1.0)
+                return m
+
+        class _CpuFakeVmmBackend(VmmFdTransportBackend):
+            def __init__(self):
+                super().__init__(
+                    device=CPU, prop=None, granularity=4096, max_alloc_bytes=4096
+                )
+
+            def prepare_export(self, state_tensors):
+                plan = plan_vmm_pack(
+                    state_tensors, device=CPU, granularity=4096, max_alloc_bytes=4096
+                )
+                state_tensors.clear()
+                self._alloc_sizes = list(plan.alloc_sizes)
+                self._handles = [f"H_{i}" for i in range(len(plan.alloc_sizes))]
+                self._owned_handle_indices = set(range(len(self._handles)))
+                self._pinned_layout = PinnedVmmLayout.from_plan(plan)
+                return plan.entries
+
+            def prepare_export_pinned(
+                self,
+                state_tensors,
+                pinned,
+                *,
+                changed_alloc_indices=None,
+                reuse_handles=None,
+                release_owner_va=True,
+            ):
+                plan = plan_vmm_pack_pinned(
+                    state_tensors, pinned=pinned, device=CPU
+                )
+                state_tensors.clear()
+                self._alloc_sizes = list(plan.alloc_sizes)
+                self._handles = [f"H_v1_{i}" for i in range(len(plan.alloc_sizes))]
+                self._owned_handle_indices = set(range(len(self._handles)))
+                self._pinned_layout = pinned
+                return plan.entries, list(range(len(plan.alloc_sizes)))
+
+            def unmap_owner_va(self):
+                pass
+
+            def close(self):
+                self._handles.clear()
+                self._owned_handle_indices.clear()
+
+        # -- Part A: TP1 production _reload_from_path_impl v0 -> v1 -----------
+        daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+        daemon.gpu_id = 0
+        daemon.tp_rank = 0
+        daemon.transport_name = VMM_FD_BACKEND
+        daemon.transport_requested = VMM_FD_BACKEND
+        daemon._transport_backends = []
+        daemon._models = []
+        daemon.model = None
+        daemon.daemon_instance_id = "inst-tp1"
+        daemon.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+        daemon.registry = DaemonRegistry(
+            on_stage=daemon._on_registry_stage,
+            on_withdraw=daemon._on_registry_withdraw,
+        )
+
+        # Publish v0 first
+        load_cfg = LoadConfig()
+        dev_cfg = DeviceConfig(device="cpu")
+        owner0 = CacheDaemonLoader(load_cfg, owner=True, registry=daemon.registry)
+        owner0._prepared_spec = spec
+        owner0._prepared_group = None
+        m0 = _ToyRLModel(hidden=8)
+        owner0._constructed = (
+            __import__("weakref").ref(m0),
+            (load_diff.record_construction(m0), __import__("sglang.srt.weight_cache.validator", fromlist=["record_construction"]).record_construction(m0)),
+        )
+        with torch.no_grad():
+            m0.linear.weight.fill_(1.0)
+        exp0 = owner0.export_snapshot(model=m0)
+        del m0
+        with mock.patch(
+            "sglang.srt.weight_cache.transport._on_host", return_value=False
+        ):
+            t0 = VmmFdTransport(backend=_CpuFakeVmmBackend())
+            man0 = owner0.publish_snapshot(exported=exp0, transport=t0, group=None)
+        # Atomic stage registered v0 in pool BEFORE show()!
+        self.assertIsNotNone(daemon.allocation_pool.version_alloc_ids((tag, man0.version)))
+
+        daemon._reload_ctx_by_role = {
+            "target": {
+                "model_config": SimpleNamespace(model_path="/ckpt/v0"),
+                "load_config": load_cfg,
+                "device_config": dev_cfg,
+                "group": None,
+                "spec": spec,
+                "tag": tag,
+            }
+        }
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.transport._on_host", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.model_loader.loader.get_model_loader",
+                return_value=_FakeRawLoader(fill_val=5.0),
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.daemon.create_daemon_transport_backend",
+                side_effect=lambda *a, **kw: (VMM_FD_BACKEND, _CpuFakeVmmBackend()),
+            ),
+            mock.patch.object(daemon, "_release_model", return_value=None),
+        ):
+            # Wrong parent_version is refused cleanly
+            with self.assertRaises(RuntimeError):
+                daemon._reload_from_path_impl(
+                    model_path="/ckpt/v1", op_id="op-bad-parent", parent_version="wrong"
+                )
+            # Correct parent_version publishes v1 atomically!
+            res = daemon._reload_from_path_impl(
+                model_path="/ckpt/v1", op_id="op-v1", parent_version=man0.version
+            )
+        v1 = res["version"]
+        self.assertNotEqual(v1, man0.version)
+        self.assertIsNotNone(daemon.allocation_pool.version_alloc_ids((tag, v1)))
+        self.assertEqual(daemon.registry.find(tag, tag).version, v1)
+
+        # -- Part B: TP2 single-rank failure -> BOTH ranks return, zero hang --
+        barrier = threading.Barrier(2)
+        vote_lock = threading.Lock()
+        vote_rounds: list[list] = []
+
+        def _fake_vote(*, group, ballot):
+            with vote_lock:
+                if not vote_rounds or len(vote_rounds[-1]) == 2:
+                    vote_rounds.append([])
+                bucket = vote_rounds[-1]
+                bucket.append(ballot)
+            barrier.wait(timeout=5.0)
+            errors = [b.error for b in bucket if b.error is not None]
+            if errors:
+                raise RuntimeError(" | ".join(errors))
+            agrees = {b.agree for b in bucket}
+            if len(agrees) != 1:
+                raise RuntimeError("ballots disagreed")
+            return list(bucket)
+
+        tp2_errors: list[Exception | None] = [None, None]
+
+        def _run_tp2_rank(rank: int):
+            d = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            d.gpu_id = rank
+            d.tp_rank = rank
+            d.transport_name = VMM_FD_BACKEND
+            d.transport_requested = VMM_FD_BACKEND
+            d._transport_backends = []
+            d._models = []
+            d.model = None
+            d.daemon_instance_id = f"inst-r{rank}"
+            d.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+            d.registry = DaemonRegistry(
+                on_stage=d._on_registry_stage,
+                on_withdraw=d._on_registry_withdraw,
+            )
+            d.registry.set_pinned_layout(tag, t0.pinned_layout)
+            fake_group = SimpleNamespace(world_size=2, rank_in_group=rank)
+            d._reload_ctx_by_role = {
+                "target": {
+                    "model_config": SimpleNamespace(model_path="/ckpt/v0"),
+                    "load_config": load_cfg,
+                    "device_config": dev_cfg,
+                    "group": fake_group,
+                    "spec": spec,
+                    "tag": tag,
+                }
+            }
+            try:
+                with mock.patch.object(d, "_release_model", return_value=None):
+                    d._reload_from_path_impl(
+                        model_path=f"/ckpt/v1-r{rank}", op_id="op-tp2-fail"
+                    )
+            except Exception as exc:
+                tp2_errors[rank] = exc
+
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.transport._on_host", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.model_loader.loader.get_model_loader",
+                side_effect=lambda lc, mc: _FakeRawLoader(
+                    fill_val=5.0, fail=mc.model_path.endswith("-r0")
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.daemon.create_daemon_transport_backend",
+                side_effect=lambda *a, **kw: (VMM_FD_BACKEND, _CpuFakeVmmBackend()),
+            ),
+            mock.patch.object(coordinator, "vote", side_effect=_fake_vote),
+            mock.patch(
+                "sglang.srt.weight_cache.snapshot_loader.vote", side_effect=_fake_vote
+            ),
+        ):
+            th0 = threading.Thread(target=_run_tp2_rank, args=(0,))
+            th1 = threading.Thread(target=_run_tp2_rank, args=(1,))
+            th0.start()
+            th1.start()
+            th0.join(timeout=10.0)
+            th1.join(timeout=10.0)
+        self.assertFalse(th0.is_alive())
+        self.assertFalse(th1.is_alive())
+        self.assertIsNotNone(tp2_errors[0])
+        self.assertIsNotNone(tp2_errors[1])
+        self.assertIn(
+            "simulated checkpoint read error",
+            f"{type(tp2_errors[1]).__name__}: {tp2_errors[1]} (r0={tp2_errors[0]!r})",
+        )
 
     def test_vote3_failure_aborts_and_closes_old_lease(self):
         r_fd, w_fd = os.pipe()

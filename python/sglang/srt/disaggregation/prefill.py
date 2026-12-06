@@ -905,7 +905,7 @@ class SchedulerDisaggregationPrefillMixin:
 
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused:
+            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
                 self._record_scheduler_state_for_paused_engine()
                 continue
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
@@ -1042,7 +1042,7 @@ class SchedulerDisaggregationPrefillMixin:
             received_inputs = should_ingest_requests and self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
             )
-            if self.pause_state.paused:
+            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
                 self._record_scheduler_state_for_paused_engine()
                 self._yield_gil_if_needed()
                 continue

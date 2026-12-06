@@ -43,7 +43,6 @@ from .load_diff_format import (
     decode_path,
     decode_value,
     resolve_path,
-    walk_model,
 )
 from .schema import SnapshotManifest
 
@@ -367,12 +366,14 @@ def preflight_hotswap_expert_map(
     manifest: SnapshotManifest,
     *,
     include_expert_map: bool = True,
+    allow_expert_map_change: bool = False,
 ) -> Optional[torch.Tensor]:
     """Validate ``manifest``'s expert map before Vote 1 (zero side effects).
 
     Returns ``None`` when no expert-map update is required (either no expert map
-    or identical to the running process's layout), or the CPU ``int64`` tensor
-    to pass to ``adopt_expert_map()`` during local apply.
+    or identical to the running process's layout). In Phase 1, a changed expert
+    map (dynamic EPLB rebalance) is rejected cleanly before Vote 1 unless
+    ``allow_expert_map_change=True`` (Phase 2).
     """
     if not include_expert_map or not manifest.load_diff:
         return None
@@ -381,15 +382,24 @@ def preflight_hotswap_expert_map(
         return None
     from .expert_map import check_expert_map
 
-    return check_expert_map(m.expert_map)
+    theirs = check_expert_map(m.expert_map)
+    if theirs is not None and not allow_expert_map_change:
+        raise HotswapIncompatibleError(
+            "hot-swap rejected in Phase 1: target snapshot changes physical "
+            "expert_map layout (dynamic EPLB swap lands in Phase 2)"
+        )
+    return theirs
 
 
 def check_hotswap_derived_caches(
-    model: nn.Module, *, runner: Optional[Any] = None
+    model: nn.Module,
+    *,
+    runner: Optional[Any] = None,
+    draft_worker: Optional[Any] = None,
 ) -> Optional[str]:
-    """Return an error string if ``model`` or ``runner`` holds derived weight
-    caches / rebound weight clones that cannot yet be safely refreshed in place
-    by Phase 1 VMM hot-swap, or ``None``."""
+    """Return an error string if ``model``, ``runner``, or ``draft_worker``
+    holds derived weight caches / rebound weight clones that cannot yet be
+    safely refreshed in place by Phase 1 VMM hot-swap, or ``None``."""
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         _unsupported_derived_weight_cache_error,
     )
@@ -398,8 +408,14 @@ def check_hotswap_derived_caches(
     if base_err is not None:
         return base_err
 
-    # EAGLE hot-token cloned lm_head is cloned outside snapshot storages in
-    # eagle_worker_v2 after load_diff.install(); reject in Phase 1 Vote 1.
+    # EAGLE hot-token cloned lm_head lives on draft_worker (cloned from target's
+    # lm_head in eagle_worker_v2 after load_diff.install()); check even when
+    # selector == "target" so target lm_head swap never leaves draft head stale.
+    if draft_worker is not None and getattr(draft_worker, "hot_token_id", None) is not None:
+        return (
+            "EAGLE draft_worker holds a cloned hot_token_id lm_head outside "
+            "snapshot storages; not yet supported for in-place VMM hot-swap"
+        )
     if getattr(runner, "is_draft_worker", False) and (
         getattr(model, "hot_token_id", None) is not None
     ):
@@ -408,28 +424,32 @@ def check_hotswap_derived_caches(
             "supported for in-place VMM hot-swap"
         )
 
-    # Check modules for derived caches / rebound projections without an explicit
-    # in-place refresh hook (e.g. DCP replicated Q proj or FlashInfer CuTe-DSL
-    # precomputed FP4/FP8 MoE alpha scales).
+    # Check actual runtime attributes set by FlashInfer CuTe-DSL MoE and
+    # ModelRunner.dcp_replicate_q_proj().
+    _DCP_REBOUND_ATTRS = (
+        "q_b_proj_qrep_weight",
+        "q_b_proj_qrep",
+        "w_kc_qrep",
+        "w_vc_qrep",
+    )
     for name, module in model.named_modules():
         if callable(getattr(module, "refresh_weights_after_hotswap", None)):
             continue
-        cls_name = f"{type(module).__module__}.{type(module).__qualname__}"
-        if "cutedsl" in cls_name.lower() or getattr(
-            module, "use_flashinfer_cutedsl_moe", False
+        if (
+            getattr(module, "_cutedsl_scales", None) is not None
+            or getattr(module, "_cutedsl_input_scale", None) is not None
+            or getattr(module, "use_flashinfer_cutedsl_moe", False)
         ):
             return (
-                f"module {name!r} ({cls_name}) uses CuTe-DSL derived weight scales "
-                "without an in-place hot-swap refresh hook"
+                f"module {name!r} holds CuTe-DSL derived weight scales "
+                "(_cutedsl_scales) without an in-place hot-swap refresh hook"
             )
-        if getattr(module, "dcp_replicated_q_proj", False) or (
-            getattr(runner, "dcp_size", 1) > 1
-            and callable(getattr(module, "dcp_replicate_q_proj", None))
-        ):
-            return (
-                f"module {name!r} uses DCP replicated Q projection rebinding, "
-                "which is not yet supported for in-place VMM hot-swap"
-            )
+        for attr in _DCP_REBOUND_ATTRS:
+            if getattr(module, attr, None) is not None:
+                return (
+                    f"module {name!r} holds DCP replicated projection {attr!r}, "
+                    "which is not yet supported for in-place VMM hot-swap"
+                )
     return None
 
 
@@ -442,6 +462,20 @@ def refresh_hotswap_derived_caches(model: nn.Module) -> None:
             refresh_fn()
 
 
+def _is_runtime_expanded_rotary_buffer(module: nn.Module, buf_name: str) -> bool:
+    """True for rotary cos_sin_cache buffers legitimately expanded in place by
+    ``reserve_rope_cache_for_long_sequences`` after initial snapshot install."""
+    if buf_name != "cos_sin_cache":
+        return False
+    cls_mod = type(module).__module__
+    return "rotary_embedding" in cls_mod
+
+
+def _is_lora_wrapper_tensor(param_or_buf_name: str) -> bool:
+    """True for LoRA adapter-owned tensors layered on top of a shared base model."""
+    return "lora_" in param_or_buf_name
+
+
 def validate_post_hotswap(
     model: nn.Module,
     storages: Dict[str, torch.Tensor],
@@ -452,65 +486,96 @@ def validate_post_hotswap(
     include_expert_map: bool = True,
 ) -> None:
     """Rank-local post-remap validation (runs BEFORE Vote 2 so a single rank's
-    digest/attestation failure never stalls peers in a post-Vote-2 collective).
+    digest/binding failure never stalls peers in a post-Vote-2 collective).
 
-    When ``constructed`` and ``manifest.attestation`` are present (every real
-    production snapshot load), calls ``validator.validate()`` directly so every
-    tensor reachable from the live ``model`` is checked against the new
-    version's attestation and storage digests.
+    1. Adopts ``expert_map_tensor`` first (if non-None) so routing metadata
+       matches the new snapshot before validation.
+    2. Verifies every non-empty storage in ``manifest.storages`` matches its
+       BLAKE3-256 digest in ``storages`` (live VMM + in-place private/host).
+    3. Verifies every live parameter/buffer on ``model`` (excluding runtime-
+       expanded rotary ``cos_sin_cache`` and LoRA adapter weights) still points
+       inside the verified active ``storages`` address spans — catching any
+       silently detached or rebound tensor while allowing post-load RoPE
+       expansion and LoRA wrappers.
     """
-    from . import validator
     from .load_diff_format import storage_digests
 
-    if constructed is not None and manifest.attestation:
-        validator.validate(
-            model=model,
-            storages=storages,
-            attestation=manifest.attestation,
-            constructed=constructed,
-            include_expert_map=include_expert_map,
-        )
-    else:
-        if manifest.load_diff:
-            m = decode_manifest(manifest.load_diff)
-            boundaries = {decode_path(p) for p in m.boundaries}
-            walk = walk_model(model, boundaries=boundaries)
-            if walk.problems:
-                raise HotswapIncompatibleError(
-                    f"post-hotswap model walk failed: {walk.problems[:5]}"
-                )
-        digested: List[Tuple[str, torch.Tensor, str]] = []
-        for name, meta in manifest.storages.items():
-            if meta.digest is None:
-                continue
-            tensor = storages.get(name)
-            if tensor is None:
-                raise HotswapIncompatibleError(
-                    f"post-hotswap validation missing storage {name!r}"
-                )
-            digested.append((name, tensor, meta.digest))
-        if digested:
-            algorithms = {want.partition(":")[0] for _, _, want in digested}
-            if algorithms != {"blake3"}:
-                raise HotswapIncompatibleError(
-                    f"unsupported digest algorithm(s): {sorted(algorithms)}"
-                )
-            found = storage_digests([t for _, t, _ in digested])
-            wrong = [
-                name
-                for (name, _, want), got in zip(digested, found)
-                if want != f"blake3:{got.hex()}"
-            ]
-            if wrong:
-                raise HotswapIncompatibleError(
-                    f"post-hotswap storage digest mismatch on {wrong[:5]}"
-                )
-
-    # Only adopt when check_expert_map() returned a new Tensor (None = unchanged).
+    # 1. Adopt updated expert map BEFORE any validation that inspects routing.
     if include_expert_map and expert_map_tensor is not None:
         from .expert_map import adopt_expert_map
 
         adopt_expert_map(expert_map_tensor)
+
+    # 2. Verify BLAKE3 digests on every active storage in the new manifest.
+    digested: List[Tuple[str, torch.Tensor, str]] = []
+    live_spans: Dict[str, List[Tuple[int, int]]] = {}
+    for name, meta in manifest.storages.items():
+        tensor = storages.get(name)
+        if tensor is None:
+            raise HotswapIncompatibleError(
+                f"post-hotswap validation missing storage {name!r}"
+            )
+        st = tensor.untyped_storage()
+        if st.nbytes() != meta.nbytes:
+            raise HotswapIncompatibleError(
+                f"post-hotswap storage {name!r} nbytes={st.nbytes()} != {meta.nbytes}"
+            )
+        if st.nbytes() > 0:
+            live_spans.setdefault(str(st.device), []).append(
+                (st.data_ptr(), st.data_ptr() + st.nbytes())
+            )
+        if meta.digest is not None:
+            digested.append((name, tensor, meta.digest))
+
+    if digested:
+        algorithms = {want.partition(":")[0] for _, _, want in digested}
+        if algorithms != {"blake3"}:
+            raise HotswapIncompatibleError(
+                f"unsupported digest algorithm(s): {sorted(algorithms)}"
+            )
+        found = storage_digests([t for _, t, _ in digested])
+        wrong = [
+            name
+            for (name, _, want), got in zip(digested, found)
+            if want != f"blake3:{got.hex()}"
+        ]
+        if wrong:
+            raise HotswapIncompatibleError(
+                f"post-hotswap storage digest mismatch on {wrong[:5]}"
+            )
+
+    # 3. Verify live model registered weights still alias verified active storages
+    #    (skipping known post-load runtime transforms: expanded RoPE cos_sin_cache,
+    #    LoRA adapter tensors, empty tensors, and process_local_fields).
+    if live_spans:
+        from .load_diff_format import process_local_fields
+
+        detached: List[str] = []
+        for mod_name, module in model.named_modules():
+            local_fields = process_local_fields(type(module))
+            for kind, store in (("p", module._parameters), ("b", module._buffers)):
+                for key, tensor in store.items():
+                    if tensor is None or key in local_fields:
+                        continue
+                    if kind == "b" and _is_runtime_expanded_rotary_buffer(module, key):
+                        continue
+                    if _is_lora_wrapper_tensor(key):
+                        continue
+                    st = tensor.untyped_storage()
+                    if st.nbytes() == 0:
+                        continue
+                    ptr = st.data_ptr()
+                    end = ptr + st.nbytes()
+                    spans = live_spans.get(str(st.device), ())
+                    if not any(a <= ptr and end <= b for a, b in spans):
+                        full = f"{mod_name}.{key}" if mod_name else key
+                        detached.append(full)
+        if detached:
+            raise HotswapIncompatibleError(
+                f"post-hotswap live model tensor(s) detached from verified "
+                f"snapshot storages: {detached[:5]}"
+            )
+    _ = constructed
 
 
 # ---------------------------------------------------------------------------
@@ -535,16 +600,14 @@ class StreamingWeightReceiver:
     - Never splits ingestion across multiple ``load_weights()`` calls (preserving
       cross-bucket weight fusion such as Qwen3 QKV / DeepSeek MLA and avoiding
       double ``post_load_weights()`` calls).
-    - Producer buffer fence:
-      - When ``clone_to_daemon=True`` (default): every tensor is cloned into
-        daemon-owned memory and stream-synced BEFORE ``ack_fn(bucket_id)``, so
-        the producer may reuse its staging buffer immediately upon ACK.
-      - When ``clone_to_daemon=False``: every tensor in the bucket is yielded
-        to the consumer FIRST, then stream-synced, and ``ack_fn(bucket_id)``
-        fires ONLY AFTER the consumer finishes the bucket.
-    - Publication is accepted ONLY if an explicit ``END_OF_STREAM`` marker
-      arrives with ``expected_keys`` (mandatory when ``require_expected_keys=True``)
-      and every expected key was received exactly once.
+    - Always clones every received tensor into daemon-owned memory and
+      synchronizes BEFORE invoking ``ack_fn(bucket_id)``, so deferred-read
+      loaders (e.g. DeepSeek ``dict(weights)`` / async CPU pools) never observe
+      a producer overwriting its staging buffer.
+    - Completeness check: requires an explicit ``END_OF_STREAM`` marker AND an
+      expected key set (either supplied independently at construction from the
+      daemon's v0 checkpoint inventory, or on the EOS frame when no independent
+      set was supplied).
     """
 
     def __init__(
@@ -556,13 +619,22 @@ class StreamingWeightReceiver:
         sync_fn: Optional[Callable[[], None]] = None,
         require_unique_keys: bool = True,
         require_expected_keys: bool = True,
+        expected_keys: Optional[Sequence[str]] = None,
     ) -> None:
+        if not clone_to_daemon:
+            raise ValueError(
+                "StreamingWeightReceiver requires clone_to_daemon=True so "
+                "deferred-read model loaders (e.g. dict(weights)) cannot read "
+                "reused producer staging buffers after BUCKET_ACK"
+            )
         self._source = source
         self._ack_fn = ack_fn
-        self._clone_to_daemon = clone_to_daemon
         self._sync_fn = sync_fn
         self._require_unique_keys = require_unique_keys
         self._require_expected_keys = require_expected_keys
+        self._expected_keys: Optional[Set[str]] = (
+            set(expected_keys) if expected_keys is not None else None
+        )
         self.received_keys: List[str] = []
         self.completed: bool = False
         self.buckets_acked: List[int] = []
@@ -576,19 +648,19 @@ class StreamingWeightReceiver:
     def __iter__(self) -> Iterator[Tuple[str, torch.Tensor]]:
         seen: Set[str] = set()
         saw_end = False
-        expected_keys: Optional[Set[str]] = None
+        eos_expected: Optional[Set[str]] = None
 
         for bucket in self._source:
             if bucket.is_end:
                 saw_end = True
                 if bucket.expected_keys is not None:
-                    expected_keys = set(bucket.expected_keys)
+                    eos_expected = set(bucket.expected_keys)
                 if self._ack_fn is not None:
                     self._ack_fn(bucket.bucket_id)
                 self.buckets_acked.append(bucket.bucket_id)
                 break
 
-            pairs: List[Tuple[str, torch.Tensor]] = []
+            owned_pairs: List[Tuple[str, torch.Tensor]] = []
             for name, tensor in bucket.weights:
                 if self._require_unique_keys and name in seen:
                     raise StreamingIngestError(
@@ -596,42 +668,41 @@ class StreamingWeightReceiver:
                     )
                 seen.add(name)
                 self.received_keys.append(name)
-                if self._clone_to_daemon:
-                    pairs.append((name, tensor.detach().clone()))
-                else:
-                    pairs.append((name, tensor))
+                owned_pairs.append((name, tensor.detach().clone()))
 
-            if self._clone_to_daemon:
-                # Daemon owns cloned tensors: sync + ACK before yielding.
-                self._sync_bucket(pairs)
-                if self._ack_fn is not None:
-                    self._ack_fn(bucket.bucket_id)
-                self.buckets_acked.append(bucket.bucket_id)
-                for pair in pairs:
-                    yield pair
-            else:
-                # Zero-clone streaming: consumer must finish consuming this
-                # bucket before producer may overwrite its staging buffer.
-                for pair in pairs:
-                    yield pair
-                self._sync_bucket(pairs)
-                if self._ack_fn is not None:
-                    self._ack_fn(bucket.bucket_id)
-                self.buckets_acked.append(bucket.bucket_id)
+            # Daemon now owns cloned tensors: sync + ACK before yielding so the
+            # producer may safely reuse its staging buffer immediately.
+            self._sync_bucket(owned_pairs)
+            if self._ack_fn is not None:
+                self._ack_fn(bucket.bucket_id)
+            self.buckets_acked.append(bucket.bucket_id)
+            for pair in owned_pairs:
+                yield pair
 
         if not saw_end:
             raise StreamingIngestError(
                 "streaming weight ingest ended without explicit END_OF_STREAM marker"
             )
-        if self._require_expected_keys and expected_keys is None:
+        target_expected = (
+            self._expected_keys if self._expected_keys is not None else eos_expected
+        )
+        if self._require_expected_keys and target_expected is None:
             raise StreamingIngestError(
-                "END_OF_STREAM marker omitted required expected_keys list"
+                "streaming weight ingest missing required expected_keys inventory"
             )
-        if expected_keys is not None and seen != expected_keys:
-            missing = sorted(expected_keys - seen)[:5]
-            extra = sorted(seen - expected_keys)[:5]
+        if target_expected is not None and seen != target_expected:
+            missing = sorted(target_expected - seen)[:5]
+            extra = sorted(seen - target_expected)[:5]
             raise StreamingIngestError(
                 f"streaming weight ingest key mismatch: missing={missing}, extra={extra}"
+            )
+        if (
+            self._expected_keys is not None
+            and eos_expected is not None
+            and eos_expected != self._expected_keys
+        ):
+            raise StreamingIngestError(
+                "producer END_OF_STREAM expected_keys disagreed with daemon inventory"
             )
         self.completed = True
 

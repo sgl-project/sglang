@@ -1675,7 +1675,11 @@ async def release_memory_occupation(
 ):
     """Release GPU memory occupation temporarily."""
     try:
-        await _global_state.tokenizer_manager.release_memory_occupation(obj, request)
+        telemetry = await _global_state.tokenizer_manager.release_memory_occupation(
+            obj, request
+        )
+        if telemetry is not None:
+            return ORJSONResponse(telemetry, status_code=200)
     except Exception as e:
         return _create_error_response(e)
 

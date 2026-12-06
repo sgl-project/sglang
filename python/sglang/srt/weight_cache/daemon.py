@@ -290,10 +290,12 @@ class WeightCacheDaemon:
         self.packings: Dict[str, str] = {}
         self._packings_by_tag: Dict[str, Dict[str, str]] = {}
         self.allocation_pool: Optional[VmmAllocationPool] = None
+        self.daemon_instance_id: str = uuid.uuid4().hex
         self._selector: Optional[selectors.BaseSelector] = None
         self._ingest_worker: Optional[IngestWorker] = None
         self._ingest_futures: Dict[str, Any] = {}
         self._reload_fn: Optional[Any] = None
+        self._reload_ctx_by_role: Dict[str, Dict[str, Any]] = {}
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -567,7 +569,12 @@ class WeightCacheDaemon:
             model_loader_extra_config=self.model_loader_extra_config,
             tp_rank=self.tp_rank,
         )
-        self.registry = DaemonRegistry()
+        if self.transport_name == VMM_FD_BACKEND and self.allocation_pool is None:
+            self.allocation_pool = VmmAllocationPool()
+        self.registry = DaemonRegistry(
+            on_stage=self._on_registry_stage,
+            on_withdraw=self._on_registry_withdraw,
+        )
         owner = CacheDaemonLoader(load_config, owner=True, registry=self.registry)
         group = resolve_load_group(load_config.load_group)
 
@@ -700,6 +707,10 @@ class WeightCacheDaemon:
             transport = TorchIpcTransport()
             draft_transport = TorchIpcTransport() if draft_owner is not None else None
 
+        # Snapshot prepared specs BEFORE publish_snapshot() clears owner._prepared_spec.
+        target_spec = owner._prepared_spec
+        draft_spec = draft_owner._prepared_spec if draft_owner is not None else None
+
         manifest = owner.publish_snapshot(
             exported=exported, transport=transport, group=group
         )
@@ -724,31 +735,29 @@ class WeightCacheDaemon:
                 f"preloaded_weights_bytes={self._preloaded_bytes_by_tag[draft_tag]})."
             )
         if self.transport_name == VMM_FD_BACKEND:
-            # Register immutable physical handles in VmmAllocationPool so leases
-            # and eviction reclaim GPU memory cleanly, and release the daemon's
-            # own temporary packing VA (handles stay live in the pool).
-            if self.allocation_pool is None:
-                self.allocation_pool = VmmAllocationPool()
-            self._register_vmm_version_in_pool(
-                target_tag, manifest.version, self.transport_backend, transport=transport
-            )
-            if draft_owner is not None and draft_transport_backend is not None:
-                assert draft_tag is not None
-                self._register_vmm_version_in_pool(
-                    draft_tag,
-                    draft_manifest.version,
-                    draft_transport_backend,
-                    transport=draft_transport,
-                )
-            # Wire the production reload_from_path / streaming-ingest handler.
-            self._reload_ctx = {
-                "model_config": model_config,
-                "load_config": load_config,
-                "device_config": device_config,
-                "group": group,
-                "target_spec": owner._prepared_spec,
-                "target_tag": target_tag,
+            # Wire production reload_from_path / streaming-ingest contexts for
+            # both target and optional draft roles (handles were already
+            # registered atomically in allocation_pool by _on_registry_stage
+            # before registry.show() made them visible).
+            self._reload_ctx_by_role = {
+                "target": {
+                    "model_config": model_config,
+                    "load_config": load_config,
+                    "device_config": device_config,
+                    "group": group,
+                    "spec": target_spec,
+                    "tag": target_tag,
+                }
             }
+            if draft_owner is not None and draft_spec is not None and draft_tag is not None:
+                self._reload_ctx_by_role["draft"] = {
+                    "model_config": draft_model_config,
+                    "load_config": draft_load_config,
+                    "device_config": device_config,
+                    "group": group,
+                    "spec": draft_spec,
+                    "tag": draft_tag,
+                }
             self._reload_fn = self._reload_from_path_impl
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Measure residual allocator
@@ -812,10 +821,18 @@ class WeightCacheDaemon:
             "preloaded_weights_bytes": preloaded,
         }
 
+    def _get_instance_id(self) -> str:
+        iid = getattr(self, "daemon_instance_id", None)
+        if not iid:
+            iid = uuid.uuid4().hex
+            self.daemon_instance_id = iid
+        return iid
+
     def _lookup_answer(self, manifest) -> Dict[str, Any]:
         ans: Dict[str, Any] = {
             **self._answer_fields(manifest.spec_digest),
             "manifest": msgspec.msgpack.encode(manifest),
+            "daemon_instance_id": self._get_instance_id(),
         }
         pool = getattr(self, "allocation_pool", None)
         if pool is not None:
@@ -873,6 +890,26 @@ class WeightCacheDaemon:
             )
         )
 
+    def _on_registry_stage(self, tag: str, manifest, transport) -> None:
+        """Atomically register VMM handles in ``allocation_pool`` BEFORE
+        ``registry.show()`` makes the version visible to clients."""
+        if not isinstance(transport, VmmFdTransport):
+            return
+        pool = getattr(self, "allocation_pool", None)
+        if pool is None:
+            pool = VmmAllocationPool()
+            self.allocation_pool = pool
+        if pool.version_alloc_ids((tag, manifest.version)) is not None:
+            return
+        self._register_vmm_version_in_pool(
+            tag, manifest.version, transport.backend, transport=transport
+        )
+
+    def _on_registry_withdraw(self, tag: str, version: str, transport) -> None:
+        pool = getattr(self, "allocation_pool", None)
+        if pool is not None and pool.version_alloc_ids((tag, version)) is not None:
+            pool.unpin_version((tag, version))
+
     def _register_vmm_version_in_pool(
         self,
         tag: str,
@@ -898,36 +935,82 @@ class WeightCacheDaemon:
         backend._handles_owned_by_pool = True
         backend.unmap_owner_va()
         if transport is not None and hasattr(transport, "set_alloc_ids"):
-            transport.set_alloc_ids(alloc_ids)
+            transport.set_alloc_ids(
+                alloc_ids, daemon_instance_id=self._get_instance_id()
+            )
         return alloc_ids
 
-    def _publish_reloaded_model(
+    def _bind_worker_device(self, base_device_config):
+        """Ensure the IngestWorker background thread targets this daemon's GPU."""
+        import copy
+
+        if getattr(base_device_config, "device", None) is not None and (
+            base_device_config.device.type == "cuda"
+        ):
+            current_platform.set_device(self.gpu_id)
+            dev_cfg = copy.copy(base_device_config)
+            dev_cfg.device = torch.device("cuda", self.gpu_id)
+            return dev_cfg
+        return base_device_config
+
+    def _coordinate_reload_start(
+        self,
+        *,
+        group,
+        op_id: Optional[str],
+        role: str,
+        tag: str,
+        spec,
+        parent_version: Optional[str],
+    ) -> None:
+        """All daemon ranks agree on ``(op_id, role, parent_version)`` and check
+        that ``parent_version`` (if provided) matches the current visible version."""
+        from .coordinator import Ballot, vote
+        from .snapshot_loader import _group_tag, _shares_marker
+
+        local_error: Optional[str] = None
+        if parent_version is not None and self.registry is not None:
+            group_tag = _group_tag(spec, shared=_shares_marker(group))
+            cur = self.registry.find(tag, group_tag)
+            cur_ver = cur.version if cur is not None else None
+            if cur_ver != parent_version:
+                local_error = (
+                    f"parent_version mismatch for role={role}: "
+                    f"requested={parent_version!r}, current={cur_ver!r}"
+                )
+        if group is not None and getattr(group, "world_size", 1) > 1:
+            agree = msgspec.msgpack.encode((op_id or "", role, parent_version or ""))
+            vote(group=group, ballot=Ballot(error=local_error, agree=agree))
+        elif local_error is not None:
+            raise RuntimeError(local_error)
+
+    def _pack_and_publish_exported(
         self,
         *,
         owner,
-        model,
+        exported,
         group,
         target_tag: str,
         op_id: Optional[str],
     ) -> Dict[str, Any]:
-        """Pack an already-loaded ``model`` against the pinned v0 VMM layout,
-        vote + publish across all daemon ranks, and register handles in
-        ``self.allocation_pool``."""
-        current_platform.synchronize()
-        current_platform.empty_cache()
-        exported = owner.export_snapshot(model=model)
-        del model
-        self._release_model()
-
+        """Pack an already-exported snapshot (after the caller released ``model``)
+        against the pinned v0 VMM layout and publish atomically via Gloo vote."""
         pinned = self.registry.pinned_layout(target_tag)
-        if pinned is None:
-            raise RuntimeError(
-                f"[WeightCacheDaemon] no pinned VMM layout recorded for tag {target_tag!r}"
+        if pinned is None and exported.error is None:
+            from .snapshot_loader import Exported
+
+            exported = Exported(
+                storages={},
+                spec=exported.spec,
+                error=f"[WeightCacheDaemon] no pinned VMM layout recorded for tag {target_tag!r}",
             )
-        _, new_backend = create_daemon_transport_backend(
-            self.transport_name, self.gpu_id, requested=self.transport_requested
-        )
-        assert new_backend is not None
+
+        new_backend = None
+        if exported.error is None:
+            _, new_backend = create_daemon_transport_backend(
+                self.transport_name, self.gpu_id, requested=self.transport_requested
+            )
+            assert new_backend is not None
 
         class _PinnedVmmTransport(VmmFdTransport):
             def publish(self, *, storages, metas=None, **_kw):
@@ -944,19 +1027,16 @@ class WeightCacheDaemon:
                 exported=exported, transport=new_transport, group=group
             )
         except BaseException:
-            new_transport.close()
+            try:
+                new_transport.close()
+            except Exception:
+                logger.exception(
+                    "[WeightCacheDaemon] failed to close transport after publish error"
+                )
             raise
-        del exported
 
-        if self.allocation_pool is None:
-            self.allocation_pool = VmmAllocationPool()
-        self._register_vmm_version_in_pool(
-            target_tag,
-            new_manifest.version,
-            new_backend,
-            transport=new_transport,
-        )
-        self._transport_backends.append(new_backend)
+        if new_backend is not None:
+            self._transport_backends.append(new_backend)
         current_platform.empty_cache()
         logger.info(
             "[WeightCacheDaemon gpu=%s tp_rank=%s] Reloaded version %s (op_id=%s)",
@@ -973,31 +1053,45 @@ class WeightCacheDaemon:
         model_path: Optional[str] = None,
         op_id: Optional[str] = None,
         parent_version: Optional[str] = None,
+        role: str = "target",
     ) -> Dict[str, Any]:
-        """Production reload handler: load a new checkpoint from disk once,
-        pack into the pinned v0 VMM layout, and atomically publish via Gloo vote."""
+        """Production reload handler: load a new checkpoint from disk once on the
+        bound GPU, release the raw model before packing, pack into the pinned v0
+        VMM layout, and atomically publish via Gloo vote."""
         import copy
         import weakref
 
-        from sglang.srt.model_loader.loader import (
-            get_model_loader,
-            on_model_constructed,
-        )
+        from sglang.srt.model_loader.loader import get_model_loader
+        from sglang.srt.model_loader.utils import on_model_constructed
         from sglang.srt.weight_cache import load_diff, validator
 
-        from .coordinator import Ballot, vote
         from .daemon_loader import CacheDaemonLoader
+        from .snapshot_loader import Exported
 
-        ctx = getattr(self, "_reload_ctx", None)
+        ctx_map = getattr(self, "_reload_ctx_by_role", None) or {}
+        ctx = ctx_map.get(role)
         if not ctx:
-            raise RuntimeError("daemon reload context was not initialized by load()")
+            raise RuntimeError(
+                f"daemon reload context for role={role!r} was not initialized by load()"
+            )
 
         base_model_config = ctx["model_config"]
         load_config = ctx["load_config"]
-        device_config = ctx["device_config"]
+        device_config = self._bind_worker_device(ctx["device_config"])
         group = ctx["group"]
-        target_spec = ctx["target_spec"]
-        target_tag = ctx["target_tag"]
+        target_spec = ctx["spec"]
+        target_tag = ctx["tag"]
+        if target_spec is None:
+            raise RuntimeError(f"daemon reload spec for role={role!r} is missing")
+
+        self._coordinate_reload_start(
+            group=group,
+            op_id=op_id,
+            role=role,
+            tag=target_tag,
+            spec=target_spec,
+            parent_version=parent_version,
+        )
 
         reload_model_config = copy.copy(base_model_config)
         if model_path:
@@ -1018,6 +1112,7 @@ class WeightCacheDaemon:
                 ),
             )
 
+        exported = None
         try:
             raw_loader = get_model_loader(load_config, reload_model_config)
             with on_model_constructed(_record):
@@ -1032,20 +1127,28 @@ class WeightCacheDaemon:
                 )
             self.model = model
             self._models = [model]
-        except BaseException as exc:
-            # Always cast an error ballot on local prep failure so peer daemons
-            # waiting in publish_snapshot's Gloo vote never hang.
-            if group is not None and getattr(group, "world_size", 1) > 1:
-                try:
-                    vote(group, Ballot(error=f"reload_from_path prep failed: {exc}"))
-                except BaseException:
-                    pass
+            current_platform.synchronize()
+            current_platform.empty_cache()
+            exported = owner.export_snapshot(model=model)
+            # Release the last strong reference to the raw model BEFORE packing
+            # so peak GPU memory does not retain a full raw copy alongside VMM.
+            del model
+            records.clear()
             self._release_model()
-            raise
+        except BaseException as exc:
+            records.clear()
+            self._release_model()
+            # Participate in publish_snapshot's Gloo vote with an error Exported
+            # so peer daemon ranks never hang waiting on our ballot.
+            exported = Exported(
+                storages={},
+                spec=target_spec,
+                error=f"reload_from_path failed: {exc}",
+            )
 
-        return self._publish_reloaded_model(
+        return self._pack_and_publish_exported(
             owner=owner,
-            model=model,
+            exported=exported,
             group=group,
             target_tag=target_tag,
             op_id=op_id,
@@ -1057,37 +1160,52 @@ class WeightCacheDaemon:
         *,
         op_id: Optional[str] = None,
         parent_version: Optional[str] = None,
+        role: str = "target",
     ) -> Dict[str, Any]:
         """Single-pass streaming ingest via ``DefaultModelLoader.load_weights_and_postprocess``.
 
         Feeds ``receiver`` (a ``StreamingWeightReceiver``) once into the native
-        SGLang model loader, then packs into the pinned v0 VMM layout and
-        publishes atomically via Gloo vote.
+        SGLang model loader, releases the raw model before packing, then packs
+        into the pinned v0 VMM layout and publishes atomically via Gloo vote.
         """
+        import weakref
+
         from sglang.srt.model_loader.loader import DefaultModelLoader
-        from sglang.srt.model_loader.utils import (
-            set_default_torch_dtype,
-        )
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
         from sglang.srt.weight_cache import load_diff, validator
 
-        from .coordinator import Ballot, vote
         from .daemon_loader import CacheDaemonLoader
-        from .snapshot_loader import _get_quantization_config, _initialize_model
+        from .snapshot_loader import Exported, _get_quantization_config, _initialize_model
 
-        ctx = getattr(self, "_reload_ctx", None)
+        ctx_map = getattr(self, "_reload_ctx_by_role", None) or {}
+        ctx = ctx_map.get(role)
         if not ctx:
-            raise RuntimeError("daemon reload context was not initialized by load()")
+            raise RuntimeError(
+                f"daemon reload context for role={role!r} was not initialized by load()"
+            )
         model_config = ctx["model_config"]
         load_config = ctx["load_config"]
-        device_config = ctx["device_config"]
+        device_config = self._bind_worker_device(ctx["device_config"])
         group = ctx["group"]
-        target_spec = ctx["target_spec"]
-        target_tag = ctx["target_tag"]
+        target_spec = ctx["spec"]
+        target_tag = ctx["tag"]
+        if target_spec is None:
+            raise RuntimeError(f"daemon reload spec for role={role!r} is missing")
+
+        self._coordinate_reload_start(
+            group=group,
+            op_id=op_id,
+            role=role,
+            tag=target_tag,
+            spec=target_spec,
+            parent_version=parent_version,
+        )
 
         owner = CacheDaemonLoader(load_config, owner=True, registry=self.registry)
         owner._prepared_spec = target_spec
         owner._prepared_group = group
 
+        exported = None
         try:
             quant_config = _get_quantization_config(model_config, load_config)
             with set_default_torch_dtype(model_config.dtype), torch.device(
@@ -1095,7 +1213,7 @@ class WeightCacheDaemon:
             ):
                 model = _initialize_model(model_config, load_config, quant_config)
             owner._constructed = (
-                __import__("weakref").ref(model),
+                weakref.ref(model),
                 (
                     load_diff.record_construction(model),
                     validator.record_construction(model),
@@ -1108,18 +1226,22 @@ class WeightCacheDaemon:
             model = model.eval()
             self.model = model
             self._models = [model]
-        except BaseException as exc:
-            if group is not None and getattr(group, "world_size", 1) > 1:
-                try:
-                    vote(group, Ballot(error=f"ingest_from_stream failed: {exc}"))
-                except BaseException:
-                    pass
+            current_platform.synchronize()
+            current_platform.empty_cache()
+            exported = owner.export_snapshot(model=model)
+            del model
             self._release_model()
-            raise
+        except BaseException as exc:
+            self._release_model()
+            exported = Exported(
+                storages={},
+                spec=target_spec,
+                error=f"ingest_from_stream failed: {exc}",
+            )
 
-        return self._publish_reloaded_model(
+        return self._pack_and_publish_exported(
             owner=owner,
-            model=model,
+            exported=exported,
             group=group,
             target_tag=target_tag,
             op_id=op_id,
@@ -1444,17 +1566,23 @@ class WeightCacheDaemon:
             op_id = req.get("op_id") or uuid.uuid4().hex
             parent_version = req.get("parent_version")
             model_path = req.get("model_path")
+            role = req.get("role")
             worker = self._ensure_ingest_worker()
             futures = getattr(self, "_ingest_futures", None)
             if futures is None:
                 futures = {}
                 self._ingest_futures = futures
+            kwargs: Dict[str, Any] = {
+                "model_path": model_path,
+                "op_id": op_id,
+                "parent_version": parent_version,
+            }
+            if role is not None:
+                kwargs["role"] = role
             fut = worker.submit(
                 op_id=op_id,
                 parent_version=parent_version,
-                fn=lambda mp=model_path, oid=op_id, pv=parent_version: reload_fn(
-                    model_path=mp, op_id=oid, parent_version=pv
-                ),
+                fn=lambda kw=kwargs: reload_fn(**kw),
             )
             futures[op_id] = fut
             send_msg(

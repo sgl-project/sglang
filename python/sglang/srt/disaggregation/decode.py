@@ -4089,11 +4089,11 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
-            if not self.pause_state.paused:
+            if not (self.pause_state.paused or self.weight_updater.is_serving_blocked()):
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused:
+            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
                 self._record_scheduler_state_for_paused_engine()
                 continue
             self.process_decode_queue()
@@ -4143,11 +4143,11 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
-            if not self.pause_state.paused:
+            if not (self.pause_state.paused or self.weight_updater.is_serving_blocked()):
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused:
+            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
                 self._record_scheduler_state_for_paused_engine()
                 continue
             prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)

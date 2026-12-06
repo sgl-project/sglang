@@ -1485,6 +1485,7 @@ class PreparedVmmSwap:
     lease_fd: Optional[int] = None
     old_lease_fd: Optional[int] = None
     alloc_ids: Optional[Tuple[int, ...]] = None
+    daemon_instance_id: Optional[str] = None
     applied: bool = False
 
     def abort(self) -> None:
@@ -1545,6 +1546,7 @@ class VmmFdTransport(WeightTransport):
         self._pinned_layout: Optional[PinnedVmmLayout] = None
         # Owner: pool alloc_ids per allocation index; Reader: currently mapped alloc_ids.
         self._alloc_ids: Optional[Tuple[int, ...]] = None
+        self._daemon_instance_id: Optional[str] = None
         # Reader-side non-shared storages (private GPU copies & host storages),
         # updated in-place via .copy_() on hot-swap to keep data_ptr() invariant.
         self._local_storages: Dict[str, torch.Tensor] = {}
@@ -1554,8 +1556,16 @@ class VmmFdTransport(WeightTransport):
     def alloc_ids(self) -> Optional[Tuple[int, ...]]:
         return self._alloc_ids
 
-    def set_alloc_ids(self, alloc_ids: Sequence[int]) -> None:
+    @property
+    def daemon_instance_id(self) -> Optional[str]:
+        return self._daemon_instance_id
+
+    def set_alloc_ids(
+        self, alloc_ids: Sequence[int], *, daemon_instance_id: Optional[str] = None
+    ) -> None:
         self._alloc_ids = tuple(int(i) for i in alloc_ids)
+        if daemon_instance_id is not None:
+            self._daemon_instance_id = daemon_instance_id
 
     @property
     def backend(self) -> Optional[VmmFdTransportBackend]:
@@ -1631,6 +1641,8 @@ class VmmFdTransport(WeightTransport):
             payload["has_lease_fd"] = True
         if self._alloc_ids is not None:
             payload["alloc_ids"] = list(self._alloc_ids)
+        if self._daemon_instance_id is not None:
+            payload["daemon_instance_id"] = self._daemon_instance_id
         return payload
 
     def payload_nbytes(self) -> int:
@@ -1710,6 +1722,7 @@ class VmmFdTransport(WeightTransport):
                 if isinstance(raw_alloc_ids, list) and len(raw_alloc_ids) == len(sizes)
                 else None
             )
+            daemon_instance_id = meta.get("daemon_instance_id")
             has_lease_fd = bool(meta.get("has_lease_fd", False))
             raw_fds = recv_fds(sock, len(sizes) + (1 if has_lease_fd else 0))
             if has_lease_fd:
@@ -1753,6 +1766,7 @@ class VmmFdTransport(WeightTransport):
         self._lease_fd = lease_fd
         self._pinned_layout = pinned
         self._alloc_ids = alloc_ids
+        self._daemon_instance_id = daemon_instance_id
         self._local_storages = local_storages
         self._host_storage_names = host_names
         return fetched
@@ -1763,6 +1777,7 @@ class VmmFdTransport(WeightTransport):
         if self._backend is not None:
             self._backend.unmap_pages()
         self._alloc_ids = None
+        self._daemon_instance_id = None
         if self._lease_fd is not None:
             fd, self._lease_fd = self._lease_fd, None
             try:
@@ -1830,27 +1845,32 @@ class VmmFdTransport(WeightTransport):
                 if isinstance(raw_alloc_ids, list) and len(raw_alloc_ids) == len(sizes)
                 else None
             )
+            incoming_instance_id = meta.get("daemon_instance_id")
             if len(target_indices) < len(sizes):
-                # Delta fetch is only sound if every skipped allocation has the
-                # exact same physical pool alloc_id that is currently mapped here.
+                # Delta fetch is only sound if every skipped allocation belongs
+                # to the SAME daemon instance and exact same physical alloc_id.
                 skipped = [i for i in range(len(sizes)) if i not in set(target_indices)]
                 if (
                     incoming_alloc_ids is None
                     or self._alloc_ids is None
+                    or incoming_instance_id is None
+                    or incoming_instance_id != self._daemon_instance_id
                     or any(
                         incoming_alloc_ids[i] != self._alloc_ids[i] for i in skipped
                     )
                 ):
                     raise RuntimeError(
                         "vmm_fd delta hot-swap refused: skipped allocation(s) do not "
-                        "share the same physical pool alloc_id; fall back to full fetch"
+                        "share the same daemon instance and physical pool alloc_id"
                     )
             has_lease_fd = bool(meta.get("has_lease_fd", False))
-            raw_fds = recv_fds(sock, len(target_indices) + (1 if has_lease_fd else 0))
-            if has_lease_fd:
-                lease_fd, alloc_fds = raw_fds[0], raw_fds[1:]
-            else:
-                alloc_fds = raw_fds
+            if not has_lease_fd:
+                raise RuntimeError(
+                    "vmm_fd hot-swap refused: daemon did not grant a pipe lease fd "
+                    "(version not registered in VmmAllocationPool)"
+                )
+            raw_fds = recv_fds(sock, len(target_indices) + 1)
+            lease_fd, alloc_fds = raw_fds[0], raw_fds[1:]
             target_sizes = [int(sizes[i]) for i in target_indices]
             return PreparedVmmSwap(
                 manifest=manifest,
@@ -1862,6 +1882,7 @@ class VmmFdTransport(WeightTransport):
                 device=device,
                 lease_fd=lease_fd,
                 alloc_ids=incoming_alloc_ids,
+                daemon_instance_id=incoming_instance_id,
             )
         except BaseException:
             for fd in alloc_fds:
@@ -1936,6 +1957,8 @@ class VmmFdTransport(WeightTransport):
         prepared.lease_fd = None
         if prepared.alloc_ids is not None:
             self._alloc_ids = prepared.alloc_ids
+        if prepared.daemon_instance_id is not None:
+            self._daemon_instance_id = prepared.daemon_instance_id
         prepared.applied = True
 
     def commit_hotswap(self, prepared: PreparedVmmSwap) -> None:

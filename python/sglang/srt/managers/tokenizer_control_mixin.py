@@ -907,6 +907,20 @@ class TokenizerControlMixin:
         success, message = FanOutCommunicator.merge_results(results)
         if not success:
             raise RuntimeError(message)
+        if obj.evict_weight_cache:
+            return {
+                "success": True,
+                "message": message,
+                "per_rank": [
+                    {
+                        "released_allocs": getattr(r, "released_allocs", 0),
+                        "remaining_leases": getattr(r, "remaining_leases", 0),
+                        "live_cache_bytes": getattr(r, "live_cache_bytes", 0),
+                    }
+                    for r in results
+                ],
+            }
+        return None
 
     async def resume_memory_occupation(
         self: TokenizerManager,

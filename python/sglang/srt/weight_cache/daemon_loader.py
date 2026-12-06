@@ -187,7 +187,7 @@ class DaemonRegistry:
     publishes each one's storages, pinned VMM layouts, and the version each
     group tag shows."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_stage=None, on_withdraw=None) -> None:
         self._lock = threading.Lock()
         self._staged: Dict[
             Tuple[str, str], Tuple[SnapshotManifest, WeightTransport]
@@ -197,10 +197,14 @@ class DaemonRegistry:
         self._retracted: set = set()  # (group tag, version), never shown again
         self._pinned_layouts: Dict[str, Any] = {}  # tag -> PinnedVmmLayout
         self._tag_group: Dict[str, str] = {}  # tag -> group_tag
+        self._on_stage = on_stage
+        self._on_withdraw = on_withdraw
 
     def stage(
         self, tag: str, manifest: SnapshotManifest, transport: WeightTransport
     ) -> None:
+        if self._on_stage is not None:
+            self._on_stage(tag, manifest, transport)
         with self._lock:
             self._staged[tag, manifest.version] = (manifest, transport)
             pinned = getattr(transport, "pinned_layout", None)
@@ -209,7 +213,9 @@ class DaemonRegistry:
 
     def withdraw(self, tag: str, version: str) -> None:
         with self._lock:
-            self._staged.pop((tag, version), None)
+            entry = self._staged.pop((tag, version), None)
+        if entry is not None and self._on_withdraw is not None:
+            self._on_withdraw(tag, version, entry[1])
 
     def show(self, group_tag: str, version: str) -> None:
         with self._lock:
@@ -656,6 +662,7 @@ class CacheDaemonLoader(SnapshotLoader):
         *,
         model: Optional[nn.Module] = None,
         runner: Optional[Any] = None,
+        draft_worker: Optional[Any] = None,
         target_version: Optional[str] = None,
         allow_delta: bool = True,
     ) -> PreparedRunnerHotswap:
@@ -686,7 +693,9 @@ class CacheDaemonLoader(SnapshotLoader):
         if active_model is None and self._active_model_ref is not None:
             active_model = self._active_model_ref()
         if active_model is not None:
-            derived_err = check_hotswap_derived_caches(active_model, runner=runner)
+            derived_err = check_hotswap_derived_caches(
+                active_model, runner=runner, draft_worker=draft_worker
+            )
             if derived_err is not None:
                 raise RuntimeError(
                     f"[weight_cache] hot-swap rejected: {derived_err}"
@@ -741,11 +750,15 @@ class CacheDaemonLoader(SnapshotLoader):
         # all allocations because all pages were unmapped.
         alloc_indices: Optional[List[int]] = None
         daemon_alloc_ids = reply.get("alloc_ids")
+        daemon_instance_id = reply.get("daemon_instance_id")
         active_alloc_ids = self._active_transport.alloc_ids
+        active_instance_id = self._active_transport.daemon_instance_id
         if (
             allow_delta
             and not self._active_transport.is_suspended
             and isinstance(daemon_alloc_ids, list)
+            and daemon_instance_id is not None
+            and daemon_instance_id == active_instance_id
             and active_alloc_ids is not None
             and len(daemon_alloc_ids) == len(active_alloc_ids) == len(pinned.alloc_sizes)
         ):

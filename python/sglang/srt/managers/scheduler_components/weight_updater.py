@@ -457,6 +457,8 @@ class SchedulerWeightUpdaterManager:
 
     def _vmm_topology_rejection(self) -> Optional[str]:
         """Reject topologies not yet coordinated across all stages in Phase 1."""
+        from sglang.srt.distributed.communication_op import is_control_broadcast_local
+
         try:
             parallel = get_parallel()
             if getattr(parallel, "pp_size", 1) > 1:
@@ -464,16 +466,32 @@ class SchedulerWeightUpdaterManager:
                     "[weight_cache] Phase 1 VMM hot-swap / Sleep-Wake does not yet "
                     "support pipeline parallelism (--pp-size > 1)."
                 )
-        except ValueError:
+        except (ValueError, RuntimeError):
+            pass
+        try:
+            if is_control_broadcast_local():
+                return (
+                    "[weight_cache] Phase 1 VMM hot-swap / Sleep-Wake does not yet "
+                    "support DP-attention local control broadcast (control vote "
+                    "scope is narrower than the TP CUDA Graph warmup group)."
+                )
+        except (ValueError, RuntimeError):
             pass
         scheduler = self.scheduler
         if scheduler is not None:
             tree_cache = getattr(scheduler, "tree_cache", None)
-            if tree_cache is not None and getattr(tree_cache, "storage_backend", None) is not None:
-                return (
-                    "[weight_cache] VMM hot-swap is refused while persistent HiCache "
-                    "L3 storage is attached without version namespace isolation."
+            if tree_cache is not None:
+                controller = getattr(tree_cache, "cache_controller", None)
+                has_l3 = (
+                    getattr(tree_cache, "storage_backend", None) is not None
+                    or getattr(controller, "storage_backend", None) is not None
+                    or getattr(tree_cache, "external_storage_linker", None) is not None
                 )
+                if has_l3:
+                    return (
+                        "[weight_cache] VMM hot-swap is refused while persistent HiCache "
+                        "L3 storage is attached without version namespace isolation."
+                    )
         return None
 
     def _weights_memory_rejection(self, op: str) -> Optional[str]:
@@ -500,7 +518,9 @@ class SchedulerWeightUpdaterManager:
             for _, runner in runners:
                 model = getattr(runner, "model", None)
                 if model is not None:
-                    derived_err = check_hotswap_derived_caches(model, runner=runner)
+                    derived_err = check_hotswap_derived_caches(
+                        model, runner=runner, draft_worker=self.draft_worker
+                    )
                     if derived_err is not None:
                         return f"[weight_cache] {op} rejected: {derived_err}"
             return None
@@ -720,26 +740,33 @@ class SchedulerWeightUpdaterManager:
         released_allocs = 0
         remaining_leases = 0
         live_cache_bytes = 0
+        vmm_suspend_error: Optional[str] = None
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             runners = self._select_runners()
             if self._all_runners_vmm_hotswap(runners):
                 # Mode A Sleep for vmm_fd zero-copy weights: skip _export_static_state
                 # (avoids GPU clone retention and RO write faults on wake) and skip
                 # memory_saver_adapter (weights are VMM-mapped from the daemon).
-                control_request_barrier()
-                for _, runner in runners:
-                    tel = runner.loader.suspend_vmm(
-                        evict_daemon=bool(recv_req.evict_weight_cache)
-                    )
-                    if isinstance(tel, dict):
-                        released_allocs += int(tel.get("released_allocs", 0))
-                        remaining_leases = max(
-                            remaining_leases, int(tel.get("remaining_leases", 0))
-                        )
-                        live_cache_bytes = max(
-                            live_cache_bytes, int(tel.get("live_cache_bytes", 0))
-                        )
+                # Lock serving BEFORE unmapping the first page so a partial
+                # evict failure never leaves scheduling unlocked.
                 self._vmm_weights_suspended = True
+                control_request_barrier()
+                try:
+                    for _, runner in runners:
+                        tel = runner.loader.suspend_vmm(
+                            evict_daemon=bool(recv_req.evict_weight_cache)
+                        )
+                        if isinstance(tel, dict):
+                            released_allocs += int(tel.get("released_allocs", 0))
+                            remaining_leases = max(
+                                remaining_leases, int(tel.get("remaining_leases", 0))
+                            )
+                            live_cache_bytes = max(
+                                live_cache_bytes, int(tel.get("live_cache_bytes", 0))
+                            )
+                except BaseException as exc:
+                    vmm_suspend_error = f"{exc}"
+                    logger.exception("[weight_cache] VMM suspend_vmm failed")
             else:
                 self.stashed_model_static_state = _export_static_state(
                     self.tp_worker.model_runner.model
@@ -753,8 +780,25 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
-        # The verdict leaves on return; every peer that received the request must have released by then.
+        # Gather any per-rank VMM suspend/evict failure across peers instead of
+        # throwing early and hanging other ranks at the trailing barrier.
+        suspend_errors = list(
+            dict.fromkeys(
+                err
+                for err in control_request_all_gather_object(vmm_suspend_error)
+                if err is not None
+            )
+        )
         control_request_barrier()
+
+        if suspend_errors:
+            return ReleaseMemoryOccupationReqOutput(
+                success=False,
+                message=" | ".join(suspend_errors),
+                released_allocs=released_allocs,
+                remaining_leases=remaining_leases,
+                live_cache_bytes=live_cache_bytes,
+            )
 
         return ReleaseMemoryOccupationReqOutput(
             success=True,
@@ -788,6 +832,7 @@ class SchedulerWeightUpdaterManager:
         target_versions_map: Optional[Dict[str, str]] = None,
         op_id: str,
         allow_delta: bool,
+        kv_cache_available: bool = True,
     ):
         """Run the 3-phase world-group VMM hot-swap across ``runners``."""
         from sglang.srt.weight_cache.hotswap import run_three_phase_hotswap
@@ -824,12 +869,19 @@ class SchedulerWeightUpdaterManager:
                         prep = runner.loader.prepare_hotswap(
                             model=getattr(runner, "model", None),
                             runner=runner,
+                            draft_worker=self.draft_worker,
                             target_version=per_role_ver[role],
                             allow_delta=allow_delta,
                         )
                         prepared_by_role[role] = prep
                         target_versions[role] = prep.manifest.version
                         if prep.need_graph_recapture:
+                            if not kv_cache_available:
+                                raise RuntimeError(
+                                    "[weight_cache] target snapshot changed plain attributes "
+                                    "requiring CUDA Graph recapture, but KV cache is still "
+                                    "offloaded; resume kv_cache together with weights."
+                                )
                             if getattr(runner, "is_draft_worker", False) and not hasattr(
                                 self.draft_worker, "recapture_cuda_graphs"
                             ):
@@ -891,6 +943,12 @@ class SchedulerWeightUpdaterManager:
                         is not None
                     )
                     if has_graphs and hasattr(runner, "init_cuda_graphs"):
+                        # Release old graph runners before recapturing to avoid
+                        # doubling graph pool memory on tight-VRAM deployments.
+                        runner.decode_cuda_graph_runner = None
+                        runner.prefill_cuda_graph_runner = None
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                         runner.init_cuda_graphs()
 
         def _commit_local() -> None:
@@ -1013,6 +1071,7 @@ class SchedulerWeightUpdaterManager:
                     target_versions_map=recv_req.weight_versions,
                     op_id=f"resume:{recv_req.weight_version or 'latest'}",
                     allow_delta=False,
+                    kv_cache_available=(GPU_MEMORY_TYPE_KV_CACHE not in self.offload_tags),
                 )
                 if not result.success:
                     return ResumeMemoryOccupationReqOutput(
