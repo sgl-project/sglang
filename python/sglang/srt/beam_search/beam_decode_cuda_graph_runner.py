@@ -33,6 +33,12 @@ from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
 )
+from sglang.srt.beam_search.shared_context_attention_variable_width import (
+    StreamKGrid,
+    VariableWidthBeamAttentionMetadata,
+    allocate_graph_metadata,
+    get_stream_k_grid,
+)
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -119,11 +125,6 @@ class FixedWidthSharedContextInput:
         reason = None
         if model_runner.lora_manager is not None:
             reason = "LoRA is enabled"
-        elif beam_width is None:
-            reason = (
-                "SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH is not set; set it to the "
-                "requests' beam width"
-            )
         elif new_token_capacity is None:
             reason = (
                 "the model bundles no trie and "
@@ -145,9 +146,10 @@ class FixedWidthSharedContextInput:
         return cls(max_rows=max_rows, device=model_runner.device, config=config)
 
     @staticmethod
-    def _read_beam_width() -> Optional[int]:
+    def _read_beam_width() -> int:
+        # Never None: a server without a fixed width gets the variable-width input.
         beam_width = envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.get()
-        if beam_width is not None and beam_width < 2:
+        if beam_width < 2:
             raise ValueError(
                 "SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH must be at least 2 (a beam "
                 f"request has a beam width above 1), got {beam_width}."
@@ -243,6 +245,78 @@ class FixedWidthSharedContextInput:
         )
 
 
+class VariableWidthSharedContextInput:
+    """Graph buffer for shared-context attention with any beam widths, used when
+    SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH is unset.
+
+    A batch describes its beams in one layout that the kernels read at run time
+    (shared_context_attention_variable_width), so no width is captured: every
+    size gets a graph and a batch pads like any decode batch. All sizes share one
+    layout buffer, sized for the largest graph.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_rows: int,
+        device,
+        req_to_token: torch.Tensor,
+        stream_k_grid: Optional[StreamKGrid],
+    ):
+        self._graph_metadata = allocate_graph_metadata(
+            max_rows=max_rows,
+            device=device,
+            req_to_token=req_to_token,
+            stream_k_grid=stream_k_grid,
+        )
+
+    @classmethod
+    def create(
+        cls, model_runner: ModelRunner, *, max_rows: int
+    ) -> Optional[VariableWidthSharedContextInput]:
+        if model_runner.lora_manager is not None:
+            logger.warning(
+                "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but shared-context beam "
+                "batches get no decode graph (LoRA is enabled); they run eagerly."
+            )
+            return None
+        new_token_capacity = envs.SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY
+        if new_token_capacity.is_set():
+            logger.warning(
+                "%s has no effect without SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH: the "
+                "beam decode graphs for any beam width have no token limit.",
+                new_token_capacity.name,
+            )
+        return cls(
+            max_rows=max_rows,
+            device=model_runner.device,
+            req_to_token=model_runner.req_to_token_pool.req_to_token,
+            stream_k_grid=get_stream_k_grid(model_runner),
+        )
+
+    def can_capture(self, graph_size: int) -> bool:
+        return True
+
+    def prepare_capture_inputs(
+        self, graph_size: int
+    ) -> VariableWidthBeamAttentionMetadata:
+        return self._graph_metadata
+
+    def can_replay(
+        self, metadata: Optional[VariableWidthBeamAttentionMetadata], *, graph_size: int
+    ) -> bool:
+        # Any layout fits: the buffer holds the largest graph's.
+        return metadata is not None
+
+    def load_replay_inputs(self, metadata: VariableWidthBeamAttentionMetadata) -> None:
+        # The batch's one upload. Entries past its layout keep an earlier batch's
+        # values; the kernels read only the tiles that the layout's header counts.
+        batch_layout = metadata.host_layout
+        self._graph_metadata.layout[: len(batch_layout)].copy_(
+            batch_layout, non_blocking=True
+        )
+
+
 class BeamGraphInputs:
     """The buffers the beam graphs read: one input per BeamForwardInputs field,
     None when no graph reads its field."""
@@ -251,7 +325,9 @@ class BeamGraphInputs:
         self,
         *,
         trie_levels_input: Optional[TrieLevelsInput],
-        shared_context_input: Optional[FixedWidthSharedContextInput],
+        shared_context_input: Optional[
+            FixedWidthSharedContextInput | VariableWidthSharedContextInput
+        ],
     ):
         self.trie_levels_input = trie_levels_input
         self.shared_context_input = shared_context_input
@@ -306,9 +382,12 @@ class BeamGraphInputs:
         if shared_context_attention.enabled() and (
             shared_context_attention.supports_shared_context(model_runner)
         ):
-            shared_context_input = FixedWidthSharedContextInput.create(
-                model_runner, max_rows=max_rows
+            input_class = (
+                VariableWidthSharedContextInput
+                if shared_context_attention.variable_width_graphs_enabled()
+                else FixedWidthSharedContextInput
             )
+            shared_context_input = input_class.create(model_runner, max_rows=max_rows)
             if shared_context_input is None:
                 # Every all-beam batch carries shared-context metadata here, so a
                 # graph without that input would never replay.
@@ -334,10 +413,11 @@ class BeamGraphInputs:
 class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
     """Decode graph runner that also replays decode batches of beam requests.
 
-    With shared-context attention, a beam graph replays only a batch whose
-    requests all have SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH and whose rows equal a
-    captured size. With the compact trie head alone, requests may differ in width
-    and the batch pads like any decode batch. Other batches run as on the parent.
+    With shared-context attention and SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH set, a
+    beam graph replays only a batch whose requests all have that width and whose
+    rows equal a captured size. Without a fixed width, or with the compact trie
+    head alone, requests may differ in width and the batch pads like any decode
+    batch. Other batches run as on the parent.
     """
 
     @staticmethod
@@ -375,6 +455,7 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
                 "on" if graph_inputs.shared_context_input is not None else "off",
             )
         else:
+            # Only the fixed-width input refuses sizes.
             width = graph_inputs.shared_context_input.config.beam_width
             logger.warning(
                 "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but no decode graph size "
