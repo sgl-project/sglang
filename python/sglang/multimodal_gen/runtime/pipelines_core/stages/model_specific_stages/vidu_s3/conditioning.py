@@ -165,6 +165,13 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
 
 
 class ViduS3MediaStage(_ViduS3SourceStage):
+    @property
+    def parallelism_type(self):
+        # Decoding is deterministic CPU work. Each rank decodes its own copy
+        # instead of receiving the float32 clip (~300 MB at 720p) pickled
+        # over the CPU group, which took longer than the decode itself.
+        return StageParallelismType.REPLICATED
+
     def forward(self, batch, server_args):
         size = None
         if batch.width is not None and batch.height is not None:
