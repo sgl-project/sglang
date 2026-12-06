@@ -90,6 +90,7 @@ def _layer(group):
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="deepseek_v41"),
         dsa_enable_prefill_cp=False,
+        boundary_reduction="rs+rsv",
         hc_pre_from_prev_sublayer=False,
         hc_cfg=mhc.HcConfig(
             mult=4,
