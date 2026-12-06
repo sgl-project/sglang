@@ -74,12 +74,14 @@ from sglang.srt.mem_cache.kv.alloc.page_usage import (
     PageUsage,
 )
 from sglang.srt.mem_cache.kv.alloc.signals import (
+    HostBackup,
     NetworkWaiter,
     ReceiveHold,
     StreamTransfer,
     TransferRelease,
     keys_of,
     signal_fired,
+    supports_device_recovery,
     unreleased_transfers,
     wait_signals,
 )
@@ -506,6 +508,7 @@ class Band:
         # transfers, and pages a move vacated while readers could still read
         # them (`PageUsage`).
         self.usage = PageUsage()
+        self._pending_host_backups: Set[HostBackup] = set()
         # Move batches that may have moved a held receive row (one issued
         # while a hold is open and not fixed in place), and whether a relief
         # has the held rows fixed now.
@@ -643,6 +646,10 @@ class Band:
         # A clear runs with no forward in flight: pending pages are free.
         self._pending_until_retire = NO_PENDING_PAGES
         self._pending_host = []
+        if self._pending_host_backups:
+            # A reset that discarded copy acknowledgments leaves the old gate closed.
+            self.records_transfers = True
+            self._pending_host_backups.clear()
         self.usage.reset()
         self._capacity_epoch += 1  # fixed pages are capacity-bearing
 
@@ -914,9 +921,11 @@ class Band:
     # every band of a chain (`ChainAllocator.set_network_waiter`).
     network_waiter: Optional[NetworkWaiter] = None
 
-    # Whether a transfer was ever recorded on this band (`record_transfer`): a
-    # host copy or a network engine, whose pages only a host read names.
+    # Transfers without a managed backup acknowledgment keep the host path.
     records_transfers: bool = False
+
+    def has_transfer_constraints(self) -> bool:
+        return self.records_transfers or bool(self._pending_host_backups)
 
     def cap_available(self, tokens: int) -> int:
         if self.max_live_tokens is None:
@@ -2117,6 +2126,7 @@ class Band:
         unit_tokens: Optional[int] = None,
         widened: bool = False,
         copy: bool = True,
+        host_backup: Optional[HostBackup] = None,
     ) -> None:
         """Record a transfer that reads, or with ``writes`` writes, the pages
         this band's controller ids ``ids`` name: until ``signal`` completes, or
@@ -2128,7 +2138,11 @@ class Band:
         not ``copy``."""
         if ids is None or len(ids) == 0:
             return
-        self.records_transfers = True
+        if host_backup is None:
+            self.records_transfers = True
+        else:
+            assert not writes and release is None
+            host_backup.record(self._pending_host_backups)
         self.usage.record_transfer(
             signal,
             ids,
@@ -2899,14 +2913,14 @@ class Band:
     def can_pack_on_device(self) -> bool:
         """Whether `pack_on_device` may pack this band, decided from logical
         state alone: an end that compacts lazily, with no fixed page, no
-        transfer ever recorded, and every unfinished forward ended by the
+        transfer constraints, and every unfinished forward ended by the
         latest one."""
         return (
             self.grow_direction != "float"
             and self.lazy_compaction
             and self.min_page_index >= 1
             and not self.usage.fixed
-            and not self.records_transfers
+            and not self.has_transfer_constraints()
             and (self.usage.latest_forward is not None or not self.usage.forwards())
         )
 
@@ -3547,6 +3561,61 @@ class FloatBand(Band):
         return before - self._span_pages()
 
     # -- on-demand data movement --
+
+    def can_relocate_on_device(self) -> bool:
+        return (
+            supports_device_recovery(self.device)
+            and self.min_page_index >= 1
+            and not self.usage.fixed
+            and not self.has_transfer_constraints()
+            and (self.usage.latest_forward is not None or not self.usage.forwards())
+        )
+
+    def relocate_on_device(self, first: int, end: int) -> None:
+        """Relocate a float without reading its holes or move pairs on the host.
+
+        The caller has excluded fixed pages, transfers and outstanding fences
+        across the chain. Live pages inside the target keep their bindings.
+        The latest forward orders the copy and reuse of the old span.
+        """
+        live = self._live_pages()
+        old_first, old_end = self._span_range()
+        self._settle_inflight_forward()
+        self.settle_pending()
+        self.usage.take_ready_vacated(urgent=True)
+
+        p2v = self.ids.physical_to_virtual
+        old = torch.arange(old_first, old_end, device=self.device)
+        new = torch.arange(first, end, device=self.device)
+        outside = (old < first) | (old >= end)
+        sent = self.num_pages
+        overlap = max(0, min(old_end, end) - max(old_first, first))
+        capacity = min(live, old_end - old_first - overlap)
+        if capacity:
+            src = torch.where(outside & (p2v[old_first:old_end] >= 0), old, sent)
+            src = torch.sort(src).values[:capacity]
+            dst = torch.where(p2v[first:end] < 0, new, sent)
+            dst = torch.sort(dst).values[:capacity]
+            moves = src != sent
+            src = torch.where(moves, src, 0)
+            dst = torch.where(moves, dst, 0)
+            self._count_move_batch()
+            self._move_pages(src, dst)
+            moved = remap_packed_pages(src, dst, self.ids.virtual_to_physical, p2v)
+            self._inverse_history.append((src, dst, moved))
+        for use in self.usage.uses:
+            if use.unit_tokens is None:
+                use.host_pages = None
+        self.low_wm_page, self.high_wm_page = first, end
+        num_holes = end - first - live
+        if num_holes:
+            candidates = torch.where(p2v[first:end] < 0, new, sent)
+            holes = torch.topk(candidates, num_holes, largest=False, sorted=True).values
+        else:
+            holes = new.new_empty(0)
+        self._set_free_pages(holes, host=None)
+        self._free_phys_sorted = holes
+        self._holes_dirty = True
 
     def relocate_into(self, first: int, end: int) -> int:
         """Move this float into the page block ``[first, end)``: live pages

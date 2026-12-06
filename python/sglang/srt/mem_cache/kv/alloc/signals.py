@@ -12,6 +12,14 @@ from typing import Callable, Iterator, List, Optional, Sequence
 
 import torch
 
+from sglang.srt.utils.device import is_cuda
+
+
+def supports_device_recovery(device) -> bool:
+    """New recovery paths run on CUDA and in the CPU reference implementation."""
+    device_type = torch.device(device).type
+    return device_type == "cpu" or (device_type == "cuda" and is_cuda())
+
 
 class TransferRelease:
     """The logical end of a transfer whose completion the host observes: set
@@ -48,6 +56,25 @@ class NetworkTransfer(TransferRelease):
 # Blocks on the host, releasing the GIL, until the engine is done with every
 # transfer given, alike on every rank; ranks give the same set in any order.
 NetworkWaiter = Callable[[Sequence[NetworkTransfer]], None]
+
+
+class HostBackup:
+    """The packing restriction of one HiCache write-through copy batch."""
+
+    __slots__ = ("_pending",)
+
+    def __init__(self) -> None:
+        self._pending: List[set[HostBackup]] = []
+
+    def record(self, pending: set["HostBackup"]) -> None:
+        if self not in pending:
+            pending.add(self)
+            self._pending.append(pending)
+
+    def acknowledge(self) -> None:
+        for pending in self._pending:
+            pending.discard(self)
+        self._pending.clear()
 
 
 class StreamTransfer:
