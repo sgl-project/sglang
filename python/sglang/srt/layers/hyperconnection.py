@@ -24,6 +24,10 @@ class _SM120Gate(NamedTuple):
 
     dots: torch.Tensor
 
+    def tensor_split(self, sections: int) -> list["_SM120Gate"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_SM120Gate(dots) for dots in self.dots.tensor_split(sections)]
+
 
 class _PendingCombine(NamedTuple):
     """A combine deferred into the next stage's fused SM120 mix, which writes

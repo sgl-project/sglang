@@ -113,5 +113,27 @@ def test_hc_boundary_cuda_graph(rows: int):
         assert torch.equal(got, want)
 
 
+def test_sm120_gate_follows_attention_tp_slicing(monkeypatch):
+    """The fused gate must survive the attention-TP row slice of the residual."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.hyperconnection import _SM120Gate
+    from sglang.srt.layers.layer_boundary.residual import gated
+
+    monkeypatch.setattr(
+        gated, "get_parallel", lambda: SimpleNamespace(attn_tp_rank=1, attn_tp_size=2)
+    )
+    state = gated.GatedResidualState(
+        expand=None, attn_mix=None, ffn_mix=None, attn_combine=None, ffn_combine=None
+    )
+    dots = torch.arange(16.0).view(4, 4)
+    state.normed = torch.zeros(4, 8)
+    state.gate_partials = _SM120Gate(dots)
+    residual = state.slice_residual_attn_tp(torch.zeros(4, 8))
+    assert residual.shape[0] == 2
+    assert isinstance(state.gate_partials, _SM120Gate)
+    assert torch.equal(state.gate_partials.dots, dots[2:])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
