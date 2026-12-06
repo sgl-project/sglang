@@ -342,6 +342,8 @@ class MockGDNModelRunner(ModelRunner):
             request_id_spaces=lambda: {},
         )
         self.is_draft_worker = False
+        # No kernel plugin plans this model's prefill.
+        self.model = nn.Module()
         self.init_runner_ids()
         self.attention_chunk_size = None
         self.hisparse_coordinator = None
