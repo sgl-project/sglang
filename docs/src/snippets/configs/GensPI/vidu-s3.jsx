@@ -1,8 +1,11 @@
 export const config = {
   github: { cookbookModel: "GensPI/Vidu-S3" },
   modelName: "Vidu S3",
-  supportedHardware: ["rtx5090"],
-  hardware: [{ id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" }],
+  supportedHardware: ["b300", "rtx5090"],
+  hardware: [
+    { id: "b300", label: "B300", vram: "288GB", vendor: "blackwell" },
+    { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
+  ],
   groupHardware: false,
   matchDims: [],
   modelNames: { default: "GensPI/Vidu-S3" },
@@ -25,29 +28,48 @@ export const config = {
     ],
   }],
   commandBuilder: {
-    defaultSelection: { hw: "rtx5090", nodes: 1, gpus_per_node: 4, topology_mode: "auto", tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+    defaultSelection: { hw: "b300", nodes: 1, gpus_per_node: 1, topology_mode: "auto", tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
     resource: {
-      limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 4, max: 4 } },
-      verifiedRecipes: [{ id: "rtx5090-offline", default: true, hw: "rtx5090", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 }],
-      autoTopology: () => ({ tp_size: 1, ulysses_degree: 4, ring_degree: 1 }),
-      validateTopology: (s, t) => Number(s.nodes) === 1 && Number(s.gpus_per_node) === 4 &&
-        Number(t.tp_size) === 1 && Number(t.ulysses_degree) === 4 && Number(t.ring_degree) === 1
-          ? [] : ["Choose the four-GPU topology for this recipe."],
+      limits: {
+        nodes: { min: 1, max: 1 },
+        gpus_per_node: {
+          min: 1, max: 4,
+          allowedValues: (s) => s.hw === "rtx5090" || s.weights?.endsWith("-pro") ? [4] : [1, 4],
+        },
+      },
+      verifiedRecipes: [
+        { id: "b300-mini", default: true, hw: "b300", weights: "editing-mini", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
+        { id: "b300-pro", hw: "b300", weights: "editing-pro", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+        { id: "rtx5090-offline", hw: "rtx5090", nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1 },
+      ],
+      autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
+      validateTopology: (s, t) => {
+        const gpus = Number(s.gpus_per_node);
+        const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
+        if (Number(s.nodes) !== 1 || !allowed.includes(gpus) || Number(t.tp_size) !== 1 ||
+            Number(t.ulysses_degree) !== gpus || Number(t.ring_degree) !== 1) {
+          return ["Use one host with " + allowed.join(" or ") + " GPUs and automatic topology."];
+        }
+        return [];
+      },
     },
     resolveDeployment: (s) => {
-      const t = s.topology_mode === "manual" ? s : { tp_size: 1, ulysses_degree: 4, ring_degree: 1 };
-      const errors = Number(s.nodes) === 1 && Number(s.gpus_per_node) === 4 &&
-        Number(t.tp_size) === 1 && Number(t.ulysses_degree) === 4 && Number(t.ring_degree) === 1
-        ? [] : ["Choose the four-GPU topology for this recipe."];
+      const resource = config.commandBuilder.resource;
+      const t = s.topology_mode === "manual" ? s : resource.autoTopology(s);
+      const errors = resource.validateTopology(s, t);
+      const gpus = Number(s.gpus_per_node);
       const flags = [
         '--model-path "${MODEL_PATH:-GensPI/Vidu-S3}"', "--model-variant " + s.weights,
-        "--num-gpus 4", "--dit-cpu-offload true", "--attention-backend torch_sdpa",
-        "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
+        ...(gpus > 1 ? ["--num-gpus " + gpus] : []),
+        ...(s.hw === "rtx5090" ? ["--dit-cpu-offload true"] : []),
+        "--attention-backend torch_sdpa", "--warmup-mode off", "--host {{HOST_IP}}", "--port {{PORT}}",
       ];
-      const verified = s.hw === "rtx5090" && !errors.length;
+      const verified = errors.length === 0 && (s.hw === "rtx5090" ||
+        (s.hw === "b300" && (s.weights?.endsWith("-pro") ? gpus === 4 : gpus === 1)));
+      const status = errors.length ? "error" : verified ? "verified" : "unverified";
       return { match: { hw: s.hw }, nnodes: 1, verified, flags,
-        builder: { topology: t, topologySummary: "Four GPUs on one host",
-          errors, warnings: [], verification: { serve: verified ? "verified" : "error", request: verified ? "verified" : "error" } } };
+        builder: { topology: t, topologySummary: gpus + (gpus === 1 ? " GPU" : " GPUs") + " on one host",
+          errors, warnings: [], verification: { serve: status, request: status } } };
     },
   },
   curl: (s) => {

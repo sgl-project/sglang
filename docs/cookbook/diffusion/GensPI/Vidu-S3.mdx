@@ -13,14 +13,30 @@ import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
 
 ## 1. Quick start
 
-From the SGLang checkout on a Linux CUDA host with four RTX 5090 GPUs, install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the absolute path of the Vidu S3 example assets on that host. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
+On Linux with NVIDIA CUDA, use one B300 for Mini or four NVLink-connected B300s for Pro. The picker also includes the original four-RTX-5090 configuration. Install the [diffusion dependencies](/docs/sglang-diffusion/installation) and set `ASSETS` to the directory containing the request media on the server. The commands below can also create a synthetic two-second clip and driving soundtrack. Use an authorized local snapshot or sign in to Hugging Face with access to Vidu S3 and Google T5Gemma. To write an MP4 directly, use the [offline commands](#3-generate-offline). The builder shows the local server and a matching request using `jq`.
 
 ```bash Install and select the example assets
 uv pip install -e "python[diffusion]" --prerelease=allow
-export ASSETS=/path/to/vidu-s3/assets
+export ASSETS="$PWD/vidu-example"
 # For a local checkpoint, set MODEL_PATH to its root directory.
 # export MODEL_PATH=/path/to/Vidu-S3
 ```
+
+<Accordion title="Create example media with FFmpeg">
+
+```bash
+mkdir -p "$ASSETS"
+ffmpeg -v error -f lavfi -i 'testsrc2=size=128x192:rate=24:duration=2' \
+  -f lavfi -i 'aevalsrc=0.2*sin(2*PI*(220*t+110*t*t))|0.2*sin(2*PI*(660*t-80*t*t)):s=48000:d=2' \
+  -map 0:v "$ASSETS/editing_example_source.mp4" \
+  -map 0:v -frames:v 1 "$ASSETS/editing_example_ref_img.png" \
+  -map 0:v -vf scale=90:160 -frames:v 1 "$ASSETS/avatar_example_image.png" \
+  -map 1:a "$ASSETS/avatar_example_audio.wav"
+echo 'Change the colors of the moving shapes.' > "$ASSETS/editing_example_prompt.txt"
+echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_prompt.json"
+```
+
+</Accordion>
 
 <Deployment config={config} />
 
@@ -39,10 +55,9 @@ The Vidu S3 Community Model License Agreement governs the Avatar and Editing bac
 
 <Tabs>
   <Tab title="Editing">
-```bash Editing Mini or Pro
+```bash Editing Mini on one B300
 sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
-  --model-variant "${VARIANT:-editing-mini}" --num-gpus 4 \
-  --dit-cpu-offload true --attention-backend torch_sdpa \
+  --model-variant editing-mini --attention-backend torch_sdpa \
   --video-path "$ASSETS/editing_example_source.mp4" \
   --image-path "$ASSETS/editing_example_ref_img.png" \
   --prompt "$(cat "$ASSETS/editing_example_prompt.txt")" \
@@ -50,10 +65,9 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
 ```
   </Tab>
   <Tab title="Avatar">
-```bash Avatar Mini or Pro
+```bash Avatar Mini on one B300
 sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
-  --model-variant "${VARIANT:-avatar-mini}" --num-gpus 4 \
-  --dit-cpu-offload true --attention-backend torch_sdpa \
+  --model-variant avatar-mini --attention-backend torch_sdpa \
   --image-path "$ASSETS/avatar_example_image.png" \
   --audio-path "$ASSETS/avatar_example_audio.wav" \
   --prompt "$(cat "$ASSETS/avatar_example_prompt.json")" \
@@ -62,7 +76,7 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
   </Tab>
 </Tabs>
 
-Set `VARIANT=editing-pro` or `VARIANT=avatar-pro` to select the Pro backbone for that task.
+For Pro, select `--model-variant editing-pro` or `--model-variant avatar-pro` and add `--num-gpus 4`. On four RTX 5090 GPUs, add `--dit-cpu-offload true`.
 
 The Mini backbone uses INT8 weights with grouped scales. Pro uses a W4A8 mixture of experts whose weights are partitioned across four ranks. Both variants load the same refiner for a given task.
 
@@ -82,7 +96,7 @@ For multipart HTTP uploads, supply `num_frames` explicitly when editing a clip o
 
 All four variants include their own high-resolution refiner. Leave the optional SGLang postprocessing flags `--enable-frame-interpolation` and `--enable-upscaling` off for Vidu S3.
 
-The default recipe runs the text and audio encoders on the CPU and exchanges video token shards across the replica. To stream transformer blocks from host memory, replace `--dit-cpu-offload true` with `--layerwise-offload-components dit`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
+The default recipe runs the text and audio encoders on the CPU. Multiple GPUs exchange video token shards across the replica. To stream transformer blocks from host memory, use `--layerwise-offload-components dit` and omit `--dit-cpu-offload`. Use `all` to stream the encoders and VAE as well. This moves conditioning to the GPU and can change the output at a fixed seed.
 
 On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder.
 
