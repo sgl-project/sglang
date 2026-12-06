@@ -9,6 +9,10 @@ import torch
 import sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 as mla_gfx950
 import sglang.kernels.ops.attention.dsa.triton_sparse_mla as tsm
 from sglang.kernels.ops.attention.dsa import sparse_mla_prefill_gfx950
+from sglang.kernels.ops.attention.dsa.aiter_sparse_mla_prefill import (
+    aiter_sparse_mla_prefill,
+    supports_aiter_sparse_mla_prefill,
+)
 from sglang.kernels.ops.attention.dsa.transform_index import (
     transform_index_page_table_dcp,
 )
@@ -33,9 +37,9 @@ from sglang.srt.layers.attention.dsa import dsa_backend_hip
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=35, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=45, stage="base-a-jit-kernel-unit", runner_config="amd")
 # backend-specific: the topk_length prefill path is gfx950-only.
-register_amd_ci(est_time=35, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd-mi35x")
 pytestmark = pytest.mark.skipif(not is_hip(), reason="ROCm only")
 
 _IS_GFX950 = is_hip() and _is_gfx950_sparse_mla_fp8(
@@ -534,6 +538,100 @@ def test_dcp_partial_reads_the_indexer_local_slots():
     assert torch.equal(torch.isfinite(lse), finite)
     torch.testing.assert_close(lse[finite], lse_ref[finite], rtol=0, atol=1e-3)
     torch.testing.assert_close(o.float(), o_ref, rtol=0, atol=3e-2)
+
+
+def _aiter_prefill_inputs(heads, rows, topk=2048):
+    """Raw fp8 576-wide KV with causal-prefill holes: row r keeps r + 1 scattered
+    slots (capped at topk), rows 10-13 keep all topk, and row 3 has no key."""
+    torch.manual_seed(heads + rows)
+    kv = (
+        torch.randn(1 << 15, 1, 576, device="cuda")
+        .clamp_(-2, 2)
+        .to(torch.float8_e4m3fn)
+    )
+    q = torch.randn(rows, heads, 576, device="cuda", dtype=torch.bfloat16)
+    indices = torch.randint(
+        0, kv.shape[0], (rows, topk), device="cuda", dtype=torch.int32
+    )
+    keep = torch.arange(1, rows + 1, device="cuda").clamp(max=topk)
+    keep[10:14] = topk
+    rank = torch.rand(rows, topk, device="cuda").argsort(dim=1).argsort(dim=1)
+    indices[rank >= keep[:, None]] = -1
+    indices[3] = -1
+    return q, kv, indices
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("q_joined", [True, False])
+def test_aiter_sparse_mla_prefill_matches_reference(
+    heads, q_dtype, q_joined, monkeypatch
+):
+    aiter_sparse_mla = pytest.importorskip("aiter.ops.triton.attention.sparse_mla")
+
+    # sparse_mla_fwd falls back to AITER's generic kernel when the gfx950 fp8 one
+    # returns None; both are correct, only the fp8 one is the point of the path.
+    # _sparse_mla_fwd_gfx950_fp8 is not public AITER API: a rename fails this test.
+    fast_results = []
+    fast_kernel = aiter_sparse_mla._sparse_mla_fwd_gfx950_fp8
+
+    def spy(*args, **kwargs):
+        fast_results.append(fast_kernel(*args, **kwargs))
+        return fast_results[-1]
+
+    monkeypatch.setattr(aiter_sparse_mla, "_sparse_mla_fwd_gfx950_fp8", spy)
+    rows = _cu_count(torch.device("cuda")) + 64
+    q, kv, indices = _aiter_prefill_inputs(heads, rows)
+    q = q.to(q_dtype)
+    # joined: adjacent slices of one buffer, as the ROCm MLA path hands them over
+    q_nope, q_rope = q[..., :512], q[..., 512:]
+    if not q_joined:
+        q_nope, q_rope = q_nope.contiguous(), q_rope.contiguous()
+    sm_scale = 576**-0.5
+    assert supports_aiter_sparse_mla_prefill(q_nope, q_rope, kv, indices, 2048)
+
+    out = aiter_sparse_mla_prefill(q_nope, q_rope, kv, indices, sm_scale)
+    assert len(fast_results) == 1 and fast_results[0] is not None
+    triton_out = triton_sparse_mla_fwd(
+        q_nope, q_rope, kv, indices.unsqueeze(1), sm_scale, 512
+    ).squeeze(0)
+    ref, _ = _sparse_mla_reference(q, kv, indices, sm_scale, 512)
+
+    assert out.shape == (rows, heads, 512) and out.dtype == torch.bfloat16
+    assert torch.all(out[3] == 0), "a row with no key must return zeros, as Triton"
+    keep = torch.arange(rows, device="cuda") != 3
+    err = ((out[keep].float() - ref[keep]).norm() / ref[keep].norm()).item()
+    triton_err = (
+        (triton_out[keep].float() - ref[keep]).norm() / ref[keep].norm()
+    ).item()
+    # Both paths run fp8 dots; AITER scales a bf16 q per tile, Triton casts it.
+    assert err <= 1.25 * triton_err, (err, triton_err)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
+def test_aiter_sparse_mla_prefill_declines_unmeasured_shapes():
+    rows = _cu_count(torch.device("cuda")) + 1
+    q, kv, indices = _aiter_prefill_inputs(16, rows)
+    q_nope, q_rope = q[..., :512], q[..., 512:]
+    assert supports_aiter_sparse_mla_prefill(q_nope, q_rope, kv, indices, 513)
+    # rows of at most 512 keys (Triton's topk_length path), heads outside {8, 16},
+    # a top-k that is not a power of two, a batch the split-K path owns, a bf16
+    # cache, no rope part
+    assert not supports_aiter_sparse_mla_prefill(q_nope, q_rope, kv, indices, 512)
+    assert not supports_aiter_sparse_mla_prefill(
+        q_nope[:, :12], q_rope[:, :12], kv, indices, 2048
+    )
+    assert not supports_aiter_sparse_mla_prefill(
+        q_nope, q_rope, kv, torch.cat([indices, indices[:, :2]], dim=1), 2048
+    )
+    assert not supports_aiter_sparse_mla_prefill(
+        q_nope[:-1], q_rope[:-1], kv, indices[:-1], 2048
+    )
+    assert not supports_aiter_sparse_mla_prefill(
+        q_nope, q_rope, kv.to(torch.bfloat16), indices, 2048
+    )
+    assert not supports_aiter_sparse_mla_prefill(q_nope, None, kv, indices, 2048)
 
 
 if __name__ == "__main__":
