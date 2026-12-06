@@ -6,19 +6,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
-    get_serving,
-    get_spec,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
     mamba_track_grid,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
-from sglang.srt.utils.weight_versions import (
-    WeightVersionEvent,
-    WeightVersionSpans,
-    truncate_weight_version_events,
-)
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -47,31 +40,16 @@ ScheduleBatch -> ForwardBatch
   It is constructed directly from a ScheduleBatch by `ForwardBatch.init_new`.
 """
 
-import copy
 import dataclasses
 import logging
-import re
+import operator
 import sys
-import weakref
 from array import array
-from concurrent.futures import Future
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from http import HTTPStatus
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Dict,
-    List,
-    Mapping,
-    NamedTuple,
-    Optional,
-    Set,
-    Tuple,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
 
 import msgspec
-import numpy as np
 import torch
 
 from sglang.srt.beam_search.batch_tail import (
@@ -83,31 +61,13 @@ from sglang.srt.beam_search.batch_tail import (
     strip_beam_tail,
 )
 from sglang.srt.beam_search.fork import free_member_rows
-from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
-from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
-from sglang.srt.managers.embed_types import PositionalEmbeds
-from sglang.srt.managers.kv_hints import KvHintsEnvelope
-from sglang.srt.managers.req_types import (
-    FINISH_ABORT,
-    FINISH_LENGTH,
-    FINISH_MATCHED_STR,
-    FINISH_MATCHED_TOKEN,
-    FINISHED_MATCHED_REGEX,
-    MM_PAD_SHIFT_VALUE,
-    BaseFinishReason,
-    MultimodalDataItem,
-    MultimodalInputs,
-    ReturnHiddenStatesMode,
-    SamplingLogprobsMode,
-    TokenIdRows,
-    get_return_hidden_states_mode,
-)
+from sglang.srt.managers.decode_rows import DecodeRows
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -117,60 +77,35 @@ from sglang.srt.mem_cache.allocation import (
     alloc_tracking_slots,
     retire_window,
 )
-from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
+from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
-from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    CacheRequestHandle,
-    TreeLock,
-)
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
-from sglang.srt.mem_cache.common import (
-    RetractionBackup,
-    evict_from_tree_cache,
-    match_kv_cache,
-)
+from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
+from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.observability.metrics_collector import (
-    DPBalanceStats,
-    DPCooperationInfo,
-    SchedulerMetricsCollector,
-)
-from sglang.srt.observability.req_time_stats import (
-    APIServerReqTimeStats,
-    DPControllerReqTimeStats,
-    SchedulerReqTimeStats,
-)
-from sglang.srt.sampling.logit_bias import LogitBiasEntries
-from sglang.srt.sampling.sampler_params import SamplerParams
+from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 if TYPE_CHECKING:
-    from typing import Any, Dict
+    from typing import Any
 
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.engram_staging import StagedRows
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
-    from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
-    from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
-    from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
-    from sglang.srt.sampling.custom_logit_processor import PageGuardState
-    from sglang.srt.session.session_controller import Session
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -181,16 +116,6 @@ def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
     for req in reqs:
         mode = max(mode, req.return_hidden_states_mode)
     return mode
-
-
-@lru_cache(maxsize=1)
-def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
-    if vocab_size > MM_PAD_SHIFT_VALUE:
-        raise ValueError(
-            f"Model vocab_size ({vocab_size}) exceeds MM_PAD_SHIFT_VALUE ({MM_PAD_SHIFT_VALUE}). "
-            f"MM pad_values may overlap with valid token IDs. "
-            f"Please increase MM_PAD_SHIFT_VALUE in req_types.py."
-        )
 
 
 def split_cached_prefix_by_tier(
@@ -2029,7 +1954,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Batch configs
     model_config: ModelConfig = None
-    enable_overlap: bool = False
 
     # Device
     device: str = "cuda"
@@ -2047,6 +1971,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    # Carries an external-linker load verdict around the PP ring.
+    pp_linker_load: bool = False
 
     # Tracks process_prefill_chunk() on the original scheduler batch only.
     prefill_chunk_processed: bool = False
@@ -2054,6 +1980,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The requests this batch was launched with; the in-flight counts are kept
     # over these.
     launched_reqs: Optional[Tuple[Req, ...]] = None
+
+    # The last decode step's rows of this running batch, which the next decode
+    # step of the same requests in the same slots reuses. Only ever replaced,
+    # never mutated: in-flight launches still read the rows they launched with.
+    decode_rows: Optional[DecodeRows] = None
 
     # For DP attention
     inner_idle_batch: Optional[ScheduleBatch] = None
@@ -2072,6 +2003,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     forward_iter: Optional[int] = None
     launch_ts: Optional[float] = None
     after_idle_gap: bool = False
+    # The step every attention-DP rank launches together (see DPStepCounter);
+    # None when no MLP-sync gather numbered this step.
+    dp_step_id: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -2235,7 +2169,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
         tree_cache: BasePrefixCache,
         model_config: ModelConfig,
-        enable_overlap: bool,
         spec_algorithm: SpeculativeAlgorithm,
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
@@ -2250,7 +2183,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             tree_cache=tree_cache,
             model_config=model_config,
-            enable_overlap=enable_overlap,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
             device=req_to_token_pool.device,
@@ -2273,6 +2205,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def is_empty(self):
         return len(self.reqs) == 0
 
+    def num_prefill_rows(self) -> int:
+        """The leading rows of the batch that prefill; the rest decode. 0 unless the
+        batch extends."""
+        if not self.forward_mode.is_extend_without_speculative():
+            return 0
+        if self.forward_mode.is_mixed():
+            return len(self.reqs) - len(self.mix_running_indices_cpu)
+        if self.decoding_reqs is not None:
+            return 0
+        return len(self.reqs)
+
     def add_inflight_step(self) -> None:
         self.launched_reqs = tuple(self.reqs)
         for req in self.launched_reqs:
@@ -2291,8 +2234,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return (
             self.has_grammar
             and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_grammar_overlap()
+            and not self.spec_algorithm.supports_sampling_barrier()
         )
+
+    def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
+        """Whether a custom logit processor reads req.output_ids, which only result
+        processing extends, without the sampling barrier's pending output ids. A
+        speculative mixed step calls the barrier for grammar only."""
+        info = self.sampling_info
+        if info is None or not info.facts.custom_logit_processor:
+            return False
+        if not self.spec_algorithm.is_none() and (
+            mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
+        ):
+            return True
+        return has_first_row_only_processor(info)
 
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]
@@ -2424,7 +2380,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = [r.get_extend_ids() for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
@@ -2993,24 +2949,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             else [self.reqs[i] for i in selected_indices]
         )
 
-        if self.spec_algorithm.is_none():
-            new_pages = sum(
-                1 for r in requests if r.kv.kv_committed_len % page_size == 0
-            )
-            return new_pages * page_size + num_beam_member_rows(requests)
-
-        return self._new_tokens_required_next_decode_spec_v2(requests, page_size)
-
-    def _new_tokens_required_next_decode_spec_v2(self, requests, page_size):
-        """Tight estimate matching eagle_utils.eagle_prepare_for_decode allocation."""
-        reserve = get_alloc_reserve_per_decode()
-        total = 0
-        for r in requests:
-            x = max(0, r.kv.kv_committed_len + reserve - r.kv.kv_allocated_len)
-            cur = r.kv.kv_allocated_len
-            nxt = cur + x
-            total += ceil_align(nxt, page_size) - ceil_align(cur, page_size)
-        return total
+        allocated_lens, target_lens, _ = decode_alloc_targets(
+            requests, page_size=page_size
+        )
+        return sum(
+            ceil_align(target, page_size) - ceil_align(allocated, page_size)
+            for allocated, target in zip(allocated_lens, target_lens)
+        ) + num_beam_member_rows(requests)
 
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
@@ -3207,8 +3152,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_sampler_params(SamplerParams.empty(self.device))
-        self.sampling_info.set_seeds_and_mask_rows([])
+        self.sampling_info.set_launch_state(
+            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        )
 
     def _alloc_tracking_slots(self, candidates: List[Tuple[Req, int]]) -> List[bool]:
         return alloc_tracking_slots(
@@ -3358,7 +3304,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.req_pool_indices_cpu,
             )
 
-        if get_exec().mamba.enable_mamba_extra_buffer:
+        if get_exec().mamba.enable_mamba_decode_tracking:
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
@@ -3378,7 +3324,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             self.mamba_track_mask_next_cpu = (
                 (track_remainders_cpu == mamba_track_interval - 1).tolist()
-                if self.enable_overlap
+                if get_schedule().launches_before_result
                 else None
             )
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
@@ -3391,6 +3337,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask = track_mask_cpu.pin_memory().to(
                 device=self.device, non_blocking=True
             )
+        elif self.mamba_track_mask is not None or self.mamba_track_mask_cpu is not None:
+            # An intact prefill batch can still point at its prompt checkpoint.
+            self.mamba_track_mask = None
+            self.mamba_track_indices = None
+            self.mamba_track_seqlens = None
+            self.mamba_track_buffer_indices = None
+            self.mamba_track_mask_cpu = None
+            self.mamba_track_mask_next_cpu = None
+            self.mamba_decode_batch_idx_cpu = None
 
     def filter_batch(
         self,
@@ -3415,6 +3370,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            # Release the requests the decode rows hold.
+            self.decode_rows = None
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
@@ -3423,11 +3380,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
-        keep_indices_device = torch.tensor(
-            keep_indices,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        keep_indices_device = direct_load_back_ints_to_device(
+            keep_indices, self.device, non_blocking=True
+        )
 
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = self.encoder_lens[keep_indices_device]
@@ -3557,6 +3512,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             reqs=self.reqs[:],
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
+            pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,
             req_to_token_pool=self.req_to_token_pool,
@@ -3584,7 +3540,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
-            enable_overlap=self.enable_overlap,
             mamba_track_indices=self.mamba_track_indices,
             mamba_track_buffer_indices=self.mamba_track_buffer_indices,
             mamba_track_mask=self.mamba_track_mask,
@@ -3601,6 +3556,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             forward_iter=self.forward_iter,
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
+            dp_step_id=self.dp_step_id,
             extend_num_tokens=self.extend_num_tokens,
         )
 
@@ -3673,7 +3629,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     and not self.tree_cache.supports_prefix_sharing()
                 ):
                     pre_len = self.prefix_lens[idx]
-                    if self.enable_overlap:
+                    if get_schedule().launches_before_result:
                         # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
                         if req.extend_batch_idx < 2:
                             continue
@@ -3686,6 +3642,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                             self._evict_swa(req, pre_len)
                     else:
                         self._evict_swa(req, pre_len)
+                elif (
+                    self.forward_mode.is_extend()
+                    and req.kv.holds_kv
+                    and req.session is not None
+                    and req.session.streaming
+                ):
+                    # A streaming session chunk extends the session's own row on a
+                    # prefix-sharing cache; it retires SWA behind the window as decode
+                    # does, otherwise a long session holds every SWA row it wrote and
+                    # concurrent sessions exhaust the SWA pool. Later chunks of a plain
+                    # chunked prefill also hold their row but keep their SWA until
+                    # decode. Under overlap the previous extend of this row may still
+                    # be in flight.
+                    pre_len = self.prefix_lens[idx]
+                    chunk = get_schedule().chunked_prefill_size
+                    if get_schedule().launches_before_result and chunk > 0:
+                        pre_len -= chunk
+                    self._evict_swa(req, pre_len)
             self.token_to_kv_pool_allocator.free_group_end()
 
     def _evict_swa(self, req: Req, pre_len: int, *, eviction_interval: int = 1):
@@ -3699,6 +3673,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             f"ScheduleBatch(forward_mode={self.forward_mode.name if self.forward_mode else 'None'}, "
             f"#req={(len(self.reqs))})"
         )
+
+
+@lru_cache(maxsize=None)
+def schedule_batch_field_names(cls: type) -> Tuple[str, ...]:
+    """The dataclass field names of a ScheduleBatch class, computed once."""
+    return tuple(f.name for f in dataclasses.fields(cls))
+
+
+@lru_cache(maxsize=None)
+def _schedule_batch_field_getter(cls: type):
+    return operator.itemgetter(*schedule_batch_field_names(cls))
+
+
+def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
+    """Every field value of ``batch``, in field order (the per-step snapshot of the
+    overlap scheduler), read in one C-level call."""
+    try:
+        return _schedule_batch_field_getter(type(batch))(batch.__dict__)
+    except KeyError:
+        # A field never assigned on this instance reads as None.
+        fields = batch.__dict__
+        names = schedule_batch_field_names(type(batch))
+        return tuple(fields.get(name) for name in names)
 
 
 class NextBatchPlan(msgspec.Struct):
