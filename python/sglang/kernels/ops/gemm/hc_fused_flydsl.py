@@ -148,6 +148,7 @@ def _hc_down_fused(
     K: fx.Constexpr[int],
     SPLIT: fx.Constexpr[int],
     SS_OUT: fx.Constexpr[bool],
+    LOAD_AHEAD: fx.Constexpr[bool],
 ):
     """H[M,K] against packed down[R,K] -> P[SPLIT,M,R] FP32 split-K partials.
 
@@ -179,12 +180,23 @@ def _hc_down_fused(
                         w, (nt * (K // 32) + k0 + ki) * _FRAG + lane * 8, 8, fx.BFloat16
                     )
                 )
-            for j in range_constexpr(len(bvs)):
-                kcol = (k0 + g + j) * 32 + lane // 16 * 8
-                for t in range_constexpr(mt):
-                    row = t * _MFMA_M + row_a
-                    av = _load(a, a_offset(row, kcol), 8, fx.BFloat16)
-                    accs[t] = _mfma(av, bvs[j], accs[t])
+            if const_expr(LOAD_AHEAD):
+                avs = []
+                for j in range_constexpr(len(bvs)):
+                    kcol = (k0 + g + j) * 32 + lane // 16 * 8
+                    for t in range_constexpr(mt):
+                        row = t * _MFMA_M + row_a
+                        avs.append(_load(a, a_offset(row, kcol), 8, fx.BFloat16))
+                for j in range_constexpr(len(bvs)):
+                    for t in range_constexpr(mt):
+                        accs[t] = _mfma(avs[j * mt + t], bvs[j], accs[t])
+            else:
+                for j in range_constexpr(len(bvs)):
+                    kcol = (k0 + g + j) * 32 + lane // 16 * 8
+                    for t in range_constexpr(mt):
+                        row = t * _MFMA_M + row_a
+                        av = _load(a, a_offset(row, kcol), 8, fx.BFloat16)
+                        accs[t] = _mfma(av, bvs[j], accs[t])
         for t in range_constexpr(mt):
             for i in range_constexpr(4):
                 row = t * _MFMA_M + lane // 16 * 4 + i
@@ -276,6 +288,7 @@ def _hc_up_fused(
     M: fx.Constexpr[int],
     N: fx.Constexpr[int],
     R: fx.Constexpr[int],
+    LOAD_AHEAD: fx.Constexpr[bool],
 ):
     """T[M,R] against interleaved up[N,R]; gate sigmoid * (H * s_b * (1 + w)), mean over HC."""
     tid = gpu.thread_id("x")
@@ -339,20 +352,43 @@ def _hc_up_fused(
                 bvs.append(
                     _load(w, (nt * steps + ki) * _FRAG + lane * 8, 8, fx.BFloat16)
                 )
-        for j in range_constexpr(len(bvs)):
-            ki = g + j
-            for t in range_constexpr(mt):
-                row = t * _MFMA_M + row_a
-                av = fx.Vector(
-                    lds_vec_load(
-                        base,
-                        fx.Int32(row * rpad + ki * 32 + lane // 16 * 8) * fx.Int32(2),
-                        fx.Vector.make_type(8, fx.BFloat16),
-                        fx.BFloat16,
-                        align=16,
+        if const_expr(LOAD_AHEAD):
+            avs = []
+            for j in range_constexpr(len(bvs)):
+                ki = g + j
+                for t in range_constexpr(mt):
+                    row = t * _MFMA_M + row_a
+                    avs.append(
+                        fx.Vector(
+                            lds_vec_load(
+                                base,
+                                fx.Int32(row * rpad + ki * 32 + lane // 16 * 8)
+                                * fx.Int32(2),
+                                fx.Vector.make_type(8, fx.BFloat16),
+                                fx.BFloat16,
+                                align=16,
+                            )
+                        )
                     )
-                )
-                accs[t] = _mfma(av, bvs[j], accs[t])
+            for j in range_constexpr(len(bvs)):
+                for t in range_constexpr(mt):
+                    accs[t] = _mfma(avs[j * mt + t], bvs[j], accs[t])
+        else:
+            for j in range_constexpr(len(bvs)):
+                ki = g + j
+                for t in range_constexpr(mt):
+                    row = t * _MFMA_M + row_a
+                    av = fx.Vector(
+                        lds_vec_load(
+                            base,
+                            fx.Int32(row * rpad + ki * 32 + lane // 16 * 8)
+                            * fx.Int32(2),
+                            fx.Vector.make_type(8, fx.BFloat16),
+                            fx.BFloat16,
+                            align=16,
+                        )
+                    )
+                    accs[t] = _mfma(av, bvs[j], accs[t])
     for t in range_constexpr(mt):
         for i in range_constexpr(4):
             row = t * _MFMA_M + lane // 16 * 4 + i
@@ -393,11 +429,13 @@ def _launch(
     NP: fx.Constexpr[int],
     SS_OUT: fx.Constexpr[bool],
     EPS: fx.Constexpr[float],
+    DOWN_LOAD_AHEAD: fx.Constexpr[bool],
+    UP_LOAD_AHEAD: fx.Constexpr[bool],
     stream: fx.Stream,
 ):
     # With SS_OUT, one extra CTA per row tile computes the sums of squares.
     ss_ctas = (M + _MFMA_M - 1) // _MFMA_M if SS_OUT else 0
-    _hc_down_fused(H, D, P, SS, M, R, K, S, SS_OUT).launch(
+    _hc_down_fused(H, D, P, SS, M, R, K, S, SS_OUT, DOWN_LOAD_AHEAD).launch(
         grid=(R // 16 + ss_ctas, S), block=(64,), stream=stream
     )
     _hc_reduce_fused(P, SS, T, G, SC, M, R, RL, NI, K, S, NP, EPS).launch(
@@ -405,7 +443,7 @@ def _launch(
         block=(_REDUCE_THREADS,),
         stream=stream,
     )
-    _hc_up_fused(T, U, H, SC, W1, O, M, K, RL).launch(
+    _hc_up_fused(T, U, H, SC, W1, O, M, K, RL, UP_LOAD_AHEAD).launch(
         grid=(K // (16 * _UP_WAVES),), block=(64 * _UP_WAVES,), stream=stream
     )
 
@@ -448,11 +486,25 @@ def hc_fused_shapes_supported(k, r):
     )
 
 
+def _select_load_ahead(m, k, r, ni, dtype, has_sumsq):
+    """Conservative gfx950 schedule for measured Qwen HC sites.
+
+    Use actual rows, not compilation buckets: neighbouring sizes were not timed.
+    The fused caller already gates on gfx950 and the opt-in fused-HC flag.
+    """
+    if (k, r, ni) != (10240, 320, 4) or dtype != torch.bfloat16:
+        return False, False
+    return m == 64 and has_sumsq, m in (80, 112)
+
+
 def hc_fused_mix(h, weights: HcFusedWeights, sumsq=None):
     """One HC site on residual h [M, K]: (mixed [M, K/HC] BF16, inject logits [M, NI] FP32
     or None). ``sumsq`` is the [M, HC * NP] partial sums of squares ``hc_apply_inject``
     returned for h; None makes the down kernel compute them."""
     m, k = h.shape
+    down_load_ahead, up_load_ahead = _select_load_ahead(
+        m, k, weights.r, weights.ni, h.dtype, sumsq is not None
+    )
     # Buffers hold the padded rows; past m, h and sumsq read as zero.
     mb = _bucket_rows(m)
     dev = h.device
@@ -482,6 +534,8 @@ def hc_fused_mix(h, weights: HcFusedWeights, sumsq=None):
         np_,
         ss_out,
         weights.eps,
+        bool(down_load_ahead),
+        bool(up_load_ahead),
     )
     _dispatch(
         _launch, constexprs,
@@ -577,7 +631,26 @@ def prewarm_hc_fused(weights: HcFusedWeights, k, device):
     """Compile one weight shape for every row bucket, with both sums-of-squares sources
     and, given inject rows, the combine. FlyDSL caches the kernels on disk."""
     f32 = torch.float32
-    for m in HC_FUSED_ROW_BUCKETS:
+    # Exact-row scheduling can select different variants inside one bucket. Keep
+    # the bucket representatives, then add one row count for each missing choice.
+    rows = list(HC_FUSED_ROW_BUCKETS)
+
+    def schedule_key(m):
+        return (
+            _bucket_rows(m),
+            *(
+                _select_load_ahead(m, k, weights.r, weights.ni, torch.bfloat16, ss)
+                for ss in (False, True)
+            ),
+        )
+
+    seen = {schedule_key(m) for m in rows}
+    for m in range(1, _MAX_ROWS + 1):
+        key = schedule_key(m)
+        if key not in seen:
+            rows.append(m)
+            seen.add(key)
+    for m in rows:
         h = torch.zeros((m, k), device=device, dtype=torch.bfloat16)
         _, g = hc_fused_mix(h, weights)
         sumsq = torch.zeros((m, k // _INJECT_BLOCK), device=device, dtype=f32)
