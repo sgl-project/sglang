@@ -1,3 +1,4 @@
+import functools
 import logging
 
 import torch
@@ -251,3 +252,9 @@ class PackWeightMethod:
             self.transpose_dims,
             is_conv1d=self.is_conv1d,
         )
+
+
+@functools.lru_cache(maxsize=None)
+def cpu_fp8_w8a8_available() -> bool:
+    """Whether FP8 linear/MoE layers should use W8A8 instead of weight-only W8A16."""
+    return cpu_has_amx_support() and torch.ops.sgl_kernel.fp8_w8a8_supported_cpu()
