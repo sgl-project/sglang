@@ -642,6 +642,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     "Mooncake package does not support ReplicateConfig.group_ids. "
                     "Falling back to the existing batch_put_from path."
                 )
+            # Mooncake places every object on a random segment, so a prefix is
+            # striped over all segments and losing any one of them cuts nearly
+            # every prefix at its first missing page. Co-locating each write
+            # batch on one segment bounds the loss to that segment's batches.
+            self.colocate_write_batches = bool(
+                extra_config and extra_config.get("colocate_write_batches")
+            )
+            if self.colocate_write_batches and not self._replicate_config_supports(
+                "placement_affinity_ids"
+            ):
+                logger.warning(
+                    "colocate_write_batches is enabled, but the installed Mooncake "
+                    "package does not support ReplicateConfig.placement_affinity_ids. "
+                    "Writes keep Mooncake's default placement."
+                )
+                self.colocate_write_batches = False
             rank_scale_factor = storage_config.tp_size * storage_config.pp_size
 
             per_rank_global_segment_size = (
@@ -1504,6 +1520,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return {}
 
         exist_result = self._batch_exist(all_key_strs) if is_set else None
+        # Every rank and pool sees the same first page, so the whole write
+        # batch shares one placement affinity.
+        placement_affinity_id = (
+            self._tag_keys(transfers[0].keys)[0]
+            if is_set and self.colocate_write_batches
+            else None
+        )
         for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
@@ -1545,6 +1568,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         if session_id and self._supports_session_ids
                         else None
                     ),
+                    placement_affinity_id=placement_affinity_id,
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
@@ -1860,6 +1884,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     set_buffer_ptrs,
                     set_buffer_sizes,
                     self._filter_group_ids(group_ids, set_indices),
+                    placement_affinity_id=(
+                        keys[0] if self.colocate_write_batches else None
+                    ),
                 )
                 end_time = time.perf_counter()
 
@@ -2052,6 +2079,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
         session_ids: Optional[List[str]] = None,
+        placement_affinity_id: Optional[str] = None,
     ) -> List[int]:
         config = None
         if self._can_use_group_semantics() and group_ids is not None:
@@ -2065,6 +2093,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if session_ids is not None:
             config = config or self._replicate_config_cls()
             config.session_ids = session_ids
+        if placement_affinity_id is not None:
+            config = config or self._replicate_config_cls()
+            config.placement_affinity_ids = [placement_affinity_id] * len(key_strs)
 
         if self._uses_multi_buffer(buffer_ptrs):
             config = config or self._replicate_config_cls()

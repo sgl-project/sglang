@@ -77,6 +77,7 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         store.unified_chunk_spans = None
         store.enable_storage_metrics = False
         store._use_group_semantics = False
+        store.colocate_write_batches = False
         return store
 
     @staticmethod
@@ -141,7 +142,14 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
 
         written = []
 
-        def put(keys, pointers, sizes, group_ids, session_ids=None):
+        def put(
+            keys,
+            pointers,
+            sizes,
+            group_ids,
+            session_ids=None,
+            placement_affinity_id=None,
+        ):
             written.extend(keys)
             return [0] * len(keys)
 
@@ -203,7 +211,14 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
                 )
                 written = []
 
-                def put(keys, pointers, sizes, group_ids, session_ids=None):
+                def put(
+                    keys,
+                    pointers,
+                    sizes,
+                    group_ids,
+                    session_ids=None,
+                    placement_affinity_id=None,
+                ):
                     written.extend(keys)
                     return [0] * len(keys)
 
