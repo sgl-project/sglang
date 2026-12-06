@@ -7,6 +7,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.runtime_context import get_parallel
@@ -188,6 +189,7 @@ class TestOutputRankHostCache(CustomTestCase):
         pp_size=1,
         stage_start_layer=0,
         stage_end_layer=None,
+        num_fused_shared_experts=0,
     ):
         if stage_end_layer is None:
             stage_end_layer = self.NUM_LAYERS
@@ -223,7 +225,7 @@ class TestOutputRankHostCache(CustomTestCase):
                 SimpleNamespace(hf_text_config=hf_text_config),
                 num_tokens=self.NUM_TOKENS,
                 max_running_requests=4,
-                num_fused_shared_experts=0,
+                num_fused_shared_experts=num_fused_shared_experts,
                 stage_start_layer=stage_start_layer,
                 stage_end_layer=stage_end_layer,
                 device="cpu",
@@ -274,6 +276,29 @@ class TestOutputRankHostCache(CustomTestCase):
         self.assertIsNone(self._run_forward(other_rank, topk))
         with self.assertRaises(RuntimeError):
             self._read(other_rank)
+
+    def test_shared_column_appended_after_routing_is_not_returned(self):
+        """A Qwen-style layout fuses one shared expert that the MoE block
+        appends after routing, so the router captures routed ids only while the
+        device buffer is sized for the fused count. The returned routed experts
+        must be the same as for a model that does not fuse."""
+        layout = SharedExpertsConfig(num_fused_shared_experts=1, appended_by_layer=True)
+        self.assertEqual(layout.num_shared_topk_slots, 0)
+        topk = torch.randint(
+            0,
+            64,
+            (len(self.OUT_CACHE_LOC), self.NUM_LAYERS, self.K),
+            dtype=torch.int32,
+        )
+        read = {}
+        for fused in (0, layout.num_fused_shared_experts):
+            with self.subTest(num_fused_shared_experts=fused):
+                cap = self._capturer(attn_tp_rank=0, num_fused_shared_experts=fused)
+                self.assertEqual(cap.device_topk_size, self.K + fused)
+                self.assertIsNone(self._run_forward(cap, topk))
+                read[fused] = self._read(cap)
+        self.assertTrue(torch.equal(read[1], read[0]))
+        self.assertTrue(torch.equal(read[1], topk[1:4]))
 
     def test_scattered_other_rank_only_joins_the_all_gather(self):
         """Under DeepEP every rank must join each layer's all-gather, or the
