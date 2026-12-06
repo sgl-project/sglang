@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use super::glm53::valid_documents;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, normalize_tools, pydantic_bool, split_continuation,
+    continues_final_message, engine_message, normalize_tools, split_continuation,
 };
+use crate::py::pydantic_bool;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
