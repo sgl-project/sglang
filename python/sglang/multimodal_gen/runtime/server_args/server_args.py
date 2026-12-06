@@ -388,6 +388,7 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Pre-quantized transformer weights: safetensors file/directory or GGUF file.
     transformer_weights_path: str | None = None
+    minimax_h3_window_count: int | None = None
     # path to precomputed MiniMax H3 AdaLN outputs for inference-only serving.
     minimax_h3_adaln_cache_path: str | None = None
     # None lets the model choose; False explicitly keeps resident projections.
@@ -2346,6 +2347,11 @@ class ServerArgs(DisaggServerArgsMixin):
                 "server, each request on its task's; the automatic memory "
                 "policy keeps both resident when they fit)."
             ),
+        )
+        parser.add_argument(
+            "--minimax-h3-window-count",
+            type=int,
+            help="Number of temporal windows for experimental MiniMax H3 T2VA (2 or more).",
         )
         parser.add_argument(
             "--minimax-h3-adaln-online",
