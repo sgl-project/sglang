@@ -24,6 +24,12 @@ _SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 _SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
+_SM100_103 = frozenset(
+    {
+        CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
+        CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
+    }
+)
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
 for _name, _backend in (
@@ -850,5 +856,13 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.router_gate_matvec_cuda:router_gate_matvec_cuda",
         capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.hc_mix_sm100",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.hc_mix_sm100:hc_mix_sm100",
+        capabilities=_SM100_103,
     )
 )
