@@ -2,20 +2,21 @@
 
 FP on integer-valued bf16 data is exact (the cast scale and the fp16 sums are), so it is checked bitwise
 against the torch sum; the quantized levels are checked for error size, for every rank gathering the same
-bytes, and for halo rows bitwise equal to the rows their owner reduced. Calls of one kind in a row raise.
+bytes, for halo rows bitwise equal to the rows their owner reduced, and for a segmented all-gather placing
+the same bytes as a plain one. Calls of one kind in a row raise, and so do calls past the buffer or its
+tile slots, misaligned or empty tensors, and a group the op does not serve (checked before any build).
 """
 
 import multiprocessing
 import socket
 import time
 import unittest
+from unittest import mock
 
 import torch
 import torch.distributed as dist
 
-from sglang.srt.distributed.device_communicators.quick_all_reduce import (
-    qr_rocm_arch_available,
-)
+from sglang.kernels.ops.communication import quick_rs_ag_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -141,6 +142,53 @@ def _check_fp_and_raw(qr, rank, world_size, device):
     narrow = full[:, :32].contiguous()
     _expect_raises(lambda: qr.reduce_scatter(narrow, halo_rows=1), "multiples of 128")
 
+    # a contiguous view 2 B into an allocation: the kernels move 16 B atoms
+    spare = torch.empty(full.numel() + 8, dtype=torch.bfloat16, device=device)
+    misaligned = spare[1 : 1 + full.numel()].view(full.shape)
+    _expect_raises(lambda: qr.reduce_scatter(misaligned), "aligned to 16")
+    _expect_raises(
+        lambda: qr.all_gather(rs, out=spare[1 : 1 + full.numel()].view(full.shape)),
+        "aligned to 16",
+    )
+    empty = torch.empty((0, FP_HIDDEN), dtype=torch.bfloat16, device=device)
+    _expect_raises(lambda: qr.reduce_scatter(empty), "empty input")
+    _expect_raises(lambda: qr.all_gather(empty), "empty input")
+
+
+def _check_limits(rank, world_size, device):
+    """Calls past the buffer or its tile slots raise; a halo exactly the size of the reserve still runs."""
+    from sglang.kernels.ops.communication import quick_rs_ag_hip as m
+
+    # the C++ entry point validates its arguments before allocating anything
+    for bad in (0, (1 << 30) + 1):
+        _expect_raises(lambda: m._module().init(world_size, rank, bad), "max_bytes")
+    _expect_raises(lambda: m._module().init(3, 0, 1 << 20), "world size 2, 4 or 8")
+
+    # 1.5 MiB row blocks; the buffer holds W of them plus the 1 MiB halo reserve: 2.5 MiB of tiles per rank
+    rows, hidden = 768, 1024
+    reserve_rows = (1 << 20) // (hidden * 2)
+    inputs = _all_inputs(world_size, (world_size * rows, hidden), seed=4, integer=True)
+    ref = torch.stack(inputs).float().sum(0).bfloat16().to(device)
+    full = inputs[rank].to(device)
+    with m.QuickRsAg(dist.group.WORLD, full.numel() * 2, level=m.FP) as qr:
+        bigger = torch.zeros(
+            (world_size * (rows + 8), hidden), dtype=torch.bfloat16, device=device
+        )
+        _expect_raises(
+            lambda: qr.reduce_scatter(bigger), "larger than the communication buffer"
+        )
+        _expect_raises(
+            lambda: qr.reduce_scatter(full, halo_rows=reserve_rows + 1),
+            "more tiles than the flag slots",
+        )
+        halo = qr.reduce_scatter(full, halo_rows=reserve_rows)
+        lo = 0 if rank == 0 else rank * rows - reserve_rows
+        assert torch.equal(_bits(halo), _bits(ref[lo : lo + rows + reserve_rows])), (
+            "FP RS with a halo of the whole reserve"
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+
 
 def _check_quantized(level_name, rank, world_size, device):
     from sglang.kernels.ops.communication import quick_rs_ag_hip as m
@@ -180,8 +228,34 @@ def _check_quantized(level_name, rank, world_size, device):
         assert torch.equal(_bits(got.cpu()), _bits(want)), (
             f"{level_name}: halo rows differ from their owner's"
         )
-        qr.all_gather(rs)
+
+        # segmented: (n, S, H) per rank gathers into (n, W * S, H), each tile encoded once by its owner, so
+        # it places exactly the bytes a plain all-gather of the same block does
+        n, seg_rows = 3, 12
+        segs = _all_inputs(
+            world_size, (n, seg_rows, QUANT_HIDDEN), seed=3, integer=False
+        )
+        seg = qr.all_gather(segs[rank].to(device))
+        qr.reduce_scatter(full)
+        plain = qr.all_gather(segs[rank].to(device).view(n * seg_rows, QUANT_HIDDEN))
         torch.cuda.synchronize()
+        want = (
+            plain.view(world_size, n, seg_rows, QUANT_HIDDEN)
+            .transpose(0, 1)
+            .reshape(n, world_size * seg_rows, QUANT_HIDDEN)
+        )
+        assert torch.equal(_bits(seg), _bits(want)), (
+            f"{level_name}: a segmented all-gather placed other bytes"
+        )
+        for other in _gather_cpu(seg):
+            assert torch.equal(_bits(other), _bits(seg.cpu())), (
+                f"{level_name}: ranks gathered different segmented bytes"
+            )
+        seg_ref = torch.cat(segs, dim=1).float().to(device)
+        err = ((seg.float() - seg_ref).norm() / seg_ref.norm()).item()
+        assert err < QUANT_TOLERANCE[level_name], (
+            f"{level_name} segmented relative error {err}"
+        )
         dist.barrier()
 
 
@@ -206,6 +280,7 @@ def _run(rank: int, world_size: int, port: int) -> None:
             dist.barrier()
         for level_name in QUANT_TOLERANCE:
             _check_quantized(level_name, rank, world_size, device)
+        _check_limits(rank, world_size, device)
         try:
             m.QuickRsAg(dist.group.WORLD, 1 << 20, level=9)
         except ValueError:
@@ -240,9 +315,43 @@ def _spawn(test_case, world_size):
         )
 
 
+class TestQuickRsAgGate(CustomTestCase):
+    """The group checks run before the JIT build, so they need no GPU."""
+
+    def test_supported_rejects_other_world_sizes(self):
+        for world_size in (1, 3, 6, 16):
+            self.assertFalse(quick_rs_ag_hip.supported(world_size))
+
+    def test_init_rejects_before_building(self):
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"tcp://127.0.0.1:{_get_open_port()}",
+            rank=0,
+            world_size=1,
+        )
+        built = AssertionError("the JIT module was built before the checks")
+        try:
+            with mock.patch.object(quick_rs_ag_hip, "_module", side_effect=built):
+                for args, needle in (
+                    ((0,), "max_bytes"),
+                    (((1 << 30) + 1,), "max_bytes"),
+                    ((1 << 20,), "world size 2, 4 or 8"),
+                    ((1 << 20, 9), "unknown quick reduce level"),
+                ):
+                    _expect_raises(
+                        lambda: quick_rs_ag_hip.QuickRsAg(dist.group.WORLD, *args),
+                        needle,
+                    )
+        finally:
+            dist.destroy_process_group()
+
+
 class TestQuickRsAgHip(CustomTestCase):
     def _world(self, world_size):
-        if not qr_rocm_arch_available() or torch.cuda.device_count() < world_size:
+        if (
+            not quick_rs_ag_hip.supported(world_size)
+            or torch.cuda.device_count() < world_size
+        ):
             self.skipTest(f"needs {world_size} gfx94x / gfx95x GPUs")
         _spawn(self, world_size)
 

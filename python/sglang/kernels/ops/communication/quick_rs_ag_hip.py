@@ -1,17 +1,19 @@
 """Row-block reduce-scatter and all-gather on ROCm from quick all-reduce's two phases (JIT, csrc/distributed/
-quick_rs_ag_hip.cuh). Rank r owns rows [r * T / W, (r + 1) * T / W) of a (T, H) bf16 tensor; reduce_scatter
-returns that block of the group sum, all_gather reassembles the blocks. Each phase quantizes at the given level
+quick_rs_ag_hip.cuh, on the JIT codecs in csrc/distributed/quick_all_reduce/). Rank r owns rows
+[r * T / W, (r + 1) * T / W) of a (T, H) bf16 tensor; reduce_scatter returns that block of the group sum,
+all_gather reassembles the blocks. Each phase quantizes at the given level
 (sgl-kernel's QuickReduceQuantLevel), so all_gather(reduce_scatter(x)) has the error of one quick all-reduce.
 
-Coverage: world size 2, 4 or 8 on one node, bf16 data (any dtype for the RAW all-gather), at most 1 GiB per call.
+Coverage: gfx94x / gfx95x, world size 2, 4 or 8 on one node (``supported()``), bf16 data (any dtype for the RAW
+all-gather), at most 1 GiB per call, 16-byte aligned tensors.
 """
 
-import os
 from typing import Optional
 
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 _ENTRY_POINTS = (
@@ -25,28 +27,37 @@ _ENTRY_POINTS = (
 )
 FP, INT8, INT6, INT4, RAW = 0, 1, 2, 3, 4  # RAW: exact byte all-gather only
 _LEVELS = (FP, INT8, INT6, INT4, RAW)
-_AOT_QR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-    "aot",
-    "csrc",
-    "allreduce",
-)
+_WORLD_SIZES = (2, 4, 8)
+_MAX_BYTES = 1 << 30  # the kernels address the buffer with 32-bit offsets
+# Grid cap: sgl-kernel's quick all-reduce kMaxNumBlocks (304 CUs x 4).
+_MAX_BLOCKS = 304 * 4
 
 
 @cache_once
 def _module():
     return load_jit(
         "quick_rs_ag_hip",
+        _MAX_BLOCKS,
         cuda_files=["distributed/quick_rs_ag_hip.cuh"],
         cuda_wrappers=[
             (name, f"quick_rs_ag_hip::QuickRsAg::{name}") for name in _ENTRY_POINTS
         ],
-        extra_include_paths=[_AOT_QR],
+        # sgl-kernel's build defines
         extra_cuda_cflags=[
+            f"-DQR_MAX_BLOCKS={_MAX_BLOCKS}",
             "-D__HIP_NO_HALF_OPERATORS__=1",
             "-D__HIP_NO_HALF_CONVERSIONS__=1",
         ],
     )
+
+
+def supported(world_size: int) -> bool:
+    """Whether ``QuickRsAg`` serves a group of ``world_size`` on this node's GPUs: ROCm gfx94x / gfx95x,
+    world size 2, 4 or 8. Compiles nothing."""
+    if world_size not in _WORLD_SIZES:
+        return False
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith(("gfx94", "gfx95"))
 
 
 def _check_level(level: int) -> None:
@@ -67,10 +78,23 @@ class QuickRsAg:
     """
 
     def __init__(self, group, max_bytes: int, level: int = INT4):
+        self._ptr = 0
         _check_level(level)
         self.group, self.level = group, level
         self.rank, self.world_size = dist.get_rank(group), dist.get_world_size(group)
-        self._ptr = 0
+        # Checked before the JIT build, which only succeeds on a ROCm toolchain.
+        if not 0 < max_bytes <= _MAX_BYTES:
+            raise ValueError(f"max_bytes must be in (0, 1 GiB], got {max_bytes}")
+        if self.world_size not in _WORLD_SIZES:
+            raise ValueError(
+                f"quick RS/AG serves world size 2, 4 or 8, got {self.world_size}"
+            )
+        if not supported(self.world_size):
+            hip = current_arch().hip
+            raise RuntimeError(
+                "quick RS/AG needs a ROCm gfx94x / gfx95x GPU, got "
+                + (hip.gcn_arch if hip is not None else "no ROCm GPU")
+            )
         self._ptr = _module().init(self.world_size, self.rank, max_bytes)
         # Host tensors whatever the default device (the server sets it to the GPU).
         handle = torch.empty(_module().handle_bytes(), dtype=torch.uint8, device="cpu")
