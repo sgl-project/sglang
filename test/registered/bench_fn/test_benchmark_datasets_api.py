@@ -938,6 +938,22 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertTrue(all(len(row.prompt) == 1 for row in rows))
         self.assertTrue(all(row.output_len == 64 for row in rows))
 
+    def test_agentic_trace_turn_cap_rejects_negative_and_accepts_zero(self):
+        args = make_args(
+            dataset_name="agentic-trace",
+            dataset_path=self._write_agentic_trace_json(),
+            num_prompts=1,
+            agentic_max_turns=-1,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "--agentic-max-turns must be non-negative"
+        ):
+            get_dataset(args, self.tokenizer, None)
+
+        args.agentic_max_turns = 0
+        [row] = get_dataset(args, self.tokenizer, None)
+        self.assertEqual(len(row.prompt), 2)
+
     def test_agentic_trace_invalid_input_raises(self):
         args = make_args(
             dataset_name="agentic-trace",
