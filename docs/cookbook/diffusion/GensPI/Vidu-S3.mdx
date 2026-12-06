@@ -67,6 +67,30 @@ Copy the `id` from the request response and paste it at the prompt. If the serve
 
 ### Measured HTTP latency
 
+These measurements compare the indexed RMSNorm runtime `a94790d95c4b` with the Q/K runtime `2c11fd6ad568`. A subsequent change trades extra SM103 weight storage for faster dense projections. Its author measured 36.6 GiB after Editing Mini and 57.4 GiB after Avatar Mini on one GB300. [GB300 results and configuration](https://github.com/mickqian/sglang/pull/19)
+
+Refiner attention normalizes each 128-channel Q and K head and applies its learned weight in FP32. A single kernel now reads the BF16 projection, performs the ordered reduction and writes FP32 in the layout expected by the rotary kernel.
+
+| Variant | Hardware | W×H, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First requests with fusion (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Editing Mini | 1 × B200 | 832×1248, 48 | 6.036 → 5.767 | 23,810 → 23,810 | 15.47, 11.46 |
+| Avatar Mini | 1 × B200 | 768×1376, 49 | 5.905 → 5.756 | 35,898 → 35,898 | 8.24, 8.26 |
+| Editing Mini | 1 × B300 | 832×1248, 48 | 7.484 → 7.271 | 23,810 → 23,810 | 19.15, 13.23 |
+| Avatar Mini | 1 × B300 | 768×1376, 49 | 7.297 → 7.153 | 35,898 → 35,898 | 10.68, 10.78 |
+| Editing Pro | 4 × B300 | 832×1248, 48 | 4.592 → 4.460 | 26,412 → 26,412 | 16.42, 10.89 |
+| Avatar Pro | 4 × B300 | 768×1376, 49 | 4.773 → 4.758 | 31,096 → 31,096 | 10.84, 10.94 |
+
+Each version ran in two fresh processes in A/B/B/A order, with resident weights, PyTorch SDPA, seed 42 and shared disk compilation caches. Each warm median includes six completed HTTP requests and MP4 downloads. All 96 files matched the first native implementation on the same topology. The warm ranges overlapped for Avatar Mini (1 × B300), Avatar Pro (4 × B300). On one B200, 624 Q/K normalization calls in a 48-frame Editing Mini trace used 644 GPU launches and 22.4 ms, including first-use comparisons. Previously those calls used 4,368 launches and 179.2 ms, excluding the input cast outside the module. At 16,512 tokens and 32 heads, the standalone call's extra peak allocation dropped from 774 MiB to 258 MiB. In that shape, PyTorch's FP32 functional RMSNorm returned matching values with different strides, and full-graph compilation of the eager expression retained the layout but differed on 177,393 FP32 values. [Runtime and tests](https://github.com/mickqian/sglang/commit/2c11fd6ad568be78b87ba9ad1f0ac7e21feb89ae)
+
+Each first request below used an independent empty Triton cache. The checkpoint was on disk, and the driver and SGLang CUDA JIT caches were warm. The prebuild ran in a separate process using the serving assembler and covered each Q/K kernel key produced by the unseeded workers. Times exclude server startup.
+
+| Workload | Previous first requests (s) | Fused first requests (s) | First requests after prebuild (s) | Separate prebuild process (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Editing Mini, 1 × B200 | 21.14, 21.10 | 21.25, 20.98 | 20.19, 20.26 | 3.55, 3.35 |
+| Editing Pro, 4 × B300 | 32.92, 33.17 | 33.60, 33.03 | 32.36, 32.36 | 3.72, 3.68 |
+
+<Accordion title="Earlier refiner, MLP, projection and video-path measurements">
+
 The refiner uses a single CUDA kernel for RMS normalization, per-token scaling and the optional residual addition. It follows the PyTorch FP32 reduction order and rounds to BF16 immediately before the residual addition.
 
 | Variant | Hardware | W×H, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First requests with fusion (s) |
@@ -86,8 +110,6 @@ Each of the following server starts used an independent empty Triton cache with 
 | --- | ---: | ---: | ---: | ---: |
 | Editing Mini, 1 × B200 | 18.60, 24.92 | 20.89, 20.66 | 17.97, 17.92 | 8.83, 8.49 |
 | Editing Pro, 4 × B300 | 31.77, 31.30 | 32.82, 32.80 | 30.68, 30.74 | 9.71, 9.77 |
-
-<Accordion title="Earlier SwiGLU, projection and video-path measurements">
 
 The dense MLP runs its packed SwiGLU in one CUDA kernel. It computes SiLU and the gate product in FP32 and rounds the result once to BF16. The first call at each projected width on a device verifies the output against PyTorch.
 
@@ -245,6 +267,35 @@ python test/registered/kernels/ops/moe/test_vidu_s3_moe.py -f
 python -m pytest -q test/registered/kernels/ops/activation/test_activation.py \
   -k test_silu_and_mul_fp32_gate_rounds_only_the_final_product
 python -m pytest -q test/registered/kernels/ops/diffusion/test_norm.py -k rmsnorm_indexed_scale
+python -m pytest -q test/registered/kernels/ops/diffusion/test_norm.py -k head_rmsnorm_fp32
+```
+
+### Prebuild Q/K head normalization
+
+Set the same persistent Triton directory and Blackwell assembler for prebuild and serving. On the tested B200 worker, the assembler was the CUDA 13.0 Toolkit binary. On the tested B300 worker, it was the Triton wheel's 13.3 binary. Select the matching command for the image.
+
+```bash
+export TRITON_CACHE_DIR="$HOME/.cache/triton/vidu-s3"
+# For the tested B200 worker
+export TRITON_PTXAS_BLACKWELL_PATH="$(command -v ptxas)"
+# For the tested B300 worker
+# export TRITON_PTXAS_BLACKWELL_PATH="$(python -c 'from pathlib import Path; import triton; print(Path(triton.__file__).parent / "backends/nvidia/bin/ptxas-blackwell")')"
+python - <<'PYTHON'
+import torch
+
+from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
+    head_rmsnorm_fp32_bitexact,
+)
+
+with torch.inference_mode():
+    weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    # Both row-count alignment classes occur for eight-head shards.
+    for tokens in (2, 3):
+        packed = torch.ones((tokens, 8, 3, 128), device="cuda", dtype=torch.bfloat16)
+        q = packed[:, :, 0].transpose(0, 1).unsqueeze(0)
+        head_rmsnorm_fp32_bitexact(q, weight)
+    torch.cuda.synchronize()
+PYTHON
 ```
 
 ### Prebuild the refiner RMSNorm kernel
