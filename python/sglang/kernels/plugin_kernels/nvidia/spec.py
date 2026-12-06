@@ -178,11 +178,43 @@ class ShardedLogitsView(msgspec.Struct, frozen=True):
 LocalKeysFn = Callable[[ShardedLogitsView], Optional[torch.Tensor]]
 
 
+class CheckpointCommitView(msgspec.Struct, frozen=True):
+    """Borrowed recurrent checkpoint and history tensors, valid only for this call.
+
+    Returning False must precede all writes. After taking ownership, failures must
+    propagate; the runtime must not replay the stock commit over partial writes.
+
+    The callback may run under CUDA graph capture on the current stream: it must be
+    capture-safe and decide only from values fixed for the graph key, such as shapes.
+    """
+
+    checkpoint: torch.Tensor
+    updates: torch.Tensor
+    keys: torch.Tensor
+    log_decays: torch.Tensor
+    update_residuals: Optional[torch.Tensor]
+    key_residuals: Optional[torch.Tensor]
+    state_indices: torch.Tensor
+    history_indices: torch.Tensor
+    history_lengths: torch.Tensor
+    history_offsets: torch.Tensor
+    fold_mask: torch.Tensor
+    accepted_lengths: torch.Tensor
+    track_state_indices: Optional[torch.Tensor]
+    track_steps: Optional[torch.Tensor]
+    null_index: int
+
+
+CheckpointCommit = Callable[[CheckpointCommitView], bool]
+
+
 class SpeculativeRuntimeHooks(msgspec.Struct, frozen=True):
     """The provider-adjustable policy of speculative verification: the local key
-    builder the target verify reduces vocabulary shards with."""
+    builder the target verify reduces vocabulary shards with, and an optional
+    recurrent checkpoint commit callback."""
 
     local_keys: LocalKeysFn
+    checkpoint_commit: Optional[CheckpointCommit] = None
 
 
 HooksFactory = Callable[[SpeculativeRuntimeHooks], SpeculativeRuntimeHooks]

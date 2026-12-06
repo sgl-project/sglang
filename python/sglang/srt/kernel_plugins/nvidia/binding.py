@@ -1285,6 +1285,12 @@ def bind_speculative_runtime_hooks(
         )
     if not callable(hooks.local_keys):
         raise TypeError("local_keys must be callable")
+    if hooks.checkpoint_commit is not None and not callable(hooks.checkpoint_commit):
+        raise TypeError("checkpoint_commit must be callable or None")
+    megakernel_agree(
+        hooks.checkpoint_commit is not None,
+        what="checkpoint commit callback presence",
+    )
     return hooks
 
 
