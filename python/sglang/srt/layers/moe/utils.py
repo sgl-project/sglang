@@ -581,7 +581,6 @@ def initialize_moe_config():
             )
     moe.tbo_token_distribution_threshold = overlap.tbo_token_distribution_threshold
     moe.disable_fp4_allgather = exec_moe.disable_flashinfer_cutlass_moe_fp4_allgather
-    moe.quantization = get_model().quantization
 
 
 class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
@@ -932,7 +931,8 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
         and get_moe_a2a_backend().is_none()
         and get_moe_runner_backend().is_flashinfer_cutlass()
         and is_dp_attention_enabled()
-        and get_flags().moe.quantization == "modelopt_fp4"
+        # The current model's own method: a draft may be quantized differently.
+        and get_model().quantization == "modelopt_fp4"
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
     )
 
