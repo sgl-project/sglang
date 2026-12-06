@@ -123,15 +123,11 @@ class TestBailingMoeV3SharedExpertFusionLayout(CustomTestCase):
         self.assertTrue(config.shared_experts.fusion_disabled)
         self.assertEqual(config.shared_experts.num_fused_shared_experts, 0)
 
-    def test_model_fuses_one_shared_expert(self):
+    def test_layer_with_matching_limits_fuses(self):
         with self._model() as layout:
             self.assertFalse(layout.fusion_disabled)
             self.assertEqual(layout.num_fused_shared_experts, 1)
-            # The per-layer exception is part of the model's layout.
             self.assertEqual(layout.unfused_layers, {2, 3})
-
-    def test_layer_with_matching_limits_fuses(self):
-        with self._model():
             self._assert_fused(self._layer(1))
 
     def test_layer_with_differing_limits_keeps_shared_expert_standalone(self):

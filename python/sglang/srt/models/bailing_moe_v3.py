@@ -800,9 +800,8 @@ class BailingMoE(nn.Module):
 
     @classmethod
     def layers_with_differing_swiglu_limits(cls, config: PretrainedConfig):
-        """Indices into the SwiGLU limit lists whose routed and shared limits
-        differ. The fused MoE applies one GEMM1 clamp to routed and shared
-        experts alike, so such a layer keeps its shared expert standalone."""
+        """Layers whose routed and shared SwiGLU limits differ.
+        A fused MoE clamps both alike, so these keep a standalone shared expert."""
         routed = getattr(config, "expert_swiglu_limit_list", None)
         shared = getattr(config, "share_expert_swiglu_limit_list", None)
         num_entries = max(len(routed or ()), len(shared or ()))
@@ -846,8 +845,6 @@ class BailingMoE(nn.Module):
         self.score_function = getattr(config, "score_function", None)
         self.multi_gate = is_bailing_multi_gate_enabled(config)
 
-        # The model fuses or not; a layer whose SwiGLU limits differ keeps its
-        # shared expert standalone (``layers_with_differing_swiglu_limits``).
         model_shared_experts = current_shared_experts()
         shared_experts = model_shared_experts.for_layer(swiglu_limit_layer_id)
         expert_swiglu_limit_list = getattr(config, "expert_swiglu_limit_list", None)
