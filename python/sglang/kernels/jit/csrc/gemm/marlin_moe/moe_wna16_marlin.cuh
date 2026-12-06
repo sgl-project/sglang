@@ -144,6 +144,10 @@ thread_config_t small_batch_thread_configs[] = {
     {128, 128, 256},
     {64, 128, 128}};
 
+// Deterministic inference: one tile shape for every batch size (it is instantiated for every
+// thread_m_blocks), since the shape sets the in-block reduction order over K.
+thread_config_t deterministic_thread_configs[] = {{64, 128, 128}};
+
 thread_config_t large_batch_thread_configs[] = {
     // Ordered by priority
 
@@ -574,13 +578,14 @@ exec_config_t determine_exec_config(
     bool has_zp,
     bool is_zp_float,
     int max_shared_mem,
-    int sms) {
+    int sms,
+    bool deterministic) {
 #if SGL_CUDA_ARCH == 900
   if constexpr (std::is_same_v<scalar_t, __nv_bfloat16> && !kIsEP && !kHasBias) {
     // H200 TP8 DeepSeek-V4.1 gate/up: six sparse expert rows need a narrower
     // N tile and fewer persistent blocks than the occupancy-only heuristic.
-    if (q_type == host::kFE2M1f && group_size == 32 && prob_m == 1 && prob_n == 640 && prob_k == 5120 && top_k == 6 &&
-        thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
+    if (!deterministic && q_type == host::kFE2M1f && group_size == 32 && prob_m == 1 && prob_n == 640 &&
+        prob_k == 5120 && top_k == 6 && thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
       return exec_config_t{2, thread_config_t{128, 64, 128}};
     }
   }
@@ -589,6 +594,23 @@ exec_config_t determine_exec_config(
   thread_config_t* thread_configs = thread_m_blocks > 1 ? large_batch_thread_configs : small_batch_thread_configs;
   int thread_configs_size = thread_m_blocks > 1 ? sizeof(large_batch_thread_configs) / sizeof(thread_config_t)
                                                 : sizeof(small_batch_thread_configs) / sizeof(thread_config_t);
+  if (deterministic && is_valid_config(
+                           deterministic_thread_configs[0],
+                           m_block_size_8,
+                           thread_m_blocks,
+                           prob_m,
+                           prob_n,
+                           prob_k,
+                           num_bits,
+                           group_size,
+                           has_act_order,
+                           is_k_full,
+                           has_zp,
+                           is_zp_float,
+                           max_shared_mem)) {
+    thread_configs = deterministic_thread_configs;
+    thread_configs_size = 1;
+  }
 
   int count = 0;
   constexpr int device_max_reg_size = 255 * 1024;
@@ -674,6 +696,34 @@ exec_config_t determine_exec_config(
     }
   }
 
+  if (deterministic && count == 0) {
+    // The fixed shape has no kernel for this weight type: fall back to the batch-size heuristic.
+    return determine_exec_config<
+        scalar_t,
+        kQTypeId,
+        kIsEP,
+        kHasBias,
+        kExpertIdsAreSorted,
+        kZeroInactiveOutput,
+        kHasInactivePrefixCount>(
+        q_type,
+        s_type,
+        prob_m,
+        prob_n,
+        prob_k,
+        top_k,
+        thread_m_blocks,
+        m_block_size_8,
+        num_bits,
+        group_size,
+        has_act_order,
+        is_k_full,
+        has_zp,
+        is_zp_float,
+        max_shared_mem,
+        sms,
+        false);
+  }
   return exec_cfg;
 }
 
@@ -724,7 +774,8 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool deterministic) {
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
 
@@ -848,7 +899,8 @@ void marlin_mm(
         has_zp,
         is_zp_float,
         max_shared_mem,
-        sms);
+        sms,
+        deterministic);
     thread_tfg = exec_cfg.tb_cfg;
   }
 
@@ -956,7 +1008,7 @@ void marlin_mm(
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
       sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr,
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
-      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem);
+      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem, deterministic);
   // clang-format on
 }
 
@@ -1005,7 +1057,8 @@ void moe_wna16_marlin_gemm(
     int64_t group_size,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool deterministic) {
   using namespace host;
 
   static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
@@ -1276,7 +1329,8 @@ void moe_wna16_marlin_gemm(
           sms,
           use_atomic_add,
           use_fp32_reduce,
-          is_zp_float);
+          is_zp_float,
+          deterministic);
 }
 
 }  // namespace sglang
