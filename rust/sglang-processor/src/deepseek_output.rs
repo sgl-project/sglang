@@ -18,9 +18,10 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
+use crate::py::pydantic_bool;
 use crate::render::{
     DeepSeekTokenizer, deepseek_v4_continued_message, deepseek_v4_parse_start,
-    deepseek_v4_special_tokens, deepseek_v4_task, deepseek_v4_thinking, pydantic_bool,
+    deepseek_v4_special_tokens, deepseek_v4_task, deepseek_v4_thinking,
 };
 
 /// A served DeepSeek-V4 or V4.1 checkpoint whose output recipe parses.

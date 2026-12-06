@@ -6,8 +6,9 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, pydantic_bool, tool_arguments};
+use super::pydantic_dump::{engine_message, hoist_defs, tool_arguments};
 use super::schema_types::normalize_json_schema_types;
+use crate::py::pydantic_bool;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -251,8 +252,8 @@ fn prints_unlike_python(value: &Value) -> bool {
 }
 
 /// `Tool.model_dump(exclude_unset=True)`: the fields the client set, coerced,
-/// after `_validate_request` normalizes the schema types. The encoder sorts the keys.
-fn tool_dump(tool: &Value) -> Result<Value, String> {
+/// after `_validate_request` rewrites the schema. The encoder sorts the keys.
+fn tool_dump(tool: &Value) -> Result<Value, RenderError> {
     let f = &tool["function"];
     f["name"].as_str().ok_or("tool function requires name")?;
     let mut function: Map<String, Value> = ["name", "description", "parameters"]
@@ -261,6 +262,7 @@ fn tool_dump(tool: &Value) -> Result<Value, String> {
         .collect();
     if let Some(parameters) = function.get_mut("parameters") {
         normalize_json_schema_types(parameters);
+        hoist_defs(parameters)?;
     }
     // `Function._serialize` drops an unset `strict`, null included.
     if let Some(strict) = f.get("strict").filter(|strict| !strict.is_null()) {
