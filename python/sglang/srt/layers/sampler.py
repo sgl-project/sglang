@@ -843,21 +843,19 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
 
     By default, returns only sampled token IDs. With return_filtered_probs=True,
     also returns the actual filtered weights, their token-ID permutation, and
-    the selected weights.
+    the selected weights. The filtered weights and token ids have max_top_k
+    columns when the bounded sort below applies, and vocab_size otherwise.
 
     max_top_k, when given, must be >= every value in top_ks.
     """
     # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
     # leading columns carry all the mass that survives and sorting only those is
-    # exact. The seeded path keeps the full sort because the order of tied
-    # probabilities may depend on k, which is a batch-wide value, and a seeded draw
-    # must not depend on the batch composition.
-    if (
-        max_top_k is not None
-        and max_top_k < probs.shape[-1]
-        and sampling_seeds is None
-        and not return_filtered_probs
-    ):
+    # exact. The filtered weights returned for the sampling-mask capture lie in
+    # those columns too, so they come back bounded as well. The seeded path keeps
+    # the full sort because the order of tied probabilities may depend on k, which
+    # is a batch-wide value, and a seeded draw must not depend on the batch
+    # composition.
+    if max_top_k is not None and max_top_k < probs.shape[-1] and sampling_seeds is None:
         probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
     else:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
