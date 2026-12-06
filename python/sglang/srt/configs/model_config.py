@@ -3089,6 +3089,7 @@ def _is_listed_hybrid_swa_model(
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
         "UnlimitedOCRForCausalLM",
+        "HYV4FlashForConditionalGeneration",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
         if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
@@ -3102,6 +3103,14 @@ def _is_listed_hybrid_swa_model(
             and not getattr(hf_text_config, "sliding_window", 0)
         ):
             return False
+        # Only treat Hy4-Flash as hybrid SWA when layer_types includes at least
+        # one sliding_attention layer (omitting layer_types yields all-sparse).
+        if (
+            "HYV4FlashForConditionalGeneration" in model_architectures
+            and hf_text_config is not None
+        ):
+            layer_types = getattr(hf_text_config, "layer_types", None) or []
+            return any(lt == "sliding_attention" for lt in layer_types)
         return True
     # Also recognize models that explicitly opt-in via their HF text config,
     # so custom hybrid-SWA architectures don't need to be added to the allowlist.
@@ -3207,6 +3216,14 @@ def get_hybrid_layer_ids(
         ]
         full_attention_layer_ids = [
             i for i in range(num_hidden_layers) if i not in local_layer_id_set
+        ]
+    elif "HYV4FlashForConditionalGeneration" in model_architectures:
+        layer_types = getattr(hf_text_config, "layer_types", [])
+        swa_attention_layer_ids = [
+            i for i, kind in enumerate(layer_types) if kind == "sliding_attention"
+        ]
+        full_attention_layer_ids = [
+            i for i, kind in enumerate(layer_types) if kind != "sliding_attention"
         ]
     elif "UnlimitedOCRForCausalLM" in model_architectures:
         swa_attention_layer_ids = list(range(num_hidden_layers))

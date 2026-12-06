@@ -65,7 +65,10 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     _KPoolForwardInputs,
@@ -2933,6 +2936,52 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        if getattr(self.token_to_kv_pool, "layers_mapping", None) is not None and (
+            fm.is_decode() or fm.is_target_verify()
+        ):
+            # SWA layers read SWAKVPool's full->SWA slot mapping table during
+            # layer forward; keep the scheduler WAR fence after replay finishes.
+            return SharedReadEnds.POST_REPLAY
+        return super().shared_read_ends(fm)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # Invalidate any cached warmup translation so the first DSA window
+        # layer inside CUDA graph capture records the gather once, while
+        # models whose window layers use a separate SWA backend (e.g. Dots3)
+        # incur zero extra gathers.
+        self._swa_write_loc_meta = None
+        self._swa_write_loc_src = None
+        self._swa_write_loc = None
+
+    def _is_swa_layer(self, layer_id: int) -> bool:
+        mapping = getattr(self.token_to_kv_pool, "layers_mapping", None)
+        return mapping is not None and mapping[layer_id][1]
+
+    def _write_loc_for_layer(
+        self, forward_batch: ForwardBatch, layer: RadixAttention
+    ) -> KVWriteLoc:
+        if self._is_swa_layer(layer.layer_id):
+            if (
+                getattr(self, "_swa_write_loc_meta", None) is self.forward_metadata
+                and getattr(self, "_swa_write_loc_src", None)
+                is forward_batch.out_cache_loc
+            ):
+                swa_loc = self._swa_write_loc
+            else:
+                swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    forward_batch.out_cache_loc
+                )
+                self._swa_write_loc_meta = self.forward_metadata
+                self._swa_write_loc_src = forward_batch.out_cache_loc
+                self._swa_write_loc = swa_loc
+            return KVWriteLoc.for_layer(
+                forward_batch,
+                layer,
+                window_locs={self.token_to_kv_pool.WINDOW_SUB_POOL: swa_loc},
+            )
+        return KVWriteLoc.for_layer(forward_batch, layer)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -3003,7 +3052,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -3252,11 +3301,27 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
+                    if self._is_swa_layer(layer.layer_id):
+                        page_table_1_flattened = (
+                            self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                                page_table_1_flattened
+                            )
+                            .clamp(min=0)
+                            .to(torch.int32)
+                        )
                     kv_cache = dequantize_k_cache_paged_dsa(
                         kv_cache, page_table_1_flattened
                     )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
+
+            if (
+                topk_transform_method != TopkTransformMethod.RAGGED
+                and self._is_swa_layer(layer.layer_id)
+            ):
+                page_table_1 = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    page_table_1
+                ).to(torch.int32)
 
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -3428,7 +3493,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -3473,6 +3538,11 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
+
+        if self._is_swa_layer(layer.layer_id):
+            page_table_1 = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                page_table_1
+            ).to(torch.int32)
 
         if dsa_impl == "flashmla_sparse":
             if q_rope is not None:
