@@ -884,6 +884,7 @@ def _advance_gdn_spec_cursors_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    NEXT_VERIFY_WIDTH_BOUND: tl.constexpr = 0,
 ):
     offs = tl.arange(0, BLOCK)
     row_mask = offs < n_rows
@@ -921,20 +922,13 @@ def _advance_gdn_spec_cursors_kernel(
     new_wp = tl.where(is_flush_cur != 0, total_commit, write_pos + total_commit).to(
         tl.int32
     )
-    # EARLY-FLUSH (margin = 2 * max_spec_len, strict '>'): flush one window early
-    # so that on every verify step write_pos + spec_len <= max_cache_len holds,
-    # i.e. the spec window NEVER overflows the circular cache. This is required
-    # for e2e correctness: the proposer (n-gram / MTP) cannot be told to cap its
-    # draft count, and the rejection sampler reads logits for EVERY window
-    # position -- so an overflowing position would feed the sampler an
-    # uninitialized-`out` garbage logit (emitting a wrong token) and desync the
-    # committed state. The strict '>' uses the buffer exactly (max write_pos at a
-    # flush step = max_cache_len - max_spec_len, zero headroom); usable committed
-    # history is max_cache_len - 2*max_spec_len + 1; raise the cache length
-    # for more. The pool enforces max_cache_len >= max_spec_len; below
-    # 2 * max_spec_len every commit folds.
+    # A deferred fold needs two current windows. An immediate fold can
+    # reserve the largest future window instead: after the fold/reset,
+    # retained history plus that window must fit in the ring.
     if FOLD_EVERY_COMMIT:
         next_is_flush = (new_wp > 0).to(tl.int8)
+    elif NEXT_VERIFY_WIDTH_BOUND > 0:
+        next_is_flush = ((new_wp + NEXT_VERIFY_WIDTH_BOUND) > MAX_CACHE_LEN).to(tl.int8)
     else:
         next_is_flush = ((new_wp + 2 * MAX_SPEC_LEN) > MAX_CACHE_LEN).to(tl.int8)
 
@@ -1320,14 +1314,28 @@ def commit_gdn_replayssm_spec(
     fold_every_commit: bool = False,
     cache_buf_len: int | None = None,
     null_block_id: int = 0,
+    next_verify_width_bound: int | None = None,
 ):
     """Advance request-keyed cursors once per verify step (device-only).
 
     Rows whose state slot is ``<= null_block_id`` keep their cursors, like the
     verify, commit and finish kernels skip them.
+
+    An immediate-fold caller can supply the maximum verify width (including
+    the bonus token) over the lifetime of the history. A deferred caller
+    needs the default two-window margin.
     """
     if max_spec_len is None and not fold_every_commit:
         raise ValueError("the lazy fold needs max_spec_len for its early flush")
+    if next_verify_width_bound is not None:
+        if (
+            fold_every_commit
+            or max_spec_len is None
+            or not 0 < max_spec_len <= next_verify_width_bound <= max_cache_len
+        ):
+            raise ValueError(
+                "next width requires immediate lazy commit and D <= M <= L"
+            )
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
     n_rows = replay_indices.shape[0]
@@ -1352,6 +1360,7 @@ def commit_gdn_replayssm_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        NEXT_VERIFY_WIDTH_BOUND=next_verify_width_bound or 0,
     )
 
 
@@ -1478,6 +1487,7 @@ def commit_gdn_replayssm_after_verify(
     last_correct_step_indices: torch.Tensor,  # [B] conv rollback step
     fold_every_commit: bool,
     max_spec_len: int | None = None,  # needed only without fold_every_commit
+    next_verify_width_bound: int | None = None,
     mamba_track_indices: torch.Tensor | None = None,
     mamba_steps_to_track: torch.Tensor | None = None,
     src_indices_raw: torch.Tensor | None = None,
@@ -1490,6 +1500,9 @@ def commit_gdn_replayssm_after_verify(
     rows (every row with ``fold_every_commit``) and track rows into
     ``temporal``, and rolls back the conv state. Rejected drafts are never
     read: the next verify overwrites them.
+
+    Capacity rows are materialized and reset here, before the next verify.
+    The optional width bound must hold from a fresh or reset state.
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
@@ -1505,6 +1518,7 @@ def commit_gdn_replayssm_after_verify(
         max_cache_len=spec_state.replayssm_d.shape[-2],
         max_spec_len=max_spec_len,
         fold_every_commit=fold_every_commit,
+        next_verify_width_bound=next_verify_width_bound,
         null_block_id=null_block_id,
     )
     # Capacity rows fold all layers in one launch; track rows snapshot the
