@@ -17,6 +17,7 @@ module only supplies the cute-dsl kernel call and its decode forward.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -77,6 +78,79 @@ class CuteDslMLABackend(TRTLLMMLABackend):
             q_indptr_decode_buf,
             backend="cute-dsl",
         )
+        self._native_dcp = None if skip_prefill else self._prepare_native_dcp()
+
+    def _prepare_native_dcp(self):
+        min_bs = envs.SGLANG_CUTEDSL_MLA_NATIVE_DCP_MIN_BS.get()
+        parallel = get_parallel()
+        q_len = self.num_draft_tokens or 1
+        if (
+            min_bs <= 0
+            or not parallel.dcp_enabled
+            or self.data_type != torch.float8_e4m3fn
+            or torch.cuda.get_device_capability() != (10, 7)
+            or self.num_decode_q_heads not in (96, 128)
+            or q_len not in (2, 4, 8)
+            or self.page_size not in (64, 128)
+            or self.kv_lora_rank != 512
+            or self.qk_rope_head_dim != 64
+            or envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None
+        ):
+            return None
+        from flashinfer.cute_dsl.attention.rubin_mtp.native import (
+            prepare_native_mla_decode,
+        )
+        from flashinfer.cute_dsl.utils import get_max_active_clusters
+
+        run = prepare_native_mla_decode(
+            heads=self.num_decode_q_heads,
+            q_len=q_len,
+            page_size=self.page_size,
+            splits=1,
+            clusters=max(get_max_active_clusters(4), get_max_active_clusters(2) // 2),
+            correction=8.0,
+            cp_world=parallel.dcp_size,
+            cp_rank=parallel.dcp_rank,
+            out_dtype="bf16",
+        )
+        logger.info(
+            "cutedsl_mla: native-row Rubin MTP DCP verify for bs >= %d (q_len %d)",
+            min_bs,
+            q_len,
+        )
+        return min_bs, q_len, run
+
+    def _run_native_dcp(
+        self, run, query, kv_cache, block_tables, seq_lens, causal_seqs, layer
+    ):
+        import tvm_ffi
+        from cutlass import Float32, Int32
+
+        b, q_len, heads, _ = query.shape
+        d = self.kv_lora_rank
+        out = torch.empty(
+            (b, q_len, heads, d), dtype=torch.bfloat16, device=query.device
+        )
+        lse = torch.empty((b, q_len, heads), dtype=torch.float32, device=query.device)
+        kv = kv_cache[:, 0]
+        with tvm_ffi.use_torch_stream():
+            run(
+                query[..., :d],
+                query[..., d:],
+                kv[..., :d],
+                kv[..., d:],
+                block_tables[:b],
+                out,
+                lse,
+                None,
+                Int32(1),
+                seq_lens,
+                Float32(self._compute_decode_bmm1_scale(layer)),
+                Float32(1.0),
+                Float32(math.log(2)),
+                causal_seqs,
+            )
+        return out, lse
 
     # ------------------------------------------------------------------
     # Kernel + decode forward.
@@ -119,6 +193,22 @@ class CuteDslMLABackend(TRTLLMMLABackend):
             raise ValueError(
                 "causal_seqs (global per-request KV lengths) is required for DCP "
                 "MLA decode."
+            )
+        native = self._native_dcp
+        if (
+            native is not None
+            and query.dim() == 4
+            and query.shape[1] == native[1]
+            and query.shape[0] >= native[0]
+        ):
+            return self._run_native_dcp(
+                native[2],
+                query,
+                kv_cache,
+                block_tables,
+                seq_lens.to(torch.int32),
+                causal_seqs.to(torch.int32),
+                layer,
             )
         bmm1_scale = self._compute_decode_bmm1_scale(layer)
         raw_out, lse = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
