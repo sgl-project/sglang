@@ -1116,6 +1116,7 @@ def test_kimi_k3_video_plan_matches_hosted_api(
 
 def test_kimi_k3_video_request_serves_chunks_and_images_in_prompt_order():
     processor = object.__new__(KimiK3ImageProcessor)
+    processor.server_args = SimpleNamespace(base_gpu_id=0)
     processor.mm_tokens = SimpleNamespace(image_token_id=99)
     processor.video_slot_token_id = 77
     processor.media_proc_cfg = _K3_VIDEO_CFG

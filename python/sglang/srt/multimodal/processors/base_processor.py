@@ -8,6 +8,7 @@ import os
 import re
 import threading
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import (
     Any,
     Dict,
@@ -61,7 +62,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_serving,
 )
-from sglang.srt.utils import envs, logger
+from sglang.srt.utils import envs, is_cuda_alike, logger
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
@@ -415,6 +416,40 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+
+    def _worker_thread_initializer(self):
+        if not is_cuda_alike():
+            return None
+        return self._bind_worker_thread_to_base_gpu
+
+    def _bind_worker_thread_to_base_gpu(self):
+        # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
+        # set_device opens a CUDA context, so bind only a processor that can
+        # decode images or video on the GPU.
+        if self._decodes_media_on_gpu():
+            torch.cuda.set_device(self.server_args.base_gpu_id)
+
+    def _decodes_media_on_gpu(self) -> bool:
+        # A custom processor (MiMo-V2) may have no HF image or video processor
+        # but still declare its media tokens.
+        processor, tokens = self._processor, self.mm_tokens
+        takes_images = hasattr(processor, "image_processor") or (
+            tokens is not None and tokens.image_token is not None
+        )
+        takes_video = hasattr(processor, "video_processor") or (
+            tokens is not None and tokens.video_token is not None
+        )
+        return (takes_images and bool(self.gpu_image_decode)) or (
+            takes_video
+            and self.gpu_video_decode
+            and self.video_preprocessing_device != "cpu"
+        )
+
+    def _on_base_gpu(self):
+        """Make the base GPU current for GPU code that uses a bare "cuda"."""
+        if not torch.cuda.is_available():
+            return nullcontext()
+        return torch.cuda.device(self.server_args.base_gpu_id)
 
     def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
         start_method = (

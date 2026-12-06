@@ -971,7 +971,10 @@ class KimiK3ImageProcessor(
 
     def _prepare_image_features(self, images, *, processor=None):
         processor = processor or self._processor
-        return processor.prepare_image_features(unwrap_kimi_images(images))
+        # Inline, this runs on the event-loop thread, where the bare "cuda" of
+        # Kimi's GPU preprocessing is cuda:0.
+        with self._on_base_gpu():
+            return processor.prepare_image_features(unwrap_kimi_images(images))
 
     async def process_mm_data_async(
         self,
