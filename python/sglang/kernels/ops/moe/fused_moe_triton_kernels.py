@@ -380,6 +380,7 @@ def fused_moe_kernel(
     SWIGLU_ALPHA: tl.constexpr = 0.0,
     SWIGLU_LIMIT: tl.constexpr = 0.0,
     HAS_SWIGLU_ALPHA: tl.constexpr = False,
+    per_act_token_quant: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -531,19 +532,23 @@ def fused_moe_kernel(
             b_scale_ptrs = (
                 b_scale_ptr + off_experts * stride_bse + offs_bsn * stride_bsn
             )
-        # channel-wise
-        elif per_channel_quant:
-            b_scale_ptrs = (
-                b_scale_ptr + off_experts * stride_bse + offs_bn[None, :] * stride_bsn
-            )
-            b_scale = tl.load(b_scale_ptrs)
-            # Load per-token scale for activations
-            a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
-            a_scale = tl.load(a_scale_ptrs, mask=token_mask, other=0.0)[:, None]
-        # tensor-wise
         else:
-            a_scale = tl.load(a_scale_ptr)
-            b_scale = tl.load(b_scale_ptr + off_experts)
+            if per_channel_quant:
+                b_scale_ptrs = (
+                    b_scale_ptr
+                    + off_experts * stride_bse
+                    + offs_bn[None, :] * stride_bsn
+                )
+                b_scale = tl.load(b_scale_ptrs)
+            else:
+                b_scale = tl.load(b_scale_ptr + off_experts)
+
+            if per_act_token_quant or per_channel_quant:
+                # Load per-token scale for activations
+                a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
+                a_scale = tl.load(a_scale_ptrs, mask=token_mask, other=0.0)[:, None]
+            else:
+                a_scale = tl.load(a_scale_ptr)
 
     # -----------------------------------------------------------
     # Iterate to compute a block of the C matrix.
@@ -893,14 +898,17 @@ def invoke_fused_moe_kernel(
         swap_ab = False
 
     padded_size = 0
+    per_act_token_quant = per_channel_quant
     if use_fp8_w8a8:
         assert B_scale is not None
         if block_shape is None:
-            # activation tensor-wise fp8 quantization, dynamic or static
+            # Use per-token scaling for dynamic activation quantization to
+            # preserve causal isolation and batch invariance (avoiding
+            # batch-wide absmax coupling across tokens and requests).
             padded_size = 0 if _use_aiter else padding_size
-            # activations apply per-token quantization when weights apply per-channel quantization by default
+            per_act_token_quant = per_channel_quant or (A_scale is None)
             A, A_scale = scaled_fp8_quant(
-                A, A_scale, use_per_token_if_dynamic=per_channel_quant
+                A, A_scale, use_per_token_if_dynamic=per_act_token_quant
             )
         else:
             # activation block-wise fp8 quantization
@@ -1116,6 +1124,7 @@ def invoke_fused_moe_kernel(
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             per_channel_quant=per_channel_quant,
+            per_act_token_quant=per_act_token_quant,
             even_Ks=even_Ks,
             c_sorted=c_sorted,
             swap_ab=swap_ab,
