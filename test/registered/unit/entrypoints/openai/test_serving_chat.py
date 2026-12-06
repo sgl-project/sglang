@@ -3128,6 +3128,36 @@ class ServingChatTestCase(CustomTestCase):
                     )
                     self.assertEqual(served, ("", content, calls))
 
+    def test_kimi_k3_json_answer_thinking_ends_at_the_request_effort_closer(self):
+        """k2_horizon closes thinking with the token of the request's effort,
+        so unseparated thinking ends there, not at the server-wide closer."""
+        self.chat.tool_call_parser = "kimi_k3"
+        self.chat.reasoning_parser = "k2_horizon"
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap["k2_horizon"]()
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        answer = '{"word": "hi"}'
+        ending = closer + "<|close|>message<|sep|>"
+        for effort, think_end in (
+            ("medium", "</ifm|think_fast>"),
+            ("low", "</ifm|think_faster>"),
+            ("high", "</ifm|think>"),
+        ):
+            raw = "Plan." + think_end + opener + answer + ending
+            for stream, incremental in ((False, False), (True, False), (True, True)):
+                with self.subTest(effort=effort, stream=stream, incremental=incremental):
+                    served = self._served(
+                        self._stopped_on_token(raw, 1),
+                        stream,
+                        incremental=incremental,
+                        separate_reasoning=False,
+                        reasoning_effort=effort,
+                        **self._json_answer_fields(),
+                    )
+                    self.assertEqual(served, ("", answer, []))
+
     def test_validate_request_accepts_draft07_schema_identifiers(self):
         """A plain-name ``$id`` fragment is valid draft-07 but fails the 2020-12
         metaschema; it constrains nothing, so the tool is accepted."""

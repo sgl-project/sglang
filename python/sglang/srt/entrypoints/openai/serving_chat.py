@@ -1789,6 +1789,23 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         return convert_json_schema_to_str(response_format.json_schema.schema_)
 
+    def _request_think_end_token(self, request: ChatCompletionRequest) -> str:
+        """The reasoning closer this request's output uses.
+
+        k2_horizon picks its closer from the request's reasoning effort, so the
+        server-wide detector's closer (the high-effort one) can be wrong here;
+        build the request's detector as the scheduler path does.
+        """
+        if self.reasoning_parser == "k2_horizon":
+            return ReasoningParser(
+                model_type=self.reasoning_parser,
+                stream_reasoning=False,
+                force_reasoning=True,
+                request=request,
+                tokenizer=self.tokenizer_manager.tokenizer,
+            ).detector.think_end_token
+        return self._reasoning_detector.think_end_token
+
     def _answer_tool_call_constraint(
         self,
         request: ChatCompletionRequest,
@@ -1970,7 +1987,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if kimi_reasoning:
                     thinking_end = THINK_CLOSE
                 elif self._reasoning_detector is not None:
-                    thinking_end = self._reasoning_detector.think_end_token
+                    thinking_end = self._request_think_end_token(request)
                 else:
                     thinking_end = ""
                 request._response_parser_thinking_end = (
