@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from Vidu S3 (transformer/triton_ops/int8.py).
-"""Groupwise W8A8 linear projection with INT32 dots and FP32 accumulation."""
+"""Groupwise W8A8 linear projection with exact integer dots and FP32 accumulation."""
 
 import torch
 import triton
@@ -56,6 +56,7 @@ def grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    EXACT_BF16_DOT: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -73,7 +74,13 @@ def grouped_matmul(
             (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE),
             other=0,
         )
-        dot = tl.dot(a, b, out_dtype=tl.int32)
+        if EXACT_BF16_DOT:
+            # BF16 represents every INT8 exactly. Every integer partial sum has
+            # magnitude <= 128 * 128**2 (2**21), so it fits exactly in FP32.
+            tl.static_assert(GROUP_SIZE == 64 or GROUP_SIZE == 128)
+            dot = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16), out_dtype=tl.float32)
+        else:
+            dot = tl.dot(a, b, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
         weight_scale = tl.load(
             WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0
@@ -141,6 +148,8 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     group_size = k // groups
     block_k = max(32, triton.next_power_of_2(group_size))
     block_m, block_n, warps = 16, 64, 4
+    stages = 2
+    exact_bf16_dot = False
     if min(m, n) >= 128 and block_k <= 128:
         if (
             m >= 512
@@ -150,6 +159,11 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
             # B300 video projections benefit from more independent output tiles.
             # Each tile still accumulates the same scaled K groups in order.
             block_m, block_n = 64, 64
+            if n >= 1024 and k >= 1024:
+                # SM103 supports tcgen05 for BF16. Convert the loaded tile
+                # in registers and keep the checkpoint and activation buffers INT8.
+                exact_bf16_dot = True
+                block_n, stages = 128, 3
         else:
             block_m, block_n, warps = (
                 (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
@@ -168,8 +182,9 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
         block_m,
         block_n,
         block_k,
+        EXACT_BF16_DOT=exact_bf16_dot,
         num_warps=warps,
-        num_stages=2,
+        num_stages=stages,
         enable_fp_fusion=False,
     )
 

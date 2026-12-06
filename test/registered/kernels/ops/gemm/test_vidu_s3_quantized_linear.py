@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_linear
+from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_linear, int8_matmul
 from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_linear
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,6 +44,39 @@ class TestViduS3QuantizedLinear(CustomTestCase):
         for m, n in ((7, 13), (513, 129)):
             with self.subTest(m=m, n=n):
                 self._check_w8a8(m, n)
+
+    def test_w8a8_video_tiles_preserve_integer_group_dots(self):
+        m, n, k = 513, 1025, 1024
+        gen = torch.Generator().manual_seed(42)
+        a = torch.randint(-128, 128, (m, k), generator=gen, dtype=torch.int8)
+        b = torch.randint(-128, 128, (n, k), generator=gen, dtype=torch.int8)
+        a[0].fill_(-128)
+        b[0].fill_(-128)
+        a[-1, ::2], a[-1, 1::2] = -128, 127
+        b[-1].fill_(127)
+        # Include the maximum group dot, cancellation, random inputs and the
+        # final masked row and column. Build the oracle with CPU integer GEMM.
+        rows, cols = [0, 1, 2, m - 1], [0, 1, 2, n - 1]
+        qa, qb = a[rows].int(), b[cols].int()
+        for size in (64, 128):
+            with self.subTest(group_size=size):
+                groups = k // size
+                act_scales = torch.rand(m, groups, generator=gen)
+                weight_scales = torch.rand(n, groups, generator=gen)
+                act_scales[0], weight_scales[0] = 1, 1
+                expected = torch.zeros(len(rows), len(cols), device="cuda")
+                for g in range(groups):
+                    tile = slice(g * size, (g + 1) * size)
+                    dot = (qa[:, tile] @ qb[:, tile].T).float().cuda()
+                    scale = act_scales[rows, g, None] * weight_scales[cols, g]
+                    expected = torch.addcmul(expected, dot, scale.cuda())
+                actual = torch.empty(m, n, device="cuda", dtype=torch.float32)
+                int8_matmul(
+                    a.cuda(), act_scales.cuda(), b.cuda(), weight_scales.cuda(), actual
+                )
+                torch.testing.assert_close(
+                    actual[rows][:, cols], expected, rtol=0, atol=0
+                )
 
     def _check_w8a8(self, m, n):
         gen = torch.Generator().manual_seed(5)
