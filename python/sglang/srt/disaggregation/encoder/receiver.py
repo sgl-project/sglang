@@ -2304,13 +2304,10 @@ class MMReceiverBase(ABC):
         else:
             # No encoder URLs available (bootstrap may not have any registered yet);
             # reset the flag so the scheduler does not wait for embeddings that will
-            # never arrive.  A warning is emitted so the user can diagnose why
-            # disaggregation is not happening for this request.
+            # never arrive. The tokenizer rejects the request unless adaptive
+            # dispatch keeps a local encoder.
             if mm_data:
-                logger.warning(
-                    f"No encoder URLs available for request {obj.rid}; "
-                    "processing without encoder disaggregation."
-                )
+                logger.warning(f"No encoder URLs available for request {obj.rid}.")
             obj.need_wait_for_mm_inputs = False
             return None
 

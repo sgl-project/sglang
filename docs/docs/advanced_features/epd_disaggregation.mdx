@@ -17,6 +17,8 @@ To address these challenges, we introduce Encoder–Prefill–Decode (EPD) Disag
 You can launch a language-only model using `--language-only`, or an encoder-only model using `--encoder-only`.
 When launching a language-only model, you must additionally specify the encoder service endpoints via `--encoder-urls`.
 
+For DeepSeek-V4.1, the Qwen3-VL / Qwen3.5 / Qwen4 family, GLM-5.3 and Kimi K3 / K3.1, each role builds and reads only its half of the checkpoint: an encoder-only server loads the vision tower and projector and skips the language model's shards and tensors, and a language-only server builds no tower and reads none of its weights. A language-only server therefore never encodes media itself: when no encoder returns embeddings, image and video requests fail with 503. `--enable-adaptive-dispatch-to-encoder` is the exception; it keeps the tower to encode single-image requests locally.
+
 We support multiple encoder transfer backends, including zmq_to_scheduler, zmq_to_tokenizer, and mooncake. The default is `auto`, which selects a backend based on the model and the TP size. The backend can be selected using `--encoder-transfer-backend`.
 
 ### Multiple encoders
@@ -251,7 +253,7 @@ sgl-router \
 
 #### DeepSeek-V4.1
 
-The encoder loads only the vision tower (two of the checkpoint's 48 shards) and fits on one GPU. The language-only server builds no tower, so images cannot fall back to local encoding.
+The encoder reads only the vision tower (0.9 GiB from two of the checkpoint's 48 shards) and fits on one GPU.
 
 ```bash Command
 # encoder
