@@ -26,8 +26,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_event_stream, chat_sampling, prepare_chat_prompt,
-    served_chat_model, starts_in_reasoning, unary_chat_response,
+    ChatSamplingExtensions, OutputParsing, SamplingDefaults, chat_event_stream, chat_sampling,
+    prepare_chat_prompt, served_chat_model, starts_in_reasoning, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, ChatTemplateKwargs, unix_seconds_u32};
@@ -665,6 +665,7 @@ impl Anthropic<'_> {
         let rendered = self.render(formatter, &mut chat_request, kwargs.as_ref())?;
         let mut sampling = chat_sampling(
             &chat_request,
+            &ChatSamplingExtensions::default(),
             SamplingDefaults::CHAT,
             parser.as_deref(),
             &tool_choice,
