@@ -209,7 +209,10 @@ def _close_file(key: int, name: str, nbytes: int) -> None:
         os.unlink(name, dir_fd=_shm_dir_fd())
     except FileNotFoundError:
         pass
-    resource_tracker.unregister(f"/{name}", "shared_memory")
+    # Server shutdown kills the tracker with the other children before the cache
+    # frees its features; unregistering would start a tracker that never saw them.
+    if resource_tracker._resource_tracker._check_alive():
+        resource_tracker.unregister(f"/{name}", "shared_memory")
     _release(nbytes)
 
 

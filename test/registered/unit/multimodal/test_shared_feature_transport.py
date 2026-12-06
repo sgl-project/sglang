@@ -154,6 +154,29 @@ class TestSharedFeatureTransport(CustomTestCase):
             time.sleep(0.1)
         self.assertEqual(named(), [])
 
+    def test_exiting_after_shutdown_killed_the_tracker_stays_quiet(self):
+        """Server shutdown kills the resource tracker before the cache frees its
+        features; freeing them must still remove the files without starting a
+        new tracker that prints an error for every feature."""
+        code = (
+            "import os, torch\n"
+            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+            "from sglang.srt.utils.process import kill_process_tree\n"
+            "kept = [share_feature(torch.zeros(1024)) for _ in range(3)]\n"
+            "kill_process_tree(os.getpid(), include_parent=False)\n"
+            "print(os.getpid(), flush=True)\n"
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        prefix = f"sgl_shm_mmcache_{child.stdout.strip()}_"
+        self.assertEqual(
+            [n for n in os.listdir("/dev/shm") if n.startswith(prefix)], []
+        )
+        self.assertNotIn("Traceback", child.stderr)
+        self.assertNotIn("relaunching", child.stderr)
+
     def test_dropped_and_reshared_features_never_cross(self):
         """Evicting a feature and sharing another before a receiver opens the first
         dispatch must not hand that receiver the second feature's bytes.
