@@ -1882,12 +1882,15 @@ class TritonAttnBackend(AttentionBackend):
         rel_bias_scale_after_add=False,
         pack_gqa=None,
         gate_sink=None,
+        ua_rel_proj=None,
     ):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the relative-bias split-KV reduction; the output is then in q's
-        dtype."""
+        dtype. ua_rel_proj: ROCm prefill on the UA fork, whose kernel computes the bias from
+        rel_bias = r (tokens, heads, d_rel) and this projection, transposed to (extent, d_rel)
+        and contiguous."""
         if _is_hip:
-            _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
+            _hip.check_extend(self, rel_bias, sinks, layer, gate_sink, ua_rel_proj)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
         if (
             k is not None
@@ -2153,6 +2156,8 @@ class TritonAttnBackend(AttentionBackend):
                 sliding_window_size,
                 causal,
                 gate_sink=gate_sink,
+                ua_rel_proj=ua_rel_proj,
+                forward_batch=forward_batch,
             )
             return (o, lse) if return_lse else o
 

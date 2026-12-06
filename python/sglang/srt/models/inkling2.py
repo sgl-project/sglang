@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
 
@@ -556,6 +557,19 @@ class Inkling2CausalLLM(nn.Module):
                     for param, row in zip(params, stacked_w):
                         param.data = row
                     layer._qkv_norm_weight = stacked_w
+        if get_platform().is_hip and is_gfx95_supported():
+            # gfx950 prefill reads each layer's relative-logits projection transposed;
+            # copy on reload so captured graphs keep the pointer.
+            for layer in self.layers:
+                proj_t = layer.attn.rel_logits_proj.proj.data.t().contiguous()
+                if layer.attn.ua_proj_t is None:
+                    layer.attn.ua_proj_t = proj_t
+                else:
+                    layer.attn.ua_proj_t.copy_(proj_t)
+                layer.attn._direct_weight_update_error = (
+                    "load_format='direct' does not refresh Inkling2's transposed "
+                    "relative-logits projection; update weights with the default load format."
+                )
         if self.config.loop_config is None:
             return
         scaled = scaled_loop_queries(
