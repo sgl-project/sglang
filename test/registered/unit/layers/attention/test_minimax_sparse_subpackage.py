@@ -78,6 +78,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             pool = object.__new__(pool_cls)
             pool.page_size = 128
             pool.main_pool = SimpleNamespace(dtype=torch.bfloat16, head_num=1)
+            pool.index_k_pool = SimpleNamespace(dtype=torch.bfloat16)
             runner = SimpleNamespace(
                 token_to_kv_pool=pool,
                 hisparse_coordinator=None,
@@ -87,6 +88,8 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                 model_config=SimpleNamespace(
                     context_len=1024,
                     num_attention_heads=64,
+                    head_dim=128,
+                    dtype=torch.bfloat16,
                     hf_config=hf_config,
                     quantization=None,
                     get_total_num_kv_heads=lambda: 4,
