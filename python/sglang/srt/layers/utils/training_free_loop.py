@@ -34,8 +34,8 @@ overwrite this forward's slots; after the update, one more pass of the window
 writes the entry the cache keeps (the paper's stash pass): from the window
 input ``x_0`` for ``"first"`` (iteration k=1's K/V), or from the window output
 for ``"last"``. Recomputing instead of copying keeps the KV pool layout out of
-this module. ``"last_iteration"`` skips the pass, so the cache keeps the last
-iteration's K/V.
+this module. ``"last_iteration"`` (default) skips the pass, so the cache keeps
+the last iteration's K/V.
 
 Window interface: a window starts from the complete residual stream (``R + P``
 summed by ``snapshot``) and every iteration starts from a written stream
@@ -85,7 +85,7 @@ class LoopConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_field
     # "full" loops every decode step too (the paper's setting for generation);
     # "bypass" loops prefill only (its setting for loglikelihood evaluations).
     decode_mode: Literal["full", "bypass"] = "full"
-    cache_strategy: Literal["first", "last", "last_iteration"] = "first"
+    cache_strategy: Literal["first", "last", "last_iteration"] = "last_iteration"
 
     def __post_init__(self):
         if self.start >= self.end:

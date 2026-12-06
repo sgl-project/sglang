@@ -194,8 +194,8 @@ class Model(msgspec.Struct):
                 '(default 2), mode ("block": the window per iteration, default; '
                 '"layer": each layer k times), anchor_beta (default 0.0), '
                 'decode_mode ("full": decode steps loop too, default; "bypass": '
-                'prefill only) and cache_strategy (the K/V the cache keeps: "first", '
-                'default; "last"; "last_iteration"). Example: '
+                'prefill only) and cache_strategy (the K/V the cache keeps: "first"; '
+                '"last"; "last_iteration", default). Example: '
                 '\'{"start":12,"end":15,"k":2,"anchor_beta":0.35}\'. Supported '
                 "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs; other "
                 "models fail at startup. Default: off."

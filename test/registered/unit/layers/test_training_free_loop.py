@@ -52,6 +52,7 @@ CONTRACT = LayerCallContract(per_layer_args=("capture_output",))
 
 def _config(**overrides):
     config = dict(start=2, end=5, k=2, anchor_beta=0.35, decode_mode="full")
+    config["cache_strategy"] = "first"
     config.update(overrides)
     return LoopConfig(**config)
 
@@ -346,7 +347,7 @@ class TestParseLoopConfig(CustomTestCase):
                 mode="block",
                 anchor_beta=0.0,
                 decode_mode="full",
-                cache_strategy="first",
+                cache_strategy="last_iteration",
             ),
         )
         # An integer is a valid anchor_beta.
@@ -464,7 +465,7 @@ class TestLoop(CustomTestCase):
         model, _, out, x = self._run(
             LoopConfig(start=2, end=5, anchor_beta=0.35), ForwardMode.DECODE
         )
-        self.assertEqual(model.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6])
+        self.assertEqual(model.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 5, 6])
         torch.testing.assert_close(out, _reference(x, 2, 5, 2, 0.35, "block"))
 
     def test_paged_attention_reads_its_own_kv(self):
