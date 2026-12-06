@@ -606,7 +606,6 @@ class MoeFlags(_FlagGroupBase):
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
-    quantization: str | None = None
 
 
 class DpFlags(_FlagGroupBase):

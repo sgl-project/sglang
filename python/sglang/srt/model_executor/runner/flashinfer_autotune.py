@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
+from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -203,7 +204,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     model_key_parts = [
         str(get_model().model_path),
         str(mr.dtype),
-        str(get_model().quantization),
+        # The served model's method: a draft adds its own below.
+        str(target_model_quantization()),
         str(get_exec().moe.moe_runner_backend),
         str(get_parallel().tp_size),
         str(get_parallel().pp_size),
@@ -299,7 +301,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
             # rank of a multi-rank deployment gets its own (below).
             str(get_model().model_path),
             str(get_model().dtype),
-            str(get_model().quantization),
+            str(target_model_quantization()),
             str(get_exec().moe.moe_runner_backend),
             str(get_parallel().tp_size),
             str(get_parallel().pp_size),

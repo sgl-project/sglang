@@ -61,8 +61,10 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     moe_backends: Optional[MoeBackends] = None
     # The model's shared-expert layout, decided under those MoE choices.
     shared_experts: Optional[SharedExpertsConfig] = None
-    # The quantization method the model is built with. Every rank reads it for
-    # every role, including a draft built on one pipeline stage only.
+    # The quantization method the model is built with (``ModelConfig``'s
+    # resolved method, None for an unquantized model). A model scope binds it
+    # as ``get_model().quantization``; every rank reads it for every role,
+    # including a draft built on one pipeline stage only.
     quantization: Optional[str] = None
 
 
@@ -78,12 +80,14 @@ def resolve_model_execution_configs(
 
     if use_mlx():
         # MLX workers load and quantize the model natively: there is no
-        # PyTorch quant config or kernel choice to resolve.
+        # PyTorch quant config or kernel choice to resolve, and the method is
+        # the one the launch names for the role.
         return MappingProxyType(
             {
                 role: ModelExecutionConfig(
                     moe_backends=build_moe_backends(role),
                     shared_experts=SharedExpertsConfig(),
+                    quantization=_launch_quantization(role),
                 )
                 for role in model_configs
             }
@@ -106,6 +110,14 @@ def resolve_model_execution_configs(
             for role, model_config in model_configs.items()
         }
     )
+
+
+def _launch_quantization(role: ModelRole) -> Optional[str]:
+    from sglang.srt.runtime_context import get_model, get_spec
+
+    if role is ModelRole.DRAFT:
+        return get_spec().speculative_draft_model_quantization
+    return get_model().quantization
 
 
 def _recurrent_state_config(
@@ -233,6 +245,18 @@ def draft_moe_backend_names() -> tuple[str, str]:
     )
 
 
+def target_model_quantization() -> Optional[str]:
+    """The served model's quantization method, for code working on its draft
+    that asks how the target is quantized. Without an installed entry (tools
+    and tests that resolve no table), the published ``--quantization``."""
+    from sglang.srt.runtime_context import get_model
+
+    entry = model_execution_config(ModelRole.TARGET)
+    if entry is not None:
+        return entry.quantization
+    return get_model().quantization
+
+
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
     """The installed entry for ``role``, None if none was resolved (including
     before anything was published)."""
@@ -250,6 +274,8 @@ def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
             entry.linear_attn_backends if entry is not None else None
         )
     }
+    if entry is not None:
+        values["quantization"] = entry.quantization
     if entry is not None and entry.shared_experts is not None:
         values["shared_experts"] = entry.shared_experts
     if entry is not None and entry.moe_backends is not None:

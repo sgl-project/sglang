@@ -1557,7 +1557,9 @@ class ModelRunner:
                     self.model_config, self.load_config
                 )
             self._unresolved_role_config = ModelExecutionConfig(
-                moe_backends=moe_backends, shared_experts=shared_experts
+                moe_backends=moe_backends,
+                shared_experts=shared_experts,
+                quantization=self.model_config.quantization,
             )
         try:
             with self._load_format_scope(draft_load_format), self.model_context():
