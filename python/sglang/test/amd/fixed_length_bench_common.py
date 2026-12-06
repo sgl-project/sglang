@@ -38,6 +38,7 @@ import msgspec
 import requests
 
 from sglang.srt.utils import find_local_repo_dir
+from sglang.test.amd.env_probe import COMPONENTS, component_version, git_commit
 from sglang.test.amd.fixed_length_bench_report import render_markdown
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
@@ -117,7 +118,8 @@ def run_cells(
         test_case.assertIn(SELECTED_CELL, cells, f"not a cell of {name}")
         cells = {SELECTED_CELL: cells[SELECTED_CELL]}
     deadline = time.monotonic() + RUN_BUDGET
-    commit, image = _sglang_commit(), os.environ.get("CI_IMAGE", "")
+    commit, image = git_commit(Path(__file__).parent), os.environ.get("CI_IMAGE", "")
+    versions = {name: component_version(source) for name, _, source in COMPONENTS}
     records = [
         _new_record(
             title=title,
@@ -126,6 +128,7 @@ def run_cells(
             cell=cell,
             commit=commit,
             image=image,
+            versions=versions,
         )
         for cell_name, cell in cells.items()
     ]
@@ -272,7 +275,13 @@ def _run_points(
 
 
 def _new_record(
-    title: str, model: str, cell_name: str, cell: Cell, commit: str, image: str
+    title: str,
+    model: str,
+    cell_name: str,
+    cell: Cell,
+    commit: str,
+    image: str,
+    versions: dict[str, str],
 ) -> dict:
     return {
         "title": title,
@@ -283,6 +292,7 @@ def _new_record(
         "server_args": cell.server_args,
         "server_env": cell.env,
         "sglang_commit": commit,
+        "versions": versions,
         "image": image,
         "error": "not run",
         "gsm8k": None,
@@ -305,15 +315,6 @@ def _new_point(workload: Workload, conc: int, error: str | None = None) -> dict:
         "error": error,
         "error_samples": [],
     }
-
-
-def _sglang_commit() -> str:
-    result = subprocess.run(
-        ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
 
 
 def _gsm8k(

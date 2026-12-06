@@ -530,6 +530,13 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 # construct its httpx transport (see ensure_httpx definition above).
 ensure_httpx
 
+# What this job runs on: the image and its pinned components (commits for the
+# ones built from source), then every pip package. Never fails the job.
+docker exec -e CI_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CI_CONTAINER_NAME")"     "$CI_CONTAINER_NAME" python3 /sglang-checkout/python/sglang/test/amd/env_probe.py || true
+echo "::group::pip list"
+docker exec "$CI_CONTAINER_NAME" pip list || true
+echo "::endgroup::"
+
 
 # # Clear pre-built AITER kernels from Docker image to avoid segfaults
 # # The Docker image may contain pre-compiled kernels incompatible with the current environment
