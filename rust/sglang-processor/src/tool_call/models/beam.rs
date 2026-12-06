@@ -164,6 +164,11 @@ impl BeamToolDetector {
         normal: &mut String,
         calls: &mut Vec<ToolCallItem>,
     ) {
+        // Empty chunks (synthetic role-only frames or immediate EOF) must not emit
+        // a pending prefilled tool name before generated text arrives (`response_template.py:488`).
+        if chunk.is_empty() {
+            return;
+        }
         if self.ended_at_answer {
             normal.push_str(chunk);
             return;
@@ -608,5 +613,42 @@ mod tests {
         assert!(sc2[0].name.is_empty());
         assert_eq!(sc2[0].parameters, "{\"cmd\": \"prefix\"}");
         assert!(!sdet.has_incomplete_calls());
+    }
+
+    #[test]
+    fn bare_prefilled_opener_ignores_empty_chunks_and_drops_at_eof() {
+        let bare_prefix =
+            "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>";
+
+        // Empty synthetic role-only chunk + immediate EOF drops with no emitted name or call.
+        let mut eof_det = BeamToolDetector::new_with_prefix(&bash_tool(), true, bare_prefix);
+        let (n0, c0) = eof_det.parse_stream("", false);
+        assert!(n0.is_empty());
+        assert!(c0.is_empty());
+        assert!(!eof_det.has_incomplete_calls());
+        let (n1, c1) = eof_det.parse_stream("", true);
+        assert!(n1.is_empty());
+        assert!(c1.is_empty());
+        assert!(!eof_det.has_incomplete_calls());
+
+        // Empty chunk stays silent; first non-empty body byte emits the tool name immediately.
+        let mut body_det = BeamToolDetector::new_with_prefix(&bash_tool(), true, bare_prefix);
+        assert!(body_det.parse_stream("", false).1.is_empty());
+        assert!(!body_det.has_incomplete_calls());
+        let (_, c_first) = body_det.parse_stream("a", false);
+        assert_eq!(c_first.len(), 1);
+        assert_eq!(c_first[0].name, "bash");
+        assert!(c_first[0].parameters.is_empty());
+        assert!(body_det.has_incomplete_calls());
+
+        // Bare prefilled opener followed directly by `<|call|>` closes with empty args.
+        let mut close_det = BeamToolDetector::new_with_prefix(&bash_tool(), true, bare_prefix);
+        let (_, c_close) = close_det.parse_stream("<|call|>", true);
+        assert_eq!(c_close.len(), 2);
+        assert_eq!(c_close[0].name, "bash");
+        assert!(c_close[0].parameters.is_empty());
+        assert!(c_close[1].name.is_empty());
+        assert_eq!(c_close[1].parameters, "{}");
+        assert!(!close_det.has_incomplete_calls());
     }
 }
