@@ -1501,8 +1501,20 @@ class MiniCPMV:
 
     def __getattr__(self, name):
         if name == "minicpmv":
-            return None
-        return getattr(self.minicpmv, name)
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
+        attr = getattr(self.minicpmv, name)
+
+        if callable(attr):
+            def wrapper(*args, **kwargs):
+                result = attr(*args, **kwargs)
+                if result is self.minicpmv:
+                    return self
+                return result
+            return wrapper
+        else:
+            return attr
 
     def __setattr__(self, name, value):
         # eval() returns the inner model, so attributes the loader sets must land on it.
