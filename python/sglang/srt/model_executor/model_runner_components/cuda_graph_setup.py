@@ -448,9 +448,10 @@ def capture_cuda_graphs(
 
     """
 
-    model_runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(
-        model_runner
-    )
+    if model_runner.graph_shared_output is None:
+        model_runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(
+            model_runner
+        )
 
     # The eager (no-cuda-graph) phase runner, built AFTER the attention
     # backend so its __init__ can warm up kernels (run-once) and allocate the
