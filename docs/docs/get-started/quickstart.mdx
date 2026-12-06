@@ -20,7 +20,7 @@ Start the server on the GPU host. Replace `MODEL_PATH` with your Hugging Face mo
 
 ```bash
 docker run --rm --gpus all --ipc=host \
-  -p 30000:30000 \
+  -p 127.0.0.1:30000:30000 \
   lmsysorg/sglang:latest \
   sglang serve MODEL_PATH --host 0.0.0.0 --port 30000
 ```
@@ -28,10 +28,10 @@ docker run --rm --gpus all --ipc=host \
 </Tab>
 <Tab title="uv">
 
-With uv installed, create a Python environment and install SGLang. Skip this block if you already have an environment with SGLang installed:
+First complete the [pip / source prerequisites](/docs/get-started/install#prerequisites): a CUDA Toolkit with `nvcc`, a C/C++ compiler, and Python development headers. A working NVIDIA driver alone is not enough. With uv installed, create an environment using managed Python (which includes its headers) and install SGLang. Skip this block if you already have an environment with SGLang installed:
 
 ```bash
-uv venv --python 3.12
+uv venv --python 3.12 --managed-python
 source .venv/bin/activate
 uv pip install --prerelease=allow sglang
 ```
@@ -39,11 +39,13 @@ uv pip install --prerelease=allow sglang
 Start the server in that environment. Replace `MODEL_PATH` with your Hugging Face model ID (for example, `Qwen/Qwen3-0.6B`):
 
 ```bash
-sglang serve MODEL_PATH --host 0.0.0.0 --port 30000
+sglang serve MODEL_PATH --host 127.0.0.1 --port 30000
 ```
 
 </Tab>
 </Tabs>
+
+The examples above only expose the server on the same host. To let clients on another machine reach it, publish the Docker port without the loopback address (`-p 30000:30000`) or start the server with `--host 0.0.0.0` instead.
 
 For additional model-specific launch arguments, see the [Cookbook](/cookbook/intro). Wait for `The server is fired up and ready to roll!`.
 
