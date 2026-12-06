@@ -1936,16 +1936,18 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+        captured: Optional[AuxHiddenStateList] = None,
     ) -> torch.Tensor:
         # The read runs inside prepare and reaches the PLE batch through the
         # layer for the duration of that call.
-        if self.ple is None:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
         self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
         try:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         finally:
             self._ple_forward_batch = self._ple_batch = None
+        if captured is not None:
+            captured.capture(hidden_states)
+        return hidden_states
 
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -2034,7 +2036,10 @@ class Qwen4ExpLinearDecoderLayer(
         forward_batch = kwargs.get("forward_batch", None)
 
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2242,7 +2247,10 @@ class Qwen4ExpAttentionDecoderLayer(
         **kwargs: Any,
     ):
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2447,6 +2455,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 else None
             )
         if not forward_batch.forward_mode.is_idle():
+            self.last_aux_hidden_states = aux_hidden_states
             return hidden_states, hc_hidden_states
 
         if len(aux_hidden_states) == 0:
@@ -2513,6 +2522,8 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
                 input_ids,
                 forward_batch,
             )
+            if self.layers_to_capture:
+                return hidden_states, self.last_aux_hidden_states
             return hidden_states
         return model_output
 
@@ -2575,7 +2586,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         hc_hidden_states = self.model.last_hc_hidden_states
-        if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
+        if (
+            hc_hidden_states is not None
+            and not self.capture_aux_hidden_states
+            and isinstance(output, LogitsProcessorOutput)
+        ):
             output.hidden_states = hc_hidden_states
         return output
 
