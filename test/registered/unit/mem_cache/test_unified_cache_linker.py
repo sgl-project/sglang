@@ -2218,6 +2218,7 @@ def test_check_hicache_events_commits_common_rank_results():
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
     cache.pp_size = 1
     cache.linker = SimpleNamespace(
+        pending_offloads=[object()] * 3,
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
         commit_completed_offloads=committed.append,
@@ -2240,6 +2241,26 @@ def test_check_hicache_events_commits_common_rank_results():
     cache.check_hicache_events()
 
     assert committed == [[False]]
+
+
+def test_check_hicache_events_skips_the_reduction_without_pending_offloads():
+    """The per-step CPU all-reduce costs every decode step when idle."""
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
+    prefetch_checks = []
+    cache.linker = SimpleNamespace(
+        pending_offloads=[],
+        check_prefetch_events=lambda: prefetch_checks.append(True),
+    )
+
+    def fail_reduce(value, op):
+        raise AssertionError("no offload is in flight on any rank")
+
+    cache._all_reduce_attn_groups = fail_reduce
+
+    cache.check_hicache_events()
+
+    assert prefetch_checks == [True]
 
 
 @pytest.mark.parametrize("swa_stored", [True, False])
