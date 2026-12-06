@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
+#include <sgl_kernel/warp.cuh>
+
+#include <cstdint>
+#include <limits>
+
+namespace sglang::inkling2_attn_res_norm_sm90 {
+
+namespace {
+
+constexpr int32_t kVec = 8;  // bf16 per 16-byte access
+// Inkling 2 Small: 48 layers in blocks of 6, so the output norm sees 8 completed blocks.
+constexpr int32_t kMaxStack = 8;
+
+struct StackPtrs {
+  bf16_t const* p[kMaxStack];
+};
+
+using bf16x8_t = device::AlignedVector<bf16_t, kVec>;
+using fp32x4_t = device::AlignedVector<fp32_t, 4>;
+
+SGL_DEVICE void to_float(bf16x8_t const& v, float (&f)[kVec]) {
+#pragma unroll
+  for (int32_t i = 0; i < kVec; ++i)
+    f[i] = __bfloat162float(v[i]);
+}
+
+/**
+ * One CTA per token, D / 8 threads, 8 contiguous elements per thread. Every source row is read
+ * once into registers and serves all N_Q queries, the softmax and the weighted sum.
+ * Stats layout per source n: [n * (1 + N_Q)] sum of squares, [n * (1 + N_Q) + 1 + q] dot with query q.
+ */
+template <int32_t D, int32_t N_STACK, int32_t N_Q, bool HAS_ADDEND>
+__global__ void __launch_bounds__(D / kVec, 1) attn_res_norm_kernel(
+    StackPtrs const stack,
+    bf16_t const* __restrict__ partial,
+    bf16_t const* __restrict__ addend,
+    float const* __restrict__ queries,
+    bf16_t const* __restrict__ norm_w,
+    bf16_t* __restrict__ out,
+    int64_t const out_q_stride,
+    float const eps,
+    float const norm_eps) {
+  constexpr int32_t kWarps = D / kVec / 32;
+  constexpr int32_t N_SRC = N_STACK + 1;
+  constexpr int32_t kStats = N_SRC * (1 + N_Q);
+  static_assert(D % (kVec * 32) == 0 && kStats <= 64);
+  __shared__ float s_part[kWarps][kStats];
+  __shared__ float s_w[N_Q][N_SRC];
+  __shared__ float s_sq[kWarps][N_Q];
+
+  int32_t const tid = static_cast<int32_t>(threadIdx.x);
+  int32_t const lane = tid % 32;
+  int32_t const warp = tid / 32;
+  int64_t const row = static_cast<int64_t>(blockIdx.x) * D + tid * kVec;
+
+  // Queries are weights: read them before waiting on the producer of the activations.
+  float qv[N_Q][kVec];
+#pragma unroll
+  for (int32_t q = 0; q < N_Q; ++q) {
+    fp32x4_t lo, hi;
+    lo.load(queries + q * D + tid * kVec);
+    hi.load(queries + q * D + tid * kVec + 4);
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      qv[q][i] = lo[i];
+      qv[q][4 + i] = hi[i];
+    }
+  }
+
+  device::PDLWaitPrimary<true>();
+
+  bf16x8_t xs[N_STACK > 0 ? N_STACK : 1];
+#pragma unroll
+  for (int32_t n = 0; n < N_STACK; ++n)
+    xs[n].load(stack.p[n] + row);
+  float last[kVec];
+  {
+    bf16x8_t xp;
+    xp.load(partial + row);
+    to_float(xp, last);
+    if constexpr (HAS_ADDEND) {
+      bf16x8_t xa;
+      xa.load(addend + row);
+#pragma unroll
+      for (int32_t i = 0; i < kVec; ++i)
+        last[i] = __fadd_rn(last[i], __bfloat162float(xa[i]));
+    }
+  }
+
+  auto stats = [&](float const(&x)[kVec], int32_t n) {
+    float sq = 0.0f;
+    float dot[N_Q];
+#pragma unroll
+    for (int32_t q = 0; q < N_Q; ++q)
+      dot[q] = 0.0f;
+#pragma unroll
+    for (int32_t i = 0; i < kVec; ++i) {
+      sq = fmaf(x[i], x[i], sq);
+#pragma unroll
+      for (int32_t q = 0; q < N_Q; ++q)
+        dot[q] = fmaf(qv[q][i], x[i], dot[q]);
+    }
+    sq = device::warp::reduce_sum(sq);
+#pragma unroll
+    for (int32_t q = 0; q < N_Q; ++q)
+      dot[q] = device::warp::reduce_sum(dot[q]);
+    if (lane == 0) {
+      s_part[warp][n * (1 + N_Q)] = sq;
+#pragma unroll
+      for (int32_t q = 0; q < N_Q; ++q)
+        s_part[warp][n * (1 + N_Q) + 1 + q] = dot[q];
+    }
+  };
+#pragma unroll
+  for (int32_t n = 0; n < N_STACK; ++n) {
+    float x[kVec];
+    to_float(xs[n], x);
+    stats(x, n);
+  }
+  stats(last, N_STACK);
+  __syncthreads();
+  device::PDLTriggerSecondary<true>();
+
+  if (warp == 0) {
+    // Each lane folds its own stat columns across warps into row 0.
+#pragma unroll
+    for (int32_t s = lane; s < kStats; s += 32) {
+      float v = s_part[0][s];
+#pragma unroll
+      for (int32_t w = 1; w < kWarps; ++w)
+        v += s_part[w][s];
+      s_part[0][s] = v;
+    }
+    __syncwarp();
+    if (lane < N_Q) {
+      float inv_rms[N_SRC], logit[N_SRC];
+      float max_logit = -std::numeric_limits<float>::infinity();
+#pragma unroll
+      for (int32_t n = 0; n < N_SRC; ++n) {
+        inv_rms[n] = rsqrtf(fmaf(s_part[0][n * (1 + N_Q)], 1.0f / D, eps));
+        logit[n] = s_part[0][n * (1 + N_Q) + 1 + lane] * inv_rms[n];
+        max_logit = fmaxf(max_logit, logit[n]);
+      }
+      float sum = 0.0f;
+#pragma unroll
+      for (int32_t n = 0; n < N_SRC; ++n) {
+        logit[n] = expf(logit[n] - max_logit);
+        sum += logit[n];
+      }
+      float const inv_sum = 1.0f / sum;
+#pragma unroll
+      for (int32_t n = 0; n < N_SRC; ++n)
+        s_w[lane][n] = logit[n] * inv_rms[n] * inv_sum;
+    }
+  }
+  __syncthreads();
+
+  float mix[N_Q][kVec];
+#pragma unroll
+  for (int32_t q = 0; q < N_Q; ++q) {
+    float const w = s_w[q][N_STACK];
+#pragma unroll
+    for (int32_t i = 0; i < kVec; ++i)
+      mix[q][i] = w * last[i];
+  }
+#pragma unroll
+  for (int32_t n = 0; n < N_STACK; ++n) {
+    float x[kVec];
+    to_float(xs[n], x);
+#pragma unroll
+    for (int32_t q = 0; q < N_Q; ++q) {
+      float const w = s_w[q][n];
+#pragma unroll
+      for (int32_t i = 0; i < kVec; ++i)
+        mix[q][i] = fmaf(w, x[i], mix[q][i]);
+    }
+  }
+#pragma unroll
+  for (int32_t q = 0; q < N_Q; ++q) {
+    float sq = 0.0f;
+#pragma unroll
+    for (int32_t i = 0; i < kVec; ++i)
+      sq = fmaf(mix[q][i], mix[q][i], sq);
+    sq = device::warp::reduce_sum(sq);
+    if (lane == 0) s_sq[warp][q] = sq;
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int32_t q = 0; q < N_Q; ++q) {
+    float sq = 0.0f;
+#pragma unroll
+    for (int32_t w = 0; w < kWarps; ++w)
+      sq += s_sq[w][q];
+    float const rstd = rsqrtf(fmaf(sq, 1.0f / D, norm_eps));
+    bf16x8_t wv, y;
+    wv.load(norm_w + q * D + tid * kVec);
+#pragma unroll
+    for (int32_t i = 0; i < kVec; ++i)
+      y[i] = __float2bfloat16_rn(mix[q][i] * rstd * __bfloat162float(wv[i]));
+    y.store(out + q * out_q_stride + row);
+  }
+}
+
+template <int32_t D, int32_t N_Q, bool HAS_ADDEND, int32_t N_STACK = 0>
+auto pick_kernel(int32_t const n_stack) {
+  if constexpr (N_STACK < kMaxStack) {
+    if (n_stack != N_STACK) return pick_kernel<D, N_Q, HAS_ADDEND, N_STACK + 1>(n_stack);
+  }
+  return attn_res_norm_kernel<D, N_STACK, N_Q, HAS_ADDEND>;
+}
+
+}  // namespace
+
+/**
+ * \brief Block attention residual over normalized values, then RMSNorm to BF16, on SM90.
+ * \param b0..b7 Completed blocks [T, D] BF16, packed in slots 0..n_stack-1.
+ * \param partial Current partial block [T, D] BF16.
+ * \param addend Optional [T, D] BF16 added to partial in FP32 (only with one query).
+ * \param queries Pre-scaled queries [num_q, D] FP32, num_q in {1, 3}.
+ * \param norm_w RMSNorm weights [num_q, D] BF16.
+ * \param out [num_q, T, D] BF16.
+ */
+template <int64_t D>
+void attn_res_norm(
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b0,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b1,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b2,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b3,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b4,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b5,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b6,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const b7,
+    tvm::ffi::TensorView const partial,
+    tvm::ffi::Optional<tvm::ffi::TensorView> const addend,
+    tvm::ffi::TensorView const queries,
+    tvm::ffi::TensorView const norm_w,
+    tvm::ffi::TensorView const out,
+    double const eps,
+    double const norm_eps) {
+  auto T = host::SymbolicSize{"tokens"};
+  auto Q = host::SymbolicSize{"num_queries"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLCUDA>();
+  auto rows = [&](tvm::ffi::TensorView const t) {
+    host::TensorMatcher({T, D}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(t);
+    return static_cast<bf16_t const*>(t.data_ptr());
+  };
+  bf16_t const* partial_ptr = rows(partial);
+  bf16_t const* addend_ptr = addend.has_value() ? rows(addend.value()) : nullptr;
+  host::TensorMatcher({Q, D}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(queries);
+  host::TensorMatcher({Q, D}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(norm_w);
+  host::TensorMatcher({Q, T, D}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
+
+  StackPtrs stack{};
+  int32_t n_stack = 0;
+  bool gap = false;
+  for (auto const& b : {b0, b1, b2, b3, b4, b5, b6, b7}) {
+    if (b.has_value()) {
+      host::RuntimeCheck(!gap, "attn_res_norm: blocks must fill slots 0..n_stack-1");
+      stack.p[n_stack++] = rows(b.value());
+    } else {
+      gap = true;
+    }
+  }
+
+  int64_t const tokens = T.unwrap();
+  int64_t const num_q = Q.unwrap();
+  host::RuntimeCheck(num_q == 1 || num_q == 3, "attn_res_norm: num_queries must be 1 or 3, got ", num_q);
+  host::RuntimeCheck(num_q == 1 || addend_ptr == nullptr, "attn_res_norm: an addend needs a single query");
+  host::RuntimeCheck(tokens <= std::numeric_limits<int32_t>::max(), "attn_res_norm: too many tokens");
+  if (tokens == 0) return;
+
+  auto const kernel = num_q == 3   ? pick_kernel<D, 3, false>(n_stack)
+                      : addend_ptr ? pick_kernel<D, 1, true>(n_stack)
+                                   : pick_kernel<D, 1, false>(n_stack);
+  host::LaunchKernel(static_cast<uint32_t>(tokens), static_cast<uint32_t>(D / kVec), device.unwrap())
+      .enable_pdl(true)(
+          kernel,
+          stack,
+          partial_ptr,
+          addend_ptr,
+          static_cast<float const*>(queries.data_ptr()),
+          static_cast<bf16_t const*>(norm_w.data_ptr()),
+          static_cast<bf16_t*>(out.data_ptr()),
+          tokens * D,
+          static_cast<float>(eps),
+          static_cast<float>(norm_eps));
+}
+
+}  // namespace sglang::inkling2_attn_res_norm_sm90

@@ -8,6 +8,9 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
+from sglang.kernels.ops.layernorm import (
+    inkling2_attn_res_norm_sm90 as attn_res_norm_sm90,
+)
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
@@ -70,6 +73,22 @@ from sglang.srt.runtime_context import (
 )
 
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
+
+
+def _fused_attn_res_norm():
+    """(can_use, run) of the fused block attn_res + RMSNorm on this GPU, or None."""
+    platform = get_platform()
+    if platform.is_sm120:
+        return (
+            norm_ctrl_sm120.can_use_attn_res_norm_sm120,
+            norm_ctrl_sm120.attn_res_norm_bf16,
+        )
+    if platform.is_sm90:
+        return (
+            attn_res_norm_sm90.can_use_attn_res_norm_sm90,
+            attn_res_norm_sm90.attn_res_norm_sm90,
+        )
+    return None
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -178,8 +197,9 @@ class Inkling2DecoderLayer(nn.Module):
             )
         )
 
-    def _attention_input_sm120(self, state, messages):
-        if not get_platform().is_sm120 or not state.blocks:
+    def _attention_input_fused(self, state, messages):
+        fused = _fused_attn_res_norm()
+        if fused is None or not state.blocks:
             return None, None
         pre_w = (
             self.attn_norm.pre_weight if self.is_local else self.q_input_norm.pre_weight
@@ -190,14 +210,17 @@ class Inkling2DecoderLayer(nn.Module):
         norm_eps = self.attn_norm.eps if self.is_local else self.q_input_norm.eps
         attn_q = self._scaled_attn_res_query(state, "attn")
         if messages is not None:
-            if not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
-                state.blocks,
-                state.partial,
-                messages.blocks,
-                self.controller_weights,
-                norm_w,
-                self.config.loop_config["gate_rank"],
-                normalize_values=state.attn_res.normalize_values,
+            if (
+                not get_platform().is_sm120
+                or not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
+                    state.blocks,
+                    state.partial,
+                    messages.blocks,
+                    self.controller_weights,
+                    norm_w,
+                    self.config.loop_config["gate_rank"],
+                    normalize_values=state.attn_res.normalize_values,
+                )
             ):
                 return None, None
             out, mlp_msg = norm_ctrl_sm120.loop_pre_attn_rmsnorm(
@@ -214,7 +237,8 @@ class Inkling2DecoderLayer(nn.Module):
                 norm_eps=norm_eps,
             )
             return AttentionSources(*out.unbind(0)), mlp_msg
-        if not norm_ctrl_sm120.can_use_attn_res_norm_sm120(
+        can_use, attn_res_norm = fused
+        if not can_use(
             state.blocks,
             state.partial,
             attn_q,
@@ -223,7 +247,7 @@ class Inkling2DecoderLayer(nn.Module):
             pre_weight=pre_w,
         ):
             return None, None
-        out = norm_ctrl_sm120.attn_res_norm_bf16(
+        out = attn_res_norm(
             state.blocks,
             state.partial,
             None,
@@ -235,8 +259,9 @@ class Inkling2DecoderLayer(nn.Module):
             return out[0], None
         return AttentionSources(*out.unbind(0)), None
 
-    def _mlp_input_sm120(self, state, attention, messages, mlp_msg):
-        if not get_platform().is_sm120 or self.mlp_norm.pre_weight is not None:
+    def _mlp_input_fused(self, state, attention, messages, mlp_msg):
+        fused = _fused_attn_res_norm()
+        if fused is None or self.mlp_norm.pre_weight is not None:
             return None
         is_boundary = state.attn_res.is_block_boundary(self.layer_id)
         mlp_blocks = [*state.blocks, state.partial] if is_boundary else state.blocks
@@ -265,7 +290,8 @@ class Inkling2DecoderLayer(nn.Module):
                 self.mlp_norm.weight,
                 norm_eps=self.mlp_norm.eps,
             )
-        if not norm_ctrl_sm120.can_use_attn_res_norm_sm120(
+        can_use, attn_res_norm = fused
+        if not can_use(
             mlp_blocks,
             mlp_partial,
             mlp_q,
@@ -275,7 +301,7 @@ class Inkling2DecoderLayer(nn.Module):
             addend=mlp_addend,
         ):
             return None
-        return norm_ctrl_sm120.attn_res_norm_bf16(
+        return attn_res_norm(
             mlp_blocks,
             mlp_partial,
             mlp_addend,
@@ -297,7 +323,7 @@ class Inkling2DecoderLayer(nn.Module):
         if fused_norms:
             attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
         else:
-            attn_input, mlp_msg = self._attention_input_sm120(state, messages)
+            attn_input, mlp_msg = self._attention_input_fused(state, messages)
         if attn_input is None:
             attn_input = self._attention_input(
                 state.attention_input(self.layer_id), messages
@@ -321,7 +347,7 @@ class Inkling2DecoderLayer(nn.Module):
         if fused_norms:
             mlp_input = inkling2_hip.mlp_input(self, state, attention)
         elif rows is None:
-            mlp_input = self._mlp_input_sm120(state, attention, messages, mlp_msg)
+            mlp_input = self._mlp_input_fused(state, attention, messages, mlp_msg)
         else:
             mlp_input = None
         if mlp_input is None:
@@ -513,12 +539,14 @@ class Inkling2CausalLLM(nn.Module):
         else:
             state = self._run_loop(state, positions, forward_batch, captures)
         hidden = None
-        if get_platform().is_sm120:
+        fused = _fused_attn_res_norm()
+        if fused is not None:
+            can_use, attn_res_norm = fused
             out_q = self.attn_res.scaled_query("output", 0)
             if out_q is None:
                 raw_q = self.attn_res.output_query
                 out_q = raw_q.float() * (raw_q.shape[-1] ** -0.5)
-            if norm_ctrl_sm120.can_use_attn_res_norm_sm120(
+            if can_use(
                 state.blocks,
                 state.partial,
                 out_q,
@@ -526,7 +554,7 @@ class Inkling2CausalLLM(nn.Module):
                 normalize_values=state.attn_res.normalize_values,
                 pre_weight=self.norm.pre_weight,
             ):
-                hidden = norm_ctrl_sm120.attn_res_norm_bf16(
+                hidden = attn_res_norm(
                     state.blocks,
                     state.partial,
                     None,
@@ -544,7 +572,7 @@ class Inkling2CausalLLM(nn.Module):
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
         updating in place on reload so captured graphs keep their pointers."""
-        if get_platform().is_sm120:
+        if _fused_attn_res_norm() is not None:
             for layer in self.layers:
                 if not layer.is_local and layer._qkv_norm_weight is None:
                     params = (
