@@ -31,6 +31,9 @@ _WORLD_SIZES = (2, 4, 8)
 _MAX_BYTES = 1 << 30  # the kernels address the buffer with 32-bit offsets
 # Grid cap: sgl-kernel's quick all-reduce kMaxNumBlocks (304 CUs x 4).
 _MAX_BLOCKS = 304 * 4
+# Reduce-scatters from this many tiles send two tiles per flag release on gfx950 at world size 8: the crossover
+# of sgl-kernel's quick all-reduce two-shot (between 288 and 576 tiles on MI350X TP8).
+_RS_TWO_TILES_MIN = 512
 
 
 @cache_once
@@ -60,6 +63,12 @@ def supported(world_size: int) -> bool:
     return hip is not None and hip.gcn_arch.startswith(("gfx94", "gfx95"))
 
 
+def _default_rs_two_tiles_min(world_size: int) -> int:
+    hip = current_arch().hip
+    gfx950 = hip is not None and hip.gcn_arch.startswith("gfx950")
+    return _RS_TWO_TILES_MIN if gfx950 and world_size == 8 else 0
+
+
 def _check_level(level: int) -> None:
     if level not in _LEVELS:
         raise ValueError(
@@ -75,9 +84,18 @@ class QuickRsAg:
     second call of the same kind raises RuntimeError before launching; a captured graph must also alternate
     across its replay boundary. ``close()`` (or leaving the ``with`` block) frees the buffers; peers map them,
     so close every rank together after its last call has completed.
+
+    ``rs_two_tiles_min``: reduce-scatters of at least this many tiles send two per flag release (same output for
+    every level); 0 never. Defaults to 512 on gfx950 at world size 8, else 0; every rank must pass the same value.
     """
 
-    def __init__(self, group, max_bytes: int, level: int = INT4):
+    def __init__(
+        self,
+        group,
+        max_bytes: int,
+        level: int = INT4,
+        rs_two_tiles_min: Optional[int] = None,
+    ):
         self._ptr = 0
         _check_level(level)
         self.group, self.level = group, level
@@ -95,13 +113,28 @@ class QuickRsAg:
                 "quick RS/AG needs a ROCm gfx94x / gfx95x GPU, got "
                 + (hip.gcn_arch if hip is not None else "no ROCm GPU")
             )
-        self._ptr = _module().init(self.world_size, self.rank, max_bytes)
+        if rs_two_tiles_min is None:
+            rs_two_tiles_min = _default_rs_two_tiles_min(self.world_size)
+        if not 0 <= rs_two_tiles_min < 2**32:
+            raise ValueError(
+                f"rs_two_tiles_min must be in [0, 2^32), got {rs_two_tiles_min}"
+            )
+        self.rs_two_tiles_min = rs_two_tiles_min
+        self._ptr = _module().init(
+            self.world_size, self.rank, max_bytes, rs_two_tiles_min
+        )
         # Host tensors whatever the default device (the server sets it to the GPU).
         handle = torch.empty(_module().handle_bytes(), dtype=torch.uint8, device="cpu")
         _module().get_handle(self._ptr, handle)
-        handles = [None] * self.world_size
-        dist.all_gather_object(handles, handle, group=group)
-        _module().open_handles(self._ptr, torch.stack([h.cpu() for h in handles]))
+        peers = [None] * self.world_size
+        dist.all_gather_object(peers, (handle, rs_two_tiles_min), group=group)
+        # a rank sending two tiles per flag and one waiting on every tile's flag would hang
+        if any(m != rs_two_tiles_min for _, m in peers):
+            self.close()
+            raise ValueError(
+                "rs_two_tiles_min differs across ranks: " + str([m for _, m in peers])
+            )
+        _module().open_handles(self._ptr, torch.stack([h.cpu() for h, _ in peers]))
 
     def reduce_scatter(
         self,
