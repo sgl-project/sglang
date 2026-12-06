@@ -27,7 +27,6 @@ import torch.nn.functional as F
 
 from sglang.kernels import get_kernel
 from sglang.multimodal_gen import envs as diffusion_envs
-from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     _inference_cache,
@@ -52,7 +51,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
-    use_vae_fast_path,
+    use_vae_decode_quality,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
@@ -2659,16 +2658,22 @@ class Cosmos3DecodingStage(PipelineStage):
     def _postprocess_tensor(decoded: torch.Tensor) -> torch.Tensor:
         return decoded.mul_(0.5).add_(0.5).clamp_(0, 1).float()
 
-    def _encode_while_decoding(
-        self, batch: Req, server_args: ServerArgs
-    ) -> EncodeWhileDecoding | None:
-        """An encoder fed by the decode, if the plain video frames go straight to the MP4."""
-        if (
+    @staticmethod
+    def _postprocess_streamed_chunk(decoded: torch.Tensor) -> torch.Tensor:
+        return decoded.mul(0.5).add_(0.5).clamp_(0, 1).float()
+
+    def _streams_frames(self, batch: Req) -> bool:
+        return not (
             not self.vae.supports_decode_on_frames
             or (self._guardrails and batch.use_guardrails is not False)
             or batch.action_latents is not None
-            or batch.extra.get("transfer_plan") is not None
-        ):
+            or self._transfer_display_is_composed(batch)
+        )
+
+    def _encode_while_decoding(
+        self, batch: Req, server_args: ServerArgs
+    ) -> EncodeWhileDecoding | None:
+        if not self._streams_frames(batch):
             return None
         save_file_path = streamed_video_output_path(
             batch, server_args, int(batch.latents.shape[0])
@@ -2688,8 +2693,7 @@ class Cosmos3DecodingStage(PipelineStage):
         return EncodeWhileDecoding(
             save_file_path,
             batch,
-            # Keep the VAE's returned frames intact if encoding needs to fall back.
-            finish_frames=lambda frames: frames.mul(0.5).add_(0.5).clamp_(0, 1).float(),
+            finish_frames=self._postprocess_streamed_chunk,
             use_nvenc=diffusion_envs.SGLANG_USE_NVENC,
         )
 
@@ -2716,6 +2720,10 @@ class Cosmos3DecodingStage(PipelineStage):
         if is_image_gen:
             return video.squeeze(2).permute(0, 2, 3, 1).cpu().numpy()
         return video.permute(0, 2, 3, 4, 1).cpu().numpy()
+
+    @staticmethod
+    def _transfer_display_is_composed(batch: Req) -> bool:
+        return batch.extra.get("transfer_plan") is not None
 
     @staticmethod
     def _compose_transfer_display(output: torch.Tensor, batch: Req) -> torch.Tensor:
@@ -2828,10 +2836,7 @@ class Cosmos3DecodingStage(PipelineStage):
             with self.use_declared_component(component_name="vae", module=self.vae):
                 with (
                     torch.no_grad(),
-                    use_vae_fast_path(
-                        self.vae,
-                        quality_allows(batch.sampling_params.quality, "lossless"),
-                    ),
+                    use_vae_decode_quality(self.vae, batch.sampling_params.quality),
                 ):
                     try:
                         decoded = self._decode_latents(batch.latents, on_frames=stream)
