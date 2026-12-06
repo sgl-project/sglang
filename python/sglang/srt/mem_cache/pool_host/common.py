@@ -10,6 +10,7 @@ import resource
 import time
 import weakref
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Callable, Optional, Union
 
@@ -22,8 +23,8 @@ from sglang.srt.mem_cache.storage.mmap import (
     tensor_uses_hugepage,
 )
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import hugepage_size_requested
-from sglang.srt.runtime_context import get_memory
-from sglang.srt.utils import is_hip
+from sglang.srt.runtime_context import get_context, get_memory
+from sglang.srt.utils import is_hip, numa_utils
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,11 @@ _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
 
 
 class HostTensorAllocator:
+    # Whether allocate() faults its pages in this process, so this process's
+    # memory policy decides their NUMA node. False when another process owns
+    # and faults them.
+    faults_pages_in_process = True
+
     def __init__(self):
         """Initialize the HostTensorAllocator."""
         self.dtype = None
@@ -544,6 +550,64 @@ def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     return buffer
 
 
+_host_pool_numa_nodes: dict[int, int | None] = {}
+
+
+def _host_pool_numa_node() -> int | None:
+    """NUMA node of this scheduler's GPU, or None outside a launched server."""
+    context = get_context()
+    if not context.is_config_namespace_published("device"):
+        return None
+    gpu_id = context.config_bag("device").gpu_id
+    if gpu_id is None:
+        return None
+    # A pool is built from many buffers; ask NVML once per GPU.
+    if gpu_id not in _host_pool_numa_nodes:
+        _host_pool_numa_nodes[gpu_id] = numa_utils.gpu_numa_node_for_host_memory(
+            context.server_args, gpu_id
+        )
+    return _host_pool_numa_nodes[gpu_id]
+
+
+_logged_numa_placements: set[tuple[int, str | None]] = set()
+
+
+@contextmanager
+def _on_gpu_numa_node(allocator: HostTensorAllocator):
+    """Place a host pool buffer on its GPU's NUMA node while its pages are faulted.
+
+    The GPU reads a pinned pool by DMA through its own node, and pinned pages
+    never migrate, so the node is decided here rather than left to first touch
+    on whichever CPUs the scheduler was given. The node is only preferred, so a
+    full node spills onto others as an unplaced pool would, and a process
+    already bound with numactl --membind keeps its binding.
+    """
+    node = _host_pool_numa_node()
+    if node is None:
+        yield
+        return
+    if not allocator.faults_pages_in_process:
+        if (node, "external") not in _logged_numa_placements:
+            _logged_numa_placements.add((node, "external"))
+            logger.info(
+                "HiCache host buffers: %s places its own pages; NUMA node %d is "
+                "not applied.",
+                type(allocator).__name__,
+                node,
+            )
+        yield
+        return
+    with numa_utils.allocate_on_node(node) as mode:
+        if (node, mode) not in _logged_numa_placements:
+            _logged_numa_placements.add((node, mode))
+            logger.info(
+                "HiCache host buffers: GPU NUMA node %d, memory policy %s.",
+                node,
+                mode or "first touch",
+            )
+        yield
+
+
 def alloc_with_host_register(
     dims: tuple,
     dtype: torch.dtype,
@@ -561,9 +625,11 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
-    buffer = allocator.allocate(dims, dtype=dtype, device=device)
-    if pin_memory:
-        _cuda_host_register(buffer, registration_granularity_bytes)
+    # Pinning faults any page allocate() left untouched, so it is placed too.
+    with _on_gpu_numa_node(allocator):
+        buffer = allocator.allocate(dims, dtype=dtype, device=device)
+        if pin_memory:
+            _cuda_host_register(buffer, registration_granularity_bytes)
     return buffer
 
 

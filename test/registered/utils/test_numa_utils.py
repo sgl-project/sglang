@@ -3,6 +3,7 @@ import stat
 import subprocess
 import sys
 import unittest
+import unittest.mock
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -11,7 +12,9 @@ from sglang.srt.utils.numa_utils import (
     _create_numactl_executable,
     _numactl_cpu_mem_args,
     _probe_numactl_args,
+    allocate_on_node,
     configure_subprocess,
+    gpu_numa_node_for_host_memory,
     numa_bind_to_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -319,6 +322,185 @@ class TestNumactlWrapperScript(unittest.TestCase):
         self.addCleanup(path.unlink, missing_ok=True)
 
         self.assertFalse(path.exists())
+
+
+class _FakeLibnuma:
+    """libnuma stand-in recording set_mempolicy calls; `refuse` lists modes that fail.
+
+    `current_nodes` is the thread's policy mask; `allowed_nodes` its cpuset.mems.
+    """
+
+    def __init__(
+        self, refuse=(), current_mode=0, current_nodes=(), allowed_nodes=(0, 1, 2, 3)
+    ):
+        self.refuse = set(refuse)
+        self.current_mode = current_mode
+        self.current_nodes = current_nodes
+        self.allowed_nodes = allowed_nodes
+        self.calls = []
+
+    def numa_available(self):
+        return 0
+
+    def get_mempolicy(self, mode_ref, mask, maxnode, addr, flags):
+        mems_allowed = getattr(flags, "value", flags) == 4
+        for n in self.allowed_nodes if mems_allowed else self.current_nodes:
+            mask[n // 64] |= 1 << (n % 64)
+        if not mems_allowed:
+            mode_ref._obj.value = self.current_mode
+        return 0
+
+    def set_mempolicy(self, mode, mask, maxnode):
+        mode = getattr(mode, "value", mode)
+        if mode in self.refuse:
+            return -1
+        nodes = (
+            []
+            if not mask
+            else [i for i in range(128) if mask[i // 64] & (1 << (i % 64))]
+        )
+        self.calls.append((mode, nodes))
+        return 0
+
+
+class TestAllocateOnNode(unittest.TestCase):
+    """The scoped memory policy that places a host pool on its GPU's node."""
+
+    def setUp(self):
+        patcher = patch("sglang.srt.utils.numa_utils._mempolicy_refused_nodes", set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run(self, lib):
+        with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=lib):
+            with allocate_on_node(3) as mode:
+                inside = list(lib.calls)
+        return mode, inside
+
+    def test_prefers_node_then_restores_previous_policy(self):
+        lib = _FakeLibnuma()
+        mode, inside = self._run(lib)
+        self.assertEqual(mode, "preferred")
+        self.assertEqual(inside, [(1, [3])])
+        self.assertEqual(lib.calls[-1], (0, []))
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_policy_refused_yields_unbound_and_restores_nothing(self):
+        lib = _FakeLibnuma(refuse={1})
+        mode, _ = self._run(lib)
+        self.assertIsNone(mode)
+        self.assertEqual(lib.calls, [])
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
+    def test_policy_refused_raises_when_crash_enabled(self):
+        lib = _FakeLibnuma(refuse={1})
+        for attempt in range(2):
+            with self.subTest(attempt=attempt), self.assertRaises(RuntimeError):
+                self._run(lib)
+
+    def test_refusal_warned_before_crash_mode_still_raises(self):
+        lib = _FakeLibnuma(refuse={1})
+        with patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"}):
+            mode, _ = self._run(lib)
+            self.assertIsNone(mode)
+        with (
+            patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"}),
+            self.assertRaises(RuntimeError),
+        ):
+            self._run(lib)
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_refused_policy_is_reported_once_per_node(self):
+        lib = _FakeLibnuma(refuse={1})
+        with self.assertLogs("sglang.srt.utils.numa_utils", level="WARNING") as logs:
+            self._run(lib)
+            self._run(lib)
+        self.assertEqual(len(logs.records), 1)
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_libnuma_missing_yields_unbound(self):
+        with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=None):
+            with allocate_on_node(3) as mode:
+                pass
+        self.assertIsNone(mode)
+
+    def test_policy_restored_when_the_allocation_raises(self):
+        lib = _FakeLibnuma()
+        with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=lib):
+            with self.assertRaises(MemoryError):
+                with allocate_on_node(3):
+                    raise MemoryError
+        self.assertEqual(lib.calls, [(1, [3]), (0, [])])
+
+    def test_existing_bind_is_kept(self):
+        # numactl --membind: the scope must not change the process's binding.
+        for current_mode in (2, 2 | (1 << 15)):
+            for nodes in ((0,), (0, 1)):
+                lib = _FakeLibnuma(current_mode=current_mode, current_nodes=nodes)
+                mode, _ = self._run(lib)
+                self.assertEqual(mode, "existing bind")
+                self.assertEqual(lib.calls, [])
+
+    def test_bind_over_every_allowed_node_is_replaced_then_restored(self):
+        # A bind on all of cpuset.mems constrains nothing; kept, it would fill
+        # the CPUs' node first, which may be another server's GPU node.
+        for allowed in ((0, 1, 2, 3), (0, 1)):
+            lib = _FakeLibnuma(
+                current_mode=2, current_nodes=(0, 1, 2, 3), allowed_nodes=allowed
+            )
+            mode, inside = self._run(lib)
+            self.assertEqual(mode, "preferred")
+            self.assertEqual(inside, [(1, [3])])
+            self.assertEqual(lib.calls[-1], (2, [0, 1, 2, 3]))
+
+    def test_existing_preferred_is_replaced_then_restored(self):
+        lib = _FakeLibnuma(current_mode=1)
+        mode, inside = self._run(lib)
+        self.assertEqual(mode, "preferred")
+        self.assertEqual(inside, [(1, [3])])
+        self.assertEqual(lib.calls[-1][0], 1)
+
+
+class TestGpuNumaNodeForHostMemory(unittest.TestCase):
+    def _args(self, numa_node=None):
+        return MagicMock(numa_node=numa_node)
+
+    def test_explicit_numa_node_wins(self):
+        self.assertEqual(gpu_numa_node_for_host_memory(self._args([0, 0, 1, 1]), 2), 1)
+
+    @patch.dict(os.environ, {"SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "1"})
+    def test_explicit_list_is_ambiguous_with_one_visible_device(self):
+        # Every worker sees gpu_id 0, so entry 0 would be wrong for rank 1.
+        self.assertIsNone(gpu_numa_node_for_host_memory(self._args([0, 1]), 0))
+
+    @patch.dict(os.environ, {"SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "1"})
+    def test_single_explicit_entry_is_used_with_one_visible_device(self):
+        self.assertEqual(gpu_numa_node_for_host_memory(self._args([2]), 0), 2)
+
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    def test_single_reported_node_is_used(self, _isdir):
+        with patch(
+            "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[3]
+        ):
+            self.assertEqual(gpu_numa_node_for_host_memory(self._args(), 0), 3)
+
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    def test_ambiguous_node_is_not_guessed(self, _isdir):
+        with patch(
+            "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[0, 1]
+        ):
+            self.assertIsNone(gpu_numa_node_for_host_memory(self._args(), 0))
+
+    @patch.dict(os.environ, {"SGLANG_AUTO_NUMA_BIND": "0"})
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    def test_auto_bind_disabled_returns_none(self, _isdir):
+        with patch(
+            "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[3]
+        ):
+            self.assertIsNone(gpu_numa_node_for_host_memory(self._args(), 0))
 
 
 if __name__ == "__main__":
