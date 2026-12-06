@@ -2475,7 +2475,8 @@ def _sm90_humming_method(
     16-bit. An explicit --fp4-gemm-backend or --moe-runner-backend keeps its
     runner, as does anything Humming does not implement: AWQ's pre-quant
     scale, the MoE options in _HUMMING_MOE_IGNORED_DEFAULTS, non-gated or
-    other activations, fused shared experts, paged and KT CPU experts."""
+    other activations, fused shared experts, paged and KT CPU experts, and
+    deterministic inference."""
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.quantization.humming import (
@@ -2491,6 +2492,9 @@ def _sm90_humming_method(
         # replicated heads need bitwise-identical output across ranks.
         or get_parallel().tp_size != 1
         or quant_config.is_awq
+        # Humming picks its tiles and stream-K split from the batch size, so
+        # batch-invariant mode keeps Marlin.
+        or get_exec().deterministic.enable_deterministic_inference
     ):
         return None
     if isinstance(layer, LinearBase):
