@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_host_cpu_arm64
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -23,8 +24,10 @@ if TYPE_CHECKING:
 # rows: ~51 GB/s H2D and ~52 GB/s D2H, vs 46 / 35 GB/s with 8 / 32 per lane.
 _VECS_PER_LANE = 16
 _BLOCK_SIZE = 512
-# Two CTAs saturate B300 PCIe; MI350X needs 16 or more (measured on gfx950).
-_BLOCK_QUOTA = 32 if is_hip_runtime() else 2
+# Two CTAs saturate B300 PCIe. A Grace host's NVLink-C2C needs eight: on GB300
+# with four GPUs loading at once, ~173 GB/s per GPU vs ~78 GB/s with two, close
+# to the copy engine's ~185. MI350X needs 16 or more (measured on gfx950).
+_BLOCK_QUOTA = 32 if is_hip_runtime() else 8 if is_host_cpu_arm64() else 2
 
 
 @cache_once
