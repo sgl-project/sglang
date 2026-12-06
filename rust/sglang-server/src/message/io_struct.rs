@@ -1041,7 +1041,92 @@ impl AbortReq {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
     use super::*;
+    use crate::message::request::SessionParams;
+    use crate::message::types::OneOrMany;
+
+    fn scheduler_ipc_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../testdata/scheduler_ipc.json")).unwrap()
+    }
+
+    #[test]
+    fn scheduler_ipc_layouts_match_fixture() {
+        let fixture = scheduler_ipc_fixture();
+        let layouts = fixture["layouts"].as_object().unwrap();
+        let controls = ControlRequest::WIRE_LAYOUTS;
+        assert_eq!(layouts.len(), controls.len() + 2);
+        for &(tag, fields) in controls.iter().chain(std::iter::once(&(
+            TokenizedGenerateReqInput::TAG,
+            TokenizedGenerateReqInput::WIRE_FIELDS,
+        ))) {
+            assert_eq!(layouts[tag], serde_json::json!(fields), "{tag}");
+        }
+
+        // Named MessagePack exposes the field order used by positional encoding.
+        let sampling = rmp_serde::to_vec_named(&SamplingParams::default()).unwrap();
+        let sampling = rmpv::decode::read_value(&mut sampling.as_slice()).unwrap();
+        let fields: Vec<_> = sampling
+            .as_map()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.as_str().unwrap())
+            .collect();
+        assert_eq!(layouts["SamplingParams"], serde_json::json!(fields));
+    }
+
+    #[test]
+    fn scheduler_ipc_header_vectors_match_python() {
+        let fixture = scheduler_ipc_fixture();
+        let vector = |name: &str| {
+            STANDARD
+                .decode(fixture["vectors"][name].as_str().unwrap())
+                .unwrap()
+        };
+        let generate = GenerateRequest {
+            rid: "gen".into(),
+            text: Some("hello".into()),
+            input_ids: Some(vec![11, 12]),
+            sampling_params: SamplingParams {
+                max_new_tokens: Some(5),
+                temperature: 0.75,
+                stop: Some(OneOrMany::Many(vec!["done".into()])),
+                stop_strs: vec!["done".into()],
+                is_normalized: true,
+                ..Default::default()
+            },
+            return_logprob: true,
+            logprob_start_len: -1,
+            top_logprobs_num: 3,
+            stream: true,
+            session_params: Some(SessionParams {
+                id: Some("session".into()),
+                rid: Some("previous".into()),
+                offset: Some(7),
+                drop_previous_output: Some(true),
+                ..Default::default()
+            }),
+            bootstrap_host: Some("prefill".into()),
+            bootstrap_port: Some(9001),
+            bootstrap_room: Some(42),
+            require_reasoning: true,
+            priority: Some(9),
+            cache_salt: Some("salt".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            generate.encode_header().unwrap().as_ref(),
+            vector("generate")
+        );
+
+        let abort = AbortReq::new("cancel".into(), true);
+        assert_eq!(abort.encode().unwrap().as_ref(), vector("abort_rust"));
+        let decoded = AbortReq::decode(&vector("abort_python")).unwrap().unwrap();
+        assert_eq!(decoded.get_rid(), abort.get_rid());
+        assert_eq!(decoded.abort_all(), abort.abort_all());
+    }
 
     #[test]
     fn abort_req_msgpack_shape() {
