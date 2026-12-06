@@ -86,13 +86,15 @@ def _resolve_mm_attention_backend(
 ) -> str:
     if configured_backend != "auto":
         return configured_backend
-    if device.type != "cuda":
+    if device.type != "cuda" or _is_hip:
         return "sdpa"
-    if torch.cuda.get_device_capability(device) != (10, 3):
+    major, minor = torch.cuda.get_device_capability(device)
+    if major != 10:
         return "sdpa"
 
     use_fa4 = (
-        max_seqlen > _SM103_TRITON_MAX_SEQLEN
+        minor != 3
+        or max_seqlen > _SM103_TRITON_MAX_SEQLEN
         or max_seqlen * total_tokens >= _SM103_FA4_MIN_ATTENTION_WORK
     )
     if use_fa4:
@@ -538,8 +540,8 @@ class MoonViT3dEncoder(nn.Module):
         self.attention_backend = attention_backend
         if attention_backend == "auto":
             print_info_once(
-                "Kimi-K3 vision attention uses shape-aware auto selection on "
-                "B300/GB300 (Triton for small workloads, FA4 otherwise)."
+                "Kimi-K3 vision attention prefers FA4 on SM10x, with Triton "
+                "for small workloads on SM103."
             )
         self.attention_width = qkv_hidden_size
         self.rope_2d = Rope2DPosEmbRepeated(
@@ -576,7 +578,8 @@ class MoonViT3dEncoder(nn.Module):
             self.attention_backend != "auto"
             or not self.blocks
             or device.type != "cuda"
-            or torch.cuda.get_device_capability(device) != (10, 3)
+            or _is_hip
+            or torch.cuda.get_device_capability(device)[0] != 10
             or not _is_fa4_available()
         ):
             return False
