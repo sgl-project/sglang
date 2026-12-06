@@ -1,6 +1,7 @@
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import orjson
@@ -31,8 +32,10 @@ from sglang.srt.entrypoints.context import (
     StreamingHarmonyContext,
 )
 from sglang.srt.entrypoints.harmony_utils import get_encoding
+from sglang.srt.entrypoints.openai import encoding_dsv32, serving_ergo
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
+    ChatCompletionRequest,
     MessageProcessingResult,
     RequestResponseMetadata,
     ResponsesRequest,
@@ -342,6 +345,79 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 {"role": "assistant", "content": "done", "phase": "final_answer"},
             ],
         )
+
+    def test_replay_preserves_post_tool_text_and_ergo_order(self):
+        ks = "open close reasoning_open reasoning_close function_open function_close"
+        ids = (99, 100, 1, 2, 3, 4)
+        proto = SimpleNamespace(**{f"{k}_id": v for k, v in zip(ks.split(), ids)})
+        tok = SimpleNamespace(control_protocol=proto, encode=lambda s: [s] if s else [])
+        fmt = lambda xs: "".join(f"<{x}>" if isinstance(x, int) else x for x in xs)
+        em = serving_ergo.encode_messages
+        enc = lambda ms, **kw: fmt(em(ms, tokenizer=tok, **kw))
+        C, F = "commentary", "final_answer"
+        ce, A = "\nCodeExecutor<99>", "\nAssistant<99>"
+        st = lambda t: {"type": "summary_text", "text": t}
+        r = lambda t: {"type": "reasoning", "summary": [st(t)]}
+        mk = {"type": "message", "role": "assistant"}
+        m = lambda t, p=None: {**mk, "content": t, **({"phase": p} if p else {})}
+        ck = {"type": "function_call", "arguments": "{}"}
+        c = lambda i, n="f": {**ck, "call_id": i, "name": n}
+        o = lambda i, t: {"type": "function_call_output", "call_id": i, "output": t}
+        base, srv = dict(model="x", store=False), make_serving()
+        ds_it = [{"role": "user", "content": "hi"}, c("c1"), m("B"), o("c1", "ok")]
+        srv.msg_store["p0"] = ds_it[:-1]
+        ds_kw = ({"input": ds_it}, {"previous_response_id": "p0", "input": ds_it[-1:]})
+        enc_ds, fn_m = encoding_dsv32.encode_messages, srv._construct_input_messages
+        for kw in ds_kw:
+            ms = [
+                {"role": "system", "content": ""},
+                *fn_m(ResponsesRequest(**base, **kw)),
+            ]
+            for tm in ("chat", "thinking"):
+                self.assertIn("ok", enc_ds(ms, thinking_mode=tm))
+        pairs = (("system", "s"), ("user", "u"), ("assistant", "a"), ("assistant", "b"))
+        raw = [{"role": k, "content": v} for k, v in pairs]
+        pay = {"model": "x", "messages": raw, "_joined_assistant_indices": [3]}
+        cr = ChatCompletionRequest.model_validate(pay)
+        ji0 = cr._joined_assistant_indices
+        self.assertEqual(ji0, frozenset())
+        self.assertNotIn("_joined_assistant_indices", cr.model_dump())
+        cmsgs = [x.model_dump() for x in cr.messages]
+        want = f"System<99>s<100>\nUser<99>u<100>{A}<1><2>a<100>{A}<1><2>b"
+        for cont, tail in ((True, ""), (False, f"<100>{A}<1>")):
+            out = enc(cmsgs, continue_final_message=cont, joined_indices=ji0)
+            self.assertEqual(out, want + tail)
+        fn_d = {"name": "f", "arguments": "{}"}
+        tc = [{"id": "c1", "type": "function", "function": fn_d}]
+        split = [raw[0], {"role": "assistant", "tool_calls": tc}, raw[2]]
+        split.append({"role": "tool", "tool_call_id": "c1", "content": "r"})
+        with self.assertRaisesRegex(ValueError, "requires 1 results; got 0"):
+            em(split, tokenizer=tok)
+        srv.chat_encoding_spec = "ergo"
+        f0 = '{"name":"f","arguments":{}}'
+        f1, f2 = f0.replace('"f"', '"f1"'), f0.replace('"f"', '"f2"')
+        c1 = [r("R"), m("A", C), c("c1"), m("B", F), o("c1", "r")]
+        c2 = [r("R"), c("c1"), m("B"), o("c1", "r")]
+        c3 = [r("R1"), m("A", C), c("c1"), r("R2"), m("B", F), o("c1", "r")]
+        c4 = [m("A", C), c("c1", "f1"), m("B", C), c("c2", "f2"), m("D", F)]
+        c4 += [o("c2", "2"), o("c1", "1")]
+        c5 = [m("a", C), m("b", F)]
+        e1 = f"{A}<1>R<2>A<3>{f0}<4>B<100>{ce}r<100>"
+        e2 = f"{A}<1>R<2><3>{f0}<4>B<100>{ce}r<100>"
+        e3 = f"{A}<1>R1<2>A<3>{f0}<4><1>R2<2>B<100>{ce}r<100>"
+        e4 = f"{A}<1><2>A<3>{f1}<4>B<3>{f2}<4>D<100>{ce}1<100>{ce}2<100>"
+        e5 = f"{A}<1><2>a<100>{A}<1><2>b<100>"
+        cases = ((c1, e1), (c2, e2), (c3, e3), (c4, e4), (c5, e5))
+        for i, (it, exp) in enumerate(cases):
+            srv.msg_store[f"r{i}"] = it[:-1]
+            modes = ({"instructions": "s", "input": it}, {"input": it})
+            modes += ({"previous_response_id": f"r{i}", "input": it[-1:]},)
+            for kw in modes:
+                ms = fn_m(ResponsesRequest(**base, **kw))
+                ji = serving_ergo.ErgoChatEncodingAdapter.joined_assistant_indices(ms)
+                self.assertEqual(
+                    fmt(em(ms, tokenizer=tok, joined_indices=ji)[4:-3]), exp
+                )
 
 
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):

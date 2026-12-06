@@ -3029,6 +3029,50 @@ def _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(
     return aligned_x.squeeze(0) if remove_dim else aligned_x
 
 
+def unpack_deepgemm_ue8m0_scale(packed: torch.Tensor, k_groups: int) -> torch.Tensor:
+    flat = packed.reshape(-1).contiguous()
+    if packed.dtype == torch.int32:
+        raw = flat.view(torch.uint8).view(*packed.shape[:-1], packed.shape[-1] * 4)
+        return raw[..., :k_groups].clone()
+    if packed.dtype == torch.float32:
+        raw = flat.view(torch.int32).view(packed.shape)
+        return (raw >> 23).to(torch.uint8)[..., :k_groups].clone()
+    raise ValueError(f"Unsupported DeepGEMM UE8M0 scale dtype: {packed.dtype}")
+
+
+def stage_deepgemm_ue8m0_scale(
+    layer: torch.nn.Module, scale_name: str, orig_shape: tuple[int, int, int]
+) -> None:
+    scale = getattr(layer, scale_name)
+    packed = getattr(layer, f"_packed_{scale_name}_buf", None)
+    if scale.data.dtype != torch.uint8 or tuple(scale.data.shape) != orig_shape:
+        if packed is None:
+            packed = scale.data
+            setattr(layer, f"_packed_{scale_name}_buf", packed)
+        scale.data = unpack_deepgemm_ue8m0_scale(packed, orig_shape[-1])
+
+
+def repack_deepgemm_ue8m0_scale(
+    layer: torch.nn.Module, scale_name: str, transform_fn
+) -> torch.Tensor:
+    scale = getattr(layer, scale_name)
+    packed = getattr(layer, f"_packed_{scale_name}_buf", None)
+    if packed is not None:
+        setattr(layer, f"_packed_{scale_name}_buf", None)
+    if scale.data.dtype != torch.uint8:
+        return scale.data
+    if packed is not None and torch.equal(
+        scale.data, unpack_deepgemm_ue8m0_scale(packed, scale.data.shape[-1])
+    ):
+        return packed
+    t = transform_fn(scale.data)
+    pm = (packed.shape, packed.dtype, packed.device) if packed is not None else None
+    if pm == (t.shape, t.dtype, t.device):
+        packed.copy_(t)
+        return packed
+    return t
+
+
 def inverse_transform_scale_ue8m0(sf_packed, mn):
     sf_fp32 = _inverse_transform_scale_ue8m0_impl(sf_packed)
     # Can call consistency check every time since this is only called on startup
