@@ -7,7 +7,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
 from sglang.srt.layers import zero_copy_context
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -347,10 +347,21 @@ def fused_marlin_moe(
     intermediate_cache3 = intermediate_cache13[: M * topk * K]
     intermediate_cache3 = intermediate_cache3.view(-1, K)
 
+    # Deterministic inference: each output row is independent of the rest of the
+    # batch (whole-K tiles, one tile shape), so no atomic adds are needed either.
+    deterministic = (
+        # Kernel tests call this without a published server config.
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
     use_atomic_add = (
-        hidden_states.dtype == torch.half
-        or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
-    ) and not (is_mxfp4_marlin or is_mxfp8_marlin)
+        (
+            hidden_states.dtype == torch.half
+            or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
+        )
+        and not (is_mxfp4_marlin or is_mxfp8_marlin)
+        and not deterministic
+    )
 
     intermediate_cache1 = moe_wna16_marlin_gemm(
         hidden_states,
@@ -384,6 +395,7 @@ def fused_marlin_moe(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=True,
         is_zp_float=False,
+        deterministic=deterministic,
     )
 
     if activation == "silu" and is_gated and gemm1_alpha is not None:
@@ -454,6 +466,7 @@ def fused_marlin_moe(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=True,
         is_zp_float=False,
+        deterministic=deterministic,
     ).view(-1, topk, K)
 
     if no_combine:

@@ -1,12 +1,17 @@
 import itertools
 import unittest
+from types import SimpleNamespace
 from typing import Callable, Optional
+from unittest import mock
 
 import torch
 from sgl_kernel.scalar_type import scalar_types
 
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
+from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+    prepare_moe_nvfp4_layer_for_marlin,
+)
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import awq_marlin_quantize, marlin_quantize
@@ -568,6 +573,96 @@ class TestFusedMarlinMoe(CustomTestCase):
                     torch.testing.assert_close(
                         marlin_output, torch_output, atol=5e-2, rtol=0
                     )
+
+    def test_fused_marlin_moe_deterministic_is_batch_invariant(self):
+        """Under --enable-deterministic-inference a token's output bits must not
+        depend on the other tokens in the call (NVFP4, Qwen4-35B-A3B TP2 shape)."""
+        e, hidden, inter, topk = 256, 2048, 256, 8
+        g = torch.Generator(device="cpu").manual_seed(0)
+
+        def u8(*shape):
+            return torch.randint(
+                0, 256, shape, generator=g, dtype=torch.uint8, device="cpu"
+            ).cuda()
+
+        def fp8_scale(*shape):
+            scale = torch.rand(shape, generator=g, device="cpu") * 0.5 + 0.25
+            return scale.to(torch.float8_e4m3fn).cuda()
+
+        def param(t):
+            return torch.nn.Parameter(t, requires_grad=False)
+
+        layer = SimpleNamespace(
+            w13_weight=param(u8(e, 2 * inter, hidden // 2)),
+            w2_weight=param(u8(e, hidden, inter // 2)),
+            w13_weight_scale=param(fp8_scale(e, 2 * inter, hidden // 16)),
+            w2_weight_scale=param(fp8_scale(e, hidden, inter // 16)),
+            w13_weight_scale_2=param(torch.full((e,), 1 / 64, device="cuda")),
+            w2_weight_scale_2=param(torch.full((e,), 1 / 64, device="cuda")),
+            moe_runner_config=SimpleNamespace(is_gated=True),
+            intermediate_size_per_partition=inter,
+            params_dtype=torch.bfloat16,
+            quant_config=SimpleNamespace(group_size=16),
+        )
+        prepare_moe_nvfp4_layer_for_marlin(layer)
+
+        def tokens(m, seed):
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            x = torch.randn(m, hidden, generator=gen, device="cpu") / 4
+            logits = torch.randn(m, e, generator=gen, device="cpu")
+            logits[:, :16] += 3  # a concentrated router: experts hold many tokens
+            w, ids = torch.topk(torch.softmax(logits, -1), topk, dim=-1)
+            w = w / w.sum(-1, keepdim=True)
+            return (
+                x.to(torch.bfloat16).cuda(),
+                ids.to(torch.int32).cuda(),
+                w.float().cuda(),
+            )
+
+        def run(x, ids, w):
+            return fused_marlin_moe(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+                gating_output=torch.empty(x.shape[0], e, device="cuda"),
+                topk_weights=w,
+                topk_ids=ids,
+                global_num_experts=e,
+                w1_global_scale=layer.w13_weight_scale_2,
+                w2_global_scale=layer.w2_weight_scale_2,
+                num_bits=4,
+            )
+
+        det = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=True)
+        )
+        published = SimpleNamespace(is_config_namespace_published=lambda name: True)
+        mod = fused_marlin_moe.__module__
+        with (
+            mock.patch(f"{mod}.get_exec", return_value=det),
+            mock.patch(f"{mod}.get_context", return_value=published),
+        ):
+            for n_target in (1, 8):
+                xt, it, wt = tokens(n_target, 1)
+                alone = run(xt, it, wt)
+                # 3..4096 tokens: every M block size (8..64) and both tile paths
+                for m in (3, 16, 64, 200, 512, 1500, 4096):
+                    if m <= n_target:
+                        continue
+                    xp, ip, wp = tokens(m - n_target, 100 + m)
+                    for pos in (0, m - n_target):
+                        x = torch.cat([xp[:pos], xt, xp[pos:]])
+                        ids = torch.cat([ip[:pos], it, ip[pos:]])
+                        w = torch.cat([wp[:pos], wt, wp[pos:]])
+                        with self.subTest(n_target=n_target, m=m, pos=pos):
+                            out = run(x, ids, w)[pos : pos + n_target]
+                            self.assertTrue(torch.equal(out, alone))
+                x, ids, w = tokens(2700, 7)
+                first = run(x, ids, w)
+                for _ in range(5):
+                    self.assertTrue(torch.equal(run(x, ids, w), first))
 
 
 if __name__ == "__main__":
