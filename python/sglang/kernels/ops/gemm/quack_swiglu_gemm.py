@@ -1,4 +1,4 @@
-"""SM120 gate_up GEMM with SwiGLU fused into its epilogue (quack).
+"""SM120 and SM100 / SM90 gate_up GEMM with SwiGLU fused into its epilogue (quack).
 
 The activation reads the fp32 accumulator, so gate and up are not rounded to bf16
 first, unlike ``SiluAndMul`` after a separate GEMM.
@@ -75,5 +75,23 @@ def quack_swiglu_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         persistent=True,
         is_dynamic_persistent=True,
         concat_layout=("B",),
+    )
+    return out
+
+
+def quack_swiglu_gemm_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """SM100 / SM90 prefill path: quack's default config (no runtime autotuning, so it is
+    safe under CUDA-graph capture). It only wins at prefill sizes; DualGemm gates
+    it by ``SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS``."""
+    from quack.gemm_interface import gemm_act
+
+    # concat_layout=("B",): weight rows are [gate; up], as MergedColumnParallelLinear stores them.
+    _, out = gemm_act(
+        x,
+        weight.T,
+        activation="swiglu",
+        store_preact=False,
+        concat_layout=("B",),
+        tuned=False,
     )
     return out
