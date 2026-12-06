@@ -388,7 +388,13 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract(config_cls, model_cls)
     # owner-side image processing stays deferred; no vision weights or GPU needed
     encoder.use_image_processor_gpu = True
     media = {"type": "image", "image": [Image.new("RGB", size) for size in sizes]}
-    with ThreadPoolExecutor(max_workers=1) as encoder.io_executor:
+    with (
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=True
+        ),
+        ThreadPoolExecutor(max_workers=1) as encoder.io_executor,
+        ThreadPoolExecutor(max_workers=1) as encoder.preproc_executor,
+    ):
         prepared, counts = asyncio.run(
             encoder.process_batch_mm_items([{"mm_items": [media]}], Modality.IMAGE)
         )
