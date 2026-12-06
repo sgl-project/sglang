@@ -189,9 +189,16 @@ class TestZmqRoundTrip(CustomTestCase):
                 writer.write(
                     LoadSnapshot(dp_rank=0, num_running_reqs=i, timestamp=float(i))
                 )
+            latest = LoadSnapshot(dp_rank=0, num_running_reqs=9, timestamp=9.0)
+
+            def read_resending_latest():
+                # A CONFLATE send can sit in libzmq's back buffer until the next
+                # send (dbuffer_t::write publishes only when try_lock succeeds).
+                writer.write(latest)
+                return reader.read(0)
 
             load = _read_until(
-                lambda: reader.read(0),
+                read_resending_latest,
                 lambda snap: snap is not None and snap.num_running_reqs == 9,
             )
             self.assertIsNotNone(load)
@@ -356,9 +363,12 @@ def build_rust_loads_fixture() -> dict:
         token_usage=0.078125,
         gen_throughput=1234.5,
         cache_hit_rate=0.625,
+        recent_cache_hit_rate=0.875,
         utilization=0.5,
         total_prefill_uncached_tokens=987654321,
         total_prefill_busy_us=123456789,
+        total_received_reqs=19,
+        total_received_tokens=24576,
         total_storage_prefetch_hit_tokens=55555,
         total_storage_prefetch_unfulfilled_tokens={
             "storage_transfer": 333,
