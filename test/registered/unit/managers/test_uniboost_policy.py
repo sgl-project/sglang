@@ -19,11 +19,12 @@ from sglang.srt.managers.uniboost_gamma_ada import (
     GAMMA_ADA_REFIT_EVERY,
     GammaAdaController,
 )
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class FakeTimeStats:
@@ -57,9 +58,11 @@ class FakeReq:
         self.cache_request_handle = None
         self.last_node = None
         self.uniboost_first_seen_step = None
+        self.external_hit_end = None
         self.finished_reason = None
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         self._user_cache_salt = None
         self.priority = 0
 
@@ -69,6 +72,9 @@ class FakeTreeCache:
         self.disable = disable
 
     def supports_fast_match_prefix(self):
+        return False
+
+    def probes_external_store(self):
         return False
 
     def supports_prefix_sharing(self):
@@ -210,7 +216,7 @@ class TestUniboostMatching(UniboostTestBase):
     def run_pass(self, policy, queue):
         matched = []
 
-        def fake_match(req, tree_cache, token_ids=None):
+        def fake_match(req, tree_cache, token_ids=None, **kwargs):
             matched.append(req.rid)
             req.last_node = object()
 
