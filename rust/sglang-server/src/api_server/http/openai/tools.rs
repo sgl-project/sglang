@@ -22,7 +22,9 @@ use sglang_processor::dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
-use sglang_processor::{ToolConstraint, parse_tool_calls_constrained, tool_constraint};
+use sglang_processor::{
+    ToolConstraint, parse_json_array_tool_calls, parse_tool_calls_constrained, tool_constraint,
+};
 
 use crate::api_server::core::CoreOutput;
 use crate::message::sampling::SamplingParams;
@@ -35,21 +37,63 @@ pub(super) fn apply_tool_constraint(
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
 ) -> Result<(), String> {
+    apply_tool_constraint_with_renderer(
+        sampling,
+        parser,
+        tool_choice,
+        tools,
+        parallel_tool_calls,
+        false,
+    )
+}
+
+/// Like [`apply_tool_constraint`], honoring `renderer_handles_response_format`
+/// (`entrypoints/openai/protocol.py:1300-1318`, `serving_kimi_k3.py:112`).
+pub(super) fn apply_tool_constraint_with_renderer(
+    sampling: &mut SamplingParams,
+    parser: Option<&str>,
+    tool_choice: &DynamoToolChoice,
+    tools: &[ToolDefinition],
+    parallel_tool_calls: Option<bool>,
+    renderer_handles_response_format: bool,
+) -> Result<(), String> {
     let constraint = tool_constraint(parser, tool_choice, tools, parallel_tool_calls)
         .map_err(|error| error.to_string())?;
+    let is_forced = matches!(
+        tool_choice,
+        DynamoToolChoice::Required | DynamoToolChoice::Named(_)
+    );
+    if constraint.is_some()
+        && is_forced
+        && renderer_handles_response_format
+        && sampling.json_schema.is_some()
+        && sampling.regex.is_none()
+        && sampling.ebnf.is_none()
+        && sampling.structural_tag.is_none()
+    {
+        sampling.json_schema = None;
+    }
     let has_existing = sampling.regex.is_some()
         || sampling.ebnf.is_some()
         || sampling.structural_tag.is_some()
         || sampling.json_schema.is_some();
     if constraint.is_some() && has_existing {
-        if matches!(
-            tool_choice,
-            DynamoToolChoice::Required | DynamoToolChoice::Named(_)
-        ) {
+        if is_forced {
             return Err(
                 "tool_choice 'required' or a named tool cannot be combined with \
                  response_format, regex, or ebnf: the tool-call constraint and the \
                  output constraint cannot both be honored."
+                    .into(),
+            );
+        }
+        if parser == Some("beam")
+            && (sampling.regex.is_some()
+                || sampling.ebnf.is_some()
+                || sampling.structural_tag.is_some())
+        {
+            return Err(
+                "Beam strict tools or parallel_tool_calls=false cannot be combined with \
+                 regex, ebnf, or structural_tag."
                     .into(),
             );
         }
@@ -137,6 +181,37 @@ pub(crate) async fn parse_chat_tool_calls_constrained(
         Ok((_, Some(normal))) if parser == "beam" => (normal, None),
         _ => (content, None),
     }
+}
+
+/// Parse a forced-tool JSON array `[{"name": ..., "parameters": ...}]` when
+/// Beam's `required`/named choice fell back from native XML to `json_schema`.
+pub(crate) fn parse_chat_json_array_tool_calls(
+    content: String,
+    parallel_tool_calls: bool,
+) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
+    let Some(mut calls) = parse_json_array_tool_calls(&content) else {
+        return (content, None);
+    };
+    if !parallel_tool_calls {
+        calls.truncate(1);
+    }
+    (
+        String::new(),
+        Some(
+            calls
+                .into_iter()
+                .map(|call| ChatCompletionMessageToolCall {
+                    id: call.id,
+                    r#type: FunctionType::Function,
+                    function: FunctionCall {
+                        name: call.function.name,
+                        arguments: call.function.arguments,
+                    },
+                    custom: None,
+                })
+                .collect(),
+        ),
+    )
 }
 
 /// Map the scheduler's finish kind onto the OpenAI wire values. Length and

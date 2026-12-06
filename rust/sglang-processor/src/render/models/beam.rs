@@ -187,4 +187,41 @@ mod tests {
         );
         assert!(prefix.is_empty());
     }
+
+    /// `thinking.effort` outranks `reasoning.effort` and `reasoning_effort`, while
+    /// `chat_template_kwargs.reasoning_effort` still wins (`protocol.py:1165`).
+    #[test]
+    fn thinking_effort_precedence_and_non_jinja_add_generation_prompt() {
+        let template = "{# <|channel|> <rfl:parameter #}effort={{ reasoning_effort }}";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "low",
+            "reasoning": {"effort": "medium"},
+            "thinking": {"effort": "high"}
+        });
+        let (prompt, _) = formatter.render_request(body, &HashMap::new()).unwrap();
+        assert_eq!(prompt.into_text(), "effort=high");
+
+        let kwarg_wins = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "high"},
+            "chat_template_kwargs": {"reasoning_effort": "low"}
+        });
+        let (prompt, _) = formatter
+            .render_request(kwarg_wins, &HashMap::new())
+            .unwrap();
+        assert_eq!(prompt.into_text(), "effort=low");
+
+        // Non-Jinja formatters reject explicit `add_generation_prompt`.
+        let err = ChatFormatter::KimiK3
+            .render_request_with_generation_prompt(
+                json!({"messages": [{"role": "user", "content": "Hi"}]}),
+                &HashMap::new(),
+                Some(false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::render::TemplateError::Renderer { .. }));
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dynamo_parsers::parsers::get_tool_parser_map;
 use dynamo_parsers::tool_calling::jail::{Annotated, apply_tool_calling_jail};
@@ -20,7 +21,11 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::beam_format::{beam_json_param_keys, tool_choice_structural_tag};
+use crate::beam_format::{
+    BeamStopSettlementConfig, beam_json_param_keys, beam_supports_tool_call_structural_tag,
+    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, settle_beam_stop,
+};
+use crate::py::python_json;
 use crate::tool_call::{
     ToolDetector, beam_open_tool_call_closer as open_beam_call_closer, tool_call_id, tool_detector,
     tool_detector_constrained,
@@ -119,69 +124,90 @@ pub fn tool_constraint(
         return Ok(None);
     };
     if parser == "beam" {
-        let selected: Vec<(&str, Option<&Value>, bool)> = match tool_choice {
-            ToolChoice::Required => tools
-                .iter()
-                .map(|t| {
-                    (
-                        t.name.as_str(),
-                        t.parameters.as_ref(),
-                        t.strict.unwrap_or(false),
-                    )
-                })
-                .collect(),
-            ToolChoice::Named(name) => tools
-                .iter()
-                .filter(|t| t.name == *name)
-                .map(|t| {
-                    (
-                        t.name.as_str(),
-                        t.parameters.as_ref(),
-                        t.strict.unwrap_or(false),
-                    )
-                })
-                .collect(),
-            _ => return Ok(None),
-        };
-        if selected.is_empty() {
-            return Ok(None);
+        let all_tools: Vec<(&str, Option<&Value>, bool)> = tools
+            .iter()
+            .map(|t| {
+                (
+                    t.name.as_str(),
+                    t.parameters.as_ref(),
+                    t.strict.unwrap_or(false),
+                )
+            })
+            .collect();
+        match tool_choice {
+            ToolChoice::Required => {
+                if all_tools.is_empty() {
+                    return Ok(None);
+                }
+                let parallel = parallel_tool_calls != Some(false);
+                if let Some(tag) = beam_tool_choice_structural_tag_opt(&all_tools, parallel, false)?
+                {
+                    return Ok(Some(ToolConstraint::StructuralTag(tag)));
+                }
+                // Explicit `strict: true` tool cannot use XML: fall through to generic `json_schema`.
+            }
+            ToolChoice::Named(name) => {
+                // `beam_detector.py:39-42`: named calls fall back if ANY declared tool cannot use native format.
+                if beam_supports_tool_call_structural_tag(&all_tools)? {
+                    let selected: Vec<(&str, Option<&Value>, bool)> = all_tools
+                        .into_iter()
+                        .filter(|&(tool_name, _, _)| tool_name == name)
+                        .collect();
+                    if selected.is_empty() {
+                        return Ok(None);
+                    }
+                    if let Some(tag) = beam_tool_choice_structural_tag_opt(&selected, false, false)?
+                    {
+                        return Ok(Some(ToolConstraint::StructuralTag(tag)));
+                    }
+                }
+                // Fall through to generic `json_schema`.
+            }
+            ToolChoice::Auto => {
+                let strict_requested = tools.iter().any(|t| t.strict == Some(true));
+                let parallel = parallel_tool_calls != Some(false);
+                if !all_tools.is_empty() && (strict_requested || !parallel) {
+                    let tag = beam_turn_structural_tag(&all_tools, parallel, false)?;
+                    return Ok(Some(ToolConstraint::StructuralTag(tag)));
+                }
+                return Ok(None);
+            }
+            ToolChoice::None => return Ok(None),
         }
-        let parallel =
-            parallel_tool_calls != Some(false) && !matches!(tool_choice, ToolChoice::Named(_));
-        let tag = tool_choice_structural_tag(&selected, parallel)?;
-        return Ok(Some(ToolConstraint::StructuralTag(tag)));
     }
-    let parser = dynamo_tool_parser_name(parser);
-    let config = get_tool_parser_map()
-        .get(parser)
-        .ok_or_else(|| format!("tool-call parser `{parser}` is not supported by Dynamo"))?;
-    let builder = config.structural_tag_builder.clone().or_else(|| {
-        (parser == "llama3_json"
-            && *tool_choice == ToolChoice::Auto
-            && tools.iter().any(|tool| tool.strict.unwrap_or(false)))
-        .then(|| {
-            StructuralTagBuilder::TriggeredTags(TriggeredTagsConfig {
-                begin_template: r#"<|python_tag|>{"name":"{name}", "arguments":"#.to_string(),
-                end_template: "}".to_string(),
-                triggers: vec!["<|python_tag|>".to_string()],
-                content_style: Default::default(),
-                tool_call_ban_tokens: Vec::new(),
-                reasoning_end: None,
+    let parser_name = dynamo_tool_parser_name(parser);
+    if parser != "beam" {
+        let config = get_tool_parser_map().get(parser_name).ok_or_else(|| {
+            format!("tool-call parser `{parser_name}` is not supported by Dynamo")
+        })?;
+        let builder = config.structural_tag_builder.clone().or_else(|| {
+            (parser_name == "llama3_json"
+                && *tool_choice == ToolChoice::Auto
+                && tools.iter().any(|tool| tool.strict.unwrap_or(false)))
+            .then(|| {
+                StructuralTagBuilder::TriggeredTags(TriggeredTagsConfig {
+                    begin_template: r#"<|python_tag|>{"name":"{name}", "arguments":"#.to_string(),
+                    end_template: "}".to_string(),
+                    triggers: vec!["<|python_tag|>".to_string()],
+                    content_style: Default::default(),
+                    tool_call_ban_tokens: Vec::new(),
+                    reasoning_end: None,
+                })
             })
-        })
-    });
-    if let Some(builder) = builder
-        && let Some(tag) = builder
-            .build_tool_call_format(&ToolCallFormatBuildContext {
-                tool_choice,
-                tools,
-                parallel_tool_calls,
-                schema_mode: StructuralTagSchemaMode::Auto,
-                starts_in_reasoning: false,
-            })
-            .map_err(|error| ProcessorError::InvalidRequest(error.to_string()))?
-    {
-        return Ok(Some(ToolConstraint::StructuralTag(tag.to_string())));
+        });
+        if let Some(builder) = builder
+            && let Some(tag) = builder
+                .build_tool_call_format(&ToolCallFormatBuildContext {
+                    tool_choice,
+                    tools,
+                    parallel_tool_calls,
+                    schema_mode: StructuralTagSchemaMode::Auto,
+                    starts_in_reasoning: false,
+                })
+                .map_err(|error| ProcessorError::InvalidRequest(error.to_string()))?
+        {
+            return Ok(Some(ToolConstraint::StructuralTag(tag.to_string())));
+        }
     }
 
     let selected: Vec<_> = match tool_choice {
@@ -259,6 +285,57 @@ pub fn beam_open_tool_call_closer(
     open_beam_call_closer(text, &tool_values(tools), constrained)
 }
 
+/// Apply Beam stop-token settlement using typed `ToolDefinition`s
+/// (`entrypoints/openai/serving_chat.py:_settle_response_template_stop`).
+pub fn settle_beam_stop_with_defs(
+    config: &BeamStopSettlementConfig,
+    text: &mut String,
+    full_raw_output: &str,
+    finish_type: Option<&str>,
+    matched_stop_token_id: Option<i64>,
+    tools: Option<&[ToolDefinition]>,
+) {
+    let vals = tool_values(tools);
+    settle_beam_stop(
+        config,
+        text,
+        full_raw_output,
+        finish_type,
+        matched_stop_token_id,
+        &vals,
+    );
+}
+
+/// Parse a generic forced-tool JSON array `[{"name": ..., "parameters": ...}]`
+/// when `required`/named falls back from native structural tags to `json_schema`
+/// (`entrypoints/openai/serving_chat.py:_process_tool_calls`).
+pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> {
+    let trimmed = text.trim();
+    let Value::Array(items) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    let mut calls = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object()?;
+        let name = obj.get("name")?.as_str()?.to_owned();
+        let params = obj
+            .get("parameters")
+            .or_else(|| obj.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let arguments = match params {
+            Value::String(s) => s,
+            other => python_json(&other, false),
+        };
+        calls.push(ToolCallResponse {
+            id: tool_call_id(),
+            tp: ToolCallType::Function,
+            function: CalledFunction { name, arguments },
+        });
+    }
+    (!calls.is_empty()).then_some(calls)
+}
+
 /// Parse tool calls out of OpenAI stream chunks: SGLang's port for the names
 /// `models/` lists, else Dynamo's jail.
 pub fn tool_call_stream<S>(
@@ -271,6 +348,70 @@ pub fn tool_call_stream<S>(
 where
     S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    tool_call_stream_with_skip(
+        parser,
+        tool_choice,
+        tools,
+        uses_tool_call_structural_tag,
+        Arc::new(Mutex::new(HashSet::new())),
+        stream,
+    )
+}
+
+/// Like [`tool_call_stream`], but choices whose index is in `skip_choices` bypass
+/// tool parsing (used when a constrained Beam answer channel already opened).
+pub fn tool_call_stream_with_skip<S>(
+    parser: &str,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+    tools: Option<Vec<ToolDefinition>>,
+    uses_tool_call_structural_tag: bool,
+    skip_choices: Arc<Mutex<HashSet<u32>>>,
+    stream: S,
+) -> ChunkStream
+where
+    S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
+{
+    let is_forced = matches!(
+        tool_choice,
+        Some(ChatCompletionToolChoiceOption::Required | ChatCompletionToolChoiceOption::Named(_))
+    );
+    if parser == "beam" && is_forced && !uses_tool_call_structural_tag {
+        return Box::pin(async_stream::stream! {
+            let mut buffers: HashMap<u32, String> = HashMap::new();
+            futures::pin_mut!(stream);
+            while let Some(mut item) = stream.next().await {
+                for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
+                    if let Some(ChatCompletionMessageContent::Text(text)) = choice.delta.content.take() {
+                        buffers.entry(choice.index).or_default().push_str(&text);
+                    }
+                    if choice.finish_reason.is_some() {
+                        let raw = buffers.remove(&choice.index).unwrap_or_default();
+                        if let Some(calls) = parse_json_array_tool_calls(&raw) {
+                            let chunks = calls.into_iter().enumerate().map(|(i, call)| {
+                                ChatCompletionMessageToolCallChunk {
+                                    index: i as u32,
+                                    id: Some(call.id),
+                                    r#type: Some(FunctionType::Function),
+                                    function: Some(FunctionCallStream {
+                                        name: Some(call.function.name),
+                                        arguments: Some(call.function.arguments),
+                                    }),
+                                    custom: None,
+                                }
+                            });
+                            choice.delta.tool_calls = Some(chunks.collect());
+                            if choice.finish_reason == Some(FinishReason::Stop) {
+                                choice.finish_reason = Some(FinishReason::ToolCalls);
+                            }
+                        } else if !raw.is_empty() {
+                            choice.delta.content = Some(ChatCompletionMessageContent::Text(raw));
+                        }
+                    }
+                }
+                yield item;
+            }
+        });
+    }
     let tool_values = tool_values(tools.as_deref());
     let Some(_) = tool_detector(parser, &tool_values) else {
         let parser = dynamo_tool_parser_name(parser).to_owned();
@@ -289,6 +430,13 @@ where
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
             for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
+                let skip = skip_choices
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&choice.index);
+                if skip {
+                    continue;
+                }
                 let detector = detectors
                     .entry(choice.index)
                     .or_insert_with(|| {
@@ -496,5 +644,64 @@ mod tests {
             dynamo_tool_choice(&Some(named)),
             ToolChoice::Named("get_weather".into())
         );
+    }
+
+    #[test]
+    fn beam_strict_and_named_all_tools_capability_checks() {
+        let ok_tool = tool("ok", true);
+        let unrepresentable = ToolDefinition {
+            name: "bad".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "additionalProperties": {"type": "string"}
+            })),
+            strict: Some(true),
+        };
+        // Named choice falls back to JSON schema when ANY declared tool cannot use native XML.
+        let tools = [ok_tool.clone(), unrepresentable.clone()];
+        let named = ToolChoice::Named("ok".into());
+        let schema = json_schema(tool_constraint(Some("beam"), &named, &tools, None).unwrap());
+        assert_eq!(schema["items"]["properties"]["name"]["enum"][0], "ok");
+
+        // Required with unrepresentable strict tool falls back to JSON schema.
+        let schema = json_schema(
+            tool_constraint(Some("beam"), &ToolChoice::Required, &tools, Some(false)).unwrap(),
+        );
+        assert_eq!(schema["maxItems"], 1);
+
+        // Auto with unrepresentable strict tool errors (HTTP 400).
+        assert!(tool_constraint(Some("beam"), &ToolChoice::Auto, &tools, None).is_err());
+
+        // Auto with representable strict tool or parallel_tool_calls=false produces a structural tag.
+        assert!(matches!(
+            tool_constraint(
+                Some("beam"),
+                &ToolChoice::Auto,
+                std::slice::from_ref(&ok_tool),
+                None
+            )
+            .unwrap(),
+            Some(ToolConstraint::StructuralTag(_))
+        ));
+        let non_strict = [tool("ok", false)];
+        assert!(matches!(
+            tool_constraint(
+                Some("beam"),
+                &ToolChoice::Auto,
+                &non_strict,
+                Some(false)
+            )
+            .unwrap(),
+            Some(ToolConstraint::StructuralTag(tag)) if !tag.contains("\"type\": \"star\"")
+        ));
+
+        // JSON array fallback parser extracts name and Python-formatted arguments.
+        let parsed =
+            parse_json_array_tool_calls(r#"[{"name":"ok","parameters":{"city":"Paris"}}]"#)
+                .expect("parsed array");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].function.name, "ok");
+        assert_eq!(parsed[0].function.arguments, "{\"city\": \"Paris\"}");
     }
 }

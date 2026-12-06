@@ -103,11 +103,14 @@ async fn tokenize(
     State(state): State<Arc<AppState>>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body = match body {
+    let raw_body = match body {
         Ok(Json(body)) => body,
         Err(rejection) => return invalid_body(rejection.body_text()),
     };
-    let body: TokenizeBody = match serde_json::from_value(body) {
+    let explicit_add_special_tokens = raw_body
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("add_special_tokens"));
+    let body: TokenizeBody = match serde_json::from_value(raw_body) {
         Ok(body) => body,
         Err(error) => return invalid_body(error.to_string()),
     };
@@ -145,6 +148,26 @@ async fn tokenize(
                     return error_body(StatusCode::BAD_REQUEST, error_type, message);
                 }
             };
+            // `protocol.py:1887-1892`: explicit `add_special_tokens=true` applies when
+            // `add_generation_prompt` is provided on a Jinja template.
+            if add_generation_prompt.is_some()
+                && explicit_add_special_tokens
+                && body.add_special_tokens
+                && rendered.ids.is_none()
+            {
+                let mut tokens = match state.core.tokenize(rendered.prompt.into_text(), true).await
+                {
+                    Ok(tokens) => tokens,
+                    Err(error) => return core_error(error, "tokenization"),
+                };
+                if !rendered.continuation.is_empty() {
+                    match state.core.tokenize(rendered.continuation, false).await {
+                        Ok(suffix) => tokens.extend(suffix),
+                        Err(error) => return core_error(error, "tokenization"),
+                    }
+                }
+                return Json(one(tokens)).into_response();
+            }
             return match state.core.tokenize_chat(rendered).await {
                 Ok(tokens) => Json(one(tokens)).into_response(),
                 Err(error) => core_error(error, "tokenization"),
@@ -209,35 +232,61 @@ fn render_chat_prompt(
                 "image, audio, video, and file message content is not supported".into(),
             ));
         }
-        Some(_) => match formatter.render_request_with_generation_prompt(
-            body.clone(),
-            &state.server_args.default_chat_template_kwargs,
-            add_generation_prompt,
-        ) {
-            Ok((prompt, continuation)) => RenderedChat {
-                prompt,
-                continuation,
-                ids: None,
-            },
-            Err(sglang_processor::TemplateError::NeedsRenderFallback { .. }) => {
-                let ChatBody {
-                    request: ChatRequest { request, .. },
-                    raw: body,
-                } = ChatBody::deserialize(body)
-                    .map_err(|error| (INVALID_BODY, error.to_string()))?;
-                render_chat_with_generation_prompt(
-                    formatter,
-                    body,
-                    &request,
-                    &state.server_args.default_chat_template_kwargs,
-                    add_generation_prompt,
-                )
-                .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))?
+        Some(messages) => {
+            // `protocol.py:768-780`: validate message roles and required fields before raw rendering
+            // (rejects non-literal `"USER"` and `"user"` with `content: null`, while keeping
+            // Beam name-only tool results accepted).
+            if !messages
+                .iter()
+                .all(sglang_processor::openai::valid_chat_message)
+            {
+                return Err((INVALID_BODY, "invalid chat message".into()));
             }
-            Err(error) => {
-                return Err((BAD_REQUEST, format!("chat template render failed: {error}")));
+            let ids = if add_generation_prompt.is_none() {
+                formatter
+                    .encode_request(
+                        body.clone(),
+                        &state.server_args.default_chat_template_kwargs,
+                    )
+                    .transpose()
+                    .map_err(|error| {
+                        (BAD_REQUEST, format!("chat template render failed: {error}"))
+                    })?
+            } else {
+                None
+            };
+            match formatter.render_request_with_generation_prompt(
+                body.clone(),
+                &state.server_args.default_chat_template_kwargs,
+                add_generation_prompt,
+            ) {
+                Ok((prompt, continuation)) => RenderedChat {
+                    prompt,
+                    continuation,
+                    ids,
+                },
+                Err(sglang_processor::TemplateError::NeedsRenderFallback { .. }) => {
+                    let ChatBody {
+                        request: ChatRequest { request, .. },
+                        raw: body,
+                    } = ChatBody::deserialize(body)
+                        .map_err(|error| (INVALID_BODY, error.to_string()))?;
+                    render_chat_with_generation_prompt(
+                        formatter,
+                        body,
+                        &request,
+                        &state.server_args.default_chat_template_kwargs,
+                        add_generation_prompt,
+                    )
+                    .map_err(|error| {
+                        (BAD_REQUEST, format!("chat template render failed: {error}"))
+                    })?
+                }
+                Err(error) => {
+                    return Err((BAD_REQUEST, format!("chat template render failed: {error}")));
+                }
             }
-        },
+        }
         None => {
             return Err((INVALID_BODY, "messages must be a list".into()));
         }

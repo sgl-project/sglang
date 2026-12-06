@@ -122,6 +122,15 @@ impl ThinkDetector {
             Self::Beam(detector) => detector.finish(),
         }
     }
+
+    /// Whether a constrained Beam final-channel answer opened
+    /// (`parser/response_template.py:ResponseTemplateReasoningDetector.answer_started`).
+    pub(crate) fn answer_opened(&self) -> bool {
+        match self {
+            Self::Beam(detector) => detector.answer_opened(),
+            Self::Tags(_) | Self::KimiK3(_) => false,
+        }
+    }
 }
 
 /// The tokens one `--reasoning-parser` configures the base detector with.

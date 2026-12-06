@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::beam_format::{
-    TOOL_CLOSES, beam_json_param_keys, closer_prefix_at_eof, coerce_xml_value,
-    find_beam_tool_closer, find_tool_opener, parse_xml_parameters_with_json_keys,
-    partial_tool_opener_len, resolve_property_schema, schema_types,
+    CONTENT_OPEN, TOOL_CLOSES, beam_json_param_keys, closer_prefix_at_eof, coerce_xml_value,
+    find_beam_tool_closer, find_tool_opener, longest_literal_prefix_hold,
+    parse_xml_parameters_with_json_keys, partial_tool_opener_len, resolve_property_schema,
+    schema_types,
 };
 use crate::py::python_dict;
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
@@ -31,6 +32,7 @@ pub(crate) struct BeamToolDetector {
     forward_unknown: bool,
     state: ToolState,
     buf: String,
+    ended_at_answer: bool,
     current_tool_id: i64,
     incomplete_calls: HashSet<i64>,
 }
@@ -66,6 +68,7 @@ impl BeamToolDetector {
             forward_unknown,
             state: ToolState::Outside,
             buf: String::new(),
+            ended_at_answer: false,
             current_tool_id: 0,
             incomplete_calls: HashSet::new(),
         }
@@ -73,6 +76,7 @@ impl BeamToolDetector {
 
     /// Closer to append when a Beam call is left open at EOF
     /// (`parser/response_template.py:ResponseTemplateToolDetector.open_call_closer`).
+    #[cfg(feature = "parser")]
     pub(crate) fn open_call_closer(
         text: &str,
         tools: &[Value],
@@ -126,6 +130,10 @@ impl BeamToolDetector {
         normal: &mut String,
         calls: &mut Vec<ToolCallItem>,
     ) {
+        if self.ended_at_answer {
+            normal.push_str(chunk);
+            return;
+        }
         match &mut self.state {
             ToolState::Outside => self.buf.push_str(chunk),
             ToolState::InCall { body, .. } => body.push_str(chunk),
@@ -133,7 +141,20 @@ impl BeamToolDetector {
         loop {
             match &mut self.state {
                 ToolState::Outside => {
-                    if let Some((start, name, end)) = find_tool_opener(&self.buf) {
+                    let answer_pos = self
+                        .constrained
+                        .then(|| self.buf.find(CONTENT_OPEN))
+                        .flatten();
+                    let tool_match = find_tool_opener(&self.buf);
+                    if let Some(ans) = answer_pos
+                        && tool_match.is_none_or(|(start, _, _)| ans < start)
+                    {
+                        self.ended_at_answer = true;
+                        normal.push_str(&self.buf);
+                        self.buf.clear();
+                        break;
+                    }
+                    if let Some((start, name, end)) = tool_match {
                         // `ResponseParser._can_grow`: regex delimiters ending at the
                         // buffer edge wait for one more byte or EOF before committing.
                         if stream_names && end == self.buf.len() {
@@ -163,7 +184,11 @@ impl BeamToolDetector {
                             name_streamed,
                         };
                     } else {
-                        let keep = partial_tool_opener_len(&self.buf);
+                        let mut keep = partial_tool_opener_len(&self.buf);
+                        if self.constrained {
+                            keep =
+                                keep.max(longest_literal_prefix_hold(&self.buf, &[CONTENT_OPEN]));
+                        }
                         let emit_len = self.buf.len() - keep;
                         if emit_len > 0 {
                             normal.push_str(&self.buf[..emit_len]);
@@ -258,7 +283,16 @@ impl BeamToolDetector {
 
 impl ToolDetector for BeamToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
-        find_tool_opener(text).is_some()
+        let Some((start, _, _)) = find_tool_opener(text) else {
+            return false;
+        };
+        if self.constrained
+            && let Some(ans) = text.find(CONTENT_OPEN)
+            && ans < start
+        {
+            return false;
+        }
+        true
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
@@ -269,6 +303,7 @@ impl ToolDetector for BeamToolDetector {
             forward_unknown: self.forward_unknown,
             state: ToolState::Outside,
             buf: String::new(),
+            ended_at_answer: false,
             current_tool_id: 0,
             incomplete_calls: HashSet::new(),
         };

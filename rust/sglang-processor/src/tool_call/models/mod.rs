@@ -33,6 +33,7 @@ pub(crate) fn tool_detector_constrained(
 
 /// Closer to append when a Beam call is left open at EOF
 /// (`parser/response_template.py:ResponseTemplateToolDetector.open_call_closer`).
+#[cfg(feature = "parser")]
 pub(crate) fn beam_open_tool_call_closer(
     text: &str,
     tools: &[Value],

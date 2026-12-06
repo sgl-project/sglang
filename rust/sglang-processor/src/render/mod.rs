@@ -244,7 +244,19 @@ impl ChatFormatter {
                 add_generation_prompt,
             )
             .map(text),
-            // Non-Beam request renderers assume `add_generation_prompt=true`;
+            // Non-Jinja formatters reject explicit `add_generation_prompt`
+            // (`entrypoints/openai/serving_tokenize.py:100-107`).
+            ChatFormatter::Legacy(_)
+            | ChatFormatter::KimiK3
+            | ChatFormatter::DeepSeekV4(_)
+            | ChatFormatter::DeepSeekV41(_)
+                if add_generation_prompt.is_some() =>
+            {
+                Err(RenderError::Failed(
+                    "add_generation_prompt is supported only with a Jinja chat template.".into(),
+                ))
+            }
+            // Non-Beam Jinja request renderers assume `add_generation_prompt=true`;
             // explicit overrides fall through to `render_template`.
             _ if add_generation_prompt.is_some() => Err(RenderError::Declined(
                 "add_generation_prompt override".into(),

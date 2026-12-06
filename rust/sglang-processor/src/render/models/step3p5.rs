@@ -203,6 +203,9 @@ pub(super) fn coerce_effort(request: &mut Value) -> Result<(), String> {
     }
     .filter(|f| (0.0..=0.99).contains(f))
     .ok_or_else(|| format!("invalid reasoning effort: {effort}"))?;
+    if let Some(thinking) = request.get_mut("thinking").and_then(Value::as_object_mut) {
+        thinking.remove("effort");
+    }
     if let Some(reasoning) = request.get_mut("reasoning").and_then(Value::as_object_mut) {
         reasoning.remove("effort");
         reasoning.remove("reasoning_effort");

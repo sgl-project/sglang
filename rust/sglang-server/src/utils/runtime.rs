@@ -511,7 +511,11 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let preserved_stop_token_ids: Vec<i64> = if cfg.server_args.tool_call_parser.as_deref()
             == Some("beam")
             && let Some(t) = &tokenizer
-            && let Ok(ids) = sglang_processor::TextTokenizer::encode(t.as_ref(), "<|call|>", false)
+            && let Ok(ids) = sglang_processor::TextTokenizer::encode(
+                t.as_ref(),
+                sglang_processor::BEAM_TOOL_CLOSE_TOKEN,
+                false,
+            )
             && ids.len() == 1
         {
             vec![i64::from(ids[0])]

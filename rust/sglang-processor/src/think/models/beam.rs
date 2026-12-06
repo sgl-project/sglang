@@ -28,6 +28,7 @@ pub(crate) struct BeamThinkDetector {
     constrained: bool,
     json_keys: HashMap<String, HashSet<String>>,
     json_answer: bool,
+    answer_opened: bool,
     buffered_reasoning: String,
     open_reasoning: String,
 }
@@ -45,6 +46,7 @@ impl BeamThinkDetector {
             constrained: options.beam_constrained,
             json_keys: options.beam_json_keys.clone(),
             json_answer: options.beam_json_answer,
+            answer_opened: false,
             buffered_reasoning: String::new(),
             open_reasoning: String::new(),
         };
@@ -58,6 +60,12 @@ impl BeamThinkDetector {
             detector.open_reasoning.clear();
         }
         detector
+    }
+
+    /// Whether the final answer channel opened under a constrained grammar
+    /// (`parser/response_template.py:ResponseTemplateReasoningDetector.answer_started`).
+    pub(crate) fn answer_opened(&self) -> bool {
+        (self.constrained || self.json_answer) && self.answer_opened
     }
 
     fn generated_slice(&self, start: usize, end: usize) -> &str {
@@ -116,6 +124,7 @@ impl BeamThinkDetector {
                         }
                         Some((pos, 1)) => {
                             self.drain_buf(pos + CONTENT_OPEN.len());
+                            self.answer_opened = true;
                             self.state = State::InContent;
                         }
                         Some((pos, 2)) => {

@@ -1,8 +1,8 @@
 //! OpenAI Chat Completions endpoint and chat-template preparation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::{
     Json, Router,
@@ -27,10 +27,11 @@ use sglang_processor::dynamo_protocols::types::{
 };
 use sglang_processor::openai::ChatModel;
 use sglang_processor::{
-    DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
-    GEMMA4_REASONING_START, ReasoningOptions, ReasoningStreamSplitter,
-    beam_json_param_keys_from_defs, beam_open_tool_call_closer, dynamo_tool_choice,
-    is_gemma4_reasoning_parser, split_reasoning, tool_call_id, tool_call_stream,
+    BeamStopSettlementConfig, DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions,
+    DeepSeekOutputParser, DeepSeekStopMatch, GEMMA4_REASONING_START, ReasoningOptions,
+    ReasoningStreamSplitter, beam_json_param_keys_from_defs, dynamo_tool_choice,
+    is_gemma4_reasoning_parser, settle_beam_stop_with_defs, split_reasoning_with_state,
+    tool_call_id, tool_call_stream_with_skip,
 };
 
 use super::super::auth::DeclaredRoute;
@@ -39,8 +40,8 @@ use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
 use super::tools::{
-    apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls,
-    parse_chat_tool_calls_constrained,
+    apply_tool_constraint, apply_tool_constraint_with_renderer, chat_delta, chat_finish_reason,
+    parse_chat_json_array_tool_calls, parse_chat_tool_calls, parse_chat_tool_calls_constrained,
 };
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_audio_or_file,
@@ -76,8 +77,49 @@ pub(super) struct ChatRequest {
     skip_special_tokens: Option<bool>,
     /// Python's `no_stop_trim` request extension; absent keeps the sampling default.
     no_stop_trim: Option<bool>,
+    /// Python's `separate_reasoning` request extension (default `true`).
+    separate_reasoning: Option<bool>,
+    /// Python's `stream_reasoning` request extension (default `true`).
+    stream_reasoning: Option<bool>,
+    /// Python's `stop_token_ids` request extension.
+    stop_token_ids: Option<Vec<i64>>,
     #[serde(flatten)]
     routing: PDRoutingFields,
+}
+
+/// Normalize mixed-case generic roles (not `"user"`) and Beam name-only tool results
+/// on a throwaway copy for Dynamo's stricter typed request model, while preserving the
+/// original `raw` JSON for SGLang prompt rendering (`protocol.py:745-780`).
+fn normalize_for_dynamo(raw: &Value) -> Value {
+    let mut normalized = raw.clone();
+    if let Some(messages) = normalized.get_mut("messages").and_then(Value::as_array_mut) {
+        const GENERIC_ROLES: &[&str] = &[
+            "system",
+            "assistant",
+            "tool",
+            "function",
+            "developer",
+            "latest_reminder",
+        ];
+        for message in messages {
+            let Some(obj) = message.as_object_mut() else {
+                continue;
+            };
+            if let Some(role) = obj.get("role").and_then(Value::as_str) {
+                let lower = role.to_ascii_lowercase();
+                if lower != role && GENERIC_ROLES.contains(&lower.as_str()) {
+                    obj.insert("role".into(), Value::String(lower));
+                }
+            }
+            if obj.get("role").and_then(Value::as_str) == Some("tool")
+                && obj.get("tool_call_id").is_none_or(Value::is_null)
+                && obj.get("name").is_some_and(Value::is_string)
+            {
+                obj.insert("tool_call_id".into(), Value::String(String::new()));
+            }
+        }
+    }
+    normalized
 }
 
 /// A chat request with its raw JSON, which SGLang's renderers read for fields
@@ -90,7 +132,8 @@ pub(super) struct ChatBody {
 impl<'de> Deserialize<'de> for ChatBody {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Value::deserialize(deserializer)?;
-        let request = ChatRequest::deserialize(&raw).map_err(serde::de::Error::custom)?;
+        let dynamo_raw = normalize_for_dynamo(&raw);
+        let request = ChatRequest::deserialize(&dynamo_raw).map_err(serde::de::Error::custom)?;
         Ok(Self { request, raw })
     }
 }
@@ -109,6 +152,9 @@ async fn chat_completions(
                 request,
                 skip_special_tokens,
                 no_stop_trim,
+                separate_reasoning,
+                stream_reasoning,
+                stop_token_ids,
                 routing,
                 ..
             },
@@ -200,11 +246,12 @@ async fn chat_completions(
             false,
         );
     }
-    // Python gates the split on `request.separate_reasoning` (default true);
-    // the Dynamo request type has no such field, so the text parsers always
-    // split when the server was launched with `--reasoning-parser`. recipe
-    // reads the flag off the raw request.
-    let reasoning_parser = state.server_args.reasoning_parser.clone();
+    let separate_reasoning = separate_reasoning.unwrap_or(true);
+    let stream_reasoning = stream_reasoning.unwrap_or(true);
+    let server_reasoning_parser = state.server_args.reasoning_parser.clone();
+    let reasoning_parser = separate_reasoning
+        .then(|| server_reasoning_parser.clone())
+        .flatten();
     let tools = (!tools.is_empty()).then_some(tools);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
@@ -212,10 +259,20 @@ async fn chat_completions(
     // reply starts in reasoning, as Python decides it from the request.
     let chat_model = served_chat_model(state.chat_formatter.as_ref(), &state.server_args);
     let force_reasoning = chat_model.request_thinking(
-        reasoning_parser.as_deref(),
+        server_reasoning_parser.as_deref(),
         &raw,
         &state.server_args.default_chat_template_kwargs,
     );
+    let force_nonempty_content = raw
+        .get("chat_template_kwargs")
+        .and_then(|v| v.get("force_nonempty_content"))
+        .or_else(|| {
+            state
+                .server_args
+                .default_chat_template_kwargs
+                .get("force_nonempty_content")
+        })
+        == Some(&Value::Bool(true));
     // `ReasoningParser`: a continued assistant turn's text is its previous content.
     let previous_content = sglang_processor::continues_final_message(&raw)
         .unwrap_or(false)
@@ -231,14 +288,14 @@ async fn chat_completions(
         .map(str::to_owned);
     // recipe parses DeepSeek output from its token ids, in place of both parsers.
     let deepseek = match chat_model.deepseek_output(
-        reasoning_parser.as_deref(),
+        server_reasoning_parser.as_deref(),
         state.server_args.tool_call_parser.as_deref(),
     ) {
         Ok(None) => None,
         Ok(Some(output)) => match output.for_request(
             &raw,
             &state.server_args.default_chat_template_kwargs,
-            reasoning_parser.is_some(),
+            server_reasoning_parser.is_some(),
             parser.is_some(),
         ) {
             Ok(options) => Some(options),
@@ -254,7 +311,9 @@ async fn chat_completions(
         Err(response) => return response,
     };
 
-    let mut sampling = match chat_sampling(
+    let renderer_handles_response_format =
+        matches!(state.chat_formatter, Some(ChatFormatter::KimiK3));
+    let mut sampling = match chat_sampling_with_renderer(
         &request,
         SamplingDefaults::CHAT,
         parser.as_deref(),
@@ -262,6 +321,7 @@ async fn chat_completions(
         tools_slice,
         request.parallel_tool_calls,
         &state.server_args,
+        renderer_handles_response_format,
     ) {
         Ok(sampling) => sampling,
         Err(message) => {
@@ -274,20 +334,38 @@ async fn chat_completions(
     if let Some(no_stop_trim) = no_stop_trim {
         sampling.no_stop_trim = no_stop_trim;
     }
+    if let Some(stop_token_ids) = stop_token_ids.filter(|ids| !ids.is_empty()) {
+        sampling
+            .stop_token_ids
+            .get_or_insert_with(Vec::new)
+            .extend(stop_token_ids);
+    }
 
-    let is_beam = reasoning_parser.as_deref() == Some("beam")
-        || state.server_args.tool_call_parser.as_deref() == Some("beam");
-    if chat_model.keeps_special_tokens(reasoning_parser.as_deref()) || is_beam {
+    let is_beam = server_reasoning_parser.as_deref() == Some("beam")
+        || (tools_enabled && state.server_args.tool_call_parser.as_deref() == Some("beam"));
+    if chat_model.keeps_special_tokens(server_reasoning_parser.as_deref()) || is_beam {
         sampling.skip_special_tokens = false;
     }
     if is_beam {
         // `configure_response_template_request`: response templates disable spacing.
         sampling.spaces_between_special_tokens = false;
     }
-    let beam_starts_message = reasoning_parser.as_deref() == Some("beam")
+    let full_prompt = format!(
+        "{}{}",
+        rendered.prompt.as_str(),
+        rendered.continuation.as_str()
+    );
+    let beam_starts_message = server_reasoning_parser.as_deref() == Some("beam")
         && force_reasoning == Some(true)
-        && rendered.continuation.is_empty()
-        && rendered.prompt.as_str().ends_with("<|start|>assistant");
+        && sglang_processor::beam_starts_message(&full_prompt);
+    let is_forced_tool_choice = matches!(
+        tool_choice,
+        DynamoToolChoice::Required | DynamoToolChoice::Named(_)
+    );
+    let forced_beam_json_schema = parser.as_deref() == Some("beam")
+        && is_forced_tool_choice
+        && sampling.json_schema.is_some()
+        && sampling.structural_tag.is_none();
     let mut beam_tool_grammar =
         parser.as_deref() == Some("beam") && sampling.structural_tag.is_some();
     if beam_tool_grammar && beam_starts_message {
@@ -317,25 +395,31 @@ async fn chat_completions(
         let parallel = !matches!(tool_choice, DynamoToolChoice::Named(_))
             && request.parallel_tool_calls.unwrap_or(true);
         if !selected.is_empty() {
-            let tag = match sglang_processor::beam_tool_choice_structural_tag(
-                &selected, parallel, true,
-            ) {
-                Ok(tag) => tag,
+            let upgraded = if tool_choice == DynamoToolChoice::Auto {
+                sglang_processor::beam_turn_structural_tag(&selected, parallel, true).map(Some)
+            } else {
+                sglang_processor::beam_tool_choice_structural_tag_opt(&selected, parallel, true)
+            };
+            match upgraded {
+                Ok(Some(tag)) => {
+                    sampling.structural_tag = Some(tag);
+                    sampling
+                        .custom_params
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(
+                            sglang_processor::REASONING_IN_GRAMMAR_KEY.to_owned(),
+                            CustomParamValue::Bool(true),
+                        );
+                }
+                Ok(None) => {}
                 Err(error) => {
                     return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
                 }
-            };
-            sampling.structural_tag = Some(tag);
-            sampling
-                .custom_params
-                .get_or_insert_with(BTreeMap::new)
-                .insert(
-                    sglang_processor::REASONING_IN_GRAMMAR_KEY.to_owned(),
-                    CustomParamValue::Bool(true),
-                );
+            }
         }
     }
     let mut beam_json_answer = false;
+    let mut beam_json_from_start = false;
     let mut beam_clear_require_reasoning = false;
     let beam_auto_tools = || -> Vec<(&str, Option<&Value>, bool)> {
         if parser.as_deref() == Some("beam") && tool_choice == DynamoToolChoice::Auto {
@@ -353,34 +437,59 @@ async fn chat_completions(
             Vec::new()
         }
     };
-    if reasoning_parser.as_deref() == Some("beam")
+    if server_reasoning_parser.as_deref() == Some("beam")
         && force_reasoning == Some(true)
+        && !forced_beam_json_schema
         && sampling.structural_tag.is_none()
         && let Some(schema) = sampling.json_schema.as_deref()
     {
         let beam_tools = beam_auto_tools();
-        beam_json_answer = true;
-        beam_tool_grammar = !beam_tools.is_empty();
-        let tag = match sglang_processor::beam_json_answer_structural_tag(
+        let mut from_start = beam_starts_message;
+        let mut tag = match sglang_processor::beam_json_answer_structural_tag(
             schema,
             &beam_tools,
             request.parallel_tool_calls.unwrap_or(true),
-            beam_starts_message,
+            from_start,
         ) {
             Ok(tag) => tag,
             Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
         };
-        sampling.json_schema = None;
-        sampling.structural_tag = Some(tag);
-        if beam_starts_message {
-            sampling
-                .custom_params
-                .get_or_insert_with(BTreeMap::new)
-                .insert(
-                    sglang_processor::REASONING_IN_GRAMMAR_KEY.to_owned(),
-                    CustomParamValue::Bool(true),
-                );
+        if tag.is_none() && from_start {
+            from_start = false;
+            tag = match sglang_processor::beam_json_answer_structural_tag(
+                schema,
+                &beam_tools,
+                request.parallel_tool_calls.unwrap_or(true),
+                false,
+            ) {
+                Ok(tag) => tag,
+                Err(error) => {
+                    return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+                }
+            };
         }
+        if let Some(tag) = tag {
+            beam_json_answer = true;
+            beam_tool_grammar = !beam_tools.is_empty();
+            sampling.json_schema = None;
+            sampling.structural_tag = Some(tag);
+            if from_start {
+                sampling
+                    .custom_params
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(
+                        sglang_processor::REASONING_IN_GRAMMAR_KEY.to_owned(),
+                        CustomParamValue::Bool(true),
+                    );
+            }
+        }
+    } else if server_reasoning_parser.as_deref() == Some("beam")
+        && force_reasoning != Some(true)
+        && !forced_beam_json_schema
+        && sampling.structural_tag.is_none()
+        && sampling.json_schema.is_some()
+    {
+        beam_json_from_start = true;
     } else if state.server_args.tool_call_parser.as_deref() == Some("beam")
         && state.server_args.grammar_backend.as_deref() == Some("xgrammar")
         && state.server_args.enable_response_template_turn_grammar
@@ -390,8 +499,10 @@ async fn chat_completions(
         && sampling.json_schema.is_none()
         && sampling.structural_tag.is_none()
     {
-        if !rendered.continuation.is_empty() {
-            sampling.structural_tag = Some(sglang_processor::beam_answer_rest_structural_tag());
+        if let Some(rest_tag) =
+            sglang_processor::beam_answer_rest_structural_tag_for_prefix(&full_prompt)
+        {
+            sampling.structural_tag = Some(rest_tag);
             beam_tool_grammar = true;
             beam_clear_require_reasoning = true;
         } else {
@@ -458,11 +569,17 @@ async fn chat_completions(
     } else {
         Default::default()
     };
-    let settlement = BeamStopSettlement {
+    let settlement = BeamStopSettlementConfig {
         tool_grammar: beam_tool_grammar,
         json_answer: beam_json_answer,
+        json_from_start: beam_json_from_start,
         no_stop_trim: sampling.no_stop_trim,
+        call_token_id: state
+            .openai_chat
+            .as_ref()
+            .and_then(super::OpenAiChat::beam_call_token_id),
         caller_stop_token_ids: sampling.stop_token_ids.clone().unwrap_or_default(),
+        prompt_prefix: full_prompt,
     };
     let gemma4_reasoning_prefilled = rendered.continuation.is_empty()
         && prompt_opens_gemma4_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
@@ -470,11 +587,12 @@ async fn chat_completions(
         force_reasoning: gemma4_reasoning_prefilled
             .then_some(true)
             .or(force_reasoning),
+        stream_reasoning,
         previous_content,
+        force_nonempty_content,
         beam_constrained: beam_tool_grammar,
         beam_json_keys,
         beam_json_answer,
-        ..Default::default()
     };
     let mut prompt = Some(Box::new(rendered));
     for index in 0..choices_per_prompt {
@@ -562,6 +680,7 @@ async fn chat_completions(
             service_tier,
             state.server_args.enable_cache_report,
             settlement,
+            forced_beam_json_schema,
         )
         .await
     }
@@ -670,17 +789,51 @@ pub(crate) fn chat_sampling(
     parallel_tool_calls: Option<bool>,
     server_args: &ServerArgs,
 ) -> Result<SamplingParams, String> {
-    let mut sampling = chat_sampling_params(
+    chat_sampling_with_renderer(
         request,
-        &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
-    )?;
-    apply_tool_constraint(
-        &mut sampling,
+        defaults,
         parser,
         tool_choice,
         tools,
         parallel_tool_calls,
+        server_args,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_sampling_with_renderer(
+    request: &CreateChatCompletionRequest,
+    defaults: SamplingDefaults,
+    parser: Option<&str>,
+    tool_choice: &DynamoToolChoice,
+    tools: &[ToolDefinition],
+    parallel_tool_calls: Option<bool>,
+    server_args: &ServerArgs,
+    renderer_handles_response_format: bool,
+) -> Result<SamplingParams, String> {
+    let mut sampling = chat_sampling_params(
+        request,
+        &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
     )?;
+    if renderer_handles_response_format {
+        apply_tool_constraint_with_renderer(
+            &mut sampling,
+            parser,
+            tool_choice,
+            tools,
+            parallel_tool_calls,
+            true,
+        )?;
+    } else {
+        apply_tool_constraint(
+            &mut sampling,
+            parser,
+            tool_choice,
+            tools,
+            parallel_tool_calls,
+        )?;
+    }
     sampling
         .normalize(
             server_args.skip_tokenizer_init,
@@ -822,57 +975,12 @@ pub(crate) enum OutputParsing {
     DeepSeek(DeepSeekOutputOptions),
 }
 
-/// Beam stop-token settlement for tool-grammar and JSON-answer requests
-/// (`entrypoints/openai/serving_chat.py:_settle_response_template_stop`).
-#[derive(Default)]
-struct BeamStopSettlement {
-    tool_grammar: bool,
-    json_answer: bool,
-    no_stop_trim: bool,
-    caller_stop_token_ids: Vec<i64>,
-}
-
-impl BeamStopSettlement {
-    fn active(&self) -> bool {
-        self.tool_grammar || self.json_answer
-    }
-
-    fn settle(
-        &self,
-        text: &mut String,
-        full_output: &str,
-        output_finish_reason: Option<&FinishReason>,
-        stop_token_trimmed: bool,
-        tools: Option<&[ToolDefinition]>,
-    ) {
-        if !self.active() {
-            return;
-        }
-        let Some(FinishReason::Known(FinishKind::Stop {
-            matched: Some(Matched::Token(matched_id)),
-        })) = output_finish_reason
-        else {
-            return;
-        };
-        const CALL_CLOSER: &str = "<|call|>";
-        if self.tool_grammar
-            && !self.caller_stop_token_ids.contains(matched_id)
-            && (stop_token_trimmed || !full_output.ends_with(CALL_CLOSER))
-        {
-            if let Some(closer) = beam_open_tool_call_closer(full_output, tools, true) {
-                text.push_str(closer);
-            }
-            return;
-        }
-        if !self.no_stop_trim
-            && !stop_token_trimmed
-            && text.ends_with(CALL_CLOSER)
-            && let Some(without_closer) = full_output.strip_suffix(CALL_CLOSER)
-            && (!self.tool_grammar
-                || beam_open_tool_call_closer(without_closer, tools, true).is_none())
-        {
-            text.truncate(text.len() - CALL_CLOSER.len());
-        }
+fn matched_stop_token_id(reason: Option<&FinishReason>) -> Option<i64> {
+    match reason {
+        Some(FinishReason::Known(FinishKind::Stop {
+            matched: Some(Matched::Token(id)),
+        })) => Some(*id),
+        _ => None,
     }
 }
 
@@ -901,7 +1009,8 @@ pub(super) async fn unary_chat(
         parallel_tool_calls,
         service_tier,
         cache_report,
-        BeamStopSettlement::default(),
+        BeamStopSettlementConfig::default(),
+        false,
     )
     .await
 }
@@ -918,7 +1027,8 @@ async fn unary_chat_with(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
-    settlement: BeamStopSettlement,
+    settlement: BeamStopSettlementConfig,
+    forced_beam_json_schema: bool,
 ) -> Response {
     match unary_chat_response_with(
         submitted,
@@ -932,6 +1042,7 @@ async fn unary_chat_with(
         service_tier,
         cache_report,
         settlement,
+        forced_beam_json_schema,
     )
     .await
     {
@@ -966,7 +1077,8 @@ pub(crate) async fn unary_chat_response(
         parallel_tool_calls,
         service_tier,
         cache_report,
-        BeamStopSettlement::default(),
+        BeamStopSettlementConfig::default(),
+        false,
     )
     .await
 }
@@ -983,7 +1095,8 @@ async fn unary_chat_response_with(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
-    settlement: BeamStopSettlement,
+    settlement: BeamStopSettlementConfig,
+    forced_beam_json_schema: bool,
 ) -> Result<CreateChatCompletionResponse, (StatusCode, String)> {
     let mut choices = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = 0;
@@ -1038,26 +1151,34 @@ async fn unary_chat_response_with(
                 tool_parser,
                 tools,
             } => {
-                // Split reasoning markers out of the content first (Python splits
-                // before tool-call parsing too), then parse tool calls on the clean
-                // normal text.
-                let (reasoning_text, mut text) = split_reasoning(
-                    reasoning_parser.as_deref(),
-                    reasoning_options,
-                    &output.text,
-                    output.stop_trimmed_token_ids(),
-                );
+                // Settle Beam stop tokens on raw text before reasoning parsing,
+                // then split reasoning and parse tool calls unless a constrained
+                // final answer already opened (`serving_chat.py:3023-3070`).
+                let mut raw_text = output.text.clone();
                 if settlement.active() {
-                    let full_output = text.clone();
-                    settlement.settle(
-                        &mut text,
-                        &full_output,
-                        output.finish_reason.as_ref(),
-                        output.stop_token_trimmed,
+                    settle_beam_stop_with_defs(
+                        &settlement,
+                        &mut raw_text,
+                        &output.text,
+                        output
+                            .finish_reason
+                            .as_ref()
+                            .and_then(FinishReason::kind_name),
+                        matched_stop_token_id(output.finish_reason.as_ref()),
                         tools.as_deref(),
                     );
                 }
-                let (content, tool_calls) = if settlement.tool_grammar {
+                let (reasoning_text, text, answer_opened) = split_reasoning_with_state(
+                    reasoning_parser.as_deref(),
+                    reasoning_options,
+                    &raw_text,
+                    output.stop_trimmed_token_ids(),
+                );
+                let (content, tool_calls) = if answer_opened {
+                    (text, None)
+                } else if forced_beam_json_schema {
+                    parse_chat_json_array_tool_calls(text, parallel_tool_calls)
+                } else if settlement.tool_grammar {
                     parse_chat_tool_calls_constrained(
                         text,
                         tool_parser.as_deref(),
@@ -1148,7 +1269,7 @@ pub(crate) fn chat_event_stream(
         parallel_tool_calls,
         service_tier,
         cache_report,
-        BeamStopSettlement::default(),
+        BeamStopSettlementConfig::default(),
     )
 }
 
@@ -1167,7 +1288,7 @@ fn chat_event_stream_with(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
-    settlement: BeamStopSettlement,
+    settlement: BeamStopSettlementConfig,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let (reasoning_parser, reasoning_options, parser, tools, deepseek) = match parsing {
@@ -1189,6 +1310,8 @@ fn chat_event_stream_with(
     };
     let recipe_parses = deepseek.is_some();
     let settle_tools = settlement.active().then(|| tools.clone()).flatten();
+    let skip_tool_choices: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    let skip_tool_choices_tx = skip_tool_choices.clone();
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut streams = Vec::with_capacity(count);
@@ -1196,7 +1319,7 @@ fn chat_event_stream_with(
         let mut cached_tokens = 0u32;
         let mut completion_tokens = 0u64;
         let mut reasoning_tokens_by_choice = vec![0u64; count];
-        let mut beam_stream_normal = if settlement.active() {
+        let mut beam_raw_output = if settlement.active() {
             vec![String::new(); count]
         } else {
             Vec::new()
@@ -1275,117 +1398,89 @@ fn chat_event_stream_with(
                 if parser.has_tool_calls() && stopped(&output) {
                     finish_reason = Some(OpenAIFinishReason::ToolCalls);
                 }
-            } else if reasoning_enabled {
-                // Split the step's text into (reasoning, normal) deltas when
-                // `--reasoning-parser` is set. Mirrors Python's per-step emission:
-                // reasoning chunk first (logprobs ride it), then the content chunk.
-                let (reasoning_text, normal_text) =
-                    reasoning_splitters[index].split(&output.text, output.stop_trimmed_token_ids());
-                let mut remaining_logprobs =
-                    want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
-                if !reasoning_text.is_empty() {
-                    emitted.push(ChatChoiceStream {
-                        index: u32::try_from(index).unwrap_or(u32::MAX),
-                        delta: chat_delta(None, None, None, Some(reasoning_text)),
-                        finish_reason: None,
-                        logprobs: remaining_logprobs.clone(),
-                    });
-                    remaining_logprobs = None;
-                }
-                if !normal_text.is_empty() {
-                    emitted.push(ChatChoiceStream {
-                        index: u32::try_from(index).unwrap_or(u32::MAX),
-                        delta: chat_delta(Some(normal_text), None, None, None),
-                        finish_reason: None,
-                        logprobs: remaining_logprobs,
-                    });
-                }
             } else {
-                emitted.push(ChatChoiceStream {
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                    delta: chat_delta(
-                        (!output.text.is_empty()).then_some(output.text),
-                        None,
-                        None,
-                        None,
-                    ),
-                    finish_reason: None,
-                    logprobs: want_logprobs.then(|| chat_logprobs(output.extras.as_deref())),
-                });
-            };
-            // Flush the choice's buffered reasoning tail before its terminal
-            // frame (Python `parse_stream_end`, which skips aborts — abort
-            // frames already became error chunks above). Both columns flush:
-            // some parsers buffer the answer text until EOF.
-            if reasoning_enabled && finish_reason.is_some() {
-                let (reasoning_tail, normal_tail) = reasoning_splitters[index].finish();
-                if !reasoning_tail.is_empty() {
-                    emitted.push(ChatChoiceStream {
-                        index: u32::try_from(index).unwrap_or(u32::MAX),
-                        delta: chat_delta(None, None, None, Some(reasoning_tail)),
-                        finish_reason: None,
-                        logprobs: None,
-                    });
-                }
-                if !normal_tail.is_empty() {
-                    emitted.push(ChatChoiceStream {
-                        index: u32::try_from(index).unwrap_or(u32::MAX),
-                        delta: chat_delta(Some(normal_tail), None, None, None),
-                        finish_reason: None,
-                        logprobs: None,
-                    });
-                }
-            }
-            if settlement.active() {
-                for choice in &emitted {
-                    if let Some(ChatCompletionMessageContent::Text(text)) =
-                        choice.delta.content.as_ref()
-                    {
-                        beam_stream_normal[index].push_str(text);
-                    }
-                }
-                if finish_reason.is_some() {
-                    let full_output = beam_stream_normal[index].clone();
-                    if let Some(choice) = emitted.iter_mut().rev().find(|choice| {
-                        matches!(
-                            choice.delta.content,
-                            Some(ChatCompletionMessageContent::Text(_))
-                        )
-                    }) {
-                        if let Some(ChatCompletionMessageContent::Text(text)) =
-                            choice.delta.content.as_mut()
-                        {
-                            settlement.settle(
-                                text,
-                                &full_output,
-                                output.finish_reason.as_ref(),
-                                output.stop_token_trimmed,
-                                settle_tools.as_deref(),
-                            );
-                            if text.is_empty() {
-                                choice.delta.content = None;
-                            }
-                        }
-                    } else {
-                        let mut extra = String::new();
-                        settlement.settle(
-                            &mut extra,
-                            &full_output,
-                            output.finish_reason.as_ref(),
-                            output.stop_token_trimmed,
+                let mut raw_text = output.text.clone();
+                if settlement.active() {
+                    beam_raw_output[index].push_str(&raw_text);
+                    if finish_reason.is_some() {
+                        let full_raw = beam_raw_output[index].clone();
+                        settle_beam_stop_with_defs(
+                            &settlement,
+                            &mut raw_text,
+                            &full_raw,
+                            output
+                                .finish_reason
+                                .as_ref()
+                                .and_then(FinishReason::kind_name),
+                            matched_stop_token_id(output.finish_reason.as_ref()),
                             settle_tools.as_deref(),
                         );
-                        if !extra.is_empty() {
+                    }
+                }
+                if reasoning_enabled {
+                    // Split the step's text into (reasoning, normal) deltas when
+                    // `--reasoning-parser` is set. Mirrors Python's per-step emission:
+                    // reasoning chunk first (logprobs ride it), then the content chunk.
+                    let (reasoning_text, normal_text) = reasoning_splitters[index]
+                        .split(&raw_text, output.stop_trimmed_token_ids());
+                    let mut remaining_logprobs =
+                        want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
+                    if !reasoning_text.is_empty() {
+                        emitted.push(ChatChoiceStream {
+                            index: u32::try_from(index).unwrap_or(u32::MAX),
+                            delta: chat_delta(None, None, None, Some(reasoning_text)),
+                            finish_reason: None,
+                            logprobs: remaining_logprobs.clone(),
+                        });
+                        remaining_logprobs = None;
+                    }
+                    if !normal_text.is_empty() {
+                        emitted.push(ChatChoiceStream {
+                            index: u32::try_from(index).unwrap_or(u32::MAX),
+                            delta: chat_delta(Some(normal_text), None, None, None),
+                            finish_reason: None,
+                            logprobs: remaining_logprobs,
+                        });
+                    }
+                    if finish_reason.is_some() {
+                        let (reasoning_tail, normal_tail) = reasoning_splitters[index].finish();
+                        if !reasoning_tail.is_empty() {
                             emitted.push(ChatChoiceStream {
                                 index: u32::try_from(index).unwrap_or(u32::MAX),
-                                delta: chat_delta(Some(extra), None, None, None),
+                                delta: chat_delta(None, None, None, Some(reasoning_tail)),
+                                finish_reason: None,
+                                logprobs: None,
+                            });
+                        }
+                        if !normal_tail.is_empty() {
+                            emitted.push(ChatChoiceStream {
+                                index: u32::try_from(index).unwrap_or(u32::MAX),
+                                delta: chat_delta(Some(normal_tail), None, None, None),
                                 finish_reason: None,
                                 logprobs: None,
                             });
                         }
                     }
+                    if reasoning_splitters[index].answer_opened() {
+                        skip_tool_choices_tx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(u32::try_from(index).unwrap_or(u32::MAX));
+                    }
+                } else {
+                    emitted.push(ChatChoiceStream {
+                        index: u32::try_from(index).unwrap_or(u32::MAX),
+                        delta: chat_delta(
+                            (!raw_text.is_empty()).then_some(raw_text),
+                            None,
+                            None,
+                            None,
+                        ),
+                        finish_reason: None,
+                        logprobs: want_logprobs.then(|| chat_logprobs(output.extras.as_deref())),
+                    });
                 }
-            }
+            };
             // The finish reason rides the last emitted chunk (the wire format
             // the equivalence tests pin); a step whose text was entirely
             // buffered inside a text parser still gets a frame. recipe emits
@@ -1451,11 +1546,12 @@ fn chat_event_stream_with(
     let parsed: std::pin::Pin<
         Box<dyn futures::Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>,
     > = if let Some(parser) = parser.filter(|_| !recipe_parses) {
-        tool_call_stream(
+        tool_call_stream_with_skip(
             &parser,
             tool_choice,
             tools,
             uses_tool_call_structural_tag,
+            skip_tool_choices,
             raw,
         )
     } else {

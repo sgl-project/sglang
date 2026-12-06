@@ -71,6 +71,20 @@ impl ChatFormatter {
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
+        if args.add_generation_prompt.is_some()
+            && matches!(
+                self,
+                ChatFormatter::Legacy(_)
+                    | ChatFormatter::KimiK3
+                    | ChatFormatter::DeepSeekV4(_)
+                    | ChatFormatter::DeepSeekV41(_)
+            )
+        {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
         if continuing && args.add_generation_prompt == Some(false) {
             return Err(TemplateError::Renderer {
                 message:
