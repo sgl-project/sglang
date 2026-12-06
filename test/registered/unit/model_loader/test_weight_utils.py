@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pickle
+import struct
 import tarfile
 import tempfile
 import unittest
@@ -213,6 +214,101 @@ class TestLoadPtFile(CustomTestCase):
         with self.assertRaises(RuntimeError):
             _load_pt_file(path)
         self.assertFalse(os.path.exists(marker))
+
+
+class TestProbeRoutedExpertWeightDtype(CustomTestCase):
+    _EXPERT_KEY = "model.layers.0.mlp.experts.0.w1.weight"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.folder = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_safetensors_header(self, filename: str, dtype: str) -> str:
+        header = json.dumps(
+            {self._EXPERT_KEY: {"dtype": dtype, "shape": [2048, 4096]}}
+        ).encode()
+        shard = os.path.join(self.folder, filename)
+        with open(shard, "wb") as f:
+            f.write(struct.pack("<Q", len(header)))
+            f.write(header)
+        return shard
+
+    def test_runai_sharded_remote_header_probe(self):
+        from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+
+        _write_index(
+            self.folder,
+            {self._EXPERT_KEY: "model-00009-of-00048.safetensors"},
+        )
+        for dtype, expected in (("U8", True), ("F8_E4M3", False), ("BF16", False)):
+            with self.subTest(dtype=dtype):
+                probed_uris = []
+
+                def _fake_read_header(uri: str, _dtype: str = dtype) -> dict:
+                    probed_uris.append(uri)
+                    return {self._EXPERT_KEY: {"dtype": _dtype, "shape": [2048, 4096]}}
+
+                with patch(
+                    "sglang.srt.utils.runai_utils.read_safetensors_header",
+                    side_effect=_fake_read_header,
+                ):
+                    result = try_detect_fp4_experts(
+                        self.folder,
+                        weights_path="s3://my-bucket/deepseek-v4/",
+                    )
+
+                self.assertIs(result, expected)
+                self.assertEqual(
+                    probed_uris,
+                    ["s3://my-bucket/deepseek-v4/model-00009-of-00048.safetensors"],
+                )
+
+    def test_runai_unindexed_remote_header_probe(self):
+        from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+
+        probed_uris = []
+
+        def _fake_read_header(uri: str) -> dict:
+            probed_uris.append(uri)
+            return {self._EXPERT_KEY: {"dtype": "F8_E4M3", "shape": [2048, 4096]}}
+
+        with (
+            patch(
+                "sglang.srt.utils.runai_utils.list_safetensors",
+                return_value=[
+                    "gs://bucket/dsv4/model-00002-of-00002.safetensors",
+                    "gs://bucket/dsv4/model-00001-of-00002.safetensors",
+                ],
+            ),
+            patch(
+                "sglang.srt.utils.runai_utils.read_safetensors_header",
+                side_effect=_fake_read_header,
+            ),
+        ):
+            result = try_detect_fp4_experts(
+                self.folder,
+                weights_path="gs://bucket/dsv4",
+            )
+
+        self.assertIs(result, False)
+        self.assertEqual(
+            probed_uris,
+            ["gs://bucket/dsv4/model-00001-of-00002.safetensors"],
+        )
+
+    def test_runai_read_safetensors_header_local_file(self):
+        try:
+            import runai_model_streamer  # noqa: F401
+        except ImportError:
+            self.skipTest("runai_model_streamer not installed")
+        from sglang.srt.utils.runai_utils import read_safetensors_header
+
+        shard = self._write_safetensors_header("model.safetensors", "F8_E4M3")
+        header = read_safetensors_header(shard)
+        self.assertEqual(header[self._EXPERT_KEY]["dtype"], "F8_E4M3")
 
 
 if __name__ == "__main__":

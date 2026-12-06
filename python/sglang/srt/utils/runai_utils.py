@@ -3,8 +3,10 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/runai_utils.py
 
 import hashlib
+import json
 import logging
 import os
+import struct
 from pathlib import Path
 
 from sglang.srt.environ import envs
@@ -12,6 +14,7 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SCHEMES = ["s3://", "gs://", "az://"]
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 # Design Pattern: Single Metadata Download Before Process Launch
 
@@ -48,6 +51,55 @@ def list_safetensors(path: str = "") -> list[str]:
 def is_runai_obj_uri(model_or_path: str | Path) -> bool:
     # Cast to str to handle pathlib.Path inputs which lack string methods (like .lower)
     return str(model_or_path).lower().startswith(tuple(SUPPORTED_SCHEMES))
+
+
+def read_safetensors_header(path: str) -> dict:
+    """Read and parse only the JSON header of a safetensors file via RunAI FileStreamer."""
+    from runai_model_streamer import FileChunks, FileStreamer
+
+    def _make_chunk(offset: int, size: int):
+        if hasattr(FileChunks, "contiguous"):
+            return FileChunks.contiguous(0, path, offset, [size])
+        return FileChunks(0, path, offset, [size])
+
+    credentials = None
+    if (
+        path.lower().startswith("s3://")
+        and os.getenv("RUNAI_STREAMER_S3_ENDPOINT") is None
+        and os.getenv("AWS_ENDPOINT_URL") is not None
+    ):
+        try:
+            from runai_model_streamer.s3_utils.s3_utils import S3Credentials
+
+            credentials = S3Credentials(endpoint=os.getenv("AWS_ENDPOINT_URL"))
+        except ImportError:
+            pass
+
+    stream_kwargs: dict = {"device": "cpu"}
+    if credentials is not None:
+        stream_kwargs["credentials"] = credentials
+
+    with FileStreamer() as fs:
+        fs.stream_files([_make_chunk(0, 8)], **stream_kwargs)
+        raw_len = b""
+        for _, _, buf in fs.get_chunks():
+            raw_len = buf.numpy().tobytes()
+        if len(raw_len) < 8:
+            raise ValueError(f"Truncated safetensors file: {path}")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(f"Invalid safetensors header size {header_len} in {path}")
+
+        fs.stream_files([_make_chunk(8, header_len)], **stream_kwargs)
+        raw_header = b""
+        for _, _, buf in fs.get_chunks():
+            raw_header = buf.numpy().tobytes()
+        if len(raw_header) < header_len:
+            raise ValueError(
+                f"Truncated safetensors header in {path}: "
+                f"expected {header_len} bytes, got {len(raw_header)}"
+            )
+        return json.loads(raw_header)
 
 
 class ObjectStorageModel:
