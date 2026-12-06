@@ -472,7 +472,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ring_degree=self.server_args.ring_degree,
             sp_size=self.server_args.sp_degree,
             dp_size=self.server_args.dp_size,
-            distributed_init_method=rendezvous_addr.to_tcp(),
+            distributed_init_method=(
+                None if self.server_args.num_gpus == 1 else rendezvous_addr.to_tcp()
+            ),
             dist_timeout=self.server_args.dist_timeout,
             pp_size=self.server_args.pp_size,
         )
@@ -1354,24 +1356,23 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not current_platform.is_cuda():
             return
 
-        peaks = torch.tensor(
-            [
-                self._load_peak_reserved_mb,
-                self._runtime_peak_reserved_mb,
-                self._warmup_peak_reserved_mb,
-                self._load_peak_allocated_mb,
-                self._runtime_peak_allocated_mb,
-            ],
-            dtype=torch.float64,
-        )
+        peaks = [
+            self._load_peak_reserved_mb,
+            self._runtime_peak_reserved_mb,
+            self._warmup_peak_reserved_mb,
+            self._load_peak_allocated_mb,
+            self._runtime_peak_allocated_mb,
+        ]
         replica = get_replica_group()
         if replica.world_size > 1:
             # Host counters over gloo: the device group's first collective
             # sets up NCCL connections, which cost the first dumped request
             # 0.15 s of latency.
+            counters = torch.tensor(peaks, dtype=torch.float64, device="cpu")
             torch.distributed.all_reduce(
-                peaks, op=torch.distributed.ReduceOp.MAX, group=replica.cpu_group
+                counters, op=torch.distributed.ReduceOp.MAX, group=replica.cpu_group
             )
+            peaks = counters.tolist()
         if not self.is_output_rank:
             return
 
@@ -1382,7 +1383,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             warmup_peak_mb,
             load_peak_allocated_mb,
             runtime_peak_allocated_mb,
-        ) = peaks.tolist()
+        ) = peaks
         for metrics in output_metrics:
             metrics.record_memory_snapshot(
                 "load_peak",
@@ -1826,7 +1827,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             return OutputBatch(error="Profiler is already running")
 
         try:
-            profiler = SGLDiffusionProfiler(
+            SGLDiffusionProfiler(
                 request_id=profile_id,
                 rank=self.rank,
                 full_profile=True,  # Always profile all stages
