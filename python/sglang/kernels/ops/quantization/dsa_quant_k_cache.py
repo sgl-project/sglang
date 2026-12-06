@@ -2,7 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_gfx95_supported
+from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
 
 
 def fp8_ds_mla_row_width(d_nope: int, d_rope: int) -> int:
@@ -193,9 +194,9 @@ def _quantize_k_cache_fast_separate(
 
     # gfx950: the kernel addresses rows by stride, so column slices of the kv_a
     # output (k_rope) need no copy, only a packed inner dim.
-    if not is_gfx95_supported() or k_nope.stride(-1) != 1:
+    if k_nope.stride(-1) != 1:
         k_nope = k_nope.contiguous()
-    if not is_gfx95_supported() or k_rope.stride(-1) != 1:
+    if dim_rope > 0 and k_rope.stride(-1) != 1:
         k_rope = k_rope.contiguous()
 
     num_tiles = dim_nope // group_size
@@ -324,3 +325,187 @@ def _quantize_k_cache_fast_kernel(
 
         data = tl.load(src_ptr, mask=mask)
         tl.store(dst_ptr, data, mask=mask)
+
+
+def quantize_and_set_mla_kv_buffer(
+    kv_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor | None,
+    *,
+    tile_size: int = 128,
+    scale_ue8m0: bool = False,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
+    reserved_skip_index: int = 0,
+) -> None:
+    """Fuse FP8 quantization of k_nope/k_rope with scatter into kv_buffer."""
+    k_nope_2d = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
+    if k_rope is None or k_rope.numel() == 0:
+        dim_rope = 0
+        k_rope_2d = torch.empty(
+            (k_nope_2d.shape[0], 0),
+            dtype=k_nope_2d.dtype,
+            device=k_nope_2d.device,
+        )
+    else:
+        k_rope_2d = k_rope.squeeze(1) if k_rope.ndim == 3 else k_rope
+        dim_rope = k_rope_2d.shape[1]
+
+    num_tokens = k_nope_2d.shape[0]
+    dim_nope = k_nope_2d.shape[1]
+    if dim_nope % tile_size != 0:
+        raise ValueError(
+            f"Expected dim_nope divisible by {tile_size} for FP8 MLA, got {dim_nope}"
+        )
+    if dim_rope not in (0, 64):
+        raise ValueError(f"Expected dim_rope=64 (or 0 for no-PE MLA), got {dim_rope}")
+    if dim_rope > 0 and k_rope_2d.shape[0] != num_tokens:
+        raise ValueError(
+            f"k_nope and k_rope must have same num_tokens, "
+            f"got {num_tokens} vs {k_rope_2d.shape[0]}"
+        )
+    if loc.numel() != num_tokens:
+        raise ValueError(
+            f"Expected loc.numel() == num_tokens, got {loc.numel()} vs {num_tokens}"
+        )
+    assert k_nope_2d.dtype == torch.bfloat16
+    assert dim_rope == 0 or k_rope_2d.dtype == torch.bfloat16
+    if num_tokens == 0:
+        return
+
+    from sglang.srt.platforms import current_platform
+
+    if not current_platform.capabilities.supports_triton:
+        from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_naive
+
+        nope_u8, rope_u8 = quantize_k_cache_separate(
+            k_nope, k_rope, tile_size=tile_size, scale_ue8m0=scale_ue8m0
+        )
+        set_mla_kv_buffer_naive(
+            kv_buffer,
+            loc,
+            nope_u8,
+            rope_u8,
+            reserved_skip_index=reserved_skip_index,
+            dcp_world_size=dcp_world_size,
+            dcp_rank=dcp_rank,
+        )
+        return
+
+    if k_nope_2d.stride(-1) != 1:
+        k_nope_2d = k_nope_2d.contiguous()
+    if dim_rope > 0 and k_rope_2d.stride(-1) != 1:
+        k_rope_2d = k_rope_2d.contiguous()
+
+    kv_u8 = kv_buffer.view(torch.uint8)
+    paged = paged_layout(kv_u8)
+    if paged is None:
+        row_stride = (
+            kv_u8.stride(1)
+            if kv_u8.ndim == 4 and kv_u8.shape[1] > 1
+            else kv_u8.stride(0)
+        )
+        page_size, page_stride = 1, 0
+    else:
+        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+        page_size, page_stride, row_stride = paged
+    assert kv_u8.shape[-1] == fp8_ds_mla_row_width(dim_nope, dim_rope)
+
+    num_nope_blocks = dim_nope // tile_size
+    num_blocks_per_token = num_nope_blocks + triton.cdiv(dim_rope, tile_size)
+    k_rope_ptr = k_rope_2d if dim_rope > 0 else k_nope_2d
+    k_rope_stride_0 = k_rope_2d.stride(0) if dim_rope > 0 else 0
+    _quantize_and_set_mla_kv_buffer_kernel[(num_tokens, num_blocks_per_token)](
+        kv_u8,
+        loc,
+        k_nope_2d,
+        k_rope_ptr,
+        reserved_skip_index,
+        row_stride,
+        page_stride,
+        k_nope_2d.stride(0),
+        k_rope_stride_0,
+        PAGE_SIZE=page_size,
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+        NUM_NOPE_BLOCKS=num_nope_blocks,
+        GROUP_SIZE=tile_size,
+        DIM_NOPE=dim_nope,
+        DIM_ROPE=dim_rope,
+        FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
+        FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+        SCALE_UE8M0=scale_ue8m0,
+        **({"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
+    )
+
+
+@triton.jit
+def _quantize_and_set_mla_kv_buffer_kernel(
+    kv_u8_ptr,
+    loc_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    reserved_skip_index: int,
+    row_stride: int,
+    page_stride: int,
+    k_nope_stride_0: int,
+    k_rope_stride_0: int,
+    PAGE_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+    NUM_NOPE_BLOCKS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    DIM_NOPE: tl.constexpr,
+    DIM_ROPE: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+):
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+    token_id = tl.program_id(0).to(tl.int64)
+    raw_block_id = tl.program_id(1)
+
+    dst_loc = tl.load(loc_ptr + token_id).to(tl.int64)
+    is_valid = (dst_loc != reserved_skip_index) & (dst_loc % DCP_WORLD_SIZE == DCP_RANK)
+    if is_valid:
+        safe_loc = dst_loc // DCP_WORLD_SIZE
+        row_off = paged_row_offset(
+            safe_loc,
+            page_stride.to(tl.int64),
+            row_stride.to(tl.int64),
+            PAGE_SIZE,
+        )
+        if raw_block_id < NUM_NOPE_BLOCKS:
+            effective_block_id = raw_block_id
+            offs = effective_block_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+            mask = offs < DIM_NOPE
+            ptr = k_nope_ptr + token_id * k_nope_stride_0.to(tl.int64) + offs
+            y = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+            y_s = tl.max(tl.abs(y)) / FP8_MAX
+            if SCALE_UE8M0:
+                y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
+                y_s_exp = (y_s_bits >> 23) + ((y_s_bits & 0x7FFFFF) != 0).to(tl.int32)
+                y_s = (y_s_exp << 23).to(tl.float32, bitcast=True)
+            y_s_inv = 1.0 / y_s
+            y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(tl.float8e4nv)
+            y_q_u8 = y_q.to(tl.uint8, bitcast=True)
+            tl.store(kv_u8_ptr + row_off + offs, y_q_u8, mask=mask)
+            dst_s_ptr = (kv_u8_ptr + row_off + DIM_NOPE).to(
+                tl.pointer_type(tl.float32)
+            ) + effective_block_id
+            tl.store(dst_s_ptr, y_s)
+        else:
+            effective_block_id = raw_block_id - NUM_NOPE_BLOCKS
+            offs = effective_block_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+            mask = offs < DIM_ROPE
+            src_ptr = k_rope_ptr + token_id * k_rope_stride_0.to(tl.int64) + offs
+            dst_rope_ptr = (kv_u8_ptr + row_off + DIM_NOPE + NUM_NOPE_BLOCKS * 4).to(
+                tl.pointer_type(tl.bfloat16)
+            ) + offs
+            data = tl.load(src_ptr, mask=mask)
+            tl.store(dst_rope_ptr, data, mask=mask)
+    if USE_GDC:
+        tl.extra.cuda.gdc_launch_dependents()

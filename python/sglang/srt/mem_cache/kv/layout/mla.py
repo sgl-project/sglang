@@ -603,7 +603,7 @@ class LayerMajorMLAView(MLAView):
         layer_id_override: Optional[int] = None,
     ) -> None:
         from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
-            quantize_k_cache_separate,
+            quantize_and_set_mla_kv_buffer,
         )
 
         loc, _, _ = unwrap_write_loc(loc_info)
@@ -611,10 +611,13 @@ class LayerMajorMLAView(MLAView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        nope, rope = quantize_k_cache_separate(
-            cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
+        quantize_and_set_mla_kv_buffer(
+            self.kv_buffer[layer_id],
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            scale_ue8m0=self.kv_scale_ue8m0,
         )
-        set_mla_kv_buffer_triton(self.kv_buffer[layer_id], loc, nope, rope)
 
     # -- whole units --
 

@@ -55,8 +55,8 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_scale_buffer_triton,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+    quantize_and_set_mla_kv_buffer,
     quantize_k_cache,
-    quantize_k_cache_separate,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -5476,14 +5476,17 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
-            cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
-                cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
+            world = self._write_loc_dcp_span
+            rank = get_parallel().attn_dcp_rank if world > 1 else 0
+            quantize_and_set_mla_kv_buffer(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                scale_ue8m0=self.kv_scale_ue8m0,
+                dcp_world_size=world,
+                dcp_rank=rank,
             )
-
-            # Reuse existing two-tensor write kernel (works with FP8 byte layout)
-            # NoPE bytes are [FP8 values | one FP32 scale per 128 values].
-            # RoPE bytes contain the raw BF16 tail and may have zero width.
-            self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
         elif (
             self.fp8_cast_on_write
             and cache_k_nope.dtype == torch.bfloat16
