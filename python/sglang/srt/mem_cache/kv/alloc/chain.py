@@ -955,11 +955,13 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         *,
         evictable: Optional[Dict[str, int]] = None,
         empty_pool: bool = False,
+        released: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """Whether ``demand`` fits once ``evictable`` cached entries (tokens per
-        sub-pool, slots for state) are evicted, or in an empty pool. Every
-        admission question asks this, so an admitted demand is one the take
-        serves. Token counts may be fractional expected values."""
+        sub-pool, slots for state) are evicted and the state and request units
+        preempted requests give back (``released``) are free, or in an empty
+        pool. Every admission question asks this, so an admitted demand is one
+        the take serves. Token counts may be fractional expected values."""
         window_tokens = dict(demand.window_tokens)
         if set(window_tokens) != set(self.window_pool_names()):
             raise ValueError(
@@ -967,7 +969,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 f"the pool keeps {sorted(self.window_pool_names())}"
             )
         evictable = {} if empty_pool or evictable is None else evictable
-        units = self._admission_units(demand, evictable, empty_pool)
+        released = {} if empty_pool or released is None else released
+        units = self._admission_units(demand, evictable, empty_pool, released=released)
 
         def key():
             return (
@@ -976,6 +979,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 demand.state_slots,
                 demand.request_rows,
                 tuple(sorted(evictable.items())),
+                tuple(sorted(released.items())),
                 empty_pool,
             )
 
@@ -991,10 +995,16 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         )
 
     def _admission_units(
-        self, demand: KVDemand, evictable: Dict[str, int], empty_pool: bool
+        self,
+        demand: KVDemand,
+        evictable: Dict[str, int],
+        empty_pool: bool,
+        *,
+        released: Optional[Mapping[str, int]] = None,
     ) -> Optional[Tuple[Dict[str, int], Dict[str, int]]]:
-        """The units ``demand`` takes and those ``evictable`` frees, per band;
-        None when it fits no stage (negative counts, the FULL cap)."""
+        """The units ``demand`` takes and those ``evictable`` and ``released``
+        free, per band; None when it fits no stage (negative counts, the FULL
+        cap)."""
         full_tokens = demand.full_tokens
         if full_tokens < 0 or any(t < 0 for t in demand.window_tokens.values()):
             return None
@@ -1016,11 +1026,13 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         state = self.mamba_allocator
         if state is not None:
             demands[state.sub_pool_name] = int(demand.state_slots)
-            reclaim[state.sub_pool_name] = int(evictable.get(state.sub_pool_name, 0))
-        # Request units are never cached, so nothing evictable frees one.
+            reclaim[state.sub_pool_name] = int(
+                evictable.get(state.sub_pool_name, 0)
+            ) + int((released or {}).get(state.sub_pool_name, 0))
+        # Request units are never cached: only a preempted request gives one back.
         for name in self.request_allocators:
             demands[name] = int(demand.request_rows)
-            reclaim[name] = 0
+            reclaim[name] = int((released or {}).get(name, 0))
         return demands, reclaim
 
     def _admits_on(
