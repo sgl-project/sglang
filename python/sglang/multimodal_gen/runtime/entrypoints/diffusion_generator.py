@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_warmup import (
     run_sync_client_warmup,
     should_run_explicit_client_warmup,
+    should_run_synthetic_server_warmup,
 )
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
@@ -206,7 +207,10 @@ class DiffGenerator:
         return processes
 
     def _run_client_warmup_if_needed(self) -> None:
-        if not should_run_explicit_client_warmup(self.server_args):
+        if not (
+            should_run_explicit_client_warmup(self.server_args)
+            or should_run_synthetic_server_warmup(self.server_args)
+        ):
             return
 
         run_sync_client_warmup(
