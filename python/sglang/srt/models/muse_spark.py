@@ -1016,13 +1016,19 @@ class MuseSpark1xMoE(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
-        use_split2 = (
+        direct_cute_router = (
             self.router_in_fp32
+            and router_input is None
+            and router_gemv_cute_eligible(hidden_states, self.gate.weight)
+        )
+        use_split2 = (
+            not direct_cute_router
+            and self.router_in_fp32
             and _use_split_bf16_router(hidden_states.shape[0])
             and self.gate.weight.dtype == torch.float32
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
         )
-        if not use_split2 and router_input is None:
+        if not use_split2 and not direct_cute_router and router_input is None:
             router_input = (
                 hidden_states.float() if self.router_in_fp32 else hidden_states
             )
@@ -1103,7 +1109,9 @@ class MuseSpark1xMoE(nn.Module):
                 router_logits = (
                     self.gate.forward_split2(hidden_states)
                     if use_split2
-                    else self.gate(router_input)
+                    else self.gate(
+                        hidden_states if direct_cute_router else router_input
+                    )
                 )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
