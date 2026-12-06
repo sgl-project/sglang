@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
+from sglang.multimodal_gen.configs.sample.lora import (
+    LoRAAdapterRequest,
+    normalize_request_lora,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
@@ -517,6 +521,10 @@ class SamplingParams:
     # Valid keys: CACHE_DIT_REQUEST_PARAM_KEYS in cache_dit_integration.py.
     cache_dit_params: dict[str, Any] | None = None
 
+    # LoRA adapters for this request (see configs/sample/lora.py). None uses
+    # the server's LoRA state; a list replaces it for this request only.
+    lora: tuple[LoRAAdapterRequest, ...] | None = None
+
     # Per-request DiT attention backend ("fa", "torch_sdpa", "sage_attn",
     # "sage_attn_3", "fp8_fa_sm120"; the last three are lossy). Incompatible
     # server settings reject the request; see
@@ -832,6 +840,7 @@ class SamplingParams:
                 "preview_interval must be a non-negative int, "
                 f"got {self.preview_interval!r}"
             )
+        self.lora = normalize_request_lora(self.lora)
 
         if self.allow_dynamic_batching is not None and not isinstance(
             self.allow_dynamic_batching, bool

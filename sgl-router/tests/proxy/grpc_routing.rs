@@ -665,9 +665,7 @@ async fn stream_outcomes_reach_the_breaker_by_status() {
             )
             .start()
             .await;
-        let mut ctx = router_ctx(&[(WorkerMode::Plain, "http://127.0.0.1:1", Some(port))]);
-        // A retry's selection would fail open and reset the breaker under test.
-        Arc::get_mut(&mut ctx).unwrap().config.proxy.max_attempts = std::num::NonZeroU32::MIN;
+        let ctx = router_ctx(&[(WorkerMode::Plain, "http://127.0.0.1:1", Some(port))]);
         let mut client = serve_grpc(Arc::clone(&ctx)).await;
         let breaker_state = || {
             ctx.registry
