@@ -297,6 +297,7 @@ class ViT3DDecoder(ViTBase):
                 TransformerBlock(
                     heads=heads,
                     dim_head=dim_head,
+                    rotary_dim=rope_apply_dim,
                     norm_type=norm_type,
                     norm_affine=norm_affine,
                     qk_norm_type=qk_norm_type,
