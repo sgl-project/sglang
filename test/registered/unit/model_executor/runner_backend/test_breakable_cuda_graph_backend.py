@@ -18,12 +18,10 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeSegmentCapture:
-    """Stand-in for ``BreakableCUDAGraphCapture``; records its kwargs."""
-
     calls = []
 
     def __init__(self, **kwargs):
@@ -37,7 +35,7 @@ class _FakeSegmentCapture:
 
 
 def _make_backend():
-    """Build the backend without ``__init__`` (which touches the device)."""
+    # Skip __init__, which touches the device.
     backend = BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
     backend._cuda_graph_runner = SimpleNamespace(
         cuda_graph_output_capacity_rows=lambda output: None,
@@ -91,7 +89,6 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self._capture(backend, foundry, ShapeKey(size=4), forward, inputs)
         self._capture(backend, foundry, ShapeKey(size=2), forward)
 
-        # One captured forward per shape, no warm-up, no device sync.
         self.assertEqual(forward.call_count, 2)
         backend._device_module.synchronize.assert_not_called()
         self.assertEqual(
@@ -122,7 +119,7 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self.assertEqual(backend._outputs[ShapeKey(size=4)], "OUTPUT")
         self.assertIs(backend._capture_inputs[ShapeKey(size=4)], inputs)
 
-    def test_adapter_fallback_captures_natively(self):
+    def test_fallback_does_not_reuse_the_abandoned_output_buffer(self):
         """Foundry may run the capture before it falls back; the native capture
         must not reuse the output buffer that abandoned capture allocated."""
         backend = _make_backend()
@@ -139,8 +136,7 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         forward = mock.Mock(side_effect=lambda: torch.ones((4, 2)))
         self._capture(backend, foundry, ShapeKey(size=4), forward)
 
-        # The abandoned capture, then two warm-ups plus the native capture with
-        # the default segment graphs.
+        # Abandoned capture, two warm-ups, native capture.
         self.assertEqual(forward.call_count, 4)
         self.assertEqual(backend._device_module.synchronize.call_count, 2)
         self.assertEqual(len(_FakeSegmentCapture.calls), 2)

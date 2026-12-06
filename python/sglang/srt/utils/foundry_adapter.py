@@ -102,10 +102,8 @@ class FoundryAdapter:
         return None
 
     def capture_one_breakable(self, *, shape_key: Any, capture):
-        """Breakable backend (integration API 2.6): ``(graph, output)`` or None,
-        as :meth:`capture_one`. ``capture(segment_graph_factory=...)`` is the
-        backend's capture body (no warm-up forwards); LOAD restores without
-        calling it."""
+        """Like capture_one; ``capture(segment_graph_factory=...)`` is the backend's
+        capture body, which LOAD does not call."""
         return None
 
     # End of the scheduler's init.
@@ -234,8 +232,6 @@ class _FoundryAdapterReal(FoundryAdapter):
         )
 
     def capture_one_breakable(self, *, shape_key, capture):
-        # Only reached when Foundry's pins accepted the breakable prefill
-        # backend, which they do only from integration API 2.6.
         return self._guarded(
             self._api.capture_one_breakable, shape_key=shape_key, capture=capture
         )

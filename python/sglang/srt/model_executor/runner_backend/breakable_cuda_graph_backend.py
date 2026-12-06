@@ -148,22 +148,24 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
     ) -> None:
         foundry = get_foundry_adapter()
         if foundry.enabled:
-            # CUDA graph persistence: SAVE captures without warm-up forwards
-            # and archives the segments and breaks; LOAD restores them and runs
-            # no forward. ``capture`` is this backend's own capture body.
-            # Debug-eager, graph dedup and HiCache graph events never get here:
-            # handle_cuda_graph_persistence drops persistence for them.
+            # SAVE captures without warm-up forwards; LOAD restores and runs no forward.
+            # Debug-eager, dedup and HiCache events never get here: persistence is off.
             had_output_buffer = self._shared_output_buffer is not None
             persisted = foundry.capture_one_breakable(
                 shape_key=shape_key,
-                capture=partial(self._capture_body, shape_key, forward_fn, None),
+                capture=partial(
+                    self._capture_body,
+                    shape_key=shape_key,
+                    forward_fn=forward_fn,
+                    warmup_out=None,
+                ),
             )
             if persisted is not None:
                 self._graphs[shape_key], self._outputs[shape_key] = persisted
                 self._capture_inputs[shape_key] = capture_inputs
                 return
-            # None: Foundry fell back, possibly after running the capture; drop the buffer
-            # that capture allocated, the native path allocates its own from the warm-up.
+            # Foundry fell back, possibly after capturing;
+            # drop the buffer that capture allocated, the warm-up allocates its own.
             if not had_output_buffer:
                 self._shared_output_buffer = None
 
@@ -176,7 +178,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        graph, stored = self._capture_body(shape_key, forward_fn, warmup_out)
+        graph, stored = self._capture_body(
+            shape_key=shape_key, forward_fn=forward_fn, warmup_out=warmup_out
+        )
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
@@ -189,9 +193,6 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         warmup_out: Any,
         segment_graph_factory: Optional[Callable[[], Any]] = None,
     ) -> tuple[BreakableCUDAGraph, Any]:
-        """Capture one shape; returns ``(graph, stored output)``. Without a
-        warm-up output (Foundry SAVE) the shared output buffer is allocated
-        from the captured output, inside the capture."""
         graph = BreakableCUDAGraph(
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
         )
@@ -230,6 +231,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             else:
                 out = forward_fn()
                 out_rows = self._output_rows(out, size)
+                # Without a warm-up output (Foundry SAVE), allocate inside the capture.
                 if self._shared_output_buffer is None:
                     self._shared_output_buffer = self._alloc_full_buffer(
                         out, self._capacity_rows(out, size)
