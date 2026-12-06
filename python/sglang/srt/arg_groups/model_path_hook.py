@@ -161,8 +161,7 @@ def handle_modelscope_paths(server_args: Any):
 
 
 def load_format_forced_by_path(model_path: Any) -> Optional[str]:
-    """The load format a model path forces whatever ``--load-format`` names:
-    an object-store URI streams, a remote URL loads remotely. None otherwise."""
+    """The load format forced by ``model_path``, if any."""
     if model_path is None:
         return None
     if is_runai_obj_uri(model_path):

@@ -1135,10 +1135,8 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
-        # The format the role loads with once resolution finishes. A config
-        # built before the load-format hook runs must not answer with a format
-        # the path is about to replace, so the path's rule is applied here too.
-        # A draft loads with its own format when one is named, else the target's.
+        # A config can be built before the load-format hook, so apply the
+        # path-forced format here too. A draft's named format wins.
         from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
 
         load_format = load_format_forced_by_path(cfg.model_path) or cfg.load_format
@@ -2285,9 +2283,7 @@ class ModelConfig:
         return True
 
     def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
-        """A load format that quantizes an unquantized checkpoint itself
-        decides the method the model is built with: ``flash_rl`` serves it
-        with native FP8."""
+        """``flash_rl`` builds an unquantized checkpoint with native FP8."""
         # Compared as ``LoadConfig`` normalizes it: a string in any case.
         if isinstance(load_format, str):
             load_format = load_format.lower()
