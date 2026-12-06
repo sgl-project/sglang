@@ -57,6 +57,30 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.vidu_refiner_residual_and_norm",
+        KernelBackend.TRITON,
+        "norm.vidu_s3_fused_triton:vidu_refiner_residual_and_norm",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_dense_rms_affine",
+        KernelBackend.TRITON,
+        "norm.vidu_s3_fused_triton:vidu_dense_rms_affine",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_dense_residual_and_norm",
+        KernelBackend.TRITON,
+        "norm.vidu_s3_fused_triton:vidu_dense_residual_and_norm",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_qkv_qk_rmsnorm_rope",
+        KernelBackend.TRITON,
+        "rope.vidu_s3_qkv_rope_triton:vidu_qkv_qk_rmsnorm_rope",
+        _CUDA,
+    ),
+    (
         "diffusion.lingbot_vla_routed_experts",
         KernelBackend.TRITON,
         "gemm.lingbot_vla_moe_triton:lingbot_vla_routed_experts",
@@ -1062,6 +1086,11 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
+    "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
+    "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_qkv_qk_rmsnorm_rope": "rope.vidu_s3_qkv_rope_triton",
     "QualityGatedFusion": "sites.quality_gate",
     # JIT C++/CUDA extensions (not kernels, not in the registry)
     "interpolate": "ext.hunyuan3d_rasterizer",
