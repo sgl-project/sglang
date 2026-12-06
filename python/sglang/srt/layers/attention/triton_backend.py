@@ -538,6 +538,8 @@ class TritonAttnBackend(AttentionBackend):
                         "Triton decode scratch of its layers cannot be sized"
                     )
                 widths[sub_pool.name] = view.get_v_head_dim()
+            if not widths:
+                return model_config.v_head_dim, ()
             full = [w for name, w in widths.items() if name not in self.window_lengths]
             shared = full[0] if full else next(iter(widths.values()))
             return shared, tuple(sorted(set(widths.values()) - {shared}))
@@ -552,6 +554,10 @@ class TritonAttnBackend(AttentionBackend):
             # linear-attn specs, so we ask get_v_head_dim() instead of indexing
             # layer 0, which is not guaranteed to be a full-attention layer.
             return pool.get_v_head_dim(), ()
+        if getattr(pool, "layer_num", None) == 0:
+            if hasattr(pool, "get_v_head_dim"):
+                return pool.get_v_head_dim(), ()
+            return model_config.v_head_dim, ()
         # Use start_layer instead of 0 to handle pipeline parallelism.
         # In PP, start_layer may be > 0, so layer 0 isn't in this stage's buffer.
         return pool.get_value_buffer(pool.start_layer).shape[-1], ()

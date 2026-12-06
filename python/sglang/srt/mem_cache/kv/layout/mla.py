@@ -283,6 +283,9 @@ class MLAView(MLAKVView):
     def get_kv_cache_quant_method(self):
         return None  # MLA rows carry no KV quantization method
 
+    def get_v_head_dim(self) -> int:
+        return self.kv_lora_rank
+
     def get_kv_size_bytes(self) -> int:
         return 0  # the arena logs the total; per-sub-pool would double-count
 
