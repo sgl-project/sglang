@@ -60,8 +60,10 @@ def _warp_dispatch_num_tokens() -> int:
         (1, 17408),
         (16, 17408),
         (64, 28672),
-        # Very large hidden_dim CTA 2-pass fallback (> 32768)
+        # Very large hidden_dim (SMEM on H100/B200; 2-pass on smaller SMEM)
         (4, 36864),
+        # Exceeds 228 KB opt-in SMEM on H100/B200 to cover the CTA 2-pass fallback
+        (1, 131072),
         # Non-8/16-aligned hidden_dim (vec4 fallback)
         (13, 1076),
         (13, 1368),
@@ -115,6 +117,20 @@ def test_silu_and_mul_per_token_quant_fp8_zero_rows_no_nan(dtype, dispatch):
     assert not torch.isnan(s).any()
     assert torch.all(q.float() == 0.0)
     assert torch.all(s == 0.0)
+
+
+def test_silu_and_mul_per_token_quant_fp8_fp16_overflow_parity():
+    """Finite FP16 inputs that overflow SiLU*up to +inf must match unfused bytes."""
+    x = torch.zeros((2, 1024 * 2), dtype=torch.float16, device="cuda")
+    x[0, 0] = 256.0
+    x[0, 1024] = 256.0
+    x[1, :] = 1.0
+
+    actual_q, actual_s = _run_fused(x)
+    expected_q, expected_s = _run_unfused(x)
+
+    _assert_bitwise_equal(actual_s, expected_s)
+    _assert_bitwise_equal(actual_q, expected_q)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
