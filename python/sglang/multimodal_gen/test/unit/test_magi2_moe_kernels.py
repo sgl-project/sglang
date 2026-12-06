@@ -101,11 +101,12 @@ class TestMagi2FusedRouter(unittest.TestCase):
 
         with (
             mock.patch.object(torch.version, "cuda", None),
-            mock.patch.object(torch.cuda, "get_device_capability", return_value=(9, 4)),
+            mock.patch.object(torch.cuda, "get_device_capability") as capability,
         ):
             self.assertFalse(
                 magi2_moe_ranked_supported(torch.device("cuda"), HEAD_DIM, INTER)
             )
+            capability.assert_not_called()
 
     def test_matches_the_torch_router(self):
         router = _router().cuda()
