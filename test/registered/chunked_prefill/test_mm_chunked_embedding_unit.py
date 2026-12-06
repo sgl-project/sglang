@@ -9,11 +9,13 @@ of the combined tensor pins the whole concatenated buffer).
 CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 """
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.modality import Modality
@@ -428,6 +430,157 @@ def test_multimodal_mask_matches_broadcast_compare(n_ids, n_placeholders, ids_dt
     broadcast = (input_ids.unsqueeze(-1) == placeholders).any(-1).unsqueeze(-1)
     assert torch.equal(mask, broadcast)
     assert torch.equal(mask, torch.isin(input_ids, placeholders).unsqueeze(-1))
+
+
+# One image per request, placed as three runs of 4 patch tokens separated by a
+# break token (Pixtral's per-row layout); offsets are inclusive.
+_ROW_RUNS = [(2, 5), (7, 10), (12, 15)]
+_REQ_LEN = 18
+
+
+def _multi_run_image(hash_):
+    return MultimodalDataItem(
+        modality=Modality.IMAGE, hash=hash_, feature=torch.zeros(1), offsets=_ROW_RUNS
+    )
+
+
+def _multi_run_embedding(item):
+    n = sum(end - start + 1 for start, end in item.offsets)
+    return torch.randn(n, HIDDEN, generator=torch.Generator().manual_seed(item.hash))
+
+
+@pytest.mark.parametrize("is_hip", [False, True])
+@pytest.mark.parametrize("batch_images", [False, True])
+def test_multi_run_image_items_batch_across_requests_when_enabled(
+    monkeypatch, is_hip, batch_images
+):
+    monkeypatch.setattr(mm_schedule, "_is_hip", is_hip)
+    monkeypatch.setattr(
+        mm_schedule, "_supports_cross_request_image_batch", lambda _: True
+    )
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    items = [_multi_run_image(100 + r) for r in range(3)]
+    encoder = Mock(side_effect=lambda batch: [_multi_run_embedding(i) for i in batch])
+
+    with envs.SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH.override(batch_images):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder,
+            items,
+            [0, 1, 2, 3],
+            [0, 0, 0],
+            [_REQ_LEN] * 3,
+            [list(_ROW_RUNS)] * 3,
+            torch.zeros(3 * _REQ_LEN, dtype=torch.long),
+        )
+
+    expected = torch.cat([_multi_run_embedding(i) for i in items])
+    torch.testing.assert_close(chunk, expected, rtol=0, atol=0)
+    # Enabled: one encoder call for all three requests on every platform.
+    # Disabled: multi-run images keep the per-request path.
+    assert [len(c.args[0]) for c in encoder.call_args_list] == (
+        [3] if batch_images else [1, 1, 1]
+    )
+
+
+def test_batched_multi_run_image_split_across_chunks_encodes_once(monkeypatch):
+    monkeypatch.setattr(mm_schedule, "_is_hip", True)
+    monkeypatch.setattr(
+        mm_schedule, "_supports_cross_request_image_batch", lambda _: True
+    )
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    encoder = Mock(side_effect=lambda batch: [_multi_run_embedding(i) for i in batch])
+    expected = _multi_run_embedding(_multi_run_image(7))
+    input_ids = torch.zeros(_REQ_LEN, dtype=torch.long)
+
+    def run(prefix_len, extend_len):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder,
+            [_multi_run_image(7)],
+            [0, 1],
+            [prefix_len],
+            [extend_len],
+            [list(_ROW_RUNS)],
+            input_ids,
+        )
+        return chunk
+
+    with envs.SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH.override(True):
+        # Split inside the second row: tokens {2..5, 7, 8} | {9, 10, 12..15}.
+        torch.testing.assert_close(run(0, 9), expected[:6], rtol=0, atol=0)
+        torch.testing.assert_close(run(9, 9), expected[6:], rtol=0, atol=0)
+    encoder.assert_called_once()
+
+
+def test_batched_multi_run_image_shared_by_two_requests_encodes_once(monkeypatch):
+    monkeypatch.setattr(mm_schedule, "_is_hip", True)
+    monkeypatch.setattr(
+        mm_schedule, "_supports_cross_request_image_batch", lambda _: True
+    )
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    encoder = Mock(side_effect=lambda batch: [_multi_run_embedding(i) for i in batch])
+    items = [_multi_run_image(5), _multi_run_image(5)]
+
+    with envs.SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH.override(True):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder,
+            items,
+            [0, 1, 2],
+            [0, 0],
+            [_REQ_LEN] * 2,
+            [list(_ROW_RUNS)] * 2,
+            torch.zeros(2 * _REQ_LEN, dtype=torch.long),
+        )
+
+    one = _multi_run_embedding(items[0])
+    torch.testing.assert_close(chunk, torch.cat([one, one]), rtol=0, atol=0)
+    assert [len(c.args[0]) for c in encoder.call_args_list] == [1]
+
+
+def _bound_image_feature(class_name, grouped_attention):
+    def get_image_feature(self, items):
+        return None
+
+    vision_encoder = SimpleNamespace(grouped_attention=grouped_attention)
+    owner_cls = type(
+        class_name,
+        (),
+        {"get_image_feature": get_image_feature, "vision_encoder": vision_encoder},
+    )
+    return owner_cls().get_image_feature
+
+
+@pytest.mark.parametrize(
+    "func, allowed",
+    [
+        (_bound_image_feature("PixtralForConditionalGeneration", True), True),
+        # The masked encoder attends over one dense mask spanning every image.
+        (_bound_image_feature("PixtralForConditionalGeneration", False), False),
+        (_bound_image_feature("Qwen3VLForConditionalGeneration", True), False),
+        (_encoder_list, False),
+    ],
+)
+def test_cross_request_image_batch_is_allowlisted(func, allowed):
+    assert mm_schedule._supports_cross_request_image_batch(func) is allowed
+
+
+def test_disallowed_encoder_keeps_per_request_path_with_gate_on(monkeypatch):
+    monkeypatch.setattr(mm_schedule, "_is_hip", True)
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    encoder = Mock(side_effect=lambda batch: [_multi_run_embedding(i) for i in batch])
+    items = [_multi_run_image(200 + r) for r in range(2)]
+
+    with envs.SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH.override(True):
+        mm_schedule._get_chunked_prefill_embedding(
+            encoder,
+            items,
+            [0, 1, 2],
+            [0, 0],
+            [_REQ_LEN] * 2,
+            [list(_ROW_RUNS)] * 2,
+            torch.zeros(2 * _REQ_LEN, dtype=torch.long),
+        )
+
+    assert [len(c.args[0]) for c in encoder.call_args_list] == [1, 1]
 
 
 if __name__ == "__main__":
