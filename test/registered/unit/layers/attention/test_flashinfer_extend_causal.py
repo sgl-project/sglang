@@ -285,6 +285,84 @@ class TestTwoSidedWindowPlan(CustomTestCase):
             )
 
 
+class TestFlashInferWindowLayerForward(CustomTestCase):
+    @staticmethod
+    def _ragged_calls(attn_type, plan):
+        """(wrapper, causal, window_left) of each ragged call in one prefill of
+        a window-511 layer, with ``plan`` as the bidirectional window plan."""
+        calls = []
+
+        class Wrapper:
+            _window_left = -1
+
+            def __init__(self, name):
+                self.name = name
+
+            def forward(self, q, k, v, **kwargs):
+                calls.append((self.name, kwargs["causal"], kwargs["window_left"]))
+                return q
+
+        backend = _backend(allow_bidirectional=True)
+        backend.num_wrappers = 2
+        backend.dispatch_reason = WrapperDispatch.SLIDING_WINDOW
+        backend.prefill_uses_dequant_workspace = False
+        backend.is_dllm_model = False
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(
+                read=lambda layer_id: SimpleNamespace(kv=lambda: None)
+            )
+        )
+        backend.prefill_wrappers_ragged = [Wrapper("window"), Wrapper("full")]
+        plans = {
+            "two-sided": Wrapper("two-sided"),
+            "full": backend.prefill_wrappers_ragged[1],
+            None: None,
+        }
+        backend.forward_metadata = SimpleNamespace(
+            cp_wrapper=None,
+            prefill_wrappers=[Wrapper("paged window"), Wrapper("paged full")],
+            bidirectional_window_wrapper=plans[plan],
+            multi_item_params=None,
+            use_ragged=True,
+            ragged_wrappers=None,
+            extend_no_prefix=True,
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            attn_type=attn_type,
+            is_cross_attention=False,
+            sliding_window_size=511,
+            tp_q_head_num=1,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            head_dim=4,
+            scaling=1.0,
+            logit_cap=0.0,
+        )
+        qkv = torch.zeros(3, 4)
+        backend.forward_extend(qkv, qkv, qkv, layer, _EXTEND, save_kv_cache=False)
+        return calls
+
+    def test_window_layers_run_on_the_bidirectional_window_plan(self):
+        """FlashInfer prefill ran EmbeddingGemma's local layers with a causal
+        left window, so each token missed the keys after it."""
+        bidir = AttentionType.DECODER_BIDIRECTIONAL
+
+        # Past the window, the plan masked to both sides holds the window.
+        self.assertEqual(
+            self._ragged_calls(bidir, "two-sided"), [("two-sided", False, -1)]
+        )
+        # Inside it, every key is in the window.
+        self.assertEqual(self._ragged_calls(bidir, "full"), [("full", False, -1)])
+        # Without a plan the layer keeps its causal left window.
+        self.assertEqual(self._ragged_calls(bidir, None), [("window", True, 511)])
+        # An ordinary window layer never runs on the plan.
+        self.assertEqual(
+            self._ragged_calls(AttentionType.DECODER, "two-sided"),
+            [("window", True, 511)],
+        )
+
+
 class TestTRTLLMBidirectionalWindow(CustomTestCase):
     @staticmethod
     def _backend(*, fits: bool, plan=None, allow_bidirectional=True):
