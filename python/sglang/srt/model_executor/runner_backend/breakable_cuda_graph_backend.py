@@ -151,6 +151,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             # CUDA graph persistence: SAVE captures without warm-up forwards
             # and archives the segments and breaks; LOAD restores them and runs
             # no forward. ``capture`` is this backend's own capture body.
+            # Debug-eager, graph dedup and HiCache graph events never get here:
+            # handle_cuda_graph_persistence drops persistence for them.
             had_output_buffer = self._shared_output_buffer is not None
             persisted = foundry.capture_one_breakable(
                 shape_key=shape_key,
