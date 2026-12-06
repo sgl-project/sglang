@@ -13,7 +13,7 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=12, stage="base-a", runner_config="cpu")
 
 
 class TestMuseSparkProjectionSupport(CustomTestCase):
@@ -52,7 +52,7 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
             self.assertFalse(self.supported(9))
             self.assertTrue(self.supported(8))
         self.comm.world_size = 8
-        for capability in ((9, 0), (10, 1), (12, 0)):
+        for capability in ((10, 1), (12, 0)):  # SM90 has its own Hopper path
             self.assertFalse(self.supported(9, capability=capability))
 
     def test_dtype_shape_and_layout_fallbacks(self):

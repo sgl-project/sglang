@@ -10,7 +10,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    extract_types_from_schema,
+    get_schema_properties,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +34,7 @@ class MinimaxM2Detector(BaseFormatDetector):
         super().__init__()
         self.tool_call_start_token: str = "<minimax:tool_call>"
         self.tool_call_end_token: str = "</minimax:tool_call>"
-        self.tool_call_prefix: str = '<invoke name="'
         self.tool_call_function_end_token: str = "</invoke>"
-        self.tool_call_regex = re.compile(
-            r"<minimax:tool_call>(.*?)</minimax:tool_call>|<minimax:tool_call>(.*?)$",
-            re.DOTALL,
-        )
         self.tool_call_function_regex = re.compile(
             r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
         )
@@ -48,9 +46,6 @@ class MinimaxM2Detector(BaseFormatDetector):
         # Streaming state variables
         self._current_function_name: str = ""
         self._current_parameters: Dict[str, Any] = {}
-        self._streamed_parameters: Dict[
-            str, str
-        ] = {}  # Track what parameter content we've streamed
         self._in_tool_call: bool = False
         self._function_name_sent: bool = False
 
@@ -60,70 +55,6 @@ class MinimaxM2Detector(BaseFormatDetector):
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         normal, calls = self._extract(text, tools)
         return StreamingParseResult(normal_text=normal, calls=calls)
-
-    def _convert_param_value(self, value: str, param_type: str) -> Any:
-        """Convert parameter value to the correct type (legacy single-type version)."""
-        return self._convert_param_value_with_types(value, [param_type])
-
-    def _extract_types_from_schema(self, schema: Any) -> list[str]:
-        """
-        Extract all possible types from a JSON schema definition.
-        Handles anyOf, oneOf, allOf, type arrays, and enum fields.
-
-        Args:
-            schema: The JSON schema definition for a parameter
-
-        Returns:
-            List of type strings (e.g., ["string", "integer", "null"])
-        """
-        if schema is None:
-            return ["string"]
-
-        if not isinstance(schema, dict):
-            return ["string"]
-
-        types: set[str] = set()
-
-        # Handle direct "type" field
-        if "type" in schema:
-            type_value = schema["type"]
-            if isinstance(type_value, str):
-                types.add(type_value)
-            elif isinstance(type_value, list):
-                for t in type_value:
-                    if isinstance(t, str):
-                        types.add(t)
-
-        # Handle enum - infer types from enum values
-        if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
-            for value in schema["enum"]:
-                if value is None:
-                    types.add("null")
-                elif isinstance(value, bool):
-                    types.add("boolean")
-                elif isinstance(value, int):
-                    types.add("integer")
-                elif isinstance(value, float):
-                    types.add("number")
-                elif isinstance(value, str):
-                    types.add("string")
-                elif isinstance(value, list):
-                    types.add("array")
-                elif isinstance(value, dict):
-                    types.add("object")
-
-        # Handle anyOf, oneOf, allOf - recursively extract types
-        for choice_field in ("anyOf", "oneOf", "allOf"):
-            if choice_field in schema and isinstance(schema[choice_field], list):
-                for choice in schema[choice_field]:
-                    extracted = self._extract_types_from_schema(choice)
-                    types.update(extracted)
-
-        # If no types found, default to string
-        if not types:
-            return ["string"]
-
-        return list(types)
 
     def _convert_param_value_with_types(
         self, value: str, param_types: list[str]
@@ -201,29 +132,6 @@ class MinimaxM2Detector(BaseFormatDetector):
         except json.JSONDecodeError:
             return value
 
-    def _get_param_types_from_config(
-        self, param_name: str, param_config: dict
-    ) -> list[str]:
-        """
-        Get parameter types from parameter configuration.
-        Handles anyOf, oneOf, allOf, and direct type definitions.
-
-        Args:
-            param_name: The name of the parameter
-            param_config: The properties dict from the tool schema
-
-        Returns:
-            List of type strings
-        """
-        if param_name not in param_config:
-            return ["string"]
-
-        param_schema = param_config[param_name]
-        if not isinstance(param_schema, dict):
-            return ["string"]
-
-        return self._extract_types_from_schema(param_schema)
-
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -257,7 +165,6 @@ class MinimaxM2Detector(BaseFormatDetector):
                 self._function_name_sent = False
                 self._current_function_name = ""
                 self._current_parameters = {}
-                self._streamed_parameters = {}
 
                 # Remove the start token
                 self._buf = self._buf[len(self.tool_call_start_token) :]
@@ -265,8 +172,11 @@ class MinimaxM2Detector(BaseFormatDetector):
 
             # We're in a tool call, try to parse function name if not sent yet
             if not self._function_name_sent:
-                # Look for function name pattern: <invoke name=name>
-                function_match = re.search(r"<invoke name=\"([^>]+)\">", self._buf)
+                # Look for function name pattern: <invoke name=name>, only before
+                # the section end; the text after it is content.
+                section_end = self._buf.find(self.tool_call_end_token)
+                section = self._buf if section_end == -1 else self._buf[:section_end]
+                function_match = re.search(r"<invoke name=\"([^>]+)\">", section)
                 if function_match:
                     function_name = function_match.group(1).strip()
 
@@ -304,43 +214,53 @@ class MinimaxM2Detector(BaseFormatDetector):
                         self._buf = self._buf[function_match.end() :]
                         continue
                     else:
-                        # Invalid function name, reset state
-                        logger.warning(f"Invalid function name: {function_name}")
-                        self._reset_streaming_state()
-                        normal += self._buf
-                        self._buf = ""
+                        # Drop the whole invoke, as detect_and_parse does.
+                        invoke_end = section.find(
+                            self.tool_call_function_end_token, function_match.end()
+                        )
+                        if invoke_end != -1:
+                            logger.warning(f"Invalid function name: {function_name}")
+                            self._buf = self._buf[
+                                invoke_end + len(self.tool_call_function_end_token) :
+                            ]
+                            self._reset_streaming_state(True)
+                            continue
                         break
                 else:
+                    # No further invoke: leave tool-call mode at the section end.
+                    if section_end != -1:
+                        self._buf = self._buf[
+                            section_end + len(self.tool_call_end_token) :
+                        ]
+                        self._reset_streaming_state(False)
+                        continue
                     # Function name not complete yet, wait for more text
                     break
 
             # Parse parameters incrementally
             if self._function_name_sent:
-                # Process parameters and get any calls to emit
-                parameter_calls = self._parse_and_stream_parameters(self._buf, tools)
+                # Parse only this invoke; the next one may already be buffered.
+                end_pos = self._buf.find(self.tool_call_function_end_token)
+                invoke_text = self._buf if end_pos == -1 else self._buf[:end_pos]
+                parameter_calls = self._parse_and_stream_parameters(invoke_text, tools)
                 calls.extend(parameter_calls)
 
                 # Check if tool call is complete
-                if self.tool_call_function_end_token in self._buf:
-                    end_pos = self._buf.find(self.tool_call_function_end_token)
-
-                    # Add closing brace to complete the JSON object
+                if end_pos != -1:
+                    # The streamed object is left open; a call with no parameters
+                    # has streamed nothing yet.
                     current_streamed = self.streamed_args_for_tool[self.current_tool_id]
-                    if current_streamed:
-                        # Count opening and closing braces to check if JSON is complete
-                        open_braces = current_streamed.count("{")
-                        close_braces = current_streamed.count("}")
-                        if open_braces > close_braces:
-                            calls.append(
-                                ToolCallItem(
-                                    tool_index=self.current_tool_id,
-                                    name=None,
-                                    parameters="}",
-                                )
-                            )
-                            self.streamed_args_for_tool[self.current_tool_id] = (
-                                current_streamed + "}"
-                            )
+                    closing = "}" if current_streamed else "{}"
+                    calls.append(
+                        ToolCallItem(
+                            tool_index=self.current_tool_id,
+                            name=None,
+                            parameters=closing,
+                        )
+                    )
+                    self.streamed_args_for_tool[self.current_tool_id] = (
+                        current_streamed + closing
+                    )
 
                     # Complete the tool call
                     self._buf = self._buf[
@@ -453,7 +373,6 @@ class MinimaxM2Detector(BaseFormatDetector):
         self._function_name_sent = False
         self._current_function_name = ""
         self._current_parameters = {}
-        self._streamed_parameters = {}
         self.current_tool_name_sent = False
 
     def _extract(self, text: str, tools: List[Tool]) -> Tuple[str, List[ToolCallItem]]:
@@ -513,8 +432,8 @@ class MinimaxM2Detector(BaseFormatDetector):
                     param_config = get_schema_properties(parameters)
                     break
 
-        param_type = self._get_param_types_from_config(pname, param_config)
-        return self._convert_param_value_with_types(pval, param_type)
+        param_types = extract_types_from_schema(param_config.get(pname))
+        return self._convert_param_value_with_types(pval, param_types)
 
     def supports_structural_tag(self) -> bool:
         return False
