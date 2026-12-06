@@ -467,7 +467,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             # DP token padding rows belong to no request; alias them to request row 0,
             # as the CUDA-graph layout does, so gathers stay in bounds.
             repeats = extend_seq_lens[:batch_size].to(dtype=torch.long)
-            real_rows = int(repeats.sum().item())
+            extend_seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            if (
+                extend_seq_lens_cpu is not None
+                and extend_seq_lens.dim() == 1
+                and repeats.shape[0] == batch_size
+                and len(extend_seq_lens_cpu) == extend_seq_lens.shape[0]
+            ):
+                real_rows = sum(int(x) for x in extend_seq_lens_cpu[:batch_size])
+            else:
+                real_rows = int(repeats.sum().item())
             if real_rows > num_rows:
                 raise ValueError(
                     "QSA speculative query rows are fewer than the extend "
@@ -480,6 +489,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     device=forward_batch.req_pool_indices.device,
                 ),
                 repeats,
+                output_size=real_rows,
             )
             padding = num_rows - real_rows
             if padding:
