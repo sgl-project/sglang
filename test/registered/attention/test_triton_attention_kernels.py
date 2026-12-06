@@ -1,4 +1,5 @@
 import itertools
+import math
 import random
 import unittest
 
@@ -841,6 +842,66 @@ class TestTritonAttention(CustomTestCase):
 
         for B, H_Q, H_KV, D in configs:
             self._test_decode_attention_once(B, H_Q, H_KV, D)
+
+    @unittest.skipIf(torch.version.hip is not None, "Exercises CUDA FP8 E4M3")
+    def test_decode_attention_gqa_fp8_kv(self):
+        """FP8 KV storage must preserve higher-precision queries and softmax weights."""
+        device = get_device()
+        head_dim = 64
+        sm_scale = head_dim**-0.5
+        k_scale, v_scale = 0.5, 2.0
+        kv_indptr = torch.tensor([0, 2], dtype=torch.int32, device=device)
+        kv_indices = torch.arange(2, dtype=torch.int32, device=device)
+        num_kv_splits = torch.ones(1, dtype=torch.int32, device=device)
+
+        key_value = -1.25
+        k = torch.zeros((2, 2, head_dim), dtype=torch.float32, device=device)
+        v = torch.zeros_like(k)
+        k[1, :, :8] = key_value
+        v[1] = 1.0
+        k = k.to(torch.float8_e4m3fn)
+        v = v.to(torch.float8_e4m3fn)
+
+        # This value is exact in BF16 and FP16. It rounds to 1 in E4M3.
+        query_value = 1.0546875
+        weight = math.exp(8 * query_value * key_value * sm_scale * k_scale)
+        attn_logits = torch.empty(
+            (1, 4, 1, head_dim), dtype=torch.float32, device=device
+        )
+        attn_lse = torch.empty((1, 4, 1), dtype=torch.float32, device=device)
+        lse = torch.empty((1, 4), dtype=torch.float32, device=device)
+        lse_ref = torch.full_like(lse, math.log1p(weight))
+        o_ref = torch.full(
+            (1, 4, head_dim),
+            v_scale * weight / (1 + weight),
+            dtype=torch.float32,
+            device=device,
+        )
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                q = torch.zeros_like(o_ref, dtype=dtype)
+                q[..., :8] = query_value
+                o = torch.empty_like(q)
+                decode_attention_fwd(
+                    q,
+                    k,
+                    v,
+                    o,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    attn_lse,
+                    num_kv_splits,
+                    1,
+                    sm_scale,
+                    k_scale,
+                    v_scale,
+                    lse_out=lse,
+                )
+                # LSE checks QK. Only the second token contributes to the output.
+                torch.testing.assert_close(lse, lse_ref, atol=1e-5, rtol=0)
+                torch.testing.assert_close(o.float(), o_ref, atol=4e-3, rtol=0)
 
     def test_decode_attention_gqa_group_above_tile(self):
         """Every query head reads its own KV head when a GQA group is wider than
