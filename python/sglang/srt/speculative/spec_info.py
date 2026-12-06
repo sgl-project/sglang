@@ -58,6 +58,7 @@ class SpeculativeAlgorithm(Enum):
     FROZEN_KV_MTP = auto()
     STANDALONE = auto()
     NGRAM = auto()
+    DEPTH = auto()
     NONE = auto()
 
     @classmethod
@@ -152,6 +153,9 @@ class SpeculativeAlgorithm(Enum):
     def is_ngram(self) -> bool:
         return self == SpeculativeAlgorithm.NGRAM
 
+    def is_depth(self) -> bool:
+        return self == SpeculativeAlgorithm.DEPTH
+
     def supports_target_verify_for_draft(self) -> bool:
         return self.is_dflash_family()
 
@@ -217,10 +221,14 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle()
 
     def has_draft_model(self) -> bool:
-        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
+        """Whether the worker builds a draft model runner. NGRAM, UNO, DFLY and DEPTH
         propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.is_ngram()
+            or self.is_uno()
+            or self.is_dfly()
+            or self.is_depth()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -291,6 +299,7 @@ class SpeculativeAlgorithm(Enum):
         In-place updated.
         """
         from sglang.srt.arg_groups.speculative_hook import (
+            _handle_depth,
             _handle_dflash,
             _handle_dfly,
             _handle_dspark,
@@ -320,6 +329,8 @@ class SpeculativeAlgorithm(Enum):
             _handle_eagle_family(server_args)
         elif self.is_ngram():
             _handle_ngram(server_args)
+        elif self.is_depth():
+            _handle_depth(server_args)
 
     def resolve_max_speculative_num_draft_tokens(
         self, server_args: ServerArgs
@@ -440,6 +451,10 @@ class SpeculativeAlgorithm(Enum):
             from sglang.srt.speculative.ngram_worker import NGRAMWorker
 
             return NGRAMWorker
+        elif self.is_depth():
+            from sglang.srt.speculative.depth_worker import DepthWorker
+
+            return DepthWorker
 
         raise ValueError("Unreachable code path in create_worker.")
 
