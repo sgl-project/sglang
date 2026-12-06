@@ -177,6 +177,8 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # A rejected trainer broadcast is queued until all active shards have it.
+    has_pending_weight_receive: bool = False
     # The last step id this rank holds (see DPStepCounter).
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
@@ -215,6 +217,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                int(self.has_pending_weight_receive),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +243,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                1,  # inactive slots must not block an active receive round
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -631,6 +635,16 @@ class DPShutdownVoteSent:
         self.value = False
 
 
+class DPWeightReceive:
+    """A receive may start only after every active shard has queued its round."""
+
+    __slots__ = ("local", "all_ready")
+
+    def __init__(self, local: bool) -> None:
+        self.local = local
+        self.all_ready = False
+
+
 class DPStepCounter:
     """Numbers the steps that every attention-DP rank launches together.
 
@@ -673,6 +687,7 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    weight_receive: Optional[DPWeightReceive] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
 ):
@@ -797,6 +812,7 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        has_pending_weight_receive=weight_receive is not None and weight_receive.local,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
     )
@@ -817,6 +833,8 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
+    if weight_receive is not None and weight_receive.local and metadata_ready:
+        weight_receive.all_ready = bool(mlp_sync_info.tp0_info_cpu[:, 15].min())
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
     if metadata_ready:
@@ -922,6 +940,8 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
+    get_pending_weight_receive: Callable[[], bool] = lambda: False
+    on_weight_receive_ready: Optional[Callable[[], None]] = None
     # Whether this rank is due a full collection, and the collection that runs
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
@@ -963,6 +983,9 @@ class SchedulerDPAttnAdapter:
 
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
+        weight_receive = (
+            DPWeightReceive(True) if self.get_pending_weight_receive() else None
+        )
         full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
@@ -976,9 +999,17 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            weight_receive=weight_receive,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
         )
+        if (
+            weight_receive is not None
+            and weight_receive.local
+            and weight_receive.all_ready
+            and self.on_weight_receive_ready is not None
+        ):
+            self.on_weight_receive_ready()
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:

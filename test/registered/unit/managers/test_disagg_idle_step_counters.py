@@ -419,6 +419,9 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def make_scheduler(self, schedule):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.weight_updater = SimpleNamespace(
+            take_held_control_requests=lambda received: received
+        )
         scheduler.enable_unified_cache_external_linker = False
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
