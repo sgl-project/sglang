@@ -10,12 +10,16 @@ one constructor each — so they travel as arguments to the runner that owns the
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import (
     ModelRunner,
     resolve_draft_attention_backend,
 )
+from sglang.srt.model_executor.model_runner_components import attention_backend_setup
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     resolve_attention_backend_strs,
 )
@@ -123,6 +127,81 @@ class TestDraftPerRunnerConfig(CustomTestCase):
             )
         )
         self.assertEqual((draft.prefill, draft.decode), ("triton", "triton"))
+
+    def test_dcp_trtllm_draft_preserves_the_prompt_prefill_backend(self):
+        self._seed(
+            attention_backend="trtllm_mha",
+            prefill_attention_backend="triton",
+            decode_attention_backend="trtllm_mha",
+            dcp_size=4,
+        )
+
+        draft = resolve_attention_backend_strs(
+            model_runner=self._runner(
+                is_draft_worker=True, draft_attention_backend="trtllm_mha"
+            )
+        )
+
+        self.assertEqual((draft.prefill, draft.decode), ("triton", "trtllm_mha"))
+        self.assertTrue(draft.is_draft_override)
+
+    def test_dcp_split_draft_builds_hybrid_backend(self):
+        # Keep the PR's split-draft coverage after main retired the old setup suite.
+        for mode, expected in [("decode", "decode"), ("prefill", "prefill")]:
+            with self.subTest(speculative_attention_mode=mode):
+                self._seed(speculative_attention_mode=mode)
+                runner = SimpleNamespace(
+                    is_draft_worker=True,
+                    kv_cache_dtype=None,
+                    token_to_kv_pool=object(),
+                    req_to_token_pool=object(),
+                    runner_ids=object(),
+                    init_new_workspace=None,
+                )
+                constructors = {
+                    name + "-test": lambda _runner, name=name: SimpleNamespace(
+                        name=name, needs_cpu_seq_lens=True
+                    )
+                    for name in ("decode", "prefill")
+                }
+                resolved = attention_backend_setup.ResolvedAttentionBackendStr(
+                    decode="decode-test",
+                    prefill="prefill-test",
+                    is_draft_override=True,
+                )
+                with (
+                    patch.dict(
+                        attention_backend_setup.ATTENTION_BACKENDS, constructors
+                    ),
+                    patch.object(
+                        attention_backend_setup,
+                        "attn_backend_wrapper",
+                        side_effect=lambda _runner, backend: backend,
+                    ),
+                ):
+                    backend = attention_backend_setup._build_resolved_backend(
+                        model_runner=runner,
+                        resolved=resolved,
+                        init_new_workspace=False,
+                    )
+                self.assertIsInstance(backend, HybridAttnBackend)
+                self.assertEqual(
+                    backend._select_backend(ForwardMode.EXTEND).name, "prefill"
+                )
+                self.assertEqual(
+                    backend._select_backend(ForwardMode.DRAFT_EXTEND_V2).name, expected
+                )
+
+    def test_the_target_keeps_its_split_pair(self):
+        self._seed(
+            attention_backend="fa3",
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="fa3",
+        )
+        target = resolve_attention_backend_strs(
+            model_runner=self._runner(is_draft_worker=False)
+        )
+        self.assertEqual((target.prefill, target.decode), ("flashinfer", "fa3"))
 
     # -- the scheduler hands over the process's own config ---------------------
 
