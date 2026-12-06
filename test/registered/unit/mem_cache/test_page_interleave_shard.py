@@ -335,13 +335,13 @@ def _make_spec(shard_rank=0, max_prefix_groups=64, chunk_pages=32, *, shard_size
     )
 
 
-def _make_allocator(pages_per_rank=32, need_sort=False):
+def _make_allocator(pages_per_rank=32, need_sort=False, device="cpu"):
     return PageInterleavePoolAllocator(
         size=pages_per_rank * PS,  # physical token slots of one rank
         physical_page_size=PS,
         shard_size=N,
         dtype=torch.bfloat16,
-        device="cpu",
+        device=device,
         kvcache=None,
         need_sort=need_sort,
     )
@@ -658,6 +658,141 @@ class TestClassedAllocator(CustomTestCase):
         free_pages = alloc.get_all_free_pages()
         self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
         alloc.debug_check_classes()
+
+    @staticmethod
+    def _class_page_sets(alloc):
+        return [
+            sorted(
+                torch.cat((alloc.class_free_pages[r], *alloc.class_staged_pages[r]))
+                .cpu()
+                .tolist()
+            )
+            for r in range(N)
+        ]
+
+    def test_rotation_base_free_matches_loc_owners(self):
+        """The row's host rotation base types every freed page's owner, so the
+        sync-free split frees exactly the pages, per class, that the
+        loc-derived split would: aligned and mid-page tails, runs shorter and
+        longer than one rotation, alone or grouped."""
+        cases = [
+            (0, 6 * PS),
+            (2 * PS, 9 * PS + 3),
+            (PS, 2 * PS),
+            (3 * PS, 3 * PS + 9),
+            (4 * PS, 11 * PS),
+        ]
+        for need_sort, grouped, (start, end) in product(
+            (False, True), (False, True), cases
+        ):
+            with self.subTest(
+                need_sort=need_sort, grouped=grouped, start=start, end=end
+            ):
+                typed, reference = (
+                    _make_allocator(need_sort=need_sort) for _ in range(2)
+                )
+                typed_row, reference_row = (
+                    _alloc_extend(alloc, 0, 11 * PS, rotation_base=3)
+                    for alloc in (typed, reference)
+                )
+                real_free_pages = typed._free_pages
+
+                def typed_only(pages, start_class=None):
+                    assert start_class is not None, "loc-derived owners"
+                    return real_free_pages(pages, start_class)
+
+                with unittest.mock.patch.object(
+                    typed, "_free_pages", side_effect=typed_only
+                ):
+                    if grouped:
+                        typed.free_group_begin()
+                    typed.free_segment(
+                        typed_row[start:end], start_pos=start, rotation_base=3
+                    )
+                    if grouped:
+                        typed.free_group_end()
+                reference.free_segment(reference_row[start:end], start_pos=start)
+                typed.debug_check_classes()
+                self.assertEqual(
+                    typed.class_free_page_counts(), reference.class_free_page_counts()
+                )
+                self.assertEqual(
+                    self._class_page_sets(typed), self._class_page_sets(reference)
+                )
+
+    def test_grouped_rotation_base_frees_hold_until_group_end(self):
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                alloc = _make_allocator(need_sort=need_sort)
+                row = _alloc_extend(alloc, 0, 6 * PS, rotation_base=1)
+                other = _alloc_extend(alloc, 0, 3 * PS + 5, rotation_base=2)
+                untyped = _alloc_extend(alloc, 0, 2 * PS, rotation_base=0)
+                before = alloc.class_free_page_counts()
+                alloc.free_group_begin()
+                alloc.free_segments(
+                    [(row[: 2 * PS], 0), (row[2 * PS :], 2 * PS)], rotation_base=1
+                )
+                alloc.free_segment(other, start_pos=0, rotation_base=2)
+                alloc.free_segment(untyped, start_pos=0)
+                self.assertEqual(alloc.class_free_page_counts(), before)
+                # The pages were taken at the call: rewriting the rows is safe.
+                for t in (row, other, untyped):
+                    t.zero_()
+                alloc.free_group_end()
+                self.assertEqual(alloc.class_free_page_counts(), [32] * N)
+                free_pages = alloc.get_all_free_pages()
+                self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
+                alloc.debug_check_classes()
+
+    def test_stale_rotation_base_fails_loud_in_debug(self):
+        alloc = _make_allocator()
+        alloc.debug_mode = True
+        row = _alloc_extend(alloc, 0, 2 * PS, rotation_base=2)
+        with self.assertRaisesRegex(AssertionError, "another owner"):
+            alloc.free_segment(row, start_pos=0, rotation_base=3)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+class TestRotationBaseFreeNoHostSync(CustomTestCase):
+    """A host sync in the free path waits on the scheduler stream, which may
+    be queued behind an in-flight forward; with the row's rotation base the
+    free reads nothing back from the device."""
+
+    @contextmanager
+    def _sync_debug_error(self):
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            yield
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+    def _row(self, need_sort):
+        alloc = _make_allocator(need_sort=need_sort, device="cuda")
+        row = _alloc_extend(alloc, 0, 7 * PS + 3, rotation_base=2)
+        torch.cuda.synchronize()
+        return alloc, row
+
+    def test_rotation_base_free_issues_no_host_sync(self):
+        for need_sort, grouped in product((False, True), (False, True)):
+            with self.subTest(need_sort=need_sort, grouped=grouped):
+                alloc, row = self._row(need_sort)
+                with self._sync_debug_error():
+                    if grouped:
+                        alloc.free_group_begin()
+                    alloc.free_segments(
+                        [(row[: 3 * PS], 0), (row[3 * PS :], 3 * PS)],
+                        rotation_base=2,
+                    )
+                    if grouped:
+                        alloc.free_group_end()
+                self.assertEqual(alloc.class_free_page_counts(), [32] * N)
+                alloc.debug_check_classes()
+
+    def test_loc_derived_free_syncs(self):
+        # Control: the check above catches the sync of the untyped path.
+        alloc, row = self._row(need_sort=False)
+        with self.assertRaises(RuntimeError), self._sync_debug_error():
+            alloc.free_segment(row, start_pos=0)
 
 
 class TestEvictUntilAllocatable(CustomTestCase):
