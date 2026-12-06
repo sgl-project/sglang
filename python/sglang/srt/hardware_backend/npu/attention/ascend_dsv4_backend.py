@@ -194,6 +194,22 @@ def _dsv41_mqsmla_ops():
     )
 
 
+def _fused_metadata_ready(*tensors) -> bool:
+    """Whether the fused metadata builders can take this call unchanged.
+
+    The kernels address every buffer as dense rows, so a strided view or an
+    unexpected dtype keeps the torch path rather than mis-addressing silently.
+    """
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if not tensor.is_contiguous():
+            return False
+        if tensor.dtype not in (torch.bool, torch.int32, torch.int64):
+            return False
+    return True
+
+
 def _dsv41_flashmla_failfast() -> None:
     """Fail fast when the FlashMLA attention stack is missing on A5.
 
@@ -2589,6 +2605,15 @@ class LowRatioCompressAscendBackendMixin:
                 f"indices={tuple(indices.shape)} lengths={tuple(lengths.shape)} "
                 f"positions={t}"
             )
+        if envs.SGLANG_NPU_DSV41_FUSED_METADATA.get() and _fused_metadata_ready(
+            positions, indices, lengths, live_mask, floor
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
+                fill_window_metadata,
+            )
+
+            fill_window_metadata(positions, live_mask, indices, lengths, floor)
+            return
         topk = int(indices.shape[-1])
         offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
         valid_len = torch.clamp(positions + 1, max=topk)
@@ -2644,6 +2669,17 @@ class LowRatioCompressAscendBackendMixin:
                 "DSV4.1 compressed length capacity mismatch: "
                 f"dst={tuple(dst.shape)} positions={positions.numel()}"
             )
+        if envs.SGLANG_NPU_DSV41_FUSED_METADATA.get() and _fused_metadata_ready(
+            positions, dst, live_mask
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dsv41_win_meta import (
+                fill_cmp_lengths,
+            )
+
+            fill_cmp_lengths(
+                positions, live_mask, dst, ratio, int(self._dsv4_index_topk)
+            )
+            return
         lens = ((positions + 1) // ratio).clamp_max(int(self._dsv4_index_topk))
         if live_mask is not None:
             lens = torch.where(live_mask, lens, torch.zeros_like(lens))

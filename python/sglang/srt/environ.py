@@ -1339,6 +1339,10 @@ class Envs:
     SGLANG_NPU_DSV4_METADATA_MULTI_STREAM = EnvBool(False)
     # Fork the A5 V4.1 DSpark target-verify metadata inside the full graph.
     SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM = EnvBool(False)
+    # Build the per-forward DSV4.1 window / compressed-length metadata with one
+    # fused kernel per builder instead of a chain of tiny elementwise ops (one
+    # host dispatch each) on the decode path.  Default keeps the torch chain.
+    SGLANG_NPU_DSV41_FUSED_METADATA = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
