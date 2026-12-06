@@ -153,6 +153,7 @@ class KimiK3Detector(BaseFormatDetector):
         ]
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        self.incomplete_tool_call_indices.clear()
         open_idx = text.find(self.bot_token)
         if open_idx == -1:
             return StreamingParseResult(normal_text=strip_response_wrappers(text))
@@ -168,17 +169,26 @@ class KimiK3Detector(BaseFormatDetector):
                 if close_idx == -1
                 else text[section_start:close_idx]
             )
-            calls = [
-                ToolCallItem(
-                    tool_index=i,
-                    name=call["name"],
-                    parameters=call["arguments"],
-                )
-                for i, call in enumerate(self._parse_calls(section))
-            ]
+            calls: list[ToolCallItem] = []
+            last_end = 0
+            for m in _CALL_RE.finditer(section):
+                last_end = m.end()
+                decoded = self._decode_call(m["attrs"], m["body"])
+                if decoded is not None:
+                    calls.append(
+                        ToolCallItem(
+                            tool_index=len(calls),
+                            name=decoded["name"],
+                            parameters=decoded["arguments"],
+                        )
+                    )
+            trailing = section[last_end:]
+            if "<|open|>call" in trailing or (close_idx == -1 and not calls):
+                self.incomplete_tool_call_indices.add(len(calls))
             return StreamingParseResult(normal_text=before, calls=calls)
         except Exception as e:
             logger.error("Error in Kimi K3 detect_and_parse: %s", e, exc_info=True)
+            self.incomplete_tool_call_indices.add(0)
             return StreamingParseResult(normal_text=before)
 
     def parse_streaming_increment(
@@ -319,6 +329,10 @@ class KimiK3Detector(BaseFormatDetector):
         if open_idx != -1:
             section = self._buffer[open_idx + len(self.bot_token) :]
             if not self._parse_calls(section):
+                if not self.incomplete_tool_call_indices and (
+                    "<|open|>call" in section or self.eot_token not in section
+                ):
+                    self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
                 logger.warning(
                     "Kimi K3 tools section ended with no complete tool call; "
                     "dropping %d buffered chars",

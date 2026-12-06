@@ -3,7 +3,7 @@
 //! `parser/deepseek_recipe_output.py` parse it: `</think>` and the DSML tags are
 //! recognized by token id, and tool-call arguments arrive as recipe streams them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -193,6 +193,8 @@ pub struct DeepSeekOutputParser {
     stop_hold_chars: usize,
     pending_ids: Vec<u32>,
     next_tool_call_index: usize,
+    tool_call_arguments: BTreeMap<usize, String>,
+    incomplete_tool_call_indices: BTreeSet<usize>,
     num_consumed_tokens: usize,
 }
 
@@ -232,6 +234,8 @@ impl DeepSeekOutputParser {
             stop_hold_chars: options.stop_hold_chars,
             pending_ids: Vec::new(),
             next_tool_call_index: 0,
+            tool_call_arguments: BTreeMap::new(),
+            incomplete_tool_call_indices: BTreeSet::new(),
             num_consumed_tokens: 0,
         }
     }
@@ -244,6 +248,24 @@ impl DeepSeekOutputParser {
     /// Whether the parse has named a tool call.
     pub fn has_tool_calls(&self) -> bool {
         self.next_tool_call_index > 0
+    }
+
+    /// Indices of named tool calls whose accumulated arguments are not a valid JSON object.
+    pub fn incomplete_tool_call_indices(&self) -> &BTreeSet<usize> {
+        &self.incomplete_tool_call_indices
+    }
+
+    /// Whether any named tool call ended with incomplete or non-object JSON arguments.
+    pub fn has_incomplete_tool_calls(&self) -> bool {
+        !self.incomplete_tool_call_indices.is_empty()
+    }
+
+    fn reconcile_incomplete_tool_calls(&mut self) {
+        self.incomplete_tool_call_indices.retain(|index| {
+            !self.tool_call_arguments.get(index).is_some_and(|args| {
+                serde_json::from_str::<Value>(args).is_ok_and(|value| value.is_object())
+            })
+        });
     }
 
     /// One engine chunk's new ids, with its finish when it is the last.
@@ -269,7 +291,11 @@ impl DeepSeekOutputParser {
             token_ids: ready,
             logprobs: None,
         });
-        self.deltas(chunks)
+        let delta = self.deltas(chunks);
+        if self.finished {
+            self.reconcile_incomplete_tool_calls();
+        }
+        delta
     }
 
     fn release_pending_ids(&mut self) -> Vec<u32> {
@@ -290,6 +316,7 @@ impl DeepSeekOutputParser {
     pub fn finish(&mut self, token_ids: &[i64], finish: DeepSeekFinish<'_>) -> DeepSeekDelta {
         self.num_consumed_tokens += token_ids.len();
         if self.finished {
+            self.reconcile_incomplete_tool_calls();
             return DeepSeekDelta::default();
         }
         let mut ids = std::mem::take(&mut self.pending_ids);
@@ -329,7 +356,9 @@ impl DeepSeekOutputParser {
             });
         }
         debug_assert!(self.finished, "recipe ends its stream at the finish");
-        self.deltas(chunks)
+        let delta = self.deltas(chunks);
+        self.reconcile_incomplete_tool_calls();
+        delta
     }
 
     /// The ids up to the stop string the scheduler matched: it ended on the
@@ -425,8 +454,11 @@ impl DeepSeekOutputParser {
                 }
                 OutputChunk::Reasoning { content: text, .. } => reasoning = text,
                 OutputChunk::ToolCallNamed { tool_name } => {
+                    let index = self.next_tool_call_index;
+                    self.tool_call_arguments.insert(index, String::new());
+                    self.incomplete_tool_call_indices.insert(index);
                     tool_call = Some(DeepSeekToolCallDelta {
-                        index: self.next_tool_call_index,
+                        index,
                         name: Some(tool_name),
                         arguments: String::new(),
                     });
@@ -437,6 +469,10 @@ impl DeepSeekOutputParser {
                     let Some(index) = self.next_tool_call_index.checked_sub(1) else {
                         continue;
                     };
+                    self.tool_call_arguments
+                        .entry(index)
+                        .or_default()
+                        .push_str(&arguments);
                     tool_call = Some(DeepSeekToolCallDelta {
                         index,
                         name: None,
