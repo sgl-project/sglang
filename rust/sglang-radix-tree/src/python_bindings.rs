@@ -462,6 +462,58 @@ pub struct TreeCoreInitParamsBinding {
 impl TreeCoreInitParamsBinding {
     /// Convert into the tree core's construction params.
     fn to_cache_init_params(&self, py: Python<'_>) -> PyResult<CacheInitParams> {
+        // Bounded peel is toggled by SGLANG_RADIX_PEEL_ENABLED and tuned by
+        // SGLANG_RADIX_PEEL_XMAX/YMIN/LMIN, read here at the single
+        // conversion point so every construction path (plain and HiCache)
+        // picks it up. The knobs are validated whenever present — even with
+        // the switch off, a typo must fail loudly — but only applied while
+        // the switch is on.
+        let peel_enabled = peel_env_switch("SGLANG_RADIX_PEEL_ENABLED")?;
+        let xmax = peel_env_param("SGLANG_RADIX_PEEL_XMAX")?;
+        let ymin = peel_env_param("SGLANG_RADIX_PEEL_YMIN")?;
+        let lmin = peel_env_param("SGLANG_RADIX_PEEL_LMIN")?;
+        let (peel_xmax, peel_ymin, peel_lmin) = match peel_enabled {
+            Some(true) => {
+                if xmax == 0 {
+                    return Err(PyValueError::new_err(
+                        "SGLANG_RADIX_PEEL_ENABLED is on but SGLANG_RADIX_PEEL_XMAX is 0; \
+                         set a positive cut size or turn the switch off",
+                    ));
+                }
+                if xmax < self.page_size {
+                    return Err(PyValueError::new_err(format!(
+                        "SGLANG_RADIX_PEEL_XMAX={xmax} is below the page size \
+                         ({}); every cut would round down to zero and peeling \
+                         could never fire",
+                        self.page_size
+                    )));
+                }
+                (xmax, ymin, lmin)
+            }
+            _ => (0, 0, 0),
+        };
+        if peel_enabled.is_some() {
+            // Visible startup trace: both A/B arms must be able to confirm
+            // their peel state from the scheduler logs alone. When enabled,
+            // show the applied knobs; when disabled, show the parsed values
+            // that were withheld rather than the forced zeros.
+            let (sx, sy, sl) = if peel_enabled == Some(true) {
+                (peel_xmax, peel_ymin, peel_lmin)
+            } else {
+                (xmax, ymin, lmin)
+            };
+            eprintln!(
+                "[radix-tree] bounded peel eviction {}: xmax={} ymin={} lmin={}",
+                if peel_enabled == Some(true) {
+                    "ENABLED"
+                } else {
+                    "disabled"
+                },
+                sx,
+                sy,
+                sl
+            );
+        }
         let empty = self.empty_device_indices.bind(py).extract::<PyTensor>()?.0;
         if empty.kind() != Kind::Int64 || empty.size() != [0] {
             return Err(PyValueError::new_err(
@@ -487,9 +539,36 @@ impl TreeCoreInitParamsBinding {
             dynamo_kv_event_format: self.dynamo_kv_event_format,
             mamba_cache_chunk_size: self.mamba_cache_chunk_size,
             mamba_max_states_per_path: self.mamba_max_states_per_path,
+            peel_xmax,
+            peel_ymin,
+            peel_lmin,
             mamba_host_only_checkpoint: self.mamba_host_only_checkpoint,
             joint_lru: self.joint_lru,
         })
+    }
+}
+
+/// Read one bounded-peel environment knob; missing means 0 (unset).
+fn peel_env_param(name: &str) -> PyResult<usize> {
+    match std::env::var(name) {
+        Ok(value) => crate::unified_tree_core::parse_peel_env_value(name, &value)
+            .map_err(|error| PyValueError::new_err(error)),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(std::env::VarError::NotUnicode(value)) => Err(PyValueError::new_err(format!(
+            "{name} is not valid Unicode: {value:?}"
+        ))),
+    }
+}
+
+/// Read the bounded-peel master switch; missing means unset.
+fn peel_env_switch(name: &str) -> PyResult<Option<bool>> {
+    match std::env::var(name) {
+        Ok(value) => crate::unified_tree_core::parse_peel_env_switch(name, &value)
+            .map_err(|error| PyValueError::new_err(error)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(value)) => Err(PyValueError::new_err(format!(
+            "{name} is not valid Unicode: {value:?}"
+        ))),
     }
 }
 
