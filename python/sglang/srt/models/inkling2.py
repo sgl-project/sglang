@@ -76,7 +76,12 @@ VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
 
 
 def _fused_attn_res_norm():
-    """(can_use, run) of the fused block attn_res + RMSNorm on this GPU, or None."""
+    """(can_use, run) of the fused block attn_res + RMSNorm on this GPU, or None.
+
+    One contract, a kernel per arch: SM120's covers hidden 2304 (up to 4 blocks and 64 tokens, in the module of
+    the looped-pass controllers), SM90's covers 2304 and 4608 (up to 8 blocks, any token count). What `can_use`
+    refuses runs the unfused chain.
+    """
     platform = get_platform()
     if platform.is_sm120:
         return (

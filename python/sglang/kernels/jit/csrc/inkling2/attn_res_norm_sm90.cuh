@@ -132,7 +132,9 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   int32_t const col = static_cast<int32_t>(rank) * (D / kCluster) + tid * kVec;
   int64_t const row = static_cast<int64_t>(blockIdx.x / kCluster) * D + col;
 
-  // Queries are weights: read them before waiting on the producer of the activations.
+  // Queries too: the model can scale them in the kernel just before this one.
+  device::PDLWaitPrimary<true>();
+
   float qv[N_Q][kVec];
 #pragma unroll
   for (int32_t q = 0; q < N_Q; ++q) {
@@ -145,9 +147,6 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
       qv[q][4 + i] = hi[i];
     }
   }
-
-  device::PDLWaitPrimary<true>();
-
   u32x4_t xs[N_STACK > 0 ? N_STACK : 1];
 #pragma unroll
   for (int32_t n = 0; n < N_STACK; ++n)

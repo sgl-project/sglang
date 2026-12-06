@@ -68,8 +68,8 @@ def test_matches_fp64_reference(hidden, n_blocks, n_q, addend, tokens):
     out = fused.attn_res_norm_sm90(*inputs, eps=EPS, norm_eps=EPS)
     ref = _reference(*inputs)
     assert out.shape == (n_q, tokens, hidden) and out.dtype == torch.bfloat16
-    # One bf16 ulp: fp32 accumulation can move a value across a rounding boundary.
-    torch.testing.assert_close(out.double(), ref, rtol=2**-6, atol=1e-5)
+    # 2**-7 is one to two bf16 ulps: fp32 accumulation can move a value across a rounding boundary.
+    torch.testing.assert_close(out.double(), ref, rtol=2**-7, atol=1e-5)
 
 
 def test_guard_rejects_unsupported_inputs():
