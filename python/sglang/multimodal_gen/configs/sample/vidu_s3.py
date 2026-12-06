@@ -177,12 +177,14 @@ class ViduS3SamplingParams(SamplingParams):
                 raise ValueError("Editing takes one source video")
             if (
                 not isinstance(self.reference_images, list)
-                or not 1 <= len(self.reference_images) <= 2
+                or len(self.reference_images) > 2
                 or not all(
                     isinstance(ref, str) and ref for ref in self.reference_images
                 )
             ):
-                raise ValueError("Editing requires one or two ordered reference images")
+                raise ValueError(
+                    "Editing accepts up to two ordered reference image paths"
+                )
         elif (
             self.reference_images
             or (isinstance(self.image_path, list) and len(self.image_path) != 1)

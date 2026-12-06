@@ -122,6 +122,12 @@ def test_cli_and_http_admit_the_same_request(
     with pytest.raises(ValueError, match=reason):
         generator.generate(sampling_params_kwargs={**offline, **invalid})
     if not avatar:
+        response = client.post("/v1/videos", json=common)
+        assert response.status_code == 200, response.text
+        assert queued.pop().reference_images == []
+        with pytest.raises(Admitted):
+            generator.generate(sampling_params_kwargs=common)
+        assert queued.pop().reference_images == []
         # The HTTP duration and CLI frame limit both exceed this six-frame clip.
         response = client.post("/v1/videos", json={**online, "seconds": 1})
         assert response.status_code == 400

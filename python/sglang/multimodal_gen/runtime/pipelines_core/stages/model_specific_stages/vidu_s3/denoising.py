@@ -50,7 +50,8 @@ class ViduS3BackboneStage(PipelineStage):
         else:
             req = ViduS3EditingBackboneRequest(
                 source_latent=batch.latents,
-                reference_latents=tuple(extra.pop("reference_latents")),
+                reference_latents=tuple(extra.pop("reference_latents"))
+                or (batch.latents[:, :, :1],),
                 seed=seed,
             )
             chunks = batch.latents.size(2)

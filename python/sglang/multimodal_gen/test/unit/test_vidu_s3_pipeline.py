@@ -172,11 +172,40 @@ def test_wan_snapshot_with_vidu_directory_name_selects_wan(
     assert info.pipeline_config_cls is Wan_Animate_2_14B_Config
 
 
-@pytest.mark.parametrize("refs", [[], ["one", "two", "three"]])
-def test_editing_requires_one_or_two_references(refs):
+@pytest.mark.parametrize("refs", [["one", "two", "three"], [""]])
+def test_editing_rejects_invalid_references(refs):
     params = ViduS3SamplingParams(video_path="source.mp4", reference_images=refs)
-    with pytest.raises(ValueError, match="one or two"):
+    with pytest.raises(ValueError, match="up to two"):
         params._validate_with_pipeline_config(ViduS3PipelineConfig())
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_editing_backbone_uses_ordered_references_or_first_source_latent(count):
+    latents = torch.arange(6).reshape(1, 2, 3, 1, 1)
+    refs = [torch.full_like(latents[:, :, :1], -i - 1) for i in range(count)]
+    expected = refs or [latents[:, :, :1]]
+
+    class Backbone:
+        def reset(self):
+            pass
+
+        def infer(self, request, *, on_step):
+            assert len(request.reference_latents) == len(expected)
+            for actual, reference in zip(request.reference_latents, expected):
+                torch.testing.assert_close(actual, reference)
+            return request.source_latent[:, :, :1]
+
+    stage = denoising.ViduS3BackboneStage(Backbone(), avatar=False)
+    batch = SimpleNamespace(
+        latents=latents,
+        prompt_embeds=[None],
+        prompt_attention_mask=[None],
+        seed=42,
+        quality="exact",
+        extra={"reference_latents": refs, "caption_intervals": [(0, 1)]},
+    )
+    stage.forward(batch, None)
+    assert len(batch.extra["windows"]) == latents.size(2)
 
 
 def test_avatar_half_second_grid():
