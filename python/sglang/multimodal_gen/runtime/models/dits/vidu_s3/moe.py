@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import (
     ExpertRouting,
@@ -26,9 +27,15 @@ from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 from .layers import AdaLN, ViduS3BackboneBlock
 from .quantized import GroupedW4A8Linear, W4A8Linear
+
+logger = init_logger(__name__)
+# The 4096-wide norms keep ATen's mean, whose reduction can depend on the
+# shape, so every shape is verified against the eager chain on first sight.
+_MOE_RMSNORM = BitExactFusionGate("Vidu S3 MoE RMSNorm", per_signature=True)
 
 
 class AvatarPositions(NamedTuple):
@@ -88,13 +95,46 @@ class RMSNorm(nn.Module):
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        fp32 = x.float()
-        normalized = (
-            fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)
-        ).to(x.dtype)
-        return (
-            normalized if self.weight is None else normalized * self.weight.to(x.dtype)
-        )
+        def eager():
+            fp32 = x.float()
+            normalized = (
+                fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)
+            ).to(x.dtype)
+            return (
+                normalized
+                if self.weight is None
+                else normalized * self.weight.to(x.dtype)
+            )
+
+        # The eager chain launches seven kernels; Pro runs it ~13k times per
+        # Editing request on a launch-bound backbone.
+        if (
+            x.is_cuda
+            and torch.version.hip is None
+            and x.dtype == torch.bfloat16
+            and x.ndim >= 2
+            and x.numel() > 0
+            and not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and x.requires_grad)
+        ):
+            from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
+                rmsnorm_cast_before_weight_bitexact,
+            )
+
+            weight = self.weight
+            if weight is None:
+                # x * 1.0 rounds to x, so a unit weight matches the plain norm.
+                weight = self.__dict__.get("_unit_weight")
+                if weight is None or weight.device != x.device:
+                    weight = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
+                    self.__dict__["_unit_weight"] = weight
+            return _MOE_RMSNORM.run(
+                lambda: rmsnorm_cast_before_weight_bitexact(x.contiguous(), weight),
+                eager,
+                sig=(x.device, tuple(x.shape)),
+                logger=logger,
+            )
+        return eager()
 
 
 class Router(nn.Module):
