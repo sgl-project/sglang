@@ -1843,9 +1843,13 @@ class Envs:
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
     # reference implementations for numerical-bug bisection.
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
-    # SM120: fuse SiLU-and-mul into unquantized bf16 gate_up GEMMs (quack) through
+    # SM120, SM100 and SM90: fuse SiLU-and-mul into unquantized bf16 gate_up GEMMs (quack) through
     # DualGemm, for MLPs built on LlamaMLP or Qwen2MLP.
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
+    # SM100 / SM90: smallest token count that takes the quack path. Below it, quack's
+    # default config loses to the decode dual GEMM / cuBLAS / CuTe DSL GEMM, and
+    # E2E TTFT was neutral at 512-1024 tokens (Qwen3-8B, B200).
+    SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS = EnvInt(2048)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 

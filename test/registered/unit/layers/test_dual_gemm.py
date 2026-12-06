@@ -197,6 +197,44 @@ class TestDualGemm(CustomTestCase):
 
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2.5e-1)
 
+    def test_quack_swiglu_prefill_token_gate(self):
+        """SM100 / SM90 QuACK SwiGLU takes batches at/above the token gate only."""
+        from sglang.srt.environ import envs
+
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(
+                enable_deterministic_inference=False, rl_on_policy_target=None
+            )
+        )
+        with (
+            envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True),
+            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.override(64),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
+            mlp, generator = _make_llama_mlp()
+        self.assertEqual(mlp.dual_gemm.mode, DualGemmQuantMode.UNQUANT)
+        x = torch.randn(
+            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        with torch.inference_mode(), get_parallel().override(tp_group=object()):
+            self.assertFalse(
+                mlp.dual_gemm._quack_prefill_applies(x[:63], mlp.gate_up_proj)
+            )
+            self.assertFalse(
+                mlp.dual_gemm._quack_prefill_applies(x[:16], mlp.gate_up_proj)
+            )
+            self.assertTrue(mlp.dual_gemm.can_run(x[:16], mlp.gate_up_proj))
+            self.assertTrue(mlp.dual_gemm._quack_prefill_applies(x, mlp.gate_up_proj))
+            gate_up, _ = mlp.gate_up_proj(x)
+            expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
+            with patch(
+                "sglang.kernels.ops.gemm.dual_gemm_swiglu",
+                side_effect=AssertionError("decode dual GEMM used at the QuACK gate"),
+            ):
+                actual = mlp(x)
+
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2.5e-1)
+
     def test_fp8_handoff_skips_down_quantization(self):
         from sglang.srt.layers.quantization.fp8 import Fp8Config
 
@@ -304,6 +342,63 @@ class TestDualGemm(CustomTestCase):
                 actual = mlp(prequantized_x)
 
         torch.testing.assert_close(actual, expected, rtol=1e-1, atol=5e-1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestQuackSwigluSm90(CustomTestCase):
+    """SM90 has no decode dual GEMM; the QuACK SwiGLU opt-in takes gated prefill batches only."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not current_arch().is_sm(9, 0):
+            raise unittest.SkipTest("NVIDIA SM90 required")
+
+    def _make(self, mlp_fn):
+        from sglang.srt.environ import envs
+
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(
+                enable_deterministic_inference=False, rl_on_policy_target=None
+            )
+        )
+        with (
+            envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True),
+            envs.SGLANG_QUACK_SWIGLU_GEMM_MIN_TOKENS.override(64),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
+            return mlp_fn()
+
+    def test_token_gate_and_parity(self):
+        for mlp_fn in (_make_llama_mlp, _make_qwen2_mlp):
+            mlp, generator = self._make(mlp_fn)
+            self.assertIsNone(mlp.dual_gemm.mode)
+            x = torch.randn(
+                (256, _HIDDEN_SIZE),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=generator,
+            )
+            execution = SimpleNamespace(
+                deterministic=SimpleNamespace(rl_on_policy_target=None)
+            )
+            with (
+                torch.inference_mode(),
+                get_parallel().override(tp_group=object()),
+                patch("sglang.srt.models.qwen2.get_exec", return_value=execution),
+            ):
+                self.assertFalse(mlp.dual_gemm.can_run(x[:63], mlp.gate_up_proj))
+                self.assertTrue(mlp.dual_gemm.can_run(x[:64], mlp.gate_up_proj))
+                for m in (63, 64, 256):
+                    gate_up, _ = mlp.gate_up_proj(x[:m])
+                    expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
+                    torch.testing.assert_close(
+                        mlp(x[:m]), expected, rtol=2e-2, atol=2.5e-1
+                    )
+
+    def test_off_by_default(self):
+        mlp, _ = _make_llama_mlp()
+        self.assertIsNone(mlp.dual_gemm.mode)
+        self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
 
 
 if __name__ == "__main__":
