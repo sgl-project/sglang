@@ -447,18 +447,29 @@ class TestNumactlWrapperScript(unittest.TestCase):
 
 
 class _FakeLibnuma:
-    """libnuma stand-in recording set_mempolicy calls; `refuse` lists modes that fail."""
+    """libnuma stand-in recording set_mempolicy calls; `refuse` lists modes that fail.
 
-    def __init__(self, refuse=(), current_mode=0):
+    `current_nodes` is the thread's policy mask; `allowed_nodes` its cpuset.mems.
+    """
+
+    def __init__(
+        self, refuse=(), current_mode=0, current_nodes=(), allowed_nodes=(0, 1, 2, 3)
+    ):
         self.refuse = set(refuse)
         self.current_mode = current_mode
+        self.current_nodes = current_nodes
+        self.allowed_nodes = allowed_nodes
         self.calls = []
 
     def numa_available(self):
         return 0
 
     def get_mempolicy(self, mode_ref, mask, maxnode, addr, flags):
-        mode_ref._obj.value = self.current_mode
+        mems_allowed = getattr(flags, "value", flags) == 4
+        for n in self.allowed_nodes if mems_allowed else self.current_nodes:
+            mask[n // 64] |= 1 << (n % 64)
+        if not mems_allowed:
+            mode_ref._obj.value = self.current_mode
         return 0
 
     def set_mempolicy(self, mode, mask, maxnode):
@@ -546,10 +557,23 @@ class TestAllocateOnNode(unittest.TestCase):
     def test_existing_bind_is_kept(self):
         # numactl --membind: the scope must not change the process's binding.
         for current_mode in (2, 2 | (1 << 15)):
-            lib = _FakeLibnuma(current_mode=current_mode)
-            mode, _ = self._run(lib)
-            self.assertEqual(mode, "existing bind")
-            self.assertEqual(lib.calls, [])
+            for nodes in ((0,), (0, 1)):
+                lib = _FakeLibnuma(current_mode=current_mode, current_nodes=nodes)
+                mode, _ = self._run(lib)
+                self.assertEqual(mode, "existing bind")
+                self.assertEqual(lib.calls, [])
+
+    def test_bind_over_every_allowed_node_is_replaced_then_restored(self):
+        # A bind on all of cpuset.mems constrains nothing; kept, it would fill
+        # the CPUs' node first, which may be another server's GPU node.
+        for allowed in ((0, 1, 2, 3), (0, 1)):
+            lib = _FakeLibnuma(
+                current_mode=2, current_nodes=(0, 1, 2, 3), allowed_nodes=allowed
+            )
+            mode, inside = self._run(lib)
+            self.assertEqual(mode, "preferred")
+            self.assertEqual(inside, [(1, [3])])
+            self.assertEqual(lib.calls[-1], (2, [0, 1, 2, 3]))
 
     def test_existing_preferred_is_replaced_then_restored(self):
         lib = _FakeLibnuma(current_mode=1)
