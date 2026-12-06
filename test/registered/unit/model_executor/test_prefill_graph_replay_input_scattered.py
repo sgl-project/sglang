@@ -8,6 +8,7 @@ Uses a subset of the public zai-org/GLM-5.3-Flash config; no weights, no CUDA.
 
 import unittest
 from contextlib import nullcontext
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,7 @@ from sglang.srt.layers.layer_boundary.adapters import attention as attention_mod
 from sglang.srt.layers.layer_boundary.adapters.attention import AttnTpContext
 from sglang.srt.model_executor import cuda_graph_config as cgc
 from sglang.srt.model_executor import model_runner as model_runner_mod
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as pcgr_mod
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
@@ -59,12 +61,14 @@ def _published_graph_config(prefill_backend):
 
 
 def _extend_batch(num_tokens=64):
-    return SimpleNamespace(
+    return ForwardBatch(
         forward_mode=ForwardMode.EXTEND,
+        batch_size=1,
         input_ids=torch.arange(num_tokens),
-        can_run_tbo=False,
-        token_indices_to_pool=None,
-        global_num_tokens_cpu=None,
+        req_pool_indices=torch.zeros(1, dtype=torch.int64),
+        seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+        out_cache_loc=torch.arange(num_tokens),
+        seq_lens_sum=num_tokens,
     )
 
 
@@ -102,7 +106,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         pass
 
     def load_batch(self, forward_batch, **kwargs):
-        return SimpleNamespace(input_ids=forward_batch.input_ids), None
+        return copy(forward_batch), None
 
     def _shape_key(self, static_num_tokens, forward_batch):
         return SimpleNamespace(variant_label=None)
