@@ -19,6 +19,7 @@
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <algorithm>
 #include <cstdint>
@@ -187,7 +188,7 @@ __device__ __forceinline__ int verify_unit_expert(VerifyRoutes<kPanels> const& r
     below += __popc(word);
   }
   uint32_t const owner = __ballot_sync(kFull, mine >= 0);
-  return __shfl_sync(kFull, mine, __ffs(owner) - 1);
+  return device::warp::broadcast(mine, __ffs(owner) - 1);
 }
 
 template <int kPanels>
