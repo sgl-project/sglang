@@ -18,6 +18,7 @@ from sglang.srt.model_executor.weight_checker_comparator import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,7 @@ class WeightChecker:
         }
 
     def _reset_tensors(self, skip_tensor_list: Optional[List[str]] = None):
+        assert_weight_cache_inactive("reset_tensors")
         for name, param in self._model_state():
             # reset must skip exactly what compare skips
             if _is_skip_weight_check(name, param, skip_tensor_list):
