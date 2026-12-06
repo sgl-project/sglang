@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.transport.base import (
+    BufferExport,
     BufferKey,
     Copy,
     Handle,
@@ -71,6 +72,28 @@ def _expand_runs(runs: np.ndarray) -> np.ndarray:
     return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
 
 
+class NixlBufferExport(BufferExport):
+    def __init__(
+        self,
+        *,
+        agent_name: str,
+        metadata: bytes,
+        bases: Sequence[int],
+        devices: Sequence[int],
+    ):
+        self.agent_name = agent_name
+        # NIXL's description of the agent: how to reach it and what it registered.
+        self.metadata = metadata
+        # One base address and one Registration device per exported key, in
+        # export order.
+        self.bases = tuple(bases)
+        self.devices = tuple(devices)
+
+    @property
+    def mem_kinds(self) -> List[str]:
+        return [_mem_kind(device) for device in self.devices]
+
+
 class NixlRemoteBuffers(RemoteBuffers):
     def __init__(
         self,
@@ -116,7 +139,7 @@ class NixlTransport(Transport):
         # One agent per KVManager, owned here: close() also drops its peers.
         self._agent = agent
         # (ptr, length, device) each key is registered with. Keys sharing a
-        # region share one engine registration.
+        # region share one engine registration; a zero-length region has none.
         self._registrations: Dict[BufferKey, _Region] = {}
         self._remotes: Dict[str, NixlRemoteBuffers] = {}
         # Prepared dlists by side ("" for this side, else the peer's agent name)
@@ -188,10 +211,6 @@ class NixlTransport(Transport):
         return self._agent.name
 
     @property
-    def agent_metadata(self) -> bytes:
-        return self._agent.get_agent_metadata()
-
-    @property
     def supports_strided_runs(self) -> bool:
         return self._use_strided_descs
 
@@ -216,11 +235,10 @@ class NixlTransport(Transport):
         # has, so a retry after a failed call registers them again.
         pending: Dict[_Region, List[BufferKey]] = {}
         for r in registrations:
-            if r.length == 0:
-                # An elided entry keeps its position; nothing writes it.
-                continue
             region = (r.ptr, r.length, r.device)
-            if region in registered_regions:
+            # An elided entry is recorded so that export_buffers() keeps its
+            # position; nothing writes it.
+            if r.length == 0 or region in registered_regions:
                 self._registrations[r.key] = region
             else:
                 pending.setdefault(region, []).append(r.key)
@@ -251,7 +269,11 @@ class NixlTransport(Transport):
         released_regions = {
             self._registrations.pop(key) for key in keys if key in self._registrations
         }
-        unused_regions = released_regions - set(self._registrations.values())
+        unused_regions = {
+            region
+            for region in released_regions - set(self._registrations.values())
+            if region[1]
+        }
         for kind, regions in self._by_mem_kind(unused_regions).items():
             self._agent.deregister_memory(
                 self._agent.get_reg_descs(self._reg_descs(regions), kind)
@@ -268,21 +290,44 @@ class NixlTransport(Transport):
             grouped.setdefault(_mem_kind(region[2]), []).append(region)
         return grouped
 
-    def import_registration(
-        self,
-        *,
-        agent_name: str,
-        metadata: bytes,
-        bases: Dict[BufferKey, int],
-        devices: Dict[BufferKey, int],
-    ) -> NixlRemoteBuffers:
-        """Import the current registration fields and load the peer's agent."""
-        self._agent.add_remote_agent(metadata)
-        remote = NixlRemoteBuffers(
-            agent_name=agent_name, metadata=metadata, bases=bases, devices=devices
+    def export_buffers(self, keys: Sequence[BufferKey]) -> NixlBufferExport:
+        regions = [self._registrations[key] for key in keys]
+        return NixlBufferExport(
+            agent_name=self._agent.name,
+            # Lists the memory NIXL holds at this point, so it is read per export.
+            metadata=self._agent.get_agent_metadata(),
+            bases=[ptr for ptr, _, _ in regions],
+            devices=[device for _, _, device in regions],
         )
-        self._remotes[agent_name] = remote
+
+    def import_buffers(
+        self, desc: NixlBufferExport, keys: Sequence[BufferKey]
+    ) -> NixlRemoteBuffers:
+        """Load the peer's agent. Prepared dlists are kept per agent name, so an
+        agent imported again reuses those prepared over its earlier import:
+        release_remote() that one first."""
+        # Built first: a key count that differs from the export's raises before
+        # NIXL loads the agent.
+        remote = NixlRemoteBuffers(
+            agent_name=desc.agent_name,
+            metadata=desc.metadata,
+            bases=dict(zip(keys, desc.bases, strict=True)),
+            devices=dict(zip(keys, desc.devices, strict=True)),
+        )
+        self._agent.add_remote_agent(desc.metadata)
+        self._remotes[desc.agent_name] = remote
         return remote
+
+    def release_remote(self, remote: NixlRemoteBuffers) -> None:
+        """Unload the peer's agent and drop the dlists prepared over it. A no-op
+        for a `remote` this transport no longer holds, such as one a later
+        import of the agent replaced."""
+        if self._remotes.get(remote.agent_name) is not remote:
+            return
+        if self.is_loaded(remote):
+            self.unload(remote)
+        del self._remotes[remote.agent_name]
+        self._layouts.pop(remote.agent_name, None)
 
     def is_loaded(self, remote: NixlRemoteBuffers) -> bool:
         """False once NIXL dropped the peer, as it does after a remote disconnect."""
@@ -523,7 +568,5 @@ class NixlTransport(Transport):
     def close(self) -> None:
         self._layouts.clear()
         for remote in list(self._remotes.values()):
-            if self.is_loaded(remote):
-                self.unload(remote)
-        self._remotes.clear()
+            self.release_remote(remote)
         self.deregister(list(self._registrations))

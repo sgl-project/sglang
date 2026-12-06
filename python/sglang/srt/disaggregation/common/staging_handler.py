@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -41,6 +41,7 @@ STAGING_COPY_BUFFERS_ALIGNED_16_KEY = "staging_copy_buffers_aligned_16"
 STAGING_WATERMARK_WAIT_S = 0.001
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.common.peer import Peer
     from sglang.srt.disaggregation.decode import DecodeRequest
 
 
@@ -623,7 +624,7 @@ class DecodeStagingHandler:
     def _send_watermark(receiver, session_id: str, watermark) -> None:
         """Send one allocator watermark to a registered prefill session."""
         wm_round, wm_tail = watermark
-        frames = legacy.encode(
+        frames = receiver.encode_to_prefill(
             Watermark(round=wm_round, tail=wm_tail, session_id=session_id)
         )
         for bootstrap_info in receiver.bootstrap_infos:
@@ -656,6 +657,42 @@ def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
                 watermark.tail,
             )
         staging_ctx.watermark_cv.notify_all()
+
+
+def _room_infos_by_name(transfer_infos: dict, room: int) -> dict:
+    """One room of a Peer-keyed table, keyed by the name the staging messages
+    carry."""
+    return {peer.name: info for peer, info in transfer_infos.get(room, {}).items()}
+
+
+def handle_staging_rsp_by_peer(rsp: StagingRsp, transfer_infos: dict) -> None:
+    """handle_staging_rsp for a room table keyed by Peer."""
+    handle_staging_rsp(rsp, {rsp.room: _room_infos_by_name(transfer_infos, rsp.room)})
+
+
+def prefetch_staging_reqs_by_peer(
+    room: int,
+    transfer_infos: dict,
+    kv_buffer_tensors: dict,
+    chunked_prefill_size: int,
+    staging_requested: set,
+    prefetch_sockets: dict,
+    requester_pp_rank: Optional[int] = None,
+    upto_tokens: Optional[int] = None,
+    encode_request: Optional[Callable[..., List[bytes]]] = None,
+) -> None:
+    """prefetch_staging_reqs for a room table keyed by Peer."""
+    prefetch_staging_reqs(
+        room,
+        {room: _room_infos_by_name(transfer_infos, room)},
+        kv_buffer_tensors,
+        chunked_prefill_size,
+        staging_requested,
+        prefetch_sockets,
+        requester_pp_rank=requester_pp_rank,
+        upto_tokens=upto_tokens,
+        encode_request=encode_request,
+    )
 
 
 def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
@@ -809,6 +846,29 @@ class PrefillStagingStrategy:
             raise RuntimeError(
                 f"[Staging] KV transfer via staging buffer failed: {e}. "
                 f"session={session_id}"
+            ) from e
+
+    def transfer_by_peer(
+        self,
+        peer: Peer,
+        prefill_kv_indices,
+        dst_staging_offset: int,
+        dst_staging_size: int,
+    ) -> int:
+        """transfer() for a backend keyed by Peer: writes at an offset in the
+        peer's staging ring instead of an absolute address."""
+        try:
+            return self.kv_manager.send_kvcache_staged(
+                peer,
+                prefill_kv_indices,
+                dst_staging_offset,
+                dst_staging_size,
+                staging_buffer=self.staging_buffer,
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"[Staging] KV transfer via staging buffer failed: {e}. "
+                f"session={peer.name}"
             ) from e
 
 
@@ -1001,7 +1061,7 @@ def handle_staging_req(
 
     bootstrap_infos = room_bootstrap.get(room)
     if bootstrap_infos:
-        frames = legacy.encode(
+        frames = receiver.encode_to_prefill(
             StagingRsp(
                 room=room,
                 chunk_idx=chunk_idx,
@@ -1090,6 +1150,7 @@ def prefetch_staging_reqs(
     prefetch_sockets: dict,
     requester_pp_rank: Optional[int] = None,
     upto_tokens: Optional[int] = None,
+    encode_request: Optional[Callable[..., List[bytes]]] = None,
 ) -> None:
     """Send STAGING_REQ for all chunks before the prefill forward starts.
 
@@ -1144,6 +1205,12 @@ def prefetch_staging_reqs(
                     session_id=session_id,
                     pp_rank=requester_pp_rank,
                 )
-                prefetch_sockets[ep].send_multipart(legacy.encode(request))
+                prefetch_sockets[ep].send_multipart(
+                    legacy.encode(request)
+                    if encode_request is None
+                    else encode_request(
+                        request, host=tinfo.endpoint, port=tinfo.dst_port
+                    )
+                )
             except Exception:
                 staging_requested.discard(stg_key)

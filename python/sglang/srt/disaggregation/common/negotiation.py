@@ -1,4 +1,4 @@
-"""PD control-plane version negotiation.
+"""PD control-plane version negotiation on the bootstrap ``/route``.
 
 Each prefill rank advertises on ``PUT /route`` its transfer backend and, as two
 parallel lists, the header layout versions (``Header Ver``) it speaks and
@@ -11,7 +11,17 @@ backend's legacy headerless frame format, and only ``Transport Ver`` 0 goes with
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
+
+
+class WireVersion(NamedTuple):
+    """A (Header Ver, Transport Ver) pair; (0, 0) is a backend's legacy format."""
+
+    header_ver: int
+    transport_ver: int
+
+
+LEGACY_WIRE = WireVersion(header_ver=0, transport_ver=0)
 
 VersionRange = Tuple[int, int]
 # Header Ver -> inclusive (min, max) Transport Ver spoken under it.
@@ -45,7 +55,7 @@ def decode_route_versions(
 
 def negotiate_versions(
     *, local: SupportedVersions, remote: Optional[SupportedVersions]
-) -> Optional[Tuple[int, int]]:
+) -> Optional[WireVersion]:
     """The ``(Header Ver, Transport Ver)`` pair to speak with the remote, or
     None when the two sides share none."""
     if remote is None:
@@ -54,5 +64,24 @@ def negotiate_versions(
         lowest = max(local[header_ver][0], remote[header_ver][0])
         highest = min(local[header_ver][1], remote[header_ver][1])
         if lowest <= highest:
-            return header_ver, highest
+            return WireVersion(header_ver=header_ver, transport_ver=highest)
     return None
+
+
+def cap_versions(
+    versions: SupportedVersions, max_header_ver: Optional[int]
+) -> SupportedVersions:
+    """Drop the Header Vers above ``max_header_ver`` (None keeps them all)."""
+    if max_header_ver is None:
+        return versions
+    capped = {
+        header_ver: span
+        for header_ver, span in versions.items()
+        if header_ver <= max_header_ver
+    }
+    if not capped:
+        raise ValueError(
+            f"SGLANG_DISAGGREGATION_MAX_HEADER_VER={max_header_ver} leaves "
+            f"no PD wire version of {versions}"
+        )
+    return capped
