@@ -1,5 +1,7 @@
 import logging
+from bisect import bisect_right
 from functools import lru_cache
+from math import isqrt
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -184,11 +186,42 @@ def kv_balanced_row_bounds(
     """Contiguous row bounds 0 = b_0 < ... < b_parts = num_rows of an extend
     batch, balanced by each row's KV length (what the indexer logits and top-k
     cost scale with); host-only math."""
-    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
-    if row_kv is not None:
-        cum = torch.cumsum(row_kv, 0)
-        targets = cum[-1] * torch.arange(1, parts, dtype=torch.int64) // parts
-        cuts = torch.searchsorted(cum, targets, right=True).tolist()
+    seq = seq_lens_cpu.to(torch.int64)
+    if (
+        len(extend_lens) == seq.numel()
+        and sum(extend_lens) == num_rows
+        and min(extend_lens) >= 0
+    ):
+        # Within each request, row cost is max(prefix + position + 1, 1).
+        # Its cumulative cost is a flat head followed by an arithmetic
+        # series. Keep only request boundaries, not one tensor entry per
+        # query row; the exact inverse finds the same right-side cut.
+        rows = [0]
+        costs = [0]
+        plans = []
+        for length, ext in zip(seq.tolist(), extend_lens):
+            prefix = length - ext
+            flat = min(ext, max(0, -prefix))
+            tail = ext - flat
+            a = 2 * (prefix + flat) + 1
+            plans.append((flat, a))
+            rows.append(rows[-1] + ext)
+            costs.append(costs[-1] + flat + tail * (a + tail) // 2)
+
+        cuts = []
+        for rank in range(1, parts):
+            target = costs[-1] * rank // parts
+            req = bisect_right(costs, target) - 1
+            budget = target - costs[req]
+            flat, a = plans[req]
+            # Tail cost for n rows is n * (a + n) / 2. Use integer
+            # sqrt to find the largest n whose cost is within budget.
+            n = (
+                budget
+                if budget < flat
+                else flat + (isqrt(a * a + 8 * (budget - flat)) - a) // 2
+            )
+            cuts.append(rows[req] + n)
     else:
         cuts = [num_rows * r // parts for r in range(1, parts)]
     bounds = [0]
