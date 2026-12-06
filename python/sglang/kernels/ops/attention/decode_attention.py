@@ -86,11 +86,13 @@ _GROUPED_BLOCK_H = 16
 
 
 def _head_tiles_first(batch: int, head_tiles: int, core_count: int) -> bool:
-    """Whether MLA stage 1 puts the head tiles on the fastest grid axis.
+    """Whether MLA stage 1 may put the head tiles on the fastest grid axis.
 
     The head tiles of one request read the same latent KV. With batch fastest they
     launch ``batch`` blocks apart, so once the batch nears the SM count each tile
     refetches that KV from DRAM; with the tiles adjacent they share it through L2.
+    The kernel still falls back to the batch-first order when the KV read between
+    two tiles of a request fits in L2 (see _head_tiles_first_flag).
     """
     if head_tiles < 2 or not current_arch().is_sm(major=8):
         return False
@@ -576,6 +578,40 @@ def _decode_att_m_fwd(
 
 
 @triton.jit
+def _head_tiles_first_flag(
+    kv_indptr,
+    num_kv_splits,
+    flag,
+    batch,
+    forced_kv_splits,
+    USE_FORCED: tl.constexpr,
+    BATCH_POW2: tl.constexpr,
+    MIN_BLOCK_KV: tl.constexpr,
+    L2_KV_TOKENS: tl.constexpr,
+):
+    """Whether MLA stage 1 keeps the head tiles of a request together (flag = 1).
+
+    In the batch-first order the tiles of a request run `batch` blocks apart. If the
+    KV those blocks read in one split fits in L2, the next tile still finds its KV
+    there and the head-tile-first order only costs time. Short requests make every
+    split short, so this depends on the lengths, not just the batch. One program, so
+    stage 1 reads a single int instead of every block redoing this sum.
+    """
+    offs_b = tl.arange(0, BATCH_POW2)
+    mask_b = offs_b < batch
+    lens = tl.load(kv_indptr + offs_b + 1, mask=mask_b, other=0) - tl.load(
+        kv_indptr + offs_b, mask=mask_b, other=0
+    )
+    if USE_FORCED:
+        splits = forced_kv_splits
+    else:
+        splits = tl.maximum(tl.load(num_kv_splits + offs_b, mask=mask_b, other=1), 1)
+    split_len = tl.cdiv(tl.cdiv(lens, splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
+    reuse_tokens = tl.sum(tl.minimum(lens, split_len))
+    tl.store(flag, (reuse_tokens >= L2_KV_TOKENS).to(tl.int32))
+
+
+@triton.jit
 def _fwd_grouped_kernel_stage1(
     Q,
     K_Buffer,
@@ -629,10 +665,19 @@ def _fwd_grouped_kernel_stage1(
     SPLIT_STRIDE: tl.constexpr = 0,
     V_TOKENS_LAST: tl.constexpr = False,
     HEAD_TILES_FIRST: tl.constexpr = False,
+    head_tiles_first_flag=None,
 ):
     if HEAD_TILES_FIRST:
-        cur_head_id = tl.program_id(0)
-        cur_batch = tl.program_id(1)
+        # Launched on a (head_tiles, batch, splits) grid; _head_tiles_first_flag
+        # decided whether the tiles of a request really go first.
+        if tl.load(head_tiles_first_flag) != 0:
+            cur_head_id = tl.program_id(0)
+            cur_batch = tl.program_id(1)
+        else:
+            # the same block order as a (batch, head_tiles, splits) launch
+            launch_id = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
+            cur_batch = launch_id % tl.num_programs(1)
+            cur_head_id = launch_id // tl.num_programs(1)
     else:
         cur_batch = tl.program_id(0)
         cur_head_id = tl.program_id(1)
@@ -984,6 +1029,20 @@ def _decode_grouped_att_m_fwd(
     )
     if head_tiles_first:
         grid = (head_tiles, batch, split_programs)
+        flag = torch.empty((1,), dtype=torch.int32, device=q.device)
+        _head_tiles_first_flag[(1,)](
+            kv_indptr,
+            num_kv_splits,
+            flag,
+            batch,
+            forced_kv_splits,
+            USE_FORCED=forced_kv_splits > 0,
+            BATCH_POW2=triton.next_power_of_2(batch),
+            MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            L2_KV_TOKENS=current_arch().l2_cache_bytes
+            // (Lk * k_buffer.element_size()),
+        )
+        extra_kargs["head_tiles_first_flag"] = flag
     else:
         grid = (batch, head_tiles, split_programs)
 

@@ -1086,8 +1086,12 @@ class TestTritonAttention(CustomTestCase):
     def test_grouped_decode_attention_mla(self):
         """MLA decode (has_mla=True reads V out of the K load) against an fp32
         reference, over paged addressing, permuted kv_indices, uneven lengths and
-        the looped-split launch; the head-tile-first grid must give the same bits
-        as the batch-first one."""
+        the looped-split launch. The head-tile-first launch must give the same bits as
+        the batch-first one, both when the kernel keeps the head-tile-first order and
+        when it falls back to the batch-first order because the KV fits in L2."""
+        from types import SimpleNamespace
+        from unittest import mock
+
         from sglang.kernels.ops.attention import decode_attention as da
 
         device = get_device()
@@ -1113,11 +1117,12 @@ class TestTritonAttention(CustomTestCase):
                 kv_indices = torch.randperm(total, device=device)
                 num_kv_splits = torch.clamp((lens + 31) // 32, max=max_kv_splits)
 
-                def run(head_tiles_first):
+                def run(head_tiles_first, l2_cache_bytes=0):
                     old = da._head_tiles_first
                     da._head_tiles_first = lambda batch, head_tiles, core_count: (
                         head_tiles_first
                     )
+                    arch = SimpleNamespace(l2_cache_bytes=l2_cache_bytes)
                     try:
                         o = torch.zeros(B, H_Q, D_V, dtype=dtype, device=device)
                         attn_logits = torch.empty(
@@ -1128,28 +1133,33 @@ class TestTritonAttention(CustomTestCase):
                         attn_lse = torch.empty(
                             (B, H_Q, max_kv_splits), dtype=torch.float32, device=device
                         )
-                        decode_attention_fwd_grouped(
-                            q,
-                            k_buffer,
-                            k_buffer[..., :D_V],
-                            o,
-                            kv_indptr,
-                            kv_indices,
-                            attn_logits,
-                            attn_lse,
-                            num_kv_splits.to(torch.int32),
-                            max_kv_splits,
-                            D**-0.5,
-                            1.0,
-                            has_mla=True,
-                            page_size=page_size,
-                        )
+                        with mock.patch.object(da, "current_arch", return_value=arch):
+                            decode_attention_fwd_grouped(
+                                q,
+                                k_buffer,
+                                k_buffer[..., :D_V],
+                                o,
+                                kv_indptr,
+                                kv_indices,
+                                attn_logits,
+                                attn_lse,
+                                num_kv_splits.to(torch.int32),
+                                max_kv_splits,
+                                D**-0.5,
+                                1.0,
+                                has_mla=True,
+                                page_size=page_size,
+                            )
                         return o
                     finally:
                         da._head_tiles_first = old
 
                 o = run(head_tiles_first=False)
-                self.assertTrue(torch.equal(run(head_tiles_first=True), o))
+                # an L2 of 0 bytes keeps the head-tile-first order, 1 TiB falls back
+                for l2_cache_bytes in (0, 1 << 40):
+                    self.assertTrue(
+                        torch.equal(run(True, l2_cache_bytes=l2_cache_bytes), o)
+                    )
                 for b in range(B):
                     k = k_buffer[kv_indices[kv_indptr[b] : kv_indptr[b + 1]], 0].float()
                     p = torch.softmax(q[b].float() @ k.T * D**-0.5, dim=-1)
