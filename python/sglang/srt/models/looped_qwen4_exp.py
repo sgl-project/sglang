@@ -145,10 +145,10 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
     def _install_per_pass_caches(self) -> None:
         """Give each extra pass its own attention cache and QSA indexer.
 
-        With ``share_cache`` every pass reads and writes the physical layer's
-        cache, so pass ``p >= 1`` overwrites pass 0's attention state and its
-        sparse-indexer buffer. The reference vLLM plugin avoids this by keeping
-        the weight-bearing submodules shared while giving each pass a distinct
+        The looped layers are the same objects on every pass, so without this
+        pass ``p >= 1`` would overwrite pass 0's attention state and its
+        sparse-indexer buffer. The reference implementation keeps the
+        weight-bearing submodules shared while giving each pass a distinct
         ``Attention`` and ``QSAIndexer``; ``configs/inkling2.py`` does the same
         through ``cache_layer_id``.
 
