@@ -880,6 +880,7 @@ fn insert_params_swa<'k>(
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     }
