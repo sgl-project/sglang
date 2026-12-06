@@ -7,6 +7,7 @@ import torch
 from sglang.srt.layers.attention.triton_backend import (
     ForwardMetadata,
     TritonAttnBackend,
+    TritonMultiStepDraftBackend,
     WindowRail,
 )
 from sglang.srt.layers.radix_attention import AttentionType
@@ -370,3 +371,93 @@ def test_replicated_draft_metadata_and_writes_share_physical_ids():
         assert indices.data_ptr() == address
         torch.testing.assert_close(indices, batch.out_cache_loc)
         torch.testing.assert_close(stored[indices], values)
+
+
+def _make_multistep_step_backend(**overrides):
+    backend = TritonAttnBackend.__new__(TritonAttnBackend)
+    defaults = {
+        "dllm_attention": None,
+        "runs_decode": True,
+        "num_head": 4,
+        "max_kv_splits": 4,
+        "v_head_dim": 64,
+        "extra_v_head_dims": (32,),
+        "lean_total_programs": 8,
+        "lean_block_m": 16,
+        "lean_v_head_dim": 64,
+        "device": "cpu",
+        "skip_prefill": True,
+        "is_draft_runner": False,
+        "max_kv_len": 128,
+        "num_draft_tokens": 1,
+        "mla_dcp_window_verify": None,
+        "window_lengths": {},
+        "window_write_sub_pools": {},
+    }
+    defaults.update(overrides)
+    for k, v in defaults.items():
+        setattr(backend, k, v)
+    return backend
+
+
+def _make_multistep_backend(backends, steps=4):
+    multi = TritonMultiStepDraftBackend.__new__(TritonMultiStepDraftBackend)
+    multi.attn_backends = backends
+    multi.speculative_num_steps = steps
+    multi.device = "cpu"
+    multi.topk = 1
+    multi.max_kv_len = 128
+    multi.window_rail = False
+    multi.sliding_window_size = None
+    return multi
+
+
+def _decode_scratch_ptrs(backend):
+    tensors = [
+        backend.cuda_graph_attn_logits,
+        backend.cuda_graph_attn_lse,
+        backend.cuda_graph_lean_Mp,
+        backend.cuda_graph_lean_Lp,
+        backend.cuda_graph_lean_Op,
+        backend.cuda_graph_lean_locks,
+        *(
+            backend.cuda_graph_extra_attn_logits[w]
+            for w in sorted(backend.cuda_graph_extra_attn_logits)
+        ),
+    ]
+    return [t.data_ptr() for t in tensors]
+
+
+def test_multistep_draft_shares_decode_scratch_and_rebinds_on_recapture():
+    backends = [_make_multistep_step_backend() for _ in range(3)]
+    multi = _make_multistep_backend(backends, steps=4)
+
+    multi.init_cuda_graph_state(2, 8)
+    first_ptrs = _decode_scratch_ptrs(backends[0])
+    for step, backend in enumerate(backends):
+        assert _decode_scratch_ptrs(backend) == first_ptrs
+        assert (
+            backend.cuda_graph_kv_indices.data_ptr()
+            == multi.cuda_graph_kv_indices[step].data_ptr()
+        )
+    assert len({id(b.cuda_graph_extra_attn_logits) for b in backends}) == len(backends)
+    assert len({b.cuda_graph_kv_indices.data_ptr() for b in backends}) == len(backends)
+
+    # Recapturing at a larger token budget reallocates once and rebinds every step.
+    multi.init_cuda_graph_state(2, 16)
+    second_ptrs = _decode_scratch_ptrs(backends[0])
+    assert backends[0].cuda_graph_attn_logits.shape[0] == 16
+    assert all(a != b for a, b in zip(first_ptrs, second_ptrs))
+    for backend in backends:
+        assert _decode_scratch_ptrs(backend) == second_ptrs
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("runs_decode", False), ("max_kv_splits", 8)]
+)
+def test_multistep_draft_rejects_mismatched_scratch_geometry(field, value):
+    backends = [_make_multistep_step_backend() for _ in range(3)]
+    setattr(backends[-1], field, value)
+    multi = _make_multistep_backend(backends, steps=4)
+    with pytest.raises(AssertionError, match="decode scratch mismatch"):
+        multi.init_cuda_graph_state(2, 8)
