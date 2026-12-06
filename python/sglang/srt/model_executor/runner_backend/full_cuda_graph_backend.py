@@ -17,7 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -196,7 +196,17 @@ class FullCudaGraphBackend(BaseGraphBackend):
         if self._reuse_output_buffer and self._output_buffer is None:
             # Prefill captures the largest shape first and replays one shape at
             # a time, so all graphs can share this eager-tail input buffer.
-            self._output_buffer = _allocate_output_buffer(warmup_output)
+            # Overwritten on every replay, so pause without CPU backup.
+            alloc_ctx = (
+                self._memory_saver_adapter.region(
+                    tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=False
+                )
+                if self._memory_saver_adapter is not None
+                and self._memory_saver_adapter.enabled
+                else nullcontext()
+            )
+            with alloc_ctx:
+                self._output_buffer = _allocate_output_buffer(warmup_output)
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
