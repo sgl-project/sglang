@@ -1,14 +1,18 @@
-"""End-to-end CUDA-graph coverage for linear and tree UNO decoding.
+"""End-to-end graph coverage for linear UNO on CUDA and Ascend and tree UNO on CUDA.
 
 The test runs both modes on the same prompts. Linear UNO alternates
 LoRA-draft and clean-target variants in one graph runner. Tree UNO uses a
 private LoRA-draft runner before native EAGLE tree verification. Besides the
 generation contract, short greedy comparisons guard lossless output parity
 with autoregressive decoding, and stochastic requests guard nontrivial TPF for
-both linear and tree sampling on a small, fixed GSM8K sample.
+both CUDA modes on a small, fixed GSM8K sample. On Ascend, each greedy and
+stochastic linear decode step must replay both graph variants.
 """
 
+import io
 import os
+import re
+import time
 import unittest
 from typing import NamedTuple
 from unittest.mock import patch
@@ -16,13 +20,14 @@ from unittest.mock import patch
 import requests
 from huggingface_hub import snapshot_download
 
-from sglang.srt.utils import kill_process_tree
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_npu
+from sglang.test.ci.ci_register import register_cuda_ci, register_npu_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(
@@ -30,6 +35,8 @@ register_cuda_ci(
     stage="extra-a",
     runner_config="1-gpu-large",
 )
+register_npu_ci(est_time=360, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=360, suite="nightly-test-1-npu-a3", nightly=True)
 
 MODEL = "Qwen/Qwen3-8B"
 DEFAULT_UNO_LORA_REPO = "s-sahoo/uno-qwen3-8B"
@@ -44,6 +51,9 @@ MAX_NEW_TOKENS = 128
 PARITY_TOKENS = 32
 # One LoRA draft forward plus one clean verification forward.
 FORWARDS_PER_UNO_CYCLE = 2
+GRAPH_REPLAY = re.compile(
+    r"Decode graph replay: .* mode=TARGET_VERIFY raw_bs=(\d+) .* variant=(lora|nolora)\b"
+)
 PROMPTS = (
     (
         "Question: Janet's ducks lay 16 eggs per day. She eats three for "
@@ -124,25 +134,28 @@ class TestUnoCudaGraph(CustomTestCase):
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.adapter_path = _resolve_uno_lora_path()
+        cls.on_npu = is_npu()
 
     def _server_args(self, config: _UnoConfig | None) -> list[str]:
         args = [
             "--dtype",
             "bfloat16",
             "--attention-backend",
-            "fa3",
+            "ascend" if self.on_npu else "fa3",
             "--max-running-requests",
             str(len(PROMPTS)),
             "--cuda-graph-max-bs-decode",
             str(len(PROMPTS)),
             "--mem-fraction-static",
             "0.7",
-            "--page-size",
-            "1",
             "--disable-radix-cache",
             "--random-seed",
             "17",
         ]
+        if self.on_npu:
+            args.extend(["--cuda-graph-backend-decode", "full"])
+        else:
+            args.extend(["--page-size", "1"])
         if config is not None:
             args.extend(
                 [
@@ -169,32 +182,73 @@ class TestUnoCudaGraph(CustomTestCase):
                 timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
                 other_args=self._server_args(None),
             )
-            return self._run_greedy_output_ids()
+            output_ids, _ = self._run_greedy_output_ids()
+            return output_ids
         finally:
             if process is not None:
-                kill_process_tree(process.pid)
+                terminate_and_kill_process_tree(process)
 
     def _run_config(self, config: _UnoConfig) -> tuple[float, list[list[int]]]:
         process = None
+        graph_log = io.StringIO() if self.on_npu else None
+        args = self._server_args(config)
+        if graph_log is not None:
+            # Count only the test requests' verify steps. The health check
+            # generates a single token in prefill.
+            args.append("--skip-server-warmup")
         try:
             process = popen_launch_server(
                 MODEL,
                 self.base_url,
                 timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-                other_args=self._server_args(config),
+                other_args=args,
+                env=(
+                    {"SGLANG_LOG_DECODE_GRAPH_KEY": "1"}
+                    if graph_log is not None
+                    else None
+                ),
+                return_stdout_stderr=(
+                    (graph_log, graph_log) if graph_log is not None else None
+                ),
             )
-            greedy_output_ids = self._run_greedy_output_ids()
-            tpf = self._run_generation_contract(config)
+            greedy_output_ids, greedy_verify_ct = self._run_greedy_output_ids()
+            if graph_log is not None:
+                self._assert_graph_replays(graph_log, greedy_verify_ct, "greedy")
+            tpf, sampling_verify_ct = self._run_generation_contract(config)
+            if graph_log is not None:
+                self._assert_graph_replays(
+                    graph_log,
+                    greedy_verify_ct + sampling_verify_ct,
+                    "greedy and sampling",
+                )
             return tpf, greedy_output_ids
         finally:
             if process is not None:
-                kill_process_tree(process.pid)
+                terminate_and_kill_process_tree(process)
 
-    def _run_greedy_output_ids(self) -> list[list[int]]:
+    def _assert_graph_replays(
+        self, log: io.StringIO, verify_ct: int, phase: str
+    ) -> None:
+        self.assertGreater(verify_ct, 0, f"{phase}: no verify steps")
+        expected = {"lora": verify_ct, "nolora": verify_ct}
+        # A replay can serve multiple requests. Count real batch rows to match
+        # the sum of per-request verify counts. Allow the log reader to catch up.
+        deadline = time.monotonic() + 10
+        while True:
+            replayed = {"lora": 0, "nolora": 0}
+            for raw_bs, variant in GRAPH_REPLAY.findall(log.getvalue()):
+                replayed[variant] += int(raw_bs)
+            if replayed == expected or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(replayed, expected, f"{phase}: replayed UNO rows by variant")
+
+    def _run_greedy_output_ids(self) -> tuple[list[list[int]], int]:
         # A list-valued request can be admitted with different prefill batch
         # shapes across server launches. Run each parity prompt at BS1 so the
         # AR and UNO comparisons use the same execution shape.
         output_ids = []
+        verify_ct = 0
         for prompt in PROMPTS:
             response = requests.post(
                 self.base_url + "/generate",
@@ -218,7 +272,8 @@ class TestUnoCudaGraph(CustomTestCase):
                 f"Wrong greedy output length for prompt {prompt!r}",
             )
             output_ids.append(result["output_ids"])
-        return output_ids
+            verify_ct += result["meta_info"].get("spec_verify_ct", 0)
+        return output_ids, verify_ct
 
     def _assert_ar_parity(
         self,
@@ -234,7 +289,7 @@ class TestUnoCudaGraph(CustomTestCase):
                 f"{PARITY_TOKENS} tokens for prompt {prompt!r}",
             )
 
-    def _run_generation_contract(self, config: _UnoConfig) -> float:
+    def _run_generation_contract(self, config: _UnoConfig) -> tuple[float, int]:
         server_info = requests.get(self.base_url + "/server_info", timeout=30).json()
         self.assertEqual(
             server_info["speculative_eagle_topk"], config.speculative_eagle_topk
@@ -267,35 +322,41 @@ class TestUnoCudaGraph(CustomTestCase):
         self.assertEqual(len(results), len(PROMPTS))
         total_completion_tokens = 0
         total_verify_ct = 0
+        total_correct_drafts = 0
         for result in results:
             self.assertTrue(result["text"].strip())
             meta_info = result["meta_info"]
             self.assertEqual(meta_info["completion_tokens"], MAX_NEW_TOKENS)
             total_completion_tokens += meta_info["completion_tokens"]
             total_verify_ct += meta_info.get("spec_verify_ct", 0)
+            total_correct_drafts += meta_info.get("spec_num_correct_drafts", 0)
 
         self.assertGreater(
             total_verify_ct, 0, f"{config.name} performed no verify steps"
         )
         total_forwards = FORWARDS_PER_UNO_CYCLE * total_verify_ct
         tpf = total_completion_tokens / total_forwards
-        self.assertGreater(
-            tpf,
-            1.5,
-            f"{config.name} did not advance beyond autoregressive decoding: {tpf=}",
-        )
-        return tpf
+        if self.on_npu:
+            self.assertGreater(total_correct_drafts, 0, "no UNO draft tokens accepted")
+        else:
+            self.assertGreater(
+                tpf,
+                1.5,
+                f"{config.name} did not advance beyond autoregressive decoding: {tpf=}",
+            )
+        return tpf, total_verify_ct
 
     def test_ar_parity_and_nontrivial_tpf(self):
         ar_output_ids = self._run_ar_reference()
 
         linear_tpf, linear_output_ids = self._run_config(LINEAR_CONFIG)
         self._assert_ar_parity("Linear", linear_output_ids, ar_output_ids)
+        print(f"UNO GSM8K sample: {linear_tpf=:.3f}")
 
-        tree_tpf, tree_output_ids = self._run_config(TREE_CONFIG)
-        self._assert_ar_parity("Tree", tree_output_ids, ar_output_ids)
-
-        print(f"UNO GSM8K sample: {linear_tpf=:.3f}, {tree_tpf=:.3f}")
+        if not self.on_npu:
+            tree_tpf, tree_output_ids = self._run_config(TREE_CONFIG)
+            self._assert_ar_parity("Tree", tree_output_ids, ar_output_ids)
+            print(f"UNO GSM8K sample: {tree_tpf=:.3f}")
 
 
 if __name__ == "__main__":

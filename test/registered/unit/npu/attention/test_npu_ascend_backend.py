@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """
 Unit tests for the Ascend attention backends.
 """
@@ -30,6 +31,88 @@ from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+
+backend_mod = sys.modules[AscendAttnBackend.__module__]
+
+
+class TestUnoGraphKvLengths(unittest.TestCase):
+    def apply_metadata(self, kind, prefixes, host_lengths, *, capture):
+        bs = len(prefixes)
+        seq_lens = torch.tensor(prefixes, dtype=torch.int32)
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros((bs, 8), dtype=torch.int32),
+            seq_lens=seq_lens,
+            seq_lens_cpu_list=list(prefixes),
+        )
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.graph_metadata = {bs: metadata}
+        backend.dense_mla_dcp_target = False
+        backend.dsa_dcp_target = False
+        backend.use_flash_mla = False
+        backend.use_paged_mtp = False
+        backend.use_quant_flash_attn = False
+        backend.is_hybrid_swa = False
+        backend.use_sliding_window_kv_pool = False
+        backend.speculative_num_draft_tokens = 8
+        backend.page_size = 16
+        backend.max_num_pages = 8
+        backend.req_to_token = torch.arange(128, dtype=torch.int32).view(1, -1)
+        mode = SimpleNamespace(
+            is_target_verify=lambda: True, is_decode_or_idle=lambda: False
+        )
+        backend._apply_cuda_graph_metadata(
+            bs=bs,
+            req_pool_indices=torch.zeros(bs, dtype=torch.int64),
+            seq_lens=seq_lens,
+            seq_lens_cpu=(
+                torch.tensor(host_lengths, dtype=torch.int32)
+                if host_lengths is not None
+                else None
+            ),
+            forward_mode=mode,
+            spec_info=SimpleNamespace(spec_input_type=kind),
+            in_capture=capture,
+        )
+        return metadata
+
+    def test_capture_includes_query_block_in_fia_host_lengths(self):
+        # Q=8 must be matched by KV=8, even when capture's dummy prefix is 0.
+        for kind in (
+            backend_mod.SpecInputType.UNO_DRAFT,
+            backend_mod.SpecInputType.UNO_VERIFY,
+        ):
+            for bs in (1, 64):
+                with self.subTest(kind=kind, bs=bs):
+                    metadata = self.apply_metadata(
+                        kind, [0] * bs, [0] * bs, capture=True
+                    )
+                    self.assertEqual(metadata.seq_lens_cpu_list, [8] * bs)
+                    self.assertEqual(metadata.seq_lens.tolist(), [8] * bs)
+
+    def test_replay_does_not_add_query_width_to_final_host_lengths(self):
+        for kind in (
+            backend_mod.SpecInputType.UNO_DRAFT,
+            backend_mod.SpecInputType.UNO_VERIFY,
+        ):
+            with self.subTest(kind=kind):
+                metadata = self.apply_metadata(kind, [9, 25], [17, 33], capture=False)
+                self.assertEqual(metadata.seq_lens_cpu_list, [17, 33])
+                self.assertEqual(metadata.seq_lens.tolist(), [17, 33])
+                # Host lengths and the block table must agree at page boundaries.
+                self.assertEqual(metadata.block_tables[1, :3].tolist(), [0, 1, 2])
+
+    def test_uno_replay_without_host_mirror_uses_device_lengths(self):
+        metadata = self.apply_metadata(
+            backend_mod.SpecInputType.UNO_VERIFY, [9], None, capture=False
+        )
+        self.assertEqual(metadata.seq_lens.tolist(), [17])
+        self.assertEqual(metadata.seq_lens_cpu_list, [9])
+
+    def test_dflash_host_length_behavior_is_preserved(self):
+        metadata = self.apply_metadata(
+            backend_mod.SpecInputType.DFLASH_VERIFY, [9], [17], capture=False
+        )
+        self.assertEqual(metadata.seq_lens_cpu_list, [17])
 
 
 class TestSparseKVGraphCapacity(CustomTestCase):
