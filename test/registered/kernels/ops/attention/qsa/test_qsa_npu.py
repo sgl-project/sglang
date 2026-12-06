@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
@@ -34,6 +35,26 @@ def runtime_context():
         yield
     finally:
         reset_context()
+
+
+def test_group_rope_preserves_attention_position(runtime_context):
+    config = SimpleNamespace(
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        hidden_size=64,
+    )
+    attention_rope = RotaryEmbedding(64, 64, 32, 10000, True, torch.float32)
+    indexer = QSAIndexer(config, layer_id=0, rotary_emb=attention_rope)
+    attention_rope.get_cos_sin_with_position(torch.tensor([17]))
+    cos, sin = attention_rope.position_cos.clone(), attention_rope.position_sin.clone()
+    # A padded compression group reads position zero between attention layers.
+    key = torch.ones(1, 1, 64)
+    torch.testing.assert_close(indexer.apply_rope(torch.tensor([0]), key), key)
+    torch.testing.assert_close(attention_rope.position_cos, cos)
+    torch.testing.assert_close(attention_rope.position_sin, sin)
 
 
 def _index_keys(count):
