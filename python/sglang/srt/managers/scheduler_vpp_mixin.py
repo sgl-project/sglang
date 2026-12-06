@@ -297,6 +297,9 @@ class SchedulerVPPMixin(SchedulingVPPCore):
                 plan = self.get_new_batch_prefill(self.running_batch)
         finally:
             self._vpp_admit_manifest = None
+            # Slot history belongs to last_mbs. Do not leave its temporary
+            # alias in the generic idle predicate after admission.
+            self.last_batch = None
         batch = plan.batch_to_run
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
         if (
@@ -345,7 +348,12 @@ class SchedulerVPPMixin(SchedulingVPPCore):
                 or int(proxy.tensors["vpp_stage_id"]) != action.stage_id
             ):
                 raise RuntimeError("VPP stage input identity mismatch")
-        result, event, send_work = self._pp_launch_vpp_stage(action, batch, proxy)
+        try:
+            result, event, send_work = self._pp_launch_vpp_stage(action, batch, proxy)
+        finally:
+            # A later completion can replace last_mbs[slot_id] while this
+            # alias still holds a retired batch with finished PD requests.
+            self.last_batch = None
         self._pp_vpp_stage_events[(action.batch_seq, action.stage_id)] = event
         return True, send_work
 

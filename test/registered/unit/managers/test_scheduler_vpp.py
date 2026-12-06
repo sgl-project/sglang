@@ -8,6 +8,7 @@ import unittest
 from array import array
 from collections import deque
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1947,6 +1948,50 @@ class TestSchedulingVPPCore(CustomTestCase):
 
 
 class TestSchedulerVPP(CustomTestCase):
+    def test_admission_releases_history_alias_even_when_planning_fails(self):
+        """Admission must not keep retired PD requests in the idle predicate."""
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                old = SimpleNamespace(reqs=[SimpleNamespace(rid="old")])
+                running = SimpleNamespace(reqs=[])
+                scheduler = SchedulerVPPMixin()
+                scheduler.__dict__.update(
+                    mbs=[None, None],
+                    running_mbs=[running, running],
+                    last_mbs=[old, None],
+                    mb_metadata=[None, None],
+                    chunked_reqs=[],
+                    process_pending_chunked_abort=lambda: None,
+                    dp_attn_adapter=SimpleNamespace(
+                        maybe_prepare_mlp_sync_batch=lambda value: value
+                    ),
+                    ngram_embedding_manager=SimpleNamespace(
+                        prepare_for_forward=lambda value, **kwargs: value
+                    ),
+                )
+
+                def process_chunk(*, last_batch, running_batch):
+                    self.assertIs(last_batch, old)
+                    self.assertIs(running_batch, running)
+
+                def plan(running_batch):
+                    if fail:
+                        raise RuntimeError("planning failed")
+                    return SimpleNamespace(
+                        batch_to_run=None, running_batch=running_batch
+                    )
+
+                scheduler.process_prefill_chunk = process_chunk
+                scheduler.get_new_batch_prefill = plan
+                owners = [None, None]
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "planning failed"):
+                        scheduler._pp_vpp_prepare_wavefront_batch(0, owners)
+                else:
+                    scheduler._pp_vpp_prepare_wavefront_batch(0, owners)
+                self.assertIsNone(scheduler.last_batch)
+                self.assertIs(scheduler.last_mbs[0], old)
+
     def test_wavefront_batch_does_not_publish_a_parked_chunk(self):
         for chunk_runs in (False, True):
             with self.subTest(chunk_runs=chunk_runs):
@@ -2102,6 +2147,119 @@ class TestSchedulerVPP(CustomTestCase):
 
 
 class TestNativeVPPAdapter(CustomTestCase):
+    def _bind_idle_predicate(self, scheduler):
+        """Run the production idle methods without importing the GPU scheduler."""
+        from sglang.srt.managers.scheduler_components.request_list import ListKind
+
+        source = Path(inspect.getfile(SchedulerVPPMixin)).with_name("scheduler.py")
+        definition = next(
+            node
+            for node in ast.parse(source.read_text()).body
+            if isinstance(node, ast.ClassDef) and node.name == "Scheduler"
+        )
+        methods = [
+            node
+            for node in definition.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name
+            in ("is_fully_idle", "_pp_microbatches_drained", "_pending_results")
+        ]
+        namespace = {
+            "ListKind": ListKind,
+            "DisaggregationMode": DisaggregationMode,
+            "get_parallel": lambda: SimpleNamespace(pp_size=2),
+            "get_schedule": lambda: SimpleNamespace(launches_before_result=False),
+        }
+        exec(
+            compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
+            namespace,
+        )
+        for method in methods:
+            setattr(scheduler, method.name, namespace[method.name].__get__(scheduler))
+        scheduler.__dict__.update(
+            request_lists=lambda: {
+                ListKind.PD_SENDING: scheduler.disagg_prefill_transfer_queue,
+                ListKind.CHUNKED: scheduler.chunked_reqs,
+            },
+            request_receiver=SimpleNamespace(has_pending=lambda: False),
+            disagg_prefill_transfer_queue=[],
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            uocr_runtime=None,
+            enable_hierarchical_cache=False,
+            enable_lmcache=False,
+            enable_unified_cache_external_linker=False,
+        )
+
+    def test_reused_slot_drains_without_losing_pending_pd_transfer(self):
+        """A stale history alias must not block flush after PD actually drains."""
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                scheduler, req, batch, storage, _, _, _ = (
+                    self._window_completion_fixture()
+                )
+                completion_device = scheduler.device_module
+                batch.is_empty = lambda: False
+                empty = SimpleNamespace(reqs=[], is_empty=lambda: True)
+                old = SimpleNamespace(reqs=[req], is_empty=lambda: False)
+                scheduler.last_mbs[0] = old
+                scheduler.running_mbs = [empty, empty]
+                scheduler.pp_group = SimpleNamespace(rank_in_group=0)
+                scheduler.attn_tp_group = SimpleNamespace(rank_in_group=0)
+                scheduler._vpp_layout = VPPLayout(40, 2, virtual_stages=2)
+                scheduler._pp_vpp_stage_events = {}
+                scheduler.forward_stream_ctx = nullcontext()
+                scheduler.forward_stream = _Stream()
+                scheduler.schedule_stream = _Stream()
+                scheduler.pp_comm_stream_ctx = nullcontext()
+                scheduler._pp_vpp_runtime_epoch = 1
+                scheduler._pp_vpp_control_layout_digest = "layout"
+                scheduler.device_module = SimpleNamespace(
+                    Event=_Event, current_stream=lambda: _Stream()
+                )
+                batch._vpp_fixed_manifest = {}
+
+                def forward(*args, **kwargs):
+                    self.assertIs(scheduler.last_batch, old)
+                    if fail:
+                        raise RuntimeError("forward failed")
+                    return SimpleNamespace(
+                        pp_hidden_states_proxy_tensors=PPProxyTensors(
+                            {"hidden_states": torch.ones(1, 2)}
+                        )
+                    )
+
+                scheduler.tp_worker = SimpleNamespace(forward_batch_generation=forward)
+                scheduler._pp_vpp_activation_group = lambda rank: SimpleNamespace(
+                    send_tensor_dict=lambda *args, **kwargs: []
+                )
+                self._bind_idle_predicate(scheduler)
+                scheduler.disagg_prefill_transfer_queue.append(req)
+                action = PipelineWavefrontAction(
+                    tick=0, batch_seq=0, slot_id=0, stage_id=0, physical_rank=0
+                )
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "forward failed"):
+                        scheduler._pp_vpp_execute_wavefront_action(
+                            action, [0, None], None
+                        )
+                    self.assertIsNone(scheduler.last_batch)
+                    self.assertIs(scheduler.last_mbs[0], old)
+                    continue
+                scheduler._pp_vpp_execute_wavefront_action(action, [0, None], None)
+                self.assertFalse(scheduler.is_fully_idle())
+                # Completion replaces slot history before PD transfer finishes.
+                scheduler.device_module = completion_device
+                with patch(
+                    "sglang.srt.mem_cache.allocation._storage", return_value=storage
+                ):
+                    scheduler._pp_vpp_finalize_rank_local_batch(0, [0, None], {})
+                self.assertIs(scheduler.last_mbs[0], batch)
+                self.assertIsNot(batch, old)
+                scheduler.chunked_reqs.clear()
+                self.assertFalse(scheduler.is_fully_idle())
+                scheduler.disagg_prefill_transfer_queue.clear()
+                self.assertTrue(scheduler.is_fully_idle())
+
     def test_physical_last_rank_samples_only_at_global_final_stage(self):
         """The last physical rank's earlier passes must return activations."""
         samples = []
