@@ -2312,6 +2312,14 @@ class Scheduler(
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
+        if self.disagg_prefill_bootstrap_queue is not None:
+            close_notify = getattr(
+                self.disagg_prefill_bootstrap_queue.kv_manager,
+                "close_bootstrap_notify_worker",
+                None,
+            )
+            if close_notify is not None:
+                close_notify()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
@@ -3033,6 +3041,14 @@ class Scheduler(
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
             mm_receiver=self.mm_receiver,
+            notify_encoder_failure=(
+                self.disagg_prefill_bootstrap_queue.kv_manager.fail_before_sender
+                if get_disagg().language_only
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+                and get_disagg().disaggregation_decode_allocation_policy
+                == "prefill_complete"
+                else None
+            ),
             model_config=self.model_config,
             max_recv_per_poll=self.max_recv_per_poll,
             request_retirer=self.request_retirer,

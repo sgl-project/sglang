@@ -23,6 +23,10 @@ class BootstrapRoom(msgspec.Struct):
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    failed_notified: list[Endpoint] = []
+    # Count failed async replay attempts per endpoint without recording delivery.
+    failed_retry_counts: dict[Endpoint, int] = msgspec.field(default_factory=dict)
+    failure_status_code: int | None = None
     expires_at: float = 0.0
     # The transfer succeeded and decode has been told; the owner has not
     # released the room yet.
@@ -34,8 +38,9 @@ class BootstrapRoom(msgspec.Struct):
 
 
 class DeferredBootstrap:
-    def __init__(self, timeout: float):
+    def __init__(self, timeout: float, max_failed_notify_retries: int = 3):
         self.timeout = timeout
+        self.max_failed_notify_retries = max_failed_notify_retries
         self.rooms: dict[int, BootstrapRoom] = {}
         self.lock = threading.Lock()
         self._next_cleanup = 0.0
@@ -96,6 +101,7 @@ class DeferredBootstrap:
                     state.next_endpoints = state.next_endpoints + [endpoint]
                 return None
             if endpoint in state.endpoints:
+                state.failed_retry_counts.pop(endpoint, None)
                 return self._notification(state, [endpoint])
             if not state.endpoints:
                 state.fan_in = fan_in
@@ -131,14 +137,146 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             return state is not None and state.owner is not None and state.concluded
 
-    def fail(self, room: int) -> BootstrapNotification:
+    def fail(
+        self,
+        room: int,
+        *,
+        unowned_only: bool = False,
+        status_code: int | None = None,
+    ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
+            if unowned_only and state.owner is not None:
+                # A rejected encoder request never owned an active sender.
+                return None
             if state.failed or state.concluded:
                 # Decode already holds a concluded transfer's Success.
                 return None
             state.failed = True
+            state.failure_status_code = status_code
+            if state.owner is None:
+                state.expires_at = time.monotonic() + self.timeout
             return self._notification(state, state.endpoints)
+
+    def failure_status_code_for(self, room: int) -> int | None:
+        with self.lock:
+            state = self.rooms.get(room)
+            return state.failure_status_code if state is not None else None
+
+    def room_state_for(self, room: int) -> BootstrapRoom | None:
+        with self.lock:
+            return self.rooms.get(room)
+
+    def is_current_failed_room(
+        self, room: int, expected_state: BootstrapRoom, endpoint: Endpoint
+    ) -> bool:
+        """Whether `expected_state` is still the active failed room for `endpoint`."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return (
+                state is expected_state and state.failed and endpoint in state.endpoints
+            )
+
+    def has_recorded_failure_for(self, room: int, endpoint: Endpoint) -> bool:
+        """Whether `endpoint` is registered on a failed room that replay can recover."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and state.failed and endpoint in state.endpoints
+
+    def mark_failed_notified(
+        self,
+        room: int,
+        endpoint: Endpoint,
+        *,
+        expected_state: BootstrapRoom | None = None,
+    ) -> None:
+        with self.lock:
+            state = self.rooms.get(room)
+            if (
+                state is not None
+                and (expected_state is None or state is expected_state)
+                and state.failed
+                and endpoint not in state.failed_notified
+            ):
+                state.failed_notified = state.failed_notified + [endpoint]
+
+    def pending_failures_for(
+        self,
+        endpoint: Endpoint,
+        limit: int,
+        *,
+        exclude_rooms: set[int] | None = None,
+    ) -> tuple[list[tuple[int, int | None, BootstrapRoom]], bool]:
+        """Return up to `limit` un-notified failed rooms subscribed by `endpoint`,
+        plus whether more remain."""
+        now = time.monotonic()
+        with self.lock:
+            items: list[tuple[int, int | None, BootstrapRoom]] = []
+            has_more = False
+            for room, state in self.rooms.items():
+                if exclude_rooms is not None and room in exclude_rooms:
+                    continue
+                if (
+                    state.failed
+                    and (state.owner is not None or state.expires_at > now)
+                    and endpoint in state.endpoints
+                    and endpoint not in state.failed_notified
+                    and state.failed_retry_counts.get(endpoint, 0)
+                    < self.max_failed_notify_retries
+                ):
+                    if len(items) >= limit:
+                        has_more = True
+                        break
+                    items.append((room, state.failure_status_code, state))
+            return items, has_more
+
+    def pending_failure_endpoints(
+        self, active: set[Endpoint], limit: int
+    ) -> list[Endpoint]:
+        """Return up to `limit` endpoints not in `active` that have un-notified
+        failed rooms."""
+        now = time.monotonic()
+        with self.lock:
+            endpoints: list[Endpoint] = []
+            seen = set(active)
+            for state in self.rooms.values():
+                if not state.failed or (
+                    state.owner is None and state.expires_at <= now
+                ):
+                    continue
+                for ep in state.endpoints:
+                    if (
+                        ep not in seen
+                        and ep not in state.failed_notified
+                        and state.failed_retry_counts.get(ep, 0)
+                        < self.max_failed_notify_retries
+                    ):
+                        seen.add(ep)
+                        endpoints.append(ep)
+                        if len(endpoints) >= limit:
+                            return endpoints
+            return endpoints
+
+    def record_failed_notify_failure(
+        self,
+        room: int,
+        endpoint: Endpoint,
+        *,
+        expected_state: BootstrapRoom | None = None,
+    ) -> bool:
+        """Record a failed async failure-wakeup attempt; return True while retries remain."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if (
+                state is None
+                or (expected_state is not None and state is not expected_state)
+                or not state.failed
+                or endpoint not in state.endpoints
+            ):
+                return False
+            count = state.failed_retry_counts.get(endpoint, 0) + 1
+            state.failed_retry_counts[endpoint] = count
+            return count < self.max_failed_notify_retries
 
     def cancel(self, room: int) -> None:
         """Record decode's ABORT; on a concluded room it cancels the room's

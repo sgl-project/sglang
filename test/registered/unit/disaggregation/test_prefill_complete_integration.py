@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait as wait_futures
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -45,6 +45,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
     move,
+)
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -142,10 +145,17 @@ class TestAllocationIntegration(CustomTestCase):
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
             (endpoint, msg)
         )
+        self.addCleanup(mgr.close_bootstrap_notify_worker)
         return mgr
 
     def flush(self):
-        while self.wire:
+        while True:
+            futures = list(getattr(self.prefill, "_bootstrap_notify_futures", ()))
+            if futures:
+                wait_futures(futures, timeout=5)
+                continue
+            if not self.wire:
+                break
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
@@ -224,6 +234,743 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_encoder_failure_before_sender_wakes_decode_in_either_order(self):
+        enter_scope(self, get_parallel().override(pp_rank=0))
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_complete",
+            language_only=True,
+            encoder_transfer_backend="zmq_to_scheduler",
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        ingress = SimpleNamespace(
+            mm_receiver=Mock(),
+            request_retirer=Mock(),
+            notify_encoder_failure=self.prefill.fail_before_sender,
+        )
+        for room, subscribe_first in enumerate((False, True), start=1):
+            with self.subTest(subscribe_first=subscribe_first):
+                receiver = self.receiver(room)
+                if subscribe_first:
+                    self.flush()
+                    self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+                req = Mock(
+                    bootstrap_host="prefill", bootstrap_room=room, return_logprob=False
+                )
+                ingress.mm_receiver.process_waiting_requests.return_value = (
+                    [],
+                    [(req, "Encoder timed out", 504)],
+                )
+                self.assertEqual(
+                    SchedulerRequestReceiver._apply_mm_receiver(ingress, []), []
+                )
+                ingress.request_retirer.retire_unadmitted.assert_called_with(req)
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.Failed)
+                self.assertNotIn(room, self.prefill.request_status)
+
+    def test_encoder_failure_cannot_fail_another_requests_sender(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        self.prefill.fail_before_sender(1)
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_batch_encoder_failures_do_not_block_under_decode_backpressure(self):
+        import threading
+        import time
+
+        receivers = [self.receiver(room=100 + i) for i in range(4)]
+        while self.wire:
+            endpoint, msg = self.wire.popleft()
+            ip, port = endpoint.removeprefix("tcp://").split(":")
+            self.endpoints[(ip, int(port))]._handle_bootstrap_message(msg)
+
+        release_send = threading.Event()
+        delivered = []
+        orig_send = self.prefill.send_kv_status_message
+
+        def blocked_send(**kwargs):
+            release_send.wait(timeout=5)
+            delivered.append(kwargs["bootstrap_room"])
+            return orig_send(**kwargs)
+
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=blocked_send
+        ):
+            t0 = time.monotonic()
+            for i in range(4):
+                self.prefill.fail_before_sender(100 + i)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.2)
+            release_send.set()
+            self.flush()
+
+        self.assertEqual(sorted(delivered), [100, 101, 102, 103])
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.prefill.close_bootstrap_notify_worker()
+
+    def test_stalled_bootstrap_peer_does_not_block_healthy_peer(self):
+        """A blocked send must not delay another endpoint in the same notification."""
+        stalled = threading.Event()
+        release = threading.Event()
+        healthy = threading.Event()
+
+        def send(**kwargs):
+            if kwargs["targets"] == [("stalled", 3)]:
+                stalled.set()
+                release.wait(5)
+            else:
+                healthy.set()
+
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            try:
+                self.prefill._enqueue_bootstrap_notification(
+                    1, ([("stalled", 3)], True)
+                )
+                self.assertTrue(stalled.wait(1))
+                self.prefill._enqueue_bootstrap_notification(
+                    2, ([("stalled", 3), DECODE], True)
+                )
+                self.assertTrue(healthy.wait(1))
+            finally:
+                release.set()
+                self.flush()
+
+    def test_bootstrap_backlog_is_bounded_and_shutdown_discards_it(self):
+        """Overload stays bounded; shutdown does not drain a stalled peer's backlog."""
+        entered = threading.Event()
+        release = threading.Event()
+        delivered = []
+
+        def send(**kwargs):
+            entered.set()
+            release.wait(5)
+            delivered.append(kwargs["bootstrap_room"])
+
+        self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            try:
+                self.prefill._enqueue_bootstrap_notification(1, ([DECODE], True))
+                self.assertTrue(entered.wait(1))
+                for room in range(2, 8):
+                    self.prefill._enqueue_bootstrap_notification(room, ([DECODE], True))
+                self.prefill._enqueue_bootstrap_notification(8, ([("other", 3)], True))
+                queues = self.prefill._bootstrap_notify_queues
+                self.assertEqual(len(queues), 1)
+                self.assertEqual(len(queues[DECODE]), 2)
+                futures = list(self.prefill._bootstrap_notify_futures)
+                self.prefill.close_bootstrap_notify_worker(timeout=0)
+                self.prefill._enqueue_bootstrap_notification(9, ([DECODE], True))
+            finally:
+                release.set()
+            wait_futures(futures, timeout=1)
+            self.assertEqual(delivered, [1])
+            self.assertEqual(self.prefill._bootstrap_notify_queues, {})
+
+    def test_bootstrap_notify_evicts_idle_peers_across_rotations(self):
+        """Drained peers are removed immediately so peer rotation never hits a cap."""
+        delivered = []
+
+        def send(**kwargs):
+            delivered.append((kwargs["targets"][0], kwargs["bootstrap_room"]))
+
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 4
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            for idx in range(20):
+                peer = ("decode-rotated", 10000 + idx)
+                self.prefill._enqueue_bootstrap_notification(idx, ([peer], True))
+                self.flush()
+        self.assertEqual(len(delivered), 20)
+        self.assertEqual(self.prefill._bootstrap_notify_queues, {})
+
+    def test_encoder_failure_preserves_http_status_code_in_either_order(self):
+        """A 400 encoder failure propagates status_code=400 through wakeup in both orders."""
+        # Order 1: decode subscribes before encoder failure
+        r1 = self.receiver(room=190)
+        self.flush()
+        self.prefill.fail_before_sender(190, status_code=400)
+        self.flush()
+        self.assertEqual(r1.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError) as ctx1:
+            r1.failure_exception()
+        self.assertEqual(ctx1.exception.status_code, 400)
+
+        # Order 2: encoder failure precedes decode subscription
+        self.prefill.fail_before_sender(191, status_code=400)
+        r2 = self.receiver(room=191)
+        self.flush()
+        self.assertEqual(r2.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError) as ctx2:
+            r2.failure_exception()
+        self.assertEqual(ctx2.exception.status_code, 400)
+
+    def test_bootstrap_notify_backlog_overflow_recovers_skipped_failures(self):
+        """Subscribed rooms skipped while a peer backlog is full are still woken."""
+        receivers = [self.receiver(room=200 + i) for i in range(5)]
+        self.flush()
+
+        entered = threading.Event()
+        release = threading.Event()
+        delivered = []
+
+        orig_send = self.prefill.send_kv_status_message
+
+        def slow_first_send(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            delivered.append(kwargs["bootstrap_room"])
+            return orig_send(**kwargs)
+
+        self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=slow_first_send
+        ):
+            try:
+                self.prefill.fail_before_sender(200, status_code=400)
+                self.assertTrue(entered.wait(1))
+                for room in range(201, 205):
+                    self.prefill.fail_before_sender(room, status_code=400)
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertEqual(sorted(delivered), [200, 201, 202, 203, 204])
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+            with self.assertRaises(KVTransferError) as ctx:
+                receiver.failure_exception()
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_bootstrap_replay_retries_timeout_without_marking_notified(self):
+        import zmq
+
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                room = 206 + int(recover)
+                receiver = self.receiver(room=room)
+                self.flush()
+                attempts = []
+                original_send = self.prefill._send_multipart_locked
+
+                def send(endpoint, parts, **kwargs):
+                    if endpoint != "tcp://decode:2":
+                        return
+                    state = self.prefill.deferred_bootstrap.rooms[room]
+                    attempts.append(DECODE in state.failed_notified)
+                    if len(attempts) == 1 or not recover:
+                        raise zmq.Again()
+                    original_send(endpoint, parts, **kwargs)
+
+                with patch.object(
+                    self.prefill, "_send_multipart_locked", side_effect=send
+                ):
+                    bootstrap = self.prefill.deferred_bootstrap
+                    bootstrap.fail(room, status_code=400)
+                    self.prefill._bootstrap_notify_peer_overflow = True
+                    self.prefill._enqueue_bootstrap_notification(
+                        209, ([("trigger", 3)], True)
+                    )
+                    self.flush()
+
+                expected_attempts = (
+                    [False, False]
+                    if recover
+                    else [False] * bootstrap.max_failed_notify_retries
+                )
+                self.assertEqual(attempts, expected_attempts)
+                self.assertEqual(
+                    DECODE in bootstrap.rooms[room].failed_notified, recover
+                )
+                self.assertEqual(
+                    receiver.poll(), KVPoll.Failed if recover else KVPoll.Bootstrapping
+                )
+
+    def test_late_bootstrap_retries_failed_encoder_wakeup_on_timeout(self):
+        import zmq
+
+        room = 208
+        self.prefill.fail_before_sender(room, status_code=400)
+        attempts = 0
+        original_send = self.prefill._send_multipart_locked
+
+        def send(endpoint, parts, **kwargs):
+            nonlocal attempts
+            if endpoint == "tcp://decode:2":
+                attempts += 1
+                if attempts == 1:
+                    raise zmq.Again()
+            original_send(endpoint, parts, **kwargs)
+
+        with patch.object(self.prefill, "_send_multipart_locked", side_effect=send):
+            receiver = self.receiver(room=room)
+            self.flush()
+
+        self.assertEqual(attempts, 2)
+        self.assertIn(
+            DECODE, self.prefill.deferred_bootstrap.rooms[room].failed_notified
+        )
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError) as ctx:
+            receiver.failure_exception()
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_bootstrap_registration_conflict_replies_directly_when_peer_limit_full(
+        self,
+    ):
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
+        self.prefill._bootstrap_notify_queues = {("busy", 9): deque()}
+        first = self.receiver(room=209)
+        self.flush()
+        other_decode = self.manager("decode2", 4)
+        self.endpoints[("decode2", 4)] = other_decode
+        conflict = self.receiver(room=209, decode=other_decode)
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.Bootstrapping)
+        self.assertEqual(conflict.poll(), KVPoll.Failed)
+
+    def test_bootstrap_drain_keeps_queue_when_overflow_flagged_before_cleanup(self):
+        room = 219
+        receiver = self.receiver(room=room)
+        self.flush()
+        bootstrap = self.prefill.deferred_bootstrap
+        bootstrap.fail(room, status_code=400)
+        self.prefill._bootstrap_notify_overflow_peers = set()
+        self.prefill._bootstrap_notify_executor = ThreadPoolExecutor(max_workers=1)
+        self.prefill._bootstrap_notify_futures = set()
+        self.addCleanup(self.prefill.close_bootstrap_notify_worker)
+
+        class _FlagOnCleanupGet(dict):
+            def __init__(self, initial, overflow_peers):
+                super().__init__(initial)
+                self.calls = 0
+                self.overflow_peers = overflow_peers
+
+            def get(self, key, default=None):
+                self.calls += 1
+                if self.calls == 3:
+                    # Simulate a concurrent rescan flagging this peer after the
+                    # worker's first overflow check and before queue removal.
+                    self.overflow_peers.add(key)
+                return super().get(key, default)
+
+        self.prefill._bootstrap_notify_queues = _FlagOnCleanupGet(
+            {DECODE: deque()}, self.prefill._bootstrap_notify_overflow_peers
+        )
+        self.prefill._drain_bootstrap_peer(DECODE)
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_stale_queued_failure_does_not_fail_reused_room(self):
+        """A queued failure for an expired room is dropped if the room ID is reused."""
+        blocker = self.receiver(room=220)
+        old_receiver = self.receiver(room=42)
+        self.flush()
+
+        entered = threading.Event()
+        release = threading.Event()
+        delivered = []
+        orig_send = self.prefill.send_kv_status_message
+
+        def gated_send(**kwargs):
+            if kwargs["bootstrap_room"] == 220 and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            delivered.append((kwargs["bootstrap_room"], kwargs["status"]))
+            return orig_send(**kwargs)
+
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=gated_send
+        ):
+            try:
+                self.prefill.fail_before_sender(220, status_code=400)
+                self.assertTrue(entered.wait(1))
+                # Enqueue room 42's failure behind the stalled send for room 220.
+                self.prefill.fail_before_sender(42, status_code=400)
+                bootstrap = self.prefill.deferred_bootstrap
+                old_state = bootstrap.room_state_for(42)
+                self.assertIsNotNone(old_state)
+
+                # Decode abandons the old request, old room expires, and the same
+                # endpoint reuses room 42 for a new healthy request.
+                old_receiver.clear()
+                self.wire.clear()
+                with bootstrap.lock:
+                    bootstrap.rooms.pop(42, None)
+                new_receiver = self.receiver(room=42)
+                while self.wire:
+                    ep, msg = self.wire.popleft()
+                    ip, port = ep.removeprefix("tcp://").split(":")
+                    self.endpoints[(ip, int(port))]._handle_bootstrap_message(msg)
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertEqual(blocker.poll(), KVPoll.Failed)
+        self.assertEqual(delivered, [(220, KVPoll.Failed)])
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        # Stale state write-backs must not affect a reused failed room either.
+        new_state = bootstrap.room_state_for(42)
+        self.assertIsNotNone(new_state)
+        self.assertIsNot(new_state, old_state)
+        bootstrap.fail(42, status_code=500)
+        bootstrap.mark_failed_notified(42, DECODE, expected_state=old_state)
+        self.assertNotIn(DECODE, new_state.failed_notified)
+        self.assertFalse(
+            bootstrap.record_failed_notify_failure(42, DECODE, expected_state=old_state)
+        )
+        self.assertEqual(new_state.failed_retry_counts, {})
+        del old_receiver
+
+    def test_bootstrap_notify_refill_respects_backlog_cap_under_concurrent_enqueue(
+        self,
+    ):
+        """Refill truncates to remaining capacity and keeps overflow set on concurrent enqueue."""
+        receivers = [self.receiver(room=210 + i) for i in range(6)]
+        self.flush()
+
+        self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
+        self.prefill.BOOTSTRAP_NOTIFY_DRAIN_SLICE = 1
+        max_len_seen = 0
+        delivered = []
+        orig_pending = self.prefill.deferred_bootstrap.pending_failures_for
+        injected = False
+        orig_send = self.prefill.send_kv_status_message
+
+        def tracking_send(**kwargs):
+            nonlocal max_len_seen
+            dq = self.prefill._bootstrap_notify_queues.get(DECODE)
+            if dq is not None:
+                max_len_seen = max(max_len_seen, len(dq))
+            delivered.append(kwargs["bootstrap_room"])
+            return orig_send(**kwargs)
+
+        def pending_with_concurrent_enqueue(endpoint, limit, **kwargs):
+            nonlocal injected
+            res = orig_pending(endpoint, limit, **kwargs)
+            if not injected:
+                injected = True
+                # Fill the peer queue while _drain_bootstrap_peer is outside the lock.
+                self.prefill.fail_before_sender(214, status_code=400)
+                self.prefill.fail_before_sender(215, status_code=400)
+            return res
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def gated_send(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            return tracking_send(**kwargs)
+
+        with (
+            patch.object(
+                self.prefill, "send_kv_status_message", side_effect=gated_send
+            ),
+            patch.object(
+                self.prefill.deferred_bootstrap,
+                "pending_failures_for",
+                side_effect=pending_with_concurrent_enqueue,
+            ),
+        ):
+            try:
+                self.prefill.fail_before_sender(210, status_code=400)
+                self.assertTrue(entered.wait(1))
+                for room in range(211, 214):
+                    self.prefill.fail_before_sender(room, status_code=400)
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertLessEqual(max_len_seen, 2)
+        self.assertLess(delivered.index(213), delivered.index(214))
+        self.assertLess(delivered.index(213), delivered.index(215))
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_bootstrap_peer_rescan_keeps_concurrent_overflow(self):
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_WORKERS = 1
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
+        receiver = self.receiver(room=218)
+        self.flush()
+        bootstrap = self.prefill.deferred_bootstrap
+        original_scan = bootstrap.pending_failure_endpoints
+        original_send = self.prefill.send_kv_status_message
+        injected = False
+
+        def scan(active, limit):
+            nonlocal injected
+            result = original_scan(active, limit)
+            if not injected:
+                injected = True
+                self.prefill._enqueue_bootstrap_notification(217, ([("new", 3)], True))
+                self.prefill.fail_before_sender(218)
+            return result
+
+        def send(**kwargs):
+            if kwargs["targets"] == [DECODE]:
+                return original_send(**kwargs)
+            return False
+
+        with (
+            patch.object(bootstrap, "pending_failure_endpoints", side_effect=scan),
+            patch.object(self.prefill, "send_kv_status_message", side_effect=send),
+        ):
+            self.prefill._bootstrap_notify_peer_overflow = True
+            self.prefill._enqueue_bootstrap_notification(216, ([("old", 3)], True))
+            self.flush()
+
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_bootstrap_notify_yields_worker_for_healthy_peer(self):
+        """A busy peer yields its worker after a bounded slice so another peer runs."""
+        stalled_peer = ("stalled", 1)
+        healthy_peer = ("healthy", 2)
+        order = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def send(**kwargs):
+            peer = kwargs["targets"][0]
+            room = kwargs["bootstrap_room"]
+            if peer == stalled_peer and room == 300:
+                entered.set()
+                release.wait(5)
+            order.append((peer, room))
+
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_WORKERS = 1
+        self.prefill.BOOTSTRAP_NOTIFY_DRAIN_SLICE = 2
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            try:
+                self.prefill._enqueue_bootstrap_notification(
+                    300, ([stalled_peer], True)
+                )
+                self.assertTrue(entered.wait(1))
+                for room in range(301, 306):
+                    self.prefill._enqueue_bootstrap_notification(
+                        room, ([stalled_peer], True)
+                    )
+                self.prefill._enqueue_bootstrap_notification(
+                    400, ([healthy_peer], True)
+                )
+            finally:
+                release.set()
+            self.flush()
+
+        healthy_idx = order.index((healthy_peer, 400))
+        stalled_before_healthy = [
+            p for p, _ in order[:healthy_idx] if p == stalled_peer
+        ]
+        self.assertEqual(len(stalled_before_healthy), 2)
+        self.assertEqual(len(order), 7)
+
+    def test_tp_handshake_failure_propagates_status_code_across_ranks(self):
+        """When rank 1 receives a 400 wakeup first, rank 0 still aborts with 400."""
+        from http import HTTPStatus
+
+        class _Rank0Receiver:
+            def failure_exception(self):
+                raise KVTransferError(
+                    500,
+                    "Failed due to an unknown reason from another rank",
+                    is_from_another_rank=True,
+                )
+
+        req = SimpleNamespace(
+            rid="r-tp2",
+            bootstrap_room=500,
+            time_stats=SimpleNamespace(set_bootstrap_done_time=Mock()),
+        )
+        decode_req = SimpleNamespace(
+            req=req, kv_receiver=_Rank0Receiver(), waiting_for_input=False
+        )
+        queue_obj = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue_obj.queue = SimpleNamespace(items=lambda: [decode_req])
+        queue_obj.pp_size = 1
+        queue_obj.tp_rank = 0
+        queue_obj.gloo_group = object()
+        queue_obj.scheduler = SimpleNamespace(
+            metrics_reporter=SimpleNamespace(enable_metrics=False)
+        )
+
+        aborted = []
+
+        def fake_prepare_abort(r, msg, status_code=HTTPStatus.INTERNAL_SERVER_ERROR):
+            aborted.append((r.rid, status_code))
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+                return_value=[KVPoll.Failed],
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode.all_reduce_flags",
+                side_effect=lambda flags, group, op: [min(flags[0], 400)],
+            ) as mock_ar,
+            patch(
+                "sglang.srt.disaggregation.decode.prepare_abort",
+                side_effect=fake_prepare_abort,
+            ),
+        ):
+            queue_obj._update_handshake_waiters()
+            with patch(
+                "sglang.srt.disaggregation.decode.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_allocation_policy="early"
+                ),
+            ) as policy:
+                queue_obj._update_handshake_waiters()
+                policy.reset_mock()
+                with patch(
+                    "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+                    return_value=[KVPoll.WaitingForInput],
+                ):
+                    queue_obj._update_handshake_waiters()
+                policy.assert_not_called()
+                self.assertTrue(decode_req.waiting_for_input)
+
+        mock_ar.assert_called_once()
+        self.assertEqual(
+            aborted,
+            [
+                ("r-tp2", HTTPStatus.BAD_REQUEST),
+                ("r-tp2", HTTPStatus.INTERNAL_SERVER_ERROR),
+            ],
+        )
+
+    def test_scheduler_release_host_resources_closes_bootstrap_notify_worker(self):
+        """Graceful scheduler teardown discards queued bootstrap notifications."""
+        from sglang.srt.managers.scheduler import Scheduler
+
+        sched = Scheduler.__new__(Scheduler)
+        sched.request_receiver = Mock()
+        sched.uocr_runtime = None
+        sched.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=self.prefill)
+        sched.hisparse_coordinator = None
+        sched.tree_cache = Mock()
+        sched.decode_offload_manager = None
+        with (
+            patch.object(self.prefill, "close_bootstrap_notify_worker") as mock_close,
+            patch("sglang.srt.managers.scheduler.destroy_global_experts_capturer"),
+            patch("sglang.srt.managers.scheduler.destroy_global_indexer_capturer"),
+            patch("sglang.srt.managers.scheduler.rank_consensus_checker.shutdown"),
+        ):
+            sched.release_host_resources()
+        mock_close.assert_called_once_with()
+
+    def test_encoder_abort_without_prompt_ids_supports_time_stats(self):
+        """An encoder failure before tokenization still produces terminal statistics."""
+        from sglang.srt.disaggregation.encoder.receiver import MMReceiverHTTP
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.managers.incremental_detokenize import build_detokenize_header
+        from sglang.srt.managers.scheduler_components.output_streamer import (
+            SchedulerOutputStreamer,
+        )
+
+        receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+        receiver.scheduler = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_eos_token_id=set(), token_id_vocab_size=100
+            ),
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            tokenizer=None,
+            dllm_config=None,
+        )
+        recv_req = TokenizedGenerateReqInput(
+            rid="encoder-abort",
+            input_text=None,
+            input_ids=None,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        req = receiver.create_req(recv_req)
+        self.assertEqual(list(req.origin_input_ids), [])
+        req.log_time_stats()
+        self.assertTrue(req.has_log_time_stats)
+        build_detokenize_header(req)
+        streamer = SimpleNamespace(
+            get_cached_tokens_details=lambda _req: None, enable_metrics=False
+        )
+        self.assertEqual(
+            SchedulerOutputStreamer.build_request_stats(streamer, req).prompt_tokens, 0
+        )
+
+    def test_room_registration_conflict_rejects_second_receiver_only(self):
+        first = self.receiver(room=200)
+        second_mgr = self.manager("decode", 4)
+        self.endpoints[("decode", 4)] = second_mgr
+        conflict = self.receiver(room=200, decode=second_mgr)
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.Bootstrapping)
+        self.assertEqual(conflict.poll(), KVPoll.Failed)
+
+    def test_mm_receiver_waiting_list_removes_request_by_rid_on_completion_and_failure(
+        self,
+    ):
+        import time
+
+        from sglang.srt.disaggregation.encoder.receiver import (
+            MMReceiverHTTP,
+            WaitingMMRequestStatus,
+        )
+
+        receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+        receiver.encoder_transfer_backend = "zmq_to_scheduler"
+        receiver.embedding_pool = None
+        receiver.registration_runner = None
+        receiver.recv_timeout = 60.0
+        receiver.tp_group = SimpleNamespace(cpu_group=None)
+        receiver._drain_scheduler_embeddings = lambda: None
+        receiver._sync_fail_info_across_tp = lambda _w: None
+        receiver.create_req = lambda req: req
+
+        def _make_waiter(rid, status):
+            return SimpleNamespace(
+                rid=rid,
+                recv_req=SimpleNamespace(rid=rid),
+                status=status,
+                start_time=time.time(),
+                error_msg="encoder failed"
+                if status == WaitingMMRequestStatus.FAIL
+                else None,
+                error_code=400 if status == WaitingMMRequestStatus.FAIL else None,
+                _try_recv_mm_data=lambda: None,
+                release_resources=lambda: None,
+                close_recv_socket=lambda: None,
+            )
+
+        w_pending = _make_waiter("rid-pending", WaitingMMRequestStatus.PENDING)
+        w_ok = _make_waiter("rid-ok", WaitingMMRequestStatus.SUCCESS)
+        w_fail = _make_waiter("rid-fail", WaitingMMRequestStatus.FAIL)
+        receiver.waiting_list = [w_pending, w_ok, w_fail]
+        receiver.waiting_by_rid = {w.rid: w for w in receiver.waiting_list}
+
+        with patch("torch.distributed.all_reduce", return_value=None):
+            new_recv_reqs, abort_reqs = MMReceiverHTTP.process_waiting_requests(
+                receiver, []
+            )
+
+        self.assertEqual([r.rid for r in new_recv_reqs], ["rid-ok"])
+        self.assertEqual([r.rid for r, _, _ in abort_reqs], ["rid-fail"])
+        remaining_rids = [w.rid for w in receiver.waiting_list]
+        self.assertEqual(remaining_rids, ["rid-pending"])
+        self.assertEqual(list(receiver.waiting_by_rid.keys()), ["rid-pending"])
 
     def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
         """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""
@@ -1591,7 +2338,7 @@ class TestAllocationIntegration(CustomTestCase):
         room while the worker is still reading its status."""
         from sglang.srt.disaggregation.common.conn import KVTransferError
 
-        sender, receiver = self.sender(), self.receiver()
+        sender, _receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
         self.flush()
