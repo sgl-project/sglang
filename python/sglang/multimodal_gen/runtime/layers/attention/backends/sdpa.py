@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.layers.attention.vision_utils import attend_packed_segments
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
@@ -368,21 +369,25 @@ class SDPAImpl(AttentionImpl):
                 None,
             )
             return output.reshape(query.shape)
+        if query.device.type != "mps":
+
+            def attend(q, k, v, out):
+                # same call as forward, written in place instead of copied
+                if not self.forward_into(q, k, v, out, None):
+                    out.copy_(self.forward(q, k, v, None))
+
+            # cuDNN subclasses and allow_cudnn_sdp may pick a kernel whose
+            # arithmetic depends on the batch shape, so only plain SDPA batches.
+            batch = (
+                type(self) is SDPAImpl and not self.allow_cudnn_sdp and not self.dropout
+            )
+            return attend_packed_segments(
+                query, key, value, bounds, attend, batch=batch
+            )
         output = torch.empty_like(query)
         for start, stop in zip(bounds[:-1], bounds[1:]):
             if start == stop:
                 continue
-            if query.device.type != "mps":
-                q_seg, k_seg, v_seg = (
-                    t[start:stop].unsqueeze(0) for t in (query, key, value)
-                )
-                # same call as forward, written in place instead of copied
-                if not self.forward_into(
-                    q_seg, k_seg, v_seg, output[start:stop].unsqueeze(0), None
-                ):
-                    output[start:stop].copy_(self.forward(q_seg, k_seg, v_seg, None)[0])
-                continue
-
             # mps SDPA materializes a quadratic temporary for a varlen segment
             # chunking query rows keeps every row's complete K/V context intact
             keys = key[start:stop].unsqueeze(0)
@@ -461,6 +466,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         )
 
         self.causal = causal
+        self.dropout = extra_impl_args.get("dropout_p", 0.0)
         self.head_size = head_size
         capability = (
             torch.cuda.get_device_capability() if torch.cuda.is_available() else None
