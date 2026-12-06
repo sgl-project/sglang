@@ -4,7 +4,9 @@
 use serde_json::{Map, Value, json};
 
 use super::schema_types::normalize_json_schema_types;
+use crate::py::pydantic_bool;
 use crate::render::RenderError;
+use crate::schema_defs::hoist_json_schema_defs;
 
 /// The request's `continue_final_message`, coerced as pydantic's `bool`.
 pub fn continues_final_message(request: &Value) -> Result<bool, String> {
@@ -92,7 +94,7 @@ pub(super) fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut V
 
 /// `Tool.model_dump()`'s `function` for each request tool, typed `"function"`;
 /// the encoder serializes it verbatim.
-pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
+pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, RenderError> {
     tools
         .iter()
         .map(|tool| Ok(json!({"type": "function", "function": function_dump(tool)?})))
@@ -129,11 +131,27 @@ pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderErro
     Ok(())
 }
 
+/// `_validate_request`'s `hoist_json_schema_defs` on a tool's `parameters`,
+/// declined where only Python can tell what it hoists.
+pub(super) fn hoist_defs(parameters: &mut Value) -> Result<(), RenderError> {
+    hoist_json_schema_defs(parameters)
+        .map_err(|_| RenderError::Declined("a tool schema only Python can hoist".into()))
+}
+
 /// `protocol.py::Function.model_dump()`, after `Tool._propagate_defer_loading`
-/// and `_validate_request`'s schema-type normalization. `Function._serialize`
-/// keeps the keys in the order the client sent them, then the rest as declared,
-/// and leaves out an unset `strict` or `defer_loading`.
-pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> {
+/// and `_validate_request`'s schema rewrites.
+pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, RenderError> {
+    let mut function = function_dump_unhoisted(tool)?;
+    if let Some(parameters) = function.get_mut("parameters") {
+        hoist_defs(parameters)?;
+    }
+    Ok(function)
+}
+
+/// [`function_dump`] with any buried `$defs` left where they are.
+/// `Function._serialize` keeps the keys in the order the client sent them, then
+/// the rest as declared, and leaves out an unset `strict` or `defer_loading`.
+pub(crate) fn function_dump_unhoisted(tool: &Value) -> Result<Map<String, Value>, String> {
     let f = &tool["function"];
     let name = f["name"].as_str().ok_or("tool function requires name")?;
     let flag = |value: Option<&Value>| {
@@ -166,23 +184,4 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
         }
     }
     Ok(function)
-}
-
-/// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.
-pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
-    let parsed = match value {
-        Value::Bool(value) => Some(*value),
-        Value::Number(number) => match number.as_f64() {
-            Some(0.0) => Some(false),
-            Some(1.0) => Some(true),
-            _ => None,
-        },
-        Value::String(text) => match text.to_lowercase().as_str() {
-            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
-            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
-            _ => None,
-        },
-        _ => None,
-    };
-    parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
 }
