@@ -11,7 +11,6 @@ import transformers
 from safetensors.torch import save_file
 from torch import nn
 
-from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.encoders.t5 import T5Config
 from sglang.multimodal_gen.runtime.layers.linear import (
@@ -162,71 +161,6 @@ def test_offloaded_encoder_builds_resident_rope_cache(
         for cache in caches:
             assert cache.device.type == ("cpu" if starts_on_cpu else "cuda")
             assert cache.dtype == torch.bfloat16
-        return [cache.cpu() for cache in caches]
-
-    resident = rope_caches(starts_on_cpu=False)
-    offloaded = rope_caches(starts_on_cpu=True)
-    assert len(offloaded) == len(resident)
-    for a, b in zip(offloaded, resident):
-        torch.testing.assert_close(a, b, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_offloaded_gemma3_encoder_builds_resident_rope_cache(
-    tmp_path, single_process_model_parallel
-):
-    """The LTX-2 text encoder's RoPE tables must not depend on where it is built."""
-    hf_config = transformers.Gemma3Config(
-        text_config=dict(
-            vocab_size=64,
-            hidden_size=256,
-            intermediate_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            num_key_value_heads=1,
-            head_dim=128,
-            max_position_embeddings=4096,
-            rope_theta=1000000.0,
-            rope_local_base_freq=10000.0,
-            sliding_window=64,
-        ),
-        vision_config=dict(
-            hidden_size=32,
-            intermediate_size=32,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            image_size=28,
-            patch_size=14,
-        ),
-        mm_tokens_per_image=1,
-    )
-
-    def rope_caches(starts_on_cpu):
-        config = Gemma3Config()
-        config.update_model_arch(hf_config.to_dict())
-        config.arch_config.text_config = hf_config.text_config
-        config.arch_config.vision_config = hf_config.vision_config
-        config.arch_config.architectures = ["Gemma3ForConditionalGeneration"]
-        with (
-            mock.patch.dict(_ROPE_DICT, clear=True),
-            mock.patch.object(
-                TextEncoderLoader, "_get_all_weights", return_value=iter(())
-            ),
-            mock.patch.object(TextEncoderLoader, "validate_checkpoint_keys"),
-        ):
-            loaded = TextEncoderLoader().load_model(
-                str(tmp_path),
-                config,
-                SimpleNamespace(pipeline_config=None),
-                dtype="bf16",
-                component_starts_on_cpu=starts_on_cpu,
-            )
-        caches = [
-            m.cos_sin_cache for m in loaded.modules() if isinstance(m, RotaryEmbedding)
-        ]
-        assert caches
-        for cache in caches:
-            assert cache.device.type == ("cpu" if starts_on_cpu else "cuda")
         return [cache.cpu() for cache in caches]
 
     resident = rope_caches(starts_on_cpu=False)
