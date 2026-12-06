@@ -642,6 +642,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        self._live_parked_prefetch_handles: set[CacheRequestHandle] = set()
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -3519,6 +3520,7 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_lock_params,
             comp_xfers,
         )
+        self._sync_parked_prefetch_state(request)
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -3661,8 +3663,49 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.buffer_pipeline.has_active_stream(handle)
         )
 
+    def _clear_live_parked_prefetches(self) -> None:
+        live_parked = getattr(self, "_live_parked_prefetch_handles", None)
+        if live_parked is not None:
+            live_parked.clear()
+
+    def _sync_parked_prefetch_state(self, handle: CacheRequestHandle) -> None:
+        """Maintain O(1) live-parked handle tracking for buffer_only mode."""
+        bp = getattr(self, "buffer_pipeline", None)
+        if bp is None:
+            return
+        parked_ops = getattr(bp, "_parked_hit_ops", None)
+        if parked_ops is None:
+            return
+        live_parked = getattr(self, "_live_parked_prefetch_handles", None)
+        if live_parked is None:
+            live_parked = set()
+            self._live_parked_prefetch_handles = live_parked
+        info = self.ongoing_prefetch.get(handle)
+        is_live_parked = info is not None and parked_ops.get(handle) is info.operation
+        if is_live_parked:
+            live_parked.add(handle)
+        elif handle in live_parked:
+            live_parked.remove(handle)
+            if not live_parked:
+                live_parked.clear()
+
+    def has_active_buffer_prefetch(self) -> Optional[bool]:
+        """Whether any entry in ``ongoing_prefetch`` is not currently parked in
+        ``buffer_pipeline.pending_hit_allocs`` (strict O(1))."""
+        bp = getattr(self, "buffer_pipeline", None)
+        if bp is None or getattr(bp, "_parked_hit_ops", None) is None:
+            return None
+        if not self.ongoing_prefetch:
+            return False
+        live_parked = getattr(self, "_live_parked_prefetch_handles", None)
+        return len(self.ongoing_prefetch) > (len(live_parked) if live_parked else 0)
+
     def bind_prefetch_ticket(self, req_id: str, decision: bool = True) -> None:
         # PP0 also records misses/skips; only hits travel with the request relay.
+        bind = getattr(self.cache_controller, "bind_pp_prefetch_decision", None)
+        if callable(bind):
+            bind(req_id, decision)
+            return
         with self.cache_controller.pp_prefetch_state_lock:
             self.cache_controller.pp_prefetch_decisions[req_id] = (
                 PPPrefetchDecision.TICKETED if decision else PPPrefetchDecision.SKIPPED
@@ -3726,6 +3769,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 ]
             },
         )
+        self._sync_parked_prefetch_state(request)
         self.buffer_pipeline.set_prefix_ctx(
             request,
             ticket.matched_prefix_tokens,
@@ -3941,6 +3985,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[request]
+        self._sync_parked_prefetch_state(request)
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
         self.prefetch_loaded_tokens_by_reqid[request] = loaded_from_storage
@@ -4255,6 +4300,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         """Drop an in-flight prefetch, releasing ``host_indices`` and ``extra_pools``."""
         info = self.ongoing_prefetch.pop(request)
+        self._sync_parked_prefetch_state(request)
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
@@ -4477,6 +4523,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         )
         self.ongoing_prefetch[request] = info
+        self._sync_parked_prefetch_state(request)
         self.cache_controller.trim_prefetch_full_head(operation, trim_tokens)
         # Labeled at admission: FULL reusable only with the fetched aux tail is a
         # storage hit there, not device_covered.
@@ -4665,6 +4712,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.ongoing_prefetch[request] = info._replace(
                 host_indices=host_indices, rotation_base=rotation_base
             )
+            self._sync_parked_prefetch_state(request)
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -4672,10 +4720,14 @@ class UnifiedRadixCache(BasePrefixCache):
             # Parked hits first, in line order (buffer only).
             if buffer_mode:
                 parked = self.buffer_pipeline.pending_hit_allocs
+                pop_parked = getattr(self.buffer_pipeline, "pop_parked_hit_alloc", None)
                 while parked:
                     if not _try_alloc_storage_hit(parked[0]):
                         break
-                    parked.popleft()
+                    if callable(pop_parked):
+                        pop_parked()
+                    else:
+                        parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
                 self._invalidate_absent_from_hit_query(operation)
                 request = operation.handle
@@ -4724,7 +4776,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 if parked_ahead or not _try_alloc_storage_hit(operation, info):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
-                    self.buffer_pipeline.pending_hit_allocs.append(operation)
+                    park_hit = getattr(self.buffer_pipeline, "park_hit_alloc", None)
+                    if callable(park_hit):
+                        park_hit(operation)
+                    else:
+                        self.buffer_pipeline.pending_hit_allocs.append(operation)
 
         def _drain_ack_prefetch():
             for ack in _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch):

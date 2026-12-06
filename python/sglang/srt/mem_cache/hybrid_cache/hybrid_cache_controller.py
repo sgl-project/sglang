@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.managers.cache_controller import (
     CacheOperation,
 )
@@ -429,6 +430,7 @@ class HybridCacheController(BaseHiCacheController):
         self.pp_prefetch_state_lock = threading.Lock()
         self.pp_prefetch_states: dict[str, PPPrefetchState] = {}
         self.pp_prefetch_decisions: dict[str, PPPrefetchDecision] = {}
+        self._active_pp_prefetch_rids: set[str] = set()
         # The pool names a collective over a set of sync groups reduces, with
         # the groups they were agreed on (`_host_pool_schema`).
         self._host_pool_schemas: List[tuple] = []
@@ -601,6 +603,9 @@ class HybridCacheController(BaseHiCacheController):
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
             self.pp_prefetch_decisions.clear()
+            active = getattr(self, "_active_pp_prefetch_rids", None)
+            if active is not None:
+                active.clear()
 
     def register_host_pool_entry(self, entry: PoolEntry) -> None:
         if not isinstance(self.mem_pool_host, HostPoolGroup):
@@ -743,6 +748,9 @@ class HybridCacheController(BaseHiCacheController):
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
             self.pp_prefetch_decisions.clear()
+            active = getattr(self, "_active_pp_prefetch_rids", None)
+            if active is not None:
+                active.clear()
         if self.enable_storage and self.pp_prefetch_command_group is not None:
             self.pp_prefetch_command_queue = Queue()
             self.pp_prefetch_command_thread = threading.Thread(
@@ -1486,6 +1494,7 @@ class HybridCacheController(BaseHiCacheController):
                 raise RuntimeError(f"Duplicate PP prefetch request id: {rid}")
             self.pp_prefetch_states[rid] = state
             self.pp_prefetch_decisions[rid] = PPPrefetchDecision.TICKETED
+            self._sync_active_pp_prefetch_rid(rid)
 
         self.pp_prefetch_command_queue.put(ticket)
         return PrefetchSubmission(operation=operation, decision=True)
@@ -1570,6 +1579,44 @@ class HybridCacheController(BaseHiCacheController):
                 self.mem_pool_host.free(transfer.host_indices, pool=transfer.name)
                 transfer.host_indices = None
 
+    def _sync_active_pp_prefetch_rid(self, rid: str) -> None:
+        """Update O(1) active PP prefetch tracking for ``rid`` (caller holds lock)."""
+        active = getattr(self, "_active_pp_prefetch_rids", None)
+        if active is None:
+            active = set()
+            self._active_pp_prefetch_rids = active
+        is_active = False
+        if not (isinstance(rid, str) and rid.startswith(HEALTH_CHECK_RID_PREFIX)):
+            state = self.pp_prefetch_states.get(rid)
+            if state is not None:
+                is_active = not state.consumed and not state.ready_event.is_set()
+            else:
+                is_active = (
+                    self.pp_prefetch_decisions.get(rid) is PPPrefetchDecision.TICKETED
+                )
+        if is_active:
+            active.add(rid)
+        elif rid in active:
+            active.remove(rid)
+            if not active:
+                active.clear()
+
+    def bind_pp_prefetch_decision(self, rid: str, decision: bool = True) -> None:
+        with self.pp_prefetch_state_lock:
+            self.pp_prefetch_decisions[rid] = (
+                PPPrefetchDecision.TICKETED if decision else PPPrefetchDecision.SKIPPED
+            )
+            self._sync_active_pp_prefetch_rid(rid)
+
+    def has_active_pp_prefetch_tickets(self) -> bool:
+        """Whether any non-health-check PP HiCache prefetch ticket still has
+        storage query or read I/O in flight (O(1))."""
+        active = getattr(self, "_active_pp_prefetch_rids", None)
+        if not active:
+            return False
+        with self.pp_prefetch_state_lock:
+            return bool(active)
+
     def is_pp_prefetch_ready(self, rid: str) -> bool:
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)
@@ -1592,6 +1639,7 @@ class HybridCacheController(BaseHiCacheController):
             # Keep the ticket for deduplication until the request finishes.
             state.consumed = True
             self.pp_prefetch_decisions.pop(rid, None)
+            self._sync_active_pp_prefetch_rid(rid)
             if (
                 state.operation.host_indices is None
                 or state.operation.completed_tokens == 0
@@ -1608,15 +1656,19 @@ class HybridCacheController(BaseHiCacheController):
                 if decision not in (None, PPPrefetchDecision.SKIPPED):
                     # Request rejection may precede local ticket registration.
                     self.pp_prefetch_decisions[rid] = PPPrefetchDecision.CANCELLED
+                    self._sync_active_pp_prefetch_rid(rid)
                     return True
+                self._sync_active_pp_prefetch_rid(rid)
                 return False
             if state.consumed:
                 self.pp_prefetch_states.pop(rid)
+                self._sync_active_pp_prefetch_rid(rid)
                 return False  # Buffer mode owns any remaining staging buffers.
             state.release_requested = True
             if state.ready_event.is_set():
                 self._free_pp_prefetch_state(state)
                 self.pp_prefetch_states.pop(rid, None)
+            self._sync_active_pp_prefetch_rid(rid)
             return True
 
     def pp_prefetch_command_thread_func(self) -> None:
@@ -1675,6 +1727,7 @@ class HybridCacheController(BaseHiCacheController):
                     if decision is PPPrefetchDecision.CANCELLED:
                         state.release_requested = True
                         self.pp_prefetch_decisions.pop(rid)
+                    self._sync_active_pp_prefetch_rid(rid)
                     operation = state.operation
 
                 try:
@@ -2466,5 +2519,6 @@ class HybridCacheController(BaseHiCacheController):
                     if state.release_requested:
                         self._free_pp_prefetch_state(state)
                         self.pp_prefetch_states.pop(operation.request_id, None)
+                    self._sync_active_pp_prefetch_rid(operation.request_id)
             except Empty:
                 continue

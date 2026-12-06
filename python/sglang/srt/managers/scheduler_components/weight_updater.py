@@ -557,6 +557,14 @@ class SchedulerWeightUpdaterManager:
             [count for count, _ in outcomes],
         )
 
+    def _fence_pd_prefill_busy_clock(self) -> None:
+        scheduler = self.scheduler
+        if scheduler is None:
+            return
+        close_clock = getattr(scheduler, "_close_pd_prefill_busy_clock", None)
+        if close_clock is not None:
+            close_clock()
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
         idle = self.is_fully_idle(
@@ -579,42 +587,50 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            if scheduler is not None:
-                # Held requests keep no KV and wait out the release.
-                assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
-            # A retraction backup may still read the KV arena on the device.
+        self._fence_pd_prefill_busy_clock()
+        try:
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                if scheduler is not None:
+                    # Held requests keep no KV and wait out the release.
+                    assert_empty(
+                        scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD}
+                    )
+                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                        if queue is not None:
+                            queue.release_memory_occupation()
+                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+                        queue = getattr(
+                            scheduler, "disagg_prefill_bootstrap_queue", None
+                        )
+                        if queue is not None:
+                            queue.release_memory_occupation()
+                # A retraction backup may still read the KV arena on the device.
+                torch.get_device_module().synchronize()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                # Cannot be refused: its idle gate is the check at the top.
+                self.flush_cache()
+                self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                assert_weight_cache_inactive("release_memory_occupation")
+                self.stashed_model_static_state = _export_static_state(
+                    self.tp_worker.model_runner.model
+                )
+                control_request_barrier()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+                self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
+
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                sync_graph_pool_reader_events()
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+
             torch.get_device_module().synchronize()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            # Cannot be refused: its idle gate is the check at the top.
-            self.flush_cache()
-            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
-
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            assert_weight_cache_inactive("release_memory_occupation")
-            self.stashed_model_static_state = _export_static_state(
-                self.tp_worker.model_runner.model
-            )
+            # The verdict leaves on return; every peer that received the request must have released by then.
             control_request_barrier()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
-            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
-
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            sync_graph_pool_reader_events()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
-        torch.get_device_module().synchronize()
-        # The verdict leaves on return; every peer that received the request must have released by then.
-        control_request_barrier()
+        finally:
+            self._fence_pd_prefill_busy_clock()
 
         return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
 
@@ -626,41 +642,49 @@ class SchedulerWeightUpdaterManager:
 
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(tags)
+        if not tags:
+            return ResumeMemoryOccupationReqOutput()
 
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+        self._fence_pd_prefill_busy_clock()
+        try:
+            if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            assert_weight_cache_inactive("resume_memory_occupation")
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
-            control_request_barrier()
-            _import_static_state(
-                self.tp_worker.model_runner.model,
-                self.stashed_model_static_state,
-            )
-            del self.stashed_model_static_state
-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
+            if GPU_MEMORY_TYPE_WEIGHTS in tags:
+                assert_weight_cache_inactive("resume_memory_occupation")
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+                control_request_barrier()
+                _import_static_state(
+                    self.tp_worker.model_runner.model,
+                    self.stashed_model_static_state,
+                )
+                del self.stashed_model_static_state
+                self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
-            if self.memory_saver_adapter.enabled:
-                # CUDA graph padding uses row zero, so restore it to zero
-                # after resuming the unbacked KV allocation.
-                with torch.inference_mode():
-                    for _, runner in self._select_runners():
-                        runner.req_to_token_pool.req_to_token[0].zero_()
-            scheduler = self.scheduler
-            if scheduler is not None:
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            if GPU_MEMORY_TYPE_KV_CACHE in tags:
+                self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+                if self.memory_saver_adapter.enabled:
+                    # CUDA graph padding uses row zero, so restore it to zero
+                    # after resuming the unbacked KV allocation.
+                    with torch.inference_mode():
+                        for _, runner in self._select_runners():
+                            runner.req_to_token_pool.req_to_token[0].zero_()
+                scheduler = self.scheduler
+                if scheduler is not None:
+                    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                        queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                        if queue is not None:
+                            queue.resume_memory_occupation()
+                    elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+                        queue = getattr(
+                            scheduler, "disagg_prefill_bootstrap_queue", None
+                        )
+                        if queue is not None:
+                            queue.resume_memory_occupation()
+                self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+        finally:
+            self._fence_pd_prefill_busy_clock()
 
         return ResumeMemoryOccupationReqOutput()
 
