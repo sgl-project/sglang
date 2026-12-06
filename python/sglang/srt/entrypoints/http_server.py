@@ -2333,6 +2333,12 @@ async def vertex_generate(
         for instance in vertex_req.instances
         if instance.get("image_data") is not None
     ] or None
+    # The `/generate` schema check reads the HTTP body, which here is the Vertex
+    # envelope. A wrong-typed sampling param stops the scheduler, so check them.
+    sampling_params = (vertex_req.parameters or {}).get("sampling_params")
+    contract_error = generate_contract_error({"sampling_params": sampling_params})
+    if contract_error is not None:
+        return ORJSONResponse(status_code=400, content={"error": contract_error})
     req = GenerateReqInput(
         **inputs,
         image_data=image_data,
