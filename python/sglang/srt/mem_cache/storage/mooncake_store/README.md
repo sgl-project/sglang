@@ -460,7 +460,7 @@ engines instead of being duplicated in each one.
 ```
 
 * `hbm_segment_size`: device memory each rank lends, as bytes, a `"<n>gb"` string,
-  or `"auto"`. `"auto"` lends the free memory beyond
+  or `"auto"`; `MOONCAKE_HBM_SEGMENT_SIZE` sets it when the config omits it. `"auto"` lends the free memory beyond
   `total * (1 - mem_fraction_static)` once the engine has started, so set
   `--mem-fraction-static` to keep the free memory a normal launch of the model
   leaves after CUDA graph capture.
@@ -494,10 +494,10 @@ Host memory and lent HBM can share one NVLink pool: set `enable_egm_store_pool`
 with `global_segment_size` for the host part and `hbm_segment_size` for the device
 part (EGM must be enabled; see above).
 
-An engine without a Mooncake storage backend, such as a PD decode worker, lends
-through a client of its own: set `MOONCAKE_HBM_SEGMENT_SIZE` (same values as
-`hbm_segment_size`) with the `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and
-`MOONCAKE_DEVICE` variables of the pool, and bound its KV pool with
+`MOONCAKE_HBM_SEGMENT_SIZE` works the same on every engine. An engine without a
+Mooncake storage backend, such as a PD decode worker, mounts the lent HBM through
+a client of its own, which reads the pool from `MOONCAKE_MASTER`,
+`MOONCAKE_PROTOCOL` and `MOONCAKE_DEVICE`. Bound its KV pool with
 `--max-total-tokens`:
 
 - Size the decode KV pool for its running requests at the peak concurrency it

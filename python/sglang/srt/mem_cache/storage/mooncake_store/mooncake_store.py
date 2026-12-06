@@ -275,7 +275,9 @@ class MooncakeStoreConfig:
             tenant_id=_normalize_tenant_id(
                 config.get("tenant_id", envs.MOONCAKE_TENANT_ID.default)
             ),
-            hbm_segment_size=parse_hbm_segment_size(config.get("hbm_segment_size")),
+            hbm_segment_size=parse_hbm_segment_size(
+                config.get("hbm_segment_size", envs.MOONCAKE_HBM_SEGMENT_SIZE.get())
+            ),
             local_buffer_size=config.get(
                 "local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE
             ),
@@ -323,6 +325,9 @@ class MooncakeStoreConfig:
             enable_ssd_offload=envs.MOONCAKE_ENABLE_SSD_OFFLOAD.get(),
             ssd_offload_path=envs.MOONCAKE_OFFLOAD_FILE_STORAGE_PATH.get(),
             tenant_id=_normalize_tenant_id(envs.MOONCAKE_TENANT_ID.get()),
+            hbm_segment_size=parse_hbm_segment_size(
+                envs.MOONCAKE_HBM_SEGMENT_SIZE.get()
+            ),
             enable_egm_store_pool=envs.MOONCAKE_ENABLE_EGM_STORE_POOL.get(),
             egm_numa_nodes=_normalize_egm_numa_nodes(
                 envs.MOONCAKE_EGM_NUMA_NODES.get()
@@ -376,6 +381,11 @@ class MooncakeStoreConfig:
             ),
             tenant_id=_normalize_tenant_id(
                 extra_config.get("tenant_id", envs.MOONCAKE_TENANT_ID.default)
+            ),
+            hbm_segment_size=parse_hbm_segment_size(
+                extra_config.get(
+                    "hbm_segment_size", envs.MOONCAKE_HBM_SEGMENT_SIZE.get()
+                )
             ),
             local_buffer_size=extra_config.get(
                 "local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE

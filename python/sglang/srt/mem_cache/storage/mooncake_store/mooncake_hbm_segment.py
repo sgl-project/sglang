@@ -14,6 +14,9 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_memory
+
 logger = logging.getLogger(__name__)
 
 # Mooncake rejects segments whose base or size is not slab aligned.
@@ -35,6 +38,18 @@ def parse_hbm_segment_size(value) -> int | str:
         if text.endswith(suffix):
             return int(float(text[: -len(suffix)]) * scale)
     return int(text)
+
+
+def lender_hbm_segment_size() -> int | str:
+    """MOONCAKE_HBM_SEGMENT_SIZE for an engine without a Mooncake storage
+    backend; a backend mounts the lent HBM on its own client instead."""
+    memory = get_memory()
+    if memory.hicache_storage_backend == "mooncake" or (
+        memory.enable_unified_cache_external_linker
+        and memory.unified_cache_external_linker_backend == "mooncake"
+    ):
+        return 0
+    return parse_hbm_segment_size(envs.MOONCAKE_HBM_SEGMENT_SIZE.get())
 
 
 def resolve_hbm_segment_bytes(

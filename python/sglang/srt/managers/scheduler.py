@@ -382,7 +382,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
-    parse_hbm_segment_size,
+    lender_hbm_segment_size,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -3271,7 +3271,7 @@ class Scheduler(
 
     def maybe_init_hbm_lender(self) -> None:
         self.hbm_lender = None
-        if size := parse_hbm_segment_size(envs.MOONCAKE_HBM_SEGMENT_SIZE.get()):
+        if size := lender_hbm_segment_size():
             self.hbm_lender = MooncakeHbmLender(
                 size=size,
                 device=torch.cuda.current_device(),
