@@ -57,7 +57,7 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
             prefix_lens=(1, 2, 3),
             sliding_window_size=4,
         ),
-        # Above-window decode exercises the `min(seq_lens, window)`
+        # Above-window decode exercises the `min(seq_lens, window + 1)`
         # clipping in the replay metadata builder.
         DenseAttentionCase(
             name="runner_cuda_graph_swa_decode_above_window",

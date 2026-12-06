@@ -707,9 +707,13 @@ class TritonAttnBackend(AttentionBackend):
         with_offsets: bool,
         graph: bool = False,
         aligned: bool = False,
+        through_query: bool = False,
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
-        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail.
+        A rail keeps the ``window`` tokens before the query; ``through_query``
+        says ``lens`` ends at the query itself (decode), which the rail then
+        keeps too, as the extend mask and ``window_read`` do."""
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -717,7 +721,7 @@ class TritonAttnBackend(AttentionBackend):
                 self.runner_ids,
                 plan,
                 req_pool_indices,
-                window,
+                window + 1 if through_query else window,
                 lens,
                 bs,
                 self.device,
@@ -817,7 +821,13 @@ class TritonAttnBackend(AttentionBackend):
             )
             num_kv_splits_lens = seq_lens
         self._window_rails(
-            plan, bs, seq_lens, req_pool_indices, with_offsets=False, graph=True
+            plan,
+            bs,
+            seq_lens,
+            req_pool_indices,
+            with_offsets=False,
+            graph=True,
+            through_query=True,
         )
         return kv_indptr, num_kv_splits_lens
 
@@ -1132,6 +1142,7 @@ class TritonAttnBackend(AttentionBackend):
                     forward_batch.seq_lens,
                     forward_batch.req_pool_indices,
                     with_offsets=False,
+                    through_query=True,
                 )
             else:
                 kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
@@ -1401,11 +1412,14 @@ class TritonAttnBackend(AttentionBackend):
         )
 
         # Each window rail's read buffer, window starts and write-target
-        # buffer (refilled at replay from out_cache_loc).
+        # buffer (refilled at replay from out_cache_loc). A decode rail reads
+        # the window and the query's own token.
         self.cuda_graph_window_kv_indices = {
             name: (
                 torch.zeros(
-                    (max_num_tokens * window,), dtype=torch.int64, device=self.device
+                    (max_num_tokens * (window + 1),),
+                    dtype=torch.int64,
+                    device=self.device,
                 )
                 if kv_indices_buf is None
                 else torch.zeros_like(kv_indices_buf)
@@ -2903,6 +2917,9 @@ class TritonMultiStepDraftBackend:
         self.window_rail = (
             self.sliding_window_size is not None and self.sliding_window_size > 0
         )
+        # A step's query attends the window before it and itself, as the
+        # target's decode rail and FlashInferMultiStepDraftBackend read it.
+        self.window_tokens = self.sliding_window_size + 1 if self.window_rail else 0
         self.window_kv_indptr = (
             torch.zeros(
                 (self.speculative_num_steps, max_bs + 1),
@@ -2970,7 +2987,7 @@ class TritonMultiStepDraftBackend:
                 topk=self.topk,
                 num_steps=self.speculative_num_steps,
                 page_size=self.page_size,
-                window=self.sliding_window_size,
+                window=self.window_tokens,
             )
 
         if call_fn is None:
@@ -2986,7 +3003,7 @@ class TritonMultiStepDraftBackend:
                     i, : bs + 1
                 ]
                 forward_batch.spec_info.window_kv_indices = window_kv_indices_buffer[i][
-                    : bs * self.sliding_window_size
+                    : bs * self.window_tokens
                 ]
             call_fn(i, forward_batch)
 
@@ -3014,7 +3031,7 @@ class TritonMultiStepDraftBackend:
             window_kv_indices = torch.zeros(
                 (
                     self.speculative_num_steps,
-                    forward_batch.batch_size * self.topk * self.sliding_window_size,
+                    forward_batch.batch_size * self.topk * self.window_tokens,
                 ),
                 dtype=torch.int64,
                 device=self.device,
@@ -3063,7 +3080,7 @@ class TritonMultiStepDraftBackend:
             self.cuda_graph_window_kv_indices = torch.zeros(
                 (
                     self.speculative_num_steps,
-                    max_bs * self.topk * self.sliding_window_size,
+                    max_bs * self.topk * self.window_tokens,
                 ),
                 dtype=torch.int64,
                 device=self.device,

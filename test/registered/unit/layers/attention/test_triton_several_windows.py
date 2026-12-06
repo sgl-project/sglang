@@ -323,7 +323,7 @@ class _Model:
 
     def reference(self, mode, rows, prefix_lens, input_lens, inputs):
         """Attention from positions: a window layer's query at position p reads
-        keys from p - window (extend) or p + 1 - window (decode) through p."""
+        keys from p - window through p, in extend and in decode."""
         outputs = []
         for layer, (q, _, _) in zip(self.layers, inputs):
             window = layer.sliding_window_size
@@ -334,9 +334,7 @@ class _Model:
                     pos = p + i
                     first = 0
                     if window > -1:
-                        first = max(
-                            0, pos + 1 - window if mode.is_decode() else pos - window
-                        )
+                        first = max(0, pos - window)
                     query = q[start + i].view(_HEADS, layer.head_dim).float()
                     group = _HEADS // _KV_HEADS
                     k_ = keys[first : pos + 1].float().repeat_interleave(group, dim=1)
