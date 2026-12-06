@@ -85,7 +85,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         self.num_passes = int(
             os.environ.get(ENV_PASSES, meta.get("num_passes", 3))
         )
-        self.share_cache = os.environ.get(ENV_SHARE_CACHE, "1") == "1"
+        self.share_cache = os.environ.get(ENV_SHARE_CACHE, "0") == "1"
         self.cd_omega = float(os.environ.get(ENV_CD_OMEGA, "0.0"))
         # The code default upstream is "prev", but the released 35B JSON and the
         # published scorecard both used "first". Default to the trained value.
