@@ -556,22 +556,6 @@ class GroupCoordinator:
                 )
             except Exception as e:
                 logger.warning(f"Setup FlashInfer PCIe-IPC allreduce failed with {e}.")
-        # Two ranks without GPU peer access: one kernel through pinned host memory.
-        self.pinned_host_comm: Optional[Any] = None
-        if (
-            envs.SGLANG_ENABLE_PINNED_HOST_ALLREDUCE.get()
-            and self.world_size == 2
-            and group_name == "tp"
-            and torch.cuda.is_available()
-            and torch.version.hip is None
-        ):
-            from sglang.srt.distributed.device_communicators.pinned_host_ar import (
-                PinnedHostAllReduce,
-            )
-
-            self.pinned_host_comm = PinnedHostAllReduce(
-                group=self.cpu_group, device=self.device
-            )
         if use_custom_allreduce and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
             try:
@@ -603,6 +587,22 @@ class GroupCoordinator:
                     logger.warning(f"Failed to initialize QuickAllReduce: {e}")
         elif self.world_size > 1 and is_hip():
             logger.info("[AR] All-reduce call path: NCCL (custom AR disabled)")
+
+        # Two ranks on one node without GPU peer access, where the custom
+        # all-reduce cannot start: one kernel through pinned host memory.
+        from sglang.srt.distributed.device_communicators import pinned_host_ar
+
+        self.pinned_host_comm: Optional[Any] = None
+        if pinned_host_ar.eligible(
+            self.cpu_group,
+            self.device,
+            group_name=group_name,
+            use_custom_allreduce=use_custom_allreduce,
+            custom_ar_up=self.ca_comm is not None and not self.ca_comm.disabled,
+        ):
+            self.pinned_host_comm = pinned_host_ar.PinnedHostAllReduce(
+                group=self.cpu_group, device=self.device
+            )
 
         self.torch_symm_mem_comm: Optional[TorchSymmMemCommunicator] = None
         if self.use_torch_symm_mem_all_reduce and self.world_size > 1:

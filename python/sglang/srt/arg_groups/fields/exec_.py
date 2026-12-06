@@ -869,7 +869,9 @@ class ExecComm(msgspec.Struct):
     disable_custom_all_reduce: A[
         bool,
         Arg(
-            help="Disable the custom all-reduce kernel and fall back to NCCL.",
+            help="Disable the custom all-reduce kernels and fall back to NCCL, "
+            "including the pinned-host all-reduce that two GPUs of one node without "
+            "peer access use for small messages.",
             resolvable=True,
         ),
     ] = False
