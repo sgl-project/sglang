@@ -91,5 +91,26 @@ def test_hc_mix_sm120_cuda_graph(rows: int):
     assert torch.equal(cap_normed, expected_normed)
 
 
+# Deterministic inference: a row must not change when the batch crosses 16 rows,
+# where the SM120 mix hands over to the generic one.
+@torch.inference_mode()
+def test_gated_residual_mix_is_batch_invariant_across_16_rows():
+    from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    torch.manual_seed(0)
+    config = HyperConnectionConfig(
+        hc_count=4, hidden_size=2048, hc_lowrank=256, hc_per_branch_norm=True
+    )
+    hc = GatedResidual(config, use_combine=False).cuda()
+    for param in hc.parameters():
+        param.copy_(torch.randn_like(param) * 0.05)
+    x = torch.randn(17, 4 * 2048, device="cuda", dtype=torch.bfloat16)
+    with set_batch_invariant_mode(True):
+        row16 = hc.mix(x[:16])[0][0]
+        row17 = hc.mix(x)[0][0]
+    assert torch.equal(row16, row17)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
