@@ -9,6 +9,7 @@ shared expert, and whether the model treats fusion as disabled.
 
 import contextlib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from transformers import Qwen2MoeConfig
@@ -158,7 +159,9 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
         ):
             yield
 
-    def _build(self, entry_class, hf_config, build_block, block_config=None):
+    def _build(
+        self, entry_class, hf_config, build_block, block_config=None, quant_config=None
+    ):
         """Resolve the layout for ``entry_class`` and build one block under it.
 
         Also returns whether the model treats fusion as disabled: Qwen3.5
@@ -166,7 +169,7 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
         picks their alternate stream); the other families only through the
         layout.
         """
-        layout = resolve_shared_experts_config(entry_class, hf_config, None)
+        layout = resolve_shared_experts_config(entry_class, hf_config, quant_config)
         with get_model().override(shared_experts=layout):
             block = build_block(block_config or hf_config)
             if build_block is _qwen3_5_block:
@@ -196,9 +199,10 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
         fused,
         disabled,
         block_config=None,
+        quant_config=None,
     ):
         layout, block, model_disabled = self._build(
-            entry_class, hf_config, build_block, block_config
+            entry_class, hf_config, build_block, block_config, quant_config
         )
         # The model's layout, not the block, decides the count.
         self.assertEqual(layout.num_fused_shared_experts, fused)
@@ -299,6 +303,36 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
         self.assertFalse(layout.use_waterfill)
         self.assertFalse(block.topk.enable_waterfill)
         self.assertEqual(block.num_fused_shared_experts, 1)
+
+    def test_quantization_method_can_veto_fusion(self):
+        """A quantization method that keeps the shared expert out of the
+        routed experts' scheme vetoes fusion for the whole model."""
+        cases = (
+            (Qwen3NextForCausalLM, "cuda", _qwen3_next_config(), None),
+            (
+                Qwen3_5MoeForConditionalGeneration,
+                "aiter",
+                _qwen3_5_config(),
+                _qwen3_5_text_config(),
+            ),
+        )
+        for entry_class, platform, hf_config, block_config in cases:
+            for can_fuse in (True, False):
+                with (
+                    self.subTest(entry=entry_class.__name__, can_fuse=can_fuse),
+                    self._platform(platform),
+                ):
+                    self._check(
+                        entry_class,
+                        hf_config,
+                        (_qwen3_next_block if block_config is None else _qwen3_5_block),
+                        block_config=block_config,
+                        quant_config=SimpleNamespace(
+                            can_fuse_shared_expert=lambda: can_fuse
+                        ),
+                        fused=1 if can_fuse else 0,
+                        disabled=not can_fuse,
+                    )
 
     # Qwen3.5: fuses only on ROCm with aiter.
 

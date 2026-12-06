@@ -1,3 +1,4 @@
+import contextlib
 import os
 import unittest
 from types import SimpleNamespace
@@ -24,9 +25,59 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
         model.model.embed_tokens = torch.nn.Embedding(4, 3)
         model.config = SimpleNamespace(num_experts=None)
         model.quant_config = None
+        model.num_fused_shared_experts = 0
         with torch.no_grad():
             model.model.embed_tokens.weight.fill_(torch.nan)
         return model
+
+    def _load_shared_expert_into_stub(self, num_fused_shared_experts):
+        """Feed the MTP checkpoint's standalone shared expert to a stub whose
+        MoE layer has four routed experts; returns the (param, shard, expert)
+        the expert loader was called with."""
+        model = self._make_mtp_weight_loader_stub()
+        model.config = SimpleNamespace(num_experts=4)
+        model.num_fused_shared_experts = num_fused_shared_experts
+        calls = []
+        experts = torch.nn.Module()
+        for param_name in ("w13_weight", "w2_weight"):
+            param = torch.nn.Parameter(torch.empty(1))
+            param.weight_loader = lambda param, weight, name, shard_id, expert_id: (
+                calls.append((name, shard_id, expert_id))
+            )
+            experts.register_parameter(param_name, param)
+        layer = torch.nn.Module()
+        layer.mlp = torch.nn.Module()
+        layer.mlp.experts = experts
+        model.model.layers = torch.nn.ModuleList([layer])
+        with (
+            self.assertLogs(level="WARNING")
+            if not num_fused_shared_experts
+            else (contextlib.nullcontext())
+        ):
+            model.load_weights(
+                [
+                    (f"mtp.layers.0.mlp.shared_expert.{proj}.weight", torch.ones(1))
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                ]
+            )
+        return calls
+
+    def test_mtp_loads_fused_shared_expert_into_the_slot_after_routed(self):
+        # The count is the one the model resolved at construction; the loader
+        # does not look for it on the layers.
+        self.assertEqual(
+            self._load_shared_expert_into_stub(num_fused_shared_experts=1),
+            [
+                ("model.layers.0.mlp.experts.w13_weight", "w1", 4),
+                ("model.layers.0.mlp.experts.w13_weight", "w3", 4),
+                ("model.layers.0.mlp.experts.w2_weight", "w2", 4),
+            ],
+        )
+
+    def test_mtp_leaves_standalone_shared_expert_out_of_routed_slots(self):
+        self.assertEqual(
+            self._load_shared_expert_into_stub(num_fused_shared_experts=0), []
+        )
 
     def test_mtp_loads_vl_target_embedding_for_last_pp_stage(self):
         model = self._make_mtp_weight_loader_stub()

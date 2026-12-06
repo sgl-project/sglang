@@ -66,7 +66,7 @@ class TestCaptureRoutedIdsOnly(CustomTestCase):
 
     def _capturer(self):
         cap = object.__new__(re_mod.RoutedExpertsCapturer)
-        cap.num_fused_shared_experts = 1
+        cap.num_shared_columns = 1
         cap.device_cache = BaseDeviceCache(
             max_batch_size=8,
             num_layers=2,
@@ -189,7 +189,7 @@ class TestOutputRankHostCache(CustomTestCase):
         pp_size=1,
         stage_start_layer=0,
         stage_end_layer=None,
-        num_fused_shared_experts=0,
+        num_shared_columns=0,
     ):
         if stage_end_layer is None:
             stage_end_layer = self.NUM_LAYERS
@@ -225,7 +225,7 @@ class TestOutputRankHostCache(CustomTestCase):
                 SimpleNamespace(hf_text_config=hf_text_config),
                 num_tokens=self.NUM_TOKENS,
                 max_running_requests=4,
-                num_fused_shared_experts=num_fused_shared_experts,
+                num_shared_columns=num_shared_columns,
                 stage_start_layer=stage_start_layer,
                 stage_end_layer=stage_end_layer,
                 device="cpu",
@@ -277,28 +277,71 @@ class TestOutputRankHostCache(CustomTestCase):
         with self.assertRaises(RuntimeError):
             self._read(other_rank)
 
-    def test_shared_column_appended_after_routing_is_not_returned(self):
+    def test_shared_column_appended_after_routing_is_not_captured(self):
         """A Qwen-style layout fuses one shared expert that the MoE block
-        appends after routing, so the router captures routed ids only while the
-        device buffer is sized for the fused count. The returned routed experts
-        must be the same as for a model that does not fuse."""
+        appends after routing. The router captures routed ids only, so the
+        capturer keeps routed-only rows: no shared column, nothing padded."""
         layout = SharedExpertsConfig(num_fused_shared_experts=1, appended_by_layer=True)
-        self.assertEqual(layout.num_shared_topk_slots, 0)
+        self.assertEqual(layout.num_captured_shared_columns, 0)
+        # A layout whose router (or Waterfill) writes the column keeps it.
+        self.assertEqual(
+            SharedExpertsConfig(num_fused_shared_experts=1).num_captured_shared_columns,
+            1,
+        )
         topk = torch.randint(
             0,
             64,
             (len(self.OUT_CACHE_LOC), self.NUM_LAYERS, self.K),
             dtype=torch.int32,
         )
-        read = {}
-        for fused in (0, layout.num_fused_shared_experts):
-            with self.subTest(num_fused_shared_experts=fused):
-                cap = self._capturer(attn_tp_rank=0, num_fused_shared_experts=fused)
-                self.assertEqual(cap.device_topk_size, self.K + fused)
-                self.assertIsNone(self._run_forward(cap, topk))
-                read[fused] = self._read(cap)
-        self.assertTrue(torch.equal(read[1], read[0]))
-        self.assertTrue(torch.equal(read[1], topk[1:4]))
+        cap = self._capturer(
+            attn_tp_rank=0, num_shared_columns=layout.num_captured_shared_columns
+        )
+        self.assertEqual(cap.device_topk_size, self.K)
+        self.assertEqual(cap.device_cache.buffer.shape[-1], self.K)
+        with mock.patch.object(
+            re_mod.F, "pad", side_effect=AssertionError("captured row was padded")
+        ):
+            self.assertIsNone(self._run_forward(cap, topk))
+        self.assertTrue(torch.equal(self._read(cap), topk[1:4]))
+
+    def test_create_sizes_the_rows_from_the_served_models_layout(self):
+        create = re_mod.RoutedExpertsCapturer.create
+        for layout, shared_columns in (
+            (SharedExpertsConfig(), 0),
+            (SharedExpertsConfig(num_fused_shared_experts=1), 1),
+            (SharedExpertsConfig(num_fused_shared_experts=1, use_waterfill=True), 1),
+            (
+                SharedExpertsConfig(num_fused_shared_experts=1, appended_by_layer=True),
+                0,
+            ),
+        ):
+            with (
+                self.subTest(layout=layout),
+                mock.patch.object(
+                    re_mod, "current_shared_experts", return_value=layout
+                ),
+                mock.patch.object(
+                    re_mod,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        features=SimpleNamespace(enable_return_routed_experts=True)
+                    ),
+                ),
+                mock.patch.object(re_mod, "RoutedExpertsCapturer") as capturer_cls,
+            ):
+                create(
+                    model_config=None,
+                    num_tokens=1,
+                    max_running_requests=1,
+                    stage_start_layer=0,
+                    stage_end_layer=1,
+                    device="cpu",
+                )
+                self.assertEqual(
+                    capturer_cls.call_args.kwargs["num_shared_columns"],
+                    shared_columns,
+                )
 
     def test_scattered_other_rank_only_joins_the_all_gather(self):
         """Under DeepEP every rank must join each layer's all-gather, or the

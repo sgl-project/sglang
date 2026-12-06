@@ -20,6 +20,13 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
             return 0
         return self.num_fused_shared_experts
 
+    @property
+    def num_captured_shared_columns(self) -> int:
+        """Shared columns in a captured routed-experts row: the router's, or
+        the ones Waterfill appends. None when the MoE block appends them after
+        the capture."""
+        return 0 if self.appended_by_layer else self.num_fused_shared_experts
+
 
 def default_shared_experts_config(args) -> SharedExpertsConfig:
     """Publication has no loaded model yet; retain only the startup intent."""
