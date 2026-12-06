@@ -372,6 +372,7 @@ class BenchmarkWorker:
                         use_int4_w4a16,
                         per_channel_quant,
                         block_shape,
+                        num_iters=100,
                         activation=activation,
                         is_gated=is_gated,
                     )
