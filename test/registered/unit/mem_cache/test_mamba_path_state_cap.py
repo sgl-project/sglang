@@ -269,6 +269,31 @@ class TestMambaPathStateCap(unittest.TestCase):
                     self.assertEqual(freed_host, [])
                     self.assertIsNotNone(both.host_value)
 
+    def test_unified_cache_preserves_nearest_checkpoint_above_unaligned_fork(self):
+        # h0 -> h1 -> stateless fork -> mid -> tail
+        component, nodes, core, _ = _build_unified_chain(cap=1, length=5)
+        h0, h1, fork, mid, tail = nodes
+        fork.component_data[ComponentType.MAMBA].value = None
+        core.lru_lists[ComponentType.MAMBA].remove_node(fork)
+        core.component_evictable_size_[ComponentType.MAMBA] -= 1
+        sibling = UnifiedTreeNode(core.tree_components)
+        sibling.parent = fork
+        fork.children["sibling"] = sibling
+
+        device_frees = defaultdict(list)
+        host_frees = defaultdict(list)
+        component._evict_excess_path_states(tail, device_frees, host_frees, [])
+
+        self.assertEqual(core.evicted, [h0, mid])
+        self.assertIsNone(h0.component_data[ComponentType.MAMBA].value)
+        self.assertIsNotNone(h1.component_data[ComponentType.MAMBA].value)
+        self.assertIsNone(mid.component_data[ComponentType.MAMBA].value)
+        self.assertIsNotNone(tail.component_data[ComponentType.MAMBA].value)
+        self.assertEqual(
+            [v.item() for v in device_frees[ComponentType.MAMBA]],
+            [0, 3],
+        )
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "mamba pool fixtures need CUDA")
 class TestMambaPathCapWriteThroughOrdering(UnifiedRadixCacheFixtures, CustomTestCase):
