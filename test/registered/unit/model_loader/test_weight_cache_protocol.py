@@ -699,14 +699,22 @@ class TestIpcQuantAllowlist(CustomTestCase):
     def test_unquantized_is_supported(self):
         self.assertTrue(is_ipc_quant_supported("", None))
 
-    def test_block_fp8_supported_but_per_tensor_fp8_rejected(self):
+    def test_fp8_fp4_modelopt_and_mxfp4_are_supported(self):
         self.assertTrue(
             is_ipc_quant_supported("fp8", {"weight_block_size": [128, 128]})
         )
-        # Per-tensor FP8 (no weight_block_size) transposes the weight during
-        # post-processing -> not reproducible by the meta-init client.
-        self.assertFalse(is_ipc_quant_supported("fp8", {}))
-        self.assertFalse(is_ipc_quant_supported("fp8", None))
+        # Load-diff replays post-load shape changes, so per-tensor FP8 and
+        # ModelOpt FP8/FP4/mixed + MXFP4 are supported.
+        self.assertTrue(is_ipc_quant_supported("fp8", {}))
+        self.assertTrue(is_ipc_quant_supported("fp8", None))
+        for method in (
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_fp4",
+            "modelopt_mixed",
+            "mxfp4",
+        ):
+            self.assertTrue(is_ipc_quant_supported(method, None), method)
 
     def test_unknown_method_rejected(self):
         self.assertFalse(is_ipc_quant_supported("gptq_marlin", None))
@@ -715,9 +723,8 @@ class TestIpcQuantAllowlist(CustomTestCase):
     def test_check_raises_on_unsupported(self):
         with self.assertRaises(UnsupportedQuantForIPCError):
             check_ipc_quant_support("awq", None, where="client")
-        # Per-tensor FP8 must also raise even though "fp8" is a known key.
         with self.assertRaises(UnsupportedQuantForIPCError):
-            check_ipc_quant_support("fp8", {}, where="daemon")
+            check_ipc_quant_support("gptq_marlin", {}, where="daemon")
 
     def test_check_passes_on_supported(self):
         # Should not raise.
@@ -725,6 +732,9 @@ class TestIpcQuantAllowlist(CustomTestCase):
         check_ipc_quant_support(
             "fp8", {"weight_block_size": [128, 128]}, where="daemon"
         )
+        check_ipc_quant_support("fp8", {}, where="daemon")
+        for method in ("modelopt_fp8", "modelopt_fp4", "modelopt_mixed", "mxfp4"):
+            check_ipc_quant_support(method, None, where="daemon")
 
 
 class TestCleanupStaleDaemonFiles(CustomTestCase):

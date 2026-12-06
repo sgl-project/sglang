@@ -1124,8 +1124,22 @@ class TestSnapshotLoader(CustomTestCase):
                 msgspec.structs.replace(spec, role="draft"), settings=settings
             )
         )
+        for admitted_quant in (
+            "fp8",
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_fp4",
+            "modelopt_mixed",
+            "mxfp4",
+        ):
+            self.assertIsNone(
+                snapshot_loader.snapshot_support(
+                    msgspec.structs.replace(spec, quant_method=admitted_quant),
+                    settings=settings,
+                )
+            )
         for unverified in (
-            msgspec.structs.replace(spec, quant_method="modelopt_fp4"),
+            msgspec.structs.replace(spec, quant_method="awq"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
         ):
@@ -1144,6 +1158,7 @@ class TestSnapshotLoader(CustomTestCase):
             "kt_cpu_experts",
             "nvfp4_phase_layout",
             "fuse_swiglu_interleaved",
+            "online_modelopt_quant",
             "spec_unsupported",
         ):
             with self.subTest(name):

@@ -82,9 +82,80 @@ class _PreflightDeviceGuard(TorchFunctionMode):
 
 # Quantization methods a snapshot may carry. Add one only with its raw-load
 # parity record (roadmap E2).
-# "" is unquantized. FP8 is block-wise only: the cache daemon refuses another
-# FP8 config before it loads (protocol.check_ipc_quant_support).
-_SNAPSHOT_QUANT_METHODS = frozenset({"", "fp8"})
+# "" is unquantized. Load-diff replays post-load shape changes (including
+# per-tensor FP8 transposes) and metadata attributes generically, and LoadSpec
+# hashes ModelOpt sidecar files (hf_quant_config.json).
+_SNAPSHOT_QUANT_METHODS = frozenset(
+    {
+        "",
+        "fp8",
+        "modelopt",
+        "modelopt_fp8",
+        "modelopt_fp4",
+        "modelopt_mixed",
+        "mxfp4",
+    }
+)
+
+
+def is_serialized_modelopt_checkpoint(model_config: Any) -> bool:
+    """Whether ``model_config`` refers to an already-serialized ModelOpt
+    checkpoint (not online BF16/FP8 -> NVFP4 conversion).
+
+    Checks ``_is_already_quantized()`` and also looks for a cached
+    ``hf_quant_config.json`` at the model's pinned revision so offline pinned
+    Hub checkpoints work without a ``refs/main`` entry. Returns False when an
+    FP8 checkpoint is explicitly converted online via ``modelopt_fp4``.
+    """
+    import os
+
+    from .config import resolve_hf_cached_snapshot
+    from .protocol import resolve_cache_quantization
+
+    quant_method, quant_config = resolve_cache_quantization(model_config)
+    # Online FP8 -> NVFP4 conversion: checkpoint's own config is fp8 while
+    # model_config requests modelopt_fp4.
+    if quant_method == "modelopt_fp4" and isinstance(quant_config, dict):
+        if str(quant_config.get("quant_method", "")).lower() == "fp8":
+            return False
+    # Explicit --speculative-draft-model-quantization modelopt_fp4 on an
+    # MTP/NextN draft model converts excluded/block-FP8 draft experts online
+    # (weight_utils._resolve_explicit_draft_quant_config). Standalone drafts
+    # load their own serialized checkpoint and stay serialized.
+    if (
+        getattr(model_config, "is_draft_model", False)
+        and getattr(model_config, "is_draft_quantization_explicit", False)
+        and quant_method in ("modelopt_fp4", "modelopt_mixed")
+    ):
+        from sglang.srt.runtime_context import get_spec
+
+        try:
+            spec_bag = get_spec()
+            draft_q = spec_bag.speculative_draft_model_quantization
+            spec_algo = str(getattr(spec_bag, "speculative_algorithm", "") or "").upper()
+        except ValueError:
+            draft_q = None
+            spec_algo = ""
+        if spec_algo != "STANDALONE" and (
+            getattr(model_config, "quantization", None) == "modelopt_fp4"
+            or draft_q == "modelopt_fp4"
+        ):
+            return False
+    is_quantized = getattr(model_config, "_is_already_quantized", None)
+    if callable(is_quantized) and is_quantized():
+        return True
+    # Offline pinned Hub sidecar-only export: check hf_quant_config.json at the
+    # resolved revision directly.
+    path = getattr(model_config, "model_path", None)
+    if isinstance(path, str):
+        if os.path.isdir(path):
+            return os.path.isfile(os.path.join(path, "hf_quant_config.json"))
+        snap_dir, _ = resolve_hf_cached_snapshot(
+            path, revision=getattr(model_config, "revision", None)
+        )
+        if snap_dir and os.path.isfile(os.path.join(snap_dir, "hf_quant_config.json")):
+            return True
+    return False
 
 
 class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
@@ -98,25 +169,53 @@ class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
     kt_cpu_experts: bool = False
     nvfp4_phase_layout: bool = False
     fuse_swiglu_interleaved: bool = False
-    fp8_per_tensor: bool = False
+    online_modelopt_quant: bool = False
+    force_fp8_marlin: bool = False
+    nondefault_mxfp4_precision: bool = False
+    nondefault_nvfp4_activation: bool = False
+    npu_mxfp4: bool = False
     spec_unsupported: bool = False
 
 
 def snapshot_settings(model_config: Optional[ModelConfig] = None) -> SnapshotSettings:
     """The SnapshotSettings of the current launch, from the runtime context and
     the model's quantization config."""
+    from sglang.srt.runtime_context import get_model
+
     from .draft import unsupported_reason_from_context
-    from .protocol import is_ipc_quant_supported, resolve_cache_quantization
+    from .protocol import resolve_cache_quantization
 
     moe = get_exec().moe
-    fp8_per_tensor = False
-    if model_config is not None:
-        quant_method, quant_config = resolve_cache_quantization(model_config)
-        fp8_per_tensor = quant_method == "fp8" and not is_ipc_quant_supported(
-            quant_method, quant_config
+    try:
+        model_bag = get_model()
+        online_modelopt_quant = bool(
+            getattr(model_bag, "quantize_and_serve", False)
+            or getattr(model_bag, "modelopt_quant", None)
+            or getattr(model_bag, "modelopt_checkpoint_restore_path", None)
+            or getattr(model_bag, "modelopt_checkpoint_save_path", None)
+            or getattr(model_bag, "modelopt_export_path", None)
         )
+    except ValueError:
+        online_modelopt_quant = False
+
+    quant_method = ""
+    if model_config is not None:
+        quant_method, _ = resolve_cache_quantization(model_config)
+        if quant_method in (
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_fp4",
+            "modelopt_mixed",
+        ) and not is_serialized_modelopt_checkpoint(model_config):
+            online_modelopt_quant = True
+
+    mxfp4_precision = getattr(moe, "flashinfer_mxfp4_moe_precision", "default")
+    nondefault_nvfp4_activation = bool(
+        envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+        or envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get()
+        or envs.SGLANG_FP4_IGNORED_LAYERS.get()
+    )
     return SnapshotSettings(
-        fp8_per_tensor=fp8_per_tensor,
         ple_offload_embedding=bool(get_exec().offload.ple_offload_embedding),
         elastic_ep=moe.elastic_ep_backend is not None,
         enable_layernorm_sp=bool(get_parallel().enable_layernorm_sp),
@@ -124,6 +223,13 @@ def snapshot_settings(model_config: Optional[ModelConfig] = None) -> SnapshotSet
         kt_cpu_experts=moe.kt_weight_path is not None,
         nvfp4_phase_layout=envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
         fuse_swiglu_interleaved=envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
+        online_modelopt_quant=online_modelopt_quant,
+        force_fp8_marlin=bool(envs.SGLANG_FORCE_FP8_MARLIN.get()),
+        nondefault_mxfp4_precision=bool(
+            mxfp4_precision and str(mxfp4_precision) != "default"
+        ),
+        nondefault_nvfp4_activation=nondefault_nvfp4_activation,
+        npu_mxfp4=bool(current_platform.is_npu() and quant_method == "mxfp4"),
         spec_unsupported=unsupported_reason_from_context() is not None,
     )
 
@@ -143,10 +249,26 @@ _RAW_ONLY_SETTINGS = (
         "the MoE W13 interleave changes the layout under one LoadSpec",
     ),
     (
-        "fp8_per_tensor",
-        # Per-tensor FP8 transposes the weight at load; only block-wise FP8
-        # (weight_block_size set) has a parity record.
-        "FP8 is supported block-wise only",
+        "online_modelopt_quant",
+        "online ModelOpt quantization/restore/save/export workflows are not "
+        "represented in LoadSpec",
+    ),
+    (
+        "force_fp8_marlin",
+        "SGLANG_FORCE_FP8_MARLIN changes per-tensor FP8 packing outside LoadSpec",
+    ),
+    (
+        "nondefault_mxfp4_precision",
+        "--flashinfer-mxfp4-moe-precision changes MXFP4 packing outside LoadSpec",
+    ),
+    (
+        "nondefault_nvfp4_activation",
+        "NVFP4 W4A16 / per-token activation env flags change weight/scale "
+        "preparation outside LoadSpec",
+    ),
+    (
+        "npu_mxfp4",
+        "NPU MXFP4 FRACTAL_NZ device layout is not reconstructed by copied snapshots",
     ),
     (
         "spec_unsupported",
@@ -174,6 +296,7 @@ _SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
         "sglang.srt.models.glm4_moe_nextn.Glm4MoeForCausalLMNextN",
         "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration",
         "sglang.srt.models.glm5_next_nextn.Glm5NextForConditionalGenerationNextN",
+        "sglang.srt.models.gpt_oss.GptOssForCausalLM",
         "sglang.srt.models.kimi_linear.KimiLinearForCausalLM",
         "sglang.srt.models.llama.LlamaForCausalLM",
         "sglang.srt.models.llama_eagle.LlamaForCausalLMEagle",
@@ -201,7 +324,7 @@ _SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
 # a rule changes its meaning, and list every rule.
 _SNAPSHOT_POLICY = (
     "sglang-snapshot-policy",
-    2,
+    3,
     (
         "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
         "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
@@ -214,6 +337,18 @@ SNAPSHOT_POLICY_DIGEST = hashlib.sha256(
 ).digest()
 
 
+# Quantization-specific raw-only guards only apply when loading a model whose
+# LoadSpec.quant_method uses those knobs; unrelated env vars must not block
+# unquantized/other-quant models.
+_SETTING_QUANT_METHODS: dict[str, frozenset[str]] = {
+    "force_fp8_marlin": frozenset({"fp8", "modelopt", "modelopt_fp8", "modelopt_mixed"}),
+    "nondefault_mxfp4_precision": frozenset({"mxfp4", "fp8"}),
+    "nondefault_nvfp4_activation": frozenset(
+        {"modelopt", "modelopt_fp4", "modelopt_mixed", "fp8"}
+    ),
+}
+
+
 def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[str]:
     """None if this load may use a snapshot, else why every rank loads raw."""
     if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
@@ -224,7 +359,9 @@ def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[
         return "EPLB rewrites expert weights in place"
     for name, reason in _RAW_ONLY_SETTINGS:
         if getattr(settings, name):
-            return reason
+            scoped = _SETTING_QUANT_METHODS.get(name)
+            if scoped is None or spec.quant_method in scoped:
+                return reason
     return None
 
 
@@ -1047,7 +1184,7 @@ class SnapshotLoader(BaseModelLoader):
             raise ValueError(f"{raw_config.load_format} is not a raw load format")
         if self._owner and self._publish_rejection is None:
             try:
-                require_checkpoint_loader(loader)
+                require_checkpoint_loader(loader, model_config=model_config)
             except ValueError as e:
                 self._publish_rejection = str(e)
         if not self._owner or self._publish_rejection is not None:

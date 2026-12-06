@@ -1376,6 +1376,10 @@ class GptOssForCausalLM(nn.Module):
             num_groups=None,
         )
 
+    @staticmethod
+    def sliding_layer_window_size(config):
+        return get_attention_sliding_window_size(config)
+
     def get_attention_sliding_window_size(self):
         return get_attention_sliding_window_size(self.config)
 

@@ -4341,7 +4341,11 @@ def get_model_loader(
         model_config
         and not modelopt_fp4_online
         and load_config.load_format
-        not in (LoadFormat.RUNAI_STREAMER, LoadFormat.REMOTE_INSTANCE)
+        not in (
+            LoadFormat.RUNAI_STREAMER,
+            LoadFormat.REMOTE_INSTANCE,
+            LoadFormat.IPC_CACHE,
+        )
     )
 
     if model_optloader_allowed and (
@@ -4443,14 +4447,40 @@ _SNAPSHOT_CHECKPOINT_FORMATS = frozenset(
 )
 
 
-def require_checkpoint_loader(loader: BaseModelLoader) -> None:
+def require_checkpoint_loader(
+    loader: BaseModelLoader, *, model_config: Optional[ModelConfig] = None
+) -> None:
     """Allow only audited checkpoint loaders to supply a snapshot reference."""
     load_format = loader.load_config.load_format
-    if (
-        type(loader) is not DefaultModelLoader
-        or load_format not in _SNAPSHOT_CHECKPOINT_FORMATS
-    ):
+    if load_format not in _SNAPSHOT_CHECKPOINT_FORMATS:
         raise ValueError(
             f"Cannot publish a snapshot from {type(loader).__name__} "
             f"(load format {load_format!s}). A direct checkpoint load is required."
         )
+    if type(loader) is DefaultModelLoader:
+        return
+    if type(loader) is ModelOptModelLoader:
+        from sglang.srt.weight_cache.snapshot_loader import (
+            is_serialized_modelopt_checkpoint,
+        )
+
+        mo_cfg = loader.load_config.modelopt_config
+        has_workflow = mo_cfg is not None and any(
+            (
+                mo_cfg.checkpoint_restore_path,
+                mo_cfg.checkpoint_save_path,
+                mo_cfg.export_path,
+                mo_cfg.quant,
+                mo_cfg.quantize_and_serve,
+            )
+        )
+        if (
+            not has_workflow
+            and model_config is not None
+            and is_serialized_modelopt_checkpoint(model_config)
+        ):
+            return
+    raise ValueError(
+        f"Cannot publish a snapshot from {type(loader).__name__} "
+        f"(load format {load_format!s}). A direct checkpoint load is required."
+    )

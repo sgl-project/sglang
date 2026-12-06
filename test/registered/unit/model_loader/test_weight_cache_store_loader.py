@@ -468,32 +468,40 @@ class TestStoreSource(_Case):
         with self.assertRaisesRegex(ValueError, "not a checkpoint format"):
             self._engine(fallback_load_format="presharded")
 
-    def test_per_tensor_fp8_loads_from_the_checkpoint_on_every_source(self):
-        """Only block-wise FP8 has a parity record. The daemon refused the rest
-        itself; the policy now does, for every snapshot source."""
+    def test_admitted_fp8_fp4_quants_and_online_modelopt_guard(self):
+        """Per-tensor FP8, ModelOpt FP8/FP4/mixed, and MXFP4 are admitted;
+        online ModelOpt quantization (--quantize-and-serve / --modelopt-quant)
+        stays raw-only."""
         from sglang.srt.weight_cache.snapshot_loader import (
             snapshot_settings,
             snapshot_support,
         )
 
-        def settings(quant_config):
-            config = _model_config()
-            config.quantization = "fp8"
-            config.hf_config.quantization_config = quant_config
-            return snapshot_settings(config)
+        for method in (
+            "",
+            "fp8",
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_fp4",
+            "modelopt_mixed",
+            "mxfp4",
+        ):
+            spec = SimpleNamespace(
+                model_class="", role="target", quant_method=method, enable_eplb=False
+            )
+            self.assertIsNone(snapshot_support(spec, settings=snapshot_settings()))
 
-        self.assertTrue(settings({"quant_method": "fp8"}).fp8_per_tensor)
-        block = settings({"quant_method": "fp8", "weight_block_size": [128, 128]})
-        self.assertFalse(block.fp8_per_tensor)
-        self.assertFalse(snapshot_settings(_model_config()).fp8_per_tensor)
-        self.assertFalse(snapshot_settings().fp8_per_tensor)
-        spec = SimpleNamespace(
-            model_class="", role="target", quant_method="fp8", enable_eplb=False
+        spec_mo = SimpleNamespace(
+            model_class="",
+            role="target",
+            quant_method="modelopt_fp4",
+            enable_eplb=False,
         )
-        self.assertIsNone(snapshot_support(spec, settings=block))
         self.assertIn(
-            "block-wise",
-            snapshot_support(spec, settings=SnapshotSettings(fp8_per_tensor=True)),
+            "online ModelOpt",
+            snapshot_support(
+                spec_mo, settings=SnapshotSettings(online_modelopt_quant=True)
+            ),
         )
 
     def test_garbage_collection_keeps_what_readers_load(self):
@@ -550,7 +558,15 @@ class TestStoreSource(_Case):
                 spec_miss = SimpleNamespace(weight_files="", checkpoint_id=cid_miss)
                 self.assertIsNotNone(self._engine()._source_refusal(spec=spec_miss))
 
-        # Default HF cache takes priority over custom download_dir.
+    def test_r2_cache_priority_and_modelopt_nvfp4_guards(self):
+        from sglang.srt.weight_cache import config as wc_config
+        from sglang.srt.weight_cache.snapshot_loader import (
+            is_serialized_modelopt_checkpoint,
+            snapshot_settings,
+            snapshot_support,
+        )
+
+        # 1. Default HF cache takes priority over custom download_dir.
         sha_default = "b" * 40
         sha_custom = "c" * 40
         with tempfile.TemporaryDirectory() as root:
@@ -561,6 +577,10 @@ class TestStoreSource(_Case):
             for p in (def_cfg, cus_cfg):
                 with open(p, "w") as f:
                     f.write("{}")
+            with open(
+                os.path.join(os.path.dirname(def_cfg), "hf_quant_config.json"), "w"
+            ) as f:
+                f.write('{"quant_algo": "FP4"}')
 
             def _fake_try(repo_id, filename, revision=None, cache_dir=None, **kw):
                 return def_cfg if cache_dir is None else cus_cfg
@@ -570,6 +590,75 @@ class TestStoreSource(_Case):
                     "org/demo", cache_dir="/custom/dir"
                 )
                 self.assertEqual(resolved_sha, sha_default)
+                # 4. Offline pinned sidecar-only ModelOpt checkpoint recognized even when
+                # _is_already_quantized() returns False (e.g. missing refs/main).
+                mc_pinned = SimpleNamespace(
+                    model_path="org/demo",
+                    revision=sha_default,
+                    quantization="modelopt_fp4",
+                    hf_config=SimpleNamespace(quantization_config=None),
+                    _is_already_quantized=lambda: False,
+                )
+                self.assertTrue(is_serialized_modelopt_checkpoint(mc_pinned))
+
+        # 2. Online FP8 -> NVFP4 conversion is NOT serialized ModelOpt.
+        mc_fp8_to_fp4 = SimpleNamespace(
+            model_path="/local/fp8",
+            revision=None,
+            quantization="modelopt_fp4",
+            hf_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
+            _is_already_quantized=lambda: True,
+        )
+        self.assertFalse(is_serialized_modelopt_checkpoint(mc_fp8_to_fp4))
+        settings_online = snapshot_settings(mc_fp8_to_fp4)
+        self.assertTrue(settings_online.online_modelopt_quant)
+
+        # 3. NVFP4 activation / ignored-layers env flags force raw-only for
+        # NVFP4/ModelOpt models, but do NOT block unquantized (BF16) models.
+        spec_fp4 = SimpleNamespace(
+            model_class="",
+            role="target",
+            quant_method="modelopt_fp4",
+            enable_eplb=False,
+        )
+        spec_bf16 = SimpleNamespace(
+            model_class="",
+            role="target",
+            quant_method="",
+            enable_eplb=False,
+        )
+        for env_key, env_val in (
+            ("SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16", "1"),
+            ("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION", "1"),
+            ("SGLANG_FP4_IGNORED_LAYERS", "layers.0"),
+        ):
+            with mock.patch.dict(os.environ, {env_key: env_val}):
+                s = snapshot_settings()
+                self.assertIsNotNone(snapshot_support(spec_fp4, settings=s))
+                self.assertIsNone(snapshot_support(spec_bf16, settings=s))
+
+        # 5. Explicit --speculative-draft-model-quantization modelopt_fp4 on an
+        # MTP draft is treated as online conversion so it never collides with
+        # an inherited BF16 draft snapshot.
+        mc_draft_online = SimpleNamespace(
+            model_path="/local/qwen35-nvfp4",
+            revision=None,
+            quantization="modelopt_fp4",
+            is_draft_model=True,
+            is_draft_quantization_explicit=True,
+            hf_config=SimpleNamespace(quantization_config={"quant_algo": "NVFP4"}),
+            _is_already_quantized=lambda: True,
+        )
+        self.assertFalse(is_serialized_modelopt_checkpoint(mc_draft_online))
+        # Standalone serialized NVFP4 draft stays serialized even with explicit flag.
+        with mock.patch(
+            "sglang.srt.runtime_context.get_spec",
+            return_value=SimpleNamespace(
+                speculative_algorithm="STANDALONE",
+                speculative_draft_model_quantization="modelopt_fp4",
+            ),
+        ):
+            self.assertTrue(is_serialized_modelopt_checkpoint(mc_draft_online))
 
 
 if __name__ == "__main__":

@@ -123,27 +123,28 @@ def _get_quant_field(quant_config: Any, key: str) -> Any:
     return getattr(quant_config, key, None)
 
 
-def _fp8_round_trips_via_ipc(quant_config: Any) -> bool:
-    """Only block-wise FP8 is verified.
-
-    Block-wise FP8 (weight_block_size set) preserves weight shape and the only
-    post-load metadata it stamps is accounted for. Per-tensor FP8 transposes
-    `layer.weight` during post-processing, a shape change the meta-init client
-    cannot reproduce, so it is not supported.
-    """
-    return _get_quant_field(quant_config, "weight_block_size") is not None
+def _always_supported(_quant_config: Any) -> bool:
+    return True
 
 
 # quant_method name -> predicate(quant_config) -> bool (True == verified safe).
+# Under load-diff (#50943 D1), re-shaped/transposed weights (including
+# per-tensor FP8) and post-load metadata attributes are replayed generically,
+# and ModelOpt sidecar configs (hf_quant_config.json) are hashed into LoadSpec.
 # A method absent from this registry is unsupported and hard-errors.
 IPC_QUANT_ALLOWLIST = {
-    "": lambda _quant_config: True,  # unquantized
-    "fp8": _fp8_round_trips_via_ipc,  # only block-wise FP8 verified
+    "": _always_supported,  # unquantized
+    "fp8": _always_supported,  # block-wise and per-tensor FP8
+    "modelopt": _always_supported,
+    "modelopt_fp8": _always_supported,
+    "modelopt_fp4": _always_supported,
+    "modelopt_mixed": _always_supported,
+    "mxfp4": _always_supported,
 }
 
 
 def is_ipc_quant_supported(quant_method: str, quant_config: Any) -> bool:
-    """Return True if `quant_method` is verified safe for IPC zero-copy sharing."""
+    """Return True if `quant_method` is verified safe for weight snapshot sharing."""
     predicate = IPC_QUANT_ALLOWLIST.get(quant_method)
     if predicate is None:
         return False
@@ -153,7 +154,7 @@ def is_ipc_quant_supported(quant_method: str, quant_config: Any) -> bool:
 def check_ipc_quant_support(
     quant_method: str, quant_config: Any, *, where: str
 ) -> None:
-    """Hard-error unless `quant_method` is verified safe for IPC zero-copy sharing.
+    """Hard-error unless `quant_method` is verified safe for weight snapshot sharing.
 
     `where` is a short tag (e.g. "daemon"/"client") used only in the error
     message. Raises UnsupportedQuantForIPCError with an actionable message.
@@ -165,14 +166,8 @@ def check_ipc_quant_support(
     )
     raise UnsupportedQuantForIPCError(
         f"[weight_cache:{where}] quantization method {quant_method!r} is not "
-        f"verified for CUDA IPC zero-copy weight sharing. Its "
-        f"process_weights_after_loading may stamp Python-side metadata "
-        f"(e.g. format_ue8m0) or repack/transpose weights into shapes the "
-        f"meta-initialized client cannot reproduce, which would silently serve "
-        f"wrong-numerics weights. Verified methods: {verified}. Note: FP8 is "
-        f"only verified for block-wise configs (weight_block_size set), not "
-        f"per-tensor FP8. Disable the weight cache (--weight-cache-mode off) "
-        f"for this model."
+        f"verified for weight snapshot sharing. Verified methods: {verified}. "
+        f"Disable the weight cache (--weight-cache-mode off) for this model."
     )
 
 
