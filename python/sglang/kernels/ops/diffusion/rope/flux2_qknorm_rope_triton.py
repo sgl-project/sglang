@@ -14,12 +14,14 @@ def _packed_qk_rope_arches_measured() -> bool:
     SM90 is the original target. SM120 (GeForce RTX 50) was measured through
     ``_flux2_single_qk_rope`` at 24 and 48 local heads with the full QKV+MLP
     packed stride, the runtime ``RMSNorm`` and FlashInfer as the live reference:
-    2.7-2.9x, bitwise identical. SM100 is deliberately not included: nothing
-    here has been measured on Blackwell-DC, and an exact match stays the
-    conservative default until it has been.
+    2.7-2.9x, bitwise identical. SM100 (NVIDIA B200) was measured with the same
+    full packed stride and live Triton RMSNorm + FlashInfer reference at 24 and
+    48 local heads across 1536-16896 tokens: 2.9-4.3x, bitwise identical.
+    Unmeasured architectures (including SM103) stay on the conservative split
+    path until measured.
     """
     arch = current_arch()
-    return arch.is_sm(9, 0) or arch.is_sm(12, 0)
+    return arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(12, 0)
 
 
 def can_use_flux2_strided_qknorm_rope(q, k, q_weight, k_weight, cache) -> bool:
