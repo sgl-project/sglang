@@ -93,6 +93,7 @@ def _invariant_checker(s):
 
 def _scheduler():
     s = _Scheduler.__new__(_Scheduler)
+    s.inflight_prompt_cache = None
     empty_request_lists(s)
     s.dllm_manager = SimpleNamespace(waiting_queue=IndexedReqList(ListKind.DLLM))
     s.running_batch = ScheduleBatch(reqs=[])

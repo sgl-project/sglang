@@ -11,34 +11,37 @@ from typing import Any
 
 
 class InflightPromptCache:
-    def __init__(self, min_uncached_tokens: int = 32):
-        self._leaders: dict[tuple[Any, Any, tuple[int, ...]], Any] = {}
+    def __init__(self, tree_cache, page_size: int, min_uncached_tokens: int = 32):
+        self._tree_cache = tree_cache
+        self._page_size = page_size
+        self._leaders: dict[tuple[Any, Any, int, int], Any] = {}
         self._min_uncached_tokens = min_uncached_tokens
 
     @staticmethod
-    def _key(req: Any) -> tuple[Any, Any, tuple[int, ...]] | None:
+    def _key(req: Any) -> tuple[Any, Any, int, int] | None:
         # Token equality alone is insufficient for inputs whose embeddings or
         # state differ, even if the same placeholder token IDs are present.
         if (
             req.skip_radix_cache_insert
             or req.return_logprob
             or req.output_ids
-            or getattr(req, "multimodal_inputs", None) is not None
-            or getattr(req, "input_embeds", None) is not None
-            or getattr(req, "positional_embed_overrides", None) is not None
-            or getattr(req, "session", None) is not None
-            or getattr(req, "beam_group", None) is not None
-            or getattr(req, "is_retracted", False)
+            or req.multimodal_inputs is not None
+            or req.input_embeds is not None
+            or req.positional_embed_overrides is not None
+            or req.session is not None
+            or req.beam_group is not None
+            or req.is_retracted
             or len(req.origin_input_ids) < 2
         ):
             return None
-        return (req.extra_key, req.cache_salt, tuple(req.origin_input_ids))
+        ids = req.origin_input_ids
+        return (req.extra_key, req.cache_salt, len(ids), hash(ids.tobytes()))
 
     @staticmethod
     def _done(req: Any) -> bool:
         return (
             req.prefix_len >= len(req.origin_input_ids)
-            or getattr(req, "is_retracted", False)
+            or req.is_retracted
             or (req.finished() and req.kv.is_kv_released)
         )
 
@@ -48,20 +51,28 @@ class InflightPromptCache:
                 del self._leaders[key]
 
     def should_wait(self, req: Any) -> bool:
+        if not self._leaders:
+            return False
         key = self._key(req)
         if key is None:
             return False
         leader = self._leaders.get(key)
-        if leader is None:
+        if (
+            leader is None
+            or leader is req
+            or leader.origin_input_ids != req.origin_input_ids
+        ):
             return False
         if self._done(leader):
             del self._leaders[key]
             return False
-        # init_next_round_input has already performed the real radix lookup.
-        # A nearly complete hit is cheaper to run than to delay.
-        return (
-            len(req.origin_input_ids) - 1 - req.prefix_len >= self._min_uncached_tokens
+        prompt_len = len(req.origin_input_ids)
+        reusable = min(
+            req._compute_max_prefix_len(prompt_len),
+            prompt_len - self._tree_cache.window_reprefill_tail_tokens(req),
         )
+        reusable -= reusable % self._page_size
+        return reusable - req.prefix_len >= self._min_uncached_tokens
 
     def admit(self, req: Any, *, is_chunked: bool) -> None:
         if is_chunked:

@@ -92,6 +92,7 @@ class TestWaitingHealthCheckAck(CustomTestCase):
 
     def _scheduler(self, waiting, disaggregation_mode=DisaggregationMode.NULL):
         s = Scheduler.__new__(Scheduler)
+        s.inflight_prompt_cache = None
         s.disaggregation_mode = disaggregation_mode
         empty_request_lists(s)
         move(waiting, s.waiting_queue)

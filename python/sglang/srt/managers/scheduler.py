@@ -1429,7 +1429,11 @@ class Scheduler(
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
-        self.inflight_prompt_cache = InflightPromptCache()
+        self.inflight_prompt_cache = (
+            InflightPromptCache(self.tree_cache, self.page_size)
+            if envs.SGLANG_ENABLE_DUPLICATE_PROMPT_DEFERRAL.get()
+            else None
+        )
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
@@ -4657,9 +4661,15 @@ class Scheduler(
         ) and self.chunked_req is None:
             return None, running_batch
 
-        inflight_prompt_cache = getattr(self, "inflight_prompt_cache", None)
+        inflight_prompt_cache = self.inflight_prompt_cache
         if inflight_prompt_cache is not None:
             inflight_prompt_cache.prune()
+            if (
+                not self.tree_cache.supports_prefix_sharing()
+                or self.tree_cache.supports_mamba()
+                or self.dllm_config is not None
+            ):
+                inflight_prompt_cache = None
 
         running_bs = len(running_batch.reqs)
         # Skipped during a chunked prefill: that pass must proceed regardless.
@@ -4916,9 +4926,6 @@ class Scheduler(
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
             if (
                 inflight_prompt_cache is not None
-                and self.tree_cache.supports_prefix_sharing()
-                and not self.tree_cache.supports_mamba()
-                and self.dllm_config is None
                 and inflight_prompt_cache.should_wait(req)
             ):
                 # The matching leader's KV is not in the radix tree yet. Keep
@@ -4957,9 +4964,6 @@ class Scheduler(
 
             if (
                 inflight_prompt_cache is not None
-                and self.tree_cache.supports_prefix_sharing()
-                and not self.tree_cache.supports_mamba()
-                and self.dllm_config is None
                 and adder.can_run_list
                 and req is adder.can_run_list[-1]
             ):

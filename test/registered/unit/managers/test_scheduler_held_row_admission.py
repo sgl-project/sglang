@@ -4,6 +4,7 @@ load scaling reaches admission."""
 
 import inspect
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -110,6 +111,7 @@ class TestHeldRowAdmission(CustomTestCase):
         self, disaggregation_mode, running, final_chunk, waiting, adder_class=_Adder
     ):
         s = Scheduler.__new__(Scheduler)
+        s.inflight_prompt_cache = None
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
@@ -199,9 +201,14 @@ class TestHeldRowAdmission(CustomTestCase):
 
     def test_identical_prompt_waits_for_first_prefill_checkpoint(self):
         """Identical waiting prompts must not both enter the first prefill batch."""
-        first = _Req(holds_row=False, rid="leader", input_len=64)
-        second = _Req(holds_row=False, rid="follower", input_len=64)
-        for req in (first, second):
+        first = _Req(holds_row=False, rid="leader", input_len=1024)
+        second = _Req(holds_row=False, rid="follower", input_len=1024)
+        third = _Req(holds_row=False, rid="third", input_len=1024)
+        for req in (first, second, third):
+            req.origin_input_ids = array("q", req.origin_input_ids)
+            req._compute_max_prefix_len = lambda length: length - 1
+            req.input_embeds = None
+            req.multimodal_inputs = None
             req.extra_key = None
             req.cache_salt = None
             req.skip_radix_cache_insert = False
@@ -211,8 +218,10 @@ class TestHeldRowAdmission(CustomTestCase):
             req.is_retracted = False
             req.finished = lambda: False
 
-        s = self._scheduler(DisaggregationMode.NULL, [], None, [first, second])
-        s.inflight_prompt_cache = InflightPromptCache()
+        s = self._scheduler(DisaggregationMode.NULL, [], None, [first, second, third])
+        s.page_size = 64
+        s.tree_cache.window_reprefill_tail_tokens = lambda req: 0
+        s.inflight_prompt_cache = InflightPromptCache(s.tree_cache, s.page_size)
         s.tree_cache.supports_prefix_sharing = lambda: True
         s.tree_cache.supports_mamba = lambda: False
 
@@ -227,13 +236,42 @@ class TestHeldRowAdmission(CustomTestCase):
             with self.assertRaises(_BatchBuilt) as built:
                 s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
             self.assertEqual(built.exception.args[0], [first])
-            self.assertEqual(list(s.waiting_queue), [second])
+            self.assertEqual(list(s.waiting_queue), [second, third])
 
             # The first request's successful checkpoint makes its KV visible.
             first.prefix_len = len(first.origin_input_ids)
+            second.prefix_len = third.prefix_len = 960
             with self.assertRaises(_BatchBuilt) as built:
                 s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
-            self.assertEqual(built.exception.args[0], [second])
+            self.assertEqual(built.exception.args[0], [second, third])
+
+    def test_unadmitted_request_is_not_registered(self):
+        class RejectAdder(_Adder):
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                if self.can_run_list:
+                    return AddReqResult.OTHER
+                return super().add_one_req(req, has_chunked_req, truncation_align_size)
+
+        first = _Req(holds_row=False, rid="first", input_len=64)
+        queued = _Req(holds_row=False, rid="queued", input_len=64)
+        queued.kv.holds_mamba = False
+        s = self._scheduler(
+            DisaggregationMode.NULL, [], None, [first, queued], RejectAdder
+        )
+        s.tree_cache.supports_prefix_sharing = lambda: True
+        s.tree_cache.supports_mamba = lambda: False
+        s.inflight_prompt_cache = Mock(should_wait=lambda req: False)
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+            self.assertRaises(_BatchBuilt),
+        ):
+            s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        self.assertEqual(list(s.waiting_queue), [queued])
+        s.inflight_prompt_cache.admit.assert_called_once_with(first, is_chunked=False)
 
     def test_final_chunk_leaves_the_free_row_to_a_waiting_request(self):
         for mode in (DisaggregationMode.NULL, DisaggregationMode.PREFILL):
