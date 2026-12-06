@@ -399,8 +399,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 prefix=add_prefix("shared_expert", prefix),
                 **(
                     dict(parallel_group="replicated")
+                    # DWDP owns local tokens and does not sum TP partials.
                     if (
-                        get_moe_a2a_backend().is_deepep()
+                        get_parallel().dwdp_size > 1
+                        or get_moe_a2a_backend().is_deepep()
                         or get_moe_a2a_backend().is_ascend_ops()
                         or get_moe_a2a_backend().is_mori()
                         or get_moe_a2a_backend().is_deepep_v2()
