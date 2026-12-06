@@ -22,6 +22,10 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 class PixtralProcessor(BaseMultimodalProcessor):
     models = [PixtralVisionModel, PixtralForConditionalGeneration]
+    # Native Pixtral masks vision attention between images; its causal decoder
+    # receives their embeddings only at the per-image patch rows. The standalone
+    # encoder and architectures sharing this processor are not decoder opt-ins.
+    causal_media_prefix_models = (PixtralForConditionalGeneration,)
     gpu_image_decode = False  # Pixtral processes loaded image as PIL image explicitly
 
     PAD_TOKEN = "<pad>"
