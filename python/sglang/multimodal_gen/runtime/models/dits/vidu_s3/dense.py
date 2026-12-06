@@ -115,6 +115,7 @@ class DenseAttention(nn.Module):
             self.head_dim,
             compute_dtype=torch.bfloat16,
             default_attention_backend=AttentionBackendEnum.TORCH_SDPA,
+            capture_dense_attention="local",
         )
         self.cp_group = cp_group
         self.local_heads = heads // (

@@ -53,6 +53,9 @@ class ViduS3PipelineConfig(PipelineConfig):
         "audio_vae",
     )
 
+    # The Mini Editing backbone captures each window step on its second sighting.
+    bcg_captures_on_repeat = True
+
     def validate_server_args(self, server_args):
         variant = server_args.model_variant
         if variant not in ("avatar-mini", "avatar-pro", "editing-mini", "editing-pro"):
