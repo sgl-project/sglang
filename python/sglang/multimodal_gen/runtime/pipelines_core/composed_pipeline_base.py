@@ -222,17 +222,48 @@ class ComposedPipelineBase(ABC):
             initialize_comfyui_pipeline(self, self.server_args)
             logger.info("Creating ComfyUI pipeline stages...")
             create_comfyui_pipeline_stages(self, self.server_args)
+            self._reject_unsupported_kv_cache_quantization()
             return
 
         self.initialize_pipeline(self.server_args)
 
         logger.info("Creating pipeline stages...")
         self.create_pipeline_stages(self.server_args)
+        self._reject_unsupported_kv_cache_quantization()
         if self.deployment_plan is not None:
             expected = self.deployment_plan.roles[self.server_args.stage_role].stages
             if tuple(self._stage_name_mapping) != expected:
                 raise ValueError(
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
+                )
+
+    def _reject_unsupported_kv_cache_quantization(self) -> None:
+        """Prevent silent fallback; split workers without denoisers are exempt."""
+        for key, name, label, flag in (
+            ("kv_cache_quant_config", "qvg", "QVG", "--kv-cache-quant"),
+            ("kv_cache_varq_config", "varq", "VAR-Q", "--kv-cache-varq"),
+        ):
+            config = getattr(self.server_args, key, None)
+            if not getattr(config, "enabled", False):
+                continue
+            # Many denoisers inherit PipelineStage directly and only declare
+            # the role (Nomas, MOVA, Helios, SANA-Video2, ...): go by both.
+            denoisers = [
+                s
+                for s in self.stages
+                if isinstance(s, DenoisingStage)
+                or getattr(s, "role_affinity", None) == RoleType.DENOISER
+            ]
+            if denoisers and not any(
+                getattr(
+                    stage, f"_supports_{name}_kv_cache_quantization", lambda: False
+                )()
+                for stage in denoisers
+            ):
+                raise ValueError(
+                    f"{type(self).__name__} denoises without a stage that supports "
+                    f"{label} KV-cache quantization; disable {flag} for "
+                    "this pipeline"
                 )
 
     def get_module(self, module_name: str, default_value: Any = None) -> Any:

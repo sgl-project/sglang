@@ -155,6 +155,28 @@ class LongLive2LatentPreparationStage(LatentPreparationStage):
 
 
 class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
+    def _supports_qvg_kv_cache_quantization(self) -> bool:
+        return True
+
+    def _supports_varq_kv_cache_quantization(self) -> bool:
+        return True
+
+    def _initialize_causal_caches(self, *args, kv_cache_kwargs=None, **kwargs):
+        # Packed caches cannot pin a global sink; BF16 multi-shot is unaffected.
+        if kv_cache_kwargs and kv_cache_kwargs.get("global_sink_tokens", 0) > 0:
+            if any(
+                getattr(getattr(self, name, None), "enabled", False)
+                for name in ("_kv_quant_args", "_varq_quant_args")
+            ):
+                raise ValueError(
+                    "LongLive2 multi-shot requests pin a global sink, which "
+                    "packed KV-cache quantization cannot represent; use a "
+                    "single prompt or disable KV-cache quantization"
+                )
+        return super()._initialize_causal_caches(
+            *args, kv_cache_kwargs=kv_cache_kwargs, **kwargs
+        )
+
     def __init__(self, transformer, scheduler) -> None:
         super().__init__(transformer, scheduler)
         self._rope_temporal_offset = 0.0
@@ -169,6 +191,8 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        # LongLive2 installs quantizers, not per-request realtime window overrides.
+        self._install_kv_quant_config(server_args)
         return self._forward_one_shot_common(
             batch, server_args, use_cfg=self._use_cfg(batch)
         )
