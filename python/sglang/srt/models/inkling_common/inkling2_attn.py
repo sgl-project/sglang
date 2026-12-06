@@ -27,6 +27,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.moe.utils import is_draft_moe_model
 from sglang.srt.layers.quantization.unquant import (
+    Bf16GemmBackend,
     UnquantizedLinearMethod,
     get_bf16_gemm_backend,
 )
@@ -80,6 +81,16 @@ QKVR_PROJECTION_NAMES = (
 )
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
+# Above the SM90 cold-L2 crossovers in CUDA graphs on H100 and H200 (Mini and Small
+# attention-TP shapes): rows >= 160 and rows x kvqr weight elements >= 6e9.
+SM90_SLICED_QKVR_MIN_TOKENS = 160
+SM90_SLICED_QKVR_MIN_MACS = 6_000_000_000
+
+
+def _sm90_sliced_qkvr_min_tokens(weight_elements):
+    return max(
+        SM90_SLICED_QKVR_MIN_TOKENS, -(-SM90_SLICED_QKVR_MIN_MACS // weight_elements)
+    )
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -229,6 +240,9 @@ class Inkling2Attention(nn.Module):
         qkvr_pad_size = -sum(self.split_sizes) % 8
         if qkvr_pad_size:
             self.split_sizes.append(qkvr_pad_size)
+        self.sm90_sliced_qkvr_min_tokens = _sm90_sliced_qkvr_min_tokens(
+            sum(self.split_sizes) * config.hidden_size
+        )
         self.kvqr = MergedColumnParallelLinear(
             config.hidden_size,
             [size * self.tp_size for size in self.split_sizes],
@@ -567,16 +581,30 @@ class Inkling2Attention(nn.Module):
             or torch.compiler.is_compiling()
             or is_batch_invariant_mode_enabled()
             or get_exec().deterministic.enable_deterministic_inference
-            or not get_bf16_gemm_backend().is_auto()
         )
 
-    def _can_slice_qkvr_prefill(self, *, sources, weight, bias, v_lo, q_lo) -> bool:
+    def _sliced_qkvr_min_tokens(self, platform):
+        """Fewest rows for the per-source kvqr GEMMs; None keeps the stacked 3M-row GEMM."""
+        backend = get_bf16_gemm_backend()
+        if platform.is_sm120 and backend.is_auto():
+            return SLICED_QKVR_MIN_TOKENS
+        # On SM90 both backends run kvqr through F.linear (cuBLAS).
+        if platform.is_sm90 and backend in (
+            Bf16GemmBackend.AUTO,
+            Bf16GemmBackend.TORCH,
+        ):
+            return self.sm90_sliced_qkvr_min_tokens
+        return None
+
+    def _can_slice_qkvr_prefill(
+        self, *, sources, weight, bias, v_lo, q_lo, min_tokens=SLICED_QKVR_MIN_TOKENS
+    ) -> bool:
         q, k, v = sources.q, sources.k, sources.v
         return (
             bias is None
             and q.is_cuda
             and q.ndim == 2
-            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and q.shape[0] >= min_tokens
             and k.shape == q.shape
             and v.shape == q.shape
             and weight.ndim == 2
@@ -618,15 +646,27 @@ class Inkling2Attention(nn.Module):
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            platform = get_platform()
+            sm120 = platform.is_sm120
+            min_tokens = self._sliced_qkvr_min_tokens(platform)
+            # Below the threshold only SM12x has another path, the three-source GEMV.
+            if (
+                min_tokens is not None
+                and (sm120 or sources.q.shape[0] >= min_tokens)
+                and self._can_use_qkvr_fast_path()
+            ):
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
-                if get_is_capture_mode() and (
-                    forward_mode is None
-                    or forward_mode.is_decode()
-                    or forward_mode.is_target_verify()
+                if (
+                    sm120
+                    and get_is_capture_mode()
+                    and (
+                        forward_mode is None
+                        or forward_mode.is_decode()
+                        or forward_mode.is_target_verify()
+                    )
                 ):
                     from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
                         sm12x_bf16_gemv_3src,
@@ -654,6 +694,7 @@ class Inkling2Attention(nn.Module):
                     bias=bias,
                     v_lo=v_lo,
                     q_lo=q_lo,
+                    min_tokens=min_tokens,
                 ):
                     projected = self._project_qkvr_3src_sliced(
                         sources=sources,
