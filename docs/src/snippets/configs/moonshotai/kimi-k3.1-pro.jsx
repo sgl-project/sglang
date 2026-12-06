@@ -18,7 +18,7 @@ export const config = {
   // on 2×8) and Low-Latency (TP8) on Unified.
   // The A3 Series ships one Unified recipe (4 nodes × 8 cards / 16 dies); the
   // 950PR/DT Series is not covered yet.
-  // Vera Rubin, B200, GB200 and Hopper carry placeholder cells until a recipe is collected.
+  // Vera Rubin, B200, GB200 and H100 carry placeholder cells until a recipe is collected.
   supportedHardware: ["vera-rubin", "b300", "gb300", "b200", "gb200", "h200", "h100", "mi350x", "mi355x", "a3", "m890", "810e", "tpu7x"],
 
   // GPUs the shared engine catalog does not carry. Vera Rubin follows the Mistral-Large-4 entry;
@@ -1025,18 +1025,18 @@ export const config = {
       ],
     },
     {
-      // Placeholder. H200 2×8, TP16 · EP16 (the Kimi-K3 shape).
+      // H200 2×8, TP16 · EP16 with Marlin MXFP4 MoE backend.
       match: { hw: "h200", pdMode: "unified", strategy: "balanced-ep16" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
-      warn: "Placeholder: no Kimi K3.1 Pro recipe has run on this platform yet; this command is a starting point, not a tested recipe.",
+      verified: true,
+      verificationStatus: (s) => (s.spec === "none" ? "verified" : "in-progress"),
       env: [],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp-size 16",
         "--ep-size 16",
+        "--moe-runner-backend marlin",
         "--mem-fraction-static 0.85",
         "--max-running-requests 64",
         "--reasoning-parser kimi_k3",
