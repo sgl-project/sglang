@@ -908,17 +908,23 @@ class TokenizerControlMixin:
         if not success:
             raise RuntimeError(message)
         if obj.evict_weight_cache:
+            per_rank = []
+            for r in results:
+                tp_list = getattr(r, "per_tp_rank", None)
+                if tp_list:
+                    per_rank.extend(tp_list)
+                else:
+                    per_rank.append(
+                        {
+                            "released_allocs": getattr(r, "released_allocs", 0),
+                            "remaining_leases": getattr(r, "remaining_leases", 0),
+                            "live_cache_bytes": getattr(r, "live_cache_bytes", 0),
+                        }
+                    )
             return {
                 "success": True,
                 "message": message,
-                "per_rank": [
-                    {
-                        "released_allocs": getattr(r, "released_allocs", 0),
-                        "remaining_leases": getattr(r, "remaining_leases", 0),
-                        "live_cache_bytes": getattr(r, "live_cache_bytes", 0),
-                    }
-                    for r in results
-                ],
+                "per_rank": per_rank,
             }
         return None
 

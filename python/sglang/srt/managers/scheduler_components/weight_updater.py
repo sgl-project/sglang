@@ -485,6 +485,7 @@ class SchedulerWeightUpdaterManager:
                 has_l3 = (
                     getattr(tree_cache, "storage_backend", None) is not None
                     or getattr(controller, "storage_backend", None) is not None
+                    or getattr(tree_cache, "linker", None) is not None
                     or getattr(tree_cache, "external_storage_linker", None) is not None
                 )
                 if has_l3:
@@ -780,32 +781,49 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
-        # Gather any per-rank VMM suspend/evict failure across peers instead of
-        # throwing early and hanging other ranks at the trailing barrier.
-        suspend_errors = list(
-            dict.fromkeys(
-                err
-                for err in control_request_all_gather_object(vmm_suspend_error)
-                if err is not None
+        # Gather per-TP-rank VMM suspend/evict errors and telemetry across peers
+        # instead of throwing early or returning only rank 0's counters.
+        gathered_suspend = control_request_all_gather_object(
+            (
+                vmm_suspend_error,
+                released_allocs,
+                remaining_leases,
+                live_cache_bytes,
             )
         )
+        suspend_errors = list(
+            dict.fromkeys(err for err, _, _, _ in gathered_suspend if err is not None)
+        )
+        per_tp_rank = [
+            {
+                "released_allocs": int(ra),
+                "remaining_leases": int(rl),
+                "live_cache_bytes": int(lb),
+            }
+            for _, ra, rl, lb in gathered_suspend
+        ]
+        total_released = sum(r["released_allocs"] for r in per_tp_rank)
+        max_leases = max((r["remaining_leases"] for r in per_tp_rank), default=0)
+        total_live_bytes = sum(r["live_cache_bytes"] for r in per_tp_rank)
         control_request_barrier()
 
         if suspend_errors:
             return ReleaseMemoryOccupationReqOutput(
                 success=False,
                 message=" | ".join(suspend_errors),
-                released_allocs=released_allocs,
-                remaining_leases=remaining_leases,
-                live_cache_bytes=live_cache_bytes,
+                released_allocs=total_released,
+                remaining_leases=max_leases,
+                live_cache_bytes=total_live_bytes,
+                per_tp_rank=per_tp_rank,
             )
 
         return ReleaseMemoryOccupationReqOutput(
             success=True,
             message="Success",
-            released_allocs=released_allocs,
-            remaining_leases=remaining_leases,
-            live_cache_bytes=live_cache_bytes,
+            released_allocs=total_released,
+            remaining_leases=max_leases,
+            live_cache_bytes=total_live_bytes,
+            per_tp_rank=per_tp_rank,
         )
 
     def _resolve_role_target_versions(
@@ -943,8 +961,32 @@ class SchedulerWeightUpdaterManager:
                         is not None
                     )
                     if has_graphs and hasattr(runner, "init_cuda_graphs"):
-                        # Release old graph runners before recapturing to avoid
-                        # doubling graph pool memory on tight-VRAM deployments.
+                        # Properly break runner<->backend reference cycles via
+                        # release_decode_cuda_graph() so frozen GC heaps do not
+                        # retain old captured graphs across recapture.
+                        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                            release_decode_cuda_graph,
+                        )
+
+                        decode_runner = getattr(
+                            runner, "decode_cuda_graph_runner", None
+                        )
+                        eager_runner = getattr(runner, "eager_runner", None)
+                        if decode_runner is not None:
+                            release_decode_cuda_graph(
+                                decode_runner=decode_runner,
+                                eager_runner=eager_runner,
+                            )
+                        prefill_runner = getattr(
+                            runner, "prefill_cuda_graph_runner", None
+                        )
+                        if (
+                            prefill_runner is not None
+                            and prefill_runner is not eager_runner
+                            and hasattr(prefill_runner, "backend")
+                            and hasattr(prefill_runner.backend, "cleanup")
+                        ):
+                            prefill_runner.backend.cleanup()
                         runner.decode_cuda_graph_runner = None
                         runner.prefill_cuda_graph_runner = None
                         if torch.cuda.is_available():
@@ -1015,6 +1057,7 @@ class SchedulerWeightUpdaterManager:
                 target_versions_map=recv_req.target_versions,
                 op_id=op_id,
                 allow_delta=recv_req.allow_delta,
+                kv_cache_available=(GPU_MEMORY_TYPE_KV_CACHE not in self.offload_tags),
             )
         return UpdateWeightsFromCacheReqOutput(
             success=result.success,

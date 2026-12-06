@@ -408,14 +408,29 @@ def check_hotswap_derived_caches(
     if base_err is not None:
         return base_err
 
-    # EAGLE hot-token cloned lm_head lives on draft_worker (cloned from target's
-    # lm_head in eagle_worker_v2 after load_diff.install()); check even when
-    # selector == "target" so target lm_head swap never leaves draft head stale.
-    if draft_worker is not None and getattr(draft_worker, "hot_token_id", None) is not None:
-        return (
-            "EAGLE draft_worker holds a cloned hot_token_id lm_head outside "
-            "snapshot storages; not yet supported for in-place VMM hot-swap"
-        )
+    # EAGLE V2 keeps its inner EagleDraftWorker at draft_worker._draft_worker,
+    # where hot_token_id and shared target embed/lm_head live. Inspect both
+    # outer and inner workers even when selector == "target".
+    for dw in (draft_worker, getattr(draft_worker, "_draft_worker", None)):
+        if dw is None:
+            continue
+        if getattr(dw, "hot_token_id", None) is not None:
+            return (
+                "EAGLE draft_worker holds a cloned hot_token_id lm_head outside "
+                "snapshot storages; not yet supported for in-place VMM hot-swap"
+            )
+        inner_runner = getattr(dw, "draft_runner", None)
+        inner_model = getattr(inner_runner, "model", None) if inner_runner is not None else None
+        if inner_model is not None and getattr(inner_model, "hot_token_id", None) is not None:
+            return (
+                "EAGLE inner draft model holds hot_token_id cloned lm_head; "
+                "not yet supported for in-place VMM hot-swap"
+            )
+        if getattr(dw, "target_worker", None) is not None and inner_runner is not None:
+            return (
+                "EAGLE draft worker shares target embedding/lm_head across role "
+                "snapshots; not yet supported for Phase 1 VMM hot-swap"
+            )
     if getattr(runner, "is_draft_worker", False) and (
         getattr(model, "hot_token_id", None) is not None
     ):
@@ -476,6 +491,12 @@ def _is_lora_wrapper_tensor(param_or_buf_name: str) -> bool:
     return "lora_" in param_or_buf_name
 
 
+def _is_lora_wrapper_module(module: Optional[nn.Module]) -> bool:
+    if module is None:
+        return False
+    return "lora" in type(module).__module__.lower()
+
+
 def validate_post_hotswap(
     model: nn.Module,
     storages: Dict[str, torch.Tensor],
@@ -492,13 +513,15 @@ def validate_post_hotswap(
        matches the new snapshot before validation.
     2. Verifies every non-empty storage in ``manifest.storages`` matches its
        BLAKE3-256 digest in ``storages`` (live VMM + in-place private/host).
-    3. Verifies every live parameter/buffer on ``model`` (excluding runtime-
-       expanded rotary ``cos_sin_cache`` and LoRA adapter weights) still points
-       inside the verified active ``storages`` address spans — catching any
-       silently detached or rebound tensor while allowing post-load RoPE
-       expansion and LoRA wrappers.
+    3. Per-path verification across EVERY ``TensorEntry`` in ``manifest.load_diff``
+       (including both registered parameters/buffers AND plain tensor attributes
+       such as DeepSeek MLA ``w_kc`` / ``w_vc``): confirms each live tensor
+       resolves to the exact expected ``storages[str(entry.sid)]`` at
+       ``entry.offset`` with matching ``dtype``, ``shape``, and ``stride``
+       (skipping only known post-load runtime transforms: expanded rotary
+       ``cos_sin_cache`` and LoRA wrapper modules).
     """
-    from .load_diff_format import storage_digests
+    from .load_diff_format import dtype_name, path_str, storage_digests
 
     # 1. Adopt updated expert map BEFORE any validation that inspects routing.
     if include_expert_map and expert_map_tensor is not None:
@@ -508,7 +531,6 @@ def validate_post_hotswap(
 
     # 2. Verify BLAKE3 digests on every active storage in the new manifest.
     digested: List[Tuple[str, torch.Tensor, str]] = []
-    live_spans: Dict[str, List[Tuple[int, int]]] = {}
     for name, meta in manifest.storages.items():
         tensor = storages.get(name)
         if tensor is None:
@@ -519,10 +541,6 @@ def validate_post_hotswap(
         if st.nbytes() != meta.nbytes:
             raise HotswapIncompatibleError(
                 f"post-hotswap storage {name!r} nbytes={st.nbytes()} != {meta.nbytes}"
-            )
-        if st.nbytes() > 0:
-            live_spans.setdefault(str(st.device), []).append(
-                (st.data_ptr(), st.data_ptr() + st.nbytes())
             )
         if meta.digest is not None:
             digested.append((name, tensor, meta.digest))
@@ -544,36 +562,66 @@ def validate_post_hotswap(
                 f"post-hotswap storage digest mismatch on {wrong[:5]}"
             )
 
-    # 3. Verify live model registered weights still alias verified active storages
-    #    (skipping known post-load runtime transforms: expanded RoPE cos_sin_cache,
-    #    LoRA adapter tensors, empty tensors, and process_local_fields).
-    if live_spans:
-        from .load_diff_format import process_local_fields
+    # 3. Per-path slot/offset/view verification across ALL manifest tensors
+    #    (registered params/buffers + plain attributes like MLA w_kc/w_vc).
+    if manifest.load_diff:
+        m = decode_manifest(manifest.load_diff)
+        modules: Dict[str, nn.Module] = {}
+        for name, mod in model.named_modules(remove_duplicate=False):
+            modules.setdefault(name, mod)
 
-        detached: List[str] = []
-        for mod_name, module in model.named_modules():
-            local_fields = process_local_fields(type(module))
-            for kind, store in (("p", module._parameters), ("b", module._buffers)):
-                for key, tensor in store.items():
-                    if tensor is None or key in local_fields:
-                        continue
-                    if kind == "b" and _is_runtime_expanded_rotary_buffer(module, key):
-                        continue
-                    if _is_lora_wrapper_tensor(key):
-                        continue
-                    st = tensor.untyped_storage()
-                    if st.nbytes() == 0:
-                        continue
-                    ptr = st.data_ptr()
-                    end = ptr + st.nbytes()
-                    spans = live_spans.get(str(st.device), ())
-                    if not any(a <= ptr and end <= b for a, b in spans):
-                        full = f"{mod_name}.{key}" if mod_name else key
-                        detached.append(full)
-        if detached:
+        mismatches: List[str] = []
+        for entry in m.tensors:
+            path = decode_path(entry.home)
+            mod = modules.get(path[0])
+            if (
+                len(path) == 2
+                and path[1][0] == "p"
+                and mod is not None
+                and _is_runtime_expanded_rotary_buffer(mod, path[1][1])
+            ):
+                continue
+            if _is_lora_wrapper_module(mod):
+                continue
+            try:
+                live_t = resolve_path(modules, path)
+            except (KeyError, IndexError, AttributeError, TypeError):
+                mismatches.append(f"{path_str(path)}: missing on live model")
+                continue
+            if not isinstance(live_t, torch.Tensor):
+                mismatches.append(f"{path_str(path)}: not a Tensor ({type(live_t).__name__})")
+                continue
+            if (
+                dtype_name(live_t.dtype) != entry.dtype
+                or list(live_t.shape) != list(entry.shape)
+                or list(live_t.stride()) != list(entry.stride)
+            ):
+                mismatches.append(
+                    f"{path_str(path)}: view drift "
+                    f"(got {dtype_name(live_t.dtype)} {list(live_t.shape)} {list(live_t.stride())}, "
+                    f"want {entry.dtype} {entry.shape} {entry.stride})"
+                )
+                continue
+            storage_entry = m.storages[entry.sid]
+            if storage_entry.nbytes == 0:
+                continue
+            expected_t = storages.get(str(entry.sid))
+            if expected_t is None:
+                mismatches.append(f"{path_str(path)}: missing storage {entry.sid}")
+                continue
+            expected_ptr = expected_t.untyped_storage().data_ptr() + entry.offset
+            actual_ptr = (
+                live_t.untyped_storage().data_ptr()
+                + live_t.storage_offset() * live_t.element_size()
+            )
+            if actual_ptr != expected_ptr:
+                mismatches.append(
+                    f"{path_str(path)}: pointer/slot mismatch "
+                    f"(got 0x{actual_ptr:x}, expected storage {entry.sid}+0x{entry.offset:x} = 0x{expected_ptr:x})"
+                )
+        if mismatches:
             raise HotswapIncompatibleError(
-                f"post-hotswap live model tensor(s) detached from verified "
-                f"snapshot storages: {detached[:5]}"
+                f"post-hotswap live model tensor binding check failed: {mismatches[:5]}"
             )
     _ = constructed
 

@@ -2415,6 +2415,7 @@ class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
     released_allocs: int = 0
     remaining_leases: int = 0
     live_cache_bytes: int = 0
+    per_tp_rank: Optional[List[Dict[str, int]]] = None
 
 
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):

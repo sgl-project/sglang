@@ -1621,6 +1621,337 @@ class TestAuditR1Regressions(unittest.TestCase):
             f"{type(tp2_errors[1]).__name__}: {tp2_errors[1]} (r0={tp2_errors[0]!r})",
         )
 
+    def test_mode_a_evict_preserves_last_committed_and_tp2_backend_init_fail_no_hang(
+        self,
+    ):
+        """Covers GPT R3 P0-2 (evict preserves last_committed_version for parent_version)
+        and P0-3 (single-rank create_daemon_transport_backend failure still votes)."""
+        from sglang.srt.configs.device_config import DeviceConfig
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.model_loader.utils import notify_model_constructed
+        from sglang.srt.weight_cache import coordinator
+        from sglang.srt.weight_cache.daemon_loader import CacheDaemonLoader
+
+        # 1. Mode A evict keeps last_committed_version
+        reg = DaemonRegistry()
+        spec = _make_toy_spec()
+        tag = spec.digest()
+        m0, _ = _export_toy_manifest(weight_val=1.0, version="ver0")
+        reg.stage(tag, m0, _FakeDaemonVmmTransport([4096], {}))
+        reg.show("grp0", "ver0")
+        self.assertEqual(reg.last_committed_version("grp0"), "ver0")
+        reg.evict(tag=tag, version="ver0")
+        self.assertIsNone(reg.find(tag, "grp0"))
+        self.assertEqual(reg.last_committed_version("grp0"), "ver0")
+
+        # 2. TP2 single-rank create_daemon_transport_backend failure -> BOTH return!
+        barrier = threading.Barrier(2)
+        vote_lock = threading.Lock()
+        vote_rounds: list[list] = []
+
+        def _fake_vote(*, group, ballot):
+            with vote_lock:
+                if not vote_rounds or len(vote_rounds[-1]) == 2:
+                    vote_rounds.append([])
+                bucket = vote_rounds[-1]
+                bucket.append(ballot)
+            barrier.wait(timeout=5.0)
+            errors = [b.error for b in bucket if b.error is not None]
+            if errors:
+                raise RuntimeError(" | ".join(errors))
+            return list(bucket)
+
+        class _OkLoader:
+            def load_model(self, *, model_config, device_config):
+                m = _ToyRLModel(hidden=8)
+                notify_model_constructed(m)
+                return m
+
+        class _OkBackend(VmmFdTransportBackend):
+            def __init__(self):
+                super().__init__(
+                    device=CPU, prop=None, granularity=4096, max_alloc_bytes=4096
+                )
+
+            def prepare_export_pinned(self, st, pinned, **kw):
+                plan = plan_vmm_pack_pinned(st, pinned=pinned, device=CPU)
+                st.clear()
+                self._alloc_sizes = list(plan.alloc_sizes)
+                self._handles = [f"H_{i}" for i in range(len(plan.alloc_sizes))]
+                self._owned_handle_indices = set(range(len(self._handles)))
+                self._pinned_layout = pinned
+                return plan.entries, list(range(len(plan.alloc_sizes)))
+
+            def close(self):
+                self._handles.clear()
+
+        plan0 = plan_vmm_pack(
+            {
+                "0": (torch.zeros(32, dtype=torch.uint8), True),
+                "1": (torch.zeros(256, dtype=torch.uint8), True),
+            },
+            device=CPU,
+            granularity=4096,
+            max_alloc_bytes=4096,
+        )
+        pinned0 = PinnedVmmLayout.from_plan(plan0)
+        errors: list[Exception | None] = [None, None]
+        load_cfg = LoadConfig()
+        dev_cfg = DeviceConfig(device="cpu")
+
+        def _run_rank(rank: int):
+            d = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            d.gpu_id = rank
+            d.tp_rank = rank
+            d.transport_name = VMM_FD_BACKEND
+            d.transport_requested = VMM_FD_BACKEND
+            d._transport_backends = []
+            d._models = []
+            d.model = None
+            d.daemon_instance_id = f"inst-b-{rank}"
+            d.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+            d.registry = DaemonRegistry(
+                on_stage=d._on_registry_stage,
+                on_withdraw=d._on_registry_withdraw,
+            )
+            d.registry.set_pinned_layout(tag, pinned0)
+            d._reload_ctx_by_role = {
+                "target": {
+                    "model_config": SimpleNamespace(model_path="/ckpt/v0"),
+                    "load_config": load_cfg,
+                    "device_config": dev_cfg,
+                    "group": SimpleNamespace(world_size=2, rank_in_group=rank),
+                    "spec": spec,
+                    "tag": tag,
+                }
+            }
+            try:
+                with mock.patch.object(d, "_release_model", return_value=None):
+                    d._reload_from_path_impl(model_path="/ckpt/v1", op_id="op-bk-fail")
+            except Exception as exc:
+                errors[rank] = exc
+
+        def _backend_factory(name, gpu_id, requested=None):
+            if gpu_id == 0:
+                raise RuntimeError("cuMemCreate OOM on rank 0")
+            return VMM_FD_BACKEND, _OkBackend()
+
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.transport._on_host", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.model_loader.loader.get_model_loader",
+                return_value=_OkLoader(),
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.daemon.create_daemon_transport_backend",
+                side_effect=_backend_factory,
+            ),
+            mock.patch.object(coordinator, "vote", side_effect=_fake_vote),
+            mock.patch(
+                "sglang.srt.weight_cache.snapshot_loader.vote", side_effect=_fake_vote
+            ),
+        ):
+            th0 = threading.Thread(target=_run_rank, args=(0,))
+            th1 = threading.Thread(target=_run_rank, args=(1,))
+            th0.start()
+            th1.start()
+            th0.join(timeout=10.0)
+            th1.join(timeout=10.0)
+        self.assertFalse(th0.is_alive())
+        self.assertFalse(th1.is_alive())
+        self.assertIsNotNone(errors[0])
+        self.assertIsNotNone(errors[1])
+        self.assertIn("cuMemCreate OOM on rank 0", str(errors[1]))
+        _ = CacheDaemonLoader
+
+    def test_per_path_validation_catches_swapped_params_and_detached_plain_attr(self):
+        """Covers GPT R3 P1-1: swapped parameters and detached MLA plain attrs (w_kc)."""
+        class _MlaLikeModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.p1 = nn.Parameter(torch.ones(4, 4))
+                self.p2 = nn.Parameter(torch.full((4, 4), 2.0))
+                self.w_kc = torch.full((4, 4), 3.0)
+
+        m = _MlaLikeModel()
+        base = load_diff.record_construction(m)
+        with torch.no_grad():
+            m.p1.fill_(1.5)
+            m.p2.fill_(2.5)
+            m.w_kc = torch.full((4, 4), 3.5)
+        spec = _make_toy_spec()
+        storages, ld = load_diff.export(model=m, constructed=base, spec=spec)
+        decoded = decode_manifest(ld)
+        metas = {
+            str(sid): StorageMeta(
+                nbytes=e.nbytes,
+                device="cpu",
+                sharing="shared_ro",
+                digest=f"blake3:{e.digest.hex()}",
+            )
+            for sid, e in enumerate(decoded.storages)
+            if e.nbytes > 0
+        }
+        manifest = SnapshotManifest(
+            version="v1",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages=metas,
+            load_diff=ld,
+            attestation=b"",
+        )
+        with torch.device("meta"):
+            skel = _MlaLikeModel()
+        live = load_diff.install(
+            skeleton=skel, manifest=manifest, storages=storages, include_expert_map=False
+        )
+        # Valid binding passes
+        validate_post_hotswap(live, storages, manifest, include_expert_map=False)
+
+        # Swapping p1 and p2 (both in verified storages!) MUST FAIL per-path check
+        orig_p1, orig_p2 = live.p1, live.p2
+        live._parameters["p1"], live._parameters["p2"] = orig_p2, orig_p1
+        with self.assertRaises(HotswapIncompatibleError):
+            validate_post_hotswap(live, storages, manifest, include_expert_map=False)
+        live._parameters["p1"], live._parameters["p2"] = orig_p1, orig_p2
+
+        # Detaching plain tensor attribute w_kc to an independent tensor MUST FAIL
+        live.w_kc = torch.full((4, 4), 3.5)
+        with self.assertRaises(HotswapIncompatibleError):
+            validate_post_hotswap(live, storages, manifest, include_expert_map=False)
+
+    def test_eagle_v2_inner_worker_and_hicache_linker_gates(self):
+        # EAGLE V2 outer wrapper holding inner _draft_worker with hot_token_id
+        inner_dw = SimpleNamespace(hot_token_id=torch.tensor([1, 2]))
+        outer_dw = SimpleNamespace(_draft_worker=inner_dw)
+        err = check_hotswap_derived_caches(_ToyRLModel(), draft_worker=outer_dw)
+        self.assertIsNotNone(err)
+        self.assertIn("hot_token_id", err)
+
+        # External HiCache L3 linker at tree_cache.linker rejected
+        mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
+        mgr.scheduler = SimpleNamespace(
+            tree_cache=SimpleNamespace(linker=object(), cache_controller=None)
+        )
+        topo_err = mgr._vmm_topology_rejection()
+        self.assertIsNotNone(topo_err)
+        self.assertIn("HiCache", topo_err)
+
+    def test_ingest_stream_rpc_over_unix_socket_publishes_with_bucket_ack(self):
+        """Covers GPT R3 P0-1: live daemon ingest_stream RPC + BUCKET_ACK + expected_keys."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "daemon.sock")
+            ready_path = os.path.join(tmpdir, "daemon.ready")
+
+            daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            daemon.gpu_id = 0
+            daemon.tp_rank = 0
+            daemon.socket_path = sock_path
+            daemon.ready_path = ready_path
+            daemon.config = {}
+            daemon.transport_name = VMM_FD_BACKEND
+            daemon.registry = DaemonRegistry()
+            daemon.packings = {}
+            daemon._packings_by_tag = {}
+            daemon.preloaded_weights_bytes = 0
+            daemon._preloaded_bytes_by_tag = {}
+            daemon.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+            daemon._selector = None
+            daemon._ingest_worker = None
+            daemon._ingest_futures = {}
+            daemon._reload_fn = None
+            daemon._running = False
+            daemon._reload_ctx_by_role = {
+                "target": {"expected_keys": ["w0", "w1"]}
+            }
+
+            received_snapshots: list[dict] = []
+
+            def _fake_ingest(receiver, *, op_id=None, parent_version=None, role="target"):
+                weights = dict(receiver)
+                received_snapshots.append(weights)
+                return {"version": "v_stream_1", "op_id": op_id}
+
+            daemon.ingest_from_stream = _fake_ingest  # type: ignore[method-assign]
+
+            t = threading.Thread(target=daemon.serve, daemon=True)
+            t.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while not os.path.exists(ready_path) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(os.path.exists(ready_path))
+
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5.0)
+                s.connect(sock_path)
+                with s:
+                    handshake_with_daemon(s)
+                    send_msg(
+                        s,
+                        {
+                            "type": "ingest_stream",
+                            "op_id": "op-stream-1",
+                            "role": "target",
+                        },
+                    )
+                    ready = recv_msg(s)
+                    self.assertEqual(ready["status"], "ready")
+
+                    send_msg(
+                        s,
+                        {
+                            "type": "bucket",
+                            "bucket_id": 0,
+                            "weights": [("w0", torch.full((4,), 7.0))],
+                        },
+                    )
+                    ack0 = recv_msg(s)
+                    self.assertEqual(ack0["type"], "bucket_ack")
+                    self.assertEqual(ack0["bucket_id"], 0)
+
+                    send_msg(
+                        s,
+                        {
+                            "type": "bucket",
+                            "bucket_id": 1,
+                            "weights": [("w1", torch.full((4,), 8.0))],
+                        },
+                    )
+                    ack1 = recv_msg(s)
+                    self.assertEqual(ack1["type"], "bucket_ack")
+                    self.assertEqual(ack1["bucket_id"], 1)
+
+                    send_msg(
+                        s,
+                        {
+                            "type": "end_of_stream",
+                            "bucket_id": 2,
+                            "expected_keys": ["w0", "w1"],
+                        },
+                    )
+                    ack2 = recv_msg(s)
+                    self.assertEqual(ack2["type"], "bucket_ack")
+                    self.assertEqual(ack2["bucket_id"], 2)
+
+                    done = recv_msg(s)
+                    self.assertEqual(done["status"], "ok")
+                    self.assertEqual(done["version"], "v_stream_1")
+
+                self.assertEqual(len(received_snapshots), 1)
+                self.assertTrue(
+                    torch.allclose(received_snapshots[0]["w0"], torch.full((4,), 7.0))
+                )
+                self.assertTrue(
+                    torch.allclose(received_snapshots[0]["w1"], torch.full((4,), 8.0))
+                )
+            finally:
+                daemon._running = False
+                t.join(timeout=5.0)
+
     def test_vote3_failure_aborts_and_closes_old_lease(self):
         r_fd, w_fd = os.pipe()
         try:

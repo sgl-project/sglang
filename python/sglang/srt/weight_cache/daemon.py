@@ -747,6 +747,9 @@ class WeightCacheDaemon:
                     "group": group,
                     "spec": target_spec,
                     "tag": target_tag,
+                    "expected_keys": self._discover_checkpoint_weight_keys(
+                        getattr(model_config, "model_path", None)
+                    ),
                 }
             }
             if draft_owner is not None and draft_spec is not None and draft_tag is not None:
@@ -757,6 +760,9 @@ class WeightCacheDaemon:
                     "group": group,
                     "spec": draft_spec,
                     "tag": draft_tag,
+                    "expected_keys": self._discover_checkpoint_weight_keys(
+                        getattr(draft_model_config, "model_path", None)
+                    ),
                 }
             self._reload_fn = self._reload_from_path_impl
             # The packed weights live in cuMemCreate allocations, which the
@@ -971,8 +977,9 @@ class WeightCacheDaemon:
         local_error: Optional[str] = None
         if parent_version is not None and self.registry is not None:
             group_tag = _group_tag(spec, shared=_shares_marker(group))
-            cur = self.registry.find(tag, group_tag)
-            cur_ver = cur.version if cur is not None else None
+            # Compare against last logical committed version (which survives
+            # Mode A Sleep+evict) rather than only currently resident versions.
+            cur_ver = self.registry.last_committed_version(group_tag)
             if cur_ver != parent_version:
                 local_error = (
                     f"parent_version mismatch for role={role}: "
@@ -983,6 +990,46 @@ class WeightCacheDaemon:
             vote(group=group, ballot=Ballot(error=local_error, agree=agree))
         elif local_error is not None:
             raise RuntimeError(local_error)
+
+    @staticmethod
+    def _discover_checkpoint_weight_keys(
+        model_path: Optional[str],
+    ) -> Optional[list]:
+        """Read independent checkpoint weight-key inventory from local safetensors
+        index/headers when available so streaming ingest does not trust only the
+        producer's self-reported EOS key list."""
+        if not model_path or not os.path.isdir(model_path):
+            return None
+        import glob
+        import json
+
+        index_file = os.path.join(model_path, "model.safetensors.index.json")
+        if os.path.isfile(index_file):
+            try:
+                with open(index_file, "r", encoding="utf-8") as f:
+                    wmap = json.load(f).get("weight_map")
+                if isinstance(wmap, dict) and wmap:
+                    return sorted(wmap.keys())
+            except Exception:
+                logger.warning(
+                    "Could not read weight_map from %s", index_file, exc_info=True
+                )
+        sf_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+        if not sf_files:
+            return None
+        try:
+            from safetensors import safe_open
+
+            keys = []
+            for path in sf_files:
+                with safe_open(path, framework="pt", device="cpu") as f:
+                    keys.extend(f.keys())
+            return sorted(set(keys)) if keys else None
+        except Exception:
+            logger.warning(
+                "Could not inspect safetensors keys in %s", model_path, exc_info=True
+            )
+            return None
 
     def _pack_and_publish_exported(
         self,
@@ -995,10 +1042,10 @@ class WeightCacheDaemon:
     ) -> Dict[str, Any]:
         """Pack an already-exported snapshot (after the caller released ``model``)
         against the pinned v0 VMM layout and publish atomically via Gloo vote."""
+        from .snapshot_loader import Exported
+
         pinned = self.registry.pinned_layout(target_tag)
         if pinned is None and exported.error is None:
-            from .snapshot_loader import Exported
-
             exported = Exported(
                 storages={},
                 spec=exported.spec,
@@ -1007,10 +1054,24 @@ class WeightCacheDaemon:
 
         new_backend = None
         if exported.error is None:
-            _, new_backend = create_daemon_transport_backend(
-                self.transport_name, self.gpu_id, requested=self.transport_requested
-            )
-            assert new_backend is not None
+            # Wrap backend probe/init inside the error-ballot boundary so a
+            # single-rank cuMemCreate/export failure still reaches publish_snapshot's
+            # Gloo vote instead of hanging peer daemon ranks.
+            try:
+                _, new_backend = create_daemon_transport_backend(
+                    self.transport_name, self.gpu_id, requested=self.transport_requested
+                )
+                if new_backend is None:
+                    raise RuntimeError(
+                        "create_daemon_transport_backend returned None for vmm_fd reload"
+                    )
+            except BaseException as exc:
+                exported = Exported(
+                    storages={},
+                    spec=exported.spec,
+                    error=f"[WeightCacheDaemon] vmm_fd reload backend init failed: {exc}",
+                )
+                new_backend = None
 
         class _PinnedVmmTransport(VmmFdTransport):
             def publish(self, *, storages, metas=None, **_kw):
@@ -1247,6 +1308,163 @@ class WeightCacheDaemon:
             op_id=op_id,
         )
 
+    def _start_streaming_ingest_session(
+        self,
+        *,
+        conn: socket.socket,
+        op_id: str,
+        parent_version: Optional[str],
+        role: str,
+        expected_keys: Optional[list],
+    ) -> None:
+        """Accept a live trainer streaming-ingest connection without blocking the
+        ``selectors`` event loop. Feeds buckets into ``StreamingWeightReceiver``
+        and submits ``self.ingest_from_stream`` onto the ordered ``IngestWorker``."""
+        import queue
+        import threading
+
+        from sglang.srt.utils import MultiprocessingSerializer
+
+        from .hotswap import StreamBucket, StreamingIngestError, StreamingWeightReceiver
+
+        bucket_q: "queue.Queue[Any]" = queue.Queue(maxsize=4)
+        send_lock = threading.Lock()
+        _EOF = object()
+
+        def _send_ack(bucket_id: int) -> None:
+            with send_lock:
+                send_msg(
+                    conn,
+                    {
+                        "type": "bucket_ack",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "bucket_id": int(bucket_id),
+                    },
+                )
+
+        def _bucket_iter():
+            while True:
+                item = bucket_q.get()
+                if item is _EOF:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+
+        receiver = StreamingWeightReceiver(
+            _bucket_iter(),
+            ack_fn=_send_ack,
+            clone_to_daemon=True,
+            expected_keys=expected_keys,
+        )
+        worker = self._ensure_ingest_worker()
+        futures = getattr(self, "_ingest_futures", None)
+        if futures is None:
+            futures = {}
+            self._ingest_futures = futures
+        fut = worker.submit(
+            op_id=op_id,
+            parent_version=parent_version,
+            fn=lambda: self.ingest_from_stream(
+                receiver,
+                op_id=op_id,
+                parent_version=parent_version,
+                role=role,
+            ),
+        )
+        futures[op_id] = fut
+
+        def _pump_stream() -> None:
+            try:
+                with send_lock:
+                    send_msg(
+                        conn,
+                        {
+                            "status": "ready",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "op_id": op_id,
+                        },
+                    )
+                while True:
+                    msg = recv_msg(conn)
+                    mtype = msg.get("type")
+                    if mtype == "bucket":
+                        raw_weights = msg.get("weights", [])
+                        decoded = []
+                        for name, payload in raw_weights:
+                            if isinstance(payload, torch.Tensor):
+                                decoded.append((name, payload))
+                            else:
+                                decoded.append(
+                                    (name, MultiprocessingSerializer.deserialize(payload))
+                                )
+                        bucket_q.put(
+                            StreamBucket(
+                                bucket_id=int(msg.get("bucket_id", 0)),
+                                weights=decoded,
+                            )
+                        )
+                    elif mtype == "end_of_stream":
+                        bucket_q.put(
+                            StreamBucket(
+                                bucket_id=int(msg.get("bucket_id", 0)),
+                                weights=[],
+                                is_end=True,
+                                expected_keys=msg.get("expected_keys"),
+                            )
+                        )
+                        bucket_q.put(_EOF)
+                        break
+                    else:
+                        raise StreamingIngestError(
+                            f"unexpected stream frame type {mtype!r}"
+                        )
+                res = fut.result()
+                with send_lock:
+                    send_msg(
+                        conn,
+                        {
+                            "status": "ok",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "op_id": op_id,
+                            "version": res.get("version") if isinstance(res, dict) else None,
+                        },
+                    )
+            except BaseException as exc:
+                # Unblock worker iterator if it is waiting for more buckets
+                try:
+                    bucket_q.put_nowait(
+                        exc
+                        if isinstance(exc, StreamingIngestError)
+                        else StreamingIngestError(f"stream connection failed: {exc}")
+                    )
+                except queue.Full:
+                    pass
+                try:
+                    with send_lock:
+                        send_msg(
+                            conn,
+                            {
+                                "status": "error",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "op_id": op_id,
+                                "message": str(exc),
+                            },
+                        )
+                except Exception:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        threading.Thread(
+            target=_pump_stream,
+            name=f"WeightCacheStream-{op_id[:8]}",
+            daemon=True,
+        ).start()
+
     def _ensure_ingest_worker(self) -> IngestWorker:
         worker = getattr(self, "_ingest_worker", None)
         if worker is None:
@@ -1377,8 +1595,9 @@ class WeightCacheDaemon:
                         except BlockingIOError:
                             continue
                         conn.settimeout(CLIENT_CONNECTION_TIMEOUT)
+                        keep_open = False
                         try:
-                            self._handle_connection(conn)
+                            keep_open = bool(self._handle_connection(conn))
                         except Exception as e:
                             logger.error(
                                 f"[WeightCacheDaemon gpu={self.gpu_id}] "
@@ -1386,7 +1605,8 @@ class WeightCacheDaemon:
                                 exc_info=True,
                             )
                         finally:
-                            conn.close()
+                            if not keep_open:
+                                conn.close()
                     elif kind == "lease":
                         pool = getattr(self, "allocation_pool", None)
                         if pool is not None:
@@ -1426,6 +1646,7 @@ class WeightCacheDaemon:
             "fetch_delta",
             "evict",
             "reload_from_path",
+            "ingest_stream",
             "status",
         )
         try:
@@ -1593,6 +1814,31 @@ class WeightCacheDaemon:
                     "op_id": op_id,
                 },
             )
+
+        elif req_type == "ingest_stream":
+            role = req.get("role", "target")
+            ctx_map = getattr(self, "_reload_ctx_by_role", None) or {}
+            ctx = ctx_map.get(role)
+            if not ctx:
+                send_msg(
+                    conn,
+                    {
+                        "status": "error",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "message": f"ingest_stream is not configured for role={role!r}",
+                    },
+                )
+                return False
+            op_id = req.get("op_id") or uuid.uuid4().hex
+            parent_version = req.get("parent_version")
+            self._start_streaming_ingest_session(
+                conn=conn,
+                op_id=op_id,
+                parent_version=parent_version,
+                role=role,
+                expected_keys=ctx.get("expected_keys"),
+            )
+            return True
 
         elif req_type == "status":
             pool = getattr(self, "allocation_pool", None)

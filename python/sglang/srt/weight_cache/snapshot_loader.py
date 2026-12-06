@@ -1202,7 +1202,9 @@ class SnapshotLoader(BaseModelLoader):
             WeightsOrigin.ZERO_COPY if transport.zero_copy else WeightsOrigin.SNAPSHOT
         )
         baseline_plain_values: dict[tuple, Any] = {}
-        if transport.zero_copy:
+        from .transport import VmmFdTransport
+
+        if transport.zero_copy and isinstance(transport, VmmFdTransport):
             from .hotswap import capture_baseline_plain_values
 
             baseline_plain_values = capture_baseline_plain_values(skeleton, manifest)

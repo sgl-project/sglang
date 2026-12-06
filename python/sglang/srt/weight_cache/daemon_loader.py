@@ -193,6 +193,7 @@ class DaemonRegistry:
             Tuple[str, str], Tuple[SnapshotManifest, WeightTransport]
         ] = {}
         self._visible: Dict[str, str] = {}  # group tag -> version
+        self._last_committed: Dict[str, str] = {}  # group tag -> last logical committed version (survives evict)
         self._committed: set = set()  # versions published via show() and not retracted
         self._retracted: set = set()  # (group tag, version), never shown again
         self._pinned_layouts: Dict[str, Any] = {}  # tag -> PinnedVmmLayout
@@ -222,6 +223,7 @@ class DaemonRegistry:
             if (group_tag, version) in self._retracted:
                 raise RuntimeError(f"version {version} was revoked")
             self._visible[group_tag] = version
+            self._last_committed[group_tag] = version
             self._committed.add(version)
             for tag, ver in self._staged:
                 if ver == version:
@@ -233,6 +235,14 @@ class DaemonRegistry:
             self._committed.discard(version)
             if self._visible.get(group_tag) == version:
                 del self._visible[group_tag]
+            if self._last_committed.get(group_tag) == version:
+                del self._last_committed[group_tag]
+
+    def last_committed_version(self, group_tag: str) -> Optional[str]:
+        """Last logical committed version for ``group_tag`` (survives ``evict``
+        so Mode A Sleep+evict followed by ``reload(parent_version=v0)`` succeeds)."""
+        with self._lock:
+            return self._last_committed.get(group_tag)
 
     def find(
         self,
