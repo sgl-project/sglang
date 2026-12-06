@@ -434,6 +434,8 @@ class HostKVCache(abc.ABC):
     # Page strides are multiples of this many bytes (get_storage_page_align); the
     # bytes from a page's end up to the next multiple belong to that page.
     storage_page_align = 1
+    # Whether a retraction backup into this pool needs the host to wait for its copy.
+    backup_needs_host_wait = False
 
     def __init__(
         self,
