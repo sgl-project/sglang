@@ -96,7 +96,7 @@ def _get_sum_extend_prefix_lens(forward_batch):
     )
 
 
-def _support_mha_one_shot(attn, forward_batch, backend_name):
+def _support_mha_one_shot(forward_batch, backend_name):
     attn_supported = backend_name in MHA_ONE_SHOT_SUPPORTED_BACKENDS
     sum_seq_lens = (
         sum(forward_batch.seq_lens_cpu) if forward_batch.seq_lens_cpu is not None else 0
@@ -132,7 +132,7 @@ def _handle_attention_backend(attn, forward_batch, backend_name):
             or sum_extend_prefix_lens == 0
         )
     ):
-        if _support_mha_one_shot(attn, forward_batch, backend_name):
+        if _support_mha_one_shot(forward_batch, backend_name):
             return AttnForwardMethod.MHA_ONE_SHOT
         return AttnForwardMethod.MHA_CHUNKED_KV
     else:
@@ -187,7 +187,7 @@ def handle_attention_aiter(attn, forward_batch):
     if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
         return AttnForwardMethod.MHA
     if forward_batch.forward_mode.is_extend_without_speculative():
-        if not _support_mha_one_shot(attn, forward_batch, "aiter"):
+        if not _support_mha_one_shot(forward_batch, "aiter"):
             return AttnForwardMethod.MHA_CHUNKED_KV
         if get_parallel().dcp_enabled:
             return AttnForwardMethod.MHA_ONE_SHOT
@@ -263,6 +263,10 @@ def _get_mlu_chunked_prefix_cache_threshold(attn):
 
 
 def handle_attention_mlu(attn, forward_batch):
+    # BCG must capture one projection path regardless of the runtime prefix.
+    if is_in_breakable_cuda_graph():
+        return AttnForwardMethod.MLA
+
     if forward_batch.forward_mode != ForwardMode.EXTEND:
         return AttnForwardMethod.MLA
 

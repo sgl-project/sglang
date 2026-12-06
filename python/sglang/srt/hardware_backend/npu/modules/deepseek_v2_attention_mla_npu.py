@@ -899,7 +899,15 @@ def npu_mla_preprocess(
                 [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
             )
             q_lora = m.q_a_layernorm(q)
-            torch.npu.current_stream().wait_stream(m.alt_stream)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_stream(m.alt_stream)
+            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+            if getattr(backend, "use_fused_sparse_kv", False) and (
+                not forward_batch.forward_mode.is_extend_without_speculative()
+            ):
+                # Keep the original query storage alive through forward-stream reads.
+                q_nope_out.record_stream(forward_stream)
+                q_pe.record_stream(forward_stream)
         else:
             (
                 q_pe,
