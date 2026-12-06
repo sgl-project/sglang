@@ -10,8 +10,15 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
-from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+from sglang.kernels.ops.speculative.dspark.markov_sample import (
+    FOLD_STREAMED_MAX_ROWS,
+    MarkovFold,
+    MarkovSampleStep,
+    markov_fold_step,
+    use_fold,
+)
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -107,17 +114,6 @@ def make_next_draft_input(
     return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
 
-def resolve_greedy_mask(
-    *,
-    bs: int,
-    sampling_info,
-    device: torch.device,
-) -> torch.Tensor:
-    if sampling_info is None:
-        return torch.ones(bs, dtype=torch.bool, device=device)
-    return (sampling_info.top_ks <= 1).view(-1)
-
-
 class DraftParams(NamedTuple):
     temperatures: torch.Tensor
     greedy_mask: torch.Tensor
@@ -139,18 +135,13 @@ def resolve_draft_params(
     temperatures = torch.empty(bs, dtype=torch.float32, device=device)
     greedy_mask = torch.empty(bs, dtype=torch.bool, device=device)
     step_temperatures = torch.empty(bs, dtype=torch.float32, device=device)
-    if sampling_info is None:
-        temperatures.fill_(1.0)
-        greedy_mask.fill_(True)
-        step_temperatures.zero_()
-    else:
-        torch.clamp(
-            sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
-            min=1e-5,
-            out=temperatures,
-        )
-        torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
-        torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
+    torch.clamp(
+        sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
+        min=1e-5,
+        out=temperatures,
+    )
+    torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
+    torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
     return DraftParams(temperatures, greedy_mask, step_temperatures)
 
 
@@ -163,8 +154,10 @@ def resolve_greedy_rows_by_slot(
     greedy_mask: torch.Tensor,
 ) -> None:
     """The batch's clamped temperatures and greedy rows, read from its slots of the
-    sampling table so a graph captures it; ``force_greedy`` ([1] bool) stands for
-    no sampling info."""
+    sampling table so a graph captures it; ``force_greedy`` ([1] bool) makes every
+    row greedy at temperature 1. It is set for an all-greedy info: a greedy
+    stand-in's rows are not in the table, and nothing reads a greedy row's
+    temperature."""
     torch.clamp(table.temperatures(slots), min=1e-5, out=temperatures)
     temperatures.masked_fill_(force_greedy, 1.0)
     torch.le(table.top_ks(slots), 1, out=greedy_mask)
@@ -195,8 +188,8 @@ def resolve_draft_params_by_slot(
 
 
 class ForceGreedy:
-    """A draft graph's switch to draft every row greedily at temperature 1, as for
-    a step with no sampling info; written only when it flips."""
+    """A draft graph's switch to draft every row greedily at temperature 1, set for
+    an all-greedy sampling info; written only when it flips."""
 
     def __init__(self, device):
         self.flag = torch.zeros((1,), dtype=torch.bool, device=device)
@@ -245,10 +238,14 @@ def _draft_step(
     step: int,
     logits_out: Optional[torch.Tensor],
     sharded_accept: bool,
+    sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
+    last_step: bool,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
     if (
-        logits_out is None
+        activation is None
+        and logits_out is None
         and len(prev_tokens) == 1
         and markov_head.step_vocab_limit is None
         and markov_head.step_softcap is None
@@ -263,9 +260,46 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
+    if sm120_fold is not None:
+        latent, state = markov_head.step_latent(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+        tokens = markov_fold_step(
+            base_logits=base_logits,
+            fold=MarkovFold(latent=latent, weight=sm120_fold[0], bias=sm120_fold[1]),
+            keep_in_l2=not last_step,
+            temperatures=temperatures,
+            key=noise.key,
+            offset=noise.offset,
+            step=step,
+            step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+            logits_out=logits_out,
+            has_sampled_rows=None if logits_out is not None else False,
+            softcap=markov_head.step_softcap,
+            vocab_limit=markov_head.step_vocab_limit,
+        )
+        return tokens, state
+    # A folded step passes its latents as bias; the sampling kernel computes the bias.
+    folded = (
+        markov_head.step_fold(prev_tokens, hidden_states=hidden_states, state=state)
+        if sharded_accept and activation is None
+        else None
     )
+    if folded is None:
+        fold = None
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+    else:
+        bias, fold, state = folded
+    step_dtype = markov_head.step_logits_dtype(base_logits.dtype)
+    if activation is not None:
+        # The sampler adds the bias itself; activate the sum, rounded to the step
+        # dtype as the sampler would round it, and add nothing.
+        refined = base_logits.to(torch.float32, copy=True)
+        refined[:, : bias.shape[1]] += bias.float()
+        base_logits = activation(refined.to(step_dtype))
+        bias = torch.zeros_like(bias)
     shard = markov_head.vocab_shard
     sharded = (
         {}
@@ -283,12 +317,13 @@ def _draft_step(
         key=noise.key,
         offset=noise.offset,
         step=step,
-        step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+        step_dtype=step_dtype,
         logits_out=logits_out,
         # Rows sample at their temperatures only when the step logits are kept.
         has_sampled_rows=None if logits_out is not None else False,
         softcap=markov_head.step_softcap,
         vocab_limit=markov_head.step_vocab_limit,
+        **({} if fold is None else {"fold": fold}),
         **sharded,
     )
     return tokens, state
@@ -321,18 +356,42 @@ def draft_markov_block(
     state = markov_head.init_state(draft_hidden)
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
+    sm120_fold = (
+        markov_head.fold_gemv()
+        if 0 < bs <= FOLD_STREAMED_MAX_ROWS
+        and gamma > 0
+        and markov_head.step_logits_activation is None
+        and markov_head.vocab_shard is None
+        and not sharded_accept
+        else None
+    )
     for step in range(gamma):
+        step_base = base_logits[:, step]
+        step_out = None if greedy_draft else logits_out[:, step]
+        if (
+            sm120_fold is not None
+            and step == 0
+            and not use_fold(
+                base_logits=step_base,
+                weight=sm120_fold[0],
+                bias=sm120_fold[1],
+                logits_out=step_out,
+            )
+        ):
+            sm120_fold = None
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
-            base_logits[:, step],
+            step_base,
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
-            logits_out=None if greedy_draft else logits_out[:, step],
+            logits_out=step_out,
             sharded_accept=sharded_accept,
+            sm120_fold=sm120_fold,
+            last_step=step == gamma - 1,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -456,6 +515,7 @@ class DraftBlockProposer:
     def _base_logits_context(self):
         return draft_tp_context(self._base_logits_layout)
 
+    @in_draft_model_scope
     def propose(
         self,
         *,
@@ -614,21 +674,19 @@ class DraftBlockProposer:
         verify_window: VerifyWindow,
         bs: int,
         embed_module,
+        sampling_info,
         draft_sampler=None,
-        sampling_info=None,
         anchor_prepared: bool = False,
     ) -> DraftForwardResult:
         gamma = self.gamma
         query_token_num = self.query_token_num
         prefix_lens = batch.seq_lens
         positions_2d = verify_window.positions_2d
-        verify_cache_loc_2d = verify_window.verify_cache_loc_2d
 
         draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
         if not anchor_prepared:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
-        draft_cache_loc = verify_cache_loc_2d[:, :query_token_num].reshape(-1)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -654,7 +712,7 @@ class DraftBlockProposer:
             input_ids=draft_block_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=prefix_lens,
-            out_cache_loc=draft_cache_loc,
+            out_cache_loc=None,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=draft_seq_lens_cpu,
             # Hand-built batch bypasses init_new: carry the scheduler's host

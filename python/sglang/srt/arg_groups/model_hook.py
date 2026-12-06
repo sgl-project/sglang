@@ -47,7 +47,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils.common import parse_connector_type
-from sglang.srt.utils.device import is_mps
+from sglang.srt.utils.device import is_mps, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +144,7 @@ def handle_model_specific_adjustments(server_args: Any):
         NONCAUSAL_FULL_ATTENTION,
         get_mimo_v2_fused_qkv_expected_tp_size,
         is_deepseek_dsa,
+        is_deepseek_v4,
         is_kimi_k3,
     )
 
@@ -190,11 +191,20 @@ def handle_model_specific_adjustments(server_args: Any):
                 "Intern-S2-Mobius does not support: " + "; ".join(unsupported) + "."
             )
 
-    if cfg.enable_dsa_cache_layer_split and not is_deepseek_dsa(hf_config):
-        raise ValueError(
-            "--enable-dsa-cache-layer-split is only supported for DSA "
-            "(DeepSeek Sparse Attention) models."
-        )
+    if cfg.enable_dsa_cache_layer_split:
+        if not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)):
+            raise ValueError(
+                "--enable-dsa-cache-layer-split is only supported for DSA "
+                "(DeepSeek Sparse Attention) models and the DeepSeek-V4 "
+                "compressed-KV family."
+            )
+        # DSA models run layer split on GPU and NPU alike; the DeepSeek-V4
+        # compressed-KV split pool is currently only supported on NPU.
+        if is_deepseek_v4(hf_config) and not is_npu():
+            raise ValueError(
+                "--enable-dsa-cache-layer-split for the DeepSeek-V4 "
+                "compressed-KV family is only implemented on NPU."
+            )
 
     if cfg.enable_cp_decode_attn_tp:
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
@@ -446,8 +456,13 @@ def handle_model_specific_adjustments(server_args: Any):
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
             if is_deepseek_dsa(hf_config) and not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                # Prefer HIP top-k by default while honoring an explicit selection.
-                envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+                # Prefer HIP top-k by default while honoring an explicit selection;
+                # gfx950 k-pool indexers take the top-k v2 kernel.
+                from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+                envs.SGLANG_OPT_USE_TOPK_V2.set(
+                    get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
+                )
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True

@@ -18,6 +18,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     collect_model_override_declarations,
@@ -95,6 +96,86 @@ class TestBoundaryParallelismResolution(CustomTestCase):
                     resolving_view(cfg).enable_attn_tp_input_scattered,
                     model_type == "deepseek_v3",
                 )
+
+
+class TestV4BoundaryReduction(CustomTestCase):
+    def test_auto_preserves_v4_defaults_without_changing_other_families(self):
+        from sglang.srt.arg_groups.boundary_reduction import model_boundary_reduction
+
+        for fixed_rs in (False, True):
+            v4_default = "rs+rsv" if fixed_rs else "rsv"
+            cases = [
+                (SimpleNamespace(model_type="deepseek_v4"), v4_default),
+                (SimpleNamespace(model_type="deepseek_v41"), v4_default),
+                (
+                    SimpleNamespace(
+                        text_config=SimpleNamespace(model_type="deepseek_v41")
+                    ),
+                    v4_default,
+                ),
+                (SimpleNamespace(model_type="qwen3"), "ar"),
+                (SimpleNamespace(model_type="deepseek_v3"), "rs+rsv"),
+            ]
+            with envs.SGLANG_DP_USE_REDUCE_SCATTER.override(fixed_rs):
+                for config, expected in cases:
+                    with self.subTest(fixed_rs=fixed_rs, config=config):
+                        self.assertEqual(model_boundary_reduction(config), expected)
+
+    def test_explicit_policy_and_independent_draft_defaults(self):
+        from sglang.srt.arg_groups import boundary_reduction as reduction
+
+        view = SimpleNamespace(
+            model_path="target",
+            speculative_draft_model_path="draft",
+            speculative_algorithm="STANDALONE",
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+            speculative_draft_model_revision=None,
+            json_model_override_args="{}",
+            boundary_reduction="auto",
+        )
+        for fixed_rs in (False, True):
+            v4_default = "rs+rsv" if fixed_rs else "rsv"
+            for target_type, draft_type, defaults in (
+                ("deepseek_v4", "qwen3", (v4_default, "ar")),
+                ("qwen3", "deepseek_v41", ("ar", v4_default)),
+            ):
+                with (
+                    envs.SGLANG_DP_USE_REDUCE_SCATTER.override(fixed_rs),
+                    patch.object(
+                        reduction,
+                        "model_config_of",
+                        return_value=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type=target_type)
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.hf_transformers.get_config",
+                        return_value=SimpleNamespace(model_type=draft_type),
+                    ),
+                ):
+                    for requested in ("auto", "ar", "rs", "rsv", "rs+rsv"):
+                        view.boundary_reduction = requested
+                        with self.subTest(
+                            fixed_rs=fixed_rs, target=target_type, requested=requested
+                        ):
+                            resolved = reduction.resolve_boundary_reduction(view)
+                            self.assertEqual(
+                                (
+                                    resolved["boundary_reduction"],
+                                    resolved["speculative_boundary_reduction"],
+                                ),
+                                defaults
+                                if requested == "auto"
+                                else (requested, requested),
+                            )
+                    view.boundary_reduction = "auto"
+                    view.speculative_draft_model_path = view.model_path
+                    resolved = reduction.resolve_boundary_reduction(view)
+                    self.assertEqual(
+                        resolved["speculative_boundary_reduction"], defaults[0]
+                    )
+                    view.speculative_draft_model_path = "draft"
 
 
 class TestModelOverridableWhitelist(CustomTestCase):
@@ -198,6 +279,8 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "mm_feature_transport",
                     "mm_enable_dp_encoder",
                     "enable_flashmla_prefill_token_packing",
+                    "hicache_host_memory_mode",
+                    "hicache_size",
                 }
             ),
         )
@@ -222,6 +305,21 @@ class _IsolatedRegistry(CustomTestCase):
         for p in self._patches:
             p.stop()
         super().tearDown()
+
+
+class TestNemotronLabsDiffusionDefaults(CustomTestCase):
+    def test_default_does_not_change_ar(self):
+        args = SimpleNamespace(
+            dllm_algorithm=None,
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+        )
+        with override_platform(is_cuda=True, is_hip=False, is_sail=False):
+            declarations = collect_model_override_declarations(
+                "NemotronLabsDiffusionModel", args, None
+            )
+        self.assertEqual(declarations, [])
 
 
 class TestModelOverrideRegistry(_IsolatedRegistry):
@@ -549,6 +647,50 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         "config_groups": {"group_0": {"format": "float-quantized"}},
     }
 
+    def test_inkling2_mxfp8_kv_on_sm90(self):
+        """MXFP8 KV on SM90 reads scales interleaved per 128-token page, so a bare
+        launch defaults the page size to 128, and rejects compact ragged verify;
+        BF16 on SM90, Blackwell FA4 and an explicit page size keep theirs."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
+
+        def page_size(sm=90, kv_cache_dtype="mxfp8", page_size=None, spec=None):
+            hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
+            args = SimpleNamespace(
+                tool_call_parser="inkling2",
+                reasoning_parser="inkling",
+                tp_size=1,
+                moe_dp_size=1,
+                ep_size=1,
+                attn_dp_size=1,
+                moe_a2a_backend="none",
+                kv_cache_dtype=kv_cache_dtype,
+                page_size=page_size,
+                speculative_algorithm=spec,
+                swa_full_tokens_ratio=0.1,
+                mamba_full_memory_ratio=0.1,
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_radix_cache=False,
+                attention_backend="fa4",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+            )
+            with override_platform(
+                is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
+            ):
+                return _inkling_overrides(args, hf).get("page_size", page_size)
+
+        self.assertEqual(page_size(), 128)
+        self.assertIsNone(page_size(kv_cache_dtype="auto"))
+        self.assertIsNone(page_size(sm=100))
+        self.assertEqual(page_size(page_size=256), 256)
+        # The MXFP8 verify kernel gives every request the same draft count.
+        self.assertEqual(page_size(spec="DSPARK"), 128)
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
+        ):
+            page_size(spec="DSPARK")
+
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(
             architectures=["NemotronHForCausalLM"],
@@ -638,6 +780,23 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         self.assertEqual(self._leaf("attention_backend"), deterministic_fills[0])
 
+    def test_deterministic_inference_disables_mixed_chunk(self):
+        """A mixed batch runs decode tokens through the extend kernels, so deterministic
+        mode must not put prefill and decode tokens in one batch."""
+        sa = self._construct(
+            "LlamaForCausalLM",
+            "llama",
+            enable_deterministic_inference=True,
+            enable_mixed_chunk=True,
+        )
+        self.assertFalse(resolution_result(sa, "enable_mixed_chunk"))
+        self.assertTrue(
+            resolution_result(
+                self._construct("LlamaForCausalLM", "llama", enable_mixed_chunk=True),
+                "enable_mixed_chunk",
+            )
+        )
+
     def test_deterministic_incompatible_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
@@ -681,6 +840,479 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 with self.assertRaisesRegex(ValueError, field.replace("_", "-")):
                     _deterministic_attention_backend(view)
+
+    def test_nemotron_diffusion_preserves_split_attention_backends(self):
+        """Phase backends must survive resolution unless denoising would ignore them."""
+        for sm100, global_backend, prefill, decode, expected_global in (
+            (True, None, None, None, "flashinfer"),
+            (True, "fa4", None, None, "fa4"),
+            (True, None, "fa4", None, "flashinfer"),
+            (True, None, None, "fa4", None),
+            (True, "fa4", None, "flashinfer", None),
+            (True, "flashinfer", "fa4", None, "flashinfer"),
+            (False, None, "fa4", None, "flashinfer"),
+            (False, None, None, "fa4", None),
+        ):
+            with (
+                self.subTest(
+                    sm100=sm100,
+                    global_backend=global_backend,
+                    prefill=prefill,
+                    decode=decode,
+                ),
+                override_platform(
+                    is_cuda=True,
+                    is_hip=False,
+                    is_sail=False,
+                    is_sm100=sm100,
+                    device_sm=100 if sm100 else 90,
+                ),
+                patch(
+                    "sglang.srt.dllm.algorithm.nemotron_fast_diffuser.get_device_sm",
+                    return_value=100 if sm100 else 90,
+                ),
+            ):
+                construct = lambda: self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend=global_backend,
+                    prefill_attention_backend=prefill,
+                    decode_attention_backend=decode,
+                )
+                if expected_global is None:
+                    with self.assertRaisesRegex(ValueError, "prefill attention"):
+                        construct()
+                    continue
+                args = construct()
+                self.assertEqual(
+                    self._resolved(args, "attention_backend"), expected_global
+                )
+                self.assertEqual(
+                    self._resolved(args, "prefill_attention_backend"), prefill
+                )
+                self.assertEqual(
+                    self._resolved(args, "decode_attention_backend"), decode
+                )
+        for facts, backend, err in (
+            ({"is_cuda": False, "is_hip": True, "is_sail": False}, None, "NVIDIA CUDA"),
+            ({"is_cuda": False, "is_hip": False, "is_sail": True}, None, "NVIDIA CUDA"),
+            ({"is_cuda": True, "is_hip": False, "is_sail": True}, None, "NVIDIA CUDA"),
+            (
+                {
+                    "is_cuda": True,
+                    "is_hip": False,
+                    "is_sail": False,
+                    "is_sm100": False,
+                    "device_sm": 80,
+                },
+                "fa4",
+                "Hopper",
+            ),
+        ):
+            with (
+                self.subTest(facts=facts, backend=backend),
+                override_platform(**facts),
+                patch(
+                    "sglang.srt.dllm.algorithm.nemotron_fast_diffuser.get_device_sm",
+                    return_value=facts.get("device_sm", 90),
+                ),
+                self.assertRaisesRegex(ValueError, err),
+            ):
+                self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend=backend,
+                )
+        with override_platform(
+            is_cuda=True, is_hip=False, is_sail=False, is_sm100=False, device_sm=80
+        ):
+            args = self._construct(
+                "NemotronLabsDiffusionModel",
+                "nemotron_labs_diffusion",
+                config_extra={"head_dim": 16},
+                dllm_algorithm="NemotronFastDiffuser",
+            )
+            self.assertEqual(self._resolved(args, "attention_backend"), "flashinfer")
+        for caps, base_gpu_id, tp_size, dp_size, gpu_id_step, allowed in (
+            ((80, 90), 0, 1, 1, 1, False),
+            ((80, 90), 1, 1, 1, 1, True),
+            ((90, 80), 0, 1, 1, 1, True),
+            ((90, 80), 1, 1, 1, 1, False),
+            ((90, 80), 0, 2, 1, 1, False),
+            ((80, 90, 90), 1, 2, 1, 1, True),
+            ((80, 90, 90), 1, 1, 2, 1, True),
+            ((90, 90, 80), 1, 1, 2, 1, False),
+            ((80, 90, 80, 90), 1, 1, 2, 2, True),
+            ((90, 90, 90, 80), 1, 1, 2, 2, False),
+        ):
+            fake_nvml = SimpleNamespace(
+                nvmlInit=lambda: None,
+                nvmlShutdown=lambda: None,
+                nvmlDeviceGetHandleByIndex=lambda idx: idx,
+                nvmlDeviceGetCudaComputeCapability=lambda h, c=caps: (
+                    c[h] // 10,
+                    c[h] % 10,
+                ),
+            )
+            with (
+                self.subTest(
+                    caps=caps,
+                    base_gpu_id=base_gpu_id,
+                    tp_size=tp_size,
+                    dp_size=dp_size,
+                    gpu_id_step=gpu_id_step,
+                ),
+                override_platform(
+                    is_cuda=True, is_hip=False, is_sail=False, is_sm100=False
+                ),
+                patch.dict("sys.modules", {"pynvml": fake_nvml}),
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.is_initialized", return_value=False),
+                patch("torch.cuda.device_count", return_value=len(caps)),
+                patch("torch.cuda._get_nvml_device_index", side_effect=lambda i: i),
+            ):
+                build = lambda: self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend="fa4",
+                    base_gpu_id=base_gpu_id,
+                    tp_size=tp_size,
+                    dp_size=dp_size,
+                    gpu_id_step=gpu_id_step,
+                )
+                if allowed:
+                    args = build()
+                    self.assertEqual(self._resolved(args, "attention_backend"), "fa4")
+                else:
+                    with self.assertRaisesRegex(ValueError, "Hopper"):
+                        build()
+        for caps, allowed in (
+            ((80, 90), False),
+            ((90, 80), True),
+        ):
+            with (
+                self.subTest(initialized_singleton_caps=caps),
+                override_platform(
+                    is_cuda=True, is_hip=False, is_sail=False, is_sm100=False
+                ),
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.is_initialized", return_value=True),
+                patch(
+                    "torch.cuda.get_device_capability",
+                    side_effect=lambda dev=None, c=caps: (
+                        c[1 if dev is None else dev] // 10,
+                        c[1 if dev is None else dev] % 10,
+                    ),
+                ),
+            ):
+                build_singleton = lambda: self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend="fa4",
+                )
+                if allowed:
+                    args = build_singleton()
+                    self.assertEqual(self._resolved(args, "attention_backend"), "fa4")
+                else:
+                    with self.assertRaisesRegex(ValueError, "Hopper"):
+                        build_singleton()
+        from sglang.srt.utils.device import get_device_capability, get_device_sm
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch(
+                "torch.cuda.get_device_capability",
+                side_effect=lambda dev=None: (12, 0) if dev in (None, 1) else (9, 0),
+            ),
+        ):
+            self.assertEqual(get_device_sm(), 120)
+            self.assertEqual(get_device_sm(0), 90)
+            self.assertEqual(get_device_sm(1), 120)
+            self.assertEqual(get_device_capability(), (12, 0))
+            self.assertEqual(get_device_capability(0), (9, 0))
+            self.assertEqual(get_device_capability(1), (12, 0))
+        from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
+            NemotronFastDiffuser,
+        )
+        from sglang.srt.managers.tp_worker import TpModelWorker
+
+        for driver_caps, worker_gpu, dev_count, worker_caps, allowed in (
+            ((80, 90), 1, 2, (80, 90), True),
+            ((90, 80), 1, 2, (90, 80), False),
+            ((90, 80), 0, 2, (90, 80), True),
+            ((80, 90), 1, 1, (90,), True),
+            ((90, 80), 1, 1, (80,), False),
+        ):
+            ray_args = None
+            with (
+                self.subTest(
+                    ray_driver_caps=driver_caps,
+                    worker_gpu=worker_gpu,
+                    dev_count=dev_count,
+                ),
+                override_platform(
+                    is_cuda=True, is_hip=False, is_sail=False, is_sm100=False
+                ),
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.is_initialized", return_value=True),
+                patch(
+                    "torch.cuda.get_device_capability",
+                    side_effect=lambda dev=None, c=driver_caps: (
+                        c[0 if dev is None else dev] // 10,
+                        c[0 if dev is None else dev] % 10,
+                    ),
+                ),
+            ):
+                ray_args = self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend="fa4",
+                    use_ray=True,
+                )
+                self.assertEqual(self._resolved(ray_args, "attention_backend"), "fa4")
+            if ray_args is None:
+                continue
+            with (
+                self.subTest(
+                    ray_worker_gpu=worker_gpu,
+                    worker_caps=worker_caps,
+                    allowed=allowed,
+                ),
+                override_platform(
+                    is_cuda=True, is_hip=False, is_sail=False, is_sm100=False
+                ),
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.is_initialized", return_value=True),
+                patch("torch.cuda.device_count", return_value=dev_count),
+                patch(
+                    "torch.cuda.get_device_capability",
+                    side_effect=lambda dev=None, c=worker_caps: (
+                        c[0 if dev is None else dev] // 10,
+                        c[0 if dev is None else dev] % 10,
+                    ),
+                ),
+            ):
+                if allowed:
+                    NemotronFastDiffuser.validate_worker_device(ray_args, worker_gpu)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Hopper"):
+                        NemotronFastDiffuser.validate_worker_device(
+                            ray_args, worker_gpu
+                        )
+                    runner_called = []
+
+                    def _fail_if_runner_reached():
+                        runner_called.append(True)
+                        raise RuntimeError("reached_model_runner")
+
+                    with (
+                        patch(
+                            "sglang.srt.managers.tp_worker.get_exec",
+                            return_value=SimpleNamespace(
+                                dllm=SimpleNamespace(
+                                    dllm_algorithm="NemotronFastDiffuser"
+                                )
+                            ),
+                        ),
+                        patch.object(TpModelWorker, "_init_model_config"),
+                        patch.object(
+                            TpModelWorker,
+                            "_init_model_runner",
+                            side_effect=_fail_if_runner_reached,
+                        ),
+                        self.assertRaisesRegex(ValueError, "Hopper"),
+                    ):
+                        TpModelWorker(ray_args, gpu_id=worker_gpu, nccl_port=0)
+                    self.assertEqual(runner_called, [])
+        for req_backend, req_prefill, expected_backend, expected_prefill in (
+            (None, None, "flashinfer", None),
+            (None, "fa4", "flashinfer", "fa4"),
+            ("flashinfer", None, "flashinfer", None),
+            ("fa4", None, "fa4", None),
+        ):
+            cpu_ray_args = None
+            with (
+                self.subTest(
+                    cpu_ray_driver_backend=req_backend,
+                    cpu_ray_driver_prefill=req_prefill,
+                ),
+                override_platform(
+                    is_cuda=False, is_hip=False, is_sail=False, is_sm100=False
+                ),
+            ):
+                cpu_ray_args = self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend=req_backend,
+                    prefill_attention_backend=req_prefill,
+                    device="cuda",
+                    use_ray=True,
+                )
+                self.assertEqual(
+                    self._resolved(cpu_ray_args, "attention_backend"),
+                    expected_backend,
+                )
+                self.assertEqual(
+                    self._resolved(cpu_ray_args, "prefill_attention_backend"),
+                    expected_prefill,
+                )
+            if cpu_ray_args is None:
+                continue
+            for bad_facts in (
+                {"is_cuda": False, "is_hip": False, "is_sail": False},
+                {"is_cuda": False, "is_hip": True, "is_sail": False},
+                {"is_cuda": True, "is_hip": False, "is_sail": True},
+            ):
+                with (
+                    self.subTest(
+                        worker_non_cuda=bad_facts,
+                        worker_backend=expected_backend,
+                    ),
+                    override_platform(**bad_facts),
+                    self.assertRaisesRegex(ValueError, "NVIDIA CUDA"),
+                ):
+                    NemotronFastDiffuser.validate_worker_device(cpu_ray_args, 0)
+        for bad_driver in (
+            {"is_cuda": False, "is_hip": False, "is_sail": False, "use_ray": False},
+            {"is_cuda": False, "is_hip": True, "is_sail": False, "use_ray": True},
+            {"is_cuda": True, "is_hip": False, "is_sail": True, "use_ray": True},
+        ):
+            with (
+                self.subTest(bad_ray_driver=bad_driver),
+                override_platform(
+                    is_cuda=bad_driver["is_cuda"],
+                    is_hip=bad_driver["is_hip"],
+                    is_sail=bad_driver["is_sail"],
+                ),
+                self.assertRaisesRegex(ValueError, "NVIDIA CUDA"),
+            ):
+                self._construct(
+                    "NemotronLabsDiffusionModel",
+                    "nemotron_labs_diffusion",
+                    config_extra={"head_dim": 16},
+                    dllm_algorithm="NemotronFastDiffuser",
+                    device="cuda",
+                    use_ray=bad_driver["use_ray"],
+                )
+        import importlib.util
+        import json
+        import sys
+        import tempfile
+        import types
+
+        from sglang.srt.entrypoints.engine import Engine
+
+        ray_stubs = {}
+        if importlib.util.find_spec("ray") is None:
+            fake_ray = types.ModuleType("ray")
+            fake_ray.remote = lambda obj: obj
+            fake_util = types.ModuleType("ray.util")
+            fake_pg = types.ModuleType("ray.util.placement_group")
+            fake_pg.PlacementGroup = object
+            fake_sched = types.ModuleType("ray.util.scheduling_strategies")
+            fake_sched.PlacementGroupSchedulingStrategy = object
+            ray_stubs = {
+                "ray": fake_ray,
+                "ray.util": fake_util,
+                "ray.util.placement_group": fake_pg,
+                "ray.util.scheduling_strategies": fake_sched,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp_model_dir:
+            with open(f"{tmp_model_dir}/config.json", "w") as f:
+                json.dump(
+                    {
+                        "architectures": ["NemotronLabsDiffusionModel"],
+                        "model_type": "nemotron_labs_diffusion",
+                        "head_dim": 16,
+                        "hidden_size": 32,
+                        "num_attention_heads": 2,
+                        "num_hidden_layers": 1,
+                        "vocab_size": 128,
+                    },
+                    f,
+                )
+            captured_ray_args = []
+            with (
+                self.subTest(ray_engine_default_use_ray=True),
+                patch.dict(sys.modules, ray_stubs),
+                override_platform(
+                    is_cuda=False, is_hip=False, is_sail=False, is_sm100=False
+                ),
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.is_initialized", return_value=True),
+                patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+                patch.object(
+                    Engine,
+                    "__init__",
+                    lambda _self, server_args: captured_ray_args.append(server_args),
+                ),
+            ):
+                from sglang.srt.ray.engine import RayEngine
+
+                RayEngine(
+                    model_path=tmp_model_dir,
+                    dllm_algorithm="NemotronFastDiffuser",
+                    attention_backend="fa4",
+                    device="cuda",
+                )
+                RayEngine(
+                    model_path=tmp_model_dir,
+                    device="cuda",
+                    nnodes=2,
+                    pp_size=2,
+                )
+            if ray_stubs:
+                for mod_name in list(sys.modules):
+                    if mod_name == "sglang.srt.ray" or mod_name.startswith(
+                        "sglang.srt.ray."
+                    ):
+                        sys.modules.pop(mod_name, None)
+            self.assertEqual(len(captured_ray_args), 2)
+            self.assertTrue(captured_ray_args[0].use_ray)
+            self.assertEqual(
+                self._resolved(captured_ray_args[0], "attention_backend"), "fa4"
+            )
+            self.assertFalse(captured_ray_args[1].use_ray)
+        from sglang.srt.layers.attention.attention_registry import (
+            create_flashattention_v4_backend,
+        )
+
+        # Stub the whole module; importing the real one loads sgl_kernel,
+        # which fails on CPU-only runners.
+        fake_fa_module = types.ModuleType(
+            "sglang.srt.layers.attention.flashattention_backend"
+        )
+        fake_fa_module.FlashAttentionBackend = lambda runner, fa_impl_ver=None: (
+            "fa",
+            fa_impl_ver,
+        )
+        with (
+            self.subTest(fa4_null_architectures=True),
+            patch.dict(
+                sys.modules,
+                {"sglang.srt.layers.attention.flashattention_backend": fake_fa_module},
+            ),
+        ):
+            runner = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=None)
+                )
+            )
+            self.assertEqual(create_flashattention_v4_backend(runner), ("fa", 4))
 
     def test_attention_backend_leaf_materializes_end_state(self):
         # The default-fill pass declares the platform-selected backend; the
@@ -926,6 +1558,200 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         )
         self.assertEqual(envs.SGLANG_VLM_CACHE_SIZE_MB.get(), 0)
         self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+
+def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):
+    v_head_dim = head_dim if v_head_dim is None else v_head_dim
+    swa_head_dim = head_dim if swa_head_dim is None else swa_head_dim
+    return SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        swa_head_dim=swa_head_dim,
+        swa_v_head_dim=swa_head_dim,
+        has_asymmetric_kv=head_dim != v_head_dim,
+        has_attention_sinks=False,
+    )
+
+
+class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
+    """SM100 default MHA backend leaves trtllm_mha when trtllm-gen has no kernel for the head dims."""
+
+    def _default(self, model_config):
+        server_args = SimpleNamespace(
+            speculative_algorithm=None, speculative_eagle_topk=None
+        )
+        with override_platform(
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=True,
+            is_hip=False,
+            has_flashinfer=True,
+        ):
+            return base_module.get_default_attn_backend(
+                server_args, use_mla_backend=False, model_config=model_config
+            )
+
+    def test_trtllm_gen_head_dims_keep_trtllm_mha(self):
+        for head_dim in (64, 128, 256, 512):
+            with self.subTest(head_dim=head_dim):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(head_dim)), "trtllm_mha"
+                )
+
+    def test_other_head_dims_fall_back_to_fa4(self):
+        cases = {
+            "32 (bge-small, MiniLM)": 32,
+            "80 (Phi-2; trtllm-gen has context but no decode kernels)": 80,
+            "96 (Phi-3-mini)": 96,
+            "112": 112,
+        }
+        for label, head_dim in cases.items():
+            with self.subTest(label):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(head_dim)), "fa4"
+                )
+
+    def test_head_dims_neither_serves_fall_back_to_triton(self):
+        # fa4 on SM100 takes 8..128 in steps of 8 (plus 192/128 and 256/256).
+        cases = {"above 128": 160, "not a multiple of 8": 76}
+        for label, head_dim in cases.items():
+            with self.subTest(label):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(head_dim)), "triton"
+                )
+
+    def test_swa_layer_head_dims_are_checked_and_logged(self):
+        with self.assertLogs(base_module.logger.name, level="INFO") as logs:
+            backend = self._default(_sm100_head_dim_model_config(128, swa_head_dim=96))
+        self.assertEqual(backend, "fa4")
+        self.assertIn("(96, 96); using fa4", "\n".join(logs.output))
+
+    def test_asymmetric_kv_still_uses_fa4(self):
+        self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestNemotron35RerankerPlatformOverride(CustomTestCase):
+    def test_rocm_guard_is_registered_and_scoped_to_the_supported_layout(self):
+        """Reject ROCm instead of silently returning causal reranker scores."""
+        from transformers import Mistral3Config
+
+        config = Mistral3Config(
+            architectures=["Mistral3ForSequenceClassification"],
+            text_config={
+                "model_type": "ministral3",
+                "is_causal": False,
+                "pooling": "avg",
+            },
+            vision_config={"model_type": "pixtral"},
+            is_causal=False,
+            pooling="avg",
+            num_labels=1,
+        )
+        args = SimpleNamespace()
+        architecture = "Mistral3ForSequenceClassification"
+        with override_platform(is_cuda=True, is_hip=False):
+            self.assertEqual(
+                collect_model_override_declarations(architecture, args, config), []
+            )
+        with override_platform(is_cuda=False, is_hip=True):
+            with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
+                collect_model_override_declarations(architecture, args, config)
+            config.pooling = "last"
+            self.assertEqual(
+                collect_model_override_declarations(architecture, args, config), []
+            )
+
+
+class TestBeamMoeRunnerDefaults(CustomTestCase):
+    @staticmethod
+    def _overrides(
+        *,
+        moe_runner_backend="auto",
+        moe_a2a_backend="none",
+        kv_cache_dtype="auto",
+        enable_deterministic_inference=False,
+        rl_on_policy_target=None,
+        **platform,
+    ):
+        args = SimpleNamespace(
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            kv_cache_dtype=kv_cache_dtype,
+            enable_deterministic_inference=enable_deterministic_inference,
+            rl_on_policy_target=rl_on_policy_target,
+            quantization=None,
+            moe_runner_backend=moe_runner_backend,
+            moe_a2a_backend=moe_a2a_backend,
+        )
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        )
+        facts = {"is_sm90": False, "is_sm100": False, "is_sm120": False}
+        facts.update(platform)
+        with override_platform(**facts):
+            return beam_module._beam_overrides(args, hf_config)
+
+    def test_nvfp4_runner_follows_the_architecture(self):
+        from sglang.srt.models.beam import get_beam_supported_moe_runners
+
+        for platform, runner in (
+            ({"is_sm100": True}, "flashinfer_trtllm"),
+            ({"is_sm120": True}, "flashinfer_cutlass"),
+        ):
+            with self.subTest(platform=platform):
+                overrides = self._overrides(**platform)
+                self.assertEqual(overrides["moe_runner_backend"], runner)
+                self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+                with override_platform(is_sm120=platform.get("is_sm120", False)):
+                    self.assertIn(runner, get_beam_supported_moe_runners("nvfp4"))
+
+    def test_nvfp4_runner_is_left_alone_elsewhere_or_when_explicit(self):
+        self.assertNotIn("moe_runner_backend", self._overrides(is_sm90=True))
+        self.assertNotIn(
+            "moe_runner_backend",
+            self._overrides(is_sm120=True, moe_runner_backend="triton"),
+        )
+        self.assertNotIn(
+            "moe_runner_backend",
+            self._overrides(is_sm100=True, moe_a2a_backend="flashinfer_megamoe"),
+        )
+
+    def test_sm120_fp8_kv_cache_prefills_on_flashinfer(self):
+        overrides = self._overrides(is_sm120=True, kv_cache_dtype="fp8_e4m3")
+        self.assertNotIn("attention_backend", overrides)
+        self.assertEqual(overrides["prefill_attention_backend"], "flashinfer")
+        self.assertEqual(overrides["decode_attention_backend"], "trtllm_mha")
+        # Only SM120's FMHA-v2 prefill rejects an FP8 KV cache.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="fp8_e4m3")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+
+    def test_deterministic_inference_leaves_attention_to_its_resolver(self):
+        # --rl-on-policy-target enables deterministic inference after model
+        # overrides run, so Beam must treat it the same way.
+        for platform in ({"is_sm90": True}, {"is_sm100": True}, {"is_sm120": True}):
+            for flag in (
+                {"enable_deterministic_inference": True},
+                {"rl_on_policy_target": "fsdp"},
+            ):
+                with self.subTest(platform=platform, flag=flag):
+                    overrides = self._overrides(
+                        kv_cache_dtype="fp8_e4m3", **flag, **platform
+                    )
+                    for field in (
+                        "attention_backend",
+                        "prefill_attention_backend",
+                        "decode_attention_backend",
+                    ):
+                        self.assertNotIn(field, overrides)
+
+    def test_sm120_nvfp4_kv_cache_points_to_fp8(self):
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype fp8_e4m3"):
+            self._overrides(is_sm120=True, kv_cache_dtype="nvfp4")
+        # SM100 reads an NVFP4 KV cache natively in trtllm_mha.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="nvfp4")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
 if __name__ == "__main__":
