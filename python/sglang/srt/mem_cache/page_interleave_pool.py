@@ -179,6 +179,32 @@ class _ScratchSlot:
         self.resident_key: Optional[Tuple[int, int]] = None
 
 
+class HostPoolWrapperMixin:
+    """Let a device pool declare a wrapper for its HiCache host mirror.
+
+    ``build_kv_host_pool`` wraps the native host pool it built through this
+    hook when the device pool class opts in. The wrapper must expose the
+    ``HostKVCache`` contract -- the controller and the L2 transfer engine only
+    know that contract -- while buffers, kernels and lifecycle stay owned by
+    the native pool inside it.
+
+    Returning ``None`` means "no wrapper for this instance": the native pool
+    is used as-is, so a mixin can gate on configuration instead of forcing
+    every instance through the wrapper.
+
+    This generalises the assembler's existing ``PageInterleaveHostPool``
+    branch. "A device pool knows how its host mirror should be composed" is
+    the semantics that branch already implies; the mixin makes it available
+    to pools that are not page-interleave.
+    """
+
+    def get_host_pool_wrapper(self, native_pool):
+        """Return the host pool wrapper for ``native_pool``, or None."""
+        raise NotImplementedError(
+            "HostPoolWrapperMixin subclasses must implement get_host_pool_wrapper"
+        )
+
+
 class PageInterleaveKVPoolMixin:
     """Shard-generic state and mechanics; mixed into concrete pools below.
 
