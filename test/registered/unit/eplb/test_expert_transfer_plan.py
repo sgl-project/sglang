@@ -105,9 +105,10 @@ def _migrate(weights, old, new, rank, slots, ranks_per_node, budget):
             assert len(chunks) == 1
         return batch(ops)
 
-    with envs.SGLANG_EPLB_MIGRATION_WORKSPACE_MB.override(
-        256 if budget > 0 else budget
-    ), patch.object(dist, "batch_isend_irecv", record_batch):
+    with (
+        envs.SGLANG_EPLB_MIGRATION_WORKSPACE_MB.override(256 if budget > 0 else budget),
+        patch.object(dist, "batch_isend_irecv", record_batch),
+    ):
         elu.update_expert_weights_single_layer(
             routed_experts_weights=weights,
             temp_buffers=None,
@@ -218,7 +219,7 @@ def _distributed_migrations(rank, world_size, init_method):
                 for budget in (256, 1 << 20):
                     if rank == 1:
                         continue
-                    weights = _weights(initial, rank, slots, "transposed")
+                    weights = _weights(initial, rank, slots, "contiguous")
                     pointers = [t.data_ptr() for t in weights]
                     missing = []
                     plan = build_expert_transfer_plan(
@@ -255,14 +256,240 @@ def _distributed_migrations(rank, world_size, init_method):
                         if recv.src_rank == 1
                     )
                     _assert_placement(
-                        weights, expected, rank, slots, "transposed", pointers
+                        weights, expected, rank, slots, "contiguous", pointers
                     )
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+def _review_migrate(weights, old, new, rank, slots, budget, *, observe=None):
+    """Exercise production migration with tiny scratch and a real/default group."""
+    prepare = elu._prepare_tensor_specs
+
+    def record(*args, **kwargs):
+        specs, groups, order = prepare(*args, **kwargs)
+        if observe is not None:
+            observe(specs, groups)
+        return specs, groups, order
+
+    with (
+        envs.SGLANG_EPLB_MIGRATION_WORKSPACE_MB.override(256),
+        patch.object(elu, "_prepare_tensor_specs", side_effect=record),
+    ):
+        elu.update_expert_weights_single_layer(
+            weights,
+            None,
+            old,
+            new,
+            slots,
+            len(old) // slots,
+            rank,
+            world_size=len(old) // slots,
+            group=dist.group.WORLD if dist.is_initialized() else None,
+            workspace=elu._MigrationWorkspace(budget),
+        )
+
+
+def _distributed_review_migrations(rank, world_size, init_method):
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        slots = 3
+        old = list(range(world_size * slots))
+        new = old[1:] + old[:1]
+        ids = torch.tensor(old[rank * slots : (rank + 1) * slots])
+        wanted_ids = torch.tensor(new[rank * slots : (rank + 1) * slots])
+        for mixed, budget in product((False, True), (80, 1 << 20)):
+            # Keep the LOGICAL shape identical on every rank. Include arbitrary
+            # FP8 encodings so a numeric conversion cannot pass this test.
+            bits = (ids[:, None, None] * 17 + torch.arange(91).view(1, 7, 13)).to(
+                torch.uint8
+            )
+            logical = bits.view(torch.float8_e4m3fn)
+            weight = logical.transpose(1, 2).contiguous().transpose(1, 2)
+            if mixed and rank % 2 == 0:
+                weight = logical.clone()
+            pointer, stride = weight.data_ptr(), weight.stride()
+
+            def observe(specs, groups):
+                assert specs[0].weight.data_ptr() == pointer
+                if mixed:
+                    assert specs[0].weight.stride() == stride
+                else:
+                    assert specs[0].weight.is_contiguous()
+                    assert specs[0].weight.shape == (slots, 13, 7)
+                assert not groups
+
+            _review_migrate([weight], old, new, rank, slots, budget, observe=observe)
+            expected = (
+                wanted_ids[:, None, None] * 17 + torch.arange(91).view(1, 7, 13)
+            ).to(torch.uint8)
+            assert weight.data_ptr() == pointer and weight.stride() == stride
+            assert torch.equal(weight.contiguous().view(torch.uint8), expected)
+        for budget in (16, 1 << 20):
+            for shape in ((slots,), (slots, 2)):
+                # Different values per rank make sequential destination order
+                # observable: the last incoming expert determines shared storage.
+                weight = torch.tensor([7.0 + rank]).expand(*shape)
+                pointer = weight.data_ptr()
+                _review_migrate([weight], old, new, rank, slots, budget)
+                wanted = 7.0 + new[(rank + 1) * slots - 1] // slots
+                assert torch.equal(weight, torch.full(shape, wanted))
+                assert weight.data_ptr() == pointer
+            weight = torch.tensor([7.0 + rank, 9.0 + rank]).expand(slots, 2)
+            _review_migrate([weight], old, new, rank, slots, budget)
+            source_rank = new[(rank + 1) * slots - 1] // slots
+            assert torch.equal(
+                weight,
+                torch.tensor([7.0 + source_rank, 9.0 + source_rank]).expand(slots, 2),
+            )
+        for asymmetric in (False, True):
+            scale = torch.nn.Parameter((ids.float() + 1) * 10, requires_grad=False)
+            alias = torch.nn.Parameter(
+                scale.data.clone() if asymmetric and rank % 2 else scale.data,
+                requires_grad=False,
+            )
+            storage = ids[:, None].float() * 10 + torch.arange(5)
+            weights = [
+                torch.arange(slots * 257).reshape(slots, 257),
+                scale,
+                storage[:, :4],
+                alias,
+                storage[:, 1:],
+            ]
+            pointers = [t.data_ptr() for t in weights]
+            _review_migrate(weights, old, new, rank, slots, 80)
+            assert torch.equal(scale, (wanted_ids.float() + 1) * 10)
+            assert torch.equal(alias, scale)
+            assert torch.equal(storage, wanted_ids[:, None] * 10 + torch.arange(5))
+            assert pointers == [t.data_ptr() for t in weights]
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
 class TestExpertTransferPlan(CustomTestCase):
+    def test_aliased_parameters_are_migrated_once_across_tiled_rounds(self):
+        """Two exported scale Parameters must not apply a cycle twice."""
+        old, new = [0, 1, 2], [1, 2, 0]
+        for width, budget in ((1, 16), (257, 80)):
+            with self.subTest(width=width, budget=budget):
+                scale = torch.nn.Parameter(
+                    torch.tensor([10.0, 20.0, 30.0]), requires_grad=False
+                )
+                alias = torch.nn.Parameter(scale.data, requires_grad=False)
+                weight = torch.arange(3 * width, dtype=torch.float32).reshape(3, width)
+                weights = [scale, weight, alias]
+                pointers = [t.data_ptr() for t in weights]
+                expected = weight[new].clone()
+                rounds = []
+                execute = elu._execute_transfer_round
+
+                def record(prepared, tiles, **kwargs):
+                    rounds.append(tiles)
+                    return execute(prepared, tiles, **kwargs)
+
+                with patch.object(elu, "_execute_transfer_round", side_effect=record):
+                    _review_migrate(weights, old, new, 0, 3, budget)
+                self.assertGreater(len(rounds), 1)
+                self.assertTrue(torch.equal(scale, torch.tensor([20.0, 30.0, 10.0])))
+                self.assertTrue(torch.equal(alias, scale))
+                self.assertTrue(torch.equal(weight, expected))
+                self.assertEqual([t.data_ptr() for t in weights], pointers)
+
+    def test_overlapping_slices_snapshot_the_whole_connected_group(self):
+        """Tiled views must read pristine inputs even across transitive aliases."""
+        old, new = [0, 1, 2], [1, 2, 0]
+        for budget in (1, 32, 128, 1 << 20):
+            with self.subTest(budget=budget):
+                storage = torch.arange(15).reshape(3, 5)
+                expected = storage[new].clone()
+                views = [storage[:, :2], storage[:, 1:4], storage[:, 3:]]
+                pointers = [v.data_ptr() for v in views]
+                _review_migrate(views, old, new, 0, 3, budget)
+                self.assertTrue(torch.equal(storage, expected))
+                self.assertEqual([v.data_ptr() for v in views], pointers)
+        # Different expert slots can themselves alias. Compare the shared
+        # storage with snapshots published in legacy destination/tensor order.
+        storage = torch.tensor([10.0, 20.0, 30.0, 40.0])
+        views = [storage[:3], storage[1:]]
+        snapshots = [v.clone() for v in views]
+        expected = storage.clone()
+        targets = [expected[:3], expected[1:]]
+        for dst, src in enumerate(new):
+            for target, snapshot in zip(targets, snapshots):
+                target[dst].copy_(snapshot[src])
+        _review_migrate(views, old, new, 0, 3, 16)
+        self.assertTrue(torch.equal(storage, expected))
+
+    def test_broadcast_and_overlapping_experts_use_sequential_destinations(self):
+        """Expanded scale reads are legal; index_copy_ writeback is not."""
+        old, new = [0, 1, 2], [1, 2, 0]
+        for shape, budget in product(((3,), (3, 2)), (16, 1 << 20)):
+            with self.subTest(shape=shape, budget=budget):
+                weight = torch.tensor([7.0]).expand(*shape)
+                pointer = weight.data_ptr()
+                _review_migrate([weight], old, new, 0, 3, budget)
+                self.assertTrue(torch.equal(weight, torch.full(shape, 7.0)))
+                self.assertEqual(weight.data_ptr(), pointer)
+        storage = torch.arange(7).float()
+        weight = storage.as_strided((3, 3), (2, 1))
+        snapshot = weight.clone()
+        expected = storage.clone()
+        target = expected.as_strided((3, 3), (2, 1))
+        for dst, src in enumerate(new):
+            target[dst].copy_(snapshot[src])
+        self.assertTrue(elu._has_internal_overlap(weight))
+        _review_migrate([weight], old, new, 0, 3, 16)
+        self.assertTrue(torch.equal(storage, expected))
+
+    def test_dense_permutation_without_initialized_process_group(self):
+        """Mocked P2P/unit callers must not enter a real layout collective."""
+        old, new = list(range(6)), [1, 2, 0, 4, 5, 3]
+        weight = torch.arange(3 * 7 * 13).reshape(3, 7, 13).transpose(1, 2)
+        expected = weight[[1, 2, 0]].clone()
+        pointer = weight.data_ptr()
+        with (
+            patch.object(dist, "is_initialized", return_value=False),
+            patch.object(
+                dist,
+                "all_reduce",
+                side_effect=AssertionError("uninitialized collective"),
+            ),
+        ):
+            _review_migrate([weight], old, new, 0, 3, 80)
+        self.assertEqual(weight.data_ptr(), pointer)
+        self.assertTrue(torch.equal(weight, expected))
+
+    def test_atomic_groups_can_exceed_budget_without_tiling_aliases(self):
+        sizes = [(5, 4), (257, 1), (7, 4)]
+        rounds = list(plan_transfer_tiles(sizes, 3, 32, atomic_groups=[[0, 2]]))
+        self.assertEqual(rounds[0], [(0, 0, 5), (2, 0, 7)])
+        self.assertTrue(
+            all(len(tiles) == 1 and tiles[0][0] == 1 for tiles in rounds[1:])
+        )
+        self.assertEqual(
+            sum(end - start for tiles in rounds[1:] for _, start, end in tiles), 257
+        )
+
+    @unittest.skipUnless(
+        dist.is_available() and dist.is_gloo_available(), "requires Gloo"
+    )
+    def test_gloo_aliases_broadcast_and_uniform_or_mixed_dense_permutations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(
+                _distributed_review_migrations,
+                args=(4, Path(directory, "rendezvous").as_uri()),
+                nprocs=4,
+                join=True,
+            )
+
     def test_peer_order_and_replicated_send_capacity(self):
         old = list(range(24))
         new = [
@@ -384,12 +611,16 @@ class TestExpertTransferPlan(CustomTestCase):
                         torch.cuda.synchronize()
                         baseline = torch.cuda.memory_allocated()
                         torch.cuda.reset_peak_memory_stats()
-                    with profile(
-                        activities=[ProfilerActivity.CPU], profile_memory=True
-                    ) as memory, WorkspaceOnly(), patch.object(
-                        elu,
-                        "_copy_expert_tile",
-                        side_effect=AssertionError("per-expert fallback"),
+                    with (
+                        profile(
+                            activities=[ProfilerActivity.CPU], profile_memory=True
+                        ) as memory,
+                        WorkspaceOnly(),
+                        patch.object(
+                            elu,
+                            "_copy_expert_tile",
+                            side_effect=AssertionError("per-expert fallback"),
+                        ),
                     ):
                         elu.update_expert_weights_single_layer(
                             [weight], None, old, new, slots, 1, 0, workspace=workspace
@@ -575,6 +806,49 @@ class TestExpertTransferPlan(CustomTestCase):
         self.assertIsNone(allocations[0]())
         for i, layer in weights.items():
             _assert_placement(layer, new, 0, 5, "strided", pointers[i])
+
+    def test_overlapping_duplicate_alias_preserves_last_writer_order(self):
+        """[A, B, A] with overlapping storage must match legacy last-writer order."""
+        old, new = [0, 1, 2], [1, 2, 0]
+        storage_legacy = torch.arange(6, dtype=torch.int64)
+        a_leg = storage_legacy.as_strided((3, 2), (1, 1))
+        b_leg = storage_legacy.view(3, 2)
+        _migrate([a_leg, b_leg, a_leg], old, new, 0, 3, 1, 0)
+
+        storage_bounded = torch.arange(6, dtype=torch.int64)
+        a_bnd = storage_bounded.as_strided((3, 2), (1, 1))
+        b_bnd = storage_bounded.view(3, 2)
+        _migrate([a_bnd, b_bnd, a_bnd], old, new, 0, 3, 1, 32)
+        self.assertTrue(torch.equal(storage_bounded, storage_legacy))
+
+    def test_empty_idle_rank_participates_in_count_agreement(self):
+        """An empty idle rank must not skip the collective while peers enter it."""
+        calls = []
+
+        def fake_all_reduce(tensor, op=None, group=None):
+            calls.append(tensor.tolist())
+            # Simulate peer rank reporting 2 tensors while this idle rank has 0.
+            tensor[0] = max(int(tensor[0].item()), 2)
+
+        with (
+            patch.object(dist, "is_initialized", return_value=True),
+            patch.object(dist, "get_world_size", return_value=3),
+            patch.object(dist, "get_backend", return_value="gloo"),
+            patch.object(dist, "all_reduce", side_effect=fake_all_reduce),
+        ):
+            with self.assertRaisesRegex(ValueError, "same number"):
+                elu.update_expert_weights_single_layer(
+                    [],
+                    None,
+                    [0, 1, 2],
+                    [1, 0, 2],
+                    1,
+                    3,
+                    2,
+                    world_size=3,
+                    workspace=elu._MigrationWorkspace(80),
+                )
+        self.assertEqual(calls, [[0, 0]])
 
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"

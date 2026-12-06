@@ -13,8 +13,9 @@
 # ==============================================================================
 import logging
 from collections import defaultdict
+from dataclasses import dataclass, field
 from math import prod
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Literal, Optional, Tuple
 
 import einops
 import torch
@@ -28,6 +29,9 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_transfer_plan import (
+    ExpertCopy,
+    ExpertRecv,
+    ExpertSend,
     RankTransferPlan,
     align_workspace,
     build_expert_transfer_plan,
@@ -174,10 +178,9 @@ def _update_expert_weights_raw(
     workspace_mb = envs.SGLANG_EPLB_MIGRATION_WORKSPACE_MB.get()
     if workspace_mb < -1:
         raise ValueError("SGLANG_EPLB_MIGRATION_WORKSPACE_MB must be >= -1")
+    use_legacy = workspace_mb <= 0 or ElasticEPStateManager.instance() is not None
     # Owned by this update (including all its layers), never by serving state.
-    workspace = (
-        _MigrationWorkspace(workspace_mb * 1024 * 1024) if workspace_mb > 0 else None
-    )
+    workspace = None if use_legacy else _MigrationWorkspace(workspace_mb * 1024 * 1024)
     temp_buffers = None
 
     world_size = torch.distributed.get_world_size()
@@ -195,7 +198,7 @@ def _update_expert_weights_raw(
         ].tolist()
         if old_map == new_map:
             continue
-        if workspace_mb <= 0 and temp_buffers is None:
+        if use_legacy and temp_buffers is None:
             temp_buffers = create_temp_buffers(
                 routed_experts_weights_of_layer[layer_id]
             )
@@ -297,6 +300,20 @@ def _copy_expert_tile(
         else:
             buffer.copy_(view)
         return
+    if writeback and _has_internal_overlap(expert):
+        # copy_ itself rejects an expanded destination. Descend to disjoint
+        # scalar/row views in logical-coordinate order.
+        row_size = prod(expert.shape[1:])
+        end = start + buffer.numel()
+        for row in range(start // row_size, (end - 1) // row_size + 1):
+            first, last = max(start, row * row_size), min(end, (row + 1) * row_size)
+            _copy_expert_tile(
+                expert[row],
+                buffer[first - start : last - start],
+                first - row * row_size,
+                writeback=True,
+            )
+        return
     if start == 0 and buffer.numel() == expert.numel():
         view = buffer.view(expert.shape)
         if writeback:
@@ -329,7 +346,7 @@ def _copy_transfer_tile(
     """Gather/scatter a rectangular tile directly into/from workspace storage."""
     end = start + buffer.shape[1]
     rect = None
-    if indices is not None:
+    if indices is not None and not (writeback and _has_internal_overlap(weight)):
         if weight[0].is_contiguous():
             rect = weight.view(weight.shape[0], -1)[:, start:end]
         else:
@@ -364,6 +381,433 @@ def _copy_transfer_tile(
             _copy_expert_tile(weight[slot], buffer[row], start, writeback=writeback)
 
 
+def _has_internal_overlap(tensor: torch.Tensor) -> bool:
+    """Conservatively detect storage collisions, including expanded experts.
+
+    Sorting all dimensions also recognizes interleaved, disjoint domain views:
+    an expert stride smaller than its bounding span alone need not overlap.
+    Any zero stride on a non-singleton dimension does overlap.
+    """
+    span = 1
+    for stride, size in sorted(zip(tensor.stride(), tensor.shape)):
+        if size <= 1:
+            continue
+        if stride < span:
+            return True
+        span += (size - 1) * stride
+    return False
+
+
+@dataclass
+class _PeerBufferSpan:
+    kind: Literal["local", "recv", "send"]
+    peer: int
+    entries: list[ExpertCopy] | list[ExpertRecv] | list[ExpertSend]
+    gather: torch.Tensor | None = None
+    scatter: torch.Tensor | None = None
+    fanout: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass
+class _TensorMigrationSpec:
+    weight: torch.Tensor
+    internal_overlap: bool
+    atomic: bool = False
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.weight[0].numel(), self.weight.element_size()
+
+    @property
+    def row_size(self) -> int:
+        return prod(self.weight.shape[2:])
+
+
+@dataclass
+class _PreparedLayerPlan:
+    local: RankTransferPlan
+    tensors: list[_TensorMigrationSpec]
+    writeback_order: list[int]
+    spans: list[_PeerBufferSpan]
+    rounds: Iterator[list[tuple[int, int, int]]]
+    workspace: _MigrationWorkspace
+    index_bytes: int
+    rank: int
+    world_size: int
+    batch_chunk_size: int
+    group: torch.distributed.ProcessGroup | None
+    nbytes_by_direction: dict[str, list[int]] = field(default_factory=dict)
+
+
+def _dense_storage_permutation(tensor: torch.Tensor) -> tuple[int, ...] | None:
+    inner = sorted(range(1, tensor.dim()), key=lambda d: -tensor.stride(d))
+    perm = (0, *inner)
+    return perm if tensor.permute(perm).is_contiguous() else None
+
+
+def _storage_span(tensor: torch.Tensor) -> tuple[int, int]:
+    """Half-open byte span relative to the untyped storage, without reading it."""
+    first = last = tensor.storage_offset()
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        extent = (size - 1) * stride
+        first += min(0, extent)
+        last += max(0, extent)
+    return first * tensor.element_size(), (last + 1) * tensor.element_size()
+
+
+def _prepare_tensor_specs(
+    weights: list[torch.Tensor],
+    group: torch.distributed.ProcessGroup | None,
+) -> tuple[list[_TensorMigrationSpec], list[list[int]], list[int]]:
+    """Agree on tensor count, storage order, and alias groups across all ranks.
+
+    The integer layout code is an exact base-(ndim+1) encoding of dimensions,
+    not a digest. One MAX over (code, -code) obtains both extrema. Contiguous,
+    idle, and empty ranks all participate so divergent counts fail fast instead
+    of deadlocking. Alias edges and internal overlap flags share this
+    collective, so even rank-dependent aliases use identical rounds.
+    """
+    count = len(weights)
+    use_collective = (
+        torch.distributed.is_initialized()
+        and torch.distributed.get_world_size(group) > 1
+    )
+    if use_collective:
+        device = (
+            "cpu"
+            if torch.distributed.get_backend(group) == "gloo"
+            else (weights[0].device if weights else torch.device(get_device()))
+        )
+        counts = torch.tensor([count, -count], dtype=torch.int64, device=device)
+        torch.distributed.all_reduce(
+            counts, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        max_count, min_count = int(counts[0].item()), -int(counts[1].item())
+        if max_count != min_count:
+            raise ValueError(
+                "All ranks must provide the same number of routed_experts_weights "
+                f"tensors (min={min_count}, max={max_count})"
+            )
+    if count == 0:
+        return [], [], []
+    permutations = [_dense_storage_permutation(t) for t in weights]
+    codes = []
+    for tensor, perm in zip(weights, permutations):
+        code = 0
+        # Bound the exact encoding to int64; high-dimensional views use logical order.
+        if perm is not None and tensor.dim() <= 12:
+            code = 1
+            for dim in perm:
+                code = code * (tensor.dim() + 1) + dim
+        codes.append(code)
+    keys = [
+        (
+            t.untyped_storage().data_ptr(),
+            t.storage_offset(),
+            t.shape,
+            t.stride(),
+            t.dtype,
+        )
+        for t in weights
+    ]
+    spans = [_storage_span(t) for t in weights]
+    pairs = [(i, j) for i in range(count) for j in range(i)]
+    different = [int(keys[i] != keys[j]) for i, j in pairs]
+    overlaps = [
+        int(
+            weights[i].numel() > 0
+            and weights[j].numel() > 0
+            and keys[i][0] == keys[j][0]
+            and max(spans[i][0], spans[j][0]) < min(spans[i][1], spans[j][1])
+        )
+        for i, j in pairs
+    ]
+    internal = [int(_has_internal_overlap(t)) for t in weights]
+    metadata = codes + [-c for c in codes] + different + overlaps + internal
+    if use_collective:
+        agreement = torch.tensor(metadata, dtype=torch.int64, device=device)
+        torch.distributed.all_reduce(
+            agreement, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        metadata = agreement.tolist()
+    maxima, neg_minima = metadata[:count], metadata[count : 2 * count]
+    offset = 2 * count
+    different = metadata[offset : offset + len(pairs)]
+    overlaps = metadata[offset + len(pairs) : offset + 2 * len(pairs)]
+    internal = metadata[offset + 2 * len(pairs) :]
+    representatives = list(range(count))
+    for (i, j), differs in zip(pairs, different):
+        if not differs:
+            representatives[i] = representatives[j]
+    kept = sorted(set(representatives))
+    positions = {original: i for i, original in enumerate(kept)}
+    writeback_order = [positions[representatives[orig]] for orig in range(count)]
+    parents = list(range(len(kept)))
+
+    def root(i: int) -> int:
+        while parents[i] != i:
+            i = parents[i]
+        return i
+
+    for (i, j), overlaps_here in zip(pairs, overlaps):
+        if overlaps_here:
+            left, right = positions[representatives[i]], positions[representatives[j]]
+            parents[root(right)] = root(left)
+    components = defaultdict(list)
+    specs = []
+    for i, original in enumerate(kept):
+        tensor = weights[original]
+        if maxima[original] > 0 and maxima[original] == -neg_minima[original]:
+            tensor = tensor.permute(permutations[original])
+        specs.append(_TensorMigrationSpec(tensor, bool(internal[original])))
+        components[root(i)].append(i)
+    atomic_groups = [
+        members
+        for members in components.values()
+        if len(members) > 1 or any(specs[i].internal_overlap for i in members)
+    ]
+    for members in atomic_groups:
+        for i in members:
+            specs[i].atomic = True
+    return specs, atomic_groups, writeback_order
+
+
+def _prepare_peer_spans(
+    local: RankTransferPlan,
+    rank: int,
+    workspace: _MigrationWorkspace,
+    index_bytes: int,
+) -> list[_PeerBufferSpan]:
+    spans = []
+    if local.local_copies:
+        spans.append(_PeerBufferSpan("local", rank, local.local_copies))
+    spans.extend(
+        _PeerBufferSpan("recv", peer, entries) for peer, entries in local.recv_peers
+    )
+    spans.extend(
+        _PeerBufferSpan("send", peer, entries) for peer, entries in local.send_peers
+    )
+    cpu_indices = []
+    for span in spans:
+        if index_bytes:
+            for is_gather in (True, False):
+                if (is_gather and span.kind == "recv") or (
+                    not is_gather and span.kind == "send"
+                ):
+                    continue
+                first = len(cpu_indices)
+                cpu_indices.extend(
+                    entry.src_slot if is_gather else entry.dst_slots[0]
+                    for entry in span.entries
+                )
+                view = workspace.buffer[first * 8 : len(cpu_indices) * 8].view(
+                    torch.int64
+                )
+                if is_gather:
+                    span.gather = view
+                else:
+                    span.scatter = view
+        if span.kind != "send":
+            span.fanout = [
+                (row, dst)
+                for row, entry in enumerate(span.entries)
+                for dst in entry.dst_slots[1:]
+            ]
+    if cpu_indices:
+        workspace.buffer[: len(cpu_indices) * 8].view(torch.int64).copy_(
+            torch.tensor(cpu_indices, dtype=torch.int64, device="cpu")
+        )
+    return spans
+
+
+def _prepare_layer_migration(
+    weights: list[torch.Tensor],
+    old_map: list[int],
+    new_map: list[int],
+    slots: int,
+    ranks_per_node: int,
+    rank: int,
+    world_size: int | None,
+    group: torch.distributed.ProcessGroup | None,
+    workspace: _MigrationWorkspace,
+) -> _PreparedLayerPlan | None:
+    assert all(t.shape[0] == slots for t in weights)
+    plan = build_expert_transfer_plan(old_map, new_map, slots, ranks_per_node)
+    local = plan.ranks[rank]
+    tensors, atomic_groups, writeback_order = _prepare_tensor_specs(weights, group)
+    if not tensors or not (
+        local.local_copies or local.remote_recvs or local.remote_sends
+    ):
+        return None
+    sizes = [tensor.size for tensor in tensors]
+    counts_by_rank = [p.stage_counts for p in plan.ranks]
+    index_bytes = max(p.index_bytes for p in plan.ranks)
+    minimum = max(
+        (
+            sum(align_workspace(count * size) for count in counts)
+            for counts in counts_by_rank
+            for numel, size in sizes
+            if numel
+        ),
+        default=0,
+    )
+    if index_bytes + minimum > workspace.budget_bytes:
+        index_bytes = 0
+    rounds = plan_transfer_tiles(
+        sizes,
+        plan.max_staged_slots,
+        workspace.budget_bytes - index_bytes,
+        row_sizes=[tensor.row_size for tensor in tensors],
+        stage_counts=counts_by_rank,
+        atomic_groups=atomic_groups,
+    )
+    compact_bytes = sum(
+        align_workspace(count * numel * size)
+        for count in local.stage_counts
+        for numel, size in sizes
+    )
+    workspace.reserve(
+        min(workspace.budget_bytes, index_bytes + compact_bytes), weights[0].device
+    )
+    spans = _prepare_peer_spans(local, rank, workspace, index_bytes)
+    batch_chunk_size = envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.get()
+    if batch_chunk_size <= 0:
+        raise ValueError("SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE must be positive")
+    return _PreparedLayerPlan(
+        local,
+        tensors,
+        writeback_order,
+        spans,
+        rounds,
+        workspace,
+        index_bytes,
+        rank,
+        world_size or len(plan.ranks),
+        batch_chunk_size,
+        group,
+    )
+
+
+def _execute_transfer_round(
+    prepared: _PreparedLayerPlan,
+    tiles: list[tuple[int, int, int]],
+    *,
+    log_metrics: bool,
+) -> None:
+    required = prepared.index_bytes + sum(
+        align_workspace(
+            len(span.entries)
+            * (end - start)
+            * prepared.tensors[i].weight.element_size()
+        )
+        for span in prepared.spans
+        for i, start, end in tiles
+    )
+    workspace = prepared.workspace
+    if required > workspace.budget_bytes:
+        # An overlapping group cannot be tiled safely. Stage just that complete
+        # group together, temporarily exceeding the cap, then release it here.
+        logger.warning(
+            "EPLB overlapping views need %s bytes of staging (budget %s)",
+            required,
+            workspace.budget_bytes,
+        )
+        workspace = _MigrationWorkspace(required)
+        workspace.reserve(required, prepared.tensors[tiles[0][0]].weight.device)
+    staged = []
+    ops_by_chunk = defaultdict(list)
+    offset = prepared.index_bytes
+    for span in prepared.spans:
+        first = offset
+        buffers = {}
+        for i, start, end in tiles:
+            weight = prepared.tensors[i].weight
+            nbytes = len(span.entries) * (end - start) * weight.element_size()
+            buffer = (
+                workspace.buffer[offset : offset + nbytes]
+                .view(weight.dtype)
+                .view(len(span.entries), end - start)
+            )
+            offset += align_workspace(nbytes)
+            buffers[i] = buffer
+            if span.kind != "recv":
+                _copy_transfer_tile(weight, buffer, start, span.entries, span.gather)
+        if span.kind != "send":
+            staged.append((span, buffers))
+        if span.kind != "local":
+            src, dst = (
+                (prepared.rank, span.peer)
+                if span.kind == "send"
+                else (span.peer, prepared.rank)
+            )
+            distance = (dst - src) % prepared.world_size
+            ops_by_chunk[(distance - 1) // prepared.batch_chunk_size].append(
+                P2POp(
+                    torch.distributed.isend
+                    if span.kind == "send"
+                    else torch.distributed.irecv,
+                    workspace.buffer[first:offset],
+                    span.peer,
+                    prepared.group,
+                )
+            )
+    # A directed edge has the same distance on both endpoints. Finish all
+    # sends and receives before overwriting any source, including local cycles.
+    for chunk in range(
+        (prepared.world_size - 2 + prepared.batch_chunk_size)
+        // prepared.batch_chunk_size
+    ):
+        ops = ops_by_chunk.get(chunk, ())
+        if log_metrics:
+            for op in ops:
+                direction = _get_direction_from_op(op)
+                counts = prepared.nbytes_by_direction.setdefault(
+                    direction, [0] * prepared.world_size
+                )
+                counts[op.peer] += op.tensor.nbytes
+        if ops:
+            for req in torch.distributed.batch_isend_irecv(ops):
+                req.wait()
+    atomic_starts = {i: start for i, start, _ in tiles if prepared.tensors[i].atomic}
+    if atomic_starts:
+        # Legacy publishes by destination slot, then original tensor order.
+        # Replaying writeback_order preserves last-writer semantics for
+        # overlapping duplicates like [A, B, A] while staging A only once.
+        atomic_writeback = [
+            (rep, atomic_starts[rep])
+            for rep in prepared.writeback_order
+            if rep in atomic_starts
+        ]
+        destinations = sorted(
+            (dst, row, span_index)
+            for span_index, (span, _) in enumerate(staged)
+            for row, entry in enumerate(span.entries)
+            for dst in entry.dst_slots
+        )
+        for dst, row, span_index in destinations:
+            for i, start in atomic_writeback:
+                _copy_expert_tile(
+                    prepared.tensors[i].weight[dst],
+                    staged[span_index][1][i][row],
+                    start,
+                    writeback=True,
+                )
+    for i, start, _ in tiles:
+        spec = prepared.tensors[i]
+        if spec.atomic:
+            continue
+        for span, buffers in staged:
+            _copy_transfer_tile(
+                spec.weight,
+                buffers[i],
+                start,
+                span.entries,
+                span.scatter,
+                writeback=True,
+                fanout=span.fanout,
+            )
+
+
 def update_expert_weights_single_layer(
     routed_experts_weights: List[torch.Tensor],
     temp_buffers: Optional[List[torch.Tensor]],
@@ -381,24 +825,20 @@ def update_expert_weights_single_layer(
 ):
     """Migrate in place, snapshotting every input before publishing a round.
 
-    All peers use identical logical coordinates. A scatter therefore cannot
-    destroy a source needed by a later tile, even across rank/local cycles.
-    The caller may supply legacy buffers; bounded migration does not use them.
+    Independent tensors use bounded tiles; overlapping storage groups are
+    snapshotted together even when this requires exceeding the workspace cap.
     """
-    # Keep the NPU adapter and the explicit A/B baseline on the original path.
     workspace_mb = envs.SGLANG_EPLB_MIGRATION_WORKSPACE_MB.get()
     if workspace_mb < -1:
         raise ValueError("SGLANG_EPLB_MIGRATION_WORKSPACE_MB must be >= -1")
     if old_physical_to_logical_map == new_physical_to_logical_map:
         return [] if debug else None
-    if _is_npu or workspace_mb <= 0:
+    if _is_npu or workspace_mb <= 0 or ElasticEPStateManager.instance() is not None:
         return _update_expert_weights_single_layer_legacy(
             routed_experts_weights,
-            (
-                temp_buffers
-                if temp_buffers is not None
-                else create_temp_buffers(routed_experts_weights)
-            ),
+            temp_buffers
+            if temp_buffers is not None
+            else create_temp_buffers(routed_experts_weights),
             old_physical_to_logical_map,
             new_physical_to_logical_map,
             num_local_physical_experts,
@@ -410,187 +850,28 @@ def update_expert_weights_single_layer(
             log_metrics,
             group,
         )
-
-    assert all(t.shape[0] == num_local_physical_experts for t in routed_experts_weights)
-    plan = build_expert_transfer_plan(
+    prepared = _prepare_layer_migration(
+        routed_experts_weights,
         old_physical_to_logical_map,
         new_physical_to_logical_map,
         num_local_physical_experts,
         num_gpu_per_node,
+        rank,
+        world_size,
+        group,
+        workspace or _MigrationWorkspace(workspace_mb * 1024 * 1024),
     )
-    local = plan.ranks[rank]
-    recvs, sends = local.remote_recvs, local.remote_sends
-    elastic_state = ElasticEPStateManager.instance()
-    if elastic_state is not None and missing_logical_experts_info is not None:
-        active = elastic_state.active_ranks_cpu
-        missing_logical_experts_info.extend(
-            recv.logical_id for recv in recvs if not active[recv.src_rank]
-        )
-        recvs = [recv for recv in recvs if active[recv.src_rank]]
-        sends = [send for send in sends if active[send.dst_rank]]
-    if not (local.local_copies or recvs or sends):
-        return [f"{local=}"] if debug else None
-
-    if workspace is None:
-        workspace = _MigrationWorkspace(workspace_mb * 1024 * 1024)
-    sizes = [(t[0].numel(), t.element_size()) for t in routed_experts_weights]
-    if not sizes:
+    if prepared is None:
         return [] if debug else None
-    row_sizes = [
-        prod(t.shape[2:]) if t.dim() >= 2 else 1 for t in routed_experts_weights
-    ]
-    counts_by_rank = [p.stage_counts for p in plan.ranks]
-    index_bytes = max(p.index_bytes for p in plan.ranks)
-    minimum = max(
-        (
-            sum(align_workspace(count * size) for count in counts)
-            for counts in counts_by_rank
-            for numel, size in sizes
-            if numel
-        ),
-        default=0,
-    )
-    # Index storage is part of the hard budget. Decide from the GLOBAL plan so
-    # ranks with different fanout/strides still use identical tile coordinates.
-    if index_bytes + minimum > workspace.budget_bytes:
-        index_bytes = 0
-    rounds = plan_transfer_tiles(
-        sizes,
-        plan.max_staged_slots,
-        workspace.budget_bytes - index_bytes,
-        row_sizes=row_sizes,
-        stage_counts=counts_by_rank,
-    )
-    local = RankTransferPlan(local.local_copies, recvs, sends)
-    groups = (
-        ([("local", rank, local.local_copies)] if local.local_copies else [])
-        + [("recv", peer, entries) for peer, entries in local.recv_peers]
-        + [("send", peer, entries) for peer, entries in local.send_peers]
-    )
-    compact_bytes = sum(
-        align_workspace(len(entries) * numel * size)
-        for _, _, entries in groups
-        for numel, size in sizes
-    )
-    # Reserve once; neither tile views nor completed Work objects can pin an
-    # older allocation while the workspace grows.
-    workspace.reserve(
-        min(workspace.budget_bytes, index_bytes + compact_bytes),
-        routed_experts_weights[0].device,
-    )
-    indices = []
-    cpu_indices = []
-    for kind, _, entries in groups:
-        gather = scatter = None
-        if index_bytes:
-            for is_gather in (True, False):
-                if (is_gather and kind == "recv") or (not is_gather and kind == "send"):
-                    continue
-                first = len(cpu_indices)
-                cpu_indices.extend(
-                    entry.src_slot if is_gather else entry.dst_slots[0]
-                    for entry in entries
-                )
-                view = workspace.buffer[first * 8 : len(cpu_indices) * 8].view(
-                    torch.int64
-                )
-                if is_gather:
-                    gather = view
-                else:
-                    scatter = view
-        indices.append((gather, scatter))
-    if cpu_indices:
-        workspace.buffer[: len(cpu_indices) * 8].view(torch.int64).copy_(
-            torch.tensor(cpu_indices, dtype=torch.int64, device="cpu")
-        )
-    fanouts = [
-        (
-            [
-                (row, dst)
-                for row, entry in enumerate(entries)
-                for dst in entry.dst_slots[1:]
-            ]
-            if kind != "send"
-            else []
-        )
-        for kind, _, entries in groups
-    ]
     if _LOG_INPUT:
-        logger.info("EPLB bounded migration rank=%s plan=%s", rank, local)
-    batch_chunk_size = envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.get()
-    if batch_chunk_size <= 0:
-        raise ValueError("SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE must be positive")
-    world_size = world_size or len(plan.ranks)
-    nbytes_by_direction = defaultdict(lambda: [0] * world_size)
-    for tiles in rounds:
-        staged = []
-        ops_by_chunk = defaultdict(list)
-        offset = index_bytes
-        for (kind, peer, entries), (gather, scatter), fanout in zip(
-            groups, indices, fanouts
-        ):
-            first = offset
-            buffers = []
-            for i, start, end in tiles:
-                weight = routed_experts_weights[i]
-                nbytes = len(entries) * (end - start) * weight.element_size()
-                buffer = (
-                    workspace.buffer[offset : offset + nbytes]
-                    .view(weight.dtype)
-                    .view(len(entries), end - start)
-                )
-                offset += align_workspace(nbytes)
-                buffers.append((i, start, buffer))
-                if kind != "recv":
-                    _copy_transfer_tile(weight, buffer, start, entries, gather)
-            if kind != "send":
-                staged.append((entries, scatter, buffers, fanout))
-            if kind != "local":
-                # All tensors for this peer share one aligned byte message,
-                # including compact Tier A's entire layer. The padding/ordering
-                # is identical on the sender and receiver, even after filtering.
-                src, dst = (rank, peer) if kind == "send" else (peer, rank)
-                distance = (dst - src) % world_size
-                ops_by_chunk[(distance - 1) // batch_chunk_size].append(
-                    P2POp(
-                        (
-                            torch.distributed.isend
-                            if kind == "send"
-                            else torch.distributed.irecv
-                        ),
-                        workspace.buffer[first:offset],
-                        peer,
-                        group,
-                    )
-                )
-        # Each directed edge has the SAME distance on both endpoints. Every
-        # rank traverses these chunks in global order before any writeback;
-        # EP <= batch_chunk_size + 1 uses one NCCL batch per round.
-        for chunk in range((world_size - 1 + batch_chunk_size - 1) // batch_chunk_size):
-            ops = ops_by_chunk.get(chunk, ())
-            if log_metrics:
-                for op in ops:
-                    nbytes_by_direction[_get_direction_from_op(op)][
-                        op.peer
-                    ] += op.tensor.nbytes
-            if ops:
-                for req in torch.distributed.batch_isend_irecv(ops):
-                    req.wait()
-        for entries, scatter, buffers, fanout in staged:
-            for i, start, buffer in buffers:
-                _copy_transfer_tile(
-                    routed_experts_weights[i],
-                    buffer,
-                    start,
-                    entries,
-                    scatter,
-                    writeback=True,
-                    fanout=fanout,
-                )
-
+        logger.info("EPLB bounded migration rank=%s plan=%s", rank, prepared.local)
+    for tiles in prepared.rounds:
+        _execute_transfer_round(prepared, tiles, log_metrics=log_metrics)
     if log_metrics:
-        _log_p2p_nbytes(nbytes_by_direction, num_gpu_per_node, rank // num_gpu_per_node)
-    return [f"{local=}"] if debug else None
+        _log_p2p_nbytes(
+            prepared.nbytes_by_direction, num_gpu_per_node, rank // num_gpu_per_node
+        )
+    return [f"local={prepared.local}"] if debug else None
 
 
 def _update_expert_weights_single_layer_legacy(

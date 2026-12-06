@@ -1612,6 +1612,7 @@ class Envs:
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
     # Transient expert migration workspace in MiB; 0/-1 use legacy full-layer buffers.
+    # Overlapping storage groups are staged atomically and may exceed this cap.
     SGLANG_EPLB_MIGRATION_WORKSPACE_MB = EnvInt(256)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)

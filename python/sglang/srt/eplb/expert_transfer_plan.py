@@ -96,8 +96,8 @@ class ExpertTransferPlan:
     @property
     def max_staged_slots(self) -> int:
         # Reserve for every send even on contiguous ranks. This common upper
-        # bound keeps tile coordinates identical without a layout collective,
-        # including when different ranks have different strides.
+        # bound keeps tile coordinates identical even when ranks use different
+        # strides or cannot agree layouts collectively during elastic migration.
         return max((p.num_inputs + len(p.remote_sends) for p in self.ranks), default=0)
 
 
@@ -188,15 +188,21 @@ def plan_transfer_tiles(
     *,
     row_sizes: list[int] | None = None,
     stage_counts: list[list[int]] | None = None,
+    atomic_groups: list[list[int]] | None = None,
 ) -> Iterator[list[tuple[int, int, int]]]:
     """Return rounds of (tensor_index, start, end) in logical flattened order.
 
     Compact migration has one round containing all tensors. Otherwise each
-    round handles one tensor's coordinate tile. All inputs are common across
-    ranks, so no collective is needed to agree on round boundaries.
+    round handles one tensor's coordinate tile or an atomic storage group.
+    All inputs are common across ranks, so the planner needs no collective.
     row_sizes preserves rectangular slices; stage_counts lists each rank's
     local/recv-peer/send-peer block sizes, including replicated sends. The
     caller subtracts persistent index storage from budget before planning.
+
+    Aliased or internally overlapping views are atomic: snapshot the entire
+    connected group before any writeback. Such a group may exceed budget; the
+    executor must use temporary full-group staging for that round. Independent
+    tensors still obey the hard workspace bound.
     """
     if max_staged_slots == 0:
         return
@@ -219,8 +225,13 @@ def plan_transfer_tiles(
     if compact_bytes <= budget:
         yield [(i, 0, numel) for i, (numel, _) in enumerate(tensor_sizes) if numel]
         return
+    atomic_by_tensor = {i: group for group in atomic_groups or [] for i in group}
     minimum = max(
-        (required_bytes([(1, itemsize)]) for numel, itemsize in tensor_sizes if numel),
+        (
+            required_bytes([(1, itemsize)])
+            for i, (numel, itemsize) in enumerate(tensor_sizes)
+            if numel and i not in atomic_by_tensor
+        ),
         default=0,
     )
     if budget < minimum:
@@ -229,6 +240,11 @@ def plan_transfer_tiles(
             f"need at least {minimum} bytes"
         )
     for i, (numel, itemsize) in enumerate(tensor_sizes):
+        if i in atomic_by_tensor:
+            group = atomic_by_tensor[i]
+            if i == group[0]:
+                yield [(j, 0, tensor_sizes[j][0]) for j in group if tensor_sizes[j][0]]
+            continue
         if not numel:
             continue
         # Peer blocks and every typed tensor start at a 16-byte boundary.
