@@ -775,7 +775,9 @@ class TestCPDecoderTailGraph(CustomTestCase):
                 body_inputs.append((x, count))
                 return x + count, None, []
 
-            def record(body, rows, count, capture_batch, start, free_before):
+            def record(
+                body, rows, count, capture_batch, start, free_before, *, output_key
+            ):
                 outputs = body()
                 x, bound = body_inputs[-1]
                 # Emulate a recorded kernel's fixed input addresses, not Python

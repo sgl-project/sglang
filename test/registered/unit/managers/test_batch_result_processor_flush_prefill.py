@@ -28,7 +28,7 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import EmbeddingBatchResult, GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -132,10 +132,16 @@ def _result(batch):
 
 
 def _run(
-    cls, *, hisparse=False, decode_reqs=None, auxiliary=False, reporter=None, tail_graph=None
+    cls,
+    *,
+    hisparse=False,
+    decode_reqs=None,
+    auxiliary=False,
+    reporter=None,
+    tail_graph=None,
+    embedding=False,
 ):
-    """One prefill result (or a decode step over ``decode_reqs``) through ``cls``;
-    returns the log of KV calls, free group, auxiliary output and send."""
+    """Return KV and output events from a generation, embedding, or decode step."""
     log = []
     allocator = Mock()
     allocator.free_group_begin.side_effect = lambda: log.append("free_group_begin")
@@ -151,6 +157,7 @@ def _run(
         else None
     )
     kwargs = _processor_kwargs(
+        is_generation=not embedding,
         token_to_kv_pool_allocator=allocator,
         tree_cache=SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext()
@@ -163,15 +170,21 @@ def _run(
         beam_coordinator=Mock(),
         metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
     )
-    if decode_reqs is None:
-        batch = _batch()
-    else:
+    if embedding:
         batch = ScheduleBatch(
-            reqs=decode_reqs,
-            forward_mode=ForwardMode.DECODE,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
+            reqs=[_req("embedding", 1)], spec_algorithm=SpeculativeAlgorithm.NONE
         )
-    result = _result(batch)
+        result = EmbeddingBatchResult(embeddings=torch.tensor([[0.5]]))
+    else:
+        if decode_reqs is None:
+            batch = _batch()
+        else:
+            batch = ScheduleBatch(
+                reqs=decode_reqs,
+                forward_mode=ForwardMode.DECODE,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+            )
+        result = _result(batch)
     if auxiliary:
         result.auxiliary_host_output = Mock()
         result.auxiliary_host_output.consume.side_effect = lambda *_: log.append(
@@ -184,10 +197,11 @@ def _run(
             log_hit_tokens=0,
             new_token_ratio=1.0,
             num_running_reqs=SimpleNamespace(total=0),
-            num_new_seqs=4,
+            num_new_seqs=len(batch.reqs),
         )
         result.can_run_cuda_graph = True
-        result.tail_cuda_graph_replayed = tail_graph
+        if not embedding:
+            result.tail_cuda_graph_replayed = tail_graph
     memory = SimpleNamespace(enable_hisparse=hisparse)
     with (
         published_topology(),
@@ -265,7 +279,7 @@ class TestTailGraphBatchStats(CustomTestCase):
         self.assertIsNone(third.tail_cuda_graph_replayed)
 
     def test_prefill_line_uses_the_processed_batch_result(self):
-        """Each batch line must retain prefix and tail verdicts independently."""
+        """Keep per-batch graph verdicts when logging generation and embeddings."""
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
         reporter.is_stats_logging_rank = True
         reporter.current_scheduler_metrics_enabled = False
@@ -293,10 +307,13 @@ class TestTailGraphBatchStats(CustomTestCase):
                     reporter=reporter,
                     tail_graph=replayed,
                 )
-        self.assertEqual(len(captured.output), 4)
+            _run(SchedulerBatchResultProcessor, reporter=reporter, embedding=True)
+        self.assertEqual(len(captured.output), 5)
         for line, replayed in zip(captured.output, (True, False, True)):
             self.assertIn(f"cuda graph: True, tail cuda graph: {replayed},", line)
-        self.assertNotIn("tail cuda graph:", captured.output[-1])
+        for line in captured.output[3:]:
+            self.assertIn("cuda graph: True,", line)
+            self.assertNotIn("tail cuda graph:", line)
 
 
 class TestFlushPrefill(CustomTestCase):
