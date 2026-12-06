@@ -23,7 +23,7 @@ sglang:prompt_tokens_total{engine_type="unified",is_streaming="true",model_name=
 # TYPE sglang:generation_tokens_total counter
 sglang:generation_tokens_total{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 2029.0
 sglang:generation_tokens_total{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 1858.0
-# HELP sglang:token_usage The token usage.
+# HELP sglang:token_usage The highest usage ratio across the memory pools: the full-attention KV pool, each sliding-window KV pool and, on hybrid SSM models, the Mamba state pool. For the KV cache alone, use sglang:full_token_usage.
 # TYPE sglang:token_usage gauge
 sglang:token_usage{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 # HELP sglang:cache_hit_rate The prefix cache hit rate.
@@ -144,6 +144,27 @@ sglang:spec_num_steps{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instru
 # TYPE sglang:spec_num_draft_tokens gauge
 sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 ```
+
+## Memory pool usage
+
+Each pool reports its usage as a ratio from 0 to 1: used entries, excluding evictable prefix-cache entries, over the pool's capacity.
+
+| Metric | Pool |
+|---|---|
+| `sglang:full_token_usage` | The full-attention KV cache, in tokens. |
+| `sglang:window_token_usage` | Each sliding-window KV pool, in tokens, labeled by window. |
+| `sglang:mamba_usage` | The Mamba state pool of hybrid SSM models (Granite 4.0-H, Qwen3-Next, Nemotron-H, ...), in state slots rather than tokens. |
+| `sglang:token_usage` | The highest of the above: the pool closest to full. |
+
+On a hybrid SSM model, `sglang:token_usage` can follow the Mamba state pool while the KV cache is nearly empty. The Mamba pool holds far fewer entries than the KV pool, so it fills first. For example, Granite 4.0-H Micro on one 16 GB GPU had 59 state slots and 627,342 KV tokens. With 11 requests running, it reported:
+
+| Metric | Value |
+|---|---|
+| `sglang:token_usage` | 0.56 |
+| `sglang:mamba_usage` | 0.56 |
+| `sglang:full_token_usage` | 0.007 |
+
+To watch KV cache pressure, use `sglang:full_token_usage` and `sglang:window_token_usage` instead of `sglang:token_usage`.
 
 ## Request-level time per output token (TPOT)
 

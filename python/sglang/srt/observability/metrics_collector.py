@@ -423,7 +423,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         self.token_usage = Gauge(
             name="sglang:token_usage",
-            documentation="The token usage.",
+            documentation="The highest usage ratio across the memory pools: the full-attention KV pool, each sliding-window KV pool and, on hybrid SSM models, the Mamba state pool. For the KV cache alone, use sglang:full_token_usage.",
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
@@ -447,7 +447,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self.mamba_usage = Gauge(
             name="sglang:mamba_usage",
-            documentation="The token usage for Mamba layers.",
+            documentation="The usage ratio of the Mamba state pool, counted in state slots rather than tokens.",
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
