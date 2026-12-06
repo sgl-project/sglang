@@ -11,6 +11,7 @@ import logging
 from array import array
 from typing import TYPE_CHECKING, Any, Optional
 
+import msgspec
 import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheExternalFlow,
@@ -35,11 +36,12 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,8 @@ logger = logging.getLogger(__name__)
 
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
     """Unified radix tree with device-direct LMCache MP KV/state I/O."""
+
+    supports_media_prefix = False
 
     def __init__(
         self,
@@ -186,7 +190,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
+        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
+        assert not media_identity.boundaries
         del last_hash, prefix_keys, storage_hit_end, kv_hints
         req_id = request.rid
         if req_id in self._external_flows:
@@ -203,6 +210,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            request_cache_salt=request_cache_salt,
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return
@@ -877,11 +885,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         flow.prefix_published = True
 
     def _submit_store(self, req: Req, token_ids: list[int]) -> None:
-        key = RadixKey(
+        key = RadixKey.from_req(
+            req,
             token_ids,
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         aligned_len = (
             len(key)
