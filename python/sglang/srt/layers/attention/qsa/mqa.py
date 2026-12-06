@@ -444,11 +444,12 @@ if HAS_TILELANG:
         min_scored_len: int = 0,
         threads: int = 128,
         dtype: str = "bfloat16",
+        groups_per_cta: int = 0,
     ):
         GROUP = 64
         group_rows = 4
         score_heads = 4
-        assert heads == 8
+        assert heads >= score_heads and heads % 8 == 0
         assert GROUP % page_size == 0
         sub_pages = GROUP // page_size
         batch = T.dynamic("batch")
@@ -465,9 +466,18 @@ if HAS_TILELANG:
             Logits: T.Tensor([batch, max_model_len], T.float32),
             Scale: T.float32,
         ):
-            with T.Kernel(
-                T.ceildiv(batch, group_rows), ctas_per_row, threads=threads
-            ) as (request, cta):
+            # With groups_per_cta > 0 (ROCm) each CTA scores that many consecutive
+            # groups and the grid spans the page table; CTAs past a request's
+            # context exit at once.
+            grid_y = (
+                T.ceildiv(T.ceildiv(max_pages, sub_pages), groups_per_cta)
+                if groups_per_cta > 0
+                else ctas_per_row
+            )
+            with T.Kernel(T.ceildiv(batch, group_rows), grid_y, threads=threads) as (
+                request,
+                cta,
+            ):
                 row_base = request * group_rows
                 q_shared = T.alloc_shared([group_rows, score_heads, head_dim], dtype)
                 q_gemm = T.reshape(q_shared, (group_rows * score_heads, head_dim))
@@ -481,7 +491,11 @@ if HAS_TILELANG:
                 table_row = T.min(row_base + group_rows - 1, batch - 1)
                 context_len = ContextLens[table_row]
                 num_groups = T.ceildiv(context_len, GROUP)
-                if context_len > min_scored_len and cta < num_groups:
+                if context_len > min_scored_len and (
+                    cta * groups_per_cta < num_groups
+                    if groups_per_cta > 0
+                    else cta < num_groups
+                ):
                     T.copy(
                         Q[
                             row_base : row_base + group_rows,
@@ -491,8 +505,16 @@ if HAS_TILELANG:
                         ],
                         q_shared,
                     )
-                    for step in T.serial(T.ceildiv(num_groups - cta, ctas_per_row)):
-                        group = step * ctas_per_row + cta
+                    for step in T.serial(
+                        groups_per_cta
+                        if groups_per_cta > 0
+                        else T.ceildiv(num_groups - cta, ctas_per_row)
+                    ):
+                        group = (
+                            cta * groups_per_cta + step
+                            if groups_per_cta > 0
+                            else step * ctas_per_row + cta
+                        )
                         for sp in range(sub_pages):
                             if (group * sub_pages + sp) * page_size < context_len:
                                 T.copy(
@@ -763,10 +785,29 @@ def tilelang_qsa_mqa_decode(
         or (gfx95_launch and not page_table.shape[1])
     ):
         return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
+    use_grouped = (
+        rows_per_request == 4
+        and q.shape[0] <= 380
+        and q.shape[0] % 4 == 0
+        and (query_heads if num_query_heads is None else num_query_heads) == 4
+        and query_heads <= 16
+        and head_dim == 128
+        and page_size == 16
+        and q.is_cuda
+        and (
+            is_gfx95_supported()
+            or (
+                not is_hip()
+                and q.shape[0] >= 64
+                and torch.cuda.get_device_capability(q.device) == (10, 7)
+            )
+        )
+    )
+    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
+    # sixteen; the grouped kernel's N is four rows of four heads on both.
+    # Zero-padding preserves the weight-free head sum on every path.
+    head_alignment = 16 if is_hip() and not use_grouped else 8
     kernel_heads = max(
         head_alignment,
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
@@ -781,39 +822,36 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
-    use_grouped = (
-        rows_per_request == 4
-        and 64 <= q.shape[0] <= 380
-        and q.shape[0] % 4 == 0
-        and (query_heads if num_query_heads is None else num_query_heads) == 4
-        and kernel_heads == 8
-        and head_dim == 128
-        and page_size == 16
-        and not is_hip()
-        and q.is_cuda
-        and torch.cuda.get_device_capability(q.device) == (10, 7)
-    )
-    kernel = (
-        _tilelang_qsa_mqa_decode_grouped_kernel
-        if use_grouped
-        else _tilelang_qsa_mqa_decode_kernel
-    )
-    # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
-    # does not multiply the kernel specializations.
-    ctas = (
-        32
-        if use_grouped
-        else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
-    )
+    if use_grouped:
+        # ROCm grouped verify: four wavefronts and one group per CTA over a
+        # page-table-wide grid beats 128 threads with a fixed CTA count per
+        # request on MI355X (bit-exact). ctas_per_row is dead when
+        # groups_per_cta > 0, so it stays at the CUDA default.
+        kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            ctas_per_row=32,
+            min_scored_len=min_scored_len,
+            threads=256 if is_hip() else 128,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            groups_per_cta=1 if is_hip() else 0,
+        )
+    else:
+        kernel = _tilelang_qsa_mqa_decode_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid);
+            # fixed so it does not multiply the kernel specializations.
+            ctas_per_row=(
+                1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
+            ),
+            min_scored_len=min_scored_len,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            **gfx95_launch,
+        )
     kernel(
-        heads=kernel_heads,
-        head_dim=head_dim,
-        page_size=page_size,
-        ctas_per_row=ctas,
-        min_scored_len=min_scored_len,
-        dtype=_TILELANG_DTYPES[scoring_dtype],
-        **gfx95_launch,
-    )(
         q_kernel.unsqueeze(1).contiguous(),
         k_cache.to(scoring_dtype).contiguous(),
         page_table.to(device=q.device, dtype=torch.int32).contiguous(),
