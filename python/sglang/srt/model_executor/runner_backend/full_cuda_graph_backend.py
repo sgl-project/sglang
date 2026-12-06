@@ -153,7 +153,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
             # LOAD restores it. None: Foundry fell back, capture natively.
             persisted = foundry.capture_one(
                 shape_key=shape_key,
-                forward_fn=forward_fn,
+                forward_fn=partial(self._forward_into_output_buffer, forward_fn),
                 pool=self._pool,
                 stream=self._capture_stream,
             )
@@ -221,14 +221,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
         ):
             self._precarve.mint()
-            out = forward_fn()
-            if self._reuse_output_buffer:
-                output_buffer = self._output_buffer
-                assert output_buffer is not None
-                shared_output = _copy_output_to_buffer(out, output_buffer)
-                self._reuse_output_buffer = shared_output is not None
-                if shared_output is not None:
-                    out = shared_output
+            out = self._forward_into_output_buffer(forward_fn)
 
         if profiler is not None:
             profiler.step()
@@ -237,6 +230,24 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._outputs[shape_key] = out
         # Captured kernels can read tensors owned only by the dummy batch.
         self._capture_inputs[shape_key] = capture_inputs
+
+    def _forward_into_output_buffer(self, forward_fn: Callable[[], Any]) -> Any:
+        """Run under the capture; with output reuse, the graph ends with a copy
+        into the shared buffer and the buffer view is the stored output."""
+        out = forward_fn()
+        if not self._reuse_output_buffer:
+            return out
+        if self._output_buffer is None:
+            # Persistence SAVE runs no warm-up: the first (largest) captured output
+            # sizes the buffer, in the graph pool; LOAD restores views of it.
+            self._output_buffer = _allocate_output_buffer(out)
+        shared_output = (
+            None
+            if self._output_buffer is None
+            else _copy_output_to_buffer(out, self._output_buffer)
+        )
+        self._reuse_output_buffer = shared_output is not None
+        return out if shared_output is None else shared_output
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
