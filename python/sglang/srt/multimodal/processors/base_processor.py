@@ -47,6 +47,7 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    is_cuda_out_of_memory,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
@@ -230,14 +231,14 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
     configure_media_url_security(*media_url_policy)
 
 
-def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
+def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype], base_gpu_id: int):
     # Every served vision tower casts pixel values to its patch-embed dtype,
     # the model dtype, before any arithmetic, so casting earlier is bit-identical.
     if model_dtype not in (torch.bfloat16, torch.float16):
         return None
     # Below sm80 the runner builds the model in fp16 whatever the config says
     # (legacy_gpu_dtype), so the configured dtype is not what the tower sees.
-    if is_cuda() and get_device_sm() < 80:
+    if is_cuda() and get_device_sm(base_gpu_id) < 80:
         return None
     return model_dtype
 
@@ -379,10 +380,14 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             # "precomputed_embeddings" - handled specially as it can be any modality
         }
 
-    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+    def bind_model_dtype(
+        self, model_dtype: Optional[torch.dtype], base_gpu_id: int
+    ) -> None:
         """Send pixel values in the model dtype where this processor opts in."""
         if self.pixel_values_in_model_dtype:
-            self._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+            self._pixel_values_dtype = _pixel_values_transport_dtype(
+                model_dtype, base_gpu_id
+            )
 
     @property
     def keep_mm_features_on_device(self) -> bool:
@@ -758,19 +763,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         try:
             return self._call_processor(processor, input_text, processor_device, kwargs)
-        except torch.cuda.OutOfMemoryError:
-            if not self.retry_on_cpu_after_gpu_oom or kwargs.get("device") in (
-                None,
-                "cpu",
+        except RuntimeError as e:
+            failed_device = kwargs.get("device")
+            if (
+                not self.retry_on_cpu_after_gpu_oom
+                or failed_device in (None, "cpu")
+                or not is_cuda_out_of_memory(e)
             ):
                 raise
-            logger.warning(
-                "Multimodal preprocessing ran out of GPU memory on %s; retrying on CPU",
-                kwargs["device"],
-            )
-            torch.cuda.empty_cache()
-            kwargs["device"] = "cpu"
-            return self._call_processor(processor, input_text, "cpu", kwargs)
+        # Retried outside the except block: its traceback keeps the failed
+        # attempt's GPU tensors alive, which empty_cache could not release.
+        logger.warning(
+            "Multimodal preprocessing of %d image(s) ran out of GPU memory on %s; "
+            "retrying on CPU",
+            len(images) if images else 0,
+            failed_device,
+        )
+        torch.cuda.empty_cache()
+        kwargs["device"] = "cpu"
+        return self._call_processor(processor, input_text, "cpu", kwargs)
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         with self._temporary_fast_processor_cuda_pool(processor_device):

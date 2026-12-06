@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -37,7 +37,7 @@ class TestChunkByByteBudget(CustomTestCase):
 
 
 class TestChunkedRun(CustomTestCase):
-    def _make(self, fail_on_gpu=False):
+    def _make(self, fail_on_gpu=False, gpu_error=None):
         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
         proc._spatial_merge_size = 2
         proc.mm_preprocess_cache = SimpleNamespace(enabled=True)
@@ -47,11 +47,13 @@ class TestChunkedRun(CustomTestCase):
             "contextlib"
         ).nullcontext()
         calls = []
+        if fail_on_gpu and gpu_error is None:
+            gpu_error = lambda: torch.cuda.OutOfMemoryError("oom")  # noqa: E731
 
         def fake_run(processor, entries, kwargs, device):
             calls.append((len(entries), device))
-            if fail_on_gpu and device != "cpu":
-                raise torch.cuda.OutOfMemoryError("oom")
+            if gpu_error is not None and device != "cpu":
+                raise gpu_error()
             n = len(entries)
             return torch.arange(n, dtype=torch.float32).repeat_interleave(4).view(
                 -1, 1
@@ -102,11 +104,48 @@ class TestChunkedRun(CustomTestCase):
         self.assertEqual([d for _, d in calls], ["cuda:0", "cpu"])
         self.assertEqual(g.shape, (2, 3))
 
+    def test_cuda_call_oom_falls_back_to_cpu_per_chunk(self):
+        """An OOM from a CUDA call, not the allocator, is a RuntimeError; both
+        the single-call and the per-chunk path must fall back on it."""
+        per = qwen_vl._estimate_preprocess_bytes(
+            Image.new("RGB", (64, 64)),
+            factor=28,
+            min_pixels=4 * 28 * 28,
+            max_pixels=qwen_vl.MAX_PIXELS,
+        )
+        error = lambda: RuntimeError("CUDA error: out of memory")  # noqa: E731
+        for name, budget, expected in [
+            ("single call", None, ["cuda:0", "cpu"]),
+            ("per chunk", per * 2, ["cuda:0", "cpu", "cuda:0", "cpu"]),
+        ]:
+            with self.subTest(name):
+                proc, calls = self._make(gpu_error=error)
+                with patch.object(
+                    qwen_vl,
+                    "_PREPROCESS_GPU_BUDGET_BYTES",
+                    budget or qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
+                ):
+                    f, g = proc._run_image_processor_chunked(
+                        self._processor(), self._entries(4), {}, "cuda:0"
+                    )
+                self.assertEqual([d for _, d in calls], expected)
+                self.assertEqual(g.shape, (4, 3))
+
+    def test_non_oom_cuda_error_is_raised(self):
+        proc, calls = self._make(
+            gpu_error=lambda: RuntimeError("an illegal memory access")
+        )
+        with self.assertRaises(RuntimeError):
+            proc._run_image_processor_chunked(
+                self._processor(), self._entries(2), {}, "cuda:0"
+            )
+        self.assertEqual([d for _, d in calls], ["cuda:0"])
+
 
 class TestPixelValuesTransportDtype(CustomTestCase):
     def _make(self, model_dtype):
         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
-        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype, 0)
         proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
         proc.precompute_hash_before_cpu_transfer = False
         proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos", "input_features"]
@@ -185,12 +224,14 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
         rounded to bf16 first would reach the vision tower with other bits."""
         with patch.object(base_processor, "is_cuda", return_value=True):
-            with patch.object(base_processor, "get_device_sm", return_value=75):
+            with patch.object(
+                base_processor, "get_device_sm", side_effect={0: 80, 1: 75}.__getitem__
+            ):
                 for dtype in (torch.bfloat16, torch.float16):
-                    self.assertIsNone(_pixel_values_transport_dtype(dtype))
+                    self.assertIsNone(_pixel_values_transport_dtype(dtype, 1))
             with patch.object(base_processor, "get_device_sm", return_value=80):
                 self.assertIs(
-                    _pixel_values_transport_dtype(torch.bfloat16), torch.bfloat16
+                    _pixel_values_transport_dtype(torch.bfloat16, 0), torch.bfloat16
                 )
 
     def test_get_mm_processor_binds_model_dtype_after_construction(self):
@@ -201,14 +242,20 @@ class TestPixelValuesTransportDtype(CustomTestCase):
             def __init__(self, hf_config, server_args, _processor, transport_mode):
                 pass
 
-        with patch.object(
-            multimodal_processor,
-            "get_mm_processor_cls",
-            return_value=ExplicitConstructor,
+        with (
+            patch.object(
+                multimodal_processor,
+                "get_mm_processor_cls",
+                return_value=ExplicitConstructor,
+            ),
+            patch.object(base_processor, "is_cuda", return_value=True),
+            patch.object(
+                base_processor, "get_device_sm", side_effect={0: 75, 1: 80}.__getitem__
+            ),
         ):
             proc = multimodal_processor.get_mm_processor(
                 hf_config=None,
-                server_args=None,
+                server_args=SimpleNamespace(base_gpu_id=1),
                 processor=None,
                 transport_mode=None,
                 model_config=SimpleNamespace(dtype=torch.bfloat16),
