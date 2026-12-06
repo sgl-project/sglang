@@ -122,7 +122,46 @@ def test_rejects_invalid_editing_inputs_before_scheduling(inputs, error):
         params._validate_with_pipeline_config(ViduS3PipelineConfig())
 
 
-def test_refiner_receives_previous_unmarked_frame(monkeypatch):
+def test_avatar_supplies_changed_prompt_after_rolling_history_fills(monkeypatch):
+    requests = []
+
+    class Backbone:
+        def reset(self):
+            pass
+
+        def infer(self, request, *, on_step):
+            requests.append(request)
+            frames = 1 if request.mode == "prefill" else 3
+            return torch.zeros(1, 1, frames, 1, 1)
+
+    stage = denoising.ViduS3BackboneStage(Backbone(), avatar=True)
+    monkeypatch.setattr(stage, "check_cancelled", lambda batch: None)
+    a, b = torch.tensor([1]), torch.tensor([2])
+    batch = SimpleNamespace(
+        seed=42,
+        height=768,
+        width=1376,
+        latents=None,
+        quality="exact",
+        prompt_embeds=[a, b, a],
+        prompt_attention_mask=[a, b, a],
+        extra={
+            "valid_frames": 145,
+            "audio_ref": None,
+            "speech_cond": None,
+            "caption_intervals": [(0, 2), (2, 4), (4, 6)],
+        },
+    )
+    stage.forward(batch, None)
+    assert [r.mode for r in requests] == ["prefill"] + ["decode"] * 12
+    for i, request in enumerate(requests):
+        expected = {0: a, 5: b, 9: a}.get(i)
+        assert request.prompt is expected and request.prompt_mask is expected
+    assert [w.size(2) for w in batch.extra["windows"]] == [4] + [3] * 11
+
+
+@pytest.mark.parametrize("stream", ["raw", "saved", "failed"])
+def test_refiner_receives_previous_unmarked_frame(monkeypatch, stream):
     monkeypatch.setattr(
         denoising, "get_replica_group", lambda: SimpleNamespace(rank_in_group=0)
     )
@@ -131,8 +170,25 @@ def test_refiner_receives_previous_unmarked_frame(monkeypatch):
     )
 
     monkeypatch.setattr(
-        encode_while_decoding, "streamed_video_output_path", lambda *args: None
+        encode_while_decoding,
+        "output_rank_video_path",
+        lambda *args: None if stream == "raw" else "video.mp4",
     )
+
+    written = []
+
+    class Writer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, frames):
+            written.append(frames.clone())
+
+        def finish(self):
+            return ["video.mp4"] if stream == "saved" else None
+
+    monkeypatch.setattr(encode_while_decoding, "EncodeWhileDecoding", Writer)
+    decoded = []
 
     class Refiner:
         def reset(self):
@@ -151,7 +207,8 @@ def test_refiner_receives_previous_unmarked_frame(monkeypatch):
         decoder = SimpleNamespace(reset_causal_decode_state=lambda: None)
 
         def decode_chunk(self, z):
-            return z
+            decoded.append(z.size(2))
+            return z.clone()
 
         def encode(self, x, *, image):
             return x.clone()
@@ -172,6 +229,13 @@ def test_refiner_receives_previous_unmarked_frame(monkeypatch):
     )
     monkeypatch.setattr(stage, "check_cancelled", lambda batch: None)
     output = stage.forward(req, None)
+    assert decoded == ([1, 4] * 2 if stream == "failed" else [1, 4])
+    if stream == "saved":
+        assert output.output is None and output.output_file_paths == ["video.mp4"]
+        return
+    if stream == "failed":
+        assert torch.equal(output.output, torch.cat(written, dim=2))
+    assert output.output_file_paths is None
     assert output.output.shape == (1, 3, 3, 128, 128)
     assert output.output[0, 0, 0, 0, 0] == 0.25
     assert output.output[0, 0, 2, 0, 0] == 1

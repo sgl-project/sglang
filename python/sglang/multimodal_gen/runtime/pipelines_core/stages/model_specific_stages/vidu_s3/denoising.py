@@ -109,7 +109,8 @@ class ViduS3RefineDecodeStage(PipelineStage):
     def forward(self, batch, server_args):
         from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
             EncodeWhileDecoding,
-            streamed_video_output_path,
+            output_rank_saved,
+            output_rank_video_path,
         )
 
         from .presentation import marked_video
@@ -120,7 +121,7 @@ class ViduS3RefineDecodeStage(PipelineStage):
         reference = extra.pop("reference_latents")[0] if self.avatar else None
         output_rank = get_replica_group().rank_in_group == 0
         batch.num_frames = extra["valid_frames"]
-        path = streamed_video_output_path(batch, server_args, 1)
+        path = output_rank_video_path(batch, server_args, 1)
         audio = extra.get("soundtrack")
         writer = (
             EncodeWhileDecoding(
@@ -129,10 +130,12 @@ class ViduS3RefineDecodeStage(PipelineStage):
                 audio=audio,
                 audio_sample_rate=48000 if self.avatar else None,
             )
-            if path
+            if path and output_rank
             else None
         )
         runs = []
+        replay_latents = []
+        paths = None
         remaining = batch.num_frames
         start = 0
         with self.use_declared_component(
@@ -164,13 +167,29 @@ class ViduS3RefineDecodeStage(PipelineStage):
                     frames = self.vae.decode_chunk(z)
                     if i + 1 < len(windows):
                         reference = self.vae.encode(frames[:, :, -1:], image=True)
+                    if path:
+                        replay_latents.append(z.cpu())
                     if output_rank and remaining:
                         run = marked_video(frames[:, :, :remaining])
                         if writer is not None:
                             writer(run)
-                        runs.append(run.cpu())
+                        else:
+                            runs.append(run.cpu())
                         remaining -= run.size(2)
                     start += lr.size(2)
+                if writer is not None:
+                    paths = writer.finish()
+                if path and not output_rank_saved(paths is not None):
+                    # All decode ranks replay the causal VAE if the MP4 encoder failed.
+                    self.vae.decoder.reset_causal_decode_state()
+                    remaining = batch.num_frames
+                    for latent in replay_latents:
+                        self.check_cancelled(batch)
+                        frames = self.vae.decode_chunk(latent.to(windows[0].device))
+                        if output_rank and remaining:
+                            run = marked_video(frames[:, :, :remaining])
+                            runs.append(run.cpu())
+                            remaining -= run.size(2)
             except BaseException:
                 if writer is not None:
                     writer.abort()
@@ -178,7 +197,6 @@ class ViduS3RefineDecodeStage(PipelineStage):
             finally:
                 self.vae.decoder.reset_causal_decode_state()
                 self.model.reset()
-        paths = writer.finish() if writer is not None else None
         return OutputBatch(
             output=torch.cat(runs, 2) if output_rank and paths is None else None,
             output_file_paths=paths,

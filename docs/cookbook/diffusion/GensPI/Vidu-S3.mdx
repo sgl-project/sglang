@@ -99,6 +99,26 @@ Avatar selects the active prompt at body times 0, 0.5, 1.0 seconds, and so on. S
 [[0, 1, "Look at the camera."], [1, 2, "Wave at the camera."]]
 ```
 
+<Accordion title="Reproduce an Avatar prompt change after the first cache eviction">
+
+Generate a portrait and six seconds of stereo audio. The following command makes 145 frames, including the initial portrait. It uses one GPU for Avatar Mini. For Avatar Pro, select `avatar-pro` and add `--num-gpus 4`.
+
+```bash
+mkdir -p "$ASSETS"
+ffmpeg -v error -y -f lavfi -i 'testsrc2=size=90x160' -frames:v 1 -threads 1 "$ASSETS/portrait.png"
+ffmpeg -v error -y -f lavfi -i 'aevalsrc=0.2*sin(2*PI*(220*t+11*t*t))|0.2*sin(2*PI*(460*t-8*t*t)):s=48000:d=6' "$ASSETS/speech.wav"
+timeline='[[0,2,"The subject looks left and speaks."],[2,4,"The subject looks right and smiles."],[4,6,"The subject looks left and speaks."]]'
+sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd \
+  --model-variant avatar-mini --attention-backend torch_sdpa \
+  --image-path "$ASSETS/portrait.png" --audio-path "$ASSETS/speech.wav" \
+  --prompt "$timeline" --num-frames 145 --seed 42 --output-file-path avatar-aba.mp4
+```
+
+To test whether a prompt change affects only subsequent windows, repeat with the third caption set to the second caption and save to a different path. At the default resolution, the first 97 raw decoded frames and the entire soundtrack match across these two requests. Compare frames before H.264 encoding, since the encoder can use future frames for rate control.
+
+</Accordion>
+
 The video VAE defaults to BF16. Set `--vae-precision` to `bf16`, `fp16`, or `fp32` for both encoding and decoding. Set `--vae-decode-precision` to override decoding separately.
 
 For multipart HTTP uploads, supply `num_frames` explicitly when editing a clip of a different length than four seconds. The shared form endpoint defaults to four seconds when both `num_frames` and `seconds` are omitted.
