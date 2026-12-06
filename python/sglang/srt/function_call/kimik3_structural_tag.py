@@ -517,7 +517,9 @@ def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> Tag
         begin=f'{CALL_OPEN} tool="{name}" index="',
         content=SequenceFormat(
             elements=[
-                RegexFormat(pattern=r"[1-9][0-9]*"),
+                # Bound index digits so a reluctant model cannot stall inside
+                # the call header before `<|sep|>`.
+                RegexFormat(pattern=r"[1-9][0-9]{0,3}"),
                 ConstStringFormat(value='"<|sep|>'),
                 arguments_format,
             ]
@@ -706,10 +708,18 @@ def get_kimik3_structural_tag(
     if not selected_tools:
         raise ValueError("Kimi K3 structural tags require at least one tool")
 
+    is_named = isinstance(tool_choice, ToolChoice)
     call_tags = [_tool_call_tag(tool) for tool in selected_tools]
-    tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
-    if at_least_one:
-        suffix: Format = SequenceFormat(
+    # A named tool_choice forces one call to that function; leaving parallel
+    # repetition open lets the model loop on the same tool when it tries to
+    # invoke another tool.
+    tools_tag = _tool_calls_tag(
+        call_tags, parallel_tool_calls=parallel_tool_calls and not is_named
+    )
+    if is_named:
+        suffix: Format = SequenceFormat(elements=[tools_tag, _OPTIONAL_MESSAGE_CLOSE])
+    elif at_least_one:
+        suffix = SequenceFormat(
             elements=[
                 # Only a response may precede the tools section, so a model that
                 # decides no tool is needed cannot close the message or end the

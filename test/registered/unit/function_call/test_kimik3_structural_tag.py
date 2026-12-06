@@ -281,6 +281,94 @@ def test_named_tool_choice_forces_only_the_selected_tool():
     assert not _accepts(grammar, _tools_section(_valid_weather_call()))
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_named_tool_choice_rejects_repeated_calls_even_when_parallel_true(strict):
+    grammar = _grammar(
+        [_tool(strict=strict), _tool("forecast", strict=strict)],
+        tool_choice=ToolChoice(function=ToolChoiceFuncName(name="forecast")),
+        parallel_tool_calls=True,
+    )
+    first = _call(
+        "forecast",
+        1,
+        _argument("city", "string", "London"),
+        _argument("days", "number", "2"),
+    )
+    second = _call(
+        "forecast",
+        2,
+        _argument("city", "string", "Paris"),
+        _argument("days", "number", "3"),
+    )
+
+    assert _accepts(grammar, _tools_section(first))
+    assert _accepts(grammar, _tools_section(first) + MESSAGE_CLOSE)
+    assert not _accepts(grammar, _tools_section(first, second))
+    assert not _accepts(grammar, _tools_section(first) + _tools_section(second))
+
+
+def test_named_tool_choice_rejects_response_prefix():
+    tools = [_tool(), _tool("forecast")]
+    forecast_call = _call(
+        "forecast",
+        1,
+        _argument("city", "string", "London"),
+        _argument("days", "number", "2"),
+    )
+    named = _grammar(
+        tools,
+        tool_choice=ToolChoice(function=ToolChoiceFuncName(name="forecast")),
+    )
+    required = _grammar(tools, tool_choice="required")
+    response = "<|open|>response<|sep|>Hi<|close|>response<|sep|>"
+
+    assert _accepts(required, response + _tools_section(forecast_call))
+    assert not _accepts(named, response + _tools_section(forecast_call))
+    assert not _accepts(
+        named, "Hi<|close|>response<|sep|>" + _tools_section(forecast_call)
+    )
+    assert not _accepts(
+        named,
+        "<|open|>response<|sep|><|close|>response<|sep|>"
+        + _tools_section(forecast_call),
+    )
+
+    named_thinking = _grammar(
+        tools,
+        tool_choice=ToolChoice(function=ToolChoiceFuncName(name="forecast")),
+        thinking_mode=True,
+    )
+    assert _accepts(
+        named_thinking, "plan" + THINK_CLOSE + _tools_section(forecast_call)
+    )
+    assert not _accepts(
+        named_thinking,
+        "plan" + THINK_CLOSE + response + _tools_section(forecast_call),
+    )
+
+
+def test_call_index_regex_is_bounded():
+    tool = _tool()
+    required = _grammar([tool], tool_choice="required")
+    named = _grammar(
+        [tool], tool_choice=ToolChoice(function=ToolChoiceFuncName(name="weather"))
+    )
+    auto_tag = get_kimik3_auto_tool_call_structural_tag([_tool(strict=False)])
+    assert auto_tag is not None
+
+    for index in ("1", "23", "264", "9999"):
+        call = _tools_section(_valid_weather_call(index=index))
+        assert _accepts(required, call)
+        assert _accepts(named, call)
+        assert _token_accepts(auto_tag, call)
+
+    for index in ("0", "01", "10000", "1" * 10):
+        call = _tools_section(_valid_weather_call(index=index))
+        assert not _accepts(required, call)
+        assert not _accepts(named, call)
+        assert not _token_accepts(auto_tag, call)
+
+
 def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
     grammar = _grammar([_tool(strict=False)], tool_choice="required")
     call = _call(
