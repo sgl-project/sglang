@@ -303,12 +303,19 @@ class QSAIndexer(MultiPlatformOp):
         ).reshape(-1, self.index_kv_heads, self.index_head_dim)
         return self.apply_rope(block_positions, normalized)
 
-    def _use_fused_compress(self, pool) -> bool:
+    def _use_fused_compress(
+        self, pool, source_keys: torch.Tensor | None = None
+    ) -> bool:
+        keys = (
+            source_keys
+            if source_keys is not None
+            else pool.get_qsa_key_state_buffer(self.layer_id)
+        )
+        if _is_npu and keys.dtype != pool.index_state_dtype:
+            return False
         return getattr(
             pool, "qsa_rope_position_buffer", None
-        ) is not None and self._use_fused_prep(
-            pool.get_qsa_key_state_buffer(self.layer_id), pool
-        )
+        ) is not None and self._use_fused_prep(keys, pool)
 
     def _fused_compress_store(
         self,
@@ -456,7 +463,7 @@ class QSAIndexer(MultiPlatformOp):
                 )
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
             source_rope = pool.qsa_rope_position_buffer
-        if self._use_fused_compress(pool):
+        if self._use_fused_compress(pool, source_keys=source_keys):
             self._fused_compress_store(
                 pool,
                 group_locs,
