@@ -6,28 +6,18 @@ TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import msgspec
-import numpy as np
-import numpy.typing as npt
 
+from sglang.srt.disaggregation.common import tv1
 from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
-    AbortAck,
-    AbortNotification,
-    Bootstrap,
     Inbound,
-    KvStatus,
     WireAuxData,
-    WireChunkReady,
     WireError,
     WireRegister,
-    WireStagingReq,
-    WireStagingRsp,
     WireTransfer,
-    WireWatermark,
-    int32_blob,
 )
 from sglang.srt.disaggregation.common.staging_handler import StagingRegisterInfo
 from sglang.srt.disaggregation.mooncake.peer_info import (
@@ -36,20 +26,11 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
-TRANSPORT_VER = 1
+TRANSPORT_VER = tv1.TRANSPORT_VER
 
 BODIES = {
-    (MsgType.REGISTER, TRANSPORT_VER): WireRegister,
-    (MsgType.TRANSFER, TRANSPORT_VER): WireTransfer,
-    (MsgType.KV_STATUS, TRANSPORT_VER): KvStatus,
-    (MsgType.ABORT, TRANSPORT_VER): AbortNotification,
-    (MsgType.ABORT_ACK, TRANSPORT_VER): AbortAck,
-    (MsgType.CHUNK_READY, TRANSPORT_VER): WireChunkReady,
-    (MsgType.STAGING_REQ, TRANSPORT_VER): WireStagingReq,
-    (MsgType.STAGING_RSP, TRANSPORT_VER): WireStagingRsp,
-    (MsgType.WATERMARK, TRANSPORT_VER): WireWatermark,
+    **tv1.SHARED_BODIES,
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
-    (MsgType.BOOTSTRAP, TRANSPORT_VER): Bootstrap,
 }
 
 
@@ -191,90 +172,23 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
 # ======== TRANSFER ========
 
 
-def encode_transfer(
-    *,
-    room: int,
-    host: str,
-    port: int,
-    kv_indices: npt.NDArray[np.int32],
-    aux_index: Optional[int],
-    state_indices: Optional[List],
-    required_dst_info_num: int,
-    decode_prefix_len: Optional[int],
-    is_dummy: bool,
-    device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
-) -> Tuple[WireTransfer, List[bytes]]:
-    """The TRANSFER body and the blobs it references."""
-    prefix_len = decode_prefix_len or 0
-    if is_dummy:
-        return (
-            WireTransfer(
-                room=room,
-                host=host,
-                port=port,
-                required_dst_info_num=required_dst_info_num,
-                is_dummy=True,
-                decode_prefix_len=prefix_len,
-            ),
-            [],
-        )
-    blobs = [int32_blob(kv_indices)]
-    blobs.extend(int32_blob(indices) for indices in state_indices or [])
-    state_refs = list(range(1, len(blobs)))
-    device_ref = None
-    if device_kv_indices is not None:
-        device_ref = len(blobs)
-        blobs.append(int32_blob(device_kv_indices))
-    return (
-        WireTransfer(
-            room=room,
-            host=host,
-            port=port,
-            required_dst_info_num=required_dst_info_num,
-            is_dummy=False,
-            kv_indices=0,
-            aux_index=aux_index,
-            state_indices=state_refs,
-            decode_prefix_len=prefix_len,
-            device_kv_indices=device_ref,
-        ),
-        blobs,
-    )
-
-
 def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
     """``session_id`` is the one the sender registered under: a WireTransfer
     names its sender by (host, port) only."""
     transfer: WireTransfer = inbound.body
-    if transfer.is_dummy:
-        dst_kv_indices = np.array([], dtype=np.int32)
-        dst_state_indices = []
-    else:
-        if transfer.kv_indices is None or transfer.aux_index is None:
-            raise WireError(
-                f"TRANSFER for bootstrap_room {transfer.room} is not dummy "
-                "but has no KV indices or aux index"
-            )
-        dst_kv_indices = inbound.int32s(transfer.kv_indices)
-        dst_state_indices = [
-            inbound.int32s(ref).tolist() for ref in transfer.state_indices
-        ]
+    indices = tv1.parse_transfer_indices(inbound)
     return TransferInfo(
         room=transfer.room,
         endpoint=transfer.host,
         dst_port=transfer.port,
         mooncake_session_id=session_id,
-        dst_kv_indices=dst_kv_indices,
-        dst_aux_index=None if transfer.is_dummy else transfer.aux_index,
-        dst_state_indices=dst_state_indices,
+        dst_kv_indices=indices.kv,
+        dst_aux_index=indices.aux,
+        dst_state_indices=indices.state,
         required_dst_info_num=transfer.required_dst_info_num,
         is_dummy=transfer.is_dummy,
         decode_prefix_len=transfer.decode_prefix_len,
-        dst_device_kv_indices=(
-            None
-            if transfer.device_kv_indices is None
-            else inbound.int32s(transfer.device_kv_indices)
-        ),
+        dst_device_kv_indices=indices.device_kv,
     )
 
 
