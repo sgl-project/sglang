@@ -50,6 +50,35 @@ def test_swiglu_preserves_layout_and_output_precision(monkeypatch):
         )
 
 
+def test_refiner_affine_selection_and_residual_rounding(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import refiner
+
+    gate = refiner.BitExactFusionGate("test Vidu S3 refiner", per_signature=True)
+    monkeypatch.setattr(refiner, "_REFINER_AFFINE", gate)
+    cuda = torch.version.cuda is not None and torch.cuda.is_available()
+    device = "cuda" if cuda else "cpu"
+    x = torch.randn(1, 17, 4096, device=device, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    table = torch.randn(2, 4096, device=device)
+    index = torch.arange(17, device=device) % 2
+    norm = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    # Existing integer indices retain Python negative-index semantics.
+    for selector in (index - 2, index.bool()):
+        expected = residual + (norm * table[index]).to(x.dtype)
+        actual = refiner.refiner_affine(x, table, residual, selector=selector)
+        assert torch.equal(actual, expected)
+        assert gate.verified == (cuda and selector.dtype == torch.bool)
+        assert not gate.disabled
+
+    scale = table[0].detach().requires_grad_()
+    actual = refiner.refiner_affine(x, scale)
+    expected = (norm * scale).to(x.dtype)
+    assert torch.equal(
+        torch.autograd.grad(actual.sum(), scale)[0],
+        torch.autograd.grad(expected.sum(), scale)[0],
+    )
+
+
 def test_native_root_without_diffusers_metadata(tmp_path):
     (tmp_path / "refiner").mkdir()
     (tmp_path / "model_index.json").write_text(

@@ -955,6 +955,57 @@ def test_vae_mean_square_rejects_other_reduction_layouts():
             rmsnorm_mean_square_bitexact(x)
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("rows", [16, 27, 1014])
+def test_rmsnorm_indexed_scale_bitexact(rows):
+    from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+        rmsnorm_indexed_scale_bitexact,
+    )
+
+    # A storage offset and a sliced modulation table exercise both pointer strides.
+    x = torch.randn(rows * 4096 + 1, device=DEVICE, dtype=torch.bfloat16)[1:].view(
+        1, rows, 4096
+    )
+    powers = torch.randint(-24, 25, x.shape, device=DEVICE)
+    x.copy_(torch.ldexp(x.float(), powers))
+    residual = torch.randn_like(x)
+    table = torch.randn(2, 4, 4096, device=DEVICE)[:, 2]
+    index = torch.arange(rows, device=DEVICE) % 3 == 1
+    norm = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    for selector, scale in ((None, table[1]), (index, table)):
+        weight = scale if selector is None else scale[selector.long()]
+        delta = (norm * weight).bfloat16()
+        for skip in (None, residual):
+            expected = delta if skip is None else skip + delta
+            actual = rmsnorm_indexed_scale_bitexact(x, scale, selector, skip)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+def test_rmsnorm_indexed_scale_rejects_unsupported_layouts():
+    from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+        can_use_rmsnorm_indexed_scale,
+        rmsnorm_indexed_scale_bitexact,
+    )
+
+    x = torch.zeros(1, 17, 4096, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.ones(4096, device=DEVICE)
+    table = torch.stack((weight, weight))
+    mask = torch.ones(17, dtype=torch.bool, device=DEVICE)
+    for inputs in (
+        (x[:, :15], weight, None, None),
+        (x[:, :, ::2], weight[::2], None, None),
+        (x, weight.bfloat16(), None, None),
+        (x, table, mask.long(), None),
+        (x, table, mask[:-1], None),
+        (x, table, mask, x[:, :1]),
+        (x, table, mask, x.float()),
+    ):
+        assert not can_use_rmsnorm_indexed_scale(*inputs)
+        with pytest.raises(ValueError, match="Unsupported indexed RMSNorm"):
+            rmsnorm_indexed_scale_bitexact(*inputs)
+
+
 def _moss_image_norm_eager(x, weight):
     normalized = x.float() * torch.rsqrt(
         x.float().square().mean(-1, keepdim=True) + 1e-6

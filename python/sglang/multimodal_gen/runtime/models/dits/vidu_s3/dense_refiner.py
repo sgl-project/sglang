@@ -255,7 +255,7 @@ class ViduS3DenseRefiner(nn.Module, LayerwiseOffloadableModuleMixin):
         selector = torch.arange(frames, device=state.device) >= (
             1 if avatar else frames - 1
         )
-        selector = selector.repeat_interleave(height * width).long()
+        selector = selector.repeat_interleave(height * width)
         selector = split_sequence(selector, self.cp_group)
         audio_rope = None
         if avatar:

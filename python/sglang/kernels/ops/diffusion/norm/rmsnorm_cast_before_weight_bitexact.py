@@ -28,7 +28,7 @@ def _fold_halves(values, ROWS: tl.constexpr, WIDTH: tl.constexpr):
 @triton.jit
 def _ordered_mean_square(
     X,
-    M: tl.constexpr,
+    M,
     DIM: tl.constexpr,
     ROWS: tl.constexpr,
     HEADS: tl.constexpr = 1,
@@ -65,7 +65,7 @@ def _ordered_mean_square(
 @triton.jit
 def _ordered_rstd(
     X,
-    M: tl.constexpr,
+    M,
     DIM: tl.constexpr,
     ROWS: tl.constexpr,
     HEADS: tl.constexpr = 1,

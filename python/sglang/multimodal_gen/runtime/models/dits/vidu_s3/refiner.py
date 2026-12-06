@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import apply_rotary
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
     heads_to_sequence,
     sequence_counts,
@@ -16,16 +17,54 @@ from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 from .layers import GatedMLP
 from .quantized import Int8Linear
 
+logger = init_logger(__name__)
+_REFINER_AFFINE = BitExactFusionGate("Vidu S3 refiner RMSNorm", per_signature=True)
+
 
 def refiner_affine(x, scale, residual=None, *, selector=None):
-    values = x.float()
-    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
-    delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
-    return delta if residual is None else residual + delta
+    def eager():
+        values = x.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+        index = (
+            selector.long()
+            if isinstance(selector, Tensor) and selector.dtype == torch.bool
+            else selector
+        )
+        weight = scale if index is None else scale[index]
+        delta = (normalized * weight).to(x.dtype)
+        return delta if residual is None else residual + delta
+
+    if (
+        x.is_cuda
+        and torch.version.hip is None
+        and not torch.compiler.is_compiling()
+        and not (
+            torch.is_grad_enabled()
+            and (
+                x.requires_grad
+                or scale.requires_grad
+                or (residual is not None and residual.requires_grad)
+            )
+        )
+    ):
+        from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+            can_use_rmsnorm_indexed_scale,
+            rmsnorm_indexed_scale_bitexact,
+        )
+
+        if can_use_rmsnorm_indexed_scale(x, scale, selector, residual):
+            return _REFINER_AFFINE.run(
+                lambda: rmsnorm_indexed_scale_bitexact(x, scale, selector, residual),
+                eager,
+                sig=(x.device, x.shape[1], selector is not None, residual is not None),
+                logger=logger,
+            )
+    return eager()
 
 
 class RMSNorm(nn.Module):
@@ -228,6 +267,8 @@ class FinalLayer(nn.Module):
         self.adaln_modulation = None
 
     def forward(self, video: Tensor, selector: Tensor | int) -> Tensor:
+        if isinstance(selector, Tensor) and selector.dtype == torch.bool:
+            selector = selector.long()
         return self.linear(
             (self.norm(video.float()) * self.scale[selector]).to(video.dtype)
         )
