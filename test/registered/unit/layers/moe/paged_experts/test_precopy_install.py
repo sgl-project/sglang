@@ -1,4 +1,4 @@
-"""CPU unit tests for ``precopy.install`` layer discovery and multi-stream residual guards."""
+"""CPU unit tests for ``precopy.install`` hyper-connection residual guard."""
 
 import contextlib
 import unittest
@@ -61,14 +61,6 @@ def _make_moe_layer(scoring="softmax", **layer_attrs):
     return SimpleNamespace(mlp=mlp, **layer_attrs), method
 
 
-def _wrap_model(path, layers):
-    """Build a nested model stub exposing ``layers`` at attribute ``path``."""
-    cur = layers
-    for attr in reversed(path):
-        cur = SimpleNamespace(**{attr: cur})
-    return cur
-
-
 class TestPrecopyInstall(CustomTestCase):
     def setUp(self):
         del precopy.precopies[:]
@@ -90,56 +82,21 @@ class TestPrecopyInstall(CustomTestCase):
         ):
             yield
 
-    def test_find_decoder_layers_discovers_text_and_nested_vlms(self):
-        """``_find_decoder_layers`` locates decoder layers across text-only CausalLMs,
-        nested VLM wrappers, omni thinkers, and bare backbones."""
-        layers = [torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)]
-        module_list = torch.nn.ModuleList(layers)
-        paths = (
-            ("model", "layers"),
-            ("model", "model", "layers"),
-            ("language_model", "model", "layers"),
-            ("model", "language_model", "layers"),
-            ("language_model", "layers"),
-            ("thinker", "model", "layers"),
-            ("layers",),
-        )
-        for path in paths:
-            for container in (layers, module_list):
-                with self.subTest(path=path, container=type(container).__name__):
-                    model = _wrap_model(path, container)
-                    self.assertEqual(precopy._find_decoder_layers(model), layers)
-
-        # An empty outer container falls through to the populated nested path.
-        fallback = SimpleNamespace(
-            model=SimpleNamespace(layers=[]),
-            language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)),
-        )
-        self.assertEqual(precopy._find_decoder_layers(fallback), layers)
-        self.assertEqual(precopy._find_decoder_layers(SimpleNamespace()), [])
-
-    def test_install_links_nested_vlm_single_stream_layers(self):
-        """Consecutive single-stream softmax paged MoE layers are linked regardless of
-        whether the model exposes ``model.layers`` or a nested VLM hierarchy."""
-        for path in (
-            ("model", "layers"),
-            ("model", "model", "layers"),
-            ("language_model", "model", "layers"),
-            ("model", "language_model", "layers"),
-            ("language_model", "layers"),
-        ):
-            with self.subTest(path=path):
+    def test_install_links_single_stream_layers(self):
+        """Consecutive single-stream softmax paged MoE layers (no ``hc_count`` or
+        ``hc_count=1``) are linked and recapture preserves existing links."""
+        for layer_attrs in ({}, {"hc_count": 1}, {"hc_count": None}):
+            with self.subTest(layer_attrs=layer_attrs):
                 del precopy.precopies[:]
-                built = [_make_moe_layer() for _ in range(3)]
+                built = [_make_moe_layer(**layer_attrs) for _ in range(3)]
                 layers = [layer for layer, _ in built]
                 methods = [method for _, method in built]
-                model = _wrap_model(path, layers)
+                model = SimpleNamespace(model=SimpleNamespace(layers=layers))
                 with (
                     self._cpu_stream_patches(),
                     self.assertLogs(precopy.logger, "INFO") as logs,
                 ):
                     n = precopy.install(model)
-                    # Calling install again (recapture) keeps the existing links.
                     n_again = precopy.install(model)
                 self.assertEqual(n, 2)
                 self.assertEqual(n_again, 2)
@@ -151,106 +108,43 @@ class TestPrecopyInstall(CustomTestCase):
                     any("into 2 of 3 MoE layers" in r for r in logs.output), logs.output
                 )
 
-    def test_install_skips_multi_stream_hyper_connection_layers(self):
-        """Layers with multi-stream hyper-connection / mHC residuals skip zero-order
-        pre-copy cleanly and log the reason; single-stream controls still link."""
-        hc_cases = (
-            {"mlp_hyper_connection": object()},
-            {"attn_hyper_connection": object()},
-            {"_ffn_mix": lambda x: x},
-            {"ffn_hc": object()},
-            {"attn_hc": object()},
-            {"hc_ffn_fn": torch.zeros(1)},
-            {"hc_mlp_layer": object()},
-            {"hc_attn_layer": object()},
-            {"hyper_connection_mixer": object()},
-            {"hc_count": 4},
-            {"hc_mult": 4},
-        )
-        for attrs in hc_cases:
-            with self.subTest(attrs=tuple(attrs)):
+    def test_install_skips_hyper_connection_layers(self):
+        """Target layers with ``hc_count > 1`` skip zero-order pre-copy and log the reason."""
+        for hc_counts, expected_links, expected_skipped in (
+            ([4, 4, 4], [False, False, False], 2),
+            ([1, 4, 1], [False, True, False], 1),
+        ):
+            with self.subTest(hc_counts=hc_counts):
                 del precopy.precopies[:]
-                built = [_make_moe_layer(**attrs) for _ in range(3)]
+                built = [_make_moe_layer(hc_count=hc) for hc in hc_counts]
                 layers = [layer for layer, _ in built]
                 methods = [method for _, method in built]
-                # Nested VLM path matching Qwen4 / BailingMM wrappers.
-                model = _wrap_model(("model", "model", "layers"), layers)
+                model = SimpleNamespace(model=SimpleNamespace(layers=layers))
                 with (
                     self._cpu_stream_patches(),
                     self.assertLogs(precopy.logger, "INFO") as logs,
                 ):
                     n = precopy.install(model)
-                self.assertEqual(n, 0)
+                self.assertEqual(n, sum(expected_links))
                 self.assertEqual(
                     [m.device_executor.precopy_next is not None for m in methods],
-                    [False, False, False],
+                    expected_links,
                 )
                 self.assertTrue(
                     any(
-                        "no pre-copy into 2 layer(s) with multi-stream hyper-connection residual"
+                        f"no pre-copy into {expected_skipped} layer(s) with a hyper-connection residual"
                         in r
                         for r in logs.output
                     ),
                     logs.output,
                 )
 
-        # Single-stream control: hc_count=1 / hc_mult=1 / None attributes are NOT skipped.
-        del precopy.precopies[:]
-        built = [
-            _make_moe_layer(hc_count=1, hc_mult=1, mlp_hyper_connection=None)
-            for _ in range(3)
-        ]
-        layers = [layer for layer, _ in built]
-        methods = [method for _, method in built]
-        model = _wrap_model(("model", "model", "layers"), layers)
-        with (
-            self._cpu_stream_patches(),
-            self.assertLogs(precopy.logger, "INFO") as logs,
-        ):
-            n = precopy.install(model)
-        self.assertEqual(n, 2)
-        self.assertEqual(
-            [m.device_executor.precopy_next is not None for m in methods],
-            [True, True, False],
-        )
-        self.assertFalse(any("no pre-copy into" in r for r in logs.output), logs.output)
-
-    def test_install_skips_pairs_touching_a_multi_stream_layer(self):
-        """In a mixed stack, only pairs adjacent to a multi-stream layer are skipped."""
-        built = [
-            _make_moe_layer(),
-            _make_moe_layer(),
-            _make_moe_layer(mlp_hyper_connection=object()),
-            _make_moe_layer(),
-        ]
-        layers = [layer for layer, _ in built]
-        methods = [method for _, method in built]
-        model = _wrap_model(("model", "layers"), layers)
-        with (
-            self._cpu_stream_patches(),
-            self.assertLogs(precopy.logger, "INFO") as logs,
-        ):
-            n = precopy.install(model)
-        self.assertEqual(n, 1)
-        self.assertEqual(
-            [m.device_executor.precopy_next is not None for m in methods],
-            [True, False, False, False],
-        )
-        self.assertTrue(
-            any(
-                "no pre-copy into 2 layer(s) with multi-stream hyper-connection residual"
-                in r
-                for r in logs.output
-            ),
-            logs.output,
-        )
-
-    def test_routing_skip_reason_takes_precedence_over_multi_stream_guard(self):
+    def test_routing_skip_reason_takes_precedence_over_hc_guard(self):
         """Models already skipped by ``_routing_ok`` (e.g. sigmoid routing) keep their
-        existing skip reason even when they also use multi-stream residuals."""
-        built = [_make_moe_layer(scoring="sigmoid", ffn_hc=object()) for _ in range(3)]
+        existing skip reason even when ``hc_count > 1``."""
+        built = [_make_moe_layer(scoring="sigmoid", hc_count=4) for _ in range(3)]
         layers = [layer for layer, _ in built]
-        model = _wrap_model(("model", "layers"), layers)
+        model = SimpleNamespace(model=SimpleNamespace(layers=layers))
         with (
             self._cpu_stream_patches(),
             self.assertLogs(precopy.logger, "INFO") as logs,
@@ -258,6 +152,7 @@ class TestPrecopyInstall(CustomTestCase):
             n = precopy.install(model)
         self.assertEqual(n, 0)
         self.assertTrue(any("scoring 'sigmoid'" in r for r in logs.output), logs.output)
+        self.assertFalse(any("hyper-connection" in r for r in logs.output), logs.output)
 
 
 if __name__ == "__main__":
