@@ -281,18 +281,30 @@ def check_moe_marlin_supports_layer(
     allow_tile_padding: bool = False,
     has_w13_bias: bool = False,
     auto_only: bool = False,
+    padded_intermediate_size: Optional[int] = None,
 ) -> bool:
     """``auto_only``: the caller's Marlin MoE method runs under ``auto`` only
     (AWQMoEScheme and the GPTQ Marlin MoE kernel assert it), so under a backend
     the user passed, a layer with the router weight on the input keeps the
-    fallback it had before Marlin served such layers."""
+    fallback it had before Marlin served such layers.
+
+    ``padded_intermediate_size``: the per-partition expert width the caller's
+    ``create_weights`` allocated. Loaders that skip ``model.load_weights()``
+    record no shard width, and the repack and the kernel read the padded width,
+    so a caller that padded its experts passes it here."""
     hidden_size = layer.hidden_size
     # gpt_oss.py shards MXFP4 experts by whole 32-element blocks, so a rank can
     # load more or fewer channels than intermediate_size // tp (736 or 672 vs 720
     # at tp=4); validate the size the loader actually wrote when it is known.
-    intermediate_size_per_partition = getattr(
-        layer, "loaded_intermediate_size", layer.intermediate_size_per_partition
-    )
+    intermediate_size_per_partition = getattr(layer, "loaded_intermediate_size", None)
+    if intermediate_size_per_partition is None:
+        # No loader-recorded shard width (dummy, sharded state, remote KV): the
+        # repack and the kernel read the padded width, so validate that one.
+        intermediate_size_per_partition = (
+            padded_intermediate_size
+            if padded_intermediate_size is not None
+            else layer.intermediate_size_per_partition
+        )
     # The Marlin runner applies a router weight on the input in GEMM1's
     # epilogue, after the w13 bias, so it cannot serve such a layer with one.
     on_input = layer.moe_runner_config.apply_router_weight_on_input
