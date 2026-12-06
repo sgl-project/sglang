@@ -982,7 +982,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
           tKVpKV,
           binfo.actual_seqlen_k - n_block * kBlockN,
           binfo.seqlen_k_cache - n_block * kBlockN);
-      tVgVnew.data() = tVgVnew.data() + (-int(kBlockN * params.vnew_row_stride));
+      tVgVnew.data() = tVgVnew.data() + (-index_t(kBlockN * params.vnew_row_stride));
       if (params.rotary_dim == 0) {
         flash::copy_w_min_idx<Is_even_K>(
             tKgKnew,
@@ -1022,10 +1022,10 @@ inline __device__ void compute_attn_1rowblock_splitkv(
           tRgSinCont.data() = tRgSinCont.data() + (-int(kBlockN * params.rotary_dim / 2));
         }
       }
-      tKgKnew.data() = tKgKnew.data() + (-int(kBlockN * params.knew_row_stride));
+      tKgKnew.data() = tKgKnew.data() + (-index_t(kBlockN * params.knew_row_stride));
       if (block_table == nullptr) {
-        tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
-        tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
+        tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
+        tKgK.data() = tKgK.data() + (-index_t(kBlockN * params.k_row_stride));
       } else {
         if (n_block > n_block_copy_min) {
           const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
@@ -1148,7 +1148,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     // Advance gV
     if (masking_step > 0) {
       if (block_table == nullptr) {
-        tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
+        tVgV.data() = tVgV.data() + (-index_t(kBlockN * params.v_row_stride));
       } else {
         const int block_table_idx_cur = (n_block + 1) * kBlockN / params.page_block_size;
         const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1201,7 +1201,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     if (n_block > n_block_min && next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-index_t(kBlockN * leap * params.k_row_stride));
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1254,7 +1254,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     __syncthreads();
     // Advance gV
     if (block_table == nullptr) {
-      tVgV.data() = tVgV.data() + (-int(kBlockN * leap * params.v_row_stride));
+      tVgV.data() = tVgV.data() + (-index_t(kBlockN * leap * params.v_row_stride));
     } else {
       const int block_table_idx_cur = (n_block + leap) * kBlockN / params.page_block_size;
       const int block_table_offset_cur = (n_block + leap) * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1289,7 +1289,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(
     if (next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-index_t(kBlockN * leap * params.k_row_stride));
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1773,7 +1773,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
     if (n_block > n_block_min && next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-index_t(kBlockN * leap * params.k_row_stride));
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1846,7 +1846,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
     if (next_block_idx != -1) {
       // Advance gK
       if (block_table == nullptr) {
-        tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+        tKgK.data() = tKgK.data() + (-index_t(kBlockN * leap * params.k_row_stride));
       } else {
         const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -1948,7 +1948,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
       if (n_block > n_block_min && next_block_idx != -1) {
         // Advance gK
         if (block_table == nullptr) {
-          tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+          tKgK.data() = tKgK.data() + (-index_t(kBlockN * leap * params.k_row_stride));
         } else {
           const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
           const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
@@ -2021,7 +2021,7 @@ inline __device__ void compute_attn_1rowblock_splitkv_stage1(
       if (next_block_idx != -1) {
         // Advance gK
         if (block_table == nullptr) {
-          tKgK.data() = tKgK.data() + (-int(kBlockN * leap * params.k_row_stride));
+          tKgK.data() = tKgK.data() + (-index_t(kBlockN * leap * params.k_row_stride));
         } else {
           const int block_table_idx_cur = n_block * kBlockN / params.page_block_size;
           const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;

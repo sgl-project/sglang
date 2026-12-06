@@ -131,6 +131,11 @@ def _extract_function_body(text: str, fn_name: str) -> str:
     raise AssertionError(f"Unbalanced braces in {fn_name}")
 
 
+_KV_BLOCK_STEP_RE = re.compile(
+    r"(t[KV]g[KV](?:new)?)\.data\(\) = \1\.data\(\) \+ \(-\w+\(kBlockN \*[^;]*;"
+)
+
+
 def _extract_infllm_offset_statements():
     source = _INFLLM_KERNEL_PATH.read_text(encoding="utf-8")
 
@@ -162,7 +167,13 @@ def _extract_infllm_offset_statements():
     combine_step_stmt, _ = _extract_statement(
         combine_body, "tOgOaccum.data() = tOgOaccum.data() +"
     )
+    kv_step_stmts = [
+        (m.group(1), m.group(0)) for m in _KV_BLOCK_STEP_RE.finditer(source)
+    ]
+    # 5 steps from upstream #3101 plus 7 infllm_v2 sparse steps that skip `leap` blocks.
+    assert len(kv_step_stmts) == 12, kv_step_stmts
     return {
+        "kv_step_stmts": kv_step_stmts,
         "lse_stride_stmt": lse_stride_stmt,
         "row_offset_p_stmt": row_offset_p_stmt,
         "early_oaccum_stmt": early_oaccum_stmt,
@@ -192,6 +203,14 @@ def test_infllm_v2_flash_fwd_offsets_cpp_no_int32_overflow():
     lse_size_stmt = stmts["lse_size_stmt"]
     combine_oaccum_stmt = stmts["combine_oaccum_stmt"]
     combine_step_stmt = stmts["combine_step_stmt"]
+    kv_step_checks = "\n".join(
+        f"""  {{{{
+    PtrStub {ptr};
+    {stmt}
+    check_eq("kv_step.{i}.{ptr}", {ptr}.data(), {"want_leap" if "leap" in stmt else "want"});
+  }}}}"""
+        for i, (ptr, stmt) in enumerate(stmts["kv_step_stmts"])
+    )
 
     # Compile and run the exact extracted expressions against int32-overflowing shapes.
     harness = f"""
@@ -211,6 +230,7 @@ struct Params {{
   int b, h, seqlen_q, total_q, seqlen_q_rounded, seqlen_k_rounded, d_rounded;
   bool unpadded_lse;
   bool seqlenq_ngroups_swapped;
+  index_t k_row_stride, v_row_stride, knew_row_stride, vnew_row_stride;
 }};
 
 struct BlockInfoStub {{
@@ -316,6 +336,18 @@ int main() {{
     check_eq("combine.lse_size", lse_size, want_lse_size);
     check_eq("combine.row_offset_oaccum", row_offset_oaccum, int64_t(bidx) * kBlockM * 256);
     check_eq("combine.oaccum_step", tOgOaccum.data(), want_lse_size * 256);
+  }}
+
+  // 5. split-KV steps K, V and the appended K/V back by kBlockN (* leap) rows: the product
+  //    reaches 2^31 once row_stride >= 2^31 / kBlockN (upstream #3101).
+  {{
+    Params params{{}};
+    params.k_row_stride = params.v_row_stride = 1LL << 26;
+    params.knew_row_stride = params.vnew_row_stride = 1LL << 26;
+    const int kBlockN = 64, leap = 3;
+    const int64_t want = -(int64_t(64) << 26);
+    const int64_t want_leap = 3 * want;
+{kv_step_checks}
   }}
   return 0;
 }}
