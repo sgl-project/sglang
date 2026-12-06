@@ -765,6 +765,7 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
+        pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         self._validate_batch(batch)
 
