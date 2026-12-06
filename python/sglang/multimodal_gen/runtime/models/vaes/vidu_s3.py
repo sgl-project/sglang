@@ -2,6 +2,7 @@
 """Wan2.2 encoder and EMA LightVAE decoder used by Vidu S3."""
 
 import copy
+from collections import OrderedDict
 from pathlib import Path
 
 import torch
@@ -23,6 +24,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+# Graphs of the video encoder kept per codec, and the free memory a capture needs.
+_ENCODE_GRAPHS = 4
+_ENCODE_GRAPH_MIN_FREE = 16 << 30
 
 
 class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
@@ -80,6 +88,9 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         if unused:
             raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
         self.fast_decoder = self._channels_last_decoder(self.decoder)
+        self._encode_graphs = OrderedDict()
+        self._encode_shapes = set()
+        self._encode_graphs_failed = False
 
     @staticmethod
     def _channels_last_decoder(decoder):
@@ -107,8 +118,60 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self.fast_decoder.reset_causal_decode_state()
 
     def _encode_tile(self, pixels):
+        if pixels.is_cuda and pixels.size(2) > 1 and not self._encode_graphs_failed:
+            return self._graphed_encode_tile(pixels)
         posterior = self.encoder.encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
+
+    def _encode_tile_uncached(self, pixels):
+        # The undecorated encode: a cache lookup would hash (and sync) inside
+        # the capture. The stage caches the whole clip encode instead.
+        posterior = type(self.encoder).encode.__wrapped__(self.encoder, pixels)
+        return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
+
+    def _graphed_encode_tile(self, pixels):
+        """Replay a CUDA graph of one video tile encode.
+
+        The causal encoder launches tens of kernels per layer for every
+        four-frame group, so a narrow edge tile spends most of its time on
+        the CPU. A graph replays the same kernels on the same values, so the
+        latents are bit-identical. A shape is captured the second time it
+        appears, keeping one-off resolutions eager.
+        """
+        key = (tuple(pixels.shape), pixels.dtype, pixels.device)
+        entry = self._encode_graphs.get(key)
+        if entry is None:
+            if key not in self._encode_shapes:
+                self._encode_shapes.add(key)
+                return self._encode_tile_uncached(pixels.contiguous())
+            if torch.cuda.mem_get_info(pixels.device)[0] < _ENCODE_GRAPH_MIN_FREE:
+                return self._encode_tile_uncached(pixels.contiguous())
+            try:
+                entry = self._capture_encode_tile(pixels)
+            except RuntimeError as exc:
+                logger.warning("Vidu S3 VAE encode graph capture failed: %s", exc)
+                self._encode_graphs_failed = True
+                return self._encode_tile_uncached(pixels.contiguous())
+            self._encode_graphs[key] = entry
+            while len(self._encode_graphs) > _ENCODE_GRAPHS:
+                self._encode_graphs.popitem(last=False)
+        self._encode_graphs.move_to_end(key)
+        graph, static, out = entry
+        static.copy_(pixels)
+        graph.replay()
+        return out.clone()
+
+    def _capture_encode_tile(self, pixels):
+        static = pixels.contiguous().clone()
+        stream = torch.cuda.Stream(pixels.device)
+        stream.wait_stream(torch.cuda.current_stream(pixels.device))
+        with torch.cuda.stream(stream):
+            self._encode_tile_uncached(static)
+        torch.cuda.current_stream(pixels.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = self._encode_tile_uncached(static)
+        return graph, static, out
 
     def _encode_tiles(self, pixels):
         rows = [
