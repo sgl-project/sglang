@@ -140,6 +140,20 @@ def linear_attn_model_spec(model_config: ModelConfig):
     return result[0] if result else None
 
 
+def _with_loop_pass_layers(model_config: ModelConfig, config: Any) -> Any:
+    """Append a looped model's extra per-pass full-attention cache layers."""
+    extra = getattr(model_config, "extra_full_attention_layer_ids", None)
+    if not extra:
+        return config
+    base = list(getattr(config, "full_attention_layer_ids", None) or [])
+    merged = base + [i for i in extra if i not in base]
+    import copy as _copy
+
+    out = _copy.copy(config)
+    out.full_attention_layer_ids = merged
+    return out
+
+
 def mambaish_config(model_config: ModelConfig):
     existing = (
         mamba2_config(model_config)
@@ -148,6 +162,6 @@ def mambaish_config(model_config: ModelConfig):
         or hybrid_lightning_config(model_config)
     )
     if existing:
-        return existing
+        return _with_loop_pass_layers(model_config, existing)
     result = _get_linear_attn_registry_result(model_config)
-    return result[1] if result else None
+    return _with_loop_pass_layers(model_config, result[1]) if result else None
