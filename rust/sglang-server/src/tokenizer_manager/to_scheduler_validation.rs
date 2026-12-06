@@ -54,6 +54,14 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
         if !g.has_multimodal() {
             validate_input_ids(g, vocab_size)?;
         }
+        // Python `_validate_logprob_start_len`: -1 means output tokens only; a
+        // lower value would slice the prompt from its end.
+        if g.return_logprob && g.logprob_start_len < -1 {
+            return Err(Error::Validation(format!(
+                "logprob_start_len must be an integer >= -1, got {}.",
+                g.logprob_start_len
+            )));
+        }
         if let Some(ids) = &g.token_ids_logprob {
             for &id in ids {
                 if id < 0 || id as u64 >= vocab_size {
