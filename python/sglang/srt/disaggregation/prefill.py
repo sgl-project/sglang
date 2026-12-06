@@ -1323,6 +1323,7 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
+        held_transfer_info_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1354,6 +1355,15 @@ class SchedulerDisaggregationPrefillMixin:
             extend_input_len = extend_input_len_per_req[i]
             if extend_logprob_start_len < extend_input_len:
                 logprob_pt += extend_input_len - extend_logprob_start_len
+
+        def should_hold_final_send(req: Req) -> bool:
+            # A request prefill answers by itself writes no metadata row, so
+            # its send has nothing to wait for.
+            return auxiliary_output is not None and not answered_by_prefill(
+                req,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
 
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
@@ -1463,19 +1473,18 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
-                        self.send_kv_on_transfer_info(req)
-                    req.disagg_kv_sender.mark_prefill_complete()
-                if not req.pending_bootstrap:
-                    # A request prefill answers by itself writes no metadata
-                    # row, so its send has nothing to wait for.
-                    if auxiliary_output is None or answered_by_prefill(
-                        req,
-                        disaggregation_mode=self.disaggregation_mode,
-                        transfer_backend=self.transfer_backend,
-                    ):
-                        self.send_kv(req)
+                        if should_hold_final_send(req):
+                            held_transfer_info_sends.append(req)
+                        else:
+                            self.send_kv_on_transfer_info(req)
+                            req.disagg_kv_sender.mark_prefill_complete()
                     else:
+                        req.disagg_kv_sender.mark_prefill_complete()
+                if not req.pending_bootstrap:
+                    if should_hold_final_send(req):
                         held_final_sends.append(req)
+                    else:
+                        self.send_kv(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1531,6 +1540,9 @@ class SchedulerDisaggregationPrefillMixin:
                 auxiliary_output,
                 auxiliary_output_starts,
             )
+            for req in held_transfer_info_sends:
+                self.send_kv_on_transfer_info(req)
+                req.disagg_kv_sender.mark_prefill_complete()
             for req in held_final_sends:
                 self.send_kv(req)
 
