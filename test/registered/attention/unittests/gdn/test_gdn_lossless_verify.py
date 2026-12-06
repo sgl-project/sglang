@@ -12,8 +12,10 @@ import unittest
 
 import torch
 
+from sglang.kernels.jit.utils.gfx950_pk_f32_opsel import count_invalid
 from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
+    fused_sigmoid_gating_delta_rule_update_kernel,
 )
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
@@ -36,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
     spec_intermediate_bytes_per_req,
 )
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -305,6 +308,17 @@ class TestGdnLosslessVerify(CustomTestCase):
                     lossless.mamba_cache.intermediate_ssm_u.dtype, torch.float32
                 )
                 self._assert_identical(stock, lossless, outs_s, outs_l)
+
+    @unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 codegen")
+    def test_gfx950_verify_has_no_invalid_pk_f32_op_sel(self):
+        # Triton < 3.10 compiles this verify with v_pk_fma_f32 op_sel that gfx950 does
+        # not support; its results are then wrong whenever another kernel shares the CU.
+        self._run_pair(8, 16, 32, torch.bfloat16, seed=8)
+        kernel = fused_sigmoid_gating_delta_rule_update_kernel
+        compiled = kernel.device_caches[torch.cuda.current_device()][0]
+        self.assertTrue(compiled)
+        for binary in compiled.values():
+            self.assertEqual(count_invalid(binary.asm["amdgcn"]), 0)
 
     def test_pp_stable_request_rows(self):
         # SGLANG_ENABLE_PP_SPEC keys verify rows by req_pool_indices; the

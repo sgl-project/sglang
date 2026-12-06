@@ -1304,6 +1304,9 @@ class Envs:
     # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
     # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
+    # Rewrite the gfx950-invalid packed-FP32 op_sel that Triton < 3.10 emits in the GDN verify;
+    # see sglang.kernels.jit.utils.gfx950_pk_f32_opsel.
+    SGLANG_ENABLE_GFX950_PK_F32_OPSEL_REWRITE = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
