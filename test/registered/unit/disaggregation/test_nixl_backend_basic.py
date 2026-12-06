@@ -1681,6 +1681,61 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertIs(puts[1][1], threading.current_thread())
         self.assertEqual(mgr.send_counts(2), (1, 0))
 
+    def test_bootstrap_thread_survives_foreign_and_malformed_messages(self):
+        mgr = object.__new__(NixlKVManager)
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.kv_args = SimpleNamespace(engine_rank=0)
+        mgr.request_status = {1: KVPoll.Bootstrapping}
+        mgr.transfer_infos = {}
+        mgr.req_to_decode_prefix_len = {}
+        mgr.is_mla_backend = False
+        mgr.enable_staging = False
+        mgr.transfer_queues = [SimpleNamespace(put=MagicMock())]
+        mgr.deferred_bootstrap = DeferredBootstrap(8)
+        mgr._prefill_unique_rank = MagicMock(return_value=0)
+        mgr._send_multipart_locked = MagicMock()
+        mgr._on_transfer_info_ready = MagicMock()
+
+        mgr.server_socket = SimpleNamespace(
+            recv_multipart=MagicMock(
+                side_effect=[
+                    # Empty multipart frame
+                    [],
+                    # Foreign TCP / port-scanner traffic without NixlMsgGuard
+                    [b"GET / HTTP/1.1\r\n\r\n"],
+                    # Malformed/truncated frame with valid GUARD prefix
+                    [GUARD, b"not_an_int_room"],
+                    # Subsequent valid transfer info must still be processed
+                    [GUARD, b"1", b"decode", b"2", b"agent"]
+                    + [np.array([5], np.int32).tobytes(), b"0", b"1"],
+                    SystemExit(),
+                ]
+            )
+        )
+        threads = []
+        uncaught = []
+        real_thread = threading.Thread
+
+        def make_thread(target):
+            def run():
+                try:
+                    target()
+                except SystemExit:
+                    pass
+                except Exception as exc:
+                    uncaught.append(exc)
+
+            threads.append(real_thread(target=run))
+            return threads[-1]
+
+        with patch.object(threading, "Thread", side_effect=make_thread):
+            mgr._start_bootstrap_thread()
+        threads[0].join(5)
+        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(uncaught, [])
+        self.assertIn(1, mgr.transfer_infos)
+        mgr._on_transfer_info_ready.assert_called_once_with(1)
+
 
 if __name__ == "__main__":
     unittest.main()
