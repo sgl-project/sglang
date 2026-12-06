@@ -554,6 +554,12 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     def _resolve_allgather_row_sizes(self, local_rows: int, group, device) -> list[int]:
         forward = get_forward()
+        if forward.ascend_allgather_capture_uniform:
+            # Capture: every rank runs the same bucket, so the layout is
+            # uniform. Derive per-rank rows from the live tensor — the FFN
+            # entry may slice the bucket over attention TP, so the local
+            # count is not the bucket size.
+            return [local_rows] * dist.get_world_size(group)
         row_sizes = forward.ascend_allgather_row_sizes
         if row_sizes is None:
             batch = forward.forward_batch
