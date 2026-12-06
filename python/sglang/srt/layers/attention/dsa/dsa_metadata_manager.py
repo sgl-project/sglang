@@ -316,3 +316,76 @@ class DSAMetadataManagementMixin:
             dst_plan.effective_n_per_batch.copy_(src_plan.effective_n_per_batch)
         if dst_plan.pool_topk_v2_plan is not None:
             dst_plan.pool_topk_v2_plan.copy_(src_plan.pool_topk_v2_plan)
+
+
+def dsa_metadata_copy_jit_prewarm_builders(inputs) -> list:
+    """`jit_prewarm` provider: the fused metadata copy modules of the DSA draft.
+
+    ``DeepseekSparseAttnMultiStepBackend`` replays its CUDA graphs with these
+    modules. The keys come from the replay choices, which are known from the config:
+    ``has_real_page_table`` is ``page_size // index_kpool > 1``, ``has_flashmla``
+    is the ``flashmla_kv`` decode backend, and the step count picks the multi copy
+    (first 3 backends) and the single DECODE copy (the other backends).
+    """
+    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+        _jit_fused_metadata_copy_module,
+        _jit_fused_metadata_copy_multi_module,
+    )
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        get_dsa_index_topk,
+        is_deepseek_dsa,
+    )
+    from sglang.srt.runtime_context import (
+        attention_backends,
+        get_exec,
+        get_schedule,
+        get_spec,
+    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    hf_config = inputs.model_config.hf_config
+    spec = get_spec()
+    draft_backends = (
+        {spec.speculative_draft_attention_backend}
+        if spec.speculative_draft_attention_backend is not None
+        else set(attention_backends())
+    )
+    num_steps = spec.speculative_num_steps or 0
+    if (
+        not is_cuda()
+        or not SpeculativeAlgorithm.from_string(spec.speculative_algorithm).is_eagle()
+        or not is_deepseek_dsa(hf_config)
+        or "dsa" not in draft_backends
+        or get_exec().graph.disable_cuda_graph
+        or num_steps < 2
+    ):
+        return []
+
+    index_kpool = get_dsa_index_kpool(hf_config)
+    page_size = get_schedule().page_size // index_kpool
+    has_real_page_table = page_size > 1
+    has_flashmla = get_exec().kernel.dsa_decode_backend == "flashmla_kv"
+    use_multi = (
+        num_steps > 3
+        and not getattr(hf_config, "dsa_draft_attends_to_own_chain", False)
+        and not kpool_metadata_fusion_supported(
+            index_kpool, page_size, get_dsa_index_topk(hf_config)
+        )
+    )
+    builders = []
+    if use_multi:
+        builders.append(
+            partial(
+                _jit_fused_metadata_copy_multi_module,
+                has_real_page_table,
+                has_flashmla,
+            )
+        )
+    if not use_multi or num_steps > 4:
+        builders.append(
+            partial(
+                _jit_fused_metadata_copy_module, 0, has_real_page_table, has_flashmla
+            )
+        )
+    return builders

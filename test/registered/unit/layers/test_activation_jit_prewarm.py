@@ -1,0 +1,49 @@
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.srt.layers import activation
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _inputs(dtype=torch.bfloat16, hidden_act="silu"):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=dtype, hf_text_config=SimpleNamespace(hidden_act=hidden_act)
+        )
+    )
+
+
+class TestActivationJitPrewarmProvider(unittest.TestCase):
+    def test_builds_fast_math_module_of_model_dtype(self):
+        from sglang.kernels.ops.activation.activation import activation_module
+
+        with mock.patch.object(activation, "_is_cuda", True):
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(dtype=dtype):
+                    (builder,) = activation.activation_jit_prewarm_builders(
+                        _inputs(dtype)
+                    )
+                    self.assertIs(builder.func, activation_module)
+                    self.assertEqual(builder.args, (dtype,))
+                    self.assertEqual(builder.keywords, {"fast_math": True})
+
+    def test_skips_unsupported_configs(self):
+        with mock.patch.object(activation, "_is_cuda", True):
+            self.assertEqual(
+                activation.activation_jit_prewarm_builders(_inputs(torch.float32)), []
+            )
+            self.assertEqual(
+                activation.activation_jit_prewarm_builders(_inputs(hidden_act=None)),
+                [],
+            )
+        with mock.patch.object(activation, "_is_cuda", False):
+            self.assertEqual(activation.activation_jit_prewarm_builders(_inputs()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
