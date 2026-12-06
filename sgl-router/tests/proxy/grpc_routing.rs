@@ -261,6 +261,7 @@ fn router_ctx_with(
             dp_ranks: 2,
             grpc_port,
             supports_inline_system: false,
+            prefill_answers_alone: false,
         };
         registry
             .add_with_cb(spec, Some(Default::default()), profile)
@@ -739,11 +740,13 @@ async fn errors_arrive_as_grpc_status() {
         })
         .start()
         .await;
-    let mut client = serve_grpc(router_ctx(&[
+    let mut ctx = router_ctx(&[
         (WorkerMode::Plain, "http://127.0.0.1:1", Some(port)),
         (WorkerMode::Plain, "http://127.0.0.1:2", None),
-    ]))
-    .await;
+    ]);
+    // Each worker's own status must reach the client, so no retry.
+    Arc::get_mut(&mut ctx).unwrap().config.proxy.max_attempts = std::num::NonZeroU32::MIN;
+    let mut client = serve_grpc(ctx).await;
     let mut codes = Vec::new();
     for _ in 0..2 {
         codes.push(
