@@ -569,6 +569,182 @@ class TestFusedMarlinMoe(CustomTestCase):
                         marlin_output, torch_output, atol=5e-2, rtol=0
                     )
 
+    def test_non_gated_moe_cache2_inplace_lifetime(self):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        import sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe as marlin_mod
+        from sglang.srt.layers.moe.topk import fused_topk_torch_native
+
+        e, n, k, topk = 4, 1024, 1024, 4
+        dtype = torch.float16
+        w1_dummy = torch.zeros((e, k // 16, n * 2), dtype=torch.int32)
+        w2_dummy = torch.zeros((e, n // 16, k * 2), dtype=torch.int32)
+        s1_dummy = torch.ones((e, k // 128, n), dtype=dtype)
+        s2_dummy = torch.ones((e, n // 128, k), dtype=dtype)
+
+        def fake_marlin_gemm(a, c, *args, size_m=0, size_n=0, size_k=0, **kwargs):
+            # Zero-extra-allocation GEMM stub writing directly into preallocated c
+            out_view = c.view(-1, size_n)
+            if out_view.numel() > 0:
+                src = a.view(-1, size_k)
+                rows = out_view.shape[0]
+                reps = rows // src.shape[0]
+                # Fill deterministically in place with zero temporary allocations
+                cols = min(size_n, size_k)
+                for r in range(reps):
+                    out_view[r::reps, :cols].copy_(src[:, :cols])
+                    out_view[r::reps, :cols].mul_(0.5 + 0.1 * r)
+                    if size_n > size_k:
+                        out_view[r::reps, size_k:].fill_(0.25)
+            return c
+
+        def fake_sum_reduce(inp, out, scale):
+            torch.sum(inp, dim=1, out=out)
+            if scale != 1.0:
+                out.mul_(scale)
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    marlin_mod, "moe_wna16_marlin_gemm", side_effect=fake_marlin_gemm
+                )
+            )
+            if torch.cuda.get_device_capability()[0] < 8:
+                stack.enter_context(
+                    patch.object(
+                        marlin_mod, "moe_sum_reduce", side_effect=fake_sum_reduce
+                    )
+                )
+            for act_name in ("relu2", "silu"):
+                for m in (1, 17, 2048):
+                    a = torch.randn((m, k), dtype=dtype)
+                    sc = torch.randn((m, e), dtype=dtype)
+                    tw, ti = fused_topk_torch_native(a, sc, topk, False)
+                    if m == 2048:
+                        fused_marlin_moe(
+                            a, w1_dummy, w2_dummy, s1_dummy, s2_dummy, sc, tw, ti,
+                            num_bits=4, quant_type_id=scalar_types.uint4b8.id,
+                            is_k_full=True, activation=act_name, is_gated=False,
+                        )
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                        torch.cuda.reset_peak_memory_stats()
+                        base = torch.cuda.memory_allocated()
+                    out = fused_marlin_moe(
+                        a, w1_dummy, w2_dummy, s1_dummy, s2_dummy, sc, tw, ti,
+                        num_bits=4, quant_type_id=scalar_types.uint4b8.id,
+                        is_k_full=True, activation=act_name, is_gated=False,
+                    )
+                    self.assertEqual(out.shape, (m, k))
+                    if m == 2048:
+                        torch.cuda.synchronize()
+                        peak_delta = torch.cuda.max_memory_allocated() - base
+                        slab_bytes = m * topk * n * 2
+                        self.assertLess(peak_delta, 2.75 * slab_bytes)
+                    del out
+
+    def test_non_gated_moe_activations_and_peak_memory(self):
+        if torch.cuda.get_device_capability()[0] < 8:
+            self.skipTest("Marlin WNA16 GEMM requires SM80+")
+        from sglang.srt.layers.moe.topk import fused_topk_torch_native
+
+        act_fns = {
+            "silu": torch.nn.functional.silu,
+            "relu2": lambda x: torch.square(torch.nn.functional.relu(x)),
+        }
+        e, n, k, topk, group_size = 4, 256, 512, 2, 128
+        for dtype in (torch.float16, torch.bfloat16):
+            w1 = torch.randn((e, n, k), dtype=dtype) / 10
+            w2 = torch.randn((e, k, n), dtype=dtype) / 10
+            w_ref1_l, qw1_l, s1_l = [], [], []
+            w_ref2_l, qw2_l, s2_l = [], [], []
+            for i in range(e):
+                wr1, qw1, s1, _, _, _ = marlin_quantize(
+                    w1[i].T, scalar_types.uint4b8, group_size, False
+                )
+                wr2, qw2, s2, _, _, _ = marlin_quantize(
+                    w2[i].T, scalar_types.uint4b8, group_size, False
+                )
+                w_ref1_l.append(wr1.T)
+                qw1_l.append(qw1)
+                s1_l.append(s1)
+                w_ref2_l.append(wr2.T)
+                qw2_l.append(qw2)
+                s2_l.append(s2)
+            w_ref1, qw1, s1 = (
+                stack_and_dev(w_ref1_l),
+                stack_and_dev(qw1_l).contiguous(),
+                stack_and_dev(s1_l),
+            )
+            w_ref2, qw2, s2 = (
+                stack_and_dev(w_ref2_l),
+                stack_and_dev(qw2_l).contiguous(),
+                stack_and_dev(s2_l),
+            )
+            for act_name, ref_fn in act_fns.items():
+                for m in (1, 17, 128):
+                    a = torch.randn((m, k), dtype=dtype) / 10
+                    score = torch.randn((m, e), dtype=dtype)
+                    topk_weights, topk_ids = fused_topk_torch_native(
+                        a, score, topk, False
+                    )
+                    got = fused_marlin_moe(
+                        a,
+                        qw1,
+                        qw2,
+                        s1,
+                        s2,
+                        score,
+                        topk_weights,
+                        topk_ids,
+                        num_bits=4,
+                        is_k_full=True,
+                        activation=act_name,
+                        is_gated=False,
+                    )
+                    self.assertEqual(got.shape, (m, k))
+                    if m > 0:
+                        ref = torch_moe(a, w_ref1, w_ref2, score, topk, activation=ref_fn)
+                        torch.testing.assert_close(got, ref, atol=5e-2, rtol=0)
+
+        # Verify relu2 non-gated writes into intermediate_cache2 without extra [M*topk, N] temps.
+        m_big, topk_big, n_big, k_big = 2048, 4, 1024, 1024
+        w1_b = torch.randn((e, n_big, k_big), dtype=torch.bfloat16) / 20
+        w2_b = torch.randn((e, k_big, n_big), dtype=torch.bfloat16) / 20
+        qw1_b = stack_and_dev(
+            [marlin_quantize(w1_b[i].T, scalar_types.uint4b8, 128, False)[1] for i in range(e)]
+        ).contiguous()
+        s1_b = stack_and_dev(
+            [marlin_quantize(w1_b[i].T, scalar_types.uint4b8, 128, False)[2] for i in range(e)]
+        )
+        qw2_b = stack_and_dev(
+            [marlin_quantize(w2_b[i].T, scalar_types.uint4b8, 128, False)[1] for i in range(e)]
+        ).contiguous()
+        s2_b = stack_and_dev(
+            [marlin_quantize(w2_b[i].T, scalar_types.uint4b8, 128, False)[2] for i in range(e)]
+        )
+        a_b = torch.randn((m_big, k_big), dtype=torch.bfloat16) / 10
+        sc_b = torch.randn((m_big, e), dtype=torch.bfloat16)
+        tw_b, ti_b = fused_topk_torch_native(a_b, sc_b, topk_big, False)
+        fused_marlin_moe(
+            a_b, qw1_b, qw2_b, s1_b, s2_b, sc_b, tw_b, ti_b,
+            num_bits=4, is_k_full=True, activation="relu2", is_gated=False,
+        )
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        out_b = fused_marlin_moe(
+            a_b, qw1_b, qw2_b, s1_b, s2_b, sc_b, tw_b, ti_b,
+            num_bits=4, is_k_full=True, activation="relu2", is_gated=False,
+        )
+        torch.cuda.synchronize()
+        peak_delta = torch.cuda.max_memory_allocated() - base
+        del out_b
+        slab_bytes = m_big * topk_big * n_big * 2  # 16 MiB per [M*topk, N] bf16 slab
+        self.assertLess(peak_delta, 2.75 * slab_bytes)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

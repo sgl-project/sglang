@@ -332,11 +332,6 @@ def fused_marlin_moe(
             f"quant_type_id {scalar_type1} does not have {num_bits} bits"
         )
 
-    intermediate_cache2 = torch.empty(
-        (M * topk_ids.shape[1], N),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
-    )
     intermediate_cache13 = torch.empty(
         (M * topk * max(gemm1_n, K),),
         device=hidden_states.device,
@@ -386,6 +381,12 @@ def fused_marlin_moe(
         is_zp_float=False,
     )
 
+    intermediate_cache2 = torch.empty(
+        (M * topk_ids.shape[1], N),
+        device=hidden_states.device,
+        dtype=hidden_states.dtype,
+    )
+
     if activation == "silu" and is_gated and gemm1_alpha is not None:
         if clamp_limit is None:
             raise ValueError("GPT-OSS Marlin activation requires clamp_limit.")
@@ -416,9 +417,12 @@ def fused_marlin_moe(
     elif activation == "gelu_tanh" and is_gated:
         gelu_tanh_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
     elif activation == "silu" and not is_gated:
-        intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
+        torch.ops.aten.silu.out(
+            intermediate_cache1.view(-1, N), out=intermediate_cache2
+        )
     elif activation == "relu2" and not is_gated:
-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+        torch.clamp_min(intermediate_cache1.view(-1, N), 0, out=intermediate_cache2)
+        intermediate_cache2.square_()
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
@@ -455,6 +459,7 @@ def fused_marlin_moe(
         use_fp32_reduce=True,
         is_zp_float=False,
     ).view(-1, topk, K)
+    del intermediate_cache2
 
     if no_combine:
         return intermediate_cache3
