@@ -70,7 +70,7 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -516,6 +516,15 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # PP external linker: the prefix PP0 found restorable on every stage,
+        # which later stages reuse instead of probing the store. None outside PP.
+        self.external_cache_hit_length: Optional[int] = None
+        self.pp_external_boundary_frozen = False
+        # Where the part of that prefix PP0 found in the store starts, or None.
+        self.external_cache_store_start: Optional[int] = None
+        # Prefix end whose load verdict the PP ring still owes this request.
+        self.pp_linker_verdict_end = 0
+        self.pp_linker_verdict_pending = False
         # The branching point seqlen to track mamba state. If set, given by prefix
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
@@ -525,6 +534,8 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # Prefix end restorable from the external store, looked up once for ranking.
+        self.external_hit_end: Optional[int] = None
         # gamma-Ada step clock when a sort pass first saw it (tp or pp > 1); kept on retraction.
         self.uniboost_first_seen_step: Optional[int] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
@@ -875,6 +886,12 @@ class Req(ReqDllmMixin):
         # overallocated range and are reclaimed by release_kv_cache. #22373.
         if get_serving().strip_thinking_cache and self.reasoning_tokens > 0:
             return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+        # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
+        # KV decode computed for output tokens (e.g. written by a verify step with
+        # its own quantization scales) is freed as overallocated, so a later turn
+        # gets prefill's KV for those tokens, as without the decode radix cache.
+        if get_disagg().disaggregation_decode_radix_cache_prompt_only:
+            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
         if self.finished_len is None:
             return self.kv.kv_committed_len
         # A verify step commits a whole accepted chunk, so output_ids can run
@@ -1170,6 +1187,11 @@ class Req(ReqDllmMixin):
                     self.multimodal_inputs.mrope_positions, len(self.output_ids)
                 )
             )
+
+    def pp_linker_owed_verdict_end(self) -> int:
+        if self.external_cache_store_start is None:
+            return 0
+        return self.external_cache_hit_length or 0
 
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
@@ -1474,6 +1496,7 @@ class Req(ReqDllmMixin):
         self.last_node = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.external_hit_end = None
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
@@ -1491,6 +1514,9 @@ class Req(ReqDllmMixin):
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        # A retracted request may load its published boundary again.
+        self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
+        self.pp_linker_verdict_pending = False
 
         # When using input_embeds, we cannot easily mix the original input embeddings
         # with the newly generated output token IDs during re-prefill of retracted request.

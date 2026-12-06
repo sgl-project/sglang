@@ -606,7 +606,6 @@ class MoeFlags(_FlagGroupBase):
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
-    quantization: str | None = None
 
 
 class DpFlags(_FlagGroupBase):
@@ -2100,6 +2099,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def published_quantization() -> Optional[str]:
+    """The launch's resolved quantization method, independent of model scope.
+    Unlike ``get_model().quantization``, this never answers for a draft."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(get_server_args(), "quantization")
 
 
 def reports_expert_balancedness() -> bool:
