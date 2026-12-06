@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+from importlib.util import find_spec
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -248,6 +249,13 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _fa4_page_constraint)
 
     # AMD platforms backends
+    if "aiter" in attention_backends_of(resolved_view(server_args)) and (
+        find_spec("aiter") is None
+    ):
+        raise ValueError(
+            "The aiter attention backend requires the aiter package, which is only "
+            "available on ROCm. Install aiter or choose a different attention backend."
+        )
     if resolved_view(server_args).attention_backend == "aiter":
         if model_config.context_len > 8192:
             # Check whether the operator supplied a memory fraction using
