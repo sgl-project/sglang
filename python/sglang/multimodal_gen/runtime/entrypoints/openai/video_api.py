@@ -610,6 +610,11 @@ async def create_video(
                     for key, value in extra_from_form.items()
                     if key not in request_field_names
                 }
+                # Let the request schema supply its default when duration is omitted.
+                # Model hooks can then honor their own duration via model_fields_set.
+                seconds_val = form_value("seconds", seconds)
+                if seconds_val is not None:
+                    extra_request_fields["seconds"] = seconds_val
                 fps_val = form_value("fps", fps)
                 num_frames_val = form_value("num_frames", num_frames)
                 width_val = form_value("width", width)
@@ -635,7 +640,6 @@ async def create_video(
                     num_outputs_per_prompt=form_value(
                         "num_outputs_per_prompt", num_outputs_per_prompt
                     ),
-                    seconds=form_value("seconds", seconds) or 4,
                     size=form_value("size", size),
                     fps=fps_val,
                     num_frames=num_frames_val,

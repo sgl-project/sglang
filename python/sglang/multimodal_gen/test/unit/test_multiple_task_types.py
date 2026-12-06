@@ -365,6 +365,7 @@ def test_video_transports_keep_selected_task(http_client, multipart):
     else:
         response = client.post("/v1/videos", json=payload)
     assert response.status_code == 200, response.text
+    assert response.json()["seconds"] == "4"
     assert admitted[-1].task_type == Task.F2V
     assert admitted[-1].data_type == DataType.VIDEO
     assert config.task_type == Task.T2V

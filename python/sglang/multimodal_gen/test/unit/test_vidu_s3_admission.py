@@ -197,17 +197,26 @@ def test_avatar_multipart_saves_portrait_and_soundtrack(
     portrait = io.BytesIO()
     Image.new("RGB", (16, 16)).save(portrait, format="PNG")
     audio = io.BytesIO()
-    sf.write(audio, np.zeros(16000), 16000, format="WAV", subtype="FLOAT")
+    sf.write(audio, np.zeros(2 * 16000), 16000, format="WAV", subtype="FLOAT")
     files = {
         "input_reference": ("input.bin", portrait.getvalue(), "image/png"),
         "audio_reference": ("input.bin", audio.getvalue(), "audio/wav"),
     }
-    data = {"prompt": "speak", "num_frames": "25", "size": "128x128"}
+    data = {"prompt": "speak", "size": "128x128"}
     response = client.post("/v1/videos", data=data, files=files)
     assert response.status_code == 200, response.text
     req = queued.pop()
     assert Path(req.image_path).read_bytes() == portrait.getvalue()
+    assert req.num_frames == 49
     assert Path(req.audio_path).read_bytes() == audio.getvalue()
+    for duration in (
+        {"seconds": "1"},
+        {"extra_body": json.dumps({"seconds": 1})},
+        {"seconds": "4", "num_frames": "25"},
+    ):
+        response = client.post("/v1/videos", data={**data, **duration}, files=files)
+        assert response.status_code == 200, response.text
+        assert queued.pop().num_frames == 25
     response = client.post(
         "/v1/videos", data={**data, "audio_path": req.audio_path}, files=files
     )
@@ -239,13 +248,17 @@ def test_editing_multipart_preserves_reference_order(
     ]
     data = {
         "prompt": "edit",
-        "num_frames": "6",
         "size": "128x128",
         "video_path": rotated_clip,
     }
     response = client.post("/v1/videos", data=data, files=files)
     assert response.status_code == 200, response.text
-    assert [Path(path).read_bytes() for path in queued.pop().reference_images] == refs
+    req = queued.pop()
+    assert [Path(path).read_bytes() for path in req.reference_images] == refs
+    assert "num_frames" not in req.extra["explicit_fields"]
+    response = client.post("/v1/videos", data={**data, "seconds": "4"}, files=files)
+    assert response.status_code == 400
+    assert "6 frames at 24 fps" in response.json()["detail"]
     response = client.post(
         "/v1/videos",
         data=data,

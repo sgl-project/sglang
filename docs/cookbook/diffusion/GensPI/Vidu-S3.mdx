@@ -242,7 +242,7 @@ To test whether a prompt change affects only subsequent windows, repeat with the
 
 The video VAE defaults to BF16. Set `--vae-precision` to `bf16`, `fp16`, or `fp32` for both encoding and decoding. Set `--vae-decode-precision` to override decoding separately.
 
-For multipart HTTP uploads, supply `num_frames` explicitly when editing a clip of a different length than four seconds. The shared form endpoint defaults to four seconds when both `num_frames` and `seconds` are omitted.
+With either a JSON request or a multipart upload, omit `num_frames` and `seconds` to edit the full source clip. To edit only the beginning, set `num_frames` or `seconds`. Avatar defaults to 49 frames (two seconds of driving audio plus the initial portrait).
 
 All four variants include their own high-resolution refiner. Leave the optional SGLang postprocessing flags `--enable-frame-interpolation` and `--enable-upscaling` off for Vidu S3.
 
