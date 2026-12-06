@@ -511,6 +511,8 @@ class MediaArtifactCacheMixin:
             not isinstance(feature, torch.Tensor)
             or feature.device.type != "cpu"
             or feature.untyped_storage().nbytes() == feature.nbytes
+            # The cache would refuse it, so the copy would only be thrown away.
+            or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
         ):
             return artifact
         owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))

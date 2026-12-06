@@ -130,6 +130,25 @@ class TestMediaArtifactProcessor(CustomTestCase):
             processor.mm_preprocess_cache.current_size_bytes, 3 * image_bytes
         )
 
+    def test_features_over_the_cache_budget_stay_in_their_batch(self):
+        """A feature larger than the cache budget must not be copied out of its
+        batch only for the cache to reject it."""
+        processor = _BatchedTensorProcessor()
+        image_bytes = processor.image_numel * 4
+        processor.mm_preprocess_cache = MultimodalPreprocessCache(image_bytes - 1)
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"\x01first", b"\x02second"])
+            )
+        finally:
+            processor.close()
+
+        for artifact in artifacts:
+            self.assertEqual(
+                artifact.feature.untyped_storage().nbytes(), 2 * image_bytes
+            )
+        self.assertEqual(processor.mm_preprocess_cache.current_size_bytes, 0)
+
     def test_kimi_k3_decoder_preserves_alpha_for_background_compositing(self):
         """Cache misses must keep alpha for K3's post-resize background fill."""
         import torch
