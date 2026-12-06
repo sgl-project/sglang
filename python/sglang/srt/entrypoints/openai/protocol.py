@@ -351,6 +351,9 @@ class CompletionRequest(PDRoutingFields):
     stream_options: Optional[StreamOptions] = None
     suffix: Optional[str] = None
     temperature: float = 1.0
+    thinking_temperature: Optional[float] = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
     top_p: float = 1.0
     user: Optional[str] = None
     return_hidden_states: Union[bool, Literal["last"]] = False
@@ -961,6 +964,9 @@ class ChatCompletionRequest(PDRoutingFields):
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
     temperature: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
+    thinking_temperature: Optional[float] = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
     top_p: Optional[float] = None
     user: Optional[str] = None
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
@@ -1296,6 +1302,8 @@ class ChatCompletionRequest(PDRoutingFields):
             "spaces_between_special_tokens": spaces_between_special_tokens,
             "watermark": self.watermark,
         }
+        if self.thinking_temperature is not None:
+            sampling_params["thinking_temperature"] = self.thinking_temperature
 
         forces_tool_call = (
             tool_call_constraint is not None
@@ -2091,6 +2099,9 @@ class ResponsesRequest(PDRoutingFields):
     store: Optional[bool] = True
     stream: Optional[bool] = False
     temperature: Optional[float] = None
+    thinking_temperature: Optional[float] = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
     text: Optional[ResponseTextConfig] = None
     tool_choice: Union[Literal["auto", "required", "none"], Dict[str, Any]] = "auto"
     tools: List[ResponseTool] = Field(default_factory=list)
@@ -2297,6 +2308,8 @@ class ResponsesRequest(PDRoutingFields):
             "presence_penalty": self.presence_penalty,
             "stop": self.stop if stop is None else stop,
         }
+        if self.thinking_temperature is not None:
+            params["thinking_temperature"] = self.thinking_temperature
         if self.top_k is not None:
             params["top_k"] = self.top_k
         if self.min_p is not None:

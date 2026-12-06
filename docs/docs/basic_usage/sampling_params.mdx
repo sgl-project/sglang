@@ -347,6 +347,27 @@ Please refer to our dedicated guide on [constrained decoding](../advanced_featur
 
 Invalid sampling parameters are rejected with HTTP 400 before the request is scheduled. With `stream` set to `true`, the error is instead sent as a `data: {"error": ...}` server-sent event followed by `data: [DONE]`, under HTTP 200. SGLang deliberately does not impose OpenAI's limits of `temperature <= 2` or `top_logprobs <= 20`.
 
+### Phase-aware reasoning temperature
+
+Set `thinking_temperature` (a finite, non-negative number) alongside `temperature`
+to use separate temperatures inside and outside the reasoning delimiters configured
+by `--reasoning-parser`. For example, `{"thinking_temperature": 0.9, "temperature": 0}`
+samples reasoning tokens at 0.9 and final-answer tokens greedily. The same
+`top_k`, `top_p`, and `min_p` apply to both phases except that a zero temperature
+selects greedy decoding for that phase only. The prompt's last complete delimiter
+determines the initial phase; each subsequent complete delimiter switches the phase
+for the next token, including across multiple reasoning blocks. If the model
+does not emit an opening delimiter and the prompt does not contain one, it starts
+in the output phase.
+
+This parameter is supported by the Python frontend's native `/generate`
+sampling parameters and OpenAI Chat Completions, Completions, and Responses APIs.
+It requires explicit token-delimited reasoning and ordinary autoregressive
+generation; speculative decoding, diffusion LLMs, pipeline parallelism,
+attention data parallelism, prefill/decode disaggregation, MLX, beam search,
+and watermarking are currently unsupported. Overlap scheduling processes the
+previous result before the next launch for requests using this option.
+
 ## Examples
 
 ### Normal

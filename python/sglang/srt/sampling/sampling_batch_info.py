@@ -118,6 +118,7 @@ class SamplingBatchInfo:
     watermark: Optional[WatermarkRows] = None
     # The rows' logit_bias entries, None unless some row has a logit_bias.
     logit_bias: Optional[LogitBiasRows] = None
+    has_thinking_temperature: bool = False
 
     # The stages' inputs, built from the step's requests.
     # The step's grammar objects, None when no request has one (see grammar_mask.py).
@@ -167,6 +168,10 @@ class SamplingBatchInfo:
         """
         for name, value in zip(rows._fields, rows):
             setattr(self, name, value)
+
+        active_top_ks = None
+        if self.has_thinking_temperature:
+            active_top_ks = self.update_phase_temperatures(reqs)
 
         grammars = [r.grammar for r in reqs]
         self.grammars = grammars if any(grammars) else None
@@ -224,7 +229,18 @@ class SamplingBatchInfo:
             self.sampling_mask_batch_indices = None
             self.sampling_support_logprobs_capture_indices = None
         self.sampling_mask_top_ks = (
-            [r.sampling_params.top_k if r.return_sampling_mask else 1 for r in reqs]
+            [
+                (
+                    (
+                        active_top_ks[i]
+                        if active_top_ks is not None
+                        else r.sampling_params.top_k
+                    )
+                    if r.return_sampling_mask
+                    else 1
+                )
+                for i, r in enumerate(reqs)
+            ]
             if mask_rows
             else None
         )
@@ -239,6 +255,31 @@ class SamplingBatchInfo:
             sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
             seeded=self.sampling_seeds is not None,
         )
+
+    def update_phase_temperatures(self, reqs: List[Req]) -> List[int]:
+        """Build launch-private rows; never mutate DecodeRows' cached tensors."""
+        active = [
+            (
+                r.thinking_phase.active_params(
+                    r.sampling_params, r.origin_input_ids, r.output_ids
+                )
+                if r.thinking_phase is not None
+                else (r.sampling_params.temperature, r.sampling_params.top_k)
+            )
+            for r in reqs
+        ]
+        temperatures, top_ks = zip(*active)
+        self.temperatures = async_h2d(
+            list(temperatures), dtype=torch.float32, device=self.device
+        ).view(-1, 1)
+        self.top_ks = async_h2d(list(top_ks), dtype=torch.int32, device=self.device)
+        self.facts = SamplingFacts.from_top_ks(
+            min(top_ks),
+            max(top_ks),
+            need_top_p=self.facts.need_top_p,
+            need_min_p=self.facts.need_min_p,
+        )
+        return list(top_ks)
 
     def copy_for_forward(self):
         if type(self) is SamplingBatchInfo:

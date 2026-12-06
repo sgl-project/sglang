@@ -262,6 +262,10 @@ pub struct SamplingParams {
     /// strip that wrapper from its own grammar, so it is a pipeline output only.
     #[serde(skip_deserializing)]
     pub ebnf_full_assistant: bool,
+    /// Python tokenizer-manager feature; rejected by the Rust frontend until
+    /// it can resolve the server's reasoning delimiters.
+    #[serde(default)]
+    pub thinking_temperature: Option<f64>,
 }
 
 impl Default for SamplingParams {
@@ -304,6 +308,7 @@ impl Default for SamplingParams {
             stop_regex_max_len: 0,
             is_normalized: false,
             ebnf_full_assistant: false,
+            thinking_temperature: None,
         }
     }
 }
@@ -451,6 +456,11 @@ impl SamplingParams {
     /// Python `verify(vocab_size)` — the same ranges, messages and mutual
     /// exclusions, plus the rust-server `n == 1` restriction.
     fn verify(&self, vocab_size: u64) -> Result<(), Error> {
+        if self.thinking_temperature.is_some() {
+            return Err(bad(
+                "thinking_temperature currently requires the Python frontend".into(),
+            ));
+        }
         if let Some(beam_width) = self.beam_width
             && beam_width < 1
         {
@@ -788,6 +798,7 @@ mod tests {
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
+        "thinking_temperature",
     ];
 
     /// Every field reaches the wire, at the position Python expects.

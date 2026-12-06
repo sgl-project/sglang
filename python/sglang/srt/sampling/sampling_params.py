@@ -220,6 +220,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     is_normalized: bool = False  # set by normalize()
     ebnf_full_assistant: bool = False
 
+    # Appended to preserve the positional scheduler IPC representation.
+    thinking_temperature: Optional[float] = None
+
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
         # (e.g. /generate) can pass null without crashing verify().
@@ -274,7 +277,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.structural_tag = self.structural_tag or None
 
         # Process some special cases
-        if 0 <= self.temperature < _SAMPLING_EPS:
+        if self.thinking_temperature is None and 0 <= self.temperature < _SAMPLING_EPS:
             # top_k = 1 means greedy sampling
             self.temperature = 1.0
             self.top_k = 1
@@ -288,6 +291,14 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         if not math.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError(
                 f"temperature must be a non-negative finite number, got {self.temperature}."
+            )
+        if self.thinking_temperature is not None and (
+            not math.isfinite(self.thinking_temperature)
+            or self.thinking_temperature < 0.0
+        ):
+            raise ValueError(
+                "thinking_temperature must be a non-negative finite number, "
+                f"got {self.thinking_temperature}."
             )
         if not 0.0 < self.top_p <= 1.0:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}.")

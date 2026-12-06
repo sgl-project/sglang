@@ -80,6 +80,7 @@ from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, ge
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.thinking_temperature import ThinkingPhase
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -444,6 +445,7 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.thinking_phase = ThinkingPhase.from_params(sampling_params)
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the

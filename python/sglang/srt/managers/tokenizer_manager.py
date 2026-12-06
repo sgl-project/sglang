@@ -233,6 +233,7 @@ from sglang.srt.sampling.sampling_params import (
     SamplingParams,
     validate_custom_params,
 )
+from sglang.srt.sampling.thinking_temperature import resolve_thinking_delimiters
 from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
 from sglang.srt.server_args import (
     PortArgs,
@@ -2206,6 +2207,32 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"got {logprob_start_len!r}."
             )
 
+    def _configure_thinking_temperature(self, params: SamplingParams) -> None:
+        # The phase must be selected from the committed output prefix before
+        # sampling. Other generation paths may predict multiple tokens or keep
+        # a separate output history, so reject rather than silently mis-sample.
+        if (
+            get_spec().speculative_algorithm is not None
+            or get_exec().dllm.dllm_algorithm is not None
+            or get_parallel().pp_size > 1
+            or get_parallel().attn_dp_enabled
+            or get_disagg().disaggregation_mode != "null"
+            or envs.SGLANG_USE_MLX.get()
+            or (params.beam_width or 1) > 1
+            or watermark_request_enabled(params)
+        ):
+            raise ValueError(
+                "thinking_temperature currently requires ordinary autoregressive "
+                "generation without speculative decoding, dLLM, PP, attention DP, "
+                "PD disaggregation, MLX, beam search or watermarking."
+            )
+        resolve_thinking_delimiters(
+            params,
+            get_serving().reasoning_parser,
+            self.tokenizer,
+            self.model_config.token_id_vocab_size,
+        )
+
     def _create_tokenized_object(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2245,6 +2272,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.token_id_vocab_size)
         _validate_watermark_request(sampling_params)
+        if sampling_params.thinking_temperature is not None:
+            self._configure_thinking_temperature(sampling_params)
 
         # Build return object
         if isinstance(obj, GenerateReqInput):

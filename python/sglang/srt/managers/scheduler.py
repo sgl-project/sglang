@@ -2543,8 +2543,14 @@ class Scheduler(
                 return True
 
         # No sampling barrier hands the next sample this result's FSM or tokens.
+        # Phase-aware sampling must see the previous token before selecting
+        # the next launch's temperature.
         return (
-            last_batch.grammar_needs_sync()
+            (
+                last_batch.sampling_info is not None
+                and last_batch.sampling_info.has_thinking_temperature
+            )
+            or last_batch.grammar_needs_sync()
             or last_batch.custom_logit_processor_needs_sync(
                 mixed_chunk=self.is_mixed_chunk
             )

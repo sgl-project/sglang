@@ -133,6 +133,7 @@ class RequestRetirer:
             )
         else:
             resumable = req.resumable_by_rebootstrap
+        self.sampling_params_pool.forget_thinking_slot(req)
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
