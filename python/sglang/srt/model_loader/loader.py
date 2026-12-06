@@ -1911,6 +1911,7 @@ class PreshardedModelLoader(DefaultModelLoader):
 
         from sglang.srt.layers.dp_attention import get_moe_cp_size
         from sglang.srt.layers.moe.utils import (
+            MoeRunnerBackend,
             get_moe_a2a_backend,
             get_moe_runner_backend,
         )
@@ -1935,7 +1936,8 @@ class PreshardedModelLoader(DefaultModelLoader):
             "structural_signature": self._compute_structural_signature(model_config),
         }
         a2a_backend = get_moe_a2a_backend()
-        if get_moe_runner_backend().is_flashinfer_cutedsl() and (
+        runner_backend = get_moe_runner_backend()
+        if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
@@ -1947,6 +1949,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
                 target_device or torch.device(current_platform.device_type)
             )
+        elif runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+            # Presharded files store post-processed scales; equal shapes do not
+            # distinguish raw canonical scales from in-place swizzled atoms.
+            # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
+            shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
         return shard_config
 
     @staticmethod
@@ -3374,10 +3381,20 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 model_config=model_config,
                 device_config=device_config,
             )
+            self._rebind_remote_instance_aliases(model)
         else:
             raise ValueError("Invalid remote instance weight loader backend.")
 
         return model.eval()
+
+    @staticmethod
+    def _rebind_remote_instance_aliases(
+        model: nn.Module, *, allocate_padded: bool = False
+    ) -> None:
+        for module, quant_method in _modules_with_quant_method(model):
+            rebind = getattr(quant_method, "rebind_remote_instance_aliases", None)
+            if rebind is not None:
+                rebind(module, allocate_padded=allocate_padded)
 
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
@@ -3410,6 +3427,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
+            self._rebind_remote_instance_aliases(model, allocate_padded=True)
             post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
             for name, tensor in model.named_parameters():
                 torch.distributed.broadcast(
@@ -3485,6 +3503,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             return False
 
         post_load_weights(model)
+        self._rebind_remote_instance_aliases(model)
 
         return True
 

@@ -164,7 +164,8 @@ class MoeLoraFp8TensorQuantInfo(msgspec.Struct, kw_only=True):
 class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
     """E4M3 or packed E2M1 pairs; E8M0 scales per 32 (MXFP8, MXFP4) or E4M3 per 16
     (NVFP4). W13: [E, S*I, H / elements_per_byte]; W2: [E, H, I / elements_per_byte];
-    scales: checkpoint-form bytes [E, rows, K / sf_vec_size]."""
+    scales: checkpoint-form bytes [E, rows, K / sf_vec_size], or the loader's packed
+    tcgen05 atoms when ``scales_packed``."""
 
     w13_weight: torch.Tensor
     w13_scale: torch.Tensor
@@ -174,10 +175,13 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
+    scales_packed: bool = False
 
     @functools.cached_property
     def packed_scales(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The W13 and W2 block scales in the tcgen05 atom order."""
+        if self.scales_packed:
+            return self.w13_scale.view(-1), self.w2_scale.view(-1)
         from sglang.kernels.ops.lora.moe.quant_blockscaled import pack_scale_atoms
 
         return pack_scale_atoms(self.w13_scale), pack_scale_atoms(self.w2_scale)
@@ -194,28 +198,35 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
         k_multiple: int = 128,
         **extra,
     ):
+        w13_raw = getattr(base_layer, f"w13_{scale_attr}")
+        w2_raw = getattr(base_layer, f"w2_{scale_attr}")
+        w13_swizzled = getattr(base_layer, "w13_blockscale_swizzled", None)
+        w2_swizzled = getattr(base_layer, "w2_blockscale_swizzled", None)
+        scales_packed = w13_swizzled is not None and w2_swizzled is not None
         quant_info = cls(
             w13_weight=base_layer.w13_weight,
-            w13_scale=getattr(base_layer, f"w13_{scale_attr}").view(torch.uint8),
+            w13_scale=(w13_swizzled if scales_packed else w13_raw).view(torch.uint8),
             w2_weight=base_layer.w2_weight,
-            w2_scale=getattr(base_layer, f"w2_{scale_attr}").view(torch.uint8),
+            w2_scale=(w2_swizzled if scales_packed else w2_raw).view(torch.uint8),
             elements_per_byte=elements_per_byte,
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.intermediate_size_per_partition),
             hidden_size=int(base_layer.hidden_size),
+            scales_packed=scales_packed,
             **extra,
         )
         admit_k_tiles(scheme, quant_info, k_multiple)
+        # The checkpoint's scales: swizzling in place keeps their shape.
         for name, scale, rows, k in (
             (
                 "w13_scale",
-                quant_info.w13_scale,
+                w13_raw,
                 quant_info.w13_weight.shape[1],
                 quant_info.hidden_size,
             ),
             (
                 "w2_scale",
-                quant_info.w2_scale,
+                w2_raw,
                 quant_info.hidden_size,
                 quant_info.intermediate_size,
             ),
