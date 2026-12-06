@@ -7381,6 +7381,12 @@ class Scheduler(
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
         result = self.tp_worker.unload_lora_adapter(recv_req)
+        if self.enable_lora_overlap_loading:
+            # Overlapped loads copy on their own stream; reusing the freed slot
+            # must wait for the clear above.
+            self.lora_overlap_loader.load_stream.wait_stream(
+                self.device_module.current_stream()
+            )
         return result
 
     def init_weights_send_group_for_remote_instance(

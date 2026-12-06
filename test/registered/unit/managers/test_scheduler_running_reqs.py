@@ -835,6 +835,47 @@ class TestPendingPrefillAdmission(CustomTestCase):
         self.assertEqual(self._admit(), [b])
         s.request_retirer.release(b, checkpoint=False)
 
+    def test_overlap_load_into_an_unloaded_slot_waits_for_its_clear(self):
+        """Unloading A clears its slot on the scheduler's stream; B's overlapped
+        copy into that slot must be ordered after the clear."""
+        s = self.s
+        b = _req("B")
+        b.lora_id = "B"
+        b.sampling_params.max_new_tokens = 1
+        self._enable_lora(slots=1)
+        manager = s.tp_worker.model_runner.lora_manager
+        manager.configs = {}
+        manager.create_lora_update_result = Mock()
+        events = []
+        manager.memory_pool._clear_buffer_slot_for_base = lambda index: events.append(
+            ("clear", index)
+        )
+        manager.memory_pool.load_lora_weight_to_buffer = lambda uid, index, *args: (
+            events.append(("load", uid, index))
+        )
+        load_stream = s.lora_overlap_loader.load_stream
+        load_stream.wait_stream.side_effect = lambda stream: events.append(
+            ("wait", stream)
+        )
+        s.tp_worker.unload_lora_adapter = lambda req: manager._unload_lora_adapter(
+            SimpleNamespace(lora_id="A")
+        )
+        s.forward_stream = s.schedule_stream = object()
+        s.device_module = MagicMock()
+
+        Scheduler.unload_lora_adapter(s, None)
+        move([b], s.waiting_queue)
+        self.assertEqual(self._admit(), [b])
+        self.assertEqual(
+            events,
+            [
+                ("clear", 0),
+                ("wait", s.device_module.current_stream()),
+                ("load", "B", 0),
+            ],
+        )
+        s.request_retirer.release(b, checkpoint=False)
+
 
 class TestRunningReqsHooks(CustomTestCase):
     def setUp(self):
