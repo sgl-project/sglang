@@ -18,6 +18,7 @@ from sglang.srt.configs.inkling2 import Inkling2ModelConfig
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+from sglang.srt.layers.quantization.unquant import Bf16GemmBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models.inkling2 import (
@@ -25,6 +26,7 @@ from sglang.srt.models.inkling2 import (
     Inkling2LogitsProcessor,
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
+from sglang.srt.models.inkling_common import inkling2_attn as attn_mod
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_attn import (
     SLICED_QKVR_MIN_TOKENS,
@@ -1114,6 +1116,27 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
         assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual)
         for got, want in zip(actual, expected, strict=True):
             assert torch.equal(got, want)
+
+        stacked_rows = []
+        stacked_forward = attn.kvqr.forward
+
+        def _record_forward(x):
+            stacked_rows.append(x.shape[0])
+            return stacked_forward(x)
+
+        with (
+            override_platform(is_sm90=True, is_sm120=False),
+            monkeypatch.context() as mp,
+        ):
+            mp.setattr(attn_mod, "get_bf16_gemm_backend", lambda: Bf16GemmBackend.TORCH)
+            mp.setattr(attn.kvqr, "forward", _record_forward)
+            for min_tokens, rows in ((m_min, []), (m_min + 1, [3 * m_min])):
+                mp.setattr(attn, "sm90_sliced_qkvr_min_tokens", min_tokens)
+                stacked_rows.clear()
+                actual = attn._project_sources(src_min)
+                assert stacked_rows == rows
+                for got, want in zip(actual, expected, strict=True):
+                    assert torch.equal(got, want)
     with torch.enable_grad():
         assert not attn._can_slice_qkvr_prefill(
             sources=AttentionSources(xq_c.clone().requires_grad_(True), xk_c, xv_c),
@@ -1167,6 +1190,27 @@ def test_qkvr_3slice_prefill_parity_and_guards(monkeypatch):
 
         if torch.cuda.is_available():
             _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch)
+
+
+def test_sliced_qkvr_gate_by_platform_and_backend(monkeypatch):
+    """SM90 slices under the auto and torch BF16 backends only, SM12x keeps its auto-only
+    gate, other platforms and batch-invariant mode keep the stacked GEMM."""
+    with _qkvr_target() as (_, attn):
+        sm90 = attn.sm90_sliced_qkvr_min_tokens
+        for facts, backend, want in (
+            ({"is_sm90": True}, Bf16GemmBackend.AUTO, sm90),
+            ({"is_sm90": True}, Bf16GemmBackend.TORCH, sm90),
+            ({"is_sm90": True}, Bf16GemmBackend.GEMV, None),
+            ({"is_sm120": True}, Bf16GemmBackend.AUTO, SLICED_QKVR_MIN_TOKENS),
+            ({"is_sm120": True}, Bf16GemmBackend.TORCH, None),
+            ({}, Bf16GemmBackend.AUTO, None),
+        ):
+            monkeypatch.setattr(attn_mod, "get_bf16_gemm_backend", lambda b=backend: b)
+            with override_platform(**{"is_sm90": False, "is_sm120": False, **facts}):
+                assert attn._sliced_qkvr_min_tokens() == want
+        assert attn._can_use_qkvr_fast_path()
+        monkeypatch.setattr(attn_mod, "is_batch_invariant_mode_enabled", lambda: True)
+        assert not attn._can_use_qkvr_fast_path()
 
 
 def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
