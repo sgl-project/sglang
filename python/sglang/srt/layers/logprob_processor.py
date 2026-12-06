@@ -483,20 +483,44 @@ def compute_spec_logprobs(
     token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
 
-    if (
+    if not (
         batch.sampling_info.facts.all_greedy
         or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
     ):
-        gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
-    else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
             width,
             dim=0,
         )
-        gathered_logprobs = torch.nn.functional.log_softmax(
-            gathered_logits / temperatures, dim=-1
+        gathered_logits = gathered_logits / temperatures
+
+    wants_top = bool(
+        batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums)
+    )
+    wants_ids = bool(
+        batch.token_ids_logprobs
+        and any(x is not None for x in batch.token_ids_logprobs)
+    )
+    if (
+        bs
+        and gathered_logits.is_cuda
+        and torch.version.hip is None
+        and gathered_logits.dtype == torch.float32
+        and not wants_top
+        and not wants_ids
+        and not _deterministic_inference_enabled()
+    ):
+        row_max, row_log_sum = compute_row_log_normalizer(gathered_logits)
+        selected = gathered_logits.gather(1, accept_tokens.long().view(-1, 1)).squeeze(
+            1
         )
+        scores = (selected - row_max) - row_log_sum
+        logits_output.next_token_logprobs = scores.clamp_min(
+            torch.finfo(scores.dtype).min
+        ).view(bs, width)
+        return
+
+    gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
