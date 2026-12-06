@@ -491,3 +491,81 @@ def test_concurrent_avatar_audio_encoders_keep_serial_bits():
     )
     assert serial.shape == (1, 832, 108)
     assert torch.equal(serial, concurrent)
+
+
+def test_avatar_audio_cache_tracks_waveform_and_both_encoders(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    from sglang.multimodal_gen.runtime.cache.conditioning import (
+        ConditioningCache,
+        invalidate_conditioning_caches,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
+        conditioning,
+    )
+
+    modes = {}
+    args = SimpleNamespace(explicit_residency_mode=modes.get)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+        lambda: args,
+    )
+    modules = {
+        name: torch.nn.Linear(1, 1).eval() for name in ("audio_vae", "audio_encoder")
+    }
+    stage = conditioning.ViduS3AudioEncodingStage(modules)
+    cache = ConditioningCache(1024 * 1024)
+    calls = []
+    path = tmp_path / "audio.wav"
+    copy = tmp_path / "copy.wav"
+    wave = torch.linspace(-0.5, 0.5, 48000)
+    sf.write(path, wave.numpy(), 48000)
+    copy.write_bytes(path.read_bytes())
+
+    def encode(wave, duration, vae, speech, device, max_workers):
+        calls.append(duration)
+        return wave[..., :1].mean().expand(1, 832, 1).clone()
+
+    monkeypatch.setattr(conditioning, "_build_avatar_audio", encode)
+
+    def run(path, frames=25, cross_request=True):
+        batch = SimpleNamespace(audio_path=str(path), num_frames=frames, extra={})
+        with torch.inference_mode(), cache.scope(cross_request=cross_request):
+            return stage.forward(batch, args).extra
+
+    first = run(path)
+    original = first["audio_ref"].clone()
+    with torch.inference_mode():
+        first["audio_ref"].zero_()
+    second = run(copy)
+    assert torch.equal(original, second["audio_ref"])
+    assert torch.equal(first["soundtrack"], second["soundtrack"])
+    assert calls == [1.0]
+
+    sf.write(path, -wave.numpy(), 48000)
+    assert not torch.equal(run(path)["audio_ref"], original)
+    run(path, frames=13)
+    assert calls == [1.0, 1.0, 0.5]
+
+    for name, module in modules.items():
+        invalidate_conditioning_caches([module])
+        run(path)
+        run(path)
+        modes[name] = "resident"
+        run(path)
+        del modes[name]
+    assert len(calls) == 7
+
+    run(path, cross_request=False)
+    modules["audio_encoder"] = torch.nn.Linear(1, 1).eval()
+    run(path)
+    run(path)
+    modules["audio_encoder"].train()
+    run(path)
+    assert len(calls) == 10
+    modules["audio_encoder"].eval()
+    other_threads = torch.get_num_threads() + 1
+    monkeypatch.setattr(torch, "get_num_threads", lambda: other_threads)
+    run(path)
+    run(path)
+    assert len(calls) == 11

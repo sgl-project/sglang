@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     cached_vae_call,
+    conditioning_weights_epoch,
 )
 from sglang.multimodal_gen.runtime.distributed import get_replica_group
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -118,21 +119,43 @@ class ViduS3AudioEncodingStage(_ViduS3SourceStage):
         wave = _read_avatar_waveform(
             batch.audio_path, round(duration * _AUDIO_SAMPLE_RATE)
         )
+        audio_vae = self.modules["audio_vae"]
+        speech = self.modules["audio_encoder"]
         with (
-            self.use_declared_component(
-                component_name="audio_vae", module=self.modules["audio_vae"]
-            ),
-            self.use_declared_component(
-                component_name="audio_encoder", module=self.modules["audio_encoder"]
-            ),
+            self.use_declared_component(component_name="audio_vae", module=audio_vae),
+            self.use_declared_component(component_name="audio_encoder", module=speech),
         ):
-            audio_features = _build_avatar_audio(
-                wave,
-                duration,
-                self.modules["audio_vae"],
-                self.modules["audio_encoder"],
-                torch.device("cpu"),
-                max_workers=_cpu_encoder_slots(),
+
+            def encode():
+                return _build_avatar_audio(
+                    wave,
+                    duration,
+                    audio_vae,
+                    speech,
+                    torch.device("cpu"),
+                    max_workers=_cpu_encoder_slots(),
+                )
+
+            # The consumed features depend on both encoders. The epoch also
+            # invalidates speech-only weight updates for this DAC-owned entry.
+            speech_weight = next(speech.parameters())
+            audio_features = cached_encoder_call(
+                audio_vae,
+                (
+                    wave,
+                    duration,
+                    torch.get_num_threads(),
+                    speech_weight.dtype,
+                    conditioning_weights_epoch(),
+                ),
+                {},
+                encode,
+                namespace=speech,
+                cross_request=(
+                    not speech.training
+                    and server_args.explicit_residency_mode("audio_vae") is None
+                    and server_args.explicit_residency_mode("audio_encoder") is None
+                ),
             )
         batch.extra["audio_ref"], batch.extra["speech_cond"] = audio_features.split(
             (64, 768), dim=1

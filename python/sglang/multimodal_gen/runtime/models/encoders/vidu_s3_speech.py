@@ -126,7 +126,8 @@ class Wav2Vec2Encoder(torch.nn.Module, LayerwiseOffloadableModuleMixin):
 
         self.feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(path)
         self.model = Wav2Vec2Model.from_pretrained(path, dtype=self.dtype)
-        self.model.to(self.device).eval().requires_grad_(False)
+        self.model.to(self.device)
+        self.eval().requires_grad_(False)
 
     @torch.inference_mode()
     def forward(self, waveform: torch.Tensor, sample_rate: int = 48000) -> torch.Tensor:

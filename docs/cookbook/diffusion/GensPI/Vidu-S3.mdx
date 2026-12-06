@@ -233,6 +233,12 @@ On one B200 with an Intel Xeon 6960P host, the Avatar Mini loader ran T5Gemma on
 
 Each row is one full generation with BF16 weights and Torch SDPA. Moving the encoder to the GPU changed the video (23.53 dB RGB PSNR against the default) and preserved the decoded audio samples. On the same host, using 16 or 24 CPU threads also changed all ten hidden states. Use the same device and thread count on both sides of a precision comparison.
 
+Keep the ordered caption batch when checking a text edit. In the same 30-second example, editing one of ten captions at fixed padded width left the other nine text tensors byte-identical. Increasing the padded width changed all nine. Recomputing just the edited row at the original padded width produced a different video from full-batch encoding (31.83 dB RGB PSNR across 721 frames, 23.48 dB for the worst frame). The decoded audio matched exactly. Moving only a time boundary preserved the ordered caption texts. For a six-second request, reusing those texts took 0.002 s in the text stage, versus 30.54 s with forced encoding, and both 145-frame MP4s matched byte for byte.
+
+With the default CPU placement for both audio encoders, Avatar can reuse driving-audio features across requests. The worker hashes the decoded waveform prefix. A copy uploaded under another filename can hit the same entry, and replacing samples at the same path triggers a new encode. The existing conditioning-cache budget and request settings control reuse.
+
+On the single-B200 Avatar Mini setup above, one 30-second prompt edit retained the same soundtrack under another filename. The audio stage took 5.495 s with fresh encoding and 0.025 s on a hit. On a six-second clip, replacing the waveform at the same path triggered a miss. Repeating the replacement then took 0.009 s versus 1.406 s for fresh encoding. These are individual audio-stage measurements. Including generation and MP4 download, the edited request took 119.17 s with fresh audio encoding and 113.21 s with reuse. The first request in each fresh server took 129.48 s and 131.66 s respectively. Both peaked at 40,066 MB of GPU memory. All five requests produced the same audio features and MP4 bytes as the control for their corresponding inputs.
+
 <Accordion title="Reproduce an Avatar prompt change after the first cache eviction">
 
 Generate a portrait and six seconds of stereo audio. The following command makes 145 frames, including the initial portrait. It uses one GPU for Avatar Mini. For Avatar Pro, select `avatar-pro` and add `--num-gpus 4`.
