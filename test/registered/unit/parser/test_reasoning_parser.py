@@ -15,6 +15,7 @@ from sglang.srt.parser.reasoning_parser import (
     InklingDetector,
     KimiDetector,
     Ling3Detector,
+    MistralDetector,
     Nemotron3Detector,
     Qwen3Detector,
     ReasoningParser,
@@ -647,6 +648,42 @@ class TestNemotron3Detector(CustomTestCase):
         self.assertEqual(end.reasoning_text, "")
         self.assertEqual(end.normal_text, "hidden reasoning")
         self.assertNotIn(detector.think_start_token, end.normal_text)
+
+
+class TestMistralDetector(CustomTestCase):
+    def test_think_block_then_answer(self):
+        detector = MistralDetector(force_reasoning=True)
+        result = detector.detect_and_parse("[THINK]plan the call[/THINK]Done.")
+        self.assertEqual(result.reasoning_text, "plan the call")
+        self.assertEqual(result.normal_text, "Done.")
+
+    def test_reply_without_think_block_is_not_reasoning(self):
+        # reasoning_effort="high" makes the server request forced reasoning,
+        # but the template prefills no [THINK] and the model may answer directly.
+        text = '[TOOL_CALLS]bash[ARGS]{"command": "ls"}'
+        result = MistralDetector(force_reasoning=True).detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, text)
+
+    def test_streaming_reply_without_think_block(self):
+        detector = MistralDetector(force_reasoning=True)
+        normal, reasoning = "", ""
+        for chunk in ["[TOOL_CALLS]", "bash", "[ARGS]", '{"command": "ls"}']:
+            r = detector.parse_streaming_increment(chunk)
+            normal += r.normal_text or ""
+            reasoning += r.reasoning_text or ""
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, '[TOOL_CALLS]bash[ARGS]{"command": "ls"}')
+
+    def test_streaming_think_block(self):
+        detector = MistralDetector(force_reasoning=True)
+        normal, reasoning = "", ""
+        for chunk in ["[THINK]", "plan", "[/THINK]", "Done."]:
+            r = detector.parse_streaming_increment(chunk)
+            normal += r.normal_text or ""
+            reasoning += r.reasoning_text or ""
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(normal, "Done.")
 
 
 class TestApertus2509DetectorForceNonempty(CustomTestCase):
