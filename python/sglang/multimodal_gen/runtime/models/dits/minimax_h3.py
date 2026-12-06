@@ -7,7 +7,6 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
-import inspect
 import itertools
 import math
 import os
@@ -160,37 +159,42 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 
+_xpu_can_use_qknorm_rope = None
+_xpu_fused_qknorm_rope = None
 _xpu_indexed_scale_shift_bf16_ = None
 _xpu_indexed_gate_bf16_ = None
-_xpu_fused_qknorm_rope = None
+_xpu_can_use_rmsnorm_indexed_scale_shift = None
 _xpu_rmsnorm_indexed_scale_shift = None
+_xpu_can_use_silu_and_mul = None
+_xpu_silu_and_mul = None
 if current_platform.is_xpu():
-    from sgl_kernel import fused_inplace_qknorm_rope as _sgl_fused_qknorm_rope
-    from sgl_kernel import silu_and_mul as _xpu_silu_and_mul
+    # sgl-kernel-xpu ops, each with the op's own can_use check; builds without an op
+    # keep the eager chain (QK-norm + RoPE, RMSNorm + AdaLN) or Triton (modulation)
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_inplace_qknorm_rope_sycl as _xpu_can_use_qknorm_rope,
+    )
+    from sglang.kernels.ops.diffusion import can_use_indexed_modulation_sycl
+    from sglang.kernels.ops.diffusion import (
+        can_use_rmsnorm_indexed_scale_shift_sycl as _xpu_can_use_rmsnorm_indexed_scale_shift,
+    )
+    from sglang.kernels.ops.diffusion import (
+        can_use_silu_and_mul_sycl as _xpu_can_use_silu_and_mul,
+    )
+    from sglang.kernels.ops.diffusion import (
+        fused_inplace_qknorm_rope_sycl as _xpu_fused_qknorm_rope,
+    )
+    from sglang.kernels.ops.diffusion import (
+        rmsnorm_indexed_scale_shift_sycl as _xpu_rmsnorm_indexed_scale_shift,
+    )
+    from sglang.kernels.ops.diffusion import silu_and_mul_sycl as _xpu_silu_and_mul
 
-    # round_norm_before_rope reproduces the eager chain bit for bit; it ships with
-    # sgl-project/sgl-kernel-xpu#582, older wheels keep the eager chain.
-    if "round_norm_before_rope" in inspect.signature(_sgl_fused_qknorm_rope).parameters:
-        _xpu_fused_qknorm_rope = _sgl_fused_qknorm_rope
-
-    # Bit-exact and faster than the Triton kernels; ships in sgl-kernel-xpu with
-    # sgl-project/sgl-kernel-xpu#627, older wheels fall back to Triton.
-    try:
-        from sgl_kernel import indexed_gate_bf16_ as _xpu_indexed_gate_bf16_
-        from sgl_kernel import (
-            indexed_scale_shift_bf16_ as _xpu_indexed_scale_shift_bf16_,
+    if can_use_indexed_modulation_sycl():
+        from sglang.kernels.ops.diffusion import (
+            indexed_gate_bf16_sycl_ as _xpu_indexed_gate_bf16_,
         )
-    except ImportError:
-        pass
-
-    # RMSNorm + indexed AdaLN in one kernel, with the eager chain's bf16 roundings;
-    # ships with sgl-project/sgl-kernel-xpu#623, older wheels keep the chain.
-    try:
-        from sgl_kernel import (
-            rmsnorm_indexed_scale_shift as _xpu_rmsnorm_indexed_scale_shift,
+        from sglang.kernels.ops.diffusion import (
+            indexed_scale_shift_bf16_sycl_ as _xpu_indexed_scale_shift_bf16_,
         )
-    except ImportError:
-        pass
 
 logger = init_logger(__name__)
 
@@ -496,42 +500,6 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-def _can_use_xpu_rmsnorm_indexed_scale_shift(
-    x: torch.Tensor,
-    norm: nn.RMSNorm | RMSNorm,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-    *,
-    dtype: torch.dtype,
-) -> bool:
-    # Mirrors the input checks of sgl_kernel.rmsnorm_indexed_scale_shift (it raises).
-    weight = norm.weight
-    return (
-        x.is_xpu
-        and x.dtype == dtype == _BF16_DTYPE
-        and x.dim() == 2
-        and x.is_contiguous()
-        and x.shape[1] > 0
-        and weight is not None
-        and weight.device == x.device
-        and weight.dtype == x.dtype
-        and weight.shape == (x.shape[1],)
-        and weight.is_contiguous()
-        and shift.device == scale.device == indices.device == x.device
-        and shift.dtype == scale.dtype == x.dtype
-        and shift.dim() == scale.dim() == 2
-        and shift.shape == scale.shape
-        and shift.shape[1] == x.shape[1]
-        and (x.shape[0] == 0 or shift.shape[0] > 0)
-        and shift.stride(1) == scale.stride(1) == 1
-        and indices.dim() == 1
-        and indices.numel() == x.shape[0]
-        and indices.dtype in (torch.int32, torch.int64)
-        and indices.stride(0) == 1
-    )
-
-
 def _modulate_rmsnorm_scale_shift(
     x: torch.Tensor,
     norm: nn.RMSNorm | RMSNorm,
@@ -561,9 +529,10 @@ def _modulate_rmsnorm_scale_shift(
     # After the fused path: on CRI at H3's shape the single-rounding Triton kernel
     # is ~2x faster (0.64 vs 1.38 ms), so the XPU kernel only replaces the chain.
     if (
-        _xpu_rmsnorm_indexed_scale_shift is not None
-        and _can_use_xpu_rmsnorm_indexed_scale_shift(
-            x, norm, shift, scale, indices, dtype=dtype
+        _xpu_can_use_rmsnorm_indexed_scale_shift is not None
+        and dtype == _BF16_DTYPE
+        and _xpu_can_use_rmsnorm_indexed_scale_shift(
+            x, norm.weight, shift, scale, indices
         )
     ):
         eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
@@ -675,8 +644,7 @@ def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
         # Quantized fc2 needs contiguous rows, so keep the fused result out of
         # the packed fc1 buffer while preserving the eager BF16 SiLU rounding.
         return silu_and_mul_with_activation_rounding(hidden)
-    if hidden.is_xpu and hidden.dtype == _BF16_DTYPE and hidden.is_contiguous():
-        # sgl-kernel-xpu rounds silu(gate) to bf16 before the multiply, as eager does
+    if _xpu_can_use_silu_and_mul is not None and _xpu_can_use_silu_and_mul(hidden):
         return _xpu_silu_and_mul(hidden)
     gate, up = hidden.chunk(2, dim=-1)
     return nn.functional.silu(gate) * up
@@ -1571,14 +1539,18 @@ class MiniMaxH3Attention(nn.Module):
                 round_norm_before_rope=True,
             )
         )
-        # The XPU kernel takes one eps for both norms, reproduces torch-xpu's RMSNorm
-        # summation order only for head_dim 64/128, and needs each rotary half to
-        # cover whole head_dim/16-wide lanes.
+        # the XPU kernel takes one eps for both norms; the shape rules are the op's own
         self._use_xpu_qknorm_rope = (
-            _xpu_fused_qknorm_rope is not None
+            _xpu_can_use_qknorm_rope is not None
             and self.q_norm.eps == self.k_norm.eps
-            and self.head_dim in (64, 128)
-            and rope_dim % (self.head_dim // 8) == 0
+            and _xpu_can_use_qknorm_rope(
+                self.head_dim,
+                rope_dim,
+                True,
+                _BF16_DTYPE,
+                cache_dtype=torch.float32,
+                round_norm_before_rope=True,
+            )
         )
         if self._use_xpu_qknorm_rope:
             MINIMAX_H3_XPU_QKNORM_ROPE.mark(self)
@@ -1944,7 +1916,7 @@ class MiniMaxH3Attention(nn.Module):
                 # which the kernel reproduces for a float32 cache
                 cos_sin_cache.float(),
                 positions,
-                True,
+                is_neox=True,
                 eps=self.q_norm.eps,
                 head_dim=self.head_dim,
                 rope_dim=cos_sin_cache.shape[-1],

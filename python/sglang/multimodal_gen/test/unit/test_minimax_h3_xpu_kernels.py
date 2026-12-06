@@ -11,6 +11,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from sglang.kernels.ops.diffusion.norm import (
+    rmsnorm_indexed_scale_shift_sycl as adaln_sycl,
+)
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MiniMaxH3DiTArchConfig,
@@ -73,9 +76,13 @@ class _VerifiedGate:
         return fused()
 
 
-def _xpu_attention(monkeypatch, kernel):
+def _xpu_attention(monkeypatch, kernel, can_use=None):
     monkeypatch.setattr(h3, "current_platform", _XpuPlatform(h3.current_platform))
     monkeypatch.setattr(h3, "_xpu_fused_qknorm_rope", kernel)
+    # None: sgl_kernel builds without round_norm_before_rope (or not on XPU)
+    if can_use is None and kernel is not None:
+        can_use = Mock(return_value=True)
+    monkeypatch.setattr(h3, "_xpu_can_use_qknorm_rope", can_use)
     # even when the shared fused-qknorm helper accepts the shape, XPU must not use it
     monkeypatch.setattr(h3, "can_use_fused_inplace_qknorm_rope", lambda *a, **k: True)
     with torch.device("meta"):
@@ -85,10 +92,26 @@ def _xpu_attention(monkeypatch, kernel):
 
 
 def test_qknorm_rope_without_exact_kernel_keeps_eager_chain(monkeypatch):
-    # sgl_kernel builds without round_norm_before_rope leave _xpu_fused_qknorm_rope None
     attention = _xpu_attention(monkeypatch, None)
     assert not attention._use_xpu_qknorm_rope
     assert not attention._use_fused_qknorm_rope
+
+
+@pytest.mark.parametrize("op_accepts", [True, False])
+def test_qknorm_rope_asks_the_op_whether_it_supports_h3(monkeypatch, op_accepts):
+    # the shape rules come from sgl_kernel's own can_use check, not a copy in the model
+    can_use = Mock(return_value=op_accepts)
+    attention = _xpu_attention(monkeypatch, Mock(), can_use=can_use)
+    arch = MiniMaxH3DiTArchConfig()
+    can_use.assert_called_once_with(
+        arch.attention_head_dim,
+        6 * arch.rope_inv_freq_len,
+        True,
+        torch.bfloat16,
+        cache_dtype=torch.float32,
+        round_norm_before_rope=True,
+    )
+    assert attention._use_xpu_qknorm_rope is op_accepts
 
 
 def test_qknorm_rope_attend_calls_kernel_with_round_norm_before_rope(monkeypatch):
@@ -127,7 +150,7 @@ def test_qknorm_rope_attend_calls_kernel_with_round_norm_before_rope(monkeypatch
     assert args[4].dtype == torch.float32 and torch.equal(
         args[4], cos_sin_cache.float()
     )
-    assert args[6] is True  # NeoX
+    assert kwargs["is_neox"] is True
     assert kwargs["round_norm_before_rope"] is True
     assert kwargs["head_dim"] == head_dim and kwargs["rope_dim"] == rope_dim
     assert kwargs["eps"] == attention.q_norm.eps
@@ -211,6 +234,17 @@ def test_qknorm_rope_site_is_marked_only_when_the_xpu_kernel_is_used(monkeypatch
 # RMSNorm + indexed AdaLN: sgl_kernel.rmsnorm_indexed_scale_shift
 
 
+def _use_xpu_adaln_kernel(monkeypatch, kernel):
+    # the op's real input checks, with the kernel stubbed (None: builds without the op)
+    monkeypatch.setattr(adaln_sycl, "_rmsnorm_indexed_scale_shift", kernel)
+    monkeypatch.setattr(
+        h3,
+        "_xpu_can_use_rmsnorm_indexed_scale_shift",
+        adaln_sycl.can_use_rmsnorm_indexed_scale_shift_sycl,
+    )
+    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+
+
 def _adaln_inputs(rows=6, hidden=16, tables=3):
     x = _xpu(torch.randn(rows, hidden, dtype=torch.bfloat16))
     norm = torch.nn.RMSNorm(hidden, eps=1e-6, dtype=torch.bfloat16)
@@ -227,7 +261,7 @@ def test_rmsnorm_adaln_exact_quality_uses_kernel(monkeypatch):
     x, norm, shift, scale, indices = _adaln_inputs()
     result = x.clone()
     kernel = Mock(return_value=result)
-    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+    _use_xpu_adaln_kernel(monkeypatch, kernel)
     triton = Mock(side_effect=AssertionError("single-rounding path used for exact"))
     monkeypatch.setattr(h3, "rmsnorm_indexed_scale_shift", triton)
 
@@ -244,7 +278,7 @@ def test_rmsnorm_adaln_fused_quality_keeps_faster_triton_kernel(monkeypatch):
     # lossless / high allow one rounding; that Triton kernel is ~2x faster on CRI
     x, norm, shift, scale, indices = _adaln_inputs()
     kernel = Mock(side_effect=AssertionError("slower exact kernel used for fused"))
-    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+    _use_xpu_adaln_kernel(monkeypatch, kernel)
     triton = Mock(return_value=x.clone())
     monkeypatch.setattr(h3, "rmsnorm_indexed_scale_shift", triton)
     monkeypatch.setattr(h3, "can_use_rmsnorm_indexed_scale_shift", lambda *a: True)
@@ -263,7 +297,7 @@ def test_rmsnorm_adaln_kernel_gets_dtype_epsilon_when_norm_has_none(monkeypatch)
     x, norm, shift, scale, indices = _adaln_inputs()
     norm.eps = None
     kernel = Mock(return_value=x.clone())
-    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+    _use_xpu_adaln_kernel(monkeypatch, kernel)
     h3._modulate_rmsnorm_scale_shift(
         x, norm, shift, scale, indices, dtype=torch.bfloat16
     )
@@ -274,9 +308,9 @@ def test_rmsnorm_adaln_kernel_gets_dtype_epsilon_when_norm_has_none(monkeypatch)
 def test_rmsnorm_adaln_unsupported_input_keeps_chain(monkeypatch, case):
     x, norm, shift, scale, indices = _adaln_inputs()
     kernel = Mock(side_effect=AssertionError("kernel would raise on this input"))
-    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+    _use_xpu_adaln_kernel(monkeypatch, kernel)
     if case == "old_wheel":  # sgl_kernel builds without the op
-        monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", None)
+        _use_xpu_adaln_kernel(monkeypatch, None)
     elif case == "strided_rows":
         x = _xpu(torch.randn(6, 32, dtype=torch.bfloat16))[:, :16]
     elif case == "strided_indices":  # the op requires indices.stride(0) == 1
@@ -301,7 +335,7 @@ def test_rmsnorm_adaln_first_call_checks_kernel_against_eager(
     monkeypatch.setattr(h3, "_modulate_scale_shift", Mock(return_value=eager))
     kernel_out = eager.clone() if kernel_matches_eager else eager + 1
     kernel = Mock(return_value=kernel_out)
-    monkeypatch.setattr(h3, "_xpu_rmsnorm_indexed_scale_shift", kernel)
+    _use_xpu_adaln_kernel(monkeypatch, kernel)
 
     out = h3._modulate_rmsnorm_scale_shift(
         x, norm, shift, scale, indices, dtype=torch.bfloat16
