@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -88,6 +89,9 @@ class Motubrain2PipelineConfig(PipelineConfig):
     da3_config: str | None = None
     action_stats: str | None = None
     encoder_device: str | None = None
+    encoder_offload: bool = field(
+        default_factory=lambda: os.environ.get("MOTUBRAIN_ENCODER_OFFLOAD") == "1"
+    )
     compile: bool = False
     enforce_eager: bool = False
     multistream: str = "off"
@@ -168,6 +172,14 @@ class Motubrain2PipelineConfig(PipelineConfig):
                 default=None,
                 help="Load standalone Motubrain MXFP8 weights (true or false)",
             )
+        if not any(action.dest == "encoder_offload" for action in parser._actions):
+            parser.add_argument(
+                "--encoder-offload",
+                dest="encoder_offload",
+                action=StoreBoolean,
+                default=None,
+                help="Offload inactive Motubrain encoders to CPU (true or false)",
+            )
 
     def update_pipeline_config(self, source_pipeline_dict: dict[str, Any]) -> None:
         _reject_legacy_mxfp8_keys(source_pipeline_dict)
@@ -207,6 +219,8 @@ class Motubrain2PipelineConfig(PipelineConfig):
             raise ValueError("Motubrain2 requires a real policy bundle")
         if self.compile and self.enforce_eager:
             raise ValueError("compile and enforce_eager are mutually exclusive")
+        if type(self.encoder_offload) is not bool:
+            raise ValueError("encoder_offload must be a boolean")
         if type(self.mxfp8) is not bool:
             raise ValueError("mxfp8 must be a boolean")
         if self.mxfp8 and self.compile:
@@ -797,6 +811,7 @@ class Motubrain2PipelineConfig(PipelineConfig):
                 "materialize_dtype": _canonical_materialize_dtype(
                     self.materialize_dtype
                 )[1],
+                "encoder_offload": self.encoder_offload,
                 "mxfp8": bool(self.mxfp8),
                 "weight_precision": "mxfp8" if self.mxfp8 else "bf16",
                 "enable_autocast": self.enable_autocast,
@@ -837,6 +852,7 @@ def register():
 
     paths = [
         "GensPI/Motubrain2.0-Base",
+        "GensPI/Motubrain2.0-Nano-Base",
         "GensPI/Motubrain2.0-Distill",
         "GensPI/Motubrain2.0-Base-AgileX-Piper",
         "GensPI/Motubrain2.0-Base-serving",
