@@ -623,6 +623,17 @@ class VAELoader(WeightOverrideComponentLoader):
     component_names = ["vae", "audio_vae", "video_vae"]
     expected_library = "diffusers"
 
+    def load(self, component_model_path, server_args, component_name, *args, **kwargs):
+        result = super().load(
+            component_model_path, server_args, component_name, *args, **kwargs
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            maybe_load_light_decoder,
+        )
+
+        maybe_load_light_decoder(server_args, component_name)
+        return result
+
     def resolve_component_direct_gpu_loading(
         self, server_args: ServerArgs, component_name: str
     ) -> bool:
