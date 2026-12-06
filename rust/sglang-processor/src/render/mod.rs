@@ -429,6 +429,61 @@ fn has_developer_turn(request: &dyn OAIChatLikeRequest) -> bool {
     })
 }
 
+impl ChatFormatter {
+    /// Python's `OpenAIServingChat.supports_inline_system`: whether a system
+    /// turn after the first message renders in place. The Responses and
+    /// Anthropic adapters merge every system turn into the leading one only
+    /// when it does not.
+    pub fn supports_inline_system(&self) -> bool {
+        match self {
+            // `spec_supports_inline_system`: of the native encoders only K3's
+            // renders them; the DeepSeek recipes do not.
+            ChatFormatter::KimiK3 => true,
+            ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => false,
+            // GLM-5.3's Python template declares it.
+            ChatFormatter::Glm53(_) => true,
+            // A named conversation template (`chat_template_name`) folds them.
+            ChatFormatter::Legacy(_) => false,
+            ChatFormatter::HuggingFace { formatter, .. }
+            | ChatFormatter::KimiK25 { formatter, .. }
+            | ChatFormatter::MiniMaxM3 { formatter, .. }
+            | ChatFormatter::Qwen38 { formatter, .. }
+            | ChatFormatter::Step3p5 { formatter, .. } => renders_inline_system(formatter),
+        }
+    }
+}
+
+/// Python's `detect_inline_system_support`: the second system turn's sentinel
+/// must appear in the prompt, as a system turn. Dynamo demotes a later system
+/// turn to a user turn for a template that rejects it, so the probe also
+/// renders the sentinel as a user turn: the same prompt means it was demoted.
+/// A template that drops the turn, or fails, folds.
+fn renders_inline_system(formatter: &PromptFormatter) -> bool {
+    const SENTINEL: &str = "__sglang_inline_system_sentinel__";
+    let render = |role: &str| {
+        let request =
+            serde_json::from_value::<dynamo_protocols::types::CreateChatCompletionRequest>(
+                serde_json::json!({
+                    "model": "probe",
+                    "messages": [
+                        {"role": "system", "content": "t"},
+                        {"role": "user", "content": "t"},
+                        {"role": role, "content": SENTINEL},
+                        {"role": "user", "content": "t"},
+                    ],
+                }),
+            )
+            .ok()?;
+        render_oai(formatter, &request)
+            .ok()
+            .map(RenderedPrompt::into_text)
+    };
+    match render("system") {
+        Some(prompt) if prompt.contains(SENTINEL) => render("user") != Some(prompt),
+        _ => false,
+    }
+}
+
 fn render_oai(
     formatter: &PromptFormatter,
     request: &dyn OAIChatLikeRequest,
