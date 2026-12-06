@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     largest_fitting_chunk,
     window_retirement,
 )
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 
 
 def estimate_swa_kv_tokens(
@@ -111,8 +112,19 @@ class PrefillBudget:
     prices_by_demand = False
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
         self.allocator = allocator
         self.tree_cache = tree_cache
+        self._state = getattr(allocator, "state", None)
+        # Fixed pools only need admission-time state-slot accounting when an
+        # external linker can pin and defer releasing evicted state slots.
+        self.has_state_slots = (
+            isinstance(self._state, StateStorage)
+            and isinstance(tree_cache, UnifiedRadixCache)
+            and tree_cache.has_pinned_device_slots
+        )
+        self.pending_state_slots = 0
         # Logical token alignment width: one allocator page, or a full CP group.
         self.page_size = allocator.page_size
         if is_cp_sharded_padded():
@@ -171,7 +183,9 @@ class PrefillBudget:
         return self.remaining_total > 0 and self.remaining_current > 0
 
     def request_state_slots(self, req) -> int:
-        return 0
+        if not self.has_state_slots:
+            return 0
+        return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
 
     def request_held_state_slots(self, req) -> int:
         return 0
@@ -180,7 +194,7 @@ class PrefillBudget:
         return 0
 
     def state_slots_exhausted(self) -> bool:
-        return False
+        return not self.state_slots_fit(1)
 
     def admits_more(self) -> bool:
         """Whether the pass may admit another request: capacity remains
@@ -188,7 +202,24 @@ class PrefillBudget:
         return self.has_capacity() and not self.state_slots_exhausted()
 
     def state_slots_fit(self, state_slots: int) -> bool:
-        return True
+        if not self.has_state_slots:
+            return True
+        available = self._state.slots.schedulable_available_size()
+        if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
+            available += self.tree_cache.mamba_evictable_size(include_pinned=False)
+        return self.pending_state_slots + state_slots <= available
+
+    def prepare_state_slots(self, state_slots: int) -> bool:
+        """Make fixed-pool state budget available before committing admission."""
+        if not self.has_state_slots or self.prices_by_demand:
+            return True
+        needed = self.pending_state_slots + state_slots
+        slots = self._state.slots
+        if slots.slots_fit(needed):
+            return True
+        if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
+            self.tree_cache.evict_for_alloc(KVDemand(state_slots=needed))
+        return slots.slots_fit(needed)
 
     def check_prefill(
         self,
@@ -211,6 +242,7 @@ class PrefillBudget:
         return (
             (True, chunk_limit)
             if total_tokens + state_slots * self.state_slot_cost < self.remaining_total
+            and self.state_slots_fit(state_slots)
             else (False, None)
         )
 
@@ -232,7 +264,7 @@ class PrefillBudget:
         that price a request's chunking; a fixed pool charges tokens."""
         return paged_input + state_slots * self.state_slot_cost <= min(
             self.remaining_current, self.remaining_total
-        )
+        ) and self.state_slots_fit(state_slots)
 
     def ignore_eos_decode_fits(
         self,
@@ -310,6 +342,7 @@ class PrefillBudget:
         )
         self.total_offset += immediate + max_new_tokens
         self.current_offset += immediate
+        self.pending_state_slots += state_slots
         if commit_unfinished:
             # Later passes allocate the rest, so only the total carries it.
             self.total_offset += (

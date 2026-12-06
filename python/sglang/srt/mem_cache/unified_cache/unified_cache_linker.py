@@ -208,6 +208,7 @@ class UnifiedCacheLinker(ABC):
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    publishes_inserted_kv = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -253,6 +254,10 @@ class UnifiedCacheLinker(ABC):
         future = Future()
         future.set_result(self.lookup(rid, transfers))
         return future
+
+    def pinned_slots(self, pool: PoolName) -> int:
+        """Number of source slots currently protected by external readers."""
+        return 0
 
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
