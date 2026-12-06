@@ -50,6 +50,34 @@ def test_swiglu_preserves_layout_and_output_precision(monkeypatch):
         )
 
 
+def test_refiner_qk_keeps_fp32_through_normalization(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import refiner
+
+    gate = refiner.BitExactFusionGate("test Vidu S3 Q/K", per_signature=True)
+    monkeypatch.setattr(refiner, "_REFINER_QK_NORM", gate)
+    cuda = torch.version.cuda is not None and torch.cuda.is_available()
+    device = "cuda" if cuda else "cpu"
+    packed = torch.randn(27, 8, 3, 128, device=device, dtype=torch.bfloat16)
+    x = packed[:, :, 1].transpose(0, 1)[None]
+    norm = refiner.RMSNorm(128).to(device)
+    with torch.no_grad():
+        norm.weight.normal_()
+        expected = norm(x.float())
+        actual = norm(x, out_dtype=torch.float32)
+        assert actual.stride() == expected.stride()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+        assert gate.verified == cuda and not gate.disabled
+        assert torch.equal(norm(x), expected.to(x.dtype))
+
+    x.requires_grad_()
+    actual = norm(x, out_dtype=torch.float32)
+    expected = norm(x.float())
+    grads = torch.autograd.grad(actual.sum(), (x, norm.weight))
+    eager_grads = torch.autograd.grad(expected.sum(), (x, norm.weight))
+    for grad, eager_grad in zip(grads, eager_grads, strict=True):
+        assert torch.equal(grad, eager_grad)
+
+
 def test_refiner_affine_selection_and_residual_rounding(monkeypatch):
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import refiner
 

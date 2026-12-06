@@ -123,6 +123,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.head_rmsnorm_fp32_bitexact",
+        KernelBackend.TRITON,
+        "norm.head_rmsnorm_fp32_bitexact:head_rmsnorm_fp32_bitexact",
+        _CUDA,
+    ),
+    (
         "diffusion.rmsnorm_indexed_scale_bitexact",
         KernelBackend.TRITON,
         "norm.rmsnorm_indexed_scale_bitexact:rmsnorm_indexed_scale_bitexact",
@@ -850,6 +856,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_rmsnorm_mean_square": "norm.rmsnorm_cast_before_weight_bitexact",
     "lingbot_vla_rmsnorm": "norm.lingbot_vla_rmsnorm_triton",
     "rmsnorm_mean_square_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "can_use_head_rmsnorm_fp32": "norm.head_rmsnorm_fp32_bitexact",
+    "head_rmsnorm_fp32_bitexact": "norm.head_rmsnorm_fp32_bitexact",
     "can_use_rmsnorm_indexed_scale": "norm.rmsnorm_indexed_scale_bitexact",
     "rmsnorm_indexed_scale_bitexact": "norm.rmsnorm_indexed_scale_bitexact",
     "can_use_rmsnorm_cast_before_weight": "norm.rmsnorm_cast_before_weight_bitexact",

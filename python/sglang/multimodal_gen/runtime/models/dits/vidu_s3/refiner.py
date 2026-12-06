@@ -23,6 +23,7 @@ from .layers import GatedMLP
 from .quantized import Int8Linear
 
 logger = init_logger(__name__)
+_REFINER_QK_NORM = BitExactFusionGate("Vidu S3 refiner Q/K RMSNorm", per_signature=True)
 _REFINER_AFFINE = BitExactFusionGate("Vidu S3 refiner RMSNorm", per_signature=True)
 
 
@@ -74,12 +75,39 @@ class RMSNorm(nn.Module):
             nn.Parameter(torch.ones(size, dtype=torch.bfloat16)) if affine else None
         )
 
-    def forward(self, x: Tensor) -> Tensor:
-        value = x.float()
-        value = value * torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + 1e-6)
-        if self.weight is not None:
-            value = value * self.weight.float()
-        return value.to(x.dtype)
+    def forward(self, x: Tensor, *, out_dtype: torch.dtype | None = None) -> Tensor:
+        def eager():
+            value = x.float()
+            value = value * torch.rsqrt(
+                value.square().mean(dim=-1, keepdim=True) + 1e-6
+            )
+            if self.weight is not None:
+                value = value * self.weight.float()
+            return value.to(out_dtype or x.dtype)
+
+        if (
+            out_dtype == torch.float32
+            and x.is_cuda
+            and self.weight is not None
+            and not torch.compiler.is_compiling()
+            and not (
+                torch.is_grad_enabled()
+                and (x.requires_grad or self.weight.requires_grad)
+            )
+        ):
+            from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
+                can_use_head_rmsnorm_fp32,
+                head_rmsnorm_fp32_bitexact,
+            )
+
+            if can_use_head_rmsnorm_fp32(x, self.weight):
+                return _REFINER_QK_NORM.run(
+                    lambda: head_rmsnorm_fp32_bitexact(x, self.weight),
+                    eager,
+                    sig=(x.device, x.shape, x.stride(1)),
+                    logger=logger,
+                )
+        return eager()
 
 
 class RefinerAttention(nn.Module):
@@ -137,17 +165,29 @@ class RefinerAttention(nn.Module):
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
-        k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
+        q = apply_rotary(
+            self.q_layernorm(q, out_dtype=torch.float32),
+            video_rope,
+            output_dtype=q.dtype,
+        )
+        k = apply_rotary(
+            self.k_layernorm(k, out_dtype=torch.float32),
+            video_rope,
+            output_dtype=k.dtype,
+        )
         if audio is not None:
             audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
             aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
             aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
             aq = apply_rotary(
-                self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype
+                self.a_q_layernorm(aq, out_dtype=torch.float32),
+                audio_rope,
+                output_dtype=aq.dtype,
             )
             ak = apply_rotary(
-                self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype
+                self.a_k_layernorm(ak, out_dtype=torch.float32),
+                audio_rope,
+                output_dtype=ak.dtype,
             )
             q, k, v = (
                 torch.cat((q, aq), dim=2),

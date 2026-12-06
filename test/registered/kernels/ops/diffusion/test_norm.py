@@ -956,6 +956,48 @@ def test_vae_mean_square_rejects_other_reduction_layouts():
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("tokens,heads", [(2, 8), (27, 32), (1014, 8)])
+@pytest.mark.parametrize("packed", [1, 3])
+def test_head_rmsnorm_fp32_bitexact(tokens, heads, packed):
+    from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
+        head_rmsnorm_fp32_bitexact,
+    )
+
+    qkv = torch.randn(tokens, heads, packed, 128, device=DEVICE, dtype=torch.bfloat16)
+    x = qkv[:, :, -1].transpose(0, 1).unsqueeze(0)
+    powers = torch.randint(-36, 37, x.shape, device=DEVICE)
+    x.copy_(torch.ldexp(x.float(), powers))
+    weight = torch.randn(128, device=DEVICE, dtype=x.dtype)
+    expected = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    expected = expected * weight.float()
+    actual = head_rmsnorm_fp32_bitexact(x, weight)
+    assert actual.dtype == torch.float32 and actual.stride() == expected.stride()
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+def test_head_rmsnorm_fp32_requires_token_major_heads():
+    from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
+        can_use_head_rmsnorm_fp32,
+        head_rmsnorm_fp32_bitexact,
+    )
+
+    x = torch.empty(17, 8, 128, device=DEVICE, dtype=torch.bfloat16).transpose(0, 1)[
+        None
+    ]
+    weight = torch.ones(128, device=DEVICE, dtype=x.dtype)
+    for value, scale in (
+        (x.contiguous(), weight),
+        (x[:, :1, :1], weight),
+        (x[..., ::2], weight[::2]),
+        (x, weight.float()),
+    ):
+        assert not can_use_head_rmsnorm_fp32(value, scale)
+        with pytest.raises(ValueError, match="Unsupported head RMSNorm"):
+            head_rmsnorm_fp32_bitexact(value, scale)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("rows", [16, 27, 1014])
 def test_rmsnorm_indexed_scale_bitexact(rows):
     from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (

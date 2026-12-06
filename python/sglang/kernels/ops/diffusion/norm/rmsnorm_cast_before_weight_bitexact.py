@@ -26,6 +26,20 @@ def _fold_halves(values, ROWS: tl.constexpr, WIDTH: tl.constexpr):
 
 
 @triton.jit
+def _ordered_mean_from_partials(acc, ROWS: tl.constexpr, DIM: tl.constexpr):
+    even, odd = tl.split(tl.reshape(acc, (ROWS, 32, 2, 2)))
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    total = ((a + b) + c) + d
+    total = _fold_halves(total, ROWS, 16)
+    total = _fold_halves(total, ROWS, 8)
+    total = _fold_halves(total, ROWS, 4)
+    total = _fold_halves(total, ROWS, 2)
+    total = _fold_halves(total, ROWS, 1)
+    return mul_rn_f32(tl.reshape(total, (ROWS,)), 1.0 / DIM)
+
+
+@triton.jit
 def _ordered_mean_square(
     X,
     M,
@@ -50,16 +64,7 @@ def _ordered_mean_square(
             X + offsets[:, None, None] + cols[None, :, :], rows[:, None, None] < M, 0
         ).to(tl.float32)
         acc = acc + mul_rn_f32(x, x)
-    even, odd = tl.split(tl.reshape(acc, (ROWS, 32, 2, 2)))
-    a, c = tl.split(even)
-    b, d = tl.split(odd)
-    total = ((a + b) + c) + d
-    total = _fold_halves(total, ROWS, 16)
-    total = _fold_halves(total, ROWS, 8)
-    total = _fold_halves(total, ROWS, 4)
-    total = _fold_halves(total, ROWS, 2)
-    total = _fold_halves(total, ROWS, 1)
-    return mul_rn_f32(tl.reshape(total, (ROWS,)), 1.0 / DIM)
+    return _ordered_mean_from_partials(acc, ROWS, DIM)
 
 
 @triton.jit
