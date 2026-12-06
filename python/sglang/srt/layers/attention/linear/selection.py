@@ -75,8 +75,11 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
 
     family: LinearAttnFamily
     # A registered model of another family whose attention backend builds the
-    # GDN kernel dispatcher (see ``registered_backend_builds_gdn_dispatcher``).
+    # GDN kernel dispatcher (see ``backend_builds_gdn_dispatcher``).
     registered_gdn_backend: bool = False
+    # A GDN model whose attention backend the platform replaced with one that
+    # builds its own kernel dispatcher.
+    gdn_dispatcher_replaced: bool = False
     # GDN only.
     linear_key_head_dim: Optional[int] = None
     linear_value_head_dim: Optional[int] = None
@@ -87,9 +90,12 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     @property
     def runs_gdn_kernels(self) -> bool:
         """Whether the model's attention backend runs the GDN kernels this
-        resolver chooses: every GDN model, and a registered model whose
-        backend builds the GDN kernel dispatcher."""
-        return self.family is LinearAttnFamily.GDN or self.registered_gdn_backend
+        resolver chooses: a GDN model, or a registered model whose backend
+        builds the GDN kernel dispatcher. Not a model whose backend the
+        platform replaced with one that builds its own dispatcher."""
+        if self.family is LinearAttnFamily.GDN:
+            return not self.gdn_dispatcher_replaced
+        return self.registered_gdn_backend
 
 
 class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
@@ -144,13 +150,18 @@ def select_linear_attn_backends(
     prefill = LinearAttnKernelBackend(
         launch.prefill_backend or prefill_default or launch.backend
     )
-    verify = _verify_backend(launch)
+    chosen_verify = verify = _verify_backend(launch)
     if model.runs_gdn_kernels:
         prefill = _gdn_prefill_backend(prefill, platform=platform)
         verify = _gdn_verify_backend(
             verify, decode=decode, prefill=prefill, platform=platform
         )
-    return LinearAttnBackends(decode=decode, prefill=prefill, verify=verify)
+    return LinearAttnBackends(
+        decode=decode,
+        prefill=prefill,
+        verify=verify,
+        verify_substituted=verify is not chosen_verify,
+    )
 
 
 def cutedsl_gdn_prefill_supported(capability: Optional[tuple[int, int]]) -> bool:
@@ -343,6 +354,9 @@ def linear_attn_model_facts(
     if (gdn := hybrid_gdn_config(model_config)) is not None:
         return LinearAttnModelFacts(
             family=LinearAttnFamily.GDN,
+            gdn_dispatcher_replaced=not backend_builds_gdn_dispatcher(
+                GDN_ATTN_BACKEND_CLASS
+            ),
             linear_key_head_dim=getattr(gdn, "linear_key_head_dim", None),
             linear_value_head_dim=getattr(gdn, "linear_value_head_dim", None),
             state_dtype=state_dtype_of(),
@@ -360,26 +374,35 @@ def linear_attn_model_facts(
     return LinearAttnModelFacts(
         family=LinearAttnFamily.OTHER,
         registered_gdn_backend=(
-            spec is not None
-            and registered_backend_builds_gdn_dispatcher(spec.backend_class_name)
+            spec is not None and backend_builds_gdn_dispatcher(spec.backend_class_name)
         ),
     )
 
 
-def registered_backend_builds_gdn_dispatcher(backend_class_name: str) -> bool:
-    """Whether a registered backend class builds ``GDNKernelDispatcher`` from
-    the resolved choice: ``GDNAttnBackend`` itself, or a subclass that keeps its
-    ``_create_kernel_dispatcher``. Such a model gets the GDN substitutions.
+def backend_builds_gdn_dispatcher(backend_class_name: str) -> bool:
+    """Whether the backend built for ``backend_class_name`` builds
+    ``GDNKernelDispatcher`` from the resolved choice: ``GDNAttnBackend`` itself,
+    or a subclass that keeps its ``_create_kernel_dispatcher``. Such a model
+    gets the GDN substitutions.
 
-    A subclass that overrides ``_create_kernel_dispatcher`` owns its kernels
-    and the validation of its options, so it is handed the launch's choices as
-    they are."""
-    if backend_class_name == GDN_ATTN_BACKEND_CLASS:
-        return True
-    from sglang.srt.configs.linear_attn_model_registry import import_backend_class
+    The backend is the platform's replacement for the class when it registered
+    one. A backend that overrides ``_create_kernel_dispatcher``, or a
+    replacement that is not a ``GDNAttnBackend`` class, owns its kernels and the
+    validation of its options, so it is handed the launch's choices as they
+    are."""
+    from sglang.srt.layers.attention.attention_registry import (
+        oot_linear_attention_backend_factory,
+    )
+
+    backend_class = oot_linear_attention_backend_factory(backend_class_name)
+    if backend_class is None:
+        if backend_class_name == GDN_ATTN_BACKEND_CLASS:
+            return True
+        from sglang.srt.configs.linear_attn_model_registry import import_backend_class
+
+        backend_class = import_backend_class(backend_class_name)
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 
-    backend_class = import_backend_class(backend_class_name)
     return (
         isinstance(backend_class, type)
         and issubclass(backend_class, GDNAttnBackend)

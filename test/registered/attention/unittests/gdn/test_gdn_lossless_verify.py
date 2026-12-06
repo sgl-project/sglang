@@ -476,13 +476,6 @@ class TestLosslessVerifyDefault(CustomTestCase):
                 linear_attn_verify_backend="triton",
             )
         )
-        # Triton also verifies where the named FlashInfer verify cannot run:
-        # no FlashInfer decode or prefill kernel to reuse, or a GPU without
-        # the FlashInfer verify kernel.
-        self.assertTrue(self._enabled(linear_attn_verify_backend="flashinfer"))
-        self.assertTrue(
-            self._enabled(linear_attn_decode_backend="flashinfer", capability=(12, 0))
-        )
 
     def test_off_where_unsupported(self):
         for name, kwargs in (
@@ -499,6 +492,17 @@ class TestLosslessVerifyDefault(CustomTestCase):
                     linear_attn_decode_backend="flashinfer",
                     linear_attn_verify_backend="flashinfer",
                 ),
+            ),
+            # Triton verifies in place of a FlashInfer verify that cannot run
+            # (no FlashInfer decode or prefill kernel to reuse, or a GPU without
+            # the FlashInfer verify kernel): the snapshots stay.
+            (
+                "triton in place of flashinfer verify",
+                dict(linear_attn_verify_backend="flashinfer"),
+            ),
+            (
+                "triton in place of flashinfer verify, no kernel on the GPU",
+                dict(linear_attn_decode_backend="flashinfer", capability=(12, 0)),
             ),
             ("unified memory", dict(enable_unified_memory=True)),
             ("ragged verify", dict(ragged="compact")),

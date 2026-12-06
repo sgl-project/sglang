@@ -681,7 +681,8 @@ Subclass `GDNAttnBackend` or `KDAAttnBackend` and override
 forward-metadata handling. Your backend owns validation of its supported options:
 it receives the launch's kernel choices as they are. A `GDNAttnBackend` subclass
 that keeps `_create_kernel_dispatcher()` receives choices already replaced by the
-kernels its GPU can run, as `GDNAttnBackend` does.
+kernels its GPU can run, as `GDNAttnBackend` does; register the class itself as the
+factory for that, since a factory function is treated as owning its dispatcher.
 
 #### Platform-registered KV cache dtypes
 

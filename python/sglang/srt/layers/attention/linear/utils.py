@@ -73,6 +73,9 @@ class LinearAttnBackends(msgspec.Struct, frozen=True):
     decode: LinearAttnKernelBackend
     prefill: LinearAttnKernelBackend
     verify: LinearAttnKernelBackend
+    # The verify kernel stands in for one the launch chose that cannot run
+    # with this decode and prefill choice on this device.
+    verify_substituted: bool = False
 
 
 def bound_linear_attn_backends() -> LinearAttnBackends:

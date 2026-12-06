@@ -5,6 +5,7 @@ device, and GDNKernelDispatcher builds exactly what it is given."""
 import sys
 import types
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import torch
@@ -23,9 +24,9 @@ from sglang.srt.layers.attention.linear.selection import (
     LinearAttnLaunch,
     LinearAttnModelFacts,
     LinearAttnPlatformFacts,
+    backend_builds_gdn_dispatcher,
     cutedsl_gdn_prefill_supported,
     flashinfer_gdn_verify_supported,
-    registered_backend_builds_gdn_dispatcher,
     select_linear_attn_backends,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend as B
@@ -205,21 +206,19 @@ class TestGDNKernelResolution(CustomTestCase):
         # An out-of-tree model may register a GDNAttnBackend subclass. One that
         # keeps the dispatcher factory builds the kernels this resolver
         # chooses; one that overrides it owns its kernels and its validation.
+        self.assertTrue(backend_builds_gdn_dispatcher(GDN_ATTN_BACKEND_CLASS))
         self.assertTrue(
-            registered_backend_builds_gdn_dispatcher(GDN_ATTN_BACKEND_CLASS)
-        )
-        self.assertTrue(
-            registered_backend_builds_gdn_dispatcher(
+            backend_builds_gdn_dispatcher(
                 f"{__name__}.{_InheritingGDNBackend.__qualname__}"
             )
         )
         self.assertFalse(
-            registered_backend_builds_gdn_dispatcher(
+            backend_builds_gdn_dispatcher(
                 f"{__name__}.{_OwnDispatcherGDNBackend.__qualname__}"
             )
         )
         self.assertFalse(
-            registered_backend_builds_gdn_dispatcher(
+            backend_builds_gdn_dispatcher(
                 "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend"
             )
         )
@@ -231,6 +230,67 @@ class TestGDNKernelResolution(CustomTestCase):
             platform=SM90,
         )
         self.assertIs(backends.prefill, B.TRITON)
+
+    def test_platform_replacement_backend_decides_the_substitutions(self):
+        """An out-of-tree platform can replace GDNAttnBackend. A replacement
+        with its own dispatcher gets the launch's choices as they are; one that
+        keeps the dispatcher gets the substitutions."""
+        from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+        from sglang.srt.layers.attention import attention_registry
+        from sglang.srt.layers.attention.linear.selection import (
+            linear_attn_model_facts,
+        )
+
+        config = Qwen3NextConfig()
+        model_config = types.SimpleNamespace(
+            hf_config=config,
+            hf_text_config=config,
+            linear_attn_registry_result=None,
+            is_draft_model=False,
+        )
+        platform = types.SimpleNamespace(
+            is_out_of_tree=lambda: True, get_dispatch_key_name=lambda: "vendor"
+        )
+        cases = (
+            (_PlatformGDNBackend, False, B.CUSTOM),
+            (_PlatformInheritingGDNBackend, True, B.TRITON),
+            # A factory function is taken to own its dispatcher.
+            (lambda runner: _PlatformInheritingGDNBackend(runner), False, B.CUSTOM),
+        )
+        for factory, runs_gdn_kernels, verify in cases:
+            with (
+                self.subTest(getattr(factory, "__name__", "factory")),
+                mock.patch.dict(
+                    attention_registry.OOT_LINEAR_ATTENTION_BACKENDS, clear=True
+                ),
+                mock.patch("sglang.srt.platforms.current_platform", platform),
+            ):
+                attention_registry.register_oot_linear_attention_backend(
+                    GDN_ATTN_BACKEND_CLASS, factory, "vendor"
+                )
+                facts = linear_attn_model_facts(
+                    model_config, state_dtype_of=lambda: torch.float32
+                )
+                self.assertIs(facts.family, LinearAttnFamily.GDN)
+                self.assertIs(facts.runs_gdn_kernels, runs_gdn_kernels)
+                backends = select_linear_attn_backends(
+                    launch=launch(verify_backend="custom"), model=facts, platform=SM90
+                )
+                self.assertIs(backends.verify, verify)
+                self.assertIs(backends.verify_substituted, runs_gdn_kernels)
+                # The backend the runner builds is the one the facts describe.
+                runner = object()
+                backend = attention_registry._create_linear_attention_backend(
+                    runner, GDNAttnBackend
+                )
+                self.assertIs(backend.runner, runner)
+                self.assertIsNot(type(backend), GDNAttnBackend)
+
+        # Without a replacement the model keeps the substitutions.
+        facts = linear_attn_model_facts(
+            model_config, state_dtype_of=lambda: torch.float32
+        )
+        self.assertTrue(facts.runs_gdn_kernels)
 
     def test_models_that_build_gdn_attention_run_gdn_kernels(self):
         from sglang.srt.configs.gigachat35 import GigaChat35Config
@@ -274,6 +334,21 @@ class _InheritingGDNBackend(GDNAttnBackend):
 class _OwnDispatcherGDNBackend(GDNAttnBackend):
     def _create_kernel_dispatcher(self, backends):
         raise NotImplementedError
+
+
+class _PlatformGDNBackend(GDNAttnBackend):
+    """A platform's replacement backend with its own kernels."""
+
+    def __init__(self, runner):
+        self.runner = runner
+
+    def _create_kernel_dispatcher(self, backends):
+        raise NotImplementedError
+
+
+class _PlatformInheritingGDNBackend(GDNAttnBackend):
+    def __init__(self, runner):
+        self.runner = runner
 
 
 class _FakeCuteDSLKernel:
@@ -372,10 +447,11 @@ class TestGDNKernelDispatcher(CustomTestCase):
 
 
 class TestLosslessVerifySizing(CustomTestCase):
-    """The verify ring is sized from the resolved verify kernel, which is now
-    the kernel that runs."""
+    """The verify ring is used where Triton verify is the launch's own choice.
+    Where Triton stands in for a verify kernel that cannot run, the snapshots
+    stay, as they did when the dispatcher made that substitution."""
 
-    def test_ring_follows_the_verify_kernel_that_runs(self):
+    def test_ring_needs_triton_verify_as_the_launch_choice(self):
         from sglang.srt import runtime_context as rc
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
@@ -384,11 +460,21 @@ class TestLosslessVerifySizing(CustomTestCase):
             spec_algorithm=types.SimpleNamespace(is_none=lambda: False),
         )
         cases = (
-            ({"decode_backend": "flashinfer"}, SM120, True),
-            ({"verify_backend": "flashinfer"}, SM90, True),
-            ({"decode_backend": "flashinfer"}, SM100, False),
+            # (flags, platform, verify substituted, ring)
+            ({}, SM90, False, True),
+            (
+                {"decode_backend": "flashinfer", "verify_backend": "triton"},
+                SM90,
+                False,
+                True,
+            ),
+            # Triton runs in place of the FlashInfer verify.
+            ({"decode_backend": "flashinfer"}, SM120, True, False),
+            ({"verify_backend": "flashinfer"}, SM90, True, False),
+            # FlashInfer verifies.
+            ({"decode_backend": "flashinfer"}, SM100, False, False),
         )
-        for flags, platform, enabled in cases:
+        for flags, platform, substituted, enabled in cases:
             with (
                 self.subTest(flags=flags, platform=_platform_name(platform)),
                 rc.get_context().override_server_args(
@@ -399,6 +485,7 @@ class TestLosslessVerifySizing(CustomTestCase):
                 backends = select_linear_attn_backends(
                     launch=launch(**flags), model=GDN, platform=platform
                 )
+                self.assertIs(backends.verify_substituted, substituted)
                 rc.install_model_execution_configs(
                     {
                         ModelRole.TARGET: ModelExecutionConfig(
