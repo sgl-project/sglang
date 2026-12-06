@@ -345,6 +345,7 @@ class WanI2VCrossAttention(WanSelfAttention):
             window_size,
             qk_norm,
             eps,
+            prefix=prefix,
             supported_attention_backends=supported_attention_backends,
             is_cross_attention=True,
             quant_config=quant_config,
@@ -1386,6 +1387,13 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     param_names_mapping = WanVideoConfig().param_names_mapping
     reverse_param_names_mapping = WanVideoConfig().reverse_param_names_mapping
     lora_param_names_mapping = WanVideoConfig().lora_param_names_mapping
+    gguf_dequantize_prefixes = (
+        "condition_embedder.",
+        "text_embedding.",
+        "time_embedding.",
+        "time_projection.",
+        "img_emb.",
+    )
 
     def __init__(
         self,

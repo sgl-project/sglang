@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
@@ -188,6 +189,7 @@ def _load_comfyui_gguf_transformer(
         dit_config.arch_config.time_embed_dim = time_embed_dim
 
     quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=tensor_meta)
+    quant_config.validate_supported_types(current_platform)
     packed = getattr(model_cls, "packed_modules_mapping", None)
     if packed:
         quant_config.packed_modules_mapping = packed
