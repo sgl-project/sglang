@@ -203,6 +203,96 @@ python -m sglang.launch_server \
   --port 30000
 ```
 
+### MI355X MXFP4 deployment with the AgentX engine changes
+
+MXFP4 checkpoint `amd/GLM-5.3-Quark-MXFP4-AttnFP8` (revision `ff022d187ae21f34bee12b44a14f9155fcd1bba6`) with EAGLE MTP on one 8×MI355X node, measured with the InferenceX AgentX harness for InferenceX's `glm5.3-fp4-mi355x-sglang-agentic-mtp` recipe: TP4·EP4 with HiCache at concurrency 8–20, and TP8·EP1 with the AMD monokernel at concurrency 1–4. It extends the [recipe above](#mi355x-deployment-measured-with-semianalysis-inferencex) with the engine changes listed here. Both commands, at every concurrency, add INT4 quick reduce and the two DSA switches. At TP4 they run 5 MTP steps / 6 draft tokens at concurrency 8 and 4 steps / 5 draft tokens at 10–20; at TP8, 5 steps / 6 draft tokens on the monokernel, which the recipe above runs at 3 / 4 because the monokernel's NextN draft needs a power-of-two draft width until sgl-amd-mono [#183](https://github.com/sgl-project/sgl-amd-mono/pull/183). Without the changes, use the recipe above.
+
+- **Engine changes.** TP4 needs SGLang [#52629](https://github.com/sgl-project/sglang/pull/52629) (`SGLANG_USE_GLUON_DSA_PREFILL_LOGITS`, AITER's Triton prefill logits on gfx950), [#54456](https://github.com/sgl-project/sglang/pull/54456) (`SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS`), [#54457](https://github.com/sgl-project/sglang/pull/54457) (small-M FP8 block-scale GEMM split-K) and the SGLang pull request "Use the measured 1-stage/2-stage crossover for fused AR+RMSNorm at TP4", and the AITER pull request "Add GLM-5 MXFP4 EP4 fused-MoE rows for 128 and 256 tokens on gfx950"; those two are not opened yet, and this list will carry their numbers once they are. TP8 needs SGLang #52629 and #54456, SGLang [#53137](https://github.com/sgl-project/sglang/pull/53137) (monokernel with an MTP draft, merged), and sgl-amd-mono [#183](https://github.com/sgl-project/sgl-amd-mono/pull/183) and [#228](https://github.com/sgl-project/sgl-amd-mono/pull/228) (GLM-5.3 monokernel at 6 draft tokens; #228 merged). Until an image carries them, InferenceX applies them with its setup script under a waiver. The numbers below were measured before #52629's switch was available, with a local patch that selects the same kernel (AITER's Triton `fp8_mqa_logits` in place of FlyDSL for the prefill logits on gfx950); the commands use #52629's switch, which makes that choice once #52629 merges.
+- **Container image.** Measured on the `lmsysorg/sglang-rocm` nightly `v0.5.23-rocm10-mi35x-20261126` (`sha256:857a9bbc46bb807aa49fbf6a7fc4944c9b72e9eba6d9f5e4b2c8ba8adc0eb2ec`) with its source trees checked out at SGLang `b7f51f48d9`, AITER `3486e43ba2` (reinstalled editable for gfx950, its JIT modules rebuilt) and sgl-amd-mono `6a696769dc` (installed editable), and FlyDSL 0.5.3 from PyPI; the nightly's own packaging files were kept. The changes above were applied on top of it. Use a later MI35x image once it carries them.
+- **Batch limits.** `--max-running-requests` and `--cuda-graph-max-bs-decode` are twice the concurrency at every point.
+- **Speculative decoding.** 5 MTP steps / 6 draft tokens at concurrency 1–8, 4 steps / 5 draft tokens at 10–20.
+- **Integer all-reduce.** `ROCM_QUICK_REDUCE_QUANTIZATION=INT4` at every point.
+- **Accuracy.** GSM8K through lm-eval (strict match, all 1,319 questions, one run each), with real speculative acceptance (no `SGLANG_SIMULATE_ACC_*`): 0.9735 for the TP4 command with all the changes above (20 concurrent requests) and 0.9742 for the TP8 command (1 request), against 0.9742 for the recipe above's TP4 command (5 steps / 6 draft tokens) on the `v0.5.23-rocm10-mi35x-20261123` nightly without the changes (40 concurrent requests). The differences are within GSM8K's run-to-run noise (about ±0.45 points).
+- **HiCache and TreeCore.** As in the recipe above: TP4 only, 180 GB per rank with `write_back`; `SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python` in both commands.
+
+```bash TP4·EP4 (concurrency 10; set the two batch limits to twice the concurrency, 5 steps / 6 draft tokens at 8)
+SGLANG_OPT_USE_TOPK_V2=true \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_GLUON_DSA_PREFILL_LOGITS=1 \
+SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS=64 \
+ROCM_QUICK_REDUCE_QUANTIZATION=INT4 \
+python -m sglang.launch_server \
+  --model-path amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
+  --trust-remote-code \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend triton \
+  --dsa-decode-backend triton \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm45 \
+  --chunked-prefill-size 32768 \
+  --mem-fraction-static 0.85 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 4 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 5 \
+  --watchdog-timeout 1800 \
+  --tensor-parallel-size 4 \
+  --expert-parallel-size 4 \
+  --max-running-requests 20 \
+  --cuda-graph-max-bs-decode 20 \
+  --cuda-graph-backend-prefill breakable \
+  --enable-hierarchical-cache \
+  --hicache-size 180 \
+  --hicache-write-policy write_back \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+```bash TP8·EP1 with the AMD monokernel (concurrency 4; batch limits twice the concurrency)
+SGLANG_OPT_USE_TOPK_V2=true \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_GLUON_DSA_PREFILL_LOGITS=1 \
+SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS=64 \
+ROCM_QUICK_REDUCE_QUANTIZATION=INT4 \
+python -m sglang.launch_server \
+  --model-path amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
+  --trust-remote-code \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend triton \
+  --dsa-decode-backend triton \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm45 \
+  --chunked-prefill-size 32768 \
+  --mem-fraction-static 0.85 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --watchdog-timeout 1800 \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 1 \
+  --max-running-requests 8 \
+  --cuda-graph-max-bs-decode 8 \
+  --enable-amd-monokernel \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+Measured on the image above in a one-hour InferenceX AgentX run per point (3,600 s window). As InferenceX scores it, the MTP acceptance length was fixed by simulation at 3.48 (5 steps) and 3.28 (4 steps), so the numbers depend on that and not on your traffic's own acceptance. Throughput counts input and output tokens per second per GPU the server uses (4 for TP4, 8 for TP8):
+
+| Concurrency | GPUs | MTP steps / draft tokens | Input + output throughput per GPU (tok/s) | P90 interactivity (tok/s/user) | P90 TTFT (s) |
+|---|---|---|---|---|---|
+| 1 | TP8·EP1, monokernel | 5 / 6 | 3,118 | 345.0 | 0.60 |
+| 2 | TP8·EP1, monokernel | 5 / 6 | 3,118 | 262.5 | 0.50 |
+| 4 | TP8·EP1, monokernel | 5 / 6 | 4,431 | 218.2 | 0.46 |
+| 8 | TP4·EP4, HiCache | 5 / 6 | 11,915 | 126.4 | 0.45 |
+| 10 | TP4·EP4, HiCache | 4 / 5 | 15,089 | 121.7 | 0.48 |
+| 12 | TP4·EP4, HiCache | 4 / 5 | 15,011 | 103.6 | 0.60 |
+| 16 | TP4·EP4, HiCache | 4 / 5 | 21,350 | 75.5 | 0.76 |
+| 20 | TP4·EP4, HiCache | 4 / 5 | 25,562 | 61.8 | 1.13 |
+
 ### MI355X FP8 deployment with the AMD monokernel
 
 Official FP8 checkpoint `zai-org/GLM-5.3` with EAGLE MTP, an FP8 E4M3 KV cache, and the AMD monokernel on MI355X, measured with the InferenceX AgentX harness ([InferenceX #5168](https://github.com/SemiAnalysisAI/InferenceX/pull/5168), [sweep run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/45896778660)) on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261119`: TP8·EP1 with GPU-resident KV at concurrency 1–4. Concurrency counts live sessions, not requests, because subagent branches fan out within one session.
