@@ -4338,6 +4338,25 @@ class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
             )
             self.assertEqual((decode.max_bs, decode.bs[-1]), (expected, expected))
 
+    def test_default_ceiling_is_aligned_to_attention_tp(self):
+        """Under attention DP the default ceiling is a multiple of the attention TP group
+        (x2 under TBO); a smaller ladder leaves decode graph capture with no bucket."""
+        # (max_running_requests, tp_size, attn_dp_size, two-batch overlap, expected max_bs)
+        for running, tp, attn_dp, tbo, expected in (
+            (4, 8, 2, False, 4),
+            (12, 8, 2, False, 8),
+            (8, 8, 2, True, 8),
+        ):
+            with self.subTest(running=running, attn_dp=attn_dp, tbo=tbo):
+                decode = self._resolve_decode(
+                    192 * 1024,
+                    tp,
+                    max_running_requests=running,
+                    attn_dp_size=attn_dp,
+                    enable_two_batch_overlap=tbo,
+                )
+                self.assertEqual((decode.max_bs, decode.bs[-1]), (expected, expected))
+
 
 class TestCudaGraphDisaggregationRoles(CustomTestCase):
     def _handled_args(self, **overrides):
