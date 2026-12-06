@@ -78,7 +78,7 @@ def packed_matmul(
     GROUP_SCALE,
     CHANNEL_SCALE,
     OUTPUT,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
