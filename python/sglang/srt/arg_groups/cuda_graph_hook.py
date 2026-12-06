@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -382,9 +383,30 @@ def handle_cuda_graph_persistence(server_args: Any):
         )
         _drop_cuda_graph_persistence(server_args)
         return
+    unpersisted = _unpersisted_graph_feature(cfg)
+    if unpersisted is not None:
+        logger.warning(
+            f"--cuda-graph-persistence does not support {unpersisted}; "
+            "persistence is disabled and the server initializes natively."
+        )
+        _drop_cuda_graph_persistence(server_args)
+        return
     from sglang.srt.utils.foundry_adapter import activate_foundry
 
     activate_foundry(server_args).pin_server_args(server_args)
+
+
+def _unpersisted_graph_feature(cfg: Any) -> Optional[str]:
+    # These graphs are not captured through Foundry or hold state it does not restore.
+    if cfg.is_embedding:
+        return "embedding models (--is-embedding)"
+    if cfg.enable_hierarchical_cache:
+        return "--enable-hierarchical-cache"
+    if cfg.debug_cuda_graph:
+        return "--debug-cuda-graph"
+    if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
+        return "graph dedup (SGLANG_ENABLE_CUDA_GRAPH_DEDUP)"
+    return None
 
 
 def _drop_cuda_graph_persistence(server_args: Any) -> None:
