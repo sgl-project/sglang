@@ -694,6 +694,15 @@ class BufferModePipeline:
             return len(keys) * self._cache.page_size, []
         return 0, [PoolTransfer(name=pool, keys=list(keys))]
 
+    def _start_inflight(self, node_id: NodeId, pool: PoolName) -> None:
+        """Record a queued write of ``pool`` for ``node_id``. The tree core's
+        copy of the pending mark keeps the SWA window-lock split off the node
+        until the last pool's ack: the write's own D2H pin is a lock walk."""
+        pools = self.inflight_backup_pools.setdefault(node_id, set())
+        if not pools:
+            self._cache.tree_core.set_buffer_backup_pending(node_id, True)
+        pools.add(pool)
+
     def _finish_inflight(self, node_id: NodeId, pool: PoolName) -> None:
         pools = self.inflight_backup_pools.get(node_id)
         if pools is None:
@@ -701,6 +710,7 @@ class BufferModePipeline:
         pools.discard(pool)
         if not pools:
             del self.inflight_backup_pools[node_id]
+            self._cache.tree_core.set_buffer_backup_pending(node_id, False)
 
     @staticmethod
     def _queued_span_key(intent: _UnifiedBackupIntent) -> tuple[NodeId, int]:
@@ -791,7 +801,7 @@ class BufferModePipeline:
                 continue
             intent = _UnifiedBackupIntent(snapshot=snapshot, pool=pool, keys=list(keys))
             self.pending_write_queue.append(intent)
-            self.inflight_backup_pools.setdefault(node_id, set()).add(pool)
+            self._start_inflight(node_id, pool)
             self._retain_queued_span(intent)
 
     def _backup_oversize(self, kv_tokens: int, aux_xfers: list[PoolTransfer]) -> bool:
@@ -923,9 +933,8 @@ class BufferModePipeline:
                     parent_is_root=piece.parent_is_root,
                     parent_last_hash=piece.parent_last_hash,
                 )
-                self.inflight_backup_pools.setdefault(piece.node_id, set()).add(
-                    intent.pool
-                )
+                # A split's new head starts unmarked in the tree core.
+                self._start_inflight(piece.node_id, intent.pool)
                 self._retain_queued_span(repaired)
         self.pending_write_queue = deque(survivors.values())
         self._log_backup_dropped(swept_tokens)

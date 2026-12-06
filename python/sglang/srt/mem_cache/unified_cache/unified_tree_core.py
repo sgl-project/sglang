@@ -2755,6 +2755,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def set_host_memory_buffer_only(self) -> None:
         self.is_host_memory_buffer_only = True
 
+    def set_buffer_backup_pending(self, node_id: NodeId, pending: bool) -> None:
+        """No-op: ``SWAComponent`` reads ``cache.buffer_backup_pending``."""
+
     def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
         self.mamba_path_cap_counts_host = enabled
 
