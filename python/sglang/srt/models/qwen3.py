@@ -9,7 +9,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, AuxHiddenStatePacker
 from sglang.srt.layers.layer_boundary import (
     NORM_QUANT_READOUT,
     append_stages,
@@ -58,6 +58,7 @@ from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
     get_parallel,
+    get_schedule,
     get_spec,
     get_stream,
 )
@@ -737,6 +738,31 @@ class Qwen3Model(Qwen2Model):
             decoder_layer_type=Qwen3DecoderLayer,
             alt_stream=alt_stream,
         )
+        self.quant_config = quant_config
+
+    def get_aux_hidden_states_width(self) -> int:
+        # A sync DFlash verify consumes these rows before the next target replay.
+        if (
+            not _is_cuda
+            or self.config.model_type != "qwen3"
+            or self.quant_config is not None
+            or get_spec().speculative_algorithm != "DFLASH"
+            or get_schedule().runs_ahead_of_forwards
+            or get_exec().deterministic.rl_on_policy_target is not None
+            or self.pp_group.world_size != 1
+            or get_parallel().tp_size != 1
+            or get_parallel().dp_size != 1
+            or self.embed_tokens.weight.device.type != "cuda"
+            or self.embed_tokens.weight.dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return 0
+        layers = self.layers_to_capture
+        # DFlash maps HF layer k to the boundary before layer k + 1.
+        if len(set(layers)) != len(layers) or any(
+            not (self.start_layer < i < self.end_layer) for i in layers
+        ):
+            return 0
+        return len(layers) * self.config.hidden_size
 
     def forward(
         self,
@@ -755,7 +781,21 @@ class Qwen3Model(Qwen2Model):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
-        aux_hidden_states = AuxHiddenStateList()
+        out = getattr(forward_batch, "aux_hidden_states_buffer", None)
+        if (
+            out is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and (width := self.get_aux_hidden_states_width()) > 0
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == self.config.hidden_size
+            and out.shape == (hidden_states.shape[0], width)
+            and out.dtype == hidden_states.dtype == self.embed_tokens.weight.dtype
+            and out.device == hidden_states.device
+            and out.is_contiguous()
+        ):
+            aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture), out)
+        else:
+            aux_hidden_states = AuxHiddenStateList()
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](
                 positions,
@@ -770,6 +810,8 @@ class Qwen3Model(Qwen2Model):
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True
         )
+        if isinstance(aux_hidden_states, AuxHiddenStatePacker):
+            return hidden_states, aux_hidden_states.finalize()
         return (
             (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
         )
@@ -985,6 +1027,9 @@ class Qwen3ForCausalLM(nn.Module):
             ]  # Specific layers for EAGLE3 support
         else:
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+    def get_aux_hidden_states_width(self) -> int:
+        return self.model.get_aux_hidden_states_width()
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
         if not self.pp_group.is_last_rank:

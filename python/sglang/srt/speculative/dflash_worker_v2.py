@@ -860,6 +860,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
         )
         self._aux_graphs = {}
+        self._share_aux_hidden = not get_schedule().runs_ahead_of_forwards
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
@@ -2654,8 +2655,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         inputs = (target_hidden, cache_loc, positions, commit_lens)
         if corrector_locs is not None:
             inputs += (corrector_locs,)
-        if entry is None:
-            static = tuple(torch.empty_like(t) for t in inputs)
+        if entry is None or (entry[2] and not target_hidden.is_set_to(entry[0][0])):
+            # A target graph may publish a view of its persistent packed aux output.
+            # The synchronous scheduler finishes this append before reusing it.
+            runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            shared = getattr(
+                getattr(runner, "buffers", None), "aux_hidden_states", None
+            )
+            direct = (
+                self._share_aux_hidden
+                and entry is None
+                and shared is not None
+                and target_hidden.data_ptr() == shared.data_ptr()
+            )
+            hidden_buf = target_hidden if direct else torch.empty_like(target_hidden)
+            static = (hidden_buf, *(torch.empty_like(t) for t in inputs[1:]))
             for dst, src in zip(static, inputs):
                 dst.copy_(src)
             hidden_buf, loc_buf, pos_buf, commit_buf, *corrector_bufs = static
@@ -2682,7 +2696,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             with torch.cuda.graph(graph, stream=stream):
                 append()
             current.wait_stream(stream)
-            entry = (static, graph)
+            entry = (static, graph, direct)
             self._aux_graphs[key] = entry
             logger.info(
                 "DFLASH aux CUDA graph captured rows=%d", target_hidden.shape[0]
