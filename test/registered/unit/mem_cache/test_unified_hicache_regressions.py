@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -178,6 +179,106 @@ class TestTransferStreamOrdering(unittest.TestCase):
         )
         completion.finish_event.synchronize()
         torch.testing.assert_close(output.cpu(), torch.tensor([102, 104, 107]))
+
+    def test_load_back_enqueues_layers_only_ahead_of_reads(self):
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+        window = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get()
+        num_layers = window + 4
+        engine = L2TransferEngine("kernel")
+        enqueued = []
+        output = torch.zeros(num_layers, dtype=torch.int64, device="cuda")
+
+        def load(pool, host_indices, device_indices, layer, backend, **kwargs):
+            enqueued.append(layer)
+            output[layer] = layer + 1
+
+        host = SimpleNamespace(
+            layer_num=num_layers,
+            prepare_transfer_indices=lambda host, device, backend: (host, device),
+            load_to_device_per_layer_physical=load,
+        )
+        transfer = L2Transfer(
+            host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
+        )
+        counter = LayerDoneCounter(num_layers)
+        event = counter.events[counter.update_producer()]
+        submission = engine.begin_host_to_device(
+            [transfer], transfer_layer_id_max=num_layers, on_layer_done=event.complete
+        )
+        event.attach_submission(submission)
+        self.assertEqual(enqueued, list(range(window)))
+
+        event.wait(1)
+        self.assertEqual(enqueued, list(range(window + 2)))
+        self.assertEqual(output[1].item(), 2)
+        self.assertFalse(submission.finished)
+
+        counter.finish_submissions()
+        self.assertEqual(enqueued, list(range(num_layers)))
+        self.assertTrue(submission.finished)
+        submission.completion.finish_event.synchronize()
+        torch.testing.assert_close(output.cpu(), torch.arange(1, num_layers + 1))
+
+    def test_pp_follower_enqueues_acked_load_back_before_unlock(self):
+        from sglang.srt.managers.cache_controller import HiCacheAck, LayerDoneCounter
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        num_layers = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get() + 4
+        engine = L2TransferEngine("kernel")
+        enqueued = []
+
+        def load(pool, host_indices, device_indices, layer, backend, **kwargs):
+            enqueued.append(layer)
+
+        host = SimpleNamespace(
+            layer_num=num_layers,
+            prepare_transfer_indices=lambda host, device, backend: (host, device),
+            load_to_device_per_layer_physical=load,
+        )
+        transfer = L2Transfer(
+            host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
+        )
+        counter = LayerDoneCounter(num_layers)
+        event = counter.events[counter.update_producer()]
+        submission = engine.begin_host_to_device(
+            [transfer], transfer_layer_id_max=num_layers, on_layer_done=event.complete
+        )
+        event.attach_submission(submission)
+        self.assertFalse(submission.finished)
+
+        cache = object.__new__(UnifiedRadixCache)
+        cache.components = {}
+        cache.pp_rank = 1
+        cache.buffer_pipeline = None
+        cache.metrics_collector = None
+        cache.cache_controller = SimpleNamespace(
+            ack_load_queue=[
+                HiCacheAck(
+                    submission.completion.start_event,
+                    submission.completion.finish_event,
+                    node_ids=[7],
+                    num_tokens=2,
+                )
+            ],
+            finish_load_submissions=counter.finish_submissions,
+        )
+        cache.ongoing_load_back = {7: ("node", "lock", "host_lock")}
+        cache.tree_core = SimpleNamespace(finish_load_back=Mock())
+        enqueued_at_unlock = []
+        cache.dec_lock_ref = Mock(
+            side_effect=lambda *_: enqueued_at_unlock.append(len(enqueued))
+        )
+        cache.dec_host_lock_ref = Mock(
+            side_effect=lambda *_: enqueued_at_unlock.append(len(enqueued))
+        )
+
+        cache.loading_check(finish_count=1)
+
+        self.assertTrue(submission.finished)
+        self.assertEqual(enqueued_at_unlock, [num_layers, num_layers])
+        self.assertEqual(cache.cache_controller.ack_load_queue, [])
+        self.assertEqual(cache.ongoing_load_back, {})
 
 
 class TestSwaBackupAfterCompaction(unittest.TestCase):
