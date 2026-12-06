@@ -93,6 +93,48 @@ def _make_qwen2_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
     return _initialize_mlp_weights(mlp, dtype)
 
 
+def _make_qwen2_moe_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
+    from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
+
+    original_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with (
+            get_parallel().override(tp_rank=0, tp_size=1),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
+            mlp = Qwen2MoeMLP(
+                _HIDDEN_SIZE,
+                _INTERMEDIATE_SIZE,
+                "silu",
+                reduce_results=False,
+            ).cuda()
+    finally:
+        torch.set_default_dtype(original_dtype)
+    return _initialize_mlp_weights(mlp, dtype)
+
+
+def _make_gemma3_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
+    from sglang.srt.models.gemma3_causal import Gemma3MLP
+
+    original_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with (
+            get_parallel().override(tp_rank=0, tp_size=1),
+            patch("sglang.srt.layers.dual_gemm.get_exec", return_value=execution),
+        ):
+            mlp = Gemma3MLP(
+                _HIDDEN_SIZE,
+                _INTERMEDIATE_SIZE,
+                "gelu_pytorch_tanh",
+                reduce_results=False,
+            ).cuda()
+    finally:
+        torch.set_default_dtype(original_dtype)
+    return _initialize_mlp_weights(mlp, dtype)
+
+
 def _forward_mode(mode):
     """Publish a batch in ``mode``, as ModelRunner does for each forward."""
     return get_forward().scoped(forward_batch=SimpleNamespace(forward_mode=mode))
@@ -634,6 +676,83 @@ class TestQuackSwigluSm90(CustomTestCase):
         self.assertEqual(
             mlp.dual_gemm.quack_prefill_min_tokens, QUACK_PREFILL_MIN_TOKENS
         )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestQuackGatedPrefillMoreMlps(CustomTestCase):
+    """Qwen2MoeMLP (SwiGLU) and Gemma3MLP (GeGLU) take the SM100 / SM90 QuACK prefill
+    path only."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not (current_arch().is_sm(10) or current_arch().is_sm(9, 0)):
+            raise unittest.SkipTest("NVIDIA SM10x or SM90 required")
+
+    def _make(self, mlp_fn):
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            return mlp_fn()
+
+    def test_geglu_kernel_matches_fp32_reference(self):
+        from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack_prefill
+
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        x = torch.randn(
+            (512, _HIDDEN_SIZE),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        w = (
+            torch.randn(
+                (2 * _INTERMEDIATE_SIZE, _HIDDEN_SIZE),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=generator,
+            )
+            * 0.02
+        )
+        gate, up = (x.float() @ w.float().T).chunk(2, dim=-1)
+        expected = torch.nn.functional.gelu(gate, approximate="tanh") * up
+        actual = dual_gemm_swiglu_quack_prefill(x, w, "geglu")
+        torch.testing.assert_close(actual.float(), expected, rtol=2e-2, atol=2e-2)
+
+    def test_token_gate_and_parity(self):
+        for mlp_fn in (_make_qwen2_moe_mlp, _make_gemma3_mlp):
+            with self.subTest(mlp=mlp_fn.__name__):
+                mlp, generator = self._make(mlp_fn)
+                # Prefill only: no decode dual GEMM / SM120 mode for these MLPs.
+                self.assertIsNone(mlp.dual_gemm.mode)
+                self.assertEqual(mlp.dual_gemm.quack_prefill_min_tokens, 64)
+                x = torch.randn(
+                    (256, _HIDDEN_SIZE),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=generator,
+                )
+                with (
+                    torch.inference_mode(),
+                    get_parallel().override(tp_group=object()),
+                ):
+                    self.assertFalse(mlp.dual_gemm.can_run(x[:1], mlp.gate_up_proj))
+                    self.assertFalse(mlp.dual_gemm.can_run(x[:63], mlp.gate_up_proj))
+                    self.assertTrue(mlp.dual_gemm.can_run(x[:64], mlp.gate_up_proj))
+                    for m in (1, 63, 64, 256):
+                        gate_up, _ = mlp.gate_up_proj(x[:m])
+                        expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
+                        torch.testing.assert_close(
+                            mlp(x[:m]), expected, rtol=2e-2, atol=2.5e-1
+                        )
+
+    def test_on_by_default(self):
+        from sglang.srt.layers.dual_gemm import QUACK_PREFILL_MIN_TOKENS
+
+        for mlp_fn in (_make_qwen2_moe_mlp, _make_gemma3_mlp):
+            with self.subTest(mlp=mlp_fn.__name__):
+                mlp, _ = mlp_fn()
+                self.assertIsNone(mlp.dual_gemm.mode)
+                self.assertEqual(
+                    mlp.dual_gemm.quack_prefill_min_tokens, QUACK_PREFILL_MIN_TOKENS
+                )
 
 
 if __name__ == "__main__":

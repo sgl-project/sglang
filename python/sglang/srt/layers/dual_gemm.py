@@ -76,16 +76,27 @@ class DualGemm:
         gate_up_proj: "MergedColumnParallelLinear",
         down_proj: "RowParallelLinear",
         hidden_size: int,
+        *,
+        prefill_only: bool = False,
+        activation: str = "swiglu",
     ) -> None:
+        """``prefill_only``: take only the SM100/SM90 QuACK prefill path and leave
+        smaller batches, and the decode dual GEMM, to the caller's unfused path. ``activation``
+        is the gated activation the caller's ``act_fn`` computes: "swiglu"
+        (SiluAndMul) or "geglu" (GeluAndMul(approximate="tanh"), prefill_only)."""
+        assert prefill_only or activation == "swiglu", activation
         self.down_proj = down_proj
         self.tp_size = get_parallel().tp_size
         self.max_tokens = 0
+        self.activation = activation
         # None turns the small-batch dual GEMM off.
-        self.mode: Optional[Union[DualGemmQuantMode, str]] = (
-            QUACK_SWIGLU
-            if self._use_quack_swiglu_gemm(gate_up_proj)
-            else self._select_mode(gate_up_proj, hidden_size)
-        )
+        self.mode: Optional[Union[DualGemmQuantMode, str]] = None
+        if not prefill_only:
+            self.mode = (
+                QUACK_SWIGLU
+                if self._use_quack_swiglu_gemm(gate_up_proj)
+                else self._select_mode(gate_up_proj, hidden_size)
+            )
         # SM100 / SM90: QuACK takes prefill-sized EXTEND / MIXED batches; the rest keep
         # self.mode. None turns it off.
         self.quack_prefill_min_tokens: Optional[int] = (
@@ -279,7 +290,9 @@ class DualGemm:
         if choice == "prefill":
             from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack_prefill
 
-            return dual_gemm_swiglu_quack_prefill(x, gate_up_proj.weight)
+            return dual_gemm_swiglu_quack_prefill(
+                x, gate_up_proj.weight, self.activation
+            )
 
         if self.mode == QUACK_SWIGLU:
             from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack

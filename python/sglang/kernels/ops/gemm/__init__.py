@@ -450,10 +450,11 @@ def dual_gemm_swiglu_quack(
 def dual_gemm_swiglu_quack_prefill(
     x: torch.Tensor,
     gate_up_weight: torch.Tensor,
+    activation: str = "swiglu",
 ) -> torch.Tensor:
-    """SM100/SM90 BF16 gate/up projection with SwiGLU in the GEMM epilogue (QuACK)."""
+    """SM100/SM90 BF16 gate/up projection with SwiGLU (or GeGLU) in the GEMM epilogue (QuACK)."""
     return get_kernel("gemm.quack_swiglu_gemm_prefill", KernelBackend.CUTE_DSL)(
-        x, gate_up_weight
+        x, gate_up_weight, activation
     )
 
 
