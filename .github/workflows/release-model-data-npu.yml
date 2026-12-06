@@ -1,0 +1,280 @@
+# Key-model performance/accuracy data collection for NPU releases.
+#
+# Runs the curated release cases serially through the multi-node template:
+#   * DeepSeek-V4-Flash-0731-W8A8 1P1D 16p with the L3 Mooncake store
+#     (accuracy: GPQA/gsm8k plus the L2 host + L3 storage hit rates);
+#   * GLM-5.3-W8A8 1P1D 32p DCP with the L3 Mooncake store (perf: L2 host +
+#     L3 storage HiCache hit rates);
+#   * GLM-5.3-W8A8 1P1D 32p PCP with the L3 Mooncake store (perf: L2 host +
+#     L3 storage HiCache hit rates);
+#   * Kimi-K3-W4A8 1P1D dummy with the L3 Mooncake store (perf: basic serving
+#     plus L2 host / L3 storage hit rates);
+#   * Qwen3.5-397B-A17B-W4A8 1P1D 16p with the L3 Mooncake store (perf: L2
+#     host / L3 storage hit rates, basic decode probes, and a 1024x1024 image
+#     benchmark).
+# The two 32p GLM cases run on 4 NPU nodes (2 prefill + 2 decode); the
+# DSV4-Flash, Kimi-K3 and Qwen3.5 cases run on 2 NPU nodes (1 prefill + 1
+# decode). Each PD-separated pool is paired with one router node. Metrics land
+# in the versioned shared-disk layout (/root/.cache/tests/output/...) consumed
+# by the data dashboard, and are also uploaded as workflow artifacts for direct
+# download.
+#
+name: Release Model Data (NPU)
+
+on:
+  pull_request:
+    # Path-filtered to this file, so editing it is also how the collection is
+    # re-triggered for a PR.
+    paths:
+      - ".github/workflows/release-model-data-npu.yml"
+      # The multi-node template the enabled case runs through.
+      - ".github/workflows/nightly-test-npu-e2e-multi-node.yml"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'NPU image used by the enabled case. Defaults to the Ascend a3 image the multi-node PD case below needs.'
+        required: false
+        type: string
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B062'
+      use_image_sglang:
+        description: "If 'true' (default), the job imports sglang from the image's site-packages. Set 'false' to use the checked-out source."
+        required: false
+        type: string
+        default: 'true'
+
+concurrency:
+  group: npu-release-model-data-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    name: build-run-metadata
+    runs-on: ubuntu-latest
+    outputs:
+      run_start_metadata: ${{ steps.meta.outputs.run_start_metadata }}
+    steps:
+      - name: Build run metadata
+        id: meta
+        run: |
+          BRANCH_LABEL="${{ github.ref_name }}"
+          BRANCH_LABEL="$(echo "${BRANCH_LABEL}" | tr -cd 'a-zA-Z0-9._/:' | tr '/:' '--')"
+          # Same {branch_label, workflow_name, create_time} layout as the nightly
+          # pipeline, so release data shares the dashboard's directory scheme.
+          RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3]}))" "$BRANCH_LABEL" "${{ github.workflow }}" "$(date -u -d '+8 hours' +%Y%m%d-%H%M)")"
+          echo "run_start_metadata=${RUN_START_METADATA}" | tee -a $GITHUB_OUTPUT
+
+  # Multi-node PD separation with one router node. Each case declares its
+  # topology in NPU_TEST_RESOURCE_INFO (2 prefill + 2 decode for the 32p GLM
+  # cases, 1 prefill + 1 decode for the DSV4-Flash, Kimi-K3 and Qwen3.5 cases),
+  # starts the L3 Mooncake store on its prefill side, and uses the Mooncake
+  # backend for the PD KV transfer. max-parallel: 1 keeps the cases serial
+  # because they share the NPU cluster.
+  collect-multi-node:
+    name: ${{ matrix.name }}
+    needs: [metadata]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          # Temporarily run only the DSV4.1-Flash-1017 L2/L3 hit-rate case;
+          # re-enable the cases below afterwards.
+          - name: test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake
+            test_type: perf
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake.py
+          # - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake.py
+          # - name: test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake.py
+          # - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
+          # - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
+          # - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      runner: linux-amd64-cpu-4
+      test_type: ${{ matrix.test_type }}
+      test_config_name: ${{ matrix.name }}
+      test_case: ${{ matrix.test_case }}
+      # Only accuracy cases opt in; perf-only cases keep the empty value and
+      # get no dataset env in the pods.
+      accuracy_dataset: ${{ matrix.accuracy_dataset || '' }}
+      # Release data is collected from the case's dumped metrics.
+      # workflow_dispatch defaults the image; pull_request runs have no inputs,
+      # so fall back to the a3 image here as well.
+      image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B062' }}
+      # prefill_decode_deployment is intentionally omitted: each case declares
+      # its 1P1D topology (1 prefill + 1 decode for the DSV4-Flash, Kimi-K3 and
+      # Qwen3.5 cases, 2 prefill + 2 decode for the 32p GLM cases, plus one
+      # router node) in NPU_TEST_RESOURCE_INFO, which the runner reads from the
+      # case file.
+      container_patches: ${{ matrix.container_patches || '' }}
+      run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
+      use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
+      test_method: ${{ matrix.test_method || '' }}
+    secrets: inherit
+
+  publish:
+    name: publish-release-data
+    needs: [collect-multi-node]
+    # Publish whatever was collected even if some case failed; skip on cancel.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download metrics artifacts
+        # No artifacts exist if every collect job failed before running the
+        # test; the consolidation step reports the empty result in that case.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npu-metrics-*
+          path: release-data
+
+      - name: Consolidate release data
+        env:
+          INPUT_DIR: release-data
+          OUTPUT_JSON: release-data.json
+          OUTPUT_MARKDOWN: release-data.md
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          from datetime import datetime, timezone
+
+          input_dir = os.environ["INPUT_DIR"]
+
+          # Merge the downloaded per-case metrics.json files, one entry per
+          # (test_case, test_type) so a re-run overwrites instead of duplicating.
+          cases = {}
+          for filepath in sorted(
+              glob.glob(os.path.join(input_dir, "**", "metrics.json"), recursive=True)
+          ):
+              try:
+                  with open(filepath, encoding="utf-8") as f:
+                      data = json.load(f)
+              except (json.JSONDecodeError, OSError) as e:
+                  print(f"Warning: failed to read {filepath}: {e}")
+                  continue
+              test_case = data.get("test_case")
+              if not test_case:
+                  print(f"Warning: {filepath} has no test_case, skipped")
+                  continue
+              test_type = data.get("test_type", "unknown")
+              if (test_case, test_type) in cases:
+                  print(f"Warning: duplicate metrics for {(test_case, test_type)}")
+              raw_labels = data.get("labels")
+              metrics = data.get("metrics") or {}
+              # run_npu_e2e_test.py records "pass"/"fail"; older writers omit it.
+              status = data.get("status") or ("pass" if metrics else "unknown")
+              cases[(test_case, test_type)] = {
+                  "test_case": test_case,
+                  "test_type": test_type,
+                  "status": status,
+                  "metrics": metrics,
+                  "baselines": data.get("baselines") or {},
+                  "labels": raw_labels if isinstance(raw_labels, dict) else {},
+              }
+
+          ordered = [cases[key] for key in sorted(cases)]
+          payload = {
+              "source": "npu-key-model-release",
+              "run_id": os.environ["RUN_ID"],
+              "commit_sha": os.environ["COMMIT_SHA"],
+              "branch": os.environ["BRANCH"],
+              "generated_at": datetime.now(timezone.utc).isoformat(),
+              "cases": ordered,
+          }
+          with open(os.environ["OUTPUT_JSON"], "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+
+          def accuracy_rows(case):
+              """Accuracy rows; the evaluated dataset comes from dump_metric labels."""
+              if not case["metrics"]:
+                  return [f"| {case['test_case']} | {case['status']} | - | - | - | - |"]
+              rows = []
+              for name in sorted(case["metrics"]):
+                  labels = case["labels"].get(name) or {}
+                  dataset = (
+                      labels.get("dataset", "-") if isinstance(labels, dict) else "-"
+                  )
+                  baseline = case["baselines"].get(name, "-")
+                  rows.append(
+                      f"| {case['test_case']} | {case['status']} | {dataset} | "
+                      f"{name} | {case['metrics'][name]} | {baseline} |"
+                  )
+              return rows
+
+          def performance_table(cases):
+              """One row per case; columns are the union of the case metrics."""
+              metric_names = sorted(
+                  {name for case in cases for name in case["metrics"]}
+              )
+              header = ["Test case", "Status", *metric_names]
+              rows = [
+                  "| " + " | ".join(header) + " |",
+                  "| " + " | ".join(["---"] * len(header)) + " |",
+              ]
+              for case in cases:
+                  values = [case["test_case"], case["status"]]
+                  for name in metric_names:
+                      value = case["metrics"].get(name, "-")
+                      # Show the baseline next to the value: cases in the same
+                      # table may judge the same metric against different ones.
+                      baseline = case["baselines"].get(name)
+                      if baseline is not None:
+                          value = f"{value} (baseline {baseline})"
+                      values.append(str(value))
+                  rows.append("| " + " | ".join(values) + " |")
+              return rows
+
+          accuracy_cases = [case for case in ordered if case["test_type"] == "accuracy"]
+          performance_cases = [
+              case for case in ordered if case["test_type"] != "accuracy"
+          ]
+
+          lines = ["# NPU Key Model Release Data", ""]
+          if not ordered:
+              lines.append("No metrics were collected.")
+          else:
+              if accuracy_cases:
+                  lines += [
+                      "## Accuracy",
+                      "",
+                      "| Test case | Status | Dataset | Metric | Value | Baseline |",
+                      "| --- | --- | --- | --- | --- | --- |",
+                  ]
+                  for case in accuracy_cases:
+                      lines += accuracy_rows(case)
+                  lines.append("")
+              if performance_cases:
+                  lines += ["## Performance", ""]
+                  lines += performance_table(performance_cases)
+                  lines.append("")
+          markdown = "\n".join(lines) + "\n"
+          with open(os.environ["OUTPUT_MARKDOWN"], "w", encoding="utf-8") as f:
+              f.write(markdown)
+
+          print(f"Collected {len(ordered)} case(s) from {input_dir}")
+          print(markdown)
+          PY
+          cat release-data.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release data
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-release-data-${{ github.run_id }}
+          path: |
+            release-data.json
+            release-data.md
+          retention-days: 7
