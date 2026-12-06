@@ -41,6 +41,10 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.multi_vector_encoder import (
+    PPLX_EMBED_V2_LATE_ARCH,
+    load_multi_vector_encoder,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -803,6 +807,21 @@ class ModelConfig:
         if is_embedding_nemotron3(self.hf_config):
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
+        self.multi_vector_encoder = None
+        if self.hf_config.architectures == ["Qwen3_5Model"]:
+            self.multi_vector_encoder = load_multi_vector_encoder(
+                self.model_path, revision
+            )
+        if self.multi_vector_encoder is not None:
+            # pplx-embed-v2-late: a bare Qwen3.5 backbone exported as a late-interaction
+            # encoder, served for text only.
+            self.hf_config.architectures = [PPLX_EMBED_V2_LATE_ARCH]
+            self.hf_config.language_model_only = True
+            # The Qwen3.5 layout follows full_attention_interval;
+            # set it from layer_types, which the reference follows.
+            self.hf_text_config.full_attention_interval = (
+                self.multi_vector_encoder.full_attention_interval
+            )
         self.joint_head_config = None
         if self.hf_config.architectures == ["Qwen3_5ForConditionalGeneration"]:
             self.joint_head_config = load_joint_head_config(self.model_path, revision)
@@ -2716,6 +2735,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "ModernBertModel" in model_architectures
         or "ModernBertForMaskedLM" in model_architectures
         or "EmbeddingNemotron3Model" in model_architectures
+        or PPLX_EMBED_V2_LATE_ARCH in model_architectures
         or "Contriever" in model_architectures
         or "BertForSequenceClassification" in model_architectures
         or "XLMRobertaModel" in model_architectures

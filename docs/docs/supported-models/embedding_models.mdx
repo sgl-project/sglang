@@ -5,7 +5,7 @@ description: Dense and sparse embedding models with FlashInfer acceleration and 
 SGLang provides robust support for embedding models by integrating efficient serving mechanisms with its flexible programming interface. This integration allows for streamlined handling of embedding tasks, facilitating faster and more accurate retrieval and semantic search operations. SGLang's architecture enables better resource utilization and reduced latency in embedding model deployment.
 
 <Warning>
-Native encoder embedding architectures, `google/embeddinggemma-300m` and `nvidia/Nemotron-3-Embed-1B-BF16` are detected automatically. Decoder-style embedding models require `--is-embedding`; add `--trust-remote-code` when the model requires it.
+Native encoder embedding architectures, `google/embeddinggemma-300m`, `nvidia/Nemotron-3-Embed-1B-BF16` and `perplexity-ai/pplx-embed-v2-late-0.6b` are detected automatically. Decoder-style embedding models require `--is-embedding`; add `--trust-remote-code` when the model requires it.
 </Warning>
 
 ## Quick Start
@@ -37,6 +37,34 @@ sglang serve --model-path nvidia/Nemotron-3-Embed-1B-BF16
 ```
 
 It is not supported on ROCm. SGLang disables radix cache and chunked prefill for this model, and skips the KV cache allocation when the prefill attention backend is FA3 or FA4. Prepend the task prefix to each input text as described in the model card, for example `query: ...` or `passage: ...`.
+
+### pplx-embed-v2-late
+
+`perplexity-ai/pplx-embed-v2-late-0.6b` is a late-interaction (ColBERT-style) retriever on a Qwen3.5 backbone with bidirectional full attention. It returns one normalized 128-dimensional vector per token, and a query scores a document by MaxSim. It is auto-detected from its Sentence Transformers export:
+
+```bash
+sglang serve --model-path perplexity-ai/pplx-embed-v2-late-0.6b
+```
+
+Send its inputs to `/encode`, which returns each input's token vectors as a list of 128-dimensional rows. Start each text with the prompt that the model card's `encode_query` or `encode_document` adds, `[Q] ` or `[D] `:
+
+```python
+import requests
+import torch
+
+texts = [
+    "[Q] what statute governs limitations?",
+    "[D] A written-contract claim must be filed within six years.",
+]
+response = requests.post("http://127.0.0.1:30000/encode", json={"text": texts}).json()
+query, document = (torch.tensor(item["embedding"]) for item in response)
+score = (query @ document.T).max(dim=1).values.sum()  # MaxSim
+```
+
+- A query is cut to its first 1024 tokens and returns a vector for every token.
+- A document is cut to its first 4096 tokens and returns no vector for its punctuation tokens.
+- An input that starts with neither prompt is masked like a document and, as in the reference, cut to its first 262,144 tokens, the tokenizer's limit. At the default context length the server's own prompt limit is a few tokens lower, and it applies as for any model.
+- SGLang serves this model for text only, in bfloat16 by default since the checkpoint is FP32, with radix cache and chunked prefill disabled. It refuses the aiter and wave attention backends, which cannot run its bidirectional attention, so on ROCm it defaults to Triton; it has not been tested on ROCm. Pipeline parallelism is not supported, and `/v1/embeddings` does not serve its per-token vectors.
 
 ### Client Request
 
@@ -158,6 +186,12 @@ print("Embedding:", response["data"][0]["embedding"])
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`nvidia/Nemotron-3-Embed-1B-BF16`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>N/A</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Bidirectional Ministral3 encoder with normalized mean pooling; auto-detected</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>pplx-embed-v2-late</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`perplexity-ai/pplx-embed-v2-late-0.6b`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>N/A</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Late-interaction Qwen3.5 text encoder with one 128-dimensional vector per token, served through <code>/encode</code>; auto-detected</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>E5 (Llama/Mistral based)</td>

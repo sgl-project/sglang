@@ -68,6 +68,7 @@ from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
 )
+from sglang.srt.configs.multi_vector_encoder import prepare_multi_vector_prompt
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -1773,6 +1774,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        if self.model_config.multi_vector_encoder is not None:
+            input_ids[:] = prepare_multi_vector_prompt(
+                self.model_config.multi_vector_encoder,
+                input_ids=input_ids,
+                has_non_text_input=obj.contains_mm_input()
+                or obj.input_embeds is not None,
+            )
         input_len = len(input_ids) if input_ids is not None else 0
         error_msg = get_input_length_error(
             input_len, self.max_req_input_len, is_multimodal=is_multimodal
