@@ -148,6 +148,93 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         self.assertAlmostEqual(v_scale, 0.018)
 
 
+class TestNVFP4KVQuantizeUtilSM90Quantize(CustomTestCase):
+    """Test the pure-PyTorch SM90 fallback of NVFP4KVQuantizeUtil.quantize on CPU."""
+
+    _SM90 = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
+
+    def test_quantize_matches_reference(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
+        from sglang.test.quant_ref_utils import nvfp4_kv_quantize
+
+        torch.manual_seed(0)
+        # Include exact E2M1 rounding midpoints (ties-to-even) and an all-zero block.
+        midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0])
+        base_block = torch.cat([midpoints, -midpoints])
+        x = torch.stack(
+            [torch.zeros_like(base_block)] + [base_block * i for i in range(1, 8)]
+        ).reshape(2, 2, 32)
+        global_scale = torch.tensor([0.5], dtype=torch.float32)
+
+        with patch(
+            "sglang.srt.layers.quantization.kvfp4_tensor.get_platform",
+            return_value=self._SM90,
+        ):
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(dtype=dtype):
+                    # Non-contiguous [B, M, N] view
+                    inputs = x.to(dtype).transpose(0, 1)
+                    packed, scales, out_gs = NVFP4KVQuantizeUtil.quantize(
+                        inputs, global_scale
+                    )
+                    ref_packed, ref_scales = nvfp4_kv_quantize(
+                        inputs.reshape(-1, 32), global_scale
+                    )
+                    self.assertEqual(packed.shape, (2, 2, 16))
+                    self.assertEqual(scales.shape, (2, 2, 2))
+                    self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+                    torch.testing.assert_close(
+                        packed, ref_packed.reshape(2, 2, 16), rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        scales.view(torch.uint8),
+                        ref_scales.reshape(2, 2, 2),
+                        rtol=0,
+                        atol=0,
+                    )
+                    self.assertIs(out_gs, global_scale)
+
+            for shape, gs in [((1, 1, 32), 1.0), ((3, 4, 128), torch.tensor(0.012))]:
+                with self.subTest(shape=shape):
+                    rand_x = torch.randn(*shape, dtype=torch.bfloat16)
+                    packed, scales, _ = NVFP4KVQuantizeUtil.quantize(rand_x, gs)
+                    gs_tensor = torch.as_tensor(gs, dtype=torch.float32)
+                    ref_packed, ref_scales = nvfp4_kv_quantize(
+                        rand_x.reshape(-1, shape[-1]), gs_tensor
+                    )
+                    torch.testing.assert_close(
+                        packed,
+                        ref_packed.reshape(shape[0], shape[1], shape[2] // 2),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(
+                        scales.view(torch.uint8),
+                        ref_scales.reshape(shape[0], shape[1], shape[2] // 16),
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_quantize_scale_underflow_and_saturation(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
+
+        # Block 0 underflows E4M3 scale to 0.0; Block 1 saturates E4M3 scale at 448.0.
+        inputs = torch.tensor(
+            [1e-5, -1e-5] * 8 + [4096.0, -4096.0] * 8, dtype=torch.float16
+        ).reshape(1, 1, 32)
+
+        with patch(
+            "sglang.srt.layers.quantization.kvfp4_tensor.get_platform",
+            return_value=self._SM90,
+        ):
+            packed, scales, _ = NVFP4KVQuantizeUtil.quantize(inputs, 1.0)
+
+        self.assertEqual(scales.float().tolist(), [[[0.0, 448.0]]])
+        # Under zero scale: +0.0 -> 0x0 (low nibble), -0.0 -> 0x8 via signbit (high nibble) => 0x80.
+        # Saturated block: +6.0 -> 0x7 (low nibble), -6.0 -> 0xF (high nibble) => 0xF7.
+        self.assertEqual(packed.tolist(), [[[0x80] * 8 + [0xF7] * 8]])
+
+
 class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
     """Test the existing block-16 FP4 FP4MXBlock16KVQuantizeUtil roundtrip."""
 
