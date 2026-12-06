@@ -3,7 +3,8 @@
 FP on integer-valued bf16 data is exact (the cast scale and the fp16 sums are), so it is checked bitwise
 against the torch sum; the quantized levels are checked for error size, for every rank gathering the same
 bytes, for halo rows bitwise equal to the rows their owner reduced, and for a segmented all-gather placing
-the same bytes as a plain one. Calls of one kind in a row raise, and so do calls past the buffer or its
+the same bytes as a plain one. Reduce-scatters sending two tiles per flag release give the bytes of one tile per
+release at every level. Calls of one kind in a row raise, and so do calls past the buffer or its
 tile slots, misaligned or empty tensors, and a group the op does not serve (checked before any build).
 """
 
@@ -161,8 +162,8 @@ def _check_limits(rank, world_size, device):
 
     # the C++ entry point validates its arguments before allocating anything
     for bad in (0, (1 << 30) + 1):
-        _expect_raises(lambda: m._module().init(world_size, rank, bad), "max_bytes")
-    _expect_raises(lambda: m._module().init(3, 0, 1 << 20), "world size 2, 4 or 8")
+        _expect_raises(lambda: m._module().init(world_size, rank, bad, 0), "max_bytes")
+    _expect_raises(lambda: m._module().init(3, 0, 1 << 20, 0), "world size 2, 4 or 8")
 
     # 1.5 MiB row blocks; the buffer holds W of them plus the 1 MiB halo reserve: 2.5 MiB of tiles per rank
     rows, hidden = 768, 1024
@@ -259,6 +260,46 @@ def _check_quantized(level_name, rank, world_size, device):
         dist.barrier()
 
 
+def _check_two_tiles(rank, world_size, device):
+    """Two tiles per flag release reduce-scatter exactly the bytes of one per release, at every level, for odd and
+    even tile counts (37 and 64 rows of 4 KB) and with a halo; ranks that disagree on the threshold fail to open
+    instead of hanging; the default sends two only on gfx950 at world size 8."""
+    from sglang.kernels.ops.communication import quick_rs_ag_hip as m
+
+    hidden = 2048
+    for level_name in ("FP", "INT8", "INT6", "INT4"):
+        for rows in (37, 64):
+            full = _all_inputs(
+                world_size, (world_size * rows, hidden), seed=5, integer=False
+            )[rank].to(device)
+            args = (dist.group.WORLD, full.numel() * 2, getattr(m, level_name))
+            with (
+                m.QuickRsAg(*args, rs_two_tiles_min=0) as one,
+                m.QuickRsAg(*args, rs_two_tiles_min=1) as two,
+            ):
+                for halo in (0, HALO_ROWS):
+                    want = one.reduce_scatter(full, halo_rows=halo)
+                    got = two.reduce_scatter(full, halo_rows=halo)
+                    torch.cuda.synchronize()
+                    assert torch.equal(_bits(got), _bits(want)), (
+                        f"{level_name} {rows=} {halo=}: two tiles per flag changed the result"
+                    )
+                    # calls must alternate on each communicator
+                    one.all_gather(full[:rows])
+                    two.all_gather(full[:rows])
+                torch.cuda.synchronize()
+                dist.barrier()
+
+    _expect_raises(
+        lambda: m.QuickRsAg(dist.group.WORLD, 1 << 20, rs_two_tiles_min=rank % 2),
+        "differs across ranks",
+    )
+    gfx950 = torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950")
+    with m.QuickRsAg(dist.group.WORLD, 1 << 20) as qr:
+        assert qr.rs_two_tiles_min == (512 if gfx950 and world_size == 8 else 0)
+        dist.barrier()
+
+
 def _run(rank: int, world_size: int, port: int) -> None:
     from sglang.kernels.ops.communication import quick_rs_ag_hip as m
 
@@ -281,6 +322,7 @@ def _run(rank: int, world_size: int, port: int) -> None:
         for level_name in QUANT_TOLERANCE:
             _check_quantized(level_name, rank, world_size, device)
         _check_limits(rank, world_size, device)
+        _check_two_tiles(rank, world_size, device)
         try:
             m.QuickRsAg(dist.group.WORLD, 1 << 20, level=9)
         except ValueError:

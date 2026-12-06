@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #define QRSAG_CHECK(err)                                                                             \
@@ -164,6 +165,91 @@ struct ReduceScatterRows {
   }
 };
 
+// ReduceScatterRows over super-tiles of two consecutive tiles that share the first tile's flag slot and color: one
+// flag release (a system-scope L2 writeback, a fixed cost per flag) covers both tiles' stores. Each tile goes through
+// the same registers as in ReduceScatterRows and the peers are reduced in the same rank order, so for fp16 elements the
+// output is bitwise equal to it. Tiles keep their own data slots; the second tile's flag slot and counter stay unused.
+template <typename T, class Codec, bool cast_bf2half>
+struct ReduceScatterRowsH {
+  static constexpr int kWorldSize = Codec::kWorldSize;
+  static constexpr int kTiles = 2;
+  // fp16 elements only: the bf16 codec helpers may be FMA-contracted differently here than in ReduceScatterRows.
+  static_assert(std::is_same<T, half>::value);
+
+  __device__ static void
+  run(T const* __restrict__ input,
+      T* __restrict__ output,
+      uint32_t const shard_bytes,
+      uint32_t const halo_bytes,
+      uint32_t const num_blocks,
+      int const super,
+      int const rank,
+      uint8_t** __restrict__ buffer_list,
+      uint32_t const data_offset,
+      uint32_t flag_color) {
+    int thread = threadIdx.x + threadIdx.y * kWavefront;
+    uint8_t* rank_buffer = buffer_list[rank];
+    Codec codec(thread, rank);
+    const uint32_t range_bytes = shard_bytes + halo_bytes;
+    const uint32_t first = kTiles * super;
+    // The last super-tile of an odd count has one tile: a second one's data slot could lie past phase 1.
+    const int tiles = first + 1 < num_blocks ? kTiles : 1;
+    int32x4_t tA[kAtoms];
+    for (int h = 0; h < tiles; h++) {
+      const uint32_t tile = (first + h) * kRankTileBytes<Codec> + thread * sizeof(int32x4_t);
+      for (int r = 0; r < kWorldSize; r++) {
+        const uint32_t base = r == 0 ? 0 : r * shard_bytes - halo_bytes;
+        BufferResource src(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(input)) + base, range_bytes);
+        for (int k = 0; k < Codec::kRankAtoms; k++) {
+          tA[r * Codec::kRankAtoms + k] =
+              load_cast<Codec, cast_bf2half>(src, tile + k * kAtomStride * sizeof(int32x4_t));
+        }
+      }
+      const uint32_t comm_data0_offset = data_offset + (first + h) * Codec::kTransmittedTileSize;
+      for (int r = 0; r < kWorldSize; r++) {
+        int32x4_t* send_buffer =
+            reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data0_offset + rank * Codec::kRankTransmittedTileSize);
+        codec.send(send_buffer, &tA[r * Codec::kRankAtoms]);
+      }
+    }
+    const uint32_t comm_flags0_offset = first * (kWorldSize * sizeof(uint32_t));
+    __syncthreads();
+    if (thread < kWorldSize) {
+      uint32_t* flag_ptr =
+          reinterpret_cast<uint32_t*>(buffer_list[thread] + comm_flags0_offset + rank * sizeof(uint32_t));
+      set_sync_flag(flag_ptr, flag_color);
+    }
+    int32x4_t tR[kTiles][Codec::kRankAtoms] = {};
+    {
+      int32x4_t* recv_buffer[kTiles];
+      for (int h = 0; h < kTiles; h++) {
+        recv_buffer[h] =
+            reinterpret_cast<int32x4_t*>(rank_buffer + data_offset + (first + h) * Codec::kTransmittedTileSize);
+      }
+      uint32_t* flag_ptr = reinterpret_cast<uint32_t*>(rank_buffer + comm_flags0_offset);
+      for (int r = 0; r < kWorldSize; r++) {
+        if (thread == 0) {
+          wait_sync_flag(&flag_ptr[r], flag_color);
+        }
+        __syncthreads();
+        for (int h = 0; h < tiles; h++) {
+          codec.recv(&recv_buffer[h], tA);
+          for (int i = 0; i < Codec::kRankAtoms; i++) {
+            packed_assign_add<T>(&tR[h][i], &tA[i]);
+          }
+        }
+      }
+    }
+    BufferResource dst(output, range_bytes);
+    for (int h = 0; h < tiles; h++) {
+      const uint32_t tile = (first + h) * kRankTileBytes<Codec> + thread * sizeof(int32x4_t);
+      for (int k = 0; k < Codec::kRankAtoms; k++) {
+        store_cast<Codec, cast_bf2half>(tR[h][k], dst, tile + k * kAtomStride * sizeof(int32x4_t));
+      }
+    }
+  }
+};
+
 // Phase 2 of AllReduceTwoshot: every rank's row block, encoded once by its owner, to every rank. With seg_bytes <
 // shard_bytes the block is shard_bytes / seg_bytes segments and segment s of rank r lands at s * W * seg_bytes +
 // r * seg_bytes: a stacked (n, S, H) block per rank gathers into (n, W * S, H) (e.g. q / k / v attention inputs).
@@ -267,6 +353,28 @@ __global__ __quickreduce_launch_bounds_two_shot__ static void reduce_scatter_row
   }
 }
 
+// One color per super-tile: its first tile's counter.
+template <class Kernel, typename T>
+__global__ __quickreduce_launch_bounds_two_shot__ static void reduce_scatter_rows_kernel_h(
+    T const* A,
+    T* B,
+    uint32_t shard_bytes,
+    uint32_t halo_bytes,
+    uint32_t num_blocks,
+    int rank,
+    uint8_t** dbuffer_list,
+    uint32_t data_offset,
+    uint32_t* d_flag_counters) {
+  const uint32_t num_supers = divceil(num_blocks, static_cast<uint32_t>(Kernel::kTiles));
+  for (int super = blockIdx.x; super < num_supers; super += gridDim.x) {
+    uint32_t flag_color = d_flag_counters[Kernel::kTiles * super];
+    Kernel::run(A, B, shard_bytes, halo_bytes, num_blocks, super, rank, dbuffer_list, data_offset, flag_color);
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+      d_flag_counters[Kernel::kTiles * super] = flag_color + 1;
+    }
+  }
+}
+
 template <class Kernel, typename T>
 __global__ __quickreduce_launch_bounds_two_shot__ static void all_gather_rows_kernel(
     T const* A,
@@ -306,6 +414,8 @@ struct Comms {
   int world_size = 0, rank = 0;
   int64_t max_bytes = 0;
   uint32_t max_tiles = 0;
+  // Reduce-scatters of at least this many tiles send two per flag release (0: never); every rank must agree.
+  uint32_t rs_two_tiles_min = 0;
   // max_tiles whole tiles of the widest codec (a call sends every tile it touches whole, padding included)
   int64_t phase_bytes = 0;
   uint32_t data_offset = 0;
@@ -352,6 +462,27 @@ static void launch(
   uint32_t num_blocks = divceil(shard_bytes + (reduce ? halo_bytes : 0), kRankTileBytes<Codec>);
   uint32_t grid = std::min<uint32_t>(kMaxNumBlocks, num_blocks);
   if constexpr (cast) {
+    if (reduce && c->rs_two_tiles_min != 0 && num_blocks >= c->rs_two_tiles_min) {
+      using K = ReduceScatterRowsH<half, Codec, true>;
+      const uint32_t num_supers = divceil(num_blocks, static_cast<uint32_t>(K::kTiles));
+      hipLaunchKernelGGL(
+          (reduce_scatter_rows_kernel_h<K, half>),
+          dim3(std::min<uint32_t>(kMaxNumBlocks, num_supers)),
+          dim3(kBlockTwoShot),
+          0,
+          stream,
+          static_cast<const half*>(a),
+          static_cast<half*>(b),
+          shard_bytes,
+          halo_bytes,
+          num_blocks,
+          c->rank,
+          c->dbuffer_list,
+          c->data_offset,
+          c->rs_counters);
+      QRSAG_CHECK(hipGetLastError());
+      return;
+    }
     if (reduce) {
       using K = ReduceScatterRows<half, Codec, true>;
       hipLaunchKernelGGL(
@@ -427,16 +558,19 @@ static void dispatch(
 }
 
 struct QuickRsAg {
-  /// \brief Allocates this rank's buffers; max_bytes bounds the full (T, H) tensor of one call.
-  static int64_t init(int64_t world_size, int64_t rank, int64_t max_bytes) {
+  /// \brief Allocates this rank's buffers; max_bytes bounds the full (T, H) tensor of one call. Reduce-scatters of at
+  /// least rs_two_tiles_min tiles send two tiles per flag release (0: never); every rank must pass the same value.
+  static int64_t init(int64_t world_size, int64_t rank, int64_t max_bytes, int64_t rs_two_tiles_min) {
     using namespace quickreduce;
     host::RuntimeCheck(world_size == 2 || world_size == 4 || world_size == 8, "world size 2, 4 or 8");
     host::RuntimeCheck(0 <= rank && rank < world_size, "invalid rank");
     // the kernels address the buffer (two phases of about max_bytes) with 32-bit offsets
     host::RuntimeCheck(0 < max_bytes && max_bytes <= (int64_t{1} << 30), "max_bytes in (0, 1 GiB]");
+    host::RuntimeCheck(0 <= rs_two_tiles_min && rs_two_tiles_min <= UINT32_MAX, "rs_two_tiles_min in [0, 2^32)");
     auto* c = new Comms();
     try {
       allocate(c, world_size, rank, max_bytes);
+      c->rs_two_tiles_min = static_cast<uint32_t>(rs_two_tiles_min);
     } catch (...) {
       release(c);  // the allocation error is the one to report
       delete c;
