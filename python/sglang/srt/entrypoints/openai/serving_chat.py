@@ -2551,7 +2551,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.stream_options,
                 get_serving().stream_response_default_include_usage,
             )
-            continuous_usage_stats &= wire.continuous_usage
+            kimi_messages = (
+                request._is_anthropic_messages and self.chat_encoding_spec == "kimi_k3"
+            )
+            continuous_usage_stats &= wire.continuous_usage and not kimi_messages
 
             return_input_ids = self._should_return_input_ids(request)
             return_output_ids = self._should_return_output_ids(request)
@@ -2574,6 +2577,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     "reasoning_tokens", 0
                 )
                 cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
+                if kimi_messages:
+                    cached_tokens[index] = min(
+                        cached_tokens[index] or 0, prompt_tokens[index]
+                    )
                 hidden_states[index] = content["meta_info"].get("hidden_states", None)
                 routed_experts[index] = content["meta_info"].get("routed_experts", None)
                 cached_tokens_details[index] = content["meta_info"].get(
@@ -2667,6 +2674,17 @@ class OpenAIServingChat(OpenAIServingBase):
                         index=index,
                         role="assistant",
                         content="",
+                        usage=(
+                            UsageProcessor.calculate_token_usage(
+                                prompt_tokens=prompt_tokens[index],
+                                completion_tokens=0,
+                                cached_tokens=PromptTokensDetails(
+                                    cached_tokens=cached_tokens[index]
+                                ),
+                            ).model_dump()
+                            if kimi_messages
+                            else None
+                        ),
                         reasoning_content=(
                             ""
                             if self.reasoning_parser == "k2_horizon"
@@ -2841,7 +2859,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     completion_tokens,
                     cached_tokens=cached_tokens,
                     n_choices=request.n,
-                    enable_cache_report=get_serving().enable_cache_report,
+                    enable_cache_report=kimi_messages
+                    or get_serving().enable_cache_report,
                     image_tokens=total_image_tokens,
                     audio_tokens=total_audio_tokens,
                     video_tokens=total_video_tokens,
