@@ -1,9 +1,11 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
 hybrid-linear models and NPU MLA pools."""
 
+import concurrent.futures
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from sglang.srt.disaggregation.common.conn import CommonKVManager
@@ -18,6 +20,8 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -80,6 +84,288 @@ class _RecordingKVManager:
     def _record(self, session, blocks):
         self.blocks.extend(blocks)
         return 0
+
+
+# TP2 prefill sender: two replicated MLA target entries (64 B/token) followed by
+# a TP-sharded MHA draft K/V pair (256 B/token on TP2, 8 KV heads in total).
+_HYBRID_LAYER_IDS = [72, 76, 93, 93]
+_DECODE_TP8_PTRS = [5000, 6000, 7000, 8000]
+_TARGET_BLOCKS = [(1064, 5192, 64), (2064, 6192, 64)]
+# Decode TP8 rank 2 receives its 32-byte head slice of each draft K/V page.
+_DRAFT_BLOCKS = [(3320, 7192, 32), (3448, 7224, 32), (4320, 8192, 32), (4448, 8224, 32)]
+# A replicated MLA draft (256 B/token on both sides) is copied as whole pages.
+_MLA_DRAFT_BLOCKS = [(3256, 7768, 256), (4256, 8768, 256)]
+
+
+def _tp2_hybrid_sender(*, hybrid: bool) -> _RecordingKVManager:
+    manager = _RecordingKVManager(prefill_start_layer=0, pp_size=4)
+    manager.attn_tp_size = 2
+    manager.enable_deferred_decode_kv_release = True
+    manager.is_hybrid_mla_backend = hybrid
+    manager.kv_args = SimpleNamespace(
+        engine_rank=0,
+        prefill_start_layer=0,
+        page_size=2,
+        num_draft_entries=2,
+        draft_total_kv_head_num=8,
+        kv_data_ptrs=[1000, 2000, 3000, 4000],
+        kv_item_lens=[64, 64, 256, 256],
+        kv_layer_ids=_HYBRID_LAYER_IDS,
+    )
+    manager._await_transfer_futures = MooncakeKVManager._await_transfer_futures.__get__(
+        manager
+    )
+    manager.send_kvcache_slice = MooncakeKVManager.send_kvcache_slice.__get__(manager)
+    manager.attach(kv=manager.kv_args.kv_data_ptrs, peer_kv=_DECODE_TP8_PTRS)
+    return manager
+
+
+def _decode_tp8_rank2_kwargs(executor) -> dict:
+    return dict(
+        mooncake_session_id="session",
+        prefill_kv_indices=np.array([1], dtype=np.int32),
+        dst_kv_ptrs=_DECODE_TP8_PTRS,
+        dst_kv_indices=np.array([3], dtype=np.int32),
+        dst_tp_rank=2,
+        dst_attn_tp_size=8,
+        dst_kv_item_len=64,
+        dst_layer_ids=_HYBRID_LAYER_IDS,
+        executor=executor,
+    )
+
+
+class TestHybridDraftHeterogeneousTp(CustomTestCase):
+    def test_tp_down_still_skips_replicated_drafts_and_target_only_ranks(self):
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager.attn_tp_size = 8
+        manager.kv_args.engine_rank = 1
+        manager._should_skip_cp_replicated_state_transfer = lambda: False
+        peer = SimpleNamespace(dst_attn_tp_size=2)
+        for num_draft, draft_heads in ((0, 8), (2, 0)):
+            with self.subTest(num_draft=num_draft, draft_heads=draft_heads):
+                manager.kv_args.num_draft_entries = num_draft
+                manager.kv_args.draft_total_kv_head_num = draft_heads
+                self.assertEqual(
+                    MooncakeKVManager._get_dsa_cache_transfer_skip_flags(manager, peer),
+                    (True, False),
+                )
+
+    def test_old_decode_layout_fails_the_request(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        for item_lens in (None, []):
+            with self.subTest(item_lens=item_lens):
+                manager = _tp2_hybrid_sender(hybrid=True)
+                manager._validate_envelope_kv_layout = lambda *args: None
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    rc = MooncakeKVManager.send_kvcache(
+                        manager,
+                        **_decode_tp8_rank2_kwargs(executor),
+                        dst_kv_item_lens=item_lens,
+                    )
+                self.assertEqual(rc, -1)
+                self.assertEqual(manager.blocks, [])
+
+    def test_invalid_draft_layout_returns_failure_from_futures(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        manager = _tp2_hybrid_sender(hybrid=True)
+        for item_lens in ([64] * 3, [64, 64, 66, 66]):
+            with self.subTest(item_lens=item_lens):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    rc = MooncakeKVManager.send_kvcache_slice(
+                        manager,
+                        **_decode_tp8_rank2_kwargs(executor),
+                        src_entry_start=2,
+                        dst_kv_item_lens=item_lens,
+                        total_kv_heads=8,
+                    )
+                self.assertEqual(rc, -1)
+                self.assertEqual(manager.blocks, [])
+
+    def test_tp_down_sends_every_draft_shard_and_target_once(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        for src_tp in (4, 8):
+            dst_tp = 2
+            ranks_per_decode = src_tp // dst_tp
+            src_page_bytes = 2 * (8 // src_tp) * 32
+            dst_page_bytes = 2 * (8 // dst_tp) * 32
+            for rank in range(src_tp):
+                with self.subTest(src_tp=src_tp, rank=rank):
+                    manager = _tp2_hybrid_sender(hybrid=True)
+                    manager.attn_tp_size = src_tp
+                    manager.kv_args.engine_rank = rank
+                    manager.kv_args.kv_item_lens[-2:] = [src_page_bytes] * 2
+                    manager._should_skip_cp_replicated_state_transfer = lambda: False
+                    manager._validate_envelope_kv_layout = lambda *args: None
+                    manager._send_kvcache_generic = (
+                        MooncakeKVManager._send_kvcache_generic.__get__(manager)
+                    )
+                    peer = SimpleNamespace(dst_attn_tp_size=dst_tp)
+                    skip_kv, skip_state = (
+                        MooncakeKVManager._get_dsa_cache_transfer_skip_flags(
+                            manager, peer
+                        )
+                    )
+                    self.assertFalse(skip_kv)
+                    self.assertFalse(skip_state)
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=1
+                    ) as executor:
+                        kwargs = _decode_tp8_rank2_kwargs(executor)
+                        kwargs.update(
+                            dst_attn_tp_size=dst_tp,
+                            dst_tp_rank=rank // ranks_per_decode,
+                        )
+                        rc = MooncakeKVManager.send_kvcache(
+                            manager,
+                            **kwargs,
+                            dst_kv_item_lens=[64, 64, dst_page_bytes, dst_page_bytes],
+                        )
+                    self.assertEqual(rc, 0)
+                    copy_bytes = src_page_bytes // 2
+                    expected = _TARGET_BLOCKS if rank % ranks_per_decode == 0 else []
+                    expected = expected + [
+                        (
+                            src + src_page_bytes + token * copy_bytes,
+                            dst
+                            + 3 * dst_page_bytes
+                            + token * dst_page_bytes // 2
+                            + (rank % ranks_per_decode) * copy_bytes,
+                            copy_bytes,
+                        )
+                        for src, dst in ((3000, 7000), (4000, 8000))
+                        for token in range(2)
+                    ]
+                    self.assertEqual(manager.blocks, expected)
+
+    def test_mla_draft_keeps_full_page_copy_under_tp_mismatch(self):
+        """Bug regression: a hybrid-MLA sender whose speculative draft is itself
+        MLA (one replicated latent per rank, same item length on both sides) must
+        copy the draft pages whole under a TP mismatch; head-slicing a replicated
+        draft raised on the head width and killed the transfer worker."""
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager.kv_args.draft_total_kv_head_num = 0
+        manager._validate_envelope_kv_layout = lambda *args: None
+        manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
+            manager
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache(
+                manager,
+                **_decode_tp8_rank2_kwargs(executor),
+                dst_kv_item_lens=[64, 64, 256, 256],
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(manager.blocks, _TARGET_BLOCKS + _MLA_DRAFT_BLOCKS)
+
+    def test_mha_draft_is_head_sliced_while_target_stays_replicated(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager._validate_envelope_kv_layout = lambda *args: None
+        manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
+            manager
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache(
+                manager,
+                **_decode_tp8_rank2_kwargs(executor),
+                dst_kv_item_lens=[64] * 4,
+            )
+        self.assertEqual(rc, 0)
+        # Replicated target pages keep the page transfer; the draft tail is head-sliced.
+        self.assertEqual(manager.blocks, _TARGET_BLOCKS + _DRAFT_BLOCKS)
+
+    def test_draft_k_and_v_keep_distinct_entry_strides(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager.kv_args.kv_item_lens[-1] = 512
+        manager._validate_envelope_kv_layout = lambda *args: None
+        manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
+            manager
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache(
+                manager,
+                **_decode_tp8_rank2_kwargs(executor),
+                dst_kv_item_lens=[64, 64, 64, 128],
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            manager.blocks,
+            _TARGET_BLOCKS
+            + [
+                (3320, 7192, 32),
+                (3448, 7224, 32),
+                (4640, 8384, 64),
+                (4896, 8448, 64),
+            ],
+        )
+
+    def test_hisparse_draft_slice_uses_device_page_indices(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager.kv_args.mla_compression_ratios = None
+        manager._validate_envelope_kv_layout = lambda *args: None
+        manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
+            manager
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache(
+                manager,
+                **_decode_tp8_rank2_kwargs(executor),
+                dst_kv_item_lens=[64] * 4,
+                dst_device_kv_indices=np.array([7], dtype=np.int32),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            manager.blocks,
+            _TARGET_BLOCKS
+            + [
+                (3320, 7448, 32),
+                (3448, 7480, 32),
+                (4320, 8448, 32),
+                (4448, 8480, 32),
+            ],
+        )
+
+    def test_dense_default_slice_keeps_the_same_byte_ranges(self):
+        manager = _RecordingKVManager(prefill_start_layer=0, pp_size=1)
+        manager.attn_tp_size = 2
+        manager.kv_args = SimpleNamespace(
+            engine_rank=0,
+            prefill_start_layer=0,
+            page_size=2,
+            total_kv_head_num=8,
+            kv_head_num=4,
+            kv_data_ptrs=[3000, 4000],
+            kv_item_lens=[256, 256],
+            kv_layer_ids=[],
+        )
+        manager._await_transfer_futures = (
+            MooncakeKVManager._await_transfer_futures.__get__(manager)
+        )
+        manager.attach(kv=[3000, 4000], peer_kv=[7000, 8000])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache_slice(
+                manager,
+                "session",
+                np.array([1], dtype=np.int32),
+                [7000, 8000],
+                np.array([3], dtype=np.int32),
+                2,
+                8,
+                64,
+                executor,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(manager.blocks, _DRAFT_BLOCKS)
 
 
 class TestMambaSlotTransfer(CustomTestCase):

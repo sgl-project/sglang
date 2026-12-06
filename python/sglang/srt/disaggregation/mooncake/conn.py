@@ -1552,6 +1552,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        dst_kv_item_lens: Optional[List[int]] = None,
+        dst_tp_rank: Optional[int] = None,
     ):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
@@ -1584,19 +1586,68 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
-        return self._send_kvcache_generic(
-            mooncake_session_id=mooncake_session_id,
-            item_lens=self.kv_args.kv_item_lens,
-            prefill_data_indices=prefill_kv_indices,
-            dst_data_indices=dst_kv_indices,
-            executor=executor,
-            force_flat=get_memory().enable_unified_memory,
-            src_layer_ids=self.kv_args.kv_layer_ids,
-            dst_layer_ids=dst_layer_ids,
-            dst_device_data_indices=dst_device_kv_indices,
-            dst_device_entries=dst_device_entries,
-            src_keys=self._local_keys.kv,
-            dst_keys=self._peers[mooncake_session_id].keys.kv,
+        num_src = len(self.kv_args.kv_data_ptrs)
+        num_target = num_src
+        # A zero draft head count marks a replicated (MLA) draft: its pages are
+        # copied whole like the target, even when the attention TP differs.
+        slice_draft = (
+            self.is_hybrid_mla_backend
+            and self.kv_args.num_draft_entries > 0
+            and self.kv_args.draft_total_kv_head_num > 0
+            and dst_attn_tp_size is not None
+            and dst_attn_tp_size != self.attn_tp_size
+        )
+        skip_target = False
+        if slice_draft:
+            if dst_tp_rank is None or dst_kv_item_len is None or not dst_kv_item_lens:
+                logger.error("Hybrid draft TP slicing requires destination layout")
+                return -1
+            draft_total_kv_heads = self.kv_args.draft_total_kv_head_num
+            num_target -= self.kv_args.num_draft_entries
+            if num_target < 0:
+                logger.error("Invalid draft KV entry count")
+                return -1
+            if self.attn_tp_size > dst_attn_tp_size:
+                # Every source rank sends its draft head shard, but only the
+                # first rank in each group sends the replicated target pages.
+                skip_target = (self.kv_args.engine_rank % self.attn_tp_size) % (
+                    self.attn_tp_size // dst_attn_tp_size
+                ) != 0
+
+        ret = 0
+        if not skip_target:
+            ret = self._send_kvcache_generic(
+                mooncake_session_id=mooncake_session_id,
+                item_lens=self.kv_args.kv_item_lens[:num_target],
+                prefill_data_indices=prefill_kv_indices,
+                dst_data_indices=dst_kv_indices,
+                executor=executor,
+                force_flat=get_memory().enable_unified_memory,
+                src_layer_ids=self.kv_args.kv_layer_ids[:num_target],
+                dst_layer_ids=dst_layer_ids,
+                dst_device_data_indices=dst_device_kv_indices,
+                dst_device_entries=dst_device_entries,
+                src_keys=self._local_keys.kv[:num_target],
+                dst_keys=self._peers[mooncake_session_id].keys.kv,
+            )
+
+        if ret != 0 or not slice_draft:
+            return ret
+        return self.send_kvcache_slice(
+            mooncake_session_id,
+            prefill_kv_indices,
+            dst_kv_ptrs,
+            dst_device_kv_indices
+            if dst_device_kv_indices is not None
+            else dst_kv_indices,
+            dst_tp_rank,
+            dst_attn_tp_size,
+            dst_kv_item_len,
+            executor,
+            dst_layer_ids,
+            src_entry_start=num_target,
+            dst_kv_item_lens=dst_kv_item_lens,
+            total_kv_heads=draft_total_kv_heads,
         )
 
     def _dsa_index_k_dcp_copies(
@@ -2078,6 +2129,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: int,
         executor: concurrent.futures.ThreadPoolExecutor,
         dst_layer_ids: Optional[List[int]] = None,
+        *,
+        src_entry_start: int = 0,
+        dst_kv_item_lens: Optional[list[int]] = None,
+        total_kv_heads: Optional[int] = None,
     ):
         """
         Sends KV cache slices from this Prefill rank to a target Decode rank,
@@ -2091,21 +2146,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             compute_head_slice_params,
         )
 
-        # Extract configuration
-        src_kv_item_len = self.kv_args.kv_item_lens[0]
+        src_data_ptrs = self.kv_args.kv_data_ptrs[src_entry_start:]
+        src_item_lens = self.kv_args.kv_item_lens[src_entry_start:]
+        src_layer_ids = self.kv_args.kv_layer_ids[src_entry_start:]
+        if dst_kv_item_lens is None:
+            dst_kv_item_lens = [dst_kv_item_len] * len(dst_kv_ptrs)
+        if len(dst_kv_ptrs) != len(dst_kv_item_lens):
+            logger.error("Destination KV pointers and item lengths must match")
+            return -1
+
         page_size = self.kv_args.page_size
 
         # Use total KV head count (not per-rank) for correct head distribution.
         # Per-rank kv_head_num is max(1, total//tp) which loses info when total < tp.
-        total_kv_heads = getattr(self.kv_args, "total_kv_head_num", 0)
+        total_kv_heads = total_kv_heads or self.kv_args.total_kv_head_num
         if total_kv_heads <= 0:
             total_kv_heads = self.kv_args.kv_head_num * self.attn_tp_size
 
+        src_heads_per_rank = max(1, total_kv_heads // self.attn_tp_size)
         dst_heads_per_rank = max(1, total_kv_heads // dst_attn_tp_size)
-        bytes_per_head_slice_to_send = (
-            dst_kv_item_len // page_size // dst_heads_per_rank
-        )
-
         (
             src_head_start_offset,
             num_heads_to_send,
@@ -2119,90 +2178,100 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             total_kv_heads,
         )
 
-        src_data_ptrs = self.kv_args.kv_data_ptrs
-        src_layer_ids = self.kv_args.kv_layer_ids
         if src_layer_ids or dst_layer_ids:
-            # Draft buffers break the flat [K block, V block] layout, so pair by
-            # layer ID instead of the half-split used by get_mha_kv_ptrs_with_pp.
-            if any(
-                item_len != src_kv_item_len for item_len in self.kv_args.kv_item_lens
-            ):
-                logger.error(
-                    f"[{mooncake_session_id}] head-sliced transfer assumes one item "
-                    f"length for every KV entry, got {set(self.kv_args.kv_item_lens)}"
+            layer_params = [
+                (
+                    src_entry_start + i,
+                    j,
+                    src_item_lens[i],
+                    dst_kv_item_lens[j],
                 )
-                return -1
-            entry_pairs = build_transfer_entry_pairs(
-                src_layer_ids,
-                dst_layer_ids or [],
-                len(src_data_ptrs),
-                len(dst_kv_ptrs),
-                allow_positional_fallback=self.pp_size == 1,
-            )
+                for i, j in build_transfer_entry_pairs(
+                    src_layer_ids,
+                    dst_layer_ids or [],
+                    len(src_data_ptrs),
+                    len(dst_kv_ptrs),
+                    allow_positional_fallback=self.pp_size == 1,
+                )
+            ]
+        elif src_entry_start:
+            logger.error("Explicit KV entry ranges require layer IDs")
+            return -1
         else:
-            src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
+            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
                 self.get_mha_kv_ptrs_with_pp(
                     list(range(len(src_data_ptrs))), list(range(len(dst_kv_ptrs)))
                 )
             )
-            entry_pairs = [
-                (src_k[i], dst_k[i]) for i in range(layers_current_pp_stage)
-            ] + [(src_v[i], dst_v[i]) for i in range(layers_current_pp_stage)]
-
-        # Calculate precise byte offset and length for the sub-slice within the token
-        src_head_slice_offset = src_head_start_offset * bytes_per_head_slice_to_send
-        dst_head_slice_offset = dst_head_start_offset * bytes_per_head_slice_to_send
-        heads_bytes_per_token_to_send = num_heads_to_send * bytes_per_head_slice_to_send
-
-        # Sanity check: The data sub-slice to be sent should fit into the dst buffer.
-        # This means heads_bytes_per_token_to_send <= (dst_kv_item_len // page_size)
-        if heads_bytes_per_token_to_send > (dst_kv_item_len // page_size):
-            logger.error(
-                f"[{mooncake_session_id}] slice size ({heads_bytes_per_token_to_send}) exceeds "
-                f"target token slot size ({dst_kv_item_len // page_size})"
-            )
-            return -1
+            layer_ptr_pairs = [
+                (src_k_ptrs[i], dst_k_ptrs[i]) for i in range(layers_current_pp_stage)
+            ] + [(src_v_ptrs[i], dst_v_ptrs[i]) for i in range(layers_current_pp_stage)]
+            layer_params = [
+                (*pair, src_item_lens[0], dst_kv_item_len) for pair in layer_ptr_pairs
+            ]
 
         prefill_page_indices = prefill_kv_indices.reshape(-1, 1).astype(np.int64)
         decode_page_indices = dst_kv_indices.reshape(-1, 1).astype(np.int64)
         tokens_per_page = np.arange(page_size, dtype=np.int64).reshape(1, -1)
-        bytes_per_token_on_prefill = src_kv_item_len // page_size
-        bytes_per_token_on_decode = dst_kv_item_len // page_size
-        src_token_slot_offsets = (
-            tokens_per_page * bytes_per_token_on_prefill + src_head_slice_offset
-        )
-        dst_token_slot_offsets = (
-            tokens_per_page * bytes_per_token_on_decode + dst_head_slice_offset
-        )
 
-        src_slice_offsets = (
-            prefill_page_indices * src_kv_item_len + src_token_slot_offsets
-        ).reshape(-1)
-        dst_slice_offsets = (
-            decode_page_indices * dst_kv_item_len + dst_token_slot_offsets
-        ).reshape(-1)
-        slice_ranges = np.empty((src_slice_offsets.size, 3), dtype=np.uint64)
-        slice_ranges[:, 0] = src_slice_offsets
-        slice_ranges[:, 1] = dst_slice_offsets
-        slice_ranges[:, 2] = heads_bytes_per_token_to_send
+        def process_layer_tp_aware(src_entry, dst_entry, src_item_len, dst_item_len):
+            src_token_len, src_page_rem = divmod(src_item_len, page_size)
+            dst_token_len, dst_page_rem = divmod(dst_item_len, page_size)
+            src_head_len, src_head_rem = divmod(src_token_len, src_heads_per_rank)
+            dst_head_len, dst_head_rem = divmod(dst_token_len, dst_heads_per_rank)
+            if (
+                src_page_rem
+                or dst_page_rem
+                or src_head_rem
+                or dst_head_rem
+                or src_head_len <= 0
+                or src_head_len != dst_head_len
+            ):
+                logger.error("Source and destination KV head widths must match")
+                return -1
 
-        peer_kv_keys = self._peers[mooncake_session_id].keys.kv
+            src_head_slice_offset = src_head_start_offset * src_head_len
+            dst_head_slice_offset = dst_head_start_offset * src_head_len
+            transfer_len = num_heads_to_send * src_head_len
+            if transfer_len > src_token_len or transfer_len > dst_token_len:
+                logger.error(
+                    f"[{mooncake_session_id}] slice size {transfer_len} exceeds "
+                    f"token slots src={src_token_len}, dst={dst_token_len}"
+                )
+                return -1
 
-        def process_layer_tp_aware(src_entry: int, dst_entry: int) -> int:
+            src_token_slot_offsets = (
+                tokens_per_page * src_token_len + src_head_slice_offset
+            )
+            dst_token_slot_offsets = (
+                tokens_per_page * dst_token_len + dst_head_slice_offset
+            )
+            src_slice_offsets = (
+                prefill_page_indices * src_item_len + src_token_slot_offsets
+            ).reshape(-1)
+            if not src_slice_offsets.size:
+                return 0
+            dst_slice_offsets = (
+                decode_page_indices * dst_item_len + dst_token_slot_offsets
+            ).reshape(-1)
+            slice_ranges = np.empty((src_slice_offsets.size, 3), dtype=np.uint64)
+            slice_ranges[:, 0] = src_slice_offsets
+            slice_ranges[:, 1] = dst_slice_offsets
+            slice_ranges[:, 2] = transfer_len
             return self._transfer_copies(
                 mooncake_session_id,
                 [
                     Copy(
                         src=self._local_keys.kv[src_entry],
-                        dst=peer_kv_keys[dst_entry],
+                        dst=self._peers[mooncake_session_id].keys.kv[dst_entry],
                         ranges=slice_ranges,
                     )
                 ],
             )
 
         futures = [
-            executor.submit(process_layer_tp_aware, src_entry, dst_entry)
-            for src_entry, dst_entry in entry_pairs
+            executor.submit(process_layer_tp_aware, *entry_params)
+            for entry_params in layer_params
         ]
 
         return self._await_transfer_futures(futures)
@@ -2525,7 +2594,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.attn_tp_size // info.dst_attn_tp_size
             )
             if sub_rank != 0:
-                skip_kv = True
+                # The target is replicated, but appended MHA draft entries
+                # carry a distinct head shard on every source rank.
+                skip_kv = not (
+                    self.kv_args.num_draft_entries > 0
+                    and self.kv_args.draft_total_kv_head_num > 0
+                )
                 # Hybrid-MLA KV is replicated across these source ranks, but
                 # TP-sharded state needs every rank for the aggregation path.
 
@@ -3433,6 +3507,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
+                                dst_kv_item_lens=(
+                                    target_rank_registration_info.dst_kv_item_lens
+                                ),
+                                dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
