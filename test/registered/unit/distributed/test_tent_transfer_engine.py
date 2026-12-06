@@ -6,10 +6,11 @@ import types
 import unittest
 from unittest.mock import patch
 
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_fake_tent(
@@ -224,6 +225,20 @@ class TestTentTransferEngine(CustomTestCase):
         self.assertEqual(engine.engine.canceled, [(batch_id, 0), (batch_id, 1)])
         self.assertEqual(engine.engine.freed, [batch_id])
         self.assertEqual(engine.engine.closed, [1])
+
+    def test_rdma_closest_tier_only_is_on_unless_the_override_turns_it_off(self):
+        """TENT must get closest_tier_only without any env, and the override
+        must still be able to switch it off for fabrics that need rail-aligned
+        receiver NICs."""
+        engine, _ = self._engine()
+        self.assertTrue(engine.engine.config["transports"]["rdma"]["closest_tier_only"])
+        override = '{"transports": {"rdma": {"closest_tier_only": false}}}'
+        with envs.SGLANG_TENT_CONFIG_OVERRIDE.override(override):
+            engine, _ = self._engine()
+        self.assertEqual(
+            engine.engine.config["transports"]["rdma"],
+            {"enable": True, "closest_tier_only": False},
+        )
 
     def test_failed_transfer_closes_segment_only_after_last_user(self):
         """A failed layer must not close the handle other layers still write through."""

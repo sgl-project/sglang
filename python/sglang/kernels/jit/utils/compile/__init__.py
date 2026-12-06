@@ -8,6 +8,7 @@ Modules, in dependency order (there are no cycles)::
 
     paths      where the in-tree sources live, and the default flags
     cpp_args   rendering Python values as C++ template arguments
+    flags      HGCC option compatibility shared with other JIT backends
     spec       BuildSpec: one fully-resolved build
     toolchain  compilers, tvm-ffi locations, platform base flags
     ninja      generating and running build.ninja, reading its depfiles
@@ -22,13 +23,11 @@ from sglang.kernels.jit.utils.compile.loader import load_jit
 from sglang.kernels.jit.utils.compile.parallel import parallel_compile
 from sglang.kernels.jit.utils.compile.paths import DEFAULT_INCLUDE, KERNEL_PATH
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
-from sglang.kernels.jit.utils.compile.toolchain import cuda_stubs_dir
 
 __all__ = [
     "BuildSpec",
     "DEFAULT_INCLUDE",
     "KERNEL_PATH",
-    "cuda_stubs_dir",
     "load_jit",
     "make_cpp_args",
     "parallel_compile",

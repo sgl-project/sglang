@@ -119,6 +119,7 @@ class FunctionCallParser:
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
+        "step5": Qwen3CoderDetector,
         "xing4_0": Xing4_0Detector,
         "minimax-m2": MinimaxM2Detector,
         "minimax-m3": MinimaxM3Detector,
@@ -356,13 +357,21 @@ class FunctionCallParser:
             return full_text, []
 
     def parse_stream_segments(
-        self, chunk_text: str
+        self, chunk_text: str, *, finished: bool = False
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
         Each segment is sent text first, then calls; the segments are in
         generation order.
         """
+        segments = self._parse_stream_chunk_segments(chunk_text)
+        if finished:
+            segments.extend(self._finish_stream_segments())
+        return segments
+
+    def _parse_stream_chunk_segments(
+        self, chunk_text: str
+    ) -> list[Tuple[str, list[ToolCallItem]]]:
         if self._stream_phase is None:
             if not self.tools and not self.detector.parses_without_tools():
                 return [(chunk_text, [])]
@@ -383,8 +392,8 @@ class FunctionCallParser:
         ]
         if leading_text:
             # It precedes anything the detector parsed in the chunk.
-            text, calls = segments[0]
-            segments[0] = (leading_text + text, calls)
+            text, calls = segments[0] if segments else ("", [])
+            segments[:1] = [(leading_text + text, calls)]
         return segments
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
@@ -467,6 +476,14 @@ class FunctionCallParser:
         Text a detector held back waiting for a marker (which can no longer
         arrive) is released as normal text; see BaseFormatDetector.finish().
         """
+        normal_text, calls = "", []
+        for text, segment_calls in self._finish_stream_segments():
+            normal_text += text
+            calls.extend(segment_calls)
+        return normal_text, calls
+
+    def _finish_stream_segments(self) -> list[Tuple[str, list[ToolCallItem]]]:
+        # parse_stream_end's flush, in generation order.
         # A kept thinking block stays when the stream ends before the answer
         # starts, the same as a turn that calls a tool.
         normal_text = ""
@@ -481,7 +498,7 @@ class FunctionCallParser:
         self._held_thinking = []
         self._undecided_text = ""
         if not self.tools and not self.detector.parses_without_tools():
-            return normal_text + undecided_text, []
+            return [(normal_text + undecided_text, [])]
         if not self._json_answer_channel:
             normal_text += undecided_text
         elif undecided_text:
@@ -490,8 +507,14 @@ class FunctionCallParser:
                 undecided_text, self.tools
             ):
                 normal_text += result.normal_text
-        sp_result = self.detector.finish(self.tools)
-        return normal_text + sp_result.normal_text, sp_result.calls
+        segments = [
+            (result.normal_text, result.calls)
+            for result in self.detector.finish_streaming_segments(self.tools)
+        ]
+        if normal_text:
+            text, calls = segments[0] if segments else ("", [])
+            segments[:1] = [(normal_text + text, calls)]
+        return segments
 
     def get_legacy_structural_tag(
         self, at_least_one: bool = False

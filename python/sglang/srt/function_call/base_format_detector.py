@@ -393,6 +393,12 @@ class BaseFormatDetector(ABC):
         """
         raise NotImplementedError()
 
+    def finish_streaming_segments(
+        self, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Flush buffered output in generation order."""
+        return [self.finish(tools)]
+
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Called once when the stream ends; flush any buffered state.
 
