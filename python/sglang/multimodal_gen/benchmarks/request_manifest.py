@@ -104,8 +104,7 @@ def _resolve_image_paths(value: Any, base_dir: Path, line_number: int) -> Any:
 def load_request_manifest(path: str | Path) -> LoadedRequestManifest:
     """Load and validate a JSONL request manifest.
 
-    Relative condition-image paths are resolved against the manifest directory,
-    and every local path must be an existing file. URLs are passed through.
+    Relative condition-image paths are resolved against the manifest directory.
     A manifest is authoritative: every non-empty line becomes exactly one request.
     """
     manifest_path = Path(path).expanduser().resolve()
