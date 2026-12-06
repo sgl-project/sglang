@@ -2259,6 +2259,13 @@ def _finite_positive_float(value) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return parsed
+
+
 def _parse_request_rate(value: str) -> float:
     rate = float(value)
     if not rate > 0:
@@ -2749,13 +2756,13 @@ def cli_main():
     group = parser.add_argument_group("generated-shared-prefix dataset arguments")
     group.add_argument(
         "--gsp-num-groups",
-        type=int,
+        type=_positive_int,
         default=64,
         help="Number of system prompt groups for generated-shared-prefix dataset",
     )
     group.add_argument(
         "--gsp-prompts-per-group",
-        type=int,
+        type=_positive_int,
         default=16,
         help="Number of prompts per system prompt group for generated-shared-prefix dataset",
     )
@@ -2796,7 +2803,7 @@ def cli_main():
     )
     group.add_argument(
         "--gsp-num-turns",
-        type=int,
+        type=_positive_int,
         default=1,
         help="Number of turns for multi-turn conversations. If > 1, each prompt becomes a list of questions sharing the same system prefix.",
     )

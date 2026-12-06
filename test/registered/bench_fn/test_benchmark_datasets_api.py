@@ -68,6 +68,14 @@ register_cpu_ci(est_time=46, suite="extra-test-cpu-intel")
 
 _BENCH_SERVING_CLI_CASES = {
     "flush_cache_timeout": ["--flush-cache-timeout", "inf"],
+    "zero_gsp_turns": [
+        "--dataset-name",
+        "generated-shared-prefix",
+        "--gsp-num-turns",
+        "0",
+        "--ready-check-timeout-sec",
+        "0",
+    ],
     "zipf_without_alpha": [
         "--dataset-name",
         "generated-shared-prefix",
@@ -1168,6 +1176,13 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
     def _row_fields(rows):
         return [(r.prompt, r.prompt_len, r.output_len, r.routing_key) for r in rows]
 
+    def test_gsp_rejects_nonpositive_dataset_dimensions(self):
+        for name in ("num_groups", "prompts_per_group", "num_turns"):
+            for value in (0, -1):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaisesRegex(ValueError, rf"{name} must be > 0"):
+                        self._run_gsp(**{name: value})
+
     def test_gsp_uniform_default_unchanged(self):
         # Uniform mode returns the documented number of rows and is
         # bit-reproducible under fixed seeding of the global RNGs.
@@ -1526,6 +1541,12 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
             with self.subTest(value=value):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     _finite_positive_float(value)
+
+    def test_bench_serving_cli_rejects_zero_gsp_turns_before_server(self):
+        res = _bench_serving_cli_results()["zero_gsp_turns"]
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("--gsp-num-turns", res.stderr)
+        self.assertIn("expected a positive integer", res.stderr)
 
     def test_bench_serving_cli_rejects_zipf_without_alpha_before_server(self):
         # Malformed CLI combinations (zipf with no alpha) must fail at
