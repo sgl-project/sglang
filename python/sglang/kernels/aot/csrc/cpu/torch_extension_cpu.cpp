@@ -301,6 +301,20 @@ void extend_attention_cpu(
     std::optional<at::Tensor> tree_mask,
     bool is_causal = true);
 
+void mla_extend_attention_cpu(
+    at::Tensor& q_extend,
+    at::Tensor& o_extend,
+    at::Tensor& kv_buffer,
+    at::Tensor& w_kc,
+    at::Tensor& w_vc,
+    at::Tensor& req_to_token,
+    at::Tensor& req_pool_indices,
+    at::Tensor& seq_lens,
+    at::Tensor& extend_seq_lens,
+    at::Tensor& extend_start_loc,
+    int64_t max_len_extend,
+    double sm_scale);
+
 // flash attention
 at::Tensor flash_attn_varlen_func(
     const at::Tensor& q,
@@ -895,6 +909,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "sliding_window_size, Tensor? "
       "encoder_lens, Tensor? sinks, Tensor? tree_mask=None, bool is_causal=True) -> ()");
   m.impl("extend_attention_cpu", torch::kCPU, &extend_attention_cpu);
+  m.def(
+      "mla_extend_attention_cpu(Tensor q_extend, Tensor(a!) o_extend, Tensor kv_buffer, Tensor w_kc, Tensor w_vc, "
+      "Tensor req_to_token, Tensor req_pool_indices, Tensor seq_lens, Tensor extend_seq_lens, Tensor extend_start_loc, "
+      "int max_len_extend, float sm_scale) -> ()");
+  m.impl("mla_extend_attention_cpu", torch::kCPU, &mla_extend_attention_cpu);
 
   // flash attn
   m.def(

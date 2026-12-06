@@ -1,3 +1,5 @@
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -255,6 +257,46 @@ def handle_attention_intel_xpu(attn, forward_batch):
     return _handle_attention_backend(attn, forward_batch, "intel_xpu")
 
 
+# Each cached key is packed once per 32-row query block in the latent form,
+# up-projected once in the per-head form; per head pays off past 32 pairs per key.
+_INTEL_AMX_MHA_MIN_PAIRS_PER_CACHED_KEY = 33
+
+
+def _intel_amx_use_mha(attn, forward_batch) -> bool:
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    sum_prefix_lens = sum(prefix_lens)
+    if sum_prefix_lens == 0:
+        return True
+    # The kernel reads the AMX-packed bf16 kv_b_proj weight; FP16, FP8 and INT8 ones
+    # keep the latent form.
+    if (
+        not use_intel_amx_backend(attn.kv_b_proj)
+        or attn.kv_b_proj.weight.dtype != torch.bfloat16
+    ):
+        return False
+    # The backend tells this per-head layer from the latent one by head size
+    # (kv_lora_rank against qk_nope_head_dim); equal sizes keep the latent form.
+    if attn.kv_lora_rank == attn.qk_nope_head_dim:
+        return False
+    pairs = sum(
+        t * p + t * (t + 1) // 2
+        for p, t in zip(prefix_lens, forward_batch.extend_seq_lens_cpu)
+    )
+    return pairs >= _INTEL_AMX_MHA_MIN_PAIRS_PER_CACHED_KEY * sum_prefix_lens
+
+
+def handle_attention_intel_amx(attn, forward_batch):
+    # One form for every batch: the MHA rule below depends on the batch's sums.
+    if get_exec().deterministic.enable_deterministic_inference:
+        return _dispatch_mla_subtype(attn, forward_batch)
+
+    if forward_batch.forward_mode.is_extend_without_speculative() and (
+        _intel_amx_use_mha(attn, forward_batch)
+    ):
+        return AttnForwardMethod.MHA
+    return _dispatch_mla_subtype(attn, forward_batch)
+
+
 def _get_mlu_chunked_prefix_cache_threshold(attn):
     if envs.SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD.is_set():
         return attn.chunked_prefix_cache_threshold
@@ -298,4 +340,5 @@ AttentionBackendRegistry.register("aiter", handle_attention_aiter)
 AttentionBackendRegistry.register("dsa", handle_attention_dsa)
 AttentionBackendRegistry.register("triton", handle_attention_triton)
 AttentionBackendRegistry.register("intel_xpu", handle_attention_intel_xpu)
+AttentionBackendRegistry.register("intel_amx", handle_attention_intel_amx)
 AttentionBackendRegistry.register("mlu", handle_attention_mlu)
