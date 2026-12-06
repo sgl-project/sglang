@@ -164,11 +164,16 @@ def packed_matmul_into(
     if (
         m >= 128
         and n >= 1024
-        and torch.cuda.get_device_capability(quantized.device) == (10, 3)
+        and torch.cuda.get_device_capability(quantized.device) in ((9, 0), (10, 3))
     ):
-        # Reuse each unpacked K128 weight tile across more video tokens on B300.
+        # Reuse each unpacked K128 weight tile across more video tokens. On H200
+        # the 16x64 fallback is about 30x slower at video shapes; INT32 dots and
+        # the epilogue are unchanged, so outputs are bit-identical.
         block_m, block_n, stages = 64, 128, 2
-        exact_bf16_dot = quantized.shape[1] < INT32_DOT_K_LIMIT
+        exact_bf16_dot = (
+            torch.cuda.get_device_capability(quantized.device) == (10, 3)
+            and quantized.shape[1] < INT32_DOT_K_LIMIT
+        )
     packed_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         row_scale,

@@ -233,6 +233,13 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
                 if large_projection:
                     exact_bf16_dot = True
                     block_n, stages = 128, 3
+            elif sm == (9, 0):
+                # H200: wider output tiles and a deeper pipeline keep the
+                # per-group INT32 dots and in-order FP32 accumulation unchanged.
+                block_m, block_n, warps = (
+                    (128, 128, 8) if group_size == 64 and k > 8192 else (64, 256, 8)
+                )
+                stages = 3
             # TMA feeds both SM100's native INT8 MMA and SM103's BF16 MMA.
             # Each K stride is a multiple of its 64- or 128-byte group.
             if (
