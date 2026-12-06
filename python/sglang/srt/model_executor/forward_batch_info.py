@@ -31,6 +31,7 @@ import hashlib
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import accumulate
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -2558,14 +2559,17 @@ def compute_position_host(
     """``compute_position`` from the host copies of the lengths. Building the
     positions on the host takes no device ops, and the pinned non-blocking copies
     do not wait for the forward in flight."""
-    seq_lens = np.asarray(extend_seq_lens, dtype=np.int64)
-    extend_start_loc = np.zeros_like(seq_lens)
-    np.cumsum(seq_lens[:-1], out=extend_start_loc[1:])
-    positions = np.arange(int(seq_lens.sum()), dtype=np.int64) + np.repeat(
-        np.asarray(extend_prefix_lens, dtype=np.int64) - extend_start_loc, seq_lens
+    extend_start_loc = list(accumulate(extend_seq_lens, initial=0))[:-1]
+    positions = np.repeat(
+        np.array(
+            [p - s for p, s in zip(extend_prefix_lens, extend_start_loc)],
+            dtype=np.int64,
+        ),
+        extend_seq_lens,
     )
+    positions += np.arange(len(positions), dtype=np.int64)
     positions = torch.from_numpy(positions)
-    extend_start_loc = torch.from_numpy(extend_start_loc.astype(np.int32))
+    extend_start_loc = torch.tensor(extend_start_loc, dtype=torch.int32)
     if is_pin_memory_available(device):
         positions, extend_start_loc = (
             positions.pin_memory(),

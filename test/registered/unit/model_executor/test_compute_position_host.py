@@ -15,6 +15,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _cases():
+    yield [], []
     yield [0], [7]
     yield [5], [1]
     yield [0, 3, 0], [4, 0, 2]
