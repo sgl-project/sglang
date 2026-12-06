@@ -557,6 +557,9 @@ class RMSNorm(BaseFusedOp):
             return x
         if self.variance_size_override is not None:
             return self.forward_native(x, residual, post_residual_addition)
+        # The sgl-kernel and JIT rmsnorm kernels dispatch only float16 / bfloat16.
+        if x.dtype == torch.float32:
+            return self.forward_native(x, residual, post_residual_addition)
         if is_batch_invariant_mode_enabled():
             if residual is not None:
                 fused = self._batch_invariant_add_rms_norm(
