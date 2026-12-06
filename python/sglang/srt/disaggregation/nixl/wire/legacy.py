@@ -241,13 +241,26 @@ PrefillInbound = Union[
 DecodeInbound = Union[ChunkReady, StagingReq, AbortAck, KvStatus]
 
 
-def parse_to_prefill(msg: List[bytes]) -> Optional[PrefillInbound]:
+def parse_to_prefill(
+    msg: List[bytes], *, accept_staging: bool
+) -> Optional[PrefillInbound]:
     """A legacy message to a prefill rank, or None when it is to be dropped.
-    Raises WireError on an unknown tag."""
+    Raises WireError on an unknown tag or a frame that does not parse."""
+    try:
+        return _parse_to_prefill(msg, accept_staging=accept_staging)
+    except (IndexError, struct.error) as e:
+        raise WireError(f"truncated or misaligned frame: {e}") from e
+
+
+def _parse_to_prefill(
+    msg: List[bytes], *, accept_staging: bool
+) -> Optional[PrefillInbound]:
     tag = msg[0]
-    if tag == WATERMARK_TAG:
-        return legacy.parse_watermark(msg)
-    if tag == STAGING_RSP_TAG:
+    if tag in (WATERMARK_TAG, STAGING_RSP_TAG):
+        if not accept_staging:
+            return None
+        if tag == WATERMARK_TAG:
+            return legacy.parse_watermark(msg)
         return legacy.parse_staging_rsp(msg)
     if tag == ABORT_TAG:
         return legacy.parse_abort(msg)
@@ -262,15 +275,36 @@ def parse_to_prefill(msg: List[bytes]) -> Optional[PrefillInbound]:
 def parse_to_decode(
     msg: List[bytes],
     *,
+    accept_staging: bool,
     accept_abort_ack: bool,
     parse_kv_status: Callable[[List[bytes]], Optional[KvStatus]],
 ) -> Optional[DecodeInbound]:
     """A legacy message to a decode rank, or None when it is to be dropped.
-    Raises WireError on an unknown tag."""
+    Raises WireError on an unknown tag or a frame that does not parse."""
+    try:
+        return _parse_to_decode(
+            msg,
+            accept_staging=accept_staging,
+            accept_abort_ack=accept_abort_ack,
+            parse_kv_status=parse_kv_status,
+        )
+    except (IndexError, struct.error) as e:
+        raise WireError(f"truncated or misaligned frame: {e}") from e
+
+
+def _parse_to_decode(
+    msg: List[bytes],
+    *,
+    accept_staging: bool,
+    accept_abort_ack: bool,
+    parse_kv_status: Callable[[List[bytes]], Optional[KvStatus]],
+) -> Optional[DecodeInbound]:
     tag = msg[0]
     if tag == CHUNK_READY_TAG:
         return legacy.parse_chunk_ready(msg)
     if tag == STAGING_REQ_TAG:
+        if not accept_staging:
+            return None
         return legacy.parse_staging_req(msg)
     if tag == ABORT_ACK_TAG:
         if not accept_abort_ack:

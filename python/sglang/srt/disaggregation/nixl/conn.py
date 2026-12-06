@@ -3584,7 +3584,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ) -> Optional[nixl_legacy.PrefillInbound]:
         """A message to this prefill rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
-        return nixl_legacy.parse_to_prefill(msg)
+        return nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
 
     def _on_prefill_inbound(self, body: nixl_legacy.PrefillInbound) -> None:
         if isinstance(body, Watermark):
@@ -3625,6 +3625,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         ValueError when it is to be dropped."""
         return nixl_legacy.parse_to_decode(
             msg,
+            accept_staging=self.enable_staging,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
         )
