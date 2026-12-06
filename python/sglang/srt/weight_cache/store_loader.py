@@ -19,8 +19,10 @@ before its first forward pass; the store then holds a copy, so the engine's
 weights stay its own.
 
 A store outlives the checkpoint it was published from, so it serves only
-checkpoints whose identity cannot move: a local directory, or a revision pinned
-to a commit. A model named by a branch loads from the checkpoint.
+checkpoints whose identity cannot move: a local directory, a revision pinned
+to a commit, or a Hugging Face Hub repo whose local cache resolves to a
+40-character commit SHA (config.path_checkpoint_id). An uncached repo named by
+a moving branch loads from the checkpoint.
 
 A store written by ``presharded``, ``sharded_state`` or ``remote`` is another
 format and keeps its own loader.
@@ -129,9 +131,10 @@ class StoreSnapshotLoader(SnapshotLoader):
         pass  # a checkpoint load downloads through its own loader
 
     def _source_refusal(self, *, spec: LoadSpec) -> Optional[str]:
-        # No local directory was read (weight_files is empty), so the checkpoint
-        # is named by a repository: it must be pinned to a commit.
-        if not spec.weight_files and not _PINNED_REVISION.search(spec.checkpoint_id):
+        # No local directory was read (weight_files is empty or a Hub format tag),
+        # so the checkpoint is named by a repository: it must be pinned to a commit.
+        is_local = bool(spec.weight_files) and not spec.weight_files.startswith("hub:")
+        if not is_local and not _PINNED_REVISION.search(spec.checkpoint_id):
             return (
                 "a snapshot store outlives a branch: it serves a local checkpoint "
                 "directory or a revision pinned to a commit"

@@ -507,6 +507,70 @@ class TestStoreSource(_Case):
         self.assertEqual(len(self._files("objects")), before)
         self.assertIsNotNone(self._start(self._engine(publish=False))[0])
 
+    def test_unpinned_hf_hub_repo_resolves_cached_commit_and_sidecar(self):
+        from sglang.srt.weight_cache import config as wc_config
+
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as cache_root:
+            snap_dir = os.path.join(
+                cache_root, "models--org--demo", "snapshots", sha
+            )
+            os.makedirs(snap_dir)
+            cfg_path = os.path.join(snap_dir, "config.json")
+            with open(cfg_path, "w") as f:
+                f.write("{}")
+            with open(os.path.join(snap_dir, "hf_quant_config.json"), "w") as f:
+                f.write('{"quant_algo": "FP4"}')
+
+            model_bag = SimpleNamespace(
+                model_path="org/demo", revision=None, download_dir=cache_root
+            )
+            with (
+                mock.patch.object(wc_config, "get_model", return_value=model_bag),
+                mock.patch(
+                    "huggingface_hub.try_to_load_from_cache", return_value=cfg_path
+                ),
+            ):
+                cid = wc_config.path_checkpoint_id()
+                self.assertEqual(cid, f"org/demo@{sha}")
+                loader = self._engine()
+                spec = SimpleNamespace(weight_files="", checkpoint_id=cid)
+                self.assertIsNone(loader._source_refusal(spec=spec))
+                mc = SimpleNamespace(model_path="org/demo", revision=None)
+                qhash = wc_config._quant_files_hash(mc, "modelopt_fp4")
+                self.assertTrue(len(qhash) == 64)
+
+            # Uncached branch still stays unpinned and is refused by the store.
+            with (
+                mock.patch.object(wc_config, "get_model", return_value=model_bag),
+                mock.patch("huggingface_hub.try_to_load_from_cache", return_value=None),
+            ):
+                cid_miss = wc_config.path_checkpoint_id()
+                self.assertEqual(cid_miss, "org/demo")
+                spec_miss = SimpleNamespace(weight_files="", checkpoint_id=cid_miss)
+                self.assertIsNotNone(self._engine()._source_refusal(spec=spec_miss))
+
+        # Default HF cache takes priority over custom download_dir.
+        sha_default = "b" * 40
+        sha_custom = "c" * 40
+        with tempfile.TemporaryDirectory() as root:
+            def_cfg = os.path.join(root, "def", "snapshots", sha_default, "config.json")
+            cus_cfg = os.path.join(root, "cus", "snapshots", sha_custom, "config.json")
+            os.makedirs(os.path.dirname(def_cfg))
+            os.makedirs(os.path.dirname(cus_cfg))
+            for p in (def_cfg, cus_cfg):
+                with open(p, "w") as f:
+                    f.write("{}")
+
+            def _fake_try(repo_id, filename, revision=None, cache_dir=None, **kw):
+                return def_cfg if cache_dir is None else cus_cfg
+
+            with mock.patch("huggingface_hub.try_to_load_from_cache", side_effect=_fake_try):
+                _, resolved_sha = wc_config.resolve_hf_cached_snapshot(
+                    "org/demo", cache_dir="/custom/dir"
+                )
+                self.assertEqual(resolved_sha, sha_default)
+
 
 if __name__ == "__main__":
     unittest.main()

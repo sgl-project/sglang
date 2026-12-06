@@ -1054,6 +1054,20 @@ class SnapshotLoader(BaseModelLoader):
             return loader.load_model(
                 model_config=model_config, device_config=device_config
             ).eval()
+        # Pin a Hub model's raw download to the exact 40-char commit SHA voted
+        # into LoadSpec.checkpoint_id so a moving branch cannot fetch a newer
+        # commit after the lookup vote and publish it under the old SHA.
+        pinned_sha = None
+        orig_revision = getattr(model_config, "revision", None)
+        if self._prepared_spec is not None and "@" in self._prepared_spec.checkpoint_id:
+            _, candidate = self._prepared_spec.checkpoint_id.rsplit("@", 1)
+            if (
+                len(candidate) == 40
+                and all(c in "0123456789abcdef" for c in candidate)
+                and orig_revision != candidate
+                and hasattr(model_config, "revision")
+            ):
+                pinned_sha = candidate
         records = {}
 
         def record(model: nn.Module) -> None:
@@ -1071,10 +1085,16 @@ class SnapshotLoader(BaseModelLoader):
                     exc_info=True,
                 )
 
-        with on_model_constructed(record):
-            model = loader.load_model(
-                model_config=model_config, device_config=device_config
-            ).eval()
+        if pinned_sha is not None:
+            model_config.revision = pinned_sha
+        try:
+            with on_model_constructed(record):
+                model = loader.load_model(
+                    model_config=model_config, device_config=device_config
+                ).eval()
+        finally:
+            if pinned_sha is not None:
+                model_config.revision = orig_revision
         self._constructed = records.get(id(model))
         return model
 

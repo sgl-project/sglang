@@ -6,7 +6,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import TYPE_CHECKING, Literal, Optional
+import re
+from typing import TYPE_CHECKING, Literal, Optional, Tuple
 
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.layers import dp_attention
@@ -66,19 +67,87 @@ def _hf_config_hash(
     return hashlib.sha256(encoded).hexdigest()
 
 
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+
+
+def resolve_hf_cached_snapshot(
+    model_path: str,
+    *,
+    revision: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve a Hub repo ID to its locally cached snapshot directory and
+    40-character commit SHA, without making any network requests.
+
+    ModelConfig already resolves config.json into the local Hugging Face cache
+    before pre_load_check runs, so looking up config.json via
+    ``try_to_load_from_cache`` yields ``.../snapshots/<40-hex>/config.json``.
+    Returns ``(None, None)`` for local directories, uncached repos, or non-HF
+    paths.
+    """
+    if not model_path or os.path.isdir(model_path):
+        return None, None
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return None, None
+    # ModelConfig reads config.json through the default HF cache even when
+    # --download-dir is set; probe the default cache first so the resolved
+    # commit matches the config actually parsed, falling back to cache_dir.
+    candidates = (None, cache_dir) if cache_dir is not None else (None,)
+    cached = None
+    for candidate_dir in candidates:
+        try:
+            hit = try_to_load_from_cache(
+                repo_id=model_path,
+                filename="config.json",
+                revision=revision,
+                cache_dir=candidate_dir,
+            )
+        except Exception:
+            continue
+        if isinstance(hit, str) and os.path.exists(hit):
+            cached = hit
+            break
+    if cached is None:
+        return None, None
+    # Do not call realpath on ``cached``: HF snapshots symlink to ../../blobs/.
+    snap_dir = os.path.dirname(os.path.abspath(cached))
+    commit = os.path.basename(snap_dir)
+    if (
+        os.path.basename(os.path.dirname(snap_dir)) == "snapshots"
+        and _COMMIT_SHA_RE.match(commit)
+        and os.path.isdir(snap_dir)
+    ):
+        return snap_dir, commit
+    return None, None
+
+
 def path_checkpoint_id(*, role: Literal["target", "draft"] = "target") -> str:
-    """The cache daemon's checkpoint ID: the requested model path and revision.
+    """The snapshot checkpoint ID: the requested model path and revision.
 
     ModelConfig may swap in a base model (Kev adapters), so read the request. A
     draft reads its own path and revision, each falling back to the target's, as
-    ModelConfig.from_server_args does for the draft worker.
+    ModelConfig.from_server_args does for the draft worker. For a Hugging Face
+    Hub repo whose revision is omitted or names a branch/tag, resolves the
+    40-character commit SHA from the local HF cache so snapshot stores get an
+    immutable identity without requiring an explicit ``--revision <sha>``.
     """
-    path, revision = get_model().model_path, get_model().revision
+    model_cfg = get_model()
+    path, revision = model_cfg.model_path, model_cfg.revision
     if role == "draft":
         path = get_spec().speculative_draft_model_path or path
         revision = get_spec().speculative_draft_model_revision or revision
     if os.path.isdir(path):
         path = os.path.realpath(path)  # one directory, however it is named
+    elif not (isinstance(revision, str) and _COMMIT_SHA_RE.match(revision)):
+        _, commit = resolve_hf_cached_snapshot(
+            path,
+            revision=revision,
+            cache_dir=getattr(model_cfg, "download_dir", None),
+        )
+        if commit is not None:
+            revision = commit
     return f"{path}@{revision}" if revision else path
 
 
@@ -123,7 +192,12 @@ def _weight_files(model_config: ModelConfig) -> str:
             extra = json.loads(extra) if extra.strip() else {}
         load_format = str((extra or {}).get("fallback_load_format", "auto")).lower()
     revision = getattr(model_config, "revision", None)
-    return weight_files_of(model_config.model_path, revision, load_format)
+    files_digest = weight_files_of(model_config.model_path, revision, load_format)
+    if files_digest:
+        return files_digest
+    # Hub repos have no local weight-file listing yet; still include the
+    # effective load format so e.g. 'auto' and 'pt' do not collide under one SHA.
+    return f"hub:{load_format}" if model_config.model_path else ""
 
 
 def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
@@ -138,7 +212,17 @@ def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
     """
     folder = model_config.model_path
     if not os.path.isdir(folder):
-        return ""
+        try:
+            cache_dir = getattr(get_model(), "download_dir", None)
+        except ValueError:
+            cache_dir = None
+        folder, _ = resolve_hf_cached_snapshot(
+            folder,
+            revision=getattr(model_config, "revision", None),
+            cache_dir=cache_dir,
+        )
+        if not folder or not os.path.isdir(folder):
+            return ""
     suffixes = ()
     if quant_method:
         try:
