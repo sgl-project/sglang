@@ -16,25 +16,12 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 PARITY_HOOKS = ("shared_experts_fusion_disable_reason", "num_fusable_shared_experts")
 
 # Gated entry classes that declare no count, on purpose: the HYV4 and Hy4-Flash
-# gates always disable fusion, and the Qwen3.5 family (with the models built on it) fuses a
-# gated shared expert inside its own MoE block, outside the loader's count.
+# gates always disable fusion.
 GATE_WITHOUT_COUNT = frozenset(
     {
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
         "HYV4FlashForConditionalGeneration",
-        "InternS2MobiusForConditionalGeneration",
-        "InternS2PreviewForConditionalGeneration",
-        "MiniCPMV",
-        "MiniCPMV4_6ForConditionalGeneration",
-        "MiniCPMV4_7ForConditionalGeneration",
-        "Qwen3_5ForCausalLM",
-        "Qwen3_5ForCausalLMMTP",
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForCausalLM",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen4ExpForCausalLMMTP",
-        "Qwen4ExpForConditionalGeneration",
     }
 )
 
@@ -125,8 +112,14 @@ class TestFusionHookPairing(CustomTestCase):
         )
         self.assertEqual(
             [],
-            sorted(GATE_WITHOUT_COUNT - gated),
-            "GATE_WITHOUT_COUNT names entry classes that are gone or lost their gate",
+            sorted(
+                arch
+                for arch in GATE_WITHOUT_COUNT
+                if arch not in gated
+                or hasattr(archs[arch], "num_fusable_shared_experts")
+            ),
+            "GATE_WITHOUT_COUNT names entry classes that are gone, lost their "
+            "gate, or now declare a count",
         )
 
 
