@@ -19,6 +19,7 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     MSAV1PrefillPlan,
     build_msa_v1_page_table,
     msa_v1_qmul4_decode_capability,
+    msa_v1_qmul4_prefill_capability,
 )
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -72,6 +73,19 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self._msa_v1_qmul4_available, self.qmul4_unavailable_reason = (
             msa_v1_qmul4_decode_capability()
         )
+        # Q8KV4 prefill needs the QMUL4 PTX; Q8KV4 decode has an FP16 dequant fallback
+        # (SM107), so prefill can drop to Q8KV8 while decode stays on Q8KV4.
+        self._msa_v1_qmul4_prefill_available = False
+        if self._msa_v1_qmul4_available:
+            self._msa_v1_qmul4_prefill_available, prefill_reason = (
+                msa_v1_qmul4_prefill_capability()
+            )
+            if not self._msa_v1_qmul4_prefill_available:
+                logger.info(
+                    "MSA-v1 Q8KV4 prefill attention is unavailable (%s); "
+                    "prefill uses Q8KV8, decode keeps Q8KV4.",
+                    prefill_reason,
+                )
         self._msa_v1_index_fp8_scratch = None
         if not self._msa_v1_qmul4_available:
             logger.warning(
@@ -393,7 +407,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             total_q=total_q,
             max_seqlen_q=self._max_seqlen_q,
             max_seqlen_k=self._max_seqlen_k,
-            prefer_qmul4=self._msa_v1_qmul4_available,
+            prefer_qmul4=self._msa_v1_qmul4_prefill_available,
             num_index_heads=self._msa_v1_num_index_heads,
         )
         return self.forward_metadata.msa_v1_prefill_plan
