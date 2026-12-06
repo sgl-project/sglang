@@ -6,6 +6,16 @@ Both paths round to the E2M1 grid with ties to even.
 
 import torch
 
+_npu_fake_quant_compressed_kv = None
+_npu_fake_quant_compressed_kv_pair = None
+try:
+    from sgl_kernel_npu.operators.quant import (
+        fake_quant_compressed_kv as _npu_fake_quant_compressed_kv,
+        fake_quant_compressed_kv_pair as _npu_fake_quant_compressed_kv_pair,
+    )
+except ImportError:
+    pass
+
 FP8_MAX = 448.0
 FP4_MAX = 6.0
 FP8_BLOCK_SIZE = 32
@@ -53,6 +63,14 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     Round amax / 6 to E4M3 with ties to even, clamping the scale to its
     positive finite range [2**-9, 448]. Zero blocks remain zero.
     """
+    if (
+        _npu_fake_quant_compressed_kv is not None
+        and x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.ndim >= 1
+        and x.shape[-1] % 16 == 0
+    ):
+        return _npu_fake_quant_compressed_kv(x)
     blocks = x.float().unflatten(-1, (-1, 16))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     scale = (amax * (1.0 / FP4_MAX)).clamp(min=2**-9, max=FP8_MAX)
@@ -60,3 +78,23 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     scaled = (blocks / scale).clamp(-FP4_MAX, FP4_MAX)
     deq = round_fp4(scaled) * scale
     return deq.flatten(-2).to(x.dtype)
+
+
+def fake_quant_compressed_kv_pair(
+    k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused K+V FP4 compressed-KV round-trip (single NPU kernel when available)."""
+    if (
+        _npu_fake_quant_compressed_kv_pair is not None
+        and k.device.type == "npu"
+        and v.device.type == "npu"
+        and k.dtype == v.dtype
+        and k.dtype in (torch.bfloat16, torch.float16)
+        and k.ndim == 2
+        and v.ndim == 2
+        and k.shape[0] == v.shape[0]
+        and k.shape[1] % 16 == 0
+        and v.shape[1] % 16 == 0
+    ):
+        return _npu_fake_quant_compressed_kv_pair(k, v)
+    return fake_quant_compressed_kv(k), fake_quant_compressed_kv(v)

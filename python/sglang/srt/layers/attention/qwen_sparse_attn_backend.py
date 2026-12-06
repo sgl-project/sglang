@@ -70,6 +70,15 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
+_npu_qsa_logical_to_physical = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.indexer import (
+            qsa_logical_to_physical as _npu_qsa_logical_to_physical,
+        )
+    except ImportError:
+        pass
+
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 
 
@@ -1531,6 +1540,34 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_ids = metadata.token_to_batch_idx
         if row_slice is not None:
             sequence_ids = sequence_ids[row_slice]
+        if (
+            _is_npu
+            and _npu_qsa_logical_to_physical is not None
+            and logical_indices.device.type == "npu"
+        ):
+            if sequence_ids.numel() != logical_indices.shape[0]:
+                raise ValueError("QSA top-k rows do not match query rows")
+            if metadata.is_cuda_graph:
+                if (
+                    metadata.req_to_token is None
+                    or metadata.row_req_pool_indices is None
+                ):
+                    raise RuntimeError(
+                        "QSA graph fallback requires the live request-to-token mapping"
+                    )
+                table = metadata.req_to_token
+                req_pool = metadata.row_req_pool_indices
+            else:
+                table = metadata.token_slot_table
+                req_pool = None
+            if table.dtype in (torch.int32, torch.int64) and table.numel() > 0:
+                return _npu_qsa_logical_to_physical(
+                    logical_indices,
+                    sequence_ids,
+                    metadata.sequence_lengths,
+                    table,
+                    row_req_pool_indices=req_pool,
+                )
         sequence_ids = sequence_ids.long()
         if sequence_ids.numel() != logical_indices.shape[0]:
             raise ValueError("QSA top-k rows do not match query rows")
