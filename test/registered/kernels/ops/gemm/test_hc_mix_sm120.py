@@ -91,25 +91,44 @@ def test_hc_mix_sm120_cuda_graph(rows: int):
     assert torch.equal(cap_normed, expected_normed)
 
 
-# Deterministic inference: a row must not change when the batch crosses 16 rows,
-# where the SM120 mix hands over to the generic one.
+# The SM120 kernels round differently from the generic mix, so batch-invariant
+# mode must not use them: a row would depend on whether its batch fits in 16 rows.
+_SM120_HC_KERNELS = [
+    ("sglang.kernels.ops.gemm.hc_mix_sm120", "hc_norm_mix_sm120"),
+    ("sglang.kernels.ops.gemm.hc_mix_sm120", "hc_mix_sm120"),
+]
+
+
 @torch.inference_mode()
-def test_gated_residual_mix_is_batch_invariant_across_16_rows():
+def test_batch_invariant_mode_skips_the_sm120_hc_kernels(monkeypatch):
+    import importlib
+
     from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
     from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 
-    torch.manual_seed(0)
+    calls = []
+    for module_name, name in _SM120_HC_KERNELS:
+        module = importlib.import_module(module_name)
+        kernel = getattr(module, name)
+        monkeypatch.setattr(
+            module,
+            name,
+            lambda *args, _k=kernel, _n=name, **kwargs: (
+                calls.append(_n),
+                _k(*args, **kwargs),
+            )[1],
+        )
     config = HyperConnectionConfig(
         hc_count=4, hidden_size=2048, hc_lowrank=256, hc_per_branch_norm=True
     )
-    hc = GatedResidual(config, use_combine=False).cuda()
-    for param in hc.parameters():
-        param.copy_(torch.randn_like(param) * 0.05)
-    x = torch.randn(17, 4 * 2048, device="cuda", dtype=torch.bfloat16)
+    hc = GatedResidual(config, use_combine=False).cuda().to(torch.bfloat16)
+    x = torch.randn(16, 4 * 2048, device="cuda", dtype=torch.bfloat16)
+    hc.mix(x)
+    assert calls
+    calls.clear()
     with set_batch_invariant_mode(True):
-        row16 = hc.mix(x[:16])[0][0]
-        row17 = hc.mix(x)[0][0]
-    assert torch.equal(row16, row17)
+        hc.mix(x)
+    assert calls == []
 
 
 if __name__ == "__main__":
