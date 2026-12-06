@@ -419,6 +419,32 @@ class TestMambaMixedDecodeRowAtBoundary(unittest.TestCase):
             _retired_up_to(req, 2 * TRACK_INTERVAL), 2 * TRACK_INTERVAL - WINDOW
         )
 
+    def test_without_decode_tracking_the_prompt_checkpoint_stays(self):
+        req, decode = TestMambaLazyBoundaryWithoutSlot._make_lazy_batch(took=False)
+        checkpoint = req.kv.mamba_last_track_seqlen
+        batch = ScheduleBatch(
+            reqs=[req],
+            forward_mode=ForwardMode.MIXED,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            token_to_kv_pool_allocator=decode.token_to_kv_pool_allocator,
+        )
+        batch.decoding_reqs = [req]
+        batch.prefix_lens = [2 * TRACK_INTERVAL - 1]
+        batch.extend_lens = [1]
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=torch.tensor([4]),
+        )
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer_lazy",
+            mamba_track_interval=TRACK_INTERVAL,
+            _mamba_cache_chunk_size=TRACK_INTERVAL,
+            disable_mamba_decode_tracking=True,
+        ):
+            processor = _make_processor(get_batch_result_processor_class())
+            processor.process_batch_result_prefill(batch, result)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, checkpoint)
+
 
 class _StatePoolCache:
     """A cache with a separate state pool whose `evict_for_alloc` evicts the

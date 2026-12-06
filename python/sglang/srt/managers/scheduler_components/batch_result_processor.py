@@ -2186,6 +2186,13 @@ class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
     ) -> None:
         pass
 
+    def _mamba_mixed_decode_update(
+        self, req: Req, batch: ScheduleBatch, i: int
+    ) -> None:
+        # Decode owes no snapshot at a boundary, so a mixed decode row keeps
+        # the prompt checkpoint as a decode-only step does.
+        pass
+
 
 def get_batch_result_processor_class() -> type[SchedulerBatchResultProcessor]:
     if get_exec().mamba.disable_mamba_decode_tracking:
