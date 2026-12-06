@@ -34,6 +34,10 @@ from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4StateHostPool,
     LogicalHostPool,
 )
+from sglang.srt.mem_cache.mla_host_dedup import (
+    MLAHostDedupContext,
+    maybe_create_mla_host_dedup_context,
+)
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
@@ -73,6 +77,21 @@ logger = logging.getLogger(__name__)
 
 def _get_allocator_type() -> str:
     return get_allocator_type()
+
+
+def _maybe_create_mla_host_dedup(
+    kv_pool: Any, params: CacheInitParams
+) -> Optional[MLAHostDedupContext]:
+    """--enable-mla-hicache-host-dedup: host layers with rotating owners."""
+    return maybe_create_mla_host_dedup_context(
+        kv_pool,
+        params.tp_cache_group,
+        params.attn_cp_cache_group,
+        params.attn_tp_cache_group,
+        storage_backend=None,
+        enabled=get_memory().enable_mla_hicache_host_dedup,
+        rotate_owners=True,
+    )
 
 
 def _evict_swa_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
@@ -152,6 +171,7 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    mla_dedup: Optional[MLAHostDedupContext] = None,
 ):
     host_input = kv_pool.get_device_pool_infos()[0].buffer_info
     use_mla = isinstance(host_input, MLABufferInfo)
@@ -200,6 +220,9 @@ def build_kv_host_pool(
         )
     else:
         kwargs.update(mha_kwargs)
+    if mla_dedup is not None:
+        kwargs["dedup_rank"] = mla_dedup.broadcaster.dedup_rank
+        kwargs["dedup_size"] = mla_dedup.broadcaster.owner_size
     if parallel.dcp_enabled:
         assert use_mla, (
             "HiCache + DCP is only wired for the MLA host pool; the MHA host "
@@ -282,6 +305,7 @@ def _build_cache_controller(
     storage_backend_extra_config: Optional[dict],
     enable_storage_metrics: bool,
     kv_storage=None,
+    mla_dedup_context: Optional[MLAHostDedupContext] = None,
 ) -> HybridCacheController:
     memory = get_memory()
     return HybridCacheController(
@@ -303,6 +327,7 @@ def _build_cache_controller(
         enable_storage_metrics=enable_storage_metrics,
         host_memory_mode=memory.hicache_host_memory_mode,
         kv_storage=kv_storage,
+        mla_dedup_context=mla_dedup_context,
     )
 
 
@@ -1638,11 +1663,16 @@ def build_unified_host_stack(
     )
 
 
-def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
+def build_host_pool_group(
+    *,
+    config: HostPoolGroupConfig,
+    mla_dedup: Optional[MLAHostDedupContext] = None,
+) -> HostPoolGroup:
     root_host_pool = build_kv_host_pool(
         kv_pool=config.root,
         page_size=config.transfer_page_size,
         mtp_draft_device_pools=config.packed_draft_device_pools,
+        mla_dedup=mla_dedup,
     )
     return HostPoolGroup(
         _build_pool_entries(config=config, root_host_pool=root_host_pool)
@@ -1673,6 +1703,8 @@ def _build_sidecar_host_pool(
         buffer_device=root.device,
         dtype=root.store_dtype,
         layer_sharded=root.layer_shard_enabled,
+        dedup_rank=root_host_pool.dedup_rank,
+        dedup_size=root_host_pool.dedup_size,
         dcp_size=root_host_pool.dcp_size if dsa_shards_index_k() else 1,
         dcp_rank=root_host_pool.dcp_rank if dsa_shards_index_k() else 0,
         # One L3 key covers the anchor's widened page either way: a sharded
@@ -2532,7 +2564,8 @@ class _KvStrategy(StackStrategy):
             transfer_page_size=params.page_size,
             packed_draft_device_pools=params.mtp_draft_device_pools,
         )
-        host_pool_group = build_host_pool_group(config=config)
+        mla_dedup = _maybe_create_mla_host_dedup(kvcache, params)
+        host_pool_group = build_host_pool_group(config=config, mla_dedup=mla_dedup)
         cache_controller = _build_cache_controller(
             params=params,
             host_pool_group=host_pool_group,
@@ -2544,6 +2577,7 @@ class _KvStrategy(StackStrategy):
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
+            mla_dedup_context=mla_dedup,
         )
         return StackBuildResult(
             host_pool_group=host_pool_group,

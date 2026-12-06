@@ -78,6 +78,8 @@ class DSAIndexerPoolHost(HostKVCache):
         buffer_device: str,
         dtype: torch.dtype,
         layer_sharded: bool = False,
+        dedup_rank: int = 0,
+        dedup_size: int = 1,
         dcp_size: int = 1,
         dcp_rank: int = 0,
         storage_pages_per_key: int = 1,
@@ -103,6 +105,18 @@ class DSAIndexerPoolHost(HostKVCache):
             raise ValueError(
                 f"invalid index host geometry: target_device_layer_num={target_device_layer_num}, num_host_pages={num_host_pages}, layer_mapping={layer_mapping}"
             )
+        if dedup_size > 1:
+            # Index-key layers continue the target KV rotation; packed drafts
+            # retain a copy on every rank.
+            targets = [
+                layer for layer in layer_mapping if layer < target_device_layer_num
+            ]
+            first = (dedup_rank - target_device_layer_num) % dedup_size
+            owned = targets[first::dedup_size] + [
+                layer for layer in layer_mapping if layer >= target_device_layer_num
+            ]
+            buffers = tuple(buffers[layer_mapping[layer]] for layer in owned)
+            layer_mapping = {layer: i for i, layer in enumerate(owned)}
         if _is_xpu and not is_dummy:
             require_kvcacheio_ops(
                 pool=type(self).__name__,
