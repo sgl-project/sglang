@@ -932,7 +932,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and (_is_cuda or _is_hip)
         )
         draft_logits_processor = (
-            self.draft_runner.model._modules.get("logits_processor")
+            getattr(self.draft_runner.model, "logits_processor", None)
             if keep_bf16_logits
             else None
         )
