@@ -321,11 +321,10 @@ def compute_local_gpu_id(
     ``--gpu-id-step`` so every call site computes the id the same way instead of
     keeping three drifting copies of the formula.
     """
-    return (
-        base_gpu_id
-        + (pp_rank % pp_size_per_node) * tp_size_per_node
-        + (tp_rank % tp_size_per_node) * gpu_id_step
+    local_slot = (pp_rank % pp_size_per_node) * tp_size_per_node + (
+        tp_rank % tp_size_per_node
     )
+    return base_gpu_id + local_slot * gpu_id_step
 
 
 def _format_daemon_path(env_field, device_uuid: str) -> str:

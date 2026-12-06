@@ -828,12 +828,12 @@ def local_worker_gpu_id(
     pp_size_per_node: int = 1,
     dp_gpu_offset: int = 0,
 ) -> int:
-    return (
-        base_gpu_id
-        + dp_gpu_offset
-        + ((pp_rank % pp_size_per_node) * tp_size_per_node)
-        + (tp_rank % tp_size_per_node) * gpu_id_step
+    # A rank's slot within the node steps by gpu_id_step, pipeline stage included,
+    # so tp * pp ranks occupy tp * pp distinct, evenly spaced GPUs.
+    local_slot = (pp_rank % pp_size_per_node) * tp_size_per_node + (
+        tp_rank % tp_size_per_node
     )
+    return base_gpu_id + dp_gpu_offset + local_slot * gpu_id_step
 
 
 def get_device_sm(device_id: Optional[int] = None):
