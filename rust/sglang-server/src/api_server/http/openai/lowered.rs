@@ -110,6 +110,9 @@ impl OpenAiChat {
                 stream_response_default_include_usage: server_args
                     .stream_response_default_include_usage,
                 tool_call_parser: server_args.tool_call_parser.clone(),
+                // Rust-server mode refuses any other level at startup
+                // (`rust_server_unsupported_args`).
+                tool_strict_level: Some(0),
                 ..Default::default()
             },
             model: ChatModel {
