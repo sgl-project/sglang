@@ -25,6 +25,11 @@ from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
     normalize_deepseek_v41_config,
 )
+from sglang.srt.configs.dspine import (
+    is_dspine_config,
+    normalize_dspine_config,
+    resolve_dspine_block_size,
+)
 from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
     get_model_config_parser,
@@ -233,14 +238,22 @@ class HfModelConfigParser(ModelConfigParserBase):
         model,
         trust_remote_code: bool,
         revision: Optional[str] = None,
+        *,
+        allow_legacy_dspine: bool = False,
         **kwargs,
     ):
         config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
             model, revision=revision, **kwargs
         )
-        config = _try_load_speculators_qwen3_dense_config(
-            model, config_dict, unused_kwargs
-        )
+        if is_dspine_config(config_dict, allow_legacy=allow_legacy_dspine):
+            config = Qwen3Config.from_dict(
+                normalize_dspine_config(config_dict), **unused_kwargs
+            )
+            config._name_or_path = str(model)
+        else:
+            config = _try_load_speculators_qwen3_dense_config(
+                model, config_dict, unused_kwargs
+            )
         if config is None:
             config = _try_load_longcat_config(
                 model, revision, config_dict=config_dict, **kwargs
@@ -372,6 +385,8 @@ def get_config(
     revision: Optional[str] = None,
     model_override_args: Optional[dict] = None,
     model_config_parser: str = "auto",
+    *,
+    allow_legacy_dspine: bool = False,
     **kwargs,
 ):
     is_gguf = check_gguf_file(model)
@@ -408,6 +423,8 @@ def get_config(
         model_config_parser = "mistral" if is_mistral_model(model) else "hf"
 
     parser = get_model_config_parser(model_config_parser)
+    if allow_legacy_dspine:
+        kwargs["allow_legacy_dspine"] = True
     try:
         config = parser.parse(
             model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
@@ -455,6 +472,11 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+
+    if config.architectures == ["DSpineDraftModel"]:
+        size = resolve_dspine_block_size(config.block_size, config.dflash_config)
+        config.block_size = size
+        config.dflash_config = {**config.dflash_config, "block_size": size}
 
     if is_gguf and not gguf_has_sidecar_config:
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
