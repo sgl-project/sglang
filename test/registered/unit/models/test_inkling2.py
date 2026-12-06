@@ -1497,5 +1497,55 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 )
 
 
+def test_stack_into_rows_keeps_reloads_visible():
+    """Norm weights stacked after loading stay rows of the stack: a reload into a
+    parameter (param.data.copy_) updates the stack, which captured graphs read."""
+    from sglang.srt.models.inkling2 import _stack_into_rows
+
+    params = [nn.Parameter(torch.full((4,), float(i))) for i in range(3)]
+    stacked = _stack_into_rows(params)
+    assert torch.equal(stacked, torch.arange(3.0)[:, None].expand(3, 4))
+    params[2].data.copy_(torch.full((4,), 7.0))
+    assert torch.equal(stacked[2], torch.full((4,), 7.0))
+    assert params[1].data_ptr() == stacked[1].data_ptr()
+
+
+@pytest.mark.parametrize("pre_affine", [False, True])
+def test_rocm_prepare_loop_stacks_qkv_norms(pre_affine):
+    """On ROCm, prepare_loop makes each global layer's q / k / v norm weights (and
+    pre-weights) rows of one tensor, which the attention residual reads as a view;
+    local layers are left alone."""
+    from sglang.srt.models.inkling2 import Inkling2CausalLLM
+
+    def norm(i):
+        return SimpleNamespace(
+            weight=nn.Parameter(torch.full((4,), float(i))),
+            pre_weight=nn.Parameter(torch.full((4,), 10.0 + i)) if pre_affine else None,
+        )
+
+    glob = SimpleNamespace(
+        is_local=False,
+        q_input_norm=norm(0),
+        k_input_norm=norm(1),
+        v_input_norm=norm(2),
+        _qkv_norm_weight=None,
+    )
+    local = SimpleNamespace(is_local=True, _qkv_norm_weight=None)
+    llm = SimpleNamespace(
+        layers=[local, glob], config=SimpleNamespace(loop_config=None)
+    )
+    with override_platform(is_hip=True, is_sm120=False):
+        Inkling2CausalLLM.prepare_loop(llm)
+    norms = (glob.q_input_norm, glob.k_input_norm, glob.v_input_norm)
+    stacked = glob._qkv_norm_weight
+    assert [n.weight.data_ptr() for n in norms] == [r.data_ptr() for r in stacked]
+    if pre_affine:
+        base = norms[0].pre_weight
+        assert [n.pre_weight.data_ptr() for n in norms] == [
+            base.data_ptr() + i * 4 * base.element_size() for i in range(3)
+        ]
+    assert local._qkv_norm_weight is None
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

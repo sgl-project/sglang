@@ -218,6 +218,26 @@ def _parts(hidden):
     return main, tail
 
 
+def _stacked_norms(tensors):
+    """The (Q, H) stack of per-query norm weights. Free when they are consecutive rows
+    of one tensor (Inkling2's prepare_loop stacks the q / k / v norms that way): a view,
+    which a reload into the rows updates and a captured graph keeps pointing at;
+    otherwise torch.stack per call."""
+    first = tensors[0]
+    n = first.numel()
+    rows = all(
+        t.dim() == 1
+        and t.is_contiguous()
+        and t.dtype == first.dtype
+        and t.untyped_storage().data_ptr() == first.untyped_storage().data_ptr()
+        and t.storage_offset() == first.storage_offset() + i * n
+        for i, t in enumerate(tensors)
+    )
+    if rows:
+        return first.as_strided((len(tensors), n), (n, 1))
+    return torch.stack(tensors)
+
+
 def _takes_qsplit(tokens, n_sources, n_queries):
     """Swept on MI350X over a forward's calls: three-query calls with many sources, or
     few rows, run better as one program per (query, row)."""
@@ -239,8 +259,8 @@ def attn_res_1pass(
             *sources,
             addend if addend is not None else queries,
             queries,
-            torch.stack(norm_w) if norm_w is not None else queries,
-            torch.stack(norm_pw) if norm_pw is not None else queries,
+            _stacked_norms(norm_w) if norm_w is not None else queries,
+            _stacked_norms(norm_pw) if norm_pw is not None else queries,
             normed, eps, tokens,
             H=hidden, MAIN=main, TAIL=tail, HAS_ADDEND=addend is not None,
             NORMALIZE=normalize_values, HAS_W=norm_w is not None,

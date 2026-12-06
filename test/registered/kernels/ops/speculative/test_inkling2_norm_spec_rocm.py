@@ -399,6 +399,38 @@ def test_attn_res_beyond_three_queries():
         assert _rel(got[q], ref[q]) < 1e-5, (q, _rel(got[q], ref[q]))
 
 
+def test_stacked_norms_view_follows_reloads():
+    """Norm weights that are rows of one tensor (as Inkling2 stacks its q / k / v norms)
+    are read through a view: a reload into the rows (param.data.copy_) reaches the
+    3-query kernel. Separate weights are stacked per call."""
+    from sglang.kernels.ops.layernorm.inkling2_attn_res_1pass_hip import _stacked_norms
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
+
+    hidden = 4608
+    stacked = torch.rand(3, hidden, device="cuda", dtype=torch.bfloat16) + 0.5
+    rows = tuple(stacked)
+    view = _stacked_norms(rows)
+    assert view.data_ptr() == stacked.data_ptr() and torch.equal(view, stacked)
+    separate = tuple(r.clone() for r in rows)
+    assert torch.equal(_stacked_norms(separate), stacked)
+
+    sources, add, queries, _ = _attn_res_problem(64, 8, 3, True, "none", seed=11)
+
+    def normed():
+        norms = [(w, None, 1e-6, torch.bfloat16) for w in rows]
+        return attn_res(sources, add, queries, normalize_values=True, norms=norms)
+
+    before = [x.clone() for x in normed()]
+    rows[1].data.copy_(torch.full_like(rows[1], 5.0))
+    after = normed()
+    want = _normed_reference(
+        _attn_res_reference(sources, add, queries, True),
+        [(w, None, 1e-6, torch.bfloat16) for w in rows],
+    )
+    assert torch.equal(after[0], before[0]) and not torch.equal(after[1], before[1])
+    assert _rel(after[1], want[1]) < 4e-3
+
+
 @pytest.mark.parametrize(
     "n, n_queries, invariant, single_read",
     [
