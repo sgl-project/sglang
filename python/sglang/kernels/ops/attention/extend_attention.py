@@ -28,6 +28,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.decode_attention import (
     _extract_fp4_mx_scale_strides,
     _extract_kv_strides,
+    _fp4_mx_is_aligned,
     _load_dequant_fp4_mx_block16,
 )
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
@@ -483,6 +484,7 @@ def _fwd_kernel(
     stride_sv_page=0,
     stride_sv_tok=0,
     IS_FP4_MX_BLOCK16: tl.constexpr = False,
+    IS_FP4_ALIGNED: tl.constexpr = False,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -639,8 +641,7 @@ def _fwd_kernel(
                     K_Scale_Buffer,
                     offs_kv_loc,
                     cur_kv_head,
-                    offs_d,
-                    (mask_n[None, :]) & (mask_d[:, None]),
+                    mask_n,
                     stride_buf_kbs,
                     stride_buf_kh,
                     stride_buf_kpage,
@@ -649,9 +650,14 @@ def _fwd_kernel(
                     stride_sk_h,
                     stride_sk_page,
                     stride_sk_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N_PREFIX,
+                    BLOCK_D=BLOCK_DMODEL,
+                    D_LIMIT=Lq,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=True,
                     out_dtype=q.dtype,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
                 if PAGE_SIZE == 1:
@@ -694,8 +700,7 @@ def _fwd_kernel(
                         K_Scale_Buffer,
                         offs_kv_loc,
                         cur_kv_head,
-                        offs_dpe,
-                        mask_n[None, :],
+                        mask_n,
                         stride_buf_kbs,
                         stride_buf_kh,
                         stride_buf_kpage,
@@ -704,9 +709,14 @@ def _fwd_kernel(
                         stride_sk_h,
                         stride_sk_page,
                         stride_sk_tok,
+                        D_START=BLOCK_DMODEL,
+                        BLOCK_N=BLOCK_N_PREFIX,
+                        BLOCK_D=BLOCK_DPE,
+                        D_LIMIT=Lq,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
                         out_dtype=qpe.dtype,
+                        ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
                     if PAGE_SIZE == 1:
@@ -778,8 +788,7 @@ def _fwd_kernel(
                     V_Scale_Buffer,
                     offs_kv_loc,
                     cur_kv_head,
-                    offs_dv,
-                    mask_n[:, None] & mask_dv[None, :],
+                    mask_n,
                     stride_buf_vbs,
                     stride_buf_vh,
                     stride_buf_vpage,
@@ -788,9 +797,14 @@ def _fwd_kernel(
                     stride_sv_h,
                     stride_sv_page,
                     stride_sv_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N_PREFIX,
+                    BLOCK_D=BLOCK_DV,
+                    D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
                     out_dtype=q.dtype,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
                 if PAGE_SIZE == 1:
@@ -1302,6 +1316,23 @@ def extend_attention_fwd(
     sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride = (
         _extract_fp4_mx_scale_strides(v_scale_buffer, kv_head_num, Lv, page_size)
     )
+    fp4_aligned = (
+        is_fp4_mx_block16
+        and _fp4_mx_is_aligned(
+            k_buffer,
+            k_scale_buffer,
+            (k_slot_stride, k_head_stride, k_page_stride, k_tok_stride),
+            (sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride),
+            BLOCK_DMODEL,
+        )
+        and _fp4_mx_is_aligned(
+            v_buffer,
+            v_scale_buffer,
+            (v_slot_stride, v_head_stride, v_page_stride, v_tok_stride),
+            (sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride),
+            BLOCK_DV,
+        )
+    )
 
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
@@ -1391,6 +1422,7 @@ def extend_attention_fwd(
         stride_sv_page=sv_page_stride,
         stride_sv_tok=sv_tok_stride,
         IS_FP4_MX_BLOCK16=is_fp4_mx_block16,
+        IS_FP4_ALIGNED=fp4_aligned,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,
@@ -1462,6 +1494,7 @@ def _fwd_kernel_unified(
     stride_sv_page=0,
     stride_sv_tok=0,
     IS_FP4_MX_BLOCK16: tl.constexpr = False,
+    IS_FP4_ALIGNED: tl.constexpr = False,
 ):
     """
     Unified 1-stage kernel for deterministic extend attention.
@@ -1620,8 +1653,7 @@ def _fwd_kernel_unified(
                     K_Scale_Buffer,
                     offs_kv_loc,
                     cur_kv_head,
-                    offs_d,
-                    (mask_n[None, :]) & (mask_d[:, None]),
+                    mask_n,
                     stride_buf_kbs,
                     stride_buf_kh,
                     stride_buf_kpage,
@@ -1630,9 +1662,14 @@ def _fwd_kernel_unified(
                     stride_sk_h,
                     stride_sk_page,
                     stride_sk_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_D=BLOCK_DMODEL,
+                    D_LIMIT=Lq,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=True,
                     out_dtype=q.dtype,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
                 if PAGE_SIZE == 1:
@@ -1675,8 +1712,7 @@ def _fwd_kernel_unified(
                         K_Scale_Buffer,
                         offs_kv_loc,
                         cur_kv_head,
-                        offs_dpe,
-                        mask_n[None, :],
+                        mask_n,
                         stride_buf_kbs,
                         stride_buf_kh,
                         stride_buf_kpage,
@@ -1685,9 +1721,14 @@ def _fwd_kernel_unified(
                         stride_sk_h,
                         stride_sk_page,
                         stride_sk_tok,
+                        D_START=BLOCK_DMODEL,
+                        BLOCK_N=BLOCK_N,
+                        BLOCK_D=BLOCK_DPE,
+                        D_LIMIT=Lq,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
                         out_dtype=qpe.dtype,
+                        ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
                     if PAGE_SIZE == 1:
@@ -1753,8 +1794,7 @@ def _fwd_kernel_unified(
                     V_Scale_Buffer,
                     offs_kv_loc,
                     cur_kv_head,
-                    offs_dv,
-                    mask_n[:, None] & mask_dv[None, :],
+                    mask_n,
                     stride_buf_vbs,
                     stride_buf_vh,
                     stride_buf_vpage,
@@ -1763,9 +1803,14 @@ def _fwd_kernel_unified(
                     stride_sv_h,
                     stride_sv_page,
                     stride_sv_tok,
+                    D_START=0,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_D=BLOCK_DV,
+                    D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
                     out_dtype=q.dtype,
+                    ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
                 if PAGE_SIZE == 1:
@@ -1926,6 +1971,23 @@ def extend_attention_fwd_unified(
     sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride = (
         _extract_fp4_mx_scale_strides(v_scale_buffer, kv_head_num, Lv, page_size)
     )
+    fp4_aligned = (
+        is_fp4_mx_block16
+        and _fp4_mx_is_aligned(
+            k_buffer,
+            k_scale_buffer,
+            (k_slot_stride, k_head_stride, k_page_stride, k_tok_stride),
+            (sk_slot_stride, sk_head_stride, sk_page_stride, sk_tok_stride),
+            BLOCK_DMODEL,
+        )
+        and _fp4_mx_is_aligned(
+            v_buffer,
+            v_scale_buffer,
+            (v_slot_stride, v_head_stride, v_page_stride, v_tok_stride),
+            (sv_slot_stride, sv_head_stride, sv_page_stride, sv_tok_stride),
+            BLOCK_DV,
+        )
+    )
 
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
@@ -1994,6 +2056,7 @@ def extend_attention_fwd_unified(
         stride_sv_page=sv_page_stride,
         stride_sv_tok=sv_tok_stride,
         IS_FP4_MX_BLOCK16=is_fp4_mx_block16,
+        IS_FP4_ALIGNED=fp4_aligned,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,

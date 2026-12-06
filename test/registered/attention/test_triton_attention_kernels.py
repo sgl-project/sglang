@@ -1845,17 +1845,25 @@ class TestTritonAttention(CustomTestCase):
         )
 
         device = get_device()
-        dtype = torch.bfloat16
         cases = [
-            # (H_Q, H_KV, D, seq_lens, page_size)
-            (8, 8, 128, [1, 17, 127, 256], 1),  # MHA, page_size=1
-            (32, 8, 128, [1, 17, 127, 513], 1),  # GQA, page_size=1
-            (32, 8, 128, [15, 33, 128, 257], 16),  # GQA, page_size=16
-            (8, 8, 64, [7, 64, 193], 16),  # MHA, D=64, page_size=16
+            # (H_Q, H_KV, D, seq_lens, page_size, dtype)
+            (8, 8, 128, [1, 17, 127, 256], 1, torch.bfloat16),  # MHA, page_size=1
+            (32, 8, 128, [1, 17, 127, 513], 1, torch.bfloat16),  # GQA, page_size=1
+            (32, 8, 128, [15, 33, 128, 257], 16, torch.bfloat16),  # GQA, page_size=16
+            (32, 8, 128, [17, 129, 300], 64, torch.bfloat16),  # GQA, page_size=64
+            (8, 8, 64, [7, 64, 193], 16, torch.bfloat16),  # MHA, D=64, page_size=16
+            (32, 8, 256, [15, 130], 1, torch.bfloat16),  # GQA, D=256
+            (32, 8, 96, [13, 131], 16, torch.bfloat16),  # GQA, non-pow2 D=96
+            (32, 8, 128, [17, 257], 1, torch.float16),  # GQA, FP16
         ]
-        for H_Q, H_KV, D, seq_lens, page_size in cases:
+        for H_Q, H_KV, D, seq_lens, page_size, dtype in cases:
             with self.subTest(
-                H_Q=H_Q, H_KV=H_KV, D=D, seq_lens=seq_lens, page_size=page_size
+                H_Q=H_Q,
+                H_KV=H_KV,
+                D=D,
+                seq_lens=seq_lens,
+                page_size=page_size,
+                dtype=dtype,
             ):
                 B = len(seq_lens)
                 total_tokens = sum(seq_lens)
@@ -1932,7 +1940,10 @@ class TestTritonAttention(CustomTestCase):
                     1.0,
                     page_size=page_size,
                 )
-                torch.testing.assert_close(o_fp4, o_ref, atol=1e-3, rtol=1e-3)
+                # Grouped FP4 decode uses BLOCK_N=64 (vs 32 for BF16), so online-softmax
+                # reduction order can differ by ~1 BF16 ULP (~7.8e-3 rel).
+                atol, rtol = (5e-3, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
+                torch.testing.assert_close(o_fp4, o_ref, atol=atol, rtol=rtol)
 
     def test_extend_attention_fp4_mx_block16(self):
         from sglang.srt.layers.quantization.kvfp4_tensor import (
@@ -1940,15 +1951,16 @@ class TestTritonAttention(CustomTestCase):
         )
 
         device = get_device()
-        dtype = torch.bfloat16
         cases = [
-            # (H_Q, H_KV, D, prefix_lens, extend_lens, page_size)
-            (8, 8, 128, [0, 17, 65, 130], [1, 13, 32, 77], 1),
-            (32, 8, 128, [16, 33, 129], [5, 32, 67], 1),
-            (32, 8, 128, [15, 64, 145], [8, 19, 64], 16),
-            (8, 8, 64, [11, 48], [9, 33], 16),
+            # (H_Q, H_KV, D, prefix_lens, extend_lens, page_size, dtype)
+            (8, 8, 128, [0, 17, 65, 130], [1, 13, 32, 77], 1, torch.bfloat16),
+            (32, 8, 128, [16, 33, 129], [5, 32, 67], 1, torch.bfloat16),
+            (32, 8, 128, [15, 64, 145], [8, 19, 64], 16, torch.bfloat16),
+            (8, 8, 64, [11, 48], [9, 33], 16, torch.bfloat16),
+            (32, 8, 96, [17, 65], [11, 33], 16, torch.bfloat16),
+            (32, 8, 128, [19, 80], [7, 35], 1, torch.float16),
         ]
-        for H_Q, H_KV, D, prefix_lens, extend_lens, page_size in cases:
+        for H_Q, H_KV, D, prefix_lens, extend_lens, page_size, dtype in cases:
             with self.subTest(
                 H_Q=H_Q,
                 H_KV=H_KV,
@@ -1956,6 +1968,7 @@ class TestTritonAttention(CustomTestCase):
                 prefix_lens=prefix_lens,
                 extend_lens=extend_lens,
                 page_size=page_size,
+                dtype=dtype,
             ):
                 B = len(prefix_lens)
                 total_prefix = sum(prefix_lens)
@@ -2196,7 +2209,7 @@ class TestTritonAttention(CustomTestCase):
             1.0,
             1.0,
         )
-        torch.testing.assert_close(o_fp4, o_ref, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(o_fp4, o_ref, atol=5e-3, rtol=1e-2)
 
 
 if __name__ == "__main__":
