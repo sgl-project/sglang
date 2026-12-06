@@ -641,7 +641,10 @@ impl Preprocessor {
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
-            cache_namespace: CacheNamespace::default(),
+            cache_namespace: cache_namespace(
+                GENERATE_PATH,
+                &json!({"cache_salt": view.cache_salt, "lora_path": view.lora_path}),
+            ),
             sampling_defaults,
         })
     }
@@ -2000,6 +2003,8 @@ mod tests {
                 max_new_tokens: Some(10),
                 ..Default::default()
             }),
+            cache_salt: None,
+            lora_path: None,
             stream: false,
             rid: None,
             media: MediaCounts::default(),
@@ -3137,5 +3142,58 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    fn typed_generate_cache_namespace(body: &Value) -> CacheNamespace {
+        let mut request: GenerateRequest = serde_json::from_value(body.clone()).unwrap();
+        request.input_ids = serde_json::from_value(json!([1, 2, 3])).unwrap();
+        let view = RoutingView::try_from(&request).unwrap();
+        crate::server::app_context::AppContext::stub()
+            .preprocessor
+            .typed(ModelId("stub-model".into()), &view)
+            .unwrap()
+            .cache_namespace
+    }
+
+    #[test]
+    fn typed_generate_cache_namespace_matches_http_for_cache_salt() {
+        let body = json!({"cache_salt": "tenant-b"});
+        assert_eq!(
+            typed_generate_cache_namespace(&body),
+            cache_namespace(GENERATE_PATH, &body)
+        );
+    }
+
+    #[test]
+    fn typed_generate_cache_namespace_matches_http_for_lora_path() {
+        let body = json!({"lora_path": "adapter-a"});
+        assert_eq!(
+            typed_generate_cache_namespace(&body),
+            cache_namespace(GENERATE_PATH, &body)
+        );
+    }
+
+    #[test]
+    fn typed_generate_cache_namespace_matches_http_for_lists() {
+        for body in [
+            json!({"cache_salt": ["tenant-b", "tenant-b"], "lora_path": ["adapter-a"]}),
+            json!({"cache_salt": ["tenant-a", "tenant-b"], "lora_path": "adapter-a"}),
+            json!({"cache_salt": "tenant-b", "lora_path": [null, "adapter-a"]}),
+            json!({"cache_salt": [], "lora_path": [null, null]}),
+        ] {
+            assert_eq!(
+                typed_generate_cache_namespace(&body),
+                cache_namespace(GENERATE_PATH, &body),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_generate_cache_namespace_defaults_without_salt_or_lora() {
+        assert_eq!(
+            typed_generate_cache_namespace(&json!({})),
+            CacheNamespace::default()
+        );
     }
 }
