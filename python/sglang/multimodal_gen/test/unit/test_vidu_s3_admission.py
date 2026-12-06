@@ -383,11 +383,12 @@ def test_editing_rotated_clip_admission(rotated_clip, limit):
 
 
 @pytest.mark.parametrize("frames", [1, 9, 12, 13])
-def test_editing_video_normalization_and_tail(monkeypatch, frames):
+def test_editing_video_rgb_bytes_and_tail(monkeypatch, frames):
     rgb = np.arange(frames * 8 * 16 * 3, dtype=np.uint8).reshape(frames, 8, 16, 3)
     monkeypatch.setattr(media, "_read_video", lambda *args: rgb.tobytes())
     actual, valid = media._video("clip.mp4", (16, 8), frames)
-    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float() / 127.5 - 1
+    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None]
+    assert actual.dtype == torch.uint8
     padded = 9 if frames <= 9 else 13
     assert valid == frames
     assert actual.shape == (1, 3, padded, 8, 16)

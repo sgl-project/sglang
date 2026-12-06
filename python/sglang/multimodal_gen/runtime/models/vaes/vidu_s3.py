@@ -130,6 +130,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         slab = slice(left * 16, end * 16)
         local = pixels[..., slab] if axis == -1 else pixels[..., slab, :]
         missing = (end - left) * 16 - local.size(axis)
+        if local.dtype == torch.uint8:
+            local = local.float().div_(127.5).sub_(1)
         local = local.to(self.encoder_mean)
         if missing:
             local = F.pad(local, (0, missing) if axis == -1 else (0, 0, 0, missing))
