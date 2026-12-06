@@ -45,6 +45,22 @@ class TestTrimMatchedStop(unittest.TestCase):
             _trim("ans\n\nQuestion: A", "Question", True), "ans\n\nQuestion"
         )
 
+    def test_str_trim_anchors_on_last_occurrence(self):
+        # With reasoning enabled the decoded text concatenates the thinking and
+        # the answer, and the model may quote the stop string while planning.
+        # The hit that ended generation is the *last* occurrence; anchoring on
+        # the first one trimmed the whole answer away and left only the start
+        # of the thinking.
+        out = "<think>end with fei chang jingcai, ok</think>fei chang jingcai!"
+        self.assertEqual(
+            _trim(out, "jingcai", False),
+            "<think>end with fei chang jingcai, ok</think>fei chang ",
+        )
+        self.assertEqual(
+            _trim(out, "jingcai", True),
+            "<think>end with fei chang jingcai, ok</think>fei chang jingcai",
+        )
+
     # --- stop token ---
     def test_token_trim_drops_last(self):
         self.assertEqual(_trim([1, 2, 3], 3, False), [1, 2])
