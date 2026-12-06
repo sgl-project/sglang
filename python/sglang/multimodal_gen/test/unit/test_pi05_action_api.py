@@ -434,6 +434,7 @@ def test_action_horizon_override_wins_over_checkpoint_chunk_size(tmp_path):
     params = build_action_sampling_params(
         {
             "prompt": "pick up the bowl",
+            "parameters": {"action_horizon": 10},
             "observation.images.image": image,
             "observation.images.image2": image,
             "state": np.zeros(8, dtype=np.float32),
