@@ -97,6 +97,21 @@ def test_load_request_manifest_resolves_inputs_and_preserves_overrides(tmp_path)
             {"prompt": "test", "image_paths": ""},
             "image_paths must be a non-empty",
         ),
+        (
+            {"prompt": "test", "image_paths": "."},
+            "is not an existing file",
+        ),
+        (
+            {"prompt": "test", "image_paths": "missing.png"},
+            "is not an existing file",
+        ),
+        (
+            {
+                "prompt": "test",
+                "image_paths": ["https://example.com/reference.png", "missing.png"],
+            },
+            "is not an existing file",
+        ),
     ],
 )
 def test_load_request_manifest_rejects_invalid_records(tmp_path, record, error):
