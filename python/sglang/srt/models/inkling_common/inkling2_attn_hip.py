@@ -7,6 +7,8 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported
 
+_IS_GFX95 = is_gfx95_supported()
+
 _aiter_a16w16 = None
 if is_gfx95_supported():
     try:
@@ -52,6 +54,18 @@ def forward(
             gate_sink=(gate, sinks),
             **verify_kwargs,
         )
+    elif takes_ua(attention, attn, mode):
+        # the UA kernel computes the bias from r and the projection itself (no producer)
+        q, k, v, r = attention._prologue(q, k, v, r, sources, positions, forward_batch)
+        output = attn(
+            q,
+            k,
+            v,
+            forward_batch,
+            rel_bias=r,
+            ua_rel_proj=attention.ua_proj_t,
+            gate_sink=(gate, sinks),
+        )
     else:
         q, k, v, r = attention._prologue(q, k, v, r, sources, positions, forward_batch)
         output, lse = attn(
@@ -67,8 +81,64 @@ def forward(
         output = gate_sink(
             output.reshape(tokens, -1), gate, lse, sinks, output_dtype=q.dtype
         )
-    output = apply_wo_ud(attention.wo_ud, output)
+    # The gated paths return (tokens, heads * head_dim) from the backend, but inside a
+    # prefill graph RadixAttention copies it into a buffer shaped like q (tokens, heads,
+    # head_dim) and returns that, which wo_ud would read as tokens * heads rows.
+    output = apply_wo_ud(attention.wo_ud, output.reshape(tokens, -1))
     return get_parallel().attn_tp_group.all_reduce(output)
+
+
+def _full_attn_backend():
+    """The attention backend, or a hybrid backend's full-attention backend (Inkling's sconv
+    layers run under a hybrid backend that wraps the Triton one)."""
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+
+    backend = get_attn_backend()
+    if isinstance(backend, HybridLinearAttnBackend):
+        return backend.full_attn_backend
+    return backend
+
+
+def takes_ua(attention, attn, mode):
+    """Whether a layer's prefill takes the UA-Gluon fork (gfx950, at the geometry ua_supports
+    accepts): plain or mixed extends longer than the split-KV verify kernel's limit (it stays
+    the choice for short extends), outside deterministic mode and unified-memory id
+    translation, when the fork's kernel imports."""
+    from sglang.srt.layers.attention.triton_backend_hip import (
+        rel_verify_max_extend,
+        ua_available,
+        ua_supports,
+    )
+
+    if not (
+        _IS_GFX95
+        and mode.is_extend_or_draft_extend_or_mixed()
+        # filled after loading (Inkling2CausalLLM.prepare_loop)
+        and attention.ua_proj_t is not None
+    ):
+        return False
+    backend = _full_attn_backend()
+    return (
+        # deterministic mode routes extends to the unified kernel, which reads a compact bias
+        not backend.enable_deterministic
+        and backend.forward_metadata.max_extend_len > rel_verify_max_extend()
+        # the global layers' block table comes from req_to_token, which holds untranslated ids
+        and not backend.runner_ids.is_translating
+        and ua_supports(
+            is_local=attention.is_local,
+            q_heads=attention.num_tp_heads,
+            kv_heads=attention.num_tp_kv_heads,
+            head_dim=attention.head_dim,
+            d_rel=attention.d_rel,
+            # the window the kernel gets (the backend reads it off the same layer)
+            window=attn.sliding_window_size,
+            page_size=backend.page_size,
+            kv_dtype=backend.token_to_kv_pool.dtype,
+        )
+        and ua_available()
+    )
 
 
 def apply_wo_ud(layer, x):
@@ -88,7 +158,5 @@ def apply_wo_ud(layer, x):
 def fused_kv_write_buffers(layer, forward_batch, dtype):
     """The backend's (k_buffer, v_buffer, loc) for layer (through a hybrid backend's
     full-attention backend) when its rows are of dtype, else None."""
-    backend = get_attn_backend()
-    backend = getattr(backend, "full_attn_backend", backend)
-    buffers = backend.get_fused_kv_write_buffers(layer, forward_batch)
+    buffers = _full_attn_backend().get_fused_kv_write_buffers(layer, forward_batch)
     return buffers if buffers is not None and buffers[0].dtype == dtype else None
