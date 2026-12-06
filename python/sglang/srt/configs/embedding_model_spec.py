@@ -135,7 +135,11 @@ class EmbeddingModelSpec:
 
 
 _EMBEDDING_ARCHITECTURES = {
-    "BertModel": ("bert", EmbeddingExecution.ENCODER_ONLY, PoolingStrategy.CLS),
+    "BertModel": (
+        "bert",
+        EmbeddingExecution.ENCODER_ONLY,
+        PoolingStrategy.MODEL_DEFINED,
+    ),
     "CLIPModel": ("clip", EmbeddingExecution.MULTIMODAL, PoolingStrategy.LAST),
     "Contriever": (
         "contriever",
@@ -155,7 +159,7 @@ _EMBEDDING_ARCHITECTURES = {
     "XLMRobertaModel": (
         "xlm_roberta",
         EmbeddingExecution.ENCODER_ONLY,
-        PoolingStrategy.CLS,
+        PoolingStrategy.MODEL_DEFINED,
     ),
 }
 
@@ -305,6 +309,12 @@ def resolved_embedding_plan(
 
     return {
         **spec.as_dict(),
+        "normalize": spec.normalize
+        and not (
+            spec.family == "bert"
+            and getattr(model_config, "model_impl", "auto") in ("auto", "sglang")
+            and getattr(config, "disable_normalize_embedding", False)
+        ),
         "enabled": bool(getattr(config, "is_embedding", False)),
         "supports_dimensions": bool(getattr(model_config, "is_matryoshka", False)),
         "matryoshka_dimensions": list(

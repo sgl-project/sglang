@@ -260,6 +260,7 @@ class Pooler(nn.Module):
         super().__init__()
         self.pooling_type = pooling_type
         self.normalize = normalize and not _disable_normalize_embedding()
+        self.projector = None
 
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -267,6 +268,9 @@ class Pooler(nn.Module):
         pooled_data = pool_hidden_states(
             self.pooling_type, hidden_states, forward_batch
         )
+
+        if self.projector is not None:
+            pooled_data = self.projector(pooled_data)
 
         if forward_batch.dimensions is not None:
             all_same_dimensions = len(set(forward_batch.dimensions)) == 1

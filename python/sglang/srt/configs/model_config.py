@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+from dataclasses import replace
 from enum import Enum, IntEnum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -41,6 +42,10 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.sentence_transformers import (
+    load_sentence_transformer_modules,
+    sentence_transformer_projection,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -181,6 +186,19 @@ class ModelImpl(str, Enum):
     SGLANG = "sglang"
     TRANSFORMERS = "transformers"
     MINDSPORE = "mindspore"
+
+
+def _uses_native_bert(architectures: list[str], model_impl: ModelImpl) -> bool:
+    if (
+        model_impl not in (ModelImpl.AUTO, ModelImpl.SGLANG)
+        or "BertModel" not in architectures
+    ):
+        return False
+    if architectures[0] == "BertModel":
+        return True
+    from sglang.srt.models.registry import ModelRegistry
+
+    return ModelRegistry.resolve_model_cls(architectures)[1] == "BertModel"
 
 
 def _hf_arch(config) -> Optional[str]:
@@ -821,6 +839,15 @@ class ModelConfig:
             is_embedding_gemma=self.is_embedding_gemma,
             hf_config=self.hf_config,
         )
+        if is_embedding and _uses_native_bert(
+            self.hf_config.architectures or [], self.model_impl
+        ):
+            modules = load_sentence_transformer_modules(self.model_path, revision)
+            self.hf_config._sglang_sentence_transformer_modules = modules
+            _, normalize = sentence_transformer_projection(modules)
+            self.embedding_model_spec = replace(
+                self.embedding_model_spec, normalize=normalize
+            )
 
         rope_scaling = getattr(self.hf_text_config, "rope_parameters", None) or getattr(
             self.hf_text_config, "rope_scaling", {}
