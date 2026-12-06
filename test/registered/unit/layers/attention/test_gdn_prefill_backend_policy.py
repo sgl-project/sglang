@@ -271,6 +271,61 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 )
                 self.assertEqual(self.apply_policy(runner, **hardware), "flashinfer")
 
+    def test_bf16_state_on_sm90_falls_back_to_triton_and_logs_the_reason(self):
+        """--mamba-ssm-dtype bfloat16 leaves the validated SM90 domain, so
+        prefill keeps Triton; the server log must say why instead of going
+        silent (sgl-project/sglang#55769)."""
+        runner = make_runner(self)
+        with self.assertLogs("sglang.srt.utils.log_utils", level="INFO") as logs:
+            self.assertIsNone(
+                self.apply_policy(runner, capability=(9, 0), cuda_version="12.9")
+            )
+        self.assertTrue(
+            any(
+                "Not defaulting SM90 GDN prefill backend to FlashInfer: "
+                "state dtype is torch.bfloat16, expected torch.float32" in line
+                for line in logs.output
+            ),
+            f"expected a state-dtype skip reason in the log, got: {logs.output}",
+        )
+        self.assertTrue(
+            any("using Triton prefill." in line for line in logs.output),
+            f"expected the Triton fallback in the log, got: {logs.output}",
+        )
+
+    def test_fp32_state_on_sm90_selects_flashinfer_and_logs_the_default(self):
+        """The default fp32 state pool stays on the validated SM90 domain."""
+        runner = make_runner(self, state_dtype=torch.float32)
+        with self.assertLogs("sglang.srt.utils.log_utils", level="INFO") as logs:
+            self.assertEqual(
+                self.apply_policy(runner, capability=(9, 0), cuda_version="12.9"),
+                "flashinfer",
+            )
+        self.assertTrue(
+            any(
+                "Defaulting SM90 GDN prefill backend to FlashInfer." in line
+                for line in logs.output
+            ),
+            f"expected the FlashInfer default in the log, got: {logs.output}",
+        )
+
+    def test_sm100_below_cuda_13_falls_back_and_logs_the_reason(self):
+        """The SM100 CuTe-DSL chunk kernel needs CUDA 13; below it the
+        default keeps Triton and the log says why."""
+        runner = make_runner(self)
+        with self.assertLogs("sglang.srt.utils.log_utils", level="INFO") as logs:
+            self.assertIsNone(
+                self.apply_policy(runner, capability=(10, 0), cuda_version="12.9")
+            )
+        self.assertTrue(
+            any(
+                "Not defaulting SM100 GDN prefill backend to FlashInfer: "
+                "CUDA 12.9 is below 13" in line
+                for line in logs.output
+            ),
+            f"expected a CUDA-version skip reason in the log, got: {logs.output}",
+        )
+
     def test_builds_compact_checkpoint_plan_for_packed_sequences(self):
         extend_seq_lens = [63, 64, 65, 127, 128, 129]
         track_mask = [False, True, True, True, True, True]

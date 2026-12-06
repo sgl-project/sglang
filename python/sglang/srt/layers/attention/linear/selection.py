@@ -182,9 +182,16 @@ def _gdn_prefill_default(
     # SM100 runs the CUDA>=13 CuTe-DSL chunk kernel on a bf16 state pool;
     # SM90 runs the fused Hopper kernel on an fp32 state pool and tolerates
     # larger chunks. Everything outside these validated domains keeps Triton.
+    # Log the reason: the default only fires on this path, so a silent None
+    # here is a silent kernel switch in the server log.
     if sm_major == 10:
         cuda_version = platform.cuda_version
         if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
+            _log_gdn_prefill_skip(
+                sm_major,
+                f"CUDA {cuda_version} is below 13, which the SM100 CuTe-DSL "
+                "chunk kernel requires",
+            )
             return None
         max_chunk = 8192
         expected_state_dtype = torch.bfloat16
@@ -193,21 +200,47 @@ def _gdn_prefill_default(
         expected_state_dtype = torch.float32
 
     chunk_size = launch.chunked_prefill_size
-    if (
-        launch.dynamic_chunking
-        or chunk_size is None
-        or not 1 <= chunk_size <= max_chunk
-        or model.linear_key_head_dim != 128
-        or model.linear_value_head_dim != 128
-        or model.state_dtype != expected_state_dtype
-    ):
-        return None
+    if launch.dynamic_chunking:
+        reason = "dynamic chunking is enabled"
+    elif chunk_size is None:
+        reason = "chunked prefill is disabled"
+    elif not 1 <= chunk_size <= max_chunk:
+        reason = (
+            f"chunked_prefill_size={chunk_size} is outside the validated "
+            f"1..{max_chunk} range"
+        )
+    elif model.linear_key_head_dim != 128 or model.linear_value_head_dim != 128:
+        reason = (
+            "linear head dims are "
+            f"({model.linear_key_head_dim}, {model.linear_value_head_dim}), "
+            "expected (128, 128)"
+        )
+    elif model.state_dtype != expected_state_dtype:
+        reason = (
+            f"state dtype is {model.state_dtype}, expected {expected_state_dtype} "
+            "(use the default --mamba-ssm-dtype float32, or pass "
+            "--linear-attn-prefill-backend flashinfer to select FlashInfer "
+            "prefill explicitly)"
+        )
+    elif not platform.flashinfer_gdn_prefill_available():
+        reason = "the FlashInfer GDN prefill kernel is unavailable"
+    else:
+        reason = None
 
-    if not platform.flashinfer_gdn_prefill_available():
+    if reason is not None:
+        _log_gdn_prefill_skip(sm_major, reason)
         return None
 
     rank0_log(f"Defaulting SM{sm_major}0 GDN prefill backend to FlashInfer.")
     return "flashinfer"
+
+
+def _log_gdn_prefill_skip(sm_major: int, reason: str) -> None:
+    """Say why the GDN prefill default keeps Triton, next to the success log."""
+    rank0_log(
+        f"Not defaulting SM{sm_major}0 GDN prefill backend to FlashInfer: {reason}; "
+        "using Triton prefill."
+    )
 
 
 def _kda_prefill_default(
