@@ -424,6 +424,11 @@ impl Server {
         self.rt.begin_drain(force);
     }
 
+    /// Publish cancellation receipt support after Python finishes scheduler setup.
+    pub fn set_cancel_retirement_scope(&self, verdict: &str) {
+        self.rt.set_cancel_retirement_scope(verdict);
+    }
+
     /// Python's `--warmups` finished: health may answer 200 once startup
     /// warmup has too. Only meaningful with `ServerArgs.custom_warmups_pending`.
     pub fn finish_custom_warmups(&self) {
@@ -496,7 +501,7 @@ impl Server {
     /// [`HttpLayer`]), `generate_hook` adds the package's keys to native
     /// `/generate` frames (see [`GenerateHook`]), `generate_validator`
     /// refuses generations from every ingress (see [`GenerateValidator`]),
-    /// `abort_hook` is told of every abort that names live requests (see
+    /// `abort_hook` receives named cancellation notifications (see
     /// [`AbortHook`]), and `server_info_state_keys` names the package
     /// scheduler's own `internal_state` fields, which `/server_info` reports
     /// as the scheduler set them; a name it already reports, or one given

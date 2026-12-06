@@ -1,6 +1,7 @@
 //! Lightweight identifiers used across pipeline stages.
 
 use std::{
+    borrow::Borrow,
     collections::hash_map::RandomState,
     fmt,
     hash::{BuildHasher, Hash},
@@ -47,6 +48,11 @@ impl Eq for Rid {}
 impl Hash for Rid {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
+    }
+}
+impl Borrow<str> for Rid {
+    fn borrow(&self) -> &str {
+        self.as_str()
     }
 }
 
