@@ -41,8 +41,24 @@
 #endif
 using cudaError_t = hipError_t;
 using cudaStream_t = hipStream_t;
+#if HIP_VERSION_MAJOR >= 7
 using cudaLaunchConfig_t = hipLaunchConfig_t;
 using cudaLaunchAttribute = hipLaunchAttribute;
+#else
+// hipLaunchConfig_t / hipLaunchAttribute are ROCm >= 7 only. LaunchKernel launches
+// through hipLaunchKernelGGL on ROCm and only reads these fields.
+struct cudaLaunchAttribute {
+  int id;
+};
+struct cudaLaunchConfig_t {
+  dim3 gridDim;
+  dim3 blockDim;
+  size_t dynamicSmemBytes;
+  hipStream_t stream;
+  cudaLaunchAttribute* attrs;
+  unsigned int numAttrs;
+};
+#endif
 inline constexpr auto cudaSuccess = hipSuccess;
 #define cudaStreamPerThread hipStreamPerThread
 #define cudaGetErrorString hipGetErrorString
