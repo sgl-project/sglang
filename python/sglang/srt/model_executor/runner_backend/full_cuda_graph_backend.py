@@ -241,6 +241,9 @@ class FullCudaGraphBackend(BaseGraphBackend):
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
 
+    def captured_output(self, shape_key: ShapeKey) -> Any:
+        return self._outputs[shape_key]
+
     @contextmanager
     def replay_session(self):
         yield
