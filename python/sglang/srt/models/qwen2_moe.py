@@ -621,7 +621,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             # router_logits: (num_tokens, n_experts)
             router_logits, _ = self.gate(hidden_states)
             if enable_dual_stream:
-                from sglang.srt.hardware_backend.npu.cmo import (
+                from sglang.srt.hardware_backend.npu.stream_management import (
                     shared_expert_on_independent_stream,
                     wait_share_stream,
                 )

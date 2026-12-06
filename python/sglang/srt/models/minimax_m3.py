@@ -187,7 +187,7 @@ if _is_hip:
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope_pos_cache_half_npu
 
-    from sglang.srt.hardware_backend.npu.utils import (
+    from sglang.srt.hardware_backend.npu.stream_management import (
         process_shared_expert,
         wait_share_stream,
     )
