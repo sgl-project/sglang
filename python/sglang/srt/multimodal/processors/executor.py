@@ -8,6 +8,66 @@ from sglang.srt.multimodal.media_budget import MediaThreadPool
 T = TypeVar("T")
 
 
+async def run_media_batch(io_executor, function, arguments):
+    """Run jobs in parallel and drain workers before callers release media."""
+    loop = asyncio.get_running_loop()
+    stop = threading.Event()
+    submitted = []
+    failure_lock = threading.Lock()
+    first_failure = None
+
+    def cancel_pending():
+        stop.set()
+        # Cancel the executor futures so the asyncio wrappers still track running work.
+        for future in submitted:
+            future.cancel()
+
+    def run_if_pending(args):
+        nonlocal first_failure
+        if stop.is_set():
+            return
+        try:
+            return function(*args)
+        except BaseException as exc:
+            with failure_lock:
+                if first_failure is None:
+                    first_failure = exc
+                    # Stop the next queued job even before the event loop wakes up.
+                    stop.set()
+                    loop.call_soon_threadsafe(cancel_pending)
+            raise
+
+    async def run_one(args):
+        if stop.is_set():
+            return
+        if io_executor is None:
+            return await loop.run_in_executor(None, run_if_pending, args)
+        future = io_executor.submit(run_if_pending, args)
+        submitted.append(future)
+        return await asyncio.wrap_future(future)
+
+    batch = asyncio.gather(
+        *(run_one(args) for args in arguments), return_exceptions=True
+    )
+    cancelled = None
+    while True:
+        try:
+            results = await asyncio.shield(batch)
+            break
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancel_pending()
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+    if first_failure is not None:
+        raise first_failure
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results
+
+
 class _WorkerState(threading.local):
     def __init__(self):
         self.processor = None

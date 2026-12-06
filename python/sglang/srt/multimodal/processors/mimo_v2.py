@@ -37,6 +37,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.processors.mimo_audio import (
     AudioDecoder,
     AudioInput,
@@ -1655,6 +1656,28 @@ class MiMoV2Processor(BaseMultimodalProcessor):
                 status_code=432, detail="Video file is corrupted or cannot be decoded"
             )
 
+    def _prepare_video_content(self, loaded_video, raw_video_item):
+        preprocess_kwargs = {}
+        raw_video_item_audio = None
+        use_audio = False
+        if isinstance(raw_video_item, VideoData):
+            preprocess_kwargs = getattr(raw_video_item, "preprocess_kwargs", {}) or {}
+            use_audio = self.mimo_processor.has_audio_track(raw_video_item.url)
+            raw_video_item_audio = raw_video_item.url
+        elif isinstance(raw_video_item, dict):
+            use_audio = self.mimo_processor.has_audio_track(
+                raw_video_item.get("url", raw_video_item)
+            )
+            raw_video_item_audio = raw_video_item
+        elif isinstance(raw_video_item, str):
+            use_audio = self.mimo_processor.has_audio_track(raw_video_item)
+            raw_video_item_audio = raw_video_item
+
+        video_tuple = self._preprocess_video_sync(loaded_video, preprocess_kwargs)
+        return self._make_video_content(
+            video_tuple, use_audio, raw_video_item_audio, preprocess_kwargs
+        )
+
     async def process_mm_data_async(
         self,
         image_data: List[Union[str, bytes]],
@@ -1701,6 +1724,8 @@ class MiMoV2Processor(BaseMultimodalProcessor):
             len(raw_audio_data),
         )
         contents = []
+        video_slots = []
+        video_jobs = []
 
         for text_part in text_parts:
             if multimodal_tokens_pattern.match(text_part):
@@ -1728,40 +1753,9 @@ class MiMoV2Processor(BaseMultimodalProcessor):
                         )
                     )
                 elif modality == Modality.VIDEO:
-                    loaded_video = next(loaded_video_iter)
-                    raw_video_item = next(raw_video_iter)
-
-                    preprocess_kwargs = {}
-                    raw_video_item_audio = None
-                    use_audio = False
-                    if isinstance(raw_video_item, VideoData):
-                        preprocess_kwargs = (
-                            getattr(raw_video_item, "preprocess_kwargs", {}) or {}
-                        )
-                        use_audio = self.mimo_processor.has_audio_track(
-                            raw_video_item.url
-                        )
-                        raw_video_item_audio = raw_video_item.url
-                    elif isinstance(raw_video_item, dict):
-                        use_audio = self.mimo_processor.has_audio_track(
-                            raw_video_item.get("url", raw_video_item)
-                        )
-                        raw_video_item_audio = raw_video_item
-                    elif isinstance(raw_video_item, str):
-                        use_audio = self.mimo_processor.has_audio_track(raw_video_item)
-                        raw_video_item_audio = raw_video_item
-
-                    video_tuple = self._preprocess_video_sync(
-                        loaded_video, preprocess_kwargs
-                    )
-                    contents.append(
-                        self._make_video_content(
-                            video_tuple,
-                            use_audio,
-                            raw_video_item_audio,
-                            preprocess_kwargs,
-                        )
-                    )
+                    video_slots.append(len(contents))
+                    video_jobs.append((next(loaded_video_iter), next(raw_video_iter)))
+                    contents.append(None)
                 elif modality == Modality.AUDIO:
                     loaded_audio = next(loaded_audio_iter)
                     raw_audio_item = next(raw_audio_iter)
@@ -1789,6 +1783,13 @@ class MiMoV2Processor(BaseMultimodalProcessor):
             else:
                 if text_part:
                     contents.append(Content(type="text", content=text_part))
+
+        if video_jobs:
+            videos = await run_media_batch(
+                self.io_executor, self._prepare_video_content, video_jobs
+            )
+            for slot, video in zip(video_slots, videos):
+                contents[slot] = video
 
         loop = asyncio.get_running_loop()
         try:

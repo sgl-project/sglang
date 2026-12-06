@@ -19,6 +19,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     ceil_by_factor,
     floor_by_factor,
@@ -154,11 +155,20 @@ def smart_nframes(
     return nframes
 
 
-# process video, qwen-specific
 async def preprocess_video(
     vr,
     image_factor: int = IMAGE_FACTOR,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, dict]:
+    (result,) = await run_media_batch(
+        None, _preprocess_video_sync, [(vr, image_factor)]
+    )
+    return result
+
+
+def _preprocess_video_sync(
+    vr,
+    image_factor: int = IMAGE_FACTOR,
+) -> tuple[torch.Tensor, dict]:
 
     total_frames, video_fps = len(vr), vr.avg_fps
     nframes = smart_nframes({}, total_frames=total_frames, video_fps=video_fps)
@@ -382,9 +392,11 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
             base_output.images = resized_images
 
         if base_output.videos:
-            videos_processed = [
-                await preprocess_video(video) for video in base_output.videos
-            ]
+            videos_processed = await run_media_batch(
+                self.io_executor,
+                _preprocess_video_sync,
+                ((video,) for video in base_output.videos),
+            )
             base_output.videos, _ = map(list, zip(*videos_processed))
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
