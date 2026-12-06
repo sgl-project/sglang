@@ -409,27 +409,29 @@ def resize_rgb(
             )
         _, _, taps, precision = tables[step]
         weights, bounds = device_arrays[2 * step : 2 * step + 2]
-        _resample_pass[(triton.cdiv(rows * cols * 3, 256), batch_size)](
-            src,
-            dst,
-            weights,
-            bounds,
-            lut if last else None,
-            rows,
-            cols,
-            offset["y"] if axis == "y" else other_offset,
-            offset["x"] if axis == "x" else other_offset,
-            *strides,
-            per_image if last else rows * cols * 3,
-            taps,
-            precision,
-            axis == "x",
-            normalize and last,
-            patch if last else 0,
-            merge,
-            temporal if last else 1,
-            256,
-        )
+        # Triton launches on the current device, which need not be the input's.
+        with torch.cuda.device(image.device):
+            _resample_pass[(triton.cdiv(rows * cols * 3, 256), batch_size)](
+                src,
+                dst,
+                weights,
+                bounds,
+                lut if last else None,
+                rows,
+                cols,
+                offset["y"] if axis == "y" else other_offset,
+                offset["x"] if axis == "x" else other_offset,
+                *strides,
+                per_image if last else rows * cols * 3,
+                taps,
+                precision,
+                axis == "x",
+                normalize and last,
+                patch if last else 0,
+                merge,
+                temporal if last else 1,
+                256,
+            )
         src = dst
         strides = (rows * cols * 3, cols * 3, 3, 1)
     return out
