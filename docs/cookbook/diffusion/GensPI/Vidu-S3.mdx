@@ -296,6 +296,29 @@ The default recipe runs the text and audio encoders on the CPU. Multiple GPUs ex
 
 On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` to shard the feed-forward weights while exchanging attention heads across each sequence group. Add `--encoder-parallel fold` to shard T5Gemma projections across the replica. Pro uses all four exported weight slices. The default VAE follows the released tile boundaries. Use `--vae-config.parallel-decode-mode spatial_shard` to run the native Wan spatially sharded causal decoder. When comparing outputs at a fixed seed, also hold the TP/SP topology, encoder placement and VAE decode mode fixed.
 
+### Stream Avatar in real time
+
+An Avatar server also streams over `ws://HOST:PORT/v1/realtime_video/generate`. Messages are msgpack maps. The first message starts the session with the portrait and caption; after that the client sends driving speech as 24 kHz mono little-endian int16 PCM. Every 0.5 s of audio becomes one chunk of 12 frames at 24 fps, and the first chunk adds the portrait frame. A `prompt` event replaces the caption from the next chunk, and `end` renders any partial audio and closes the session. Frames return as `frame_batch` messages; the client plays its own audio against them.
+
+```python Stream Avatar Mini
+import asyncio, msgspec, websockets
+
+async def stream(portrait: bytes, caption: str, pcm: bytes):
+    async with websockets.connect("ws://127.0.0.1:30000/v1/realtime_video/generate",
+                                  max_size=1 << 30) as ws:
+        await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": caption,
+                                              "first_frame": portrait, "seed": 42,
+                                              "realtime_output_format": "raw"}))
+        for i in range(0, len(pcm), 24000):  # 0.5 s per message
+            await ws.send(msgspec.msgpack.encode({"type": "event", "kind": "audio",
+                                                  "payload": {"pcm": pcm[i:i + 24000]}}))
+        await ws.send(msgspec.msgpack.encode({"type": "event", "kind": "end"}))
+        async for message in ws:
+            ...  # frame_batch headers and RGB payloads, one chunk at a time
+```
+
+On four H200s with FlashAttention 3, Avatar Mini at 768×1376 produced 2.19–2.32 chunks per second, above the 2.0 that real time needs. With speech sent at its own pace, each chunk arrived 0.6–0.7 s after its audio and the delay did not grow. The server keeps two chunks queued so frame transport overlaps the next chunk on the GPU. Streaming follows the reference live engine, which sees only the previous 0.5 s of speech per chunk, so its frames differ from an offline request on the same inputs.
+
 ## 4. Run in ComfyUI
 
 Install the `ComfyUI_SGLDiffusion` custom nodes from the same SGLang checkout as the server. Start the server with the variant you want to run. In ComfyUI, open the JSON file from the plugin’s `workflows/` directory, then set **SGLDiffusion Server Model → base_url** to the server address reachable from ComfyUI (for example, `http://127.0.0.1:30000/v1`). Copy the example files from section 1 into `ComfyUI/input/`, or select your own files in the load nodes.
