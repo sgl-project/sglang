@@ -15,7 +15,7 @@ use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat,
+    Reply, TokenPieces, lower_chat_with_prompt,
 };
 use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
@@ -146,14 +146,14 @@ impl OpenAiChat {
     }
 
     /// The prompt ids Python's chat layer encodes for `request`.
-    fn render(
+    fn render_with_prompt(
         &self,
         formatter: &ChatFormatter,
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<(Vec<u32>, Option<String>)> {
         if let Some(ids) = formatter.encode_request(request.clone(), defaults) {
-            return ids.ok();
+            return ids.ok().map(|ids| (ids, None));
         }
         // Only the template needs the typed request, so a body the SGLang path
         // renders need not fit Dynamo's stricter type.
@@ -168,13 +168,17 @@ impl OpenAiChat {
         if self.settings.reasoning_parser.as_deref() == Some("beam") {
             sglang_processor::prepend_beam_continuation_opener(prompt.as_str(), &mut continuation);
         }
+        let full_prompt = format!("{}{}", prompt.as_str(), continuation.as_str());
         let rendered = RenderedChat {
             prompt,
             continuation,
             ids: None,
         };
         let ids = rendered.encode(&*self.tokenizer).ok()?;
-        Some(ids.into_iter().map(|id| id as u32).collect())
+        Some((
+            ids.into_iter().map(|id| id as u32).collect(),
+            Some(full_prompt),
+        ))
     }
 }
 
@@ -358,8 +362,8 @@ async fn lower(
             sglext_ids,
         };
         let defaults = &state.server_args.default_chat_template_kwargs;
-        let render = |request: &Value| openai.render(formatter, request, defaults);
-        lower_chat(
+        let render = |request: &Value| openai.render_with_prompt(formatter, request, defaults);
+        lower_chat_with_prompt(
             &body,
             &headers,
             &openai.settings,

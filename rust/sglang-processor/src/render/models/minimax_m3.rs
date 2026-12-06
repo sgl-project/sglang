@@ -92,7 +92,11 @@ pub(crate) fn render(
             "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
         );
     }
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -568,5 +572,24 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn add_generation_prompt_false_keeps_trailing_assistant_message() {
+        let formatter = checkpoint(
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}{% if add_generation_prompt %}<gen>{% endif %}",
+        );
+        let (prompt, prefix) = formatter
+            .render_request_with_generation_prompt(
+                json!({"messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Done"}
+                ]}),
+                &HashMap::new(),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(prompt.as_str(), "user:Hi|assistant:Done|");
+        assert!(prefix.is_empty());
     }
 }

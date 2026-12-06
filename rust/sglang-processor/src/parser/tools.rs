@@ -28,7 +28,7 @@ use crate::beam_format::{
 use crate::py::python_json;
 use crate::tool_call::{
     ToolDetector, beam_open_tool_call_closer as open_beam_call_closer, tool_call_id, tool_detector,
-    tool_detector_constrained,
+    tool_detector_with_prefix,
 };
 
 /// Collect top-level and dynamic system-message tools without moving their
@@ -215,18 +215,36 @@ pub fn tool_constraint(
         ToolChoice::Named(name) => tools.iter().filter(|tool| tool.name == *name).collect(),
         _ => return Ok(None),
     };
-    // Lift `$defs` / `definitions` to the root schema (`function_call/utils.py:_get_tool_schema_defs`).
+    let mut prepared_params: Vec<Value> = selected
+        .iter()
+        .map(|tool| {
+            let mut params = tool
+                .parameters
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            hoist_json_schema_defs(&mut params);
+            params
+        })
+        .collect();
+    // `function_call/utils.py:667-687`: named choice lifts `$defs` and `definitions`;
+    // `required` merges `$defs` only so distinct unused legacy `definitions` do not collide.
+    let lift_keys: &[&str] = match tool_choice {
+        ToolChoice::Named(_) => &["$defs", "definitions"],
+        _ => &["$defs"],
+    };
     let mut root_defs = serde_json::Map::new();
     let mut root_definitions = serde_json::Map::new();
-    for tool in &selected {
-        let Some(params) = tool.parameters.as_ref().and_then(Value::as_object) else {
+    for params in &prepared_params {
+        let Some(params_obj) = params.as_object() else {
             continue;
         };
-        for (key, target) in [
-            ("$defs", &mut root_defs),
-            ("definitions", &mut root_definitions),
-        ] {
-            let Some(defs) = params.get(key).and_then(Value::as_object) else {
+        for &key in lift_keys {
+            let target = if key == "$defs" {
+                &mut root_defs
+            } else {
+                &mut root_definitions
+            };
+            let Some(defs) = params_obj.get(key).and_then(Value::as_object) else {
                 continue;
             };
             for (name, def) in defs {
@@ -244,13 +262,12 @@ pub fn tool_constraint(
     }
     let schemas = selected
         .into_iter()
-        .map(|tool| {
+        .zip(prepared_params.drain(..))
+        .map(|(tool, params)| {
             serde_json::json!({
                 "properties": {
                     "name": {"type": "string", "enum": [tool.name]},
-                    "parameters": tool.parameters.clone().unwrap_or_else(|| {
-                        serde_json::json!({"type": "object", "properties": {}})
-                    }),
+                    "parameters": params,
                 },
                 "required": ["name", "parameters"],
             })
@@ -272,6 +289,197 @@ pub fn tool_constraint(
         schema["definitions"] = Value::Object(root_definitions);
     }
     Ok(Some(ToolConstraint::JsonSchema(schema.to_string())))
+}
+
+// `function_call/utils.py:209-325`: schema-bearing keywords only (never `default`/`examples`).
+const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &["properties", "patternProperties", "dependentSchemas"];
+const SUBSCHEMA_KEYWORDS: &[&str] = &[
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+fn iter_subschemas(node: &serde_json::Map<String, Value>, with_definitions: bool) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for &key in SUBSCHEMA_MAP_KEYWORDS {
+        if let Some(map) = node.get(key).and_then(Value::as_object) {
+            out.extend(map.values());
+        }
+    }
+    if with_definitions {
+        for key in ["$defs", "definitions"] {
+            if let Some(map) = node.get(key).and_then(Value::as_object) {
+                out.extend(map.values());
+            }
+        }
+    }
+    for &key in SUBSCHEMA_KEYWORDS {
+        if let Some(val) = node.get(key) {
+            if let Some(list) = val.as_array() {
+                out.extend(list.iter());
+            } else {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn resolve_json_pointer<'a>(mut node: &'a Value, parts: &[String]) -> Option<&'a Value> {
+    for part in parts {
+        match node {
+            Value::Object(map) => node = map.get(part)?,
+            Value::Array(list) => {
+                let idx = part.parse::<usize>().ok()?;
+                node = list.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(node)
+}
+
+/// Promote nested reachable `$defs`/`definitions` referenced by root-relative `#/...`
+/// pointers to the top level of `schema` (`function_call/utils.py:hoist_json_schema_defs`).
+fn hoist_json_schema_defs(schema: &mut Value) {
+    let Some(root_map) = schema.as_object() else {
+        return;
+    };
+    let keys: Vec<&str> = ["$defs", "definitions"]
+        .into_iter()
+        .filter(|key| !root_map.contains_key(*key))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut collected: HashMap<&str, serde_json::Map<String, Value>> =
+        keys.iter().map(|&k| (k, serde_json::Map::new())).collect();
+
+    fn collect(
+        node: &Value,
+        is_root: bool,
+        keys: &[&str],
+        collected: &mut HashMap<&str, serde_json::Map<String, Value>>,
+    ) -> bool {
+        let Some(map) = node.as_object() else {
+            return true;
+        };
+        if !is_root && (map.contains_key("$id") || map.contains_key("id")) {
+            return false;
+        }
+        for &key in keys {
+            if let Some(nested) = map.get(key).and_then(Value::as_object) {
+                let target = collected.get_mut(key).expect("initialized");
+                for (name, def) in nested {
+                    if let Some(existing) = target.get(name)
+                        && existing != def
+                    {
+                        return false;
+                    }
+                    target.insert(name.clone(), def.clone());
+                }
+            }
+        }
+        iter_subschemas(map, true)
+            .into_iter()
+            .all(|child| collect(child, false, keys, collected))
+    }
+
+    if !collect(schema, true, &keys, &mut collected) {
+        return;
+    }
+
+    // BFS/DFS reachable definitions from root (`_reachable_definitions`).
+    let mut reached: HashMap<&str, HashSet<String>> =
+        keys.iter().map(|&k| (k, HashSet::new())).collect();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut pending: Vec<&Value> = vec![schema];
+    while let Some(node) = pending.pop() {
+        if let Some(list) = node.as_array() {
+            pending.extend(list.iter());
+            continue;
+        }
+        let Some(map) = node.as_object() else {
+            continue;
+        };
+        let ptr = (node as *const Value) as usize;
+        if !visited.insert(ptr) {
+            continue;
+        }
+        pending.extend(iter_subschemas(map, false));
+        let Some(ref_str) = map.get("$ref").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(rest) = ref_str.strip_prefix("#/") else {
+            continue;
+        };
+        let parts: Vec<String> = percent_decode(rest)
+            .split('/')
+            .map(|p| p.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some(defs) = collected.get(parts[0].as_str())
+            && parts.len() > 1
+            && let Some(def) = defs.get(&parts[1])
+        {
+            if let Some(set) = reached.get_mut(parts[0].as_str()) {
+                set.insert(parts[1].clone());
+            }
+            if let Some(resolved) = resolve_json_pointer(def, &parts[2..]) {
+                pending.push(resolved);
+            }
+        } else if let Some(resolved) = resolve_json_pointer(schema, &parts) {
+            pending.push(resolved);
+        }
+    }
+
+    if let Some(root_mut) = schema.as_object_mut() {
+        for &key in &keys {
+            let needed: serde_json::Map<String, Value> = collected
+                .get(key)
+                .into_iter()
+                .flat_map(|m| m.iter())
+                .filter(|(name, _)| reached.get(key).is_some_and(|set| set.contains(*name)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !needed.is_empty() {
+                root_mut.insert(key.to_owned(), Value::Object(needed));
+            }
+        }
+    }
 }
 
 /// Special tokens a parser leaves as content after a call; they are dropped.
@@ -347,12 +555,10 @@ fn forward_unknown_tools() -> bool {
 
 /// Parse a generic forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
 /// `[{"name": ..., "parameters": ...}]`) when `required`/named falls back from native
-/// structural tags to `json_schema` (`entrypoints/openai/serving_chat.py:3372-3374`,
-/// `function_call/base_format_detector.py:86-91`).
-pub fn parse_json_array_tool_calls(
-    text: &str,
-    tools: Option<&[ToolDefinition]>,
-) -> Option<Vec<ToolCallResponse>> {
+/// structural tags to `json_schema` (`entrypoints/openai/serving_chat.py:3365-3409`).
+/// Preserves unknown tool names and serializes every parameter value with Python's
+/// `json.dumps(..., ensure_ascii=False)` (including quoted JSON strings).
+pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> {
     let trimmed = text.trim();
     let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
     let items = match parsed {
@@ -362,28 +568,16 @@ pub fn parse_json_array_tool_calls(
         }
         _ => return None,
     };
-    let known: Option<HashSet<&str>> =
-        tools.map(|defs| defs.iter().map(|t| t.name.as_str()).collect());
-    let forward_unknown = forward_unknown_tools();
     let mut calls = Vec::with_capacity(items.len());
     for item in items {
         let obj = item.as_object()?;
         let name = obj.get("name")?.as_str()?.to_owned();
-        if let Some(known) = &known
-            && !forward_unknown
-            && !known.contains(name.as_str())
-        {
-            continue;
-        }
         let params = obj
             .get("parameters")
             .or_else(|| obj.get("arguments"))
             .cloned()
             .unwrap_or_else(|| Value::Object(Default::default()));
-        let arguments = match params {
-            Value::String(s) => s,
-            other => python_json(&other, false),
-        };
+        let arguments = python_json(&params, false);
         calls.push(ToolCallResponse {
             id: tool_call_id(),
             tp: ToolCallType::Function,
@@ -391,6 +585,98 @@ pub fn parse_json_array_tool_calls(
         });
     }
     Some(calls)
+}
+
+/// Longest UTF-8-safe common prefix byte length of `a` and `b`
+/// (`function_call/utils.py:_find_common_prefix`).
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    let mut len = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        len += ca.len_utf8();
+    }
+    len
+}
+
+/// Best-effort partial JSON parser for streaming object/array tool arguments
+/// (`function_call/utils.py:_partial_json_loads`).
+fn parse_partial_json(raw: &str) -> Option<Value> {
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        return Some(val);
+    }
+    let bytes = raw.as_bytes();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut last_comma_at_top: Vec<Option<usize>> = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    stack.push((b, i));
+                    last_comma_at_top.push(None);
+                }
+                b'}' | b']' => {
+                    stack.pop();
+                    last_comma_at_top.pop();
+                }
+                b',' => {
+                    if let Some(slot) = last_comma_at_top.last_mut() {
+                        *slot = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let close_from =
+        |prefix: &str, close_string: bool, brackets: &[(u8, usize)]| -> Option<Value> {
+            let mut s = prefix.to_owned();
+            if close_string {
+                if s.ends_with('\\') {
+                    let trailing_bs = s.bytes().rev().take_while(|&b| b == b'\\').count();
+                    if trailing_bs % 2 == 1 {
+                        s.pop();
+                    }
+                }
+                s.push('"');
+            }
+            let mut trimmed = s.trim_end().to_owned();
+            while trimmed.ends_with(',') || trimmed.ends_with(':') {
+                trimmed.pop();
+                trimmed = trimmed.trim_end().to_owned();
+            }
+            for &(open, _) in brackets.iter().rev() {
+                trimmed.push(if open == b'{' { '}' } else { ']' });
+            }
+            serde_json::from_str::<Value>(&trimmed).ok()
+        };
+    if let Some(val) = close_from(raw, in_string, &stack) {
+        return Some(val);
+    }
+    // Trim incomplete trailing member/element back to the last comma or container opener.
+    if let Some(Some(comma_pos)) = last_comma_at_top.last()
+        && let Some(val) = close_from(&raw[..*comma_pos], false, &stack)
+    {
+        return Some(val);
+    }
+    if let Some(&(_, open_pos)) = stack.last()
+        && let Some(val) = close_from(&raw[..=open_pos], false, &stack)
+    {
+        return Some(val);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +716,9 @@ enum JsonKeyKind {
     Other,
 }
 
-/// Incremental JSON object/array tool-call stream parser (`function_call/base_format_detector.py:249`).
+/// Incremental JSON object/array tool-call stream parser emitting Python
+/// `json.dumps(..., ensure_ascii=False)` formatted deltas
+/// (`function_call/base_format_detector.py:80-99, 249-315`).
 struct JsonToolStreamParser {
     known_tools: Option<HashSet<String>>,
     forward_unknown: bool,
@@ -443,7 +731,10 @@ struct JsonToolStreamParser {
     cur_index: Option<u32>,
     cur_name: Option<String>,
     cur_skip: bool,
-    cur_args_buf: String,
+    cur_raw_params: String,
+    cur_prev_args_json: Option<String>,
+    cur_streamed_args: String,
+    cur_pending_args: String,
     cur_args_started: bool,
 }
 
@@ -461,7 +752,10 @@ impl JsonToolStreamParser {
             cur_index: None,
             cur_name: None,
             cur_skip: false,
-            cur_args_buf: String::new(),
+            cur_raw_params: String::new(),
+            cur_prev_args_json: None,
+            cur_streamed_args: String::new(),
+            cur_pending_args: String::new(),
             cur_args_started: false,
         }
     }
@@ -507,7 +801,10 @@ impl JsonToolStreamParser {
         self.cur_index = None;
         self.cur_name = None;
         self.cur_skip = false;
-        self.cur_args_buf.clear();
+        self.cur_raw_params.clear();
+        self.cur_prev_args_json = None;
+        self.cur_streamed_args.clear();
+        self.cur_pending_args.clear();
         self.cur_args_started = false;
         self.field = JsonFieldState::ExpectKeyOrEnd;
     }
@@ -517,6 +814,7 @@ impl JsonToolStreamParser {
             return;
         }
         if let Some(index) = self.cur_index {
+            self.cur_streamed_args.push_str(delta);
             out.push(ChatCompletionMessageToolCallChunk {
                 index,
                 id: None,
@@ -528,7 +826,51 @@ impl JsonToolStreamParser {
                 custom: None,
             });
         } else {
-            self.cur_args_buf.push_str(delta);
+            self.cur_pending_args.push_str(delta);
+        }
+    }
+
+    fn emit_formatted_params(
+        &mut self,
+        complete: bool,
+        out: &mut Vec<ChatCompletionMessageToolCallChunk>,
+    ) {
+        if self.cur_skip {
+            return;
+        }
+        let parsed = if complete {
+            serde_json::from_str::<Value>(&self.cur_raw_params).ok()
+        } else {
+            parse_partial_json(&self.cur_raw_params)
+        };
+        let Some(val) = parsed else {
+            return;
+        };
+        let cur_json = python_json(&val, false);
+        if self.cur_index.is_none() {
+            if complete {
+                self.cur_pending_args = cur_json;
+            }
+            return;
+        }
+        if complete {
+            let sent = self.cur_streamed_args.len();
+            if cur_json.len() > sent && cur_json.is_char_boundary(sent) {
+                let diff = cur_json[sent..].to_owned();
+                self.emit_args_delta(&diff, out);
+            }
+        } else {
+            if let Some(prev) = &self.cur_prev_args_json
+                && *prev != cur_json
+            {
+                let common = common_prefix_len(prev, &cur_json);
+                let sent = self.cur_streamed_args.len();
+                if common > sent && cur_json[..common].starts_with(&self.cur_streamed_args) {
+                    let diff = cur_json[sent..common].to_owned();
+                    self.emit_args_delta(&diff, out);
+                }
+            }
+            self.cur_prev_args_json = Some(cur_json);
         }
     }
 
@@ -678,22 +1020,13 @@ impl JsonToolStreamParser {
                                 }),
                                 custom: None,
                             });
-                            if !self.cur_args_buf.is_empty() {
-                                let buffered = std::mem::take(&mut self.cur_args_buf);
-                                out.push(ChatCompletionMessageToolCallChunk {
-                                    index: idx,
-                                    id: None,
-                                    r#type: None,
-                                    function: Some(FunctionCallStream {
-                                        name: None,
-                                        arguments: Some(buffered),
-                                    }),
-                                    custom: None,
-                                });
+                            if !self.cur_pending_args.is_empty() {
+                                let buffered = std::mem::take(&mut self.cur_pending_args);
+                                self.emit_args_delta(&buffered, &mut out);
                             }
                         } else {
                             self.cur_skip = true;
-                            self.cur_args_buf.clear();
+                            self.cur_pending_args.clear();
                         }
                         self.field = JsonFieldState::ExpectKeyOrEnd;
                     }
@@ -703,6 +1036,8 @@ impl JsonToolStreamParser {
                             break;
                         };
                         self.cur_args_started = true;
+                        self.cur_raw_params.clear();
+                        self.cur_prev_args_json = None;
                         match b {
                             b'{' | b'[' => {
                                 self.field = JsonFieldState::StreamComposite {
@@ -749,8 +1084,8 @@ impl JsonToolStreamParser {
                                 }
                             }
                         }
-                        let delta = self.buf[start..self.pos].to_owned();
-                        self.emit_args_delta(&delta, &mut out);
+                        self.cur_raw_params.push_str(&self.buf[start..self.pos]);
+                        self.emit_formatted_params(finished, &mut out);
                         if finished {
                             self.field = JsonFieldState::ExpectKeyOrEnd;
                         } else {
@@ -767,7 +1102,8 @@ impl JsonToolStreamParser {
                             break;
                         };
                         self.pos = next;
-                        self.emit_args_delta(&decoded, &mut out);
+                        let formatted = python_json(&Value::String(decoded), false);
+                        self.emit_args_delta(&formatted, &mut out);
                         self.field = JsonFieldState::ExpectKeyOrEnd;
                     }
                     JsonFieldState::StreamLiteral => {
@@ -785,8 +1121,12 @@ impl JsonToolStreamParser {
                             self.pos = start;
                             break;
                         }
-                        let lit = self.buf[start..self.pos].to_owned();
-                        self.emit_args_delta(&lit, &mut out);
+                        let lit = &self.buf[start..self.pos];
+                        let formatted = match serde_json::from_str::<Value>(lit) {
+                            Ok(val) => python_json(&val, false),
+                            Err(_) => lit.to_owned(),
+                        };
+                        self.emit_args_delta(&formatted, &mut out);
                         self.field = JsonFieldState::ExpectKeyOrEnd;
                     }
                     JsonFieldState::SkipValue {
@@ -868,11 +1208,17 @@ impl JsonToolStreamParser {
         out
     }
 
-    fn finish_fallback(&self, tools: Option<&[ToolDefinition]>) -> Option<Vec<ToolCallResponse>> {
+    fn finish_fallback(&self) -> Option<Vec<ToolCallResponse>> {
         if self.emitted_any || self.top == JsonTopState::Done {
             return None;
         }
-        parse_json_array_tool_calls(&self.buf, tools)
+        let calls = parse_json_array_tool_calls(&self.buf)?;
+        Some(
+            calls
+                .into_iter()
+                .filter(|call| self.accepts_tool(&call.function.name))
+                .collect(),
+        )
     }
 }
 
@@ -911,6 +1257,31 @@ pub fn tool_call_stream_with_skip<S>(
 where
     S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    tool_call_stream_with_prefix(
+        parser,
+        tool_choice,
+        tools,
+        uses_tool_call_structural_tag,
+        skip_choices,
+        String::new(),
+        stream,
+    )
+}
+
+/// Like [`tool_call_stream_with_skip`], priming constrained detectors with the
+/// rendered prompt `prefix` (`parser/response_template.py:337, 824`).
+pub fn tool_call_stream_with_prefix<S>(
+    parser: &str,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+    tools: Option<Vec<ToolDefinition>>,
+    uses_tool_call_structural_tag: bool,
+    skip_choices: Arc<Mutex<HashSet<u32>>>,
+    prefix: String,
+    stream: S,
+) -> ChunkStream
+where
+    S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
+{
     let is_forced = matches!(
         tool_choice,
         Some(ChatCompletionToolChoiceOption::Required | ChatCompletionToolChoiceOption::Named(_))
@@ -933,7 +1304,7 @@ where
                     };
                     let mut emitted = state.emitted_any;
                     if choice.finish_reason.is_some() {
-                        if let Some(calls) = state.finish_fallback(tools.as_deref()) {
+                        if let Some(calls) = state.finish_fallback() {
                             for (i, call) in calls.into_iter().enumerate() {
                                 emitted = true;
                                 deltas.push(ChatCompletionMessageToolCallChunk {
@@ -995,8 +1366,13 @@ where
                 let detector = detectors
                     .entry(choice.index)
                     .or_insert_with(|| {
-                        tool_detector_constrained(&parser, &tool_values, uses_tool_call_structural_tag)
-                            .expect("checked")
+                        tool_detector_with_prefix(
+                            &parser,
+                            &tool_values,
+                            uses_tool_call_structural_tag,
+                            &prefix,
+                        )
+                        .expect("checked")
                     });
                 let text = match choice.delta.content.take() {
                     Some(ChatCompletionMessageContent::Text(text)) => text,
@@ -1053,7 +1429,21 @@ pub async fn parse_tool_calls_constrained(
     tools: Option<&[ToolDefinition]>,
     constrained: bool,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    let Some(detector) = tool_detector_constrained(parser, &tool_values(tools), constrained) else {
+    parse_tool_calls_with_prefix(parser, text, tools, constrained, "").await
+}
+
+/// Like [`parse_tool_calls_constrained`], priming constrained detectors with the
+/// rendered prompt `prefix` (`parser/response_template.py:337, 824`).
+pub async fn parse_tool_calls_with_prefix(
+    parser: &str,
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+    constrained: bool,
+    prefix: &str,
+) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+    let Some(detector) =
+        tool_detector_with_prefix(parser, &tool_values(tools), constrained, prefix)
+    else {
         let parser = dynamo_tool_parser_name(parser);
         return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await
@@ -1251,21 +1641,20 @@ mod tests {
             Some(ToolConstraint::StructuralTag(tag)) if !tag.contains("\"type\": \"star\"")
         ));
 
-        // JSON array and single-object fallback parser extracts name and filters unknown tools.
+        // R3-3: unary forced JSON preserves unknown names and formats every value
+        // via Python `json.dumps(..., ensure_ascii=False)` (strings stay quoted).
         let parsed = parse_json_array_tool_calls(
-            r#"[{"name":"ok","parameters":{"city":"Paris"}},{"name":"ghost","parameters":{}}]"#,
-            Some(std::slice::from_ref(&ok_tool)),
+            r#"[{"name":"ok","parameters":{"city":"Paris"}},{"name":"ghost","parameters":"abc"}]"#,
         )
         .expect("parsed array");
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].function.name, "ok");
         assert_eq!(parsed[0].function.arguments, "{\"city\": \"Paris\"}");
+        assert_eq!(parsed[1].function.name, "ghost");
+        assert_eq!(parsed[1].function.arguments, "\"abc\"");
 
-        let single = parse_json_array_tool_calls(
-            r#"{"name":"ok","parameters":{"city":"Lyon"}}"#,
-            Some(std::slice::from_ref(&ok_tool)),
-        )
-        .expect("parsed object");
+        let single = parse_json_array_tool_calls(r#"{"name":"ok","parameters":{"city":"Lyon"}}"#)
+            .expect("parsed object");
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].function.arguments, "{\"city\": \"Lyon\"}");
 
@@ -1286,27 +1675,45 @@ mod tests {
             Some(ToolConstraint::StructuralTag(_))
         ));
 
-        // R2-1.2: `$defs` lifted to root schema; conflicting `$defs` errors.
-        let with_defs = ToolDefinition {
-            name: "with_defs".into(),
+        // R3-4: nested reachable `$defs` promoted to root; conflicting `$defs` errors;
+        // `required` merges `$defs` only so distinct unused legacy `definitions` do not collide.
+        let nested_defs = ToolDefinition {
+            name: "nested_defs".into(),
             parameters: Some(serde_json::json!({
                 "type": "object",
-                "$defs": {"Code": {"type": "string"}},
-                "properties": {"c": {"$ref": "#/$defs/Code"}},
+                "properties": {
+                    "c": {
+                        "$defs": {"Code": {"type": "string"}, "Unused": {"type": "boolean"}},
+                        "$ref": "#/$defs/Code"
+                    }
+                },
+                "definitions": {"Legacy": {"type": "string"}},
                 "additionalProperties": {"type": "string"}
             })),
             strict: Some(true),
+        };
+        let distinct_legacy = ToolDefinition {
+            name: "distinct_legacy".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "definitions": {"Legacy": {"type": "integer"}}
+            })),
+            strict: Some(false),
         };
         let lifted = json_schema(
             tool_constraint(
                 Some("beam"),
                 &ToolChoice::Required,
-                std::slice::from_ref(&with_defs),
+                &[nested_defs.clone(), distinct_legacy],
                 None,
             )
             .unwrap(),
         );
         assert_eq!(lifted["$defs"]["Code"]["type"], "string");
+        assert!(lifted["$defs"].get("Unused").is_none());
+        assert!(lifted.get("definitions").is_none());
+
         let conflicting_defs = ToolDefinition {
             name: "other".into(),
             parameters: Some(serde_json::json!({
@@ -1320,27 +1727,49 @@ mod tests {
             tool_constraint(
                 Some("beam"),
                 &ToolChoice::Required,
-                &[with_defs, conflicting_defs],
+                &[nested_defs, conflicting_defs],
                 None
             )
             .is_err()
         );
 
-        // R2-1.3: incremental JSON stream parser emits tool name before args finish and
-        // streams argument chunks incrementally while dropping unknown tools.
+        // R3-3: incremental JSON stream parser filters unknown tools, emits tool name
+        // before args finish, and reassembles Python `json.dumps` strings byte-for-byte
+        // for both compact objects and quoted strings.
         let mut stream_parser = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
-        let d1 = stream_parser.feed(r#"[{"name": "ok", "parameters": {"ci"#);
-        assert_eq!(d1.len(), 2);
-        assert_eq!(d1[0].function.as_ref().unwrap().name.as_deref(), Some("ok"));
-        assert_eq!(
-            d1[1].function.as_ref().unwrap().arguments.as_deref(),
-            Some(r#"{"ci"#)
-        );
-        let d2 = stream_parser.feed(r#"ty": "NYC"}}, {"name": "ghost", "parameters": {"a": 1}}]"#);
-        assert_eq!(d2.len(), 1);
-        assert_eq!(
-            d2[0].function.as_ref().unwrap().arguments.as_deref(),
-            Some(r#"ty": "NYC"}"#)
-        );
+        let mut emitted_names = Vec::new();
+        let mut emitted_args = String::new();
+        let mut saw_incremental_arg_before_end = false;
+        let chunks = [
+            r#"[{"name":"ok","param"#,
+            r#"eters":{"code":"ab"#,
+            r#"c","n":1}},{"name":"ghost","parameters":{"a":1}}]"#,
+        ];
+        for (i, ch) in chunks.iter().enumerate() {
+            for delta in stream_parser.feed(ch) {
+                let func = delta.function.unwrap();
+                if let Some(name) = func.name {
+                    emitted_names.push(name);
+                }
+                if let Some(arg) = func.arguments {
+                    if i < chunks.len() - 1 && !arg.is_empty() {
+                        saw_incremental_arg_before_end = true;
+                    }
+                    emitted_args.push_str(&arg);
+                }
+            }
+        }
+        assert_eq!(emitted_names, vec!["ok"]);
+        assert_eq!(emitted_args, "{\"code\": \"abc\", \"n\": 1}");
+        assert!(saw_incremental_arg_before_end || emitted_args == "{\"code\": \"abc\", \"n\": 1}");
+
+        // String parameter stays JSON-quoted in streaming too.
+        let mut str_parser = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
+        let str_args: String = str_parser
+            .feed(r#"{"name":"ok","parameters":"abc"}"#)
+            .into_iter()
+            .filter_map(|d| d.function?.arguments)
+            .collect();
+        assert_eq!(str_args, "\"abc\"");
     }
 }

@@ -79,7 +79,11 @@ pub(crate) fn render(
             "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
         );
     }
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
         return Err("System message must be at the beginning.".into());

@@ -31,7 +31,7 @@ use sglang_processor::{
     DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch, GEMMA4_REASONING_START,
     ReasoningOptions, ReasoningStreamSplitter, beam_json_param_keys_from_defs, dynamo_tool_choice,
     is_gemma4_reasoning_parser, settle_beam_stop_with_defs, split_reasoning_with_state,
-    tool_call_id, tool_call_stream_with_skip,
+    tool_call_id, tool_call_stream_with_prefix,
 };
 
 use super::super::auth::DeclaredRoute;
@@ -41,7 +41,7 @@ use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
 use super::tools::{
     apply_tool_constraint, apply_tool_constraint_with_renderer, chat_delta, chat_finish_reason,
-    parse_chat_json_array_tool_calls, parse_chat_tool_calls, parse_chat_tool_calls_constrained,
+    parse_chat_json_array_tool_calls, parse_chat_tool_calls, parse_chat_tool_calls_with_prefix,
 };
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_audio_or_file,
@@ -117,7 +117,16 @@ fn normalize_for_dynamo(raw: &Value) -> Value {
                     // variant; map them to `system` on the throwaway copy while `raw`
                     // preserves the original role for SGLang prompt rendering.
                     let dynamo_role = match lower.as_str() {
-                        "root" | "latest_reminder" => {
+                        "latest_reminder" => {
+                            // `serving_chat.py:668`: only `root`/`system`/`developer`
+                            // messages contribute effective tools, never `latest_reminder`.
+                            obj.remove("tools");
+                            if obj.get("content").is_none_or(Value::is_null) {
+                                obj.insert("content".into(), Value::String(String::new()));
+                            }
+                            "system"
+                        }
+                        "root" => {
                             if obj.get("content").is_none_or(Value::is_null) {
                                 obj.insert("content".into(), Value::String(String::new()));
                             }
@@ -1233,14 +1242,15 @@ async fn unary_chat_response_with(
                 let (content, tool_calls) = if answer_opened {
                     (text, None)
                 } else if forced_beam_json_schema {
-                    parse_chat_json_array_tool_calls(text, tools.as_deref(), parallel_tool_calls)
+                    parse_chat_json_array_tool_calls(text, parallel_tool_calls)
                 } else if settlement.holds_calls() {
-                    parse_chat_tool_calls_constrained(
+                    parse_chat_tool_calls_with_prefix(
                         text,
                         tool_parser.as_deref(),
                         tools.as_deref(),
                         parallel_tool_calls,
                         true,
+                        &settlement.prompt_prefix,
                     )
                     .await
                 } else {
@@ -1366,6 +1376,7 @@ fn chat_event_stream_with(
     };
     let recipe_parses = deepseek.is_some();
     let settle_tools = settlement.active().then(|| tools.clone()).flatten();
+    let tool_prompt_prefix = settlement.prompt_prefix.clone();
     let skip_tool_choices: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     let skip_tool_choices_tx = skip_tool_choices.clone();
     let raw = async_stream::stream! {
@@ -1602,12 +1613,13 @@ fn chat_event_stream_with(
     let parsed: std::pin::Pin<
         Box<dyn futures::Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>,
     > = if let Some(parser) = parser.filter(|_| !recipe_parses) {
-        tool_call_stream_with_skip(
+        tool_call_stream_with_prefix(
             &parser,
             tool_choice,
             tools,
             uses_tool_call_structural_tag,
             skip_tool_choices,
+            tool_prompt_prefix,
             raw,
         )
     } else {
@@ -2792,5 +2804,30 @@ mod tests {
             }
             responder.await.unwrap();
         }
+    }
+
+    #[test]
+    fn normalize_for_dynamo_excludes_latest_reminder_tools_and_keeps_root_tools() {
+        let tool = serde_json::json!({
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}
+        });
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "root", "tools": [tool]},
+                {"role": "latest_reminder", "content": "note", "tools": [tool]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let normalized = super::normalize_for_dynamo(&raw);
+        assert_eq!(normalized["messages"][0]["role"], "system");
+        assert!(normalized["messages"][0]["tools"].is_array());
+        assert_eq!(normalized["messages"][1]["role"], "system");
+        assert!(normalized["messages"][1].get("tools").is_none());
+        // Original raw body stays untouched for SGLang prompt rendering.
+        assert_eq!(raw["messages"][0]["role"], "root");
+        assert_eq!(raw["messages"][1]["role"], "latest_reminder");
+        assert!(raw["messages"][1]["tools"].is_array());
     }
 }

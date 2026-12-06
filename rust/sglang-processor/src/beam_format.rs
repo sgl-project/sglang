@@ -283,12 +283,31 @@ fn scan_beam_regions(
     )
 }
 
+/// Region left open by a Beam prompt prefix after the last `<|start|>assistant`
+/// (`parser/response_template.py:ResponseTemplateToolDetector.__init__`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeamPrefixState {
+    Outside,
+    InThinking,
+    InContent,
+}
+
+/// Which Beam region `prefix` leaves open after the last `<|start|>assistant`.
+pub(crate) fn beam_prefix_region_state(prefix: &str) -> BeamPrefixState {
+    let empty = HashMap::new();
+    let (state, _, _, _) = scan_beam_regions(prefix, "", &empty, false);
+    match state {
+        RawRegionState::InContent => BeamPrefixState::InContent,
+        RawRegionState::InThinking => BeamPrefixState::InThinking,
+        RawRegionState::Outside | RawRegionState::InToolCall { .. } => BeamPrefixState::Outside,
+    }
+}
+
 /// Whether `prefix` ends inside an unclosed final-channel answer, returning the
 /// answer-rest structural tag if so (`parser/beam.py:BeamReasoningDetector.answer_rest_structural_tag`).
 pub fn beam_answer_rest_structural_tag_for_prefix(prefix: &str) -> Option<String> {
-    let empty = HashMap::new();
-    let (state, _, _, _) = scan_beam_regions(prefix, "", &empty, false);
-    (state == RawRegionState::InContent).then(beam_answer_rest_structural_tag)
+    (beam_prefix_region_state(prefix) == BeamPrefixState::InContent)
+        .then(beam_answer_rest_structural_tag)
 }
 
 /// Whether `output` (after `prefix`) has opened the final-channel answer
@@ -1752,13 +1771,11 @@ fn beam_tool_calls_elements_opt(
     xgrammar_dump: bool,
 ) -> Result<Option<Vec<Value>>, ProcessorError> {
     let default_params = json!({"type": "object", "properties": {}});
-    let mut call_formats = Vec::with_capacity(tools.len());
-    for &(name, parameters, strict) in tools {
-        if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c == '<') {
-            return Err(ProcessorError::InvalidRequest(format!(
-                "tool name {name:?} cannot be encoded in tool calls"
-            )));
-        }
+    // Pass 1 (`response_template_structural_tag.py:1026-1050`): check every tool's
+    // schema expressibility before name-encoding errors so `supports_structural_tag`
+    // always falls back to JSON if any explicit `strict: true` tool is inexpressible.
+    let mut arg_formats = Vec::with_capacity(tools.len());
+    for &(_, parameters, strict) in tools {
         let params = parameters.unwrap_or(&default_params);
         // `BeamDetector.strict_arguments = True`: hold arguments to schema where possible;
         // explicit `strict: true` never silently downgrades to unconstrained XML.
@@ -1769,6 +1786,16 @@ fn beam_tool_calls_elements_opt(
             Err(msg) if strict => return Err(ProcessorError::InvalidRequest(msg)),
             Err(_) => beam_any_parameters(xgrammar_dump),
         };
+        arg_formats.push(args);
+    }
+    // Pass 2: validate and encode tool names into opener regexes.
+    let mut call_formats = Vec::with_capacity(tools.len());
+    for (&(name, _, _), args) in tools.iter().zip(arg_formats) {
+        if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c == '<') {
+            return Err(ProcessorError::InvalidRequest(format!(
+                "tool name {name:?} cannot be encoded in tool calls"
+            )));
+        }
         let pattern = format!(
             "{TOOL_OPEN_PREFIX}{}{}",
             escape_regex_literal(name),
@@ -2109,6 +2136,23 @@ mod tests {
         assert!(beam_supports_tool_call_structural_tag(&[
             ("ok", None, false),
             ("bad\nname", None, false),
+        ]));
+        // R3-6: two-pass ordering returns false whenever ANY explicit strict tool is
+        // XML-inexpressible, regardless of whether an unencodable name appears earlier.
+        let inexpressible = json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": {"type": "string"}
+        });
+        assert!(!beam_supports_tool_call_structural_tag(&[
+            ("bad\nname", None, false),
+            ("strict_bad", Some(&inexpressible), true),
+            ("ok", None, false),
+        ]));
+        assert!(!beam_supports_tool_call_structural_tag(&[
+            ("strict_bad", Some(&inexpressible), true),
+            ("bad\nname", None, false),
+            ("ok", None, false),
         ]));
     }
 }

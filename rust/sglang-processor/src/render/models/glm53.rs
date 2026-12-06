@@ -64,7 +64,11 @@ pub(crate) fn render(
             "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
         );
     }
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());

@@ -23,7 +23,7 @@ use sglang_processor::dynamo_protocols::types::{
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
 };
 use sglang_processor::{
-    ToolConstraint, parse_json_array_tool_calls, parse_tool_calls_constrained, tool_constraint,
+    ToolConstraint, parse_json_array_tool_calls, parse_tool_calls_with_prefix, tool_constraint,
 };
 
 use crate::api_server::core::CoreOutput;
@@ -140,22 +140,24 @@ pub(crate) async fn parse_chat_tool_calls(
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
-    parse_chat_tool_calls_constrained(content, parser, tools, parallel_tool_calls, false).await
+    parse_chat_tool_calls_with_prefix(content, parser, tools, parallel_tool_calls, false, "").await
 }
 
 /// Parse tool calls out of a completed (unary) generation's content, enabling
-/// constrained-grammar shielding when `constrained` (`parser/response_template.py`).
-pub(crate) async fn parse_chat_tool_calls_constrained(
+/// constrained-grammar shielding and prompt-prefix priming when `constrained`
+/// (`parser/response_template.py`).
+pub(crate) async fn parse_chat_tool_calls_with_prefix(
     content: String,
     parser: Option<&str>,
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
     constrained: bool,
+    prefix: &str,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
     let Some(parser) = parser else {
         return (content, None);
     };
-    match parse_tool_calls_constrained(parser, &content, tools, constrained).await {
+    match parse_tool_calls_with_prefix(parser, &content, tools, constrained, prefix).await {
         Ok((mut calls, normal)) if !calls.is_empty() => {
             if !parallel_tool_calls {
                 calls.truncate(1);
@@ -185,13 +187,12 @@ pub(crate) async fn parse_chat_tool_calls_constrained(
 
 /// Parse a forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
 /// `[{"name": ..., "parameters": ...}]`) when Beam's `required`/named choice fell back
-/// from native XML to `json_schema`.
+/// from native XML to `json_schema` (`entrypoints/openai/serving_chat.py:3365-3409`).
 pub(crate) fn parse_chat_json_array_tool_calls(
     content: String,
-    tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
 ) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
-    let Some(mut calls) = parse_json_array_tool_calls(&content, tools) else {
+    let Some(mut calls) = parse_json_array_tool_calls(&content) else {
         return (content, None);
     };
     if !parallel_tool_calls {

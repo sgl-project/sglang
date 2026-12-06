@@ -98,7 +98,11 @@ pub(crate) fn render(
             "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
         );
     }
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -477,16 +481,22 @@ mod tests {
     #[test]
     fn add_generation_prompt_override_preserves_validation() {
         let formatter = formatter(&format!(
-            "{MARKERS}{{% for m in messages %}}{{{{ m.content }}}}{{% endfor %}}{{% if add_generation_prompt %}}<gen>{{% endif %}}"
+            "{MARKERS}{{% for m in messages %}}{{{{ m.role }}}}:{{{{ m.content }}}}|{{% endfor %}}{{% if add_generation_prompt %}}<gen>{{% endif %}}"
         ));
-        let (prompt, _) = formatter
+        let (prompt, prefix) = formatter
             .render_request_with_generation_prompt(
-                json!({"messages": [{"role": "user", "content": "Hi"}]}),
+                json!({"messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello"}
+                ]}),
                 &HashMap::new(),
                 Some(false),
             )
             .unwrap();
-        assert_eq!(prompt.as_str(), "Hi");
+        // R3-5: trailing assistant message stays in `messages` when `add_generation_prompt`
+        // is set and `continue_final_message` is false.
+        assert_eq!(prompt.as_str(), "user:Hi|assistant:Hello|");
+        assert!(prefix.is_empty());
         assert!(matches!(
             formatter.render_request_with_generation_prompt(
                 json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"}),

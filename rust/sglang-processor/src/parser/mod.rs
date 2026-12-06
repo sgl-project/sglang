@@ -33,7 +33,8 @@ pub use self::tools::{
     ToolConstraint, beam_json_param_keys_from_defs, beam_open_tool_call_closer,
     chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
     parse_json_array_tool_calls, parse_tool_calls, parse_tool_calls_constrained,
-    settle_beam_stop_with_defs, tool_call_stream, tool_call_stream_with_skip, tool_constraint,
+    parse_tool_calls_with_prefix, settle_beam_stop_with_defs, tool_call_stream,
+    tool_call_stream_with_prefix, tool_call_stream_with_skip, tool_constraint,
 };
 use self::tools::{post_tool_terminal_markers, tool_call_delta};
 

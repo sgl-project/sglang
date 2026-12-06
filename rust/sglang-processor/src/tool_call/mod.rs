@@ -6,7 +6,7 @@ mod models;
 
 #[cfg(feature = "parser")]
 pub(crate) use self::models::beam_open_tool_call_closer;
-pub(crate) use self::models::{tool_detector, tool_detector_constrained};
+pub(crate) use self::models::{tool_detector, tool_detector_with_prefix};
 
 /// One parsed call: `ToolCallItem`.
 #[derive(Debug, Clone, PartialEq)]

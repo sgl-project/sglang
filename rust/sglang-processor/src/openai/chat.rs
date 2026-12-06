@@ -31,7 +31,7 @@ use crate::beam_format::{
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 use crate::tool_call::{
-    ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_constrained,
+    ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
 };
 
 #[cfg(feature = "render")]
@@ -444,6 +444,27 @@ pub fn lower_chat(
     render: impl FnOnce(&Value) -> Option<Vec<u32>>,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
+    lower_chat_with_prompt(
+        body,
+        headers,
+        settings,
+        model,
+        |request| render(request).map(|ids| (ids, None)),
+        tokenizer,
+    )
+}
+
+/// Like [`lower_chat`], when `render` also returns the rendered prompt text
+/// (including any continuation suffix) for prefix-aware Beam grammar and tool
+/// detector priming (`entrypoints/openai/serving_chat.py:1416, 3310`).
+pub fn lower_chat_with_prompt(
+    body: &[u8],
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<(Vec<u32>, Option<String>)>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
     let Value::Object(mut raw) = original.clone() else {
@@ -516,7 +537,7 @@ pub fn lower_chat(
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
+    let (prompt_ids, rendered_prompt) = render(&original).ok_or(Unsupported("render"))?;
 
     let kwargs = template_kwargs(
         request.chat_template_kwargs.take().unwrap_or_default(),
@@ -576,13 +597,13 @@ pub fn lower_chat(
         // `configure_response_template_request`: response templates disable spacing.
         sampling.spaces_between_special_tokens = Some(false);
     }
-    let beam_prompt_prefix = match previous_content.as_deref() {
+    let beam_prompt_prefix = rendered_prompt.unwrap_or_else(|| match previous_content.as_deref() {
         Some(prev) if !prev.is_empty() && reasoning_parser == Some("beam") => {
             format!("{BEAM_MESSAGE_START_SUFFIX}{CONTENT_OPEN}{prev}")
         }
         Some(prev) if !prev.is_empty() => format!("{BEAM_MESSAGE_START_SUFFIX}{prev}"),
         _ => BEAM_MESSAGE_START_SUFFIX.to_owned(),
-    };
+    });
     let beam_starts = beam_starts_message(&beam_prompt_prefix);
     let mut beam_grammar_start: Option<BeamGrammarStart> = None;
     let mut beam_tool_grammar = false;
@@ -1422,8 +1443,12 @@ impl ChatResponder {
         let mut calls = Vec::new();
         if !answer_opened
             && let Some((parser, tools)) = tools
-            && let Some(detector) =
-                tool_detector_constrained(parser, tools, self.beam_settlement.holds_calls())
+            && let Some(detector) = tool_detector_with_prefix(
+                parser,
+                tools,
+                self.beam_settlement.holds_calls(),
+                &self.beam_settlement.prompt_prefix,
+            )
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1578,8 +1603,9 @@ impl ChatResponder {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
             let constrained = self.beam_settlement.holds_calls();
+            let prefix = &self.beam_settlement.prompt_prefix;
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector_constrained(&tools.0, &tools.1, constrained)
+                tool_detector_with_prefix(&tools.0, &tools.1, constrained, prefix)
                     .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
@@ -2280,5 +2306,43 @@ mod tests {
             Some(BeamGrammarStart::AtAnswer)
         );
         assert!(resp.beam_settlement.holds_calls());
+
+        // R3-1: `lower_chat_with_prompt` primes Beam tool detection from actual rendered
+        // prompt so `separate_reasoning: false` + continued answer suppresses tool calls.
+        let sep_false_cont = json!({
+            "model": "m",
+            "continue_final_message": true,
+            "separate_reasoning": false,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Prefix "}
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+        });
+        let (gen_sep_false, resp_sep_false) = lower_chat_with_prompt(
+            &serde_json::to_vec(&sep_false_cont).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &ChatModel::default(),
+            |_| {
+                Some((
+                    vec![1],
+                    Some("...<|start|>assistant<|channel|>final<|message|>Prefix ".to_owned()),
+                ))
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(gen_sep_false.require_reasoning, Some(false));
+        let literal = " to=f<|channel|>analysis <|constrain|>xml<|message|><|call|>";
+        let frame: GenerateResponse = serde_json::from_value(json!({
+            "text": literal,
+            "meta_info": {"finish_reason": {"type": "stop"}}
+        }))
+        .unwrap();
+        let reply = resp_sep_false.unary(vec![frame]).unwrap();
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], literal);
+        assert!(body["choices"][0]["message"]["tool_calls"].is_null());
     }
 }
