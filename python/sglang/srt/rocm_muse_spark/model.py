@@ -90,6 +90,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
+    ptpc_fp8,
     router_pooler,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
@@ -1093,6 +1094,74 @@ class MuseSpark1xMxfp4Experts(nn.Module):
     _forward_capturable = forward
 
 
+class MuseSpark1xFp8Experts(nn.Module):
+    """AMD Quark PTPC-FP8 experts: FP8 weights with one FP32 scale per output channel, run as W8A8 (per-token
+    dynamic activation scales) on the fused Triton MoE. Loaded as the checkpoint's e4m3fn, converted to the arch's
+    FP8 format after loading (``prepare_fp8_weights``)."""
+
+    def __init__(
+        self,
+        num_local_experts: int,
+        expert_hidden_size: int,
+        intermediate_size: int,
+    ):
+        super().__init__()
+        self.num_local_experts = num_local_experts
+        self.expert_hidden_size = expert_hidden_size
+        self.intermediate_size = intermediate_size
+        shapes = {
+            "w13": (2 * intermediate_size, expert_hidden_size),
+            "w2": (expert_hidden_size, intermediate_size),
+        }
+        for tag, (n, k) in shapes.items():
+            self.register_parameter(
+                f"{tag}_weight",
+                nn.Parameter(
+                    torch.empty(num_local_experts, n, k, dtype=torch.float8_e4m3fn),
+                    requires_grad=False,
+                ),
+            )
+            self.register_parameter(
+                f"{tag}_weight_scale",
+                nn.Parameter(
+                    torch.empty(num_local_experts, n, dtype=torch.float32),
+                    requires_grad=False,
+                ),
+            )
+
+    def prepare_fp8_weights(self) -> None:
+        for tag in ("w13", "w2"):
+            ptpc_fp8.to_arch_fp8(
+                getattr(self, f"{tag}_weight"), getattr(self, f"{tag}_weight_scale")
+            )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        local_expert_start: int,
+        post_expert_norm: nn.Module | None,
+    ) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        if not _want_triton_moe():
+            raise RuntimeError("Quark PTPC-FP8 experts require MUSE_MOE_BACKEND=triton")
+        return _run_fused_moe(
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            self.w13_weight,
+            self.w2_weight,
+            int(local_expert_start),
+            post_expert_norm,
+            w13_scale=self.w13_weight_scale,
+            w2_scale=self.w2_weight_scale,
+        )
+
+    _forward_capturable = forward
+
+
 class MuseSpark1xMoE(nn.Module):
     def __init__(
         self,
@@ -1188,6 +1257,12 @@ class MuseSpark1xMoE(nn.Module):
             )
         elif self.mxfp4_checkpoint:
             self.experts = MuseSpark1xMxfp4Experts(
+                self.num_local_experts,
+                self.expert_hidden_size,
+                self.intermediate_size,
+            )
+        elif ptpc_fp8.uses_ptpc_fp8_experts(quant_config, prefix):
+            self.experts = MuseSpark1xFp8Experts(
                 self.num_local_experts,
                 self.expert_hidden_size,
                 self.intermediate_size,
@@ -2128,14 +2203,20 @@ class MuseSparkTextForCausalLM(nn.Module):
                 "Only BF16, serialized ModelOpt NVFP4, and Quark MXFP4 are "
                 f"supported, got {quant_name}"
             )
-        if quant_name == "quark" and not _is_quark_mxfp4(quant_config):
+        if quant_name == "quark" and not (
+            _is_quark_mxfp4(quant_config) or ptpc_fp8.is_quark_ptpc_fp8(quant_config)
+        ):
             raise ValueError(
-                "Unsupported Quark format; expected FP4/E8M0/group-size 32"
+                "Unsupported Quark format; expected MXFP4 (FP4/E8M0/group-size 32) "
+                "or PTPC-FP8 (per-channel FP8 weights, per-token dynamic FP8 activations)"
             )
         self.config = config
         self.quant_config = quant_config
         self.nvfp4_checkpoint = quant_name == "modelopt_fp4"
         self.mxfp4_checkpoint = _is_quark_mxfp4(quant_config)
+        self.fp8_checkpoint = ptpc_fp8.is_quark_ptpc_fp8(quant_config)
+        # PTPC-FP8 attention projections: (weight, scale) halves seen so far, keyed by projection.
+        self._fp8_attn_pending: dict[str, dict[str, torch.Tensor]] = {}
         # ``--quantization quark_mxfp4`` on a ModelOpt NVFP4 checkpoint: Quark builds
         # an online MXFP4 config with the NVFP4 export as its dequantization source.
         # The generic requantizer only drives FusedMoE, so this model converts its
@@ -2430,6 +2511,13 @@ class MuseSparkTextForCausalLM(nn.Module):
                 params, name, loaded_weight
             ):
                 continue
+            if self.fp8_checkpoint:
+                taken = ptpc_fp8.take_attention_tensor(
+                    self._fp8_attn_pending, name, loaded_weight
+                )
+                if taken is None:
+                    continue
+                name, loaded_weight = taken
             if name.endswith((".self_attn.q_proj.weight", ".self_attn.k_proj.weight")):
                 loaded_weight = self._deinterleave_rope_halves(
                     loaded_weight,
@@ -2496,6 +2584,11 @@ class MuseSparkTextForCausalLM(nn.Module):
                 loader(param, loaded_weight)
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
+        if self._fp8_attn_pending:
+            raise RuntimeError(
+                "Incomplete PTPC-FP8 attention tensors for "
+                + ", ".join(sorted(self._fp8_attn_pending))
+            )
         if self._nvfp4_pending:
             raise RuntimeError(
                 "Incomplete NVFP4 expert tensors for "
@@ -2517,6 +2610,9 @@ class MuseSparkTextForCausalLM(nn.Module):
             for moe in moe_layers:
                 if moe.router_in_fp32:
                     moe.router_weight_ek = moe.router.weight.data.t().contiguous()
+        for moe in moe_layers:
+            if isinstance(moe.experts, MuseSpark1xFp8Experts):
+                moe.experts.prepare_fp8_weights()
         if mxfp4_moe.GFX1250_A8W4:
             for moe in moe_layers:
                 if isinstance(moe.experts, MuseSpark1xMxfp4Experts):
