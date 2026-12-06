@@ -27,7 +27,8 @@ class RecentPrefillBatchSizeTracker:
     """Track the largest of the latest non-empty prefill attempts.
 
     The default window keeps 16 attempts. Successful admissions use their
-    actual batch size; rejected attempts use a conservative local estimate.
+    actual batch size; rejected attempts use a conservative local estimate,
+    capped at the current high-watermark so they never raise it.
     Decode-only and idle scheduler passes do not age the high-watermark.
     """
 
@@ -204,6 +205,9 @@ class PrefillDelayer:
             self._max_delay_ms = 5000.0
         self._queue_trigger_enabled = self._queue_min_ratio is not None
         self._prefill_max_requests = get_schedule().prefill_max_requests
+        self._cap_rejected_estimate = (
+            envs.SGLANG_PREFILL_DELAYER_CAP_REJECTED_ESTIMATE.get()
+        )
         logger.info(
             f"PrefillDelayer initialized with "
             f"max_delay_passes={self._max_delay_passes} "
@@ -583,6 +587,7 @@ class PrefillDelayerSinglePassExecutor:
         self._waiting_queue_len = waiting_queue_len
         self._result: Optional[_NegotiateOutput] = None
         self._attempted_prefill_bs = 0
+        self._max_prefill_bs = 0
 
     @property
     def _called(self) -> bool:
@@ -618,7 +623,17 @@ class PrefillDelayerSinglePassExecutor:
             metrics_collector=self._prefill_delayer._metrics_collector,
             debug_log_enabled=self._prefill_delayer._debug_log_enabled,
         )
-        return actual_prefill_bs or self._attempted_prefill_bs
+        if actual_prefill_bs > 0:
+            return actual_prefill_bs
+        if self._prefill_delayer._cap_rejected_estimate:
+            # A pass that admitted nothing never raises the high-watermark.
+            # Under DP attention an uncapped estimate equal to the
+            # less-loaded rank's free slots exceeds the busiest rank's free
+            # slots, so the slot condition delays the next pass, which records
+            # the same estimate again: a latch that max_delay_passes only
+            # interrupts once every max_delay_passes passes.
+            return min(self._attempted_prefill_bs, self._max_prefill_bs)
+        return self._attempted_prefill_bs
 
     def _estimate_attempted_prefill_bs(
         self,
@@ -651,6 +666,7 @@ class PrefillDelayerSinglePassExecutor:
         waiting_queue_len: int = 0,
     ) -> bool:
         if local_prefillable:
+            self._max_prefill_bs = max(self._max_prefill_bs, max_prefill_bs)
             self._attempted_prefill_bs = max(
                 self._attempted_prefill_bs,
                 self._estimate_attempted_prefill_bs(
