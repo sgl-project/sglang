@@ -22,7 +22,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 import torch
@@ -268,6 +268,7 @@ def _hint_gate(backend, recorder, page_size=2):
 
 
 _STORE = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
+_TELEMETRY = "sglang.srt.mem_cache.storage.kvcr.telemetry"
 
 
 def _config(**fields):
@@ -759,7 +760,8 @@ class TestKVCRStorage(CustomTestCase):
             ),
             # Boolean options are strict: a string or an int is not a switch.
             *(
-                ({"enable_remote_hint": value}, "enable_remote_hint must be a boolean")
+                ({name: value}, f"{name} must be a boolean")
+                for name in ("enable_remote_hint", "enable_telemetry")
                 for value in ("false", 1, None)
             ),
             ({"publish_inventory": "true"}, "publish_inventory must be a boolean"),
@@ -1722,33 +1724,26 @@ class _FakeKVCR(_CopyTransport):
         self.config, self.bindings = config, bindings
         self.backend_configs = backend_configs
         self.held, self.polls, self.closed, self.fail = {}, 0, 0, False
-        # KVCR builds its interval accumulator only with both set.
-        factory = getattr(bindings, "stats_factory", None)
-        self.stats = factory() if config.enable_telemetry and factory else None
-        self.stats_fail, self.progress_metrics = False, []
+        # KVCR keeps interval stats only with both set, and applies the metrics
+        # its progress thread records at the next poll_completed.
+        factory = bindings.stats_factory if config.enable_telemetry else None
+        self.stats = factory() if factory else None
+        self.unapplied = 0
 
     def _complete(self, result):
         self.next_handle += 1
         self.held[self.next_handle] = result
-        # Like KVCR's progress-thread metrics: applied at the next poll.
-        self.progress_metrics.append(len(result))
+        self.unapplied += len(result)
         return self.next_handle
 
     def get_stats(self):
-        if self.stats_fail:
-            raise RuntimeError("stats failed")
-        stats = self.stats
-        if stats is None:
-            return None
-        stats.set_gauge("kvcr_state", len(self.storage), ("block_records",))
-        self.stats = self.bindings.stats_factory()
+        stats, self.stats = self.stats, self.bindings.stats_factory()
         return stats
 
     def poll_completed(self):
-        metrics, self.progress_metrics = self.progress_metrics, []
-        if self.stats is not None:
-            for blocks in metrics:
-                self.stats.increase_counter("kvcr_transfer_blocks", blocks, ("io",))
+        if self.stats is not None and self.unapplied:
+            self.stats.increase_counter("blocks", self.unapplied)
+            self.unapplied = 0
         if threading.current_thread().name != "kvcr-storage-completions":
             return []
         self.polls += 1
@@ -2264,6 +2259,9 @@ class TestCompletionPollThread(CustomTestCase):
         )
         self.assertEqual(self.store._completed, {})
         runner = self.store._runner
+        # Telemetry is opt-in: KVCR collects no stats and nothing logs them.
+        self.assertFalse(runner.config.enable_telemetry)
+        self.assertIsNone(self.store._telemetry)
         self.store.close()
         self.assertFalse(thread.is_alive())
         self.assertEqual(runner.closed, 1)
@@ -2273,6 +2271,38 @@ class TestCompletionPollThread(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "closed"):
             self.store._start()
         self.assertEqual(self.exits, [])
+
+    def test_enable_telemetry_logs_each_interval_once(self):
+        """The poll thread logs due intervals; close() logs the rest."""
+        config = _config(
+            tp_rank=1,
+            tp_size=2,
+            extra_config={"local_dram_bytes": 256, "enable_telemetry": True},
+        )
+        # A known extra-config key: no "ignores unknown keys" warning.
+        with get_parallel().override(dp_rank=1), self.assertNoLogs(_STORE, "WARNING"):
+            store = KVCRStore(config, _HostPool())
+        self.addCleanup(store.close)
+        with self.assertLogs(_TELEMETRY, "INFO") as logs:
+            with patch(f"{_TELEMETRY}.LOG_INTERVAL_SECONDS", 0):
+                # Logged by the poll thread in the drain that completes it.
+                store.batch_set_v1(self.keys[:2], torch.arange(4))
+            # Inside the 5 s interval, only close() logs the read...
+            store.batch_get_v1(self.keys[:2], torch.arange(4, 8))
+            # ...and a block KVCR records after the poll thread's last drain,
+            # which reaches its stats only at close()'s own poll_completed.
+            store._stop_poll.set()
+            store._poll_thread.join()
+            store._runner.unapplied += 1
+            store.close()
+        # DP replica 1 of TP 2, shard 1: rank 3, its port offset.
+        self.assertEqual(
+            [re.sub(r"interval_s=\S+ ", "", r.getMessage()) for r in logs.records],
+            [
+                'KVCR telemetry rank=3 stats={"blocks[].counter": 2}',
+                'KVCR telemetry rank=3 stats={"blocks[].counter": 3}',
+            ],
+        )
 
     def test_idle_poll_backs_off_without_peers(self):
         self.assertEqual(self.store._idle_poll_max, 0.1)
@@ -2307,167 +2337,36 @@ class TestCompletionPollThread(CustomTestCase):
         self.assertEqual(self.exits, [])
 
 
-_TELEMETRY = "sglang.srt.mem_cache.storage.kvcr.telemetry"
-_LINE = re.compile(r"KVCR telemetry rank=(\d+) interval_s=\S+ stats=(\{.*\})")
-
-
-class TestKVCRTelemetry(CustomTestCase):
-    """enable_telemetry: KVCR interval stats logged by the poll thread and close()."""
-
-    def setUp(self):
-        self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
-        self.enterContext(patch.object(KVCRStore, "_reserve_ports"))
-        self.enterContext(patch.dict("sys.modules", _fake_kvcr_modules()))
-        self.exits = []
-        self.enterContext(patch(f"{_STORE}.os._exit", side_effect=self.exits.append))
-        self.keys = [f"{i + 1:064x}" for i in range(4)]
-
-    def _store(self, **extra):
-        config = _config(extra_config={"local_dram_bytes": 256, **extra})
-        store = KVCRStore(config, _HostPool())
-        self.addCleanup(store.close)
-        return store
-
-    @staticmethod
-    def _lines(logs):
-        return [
-            (int(m.group(1)), json.loads(m.group(2)))
-            for m in map(_LINE.search, logs.output)
-            if m
-        ]
-
-    def test_telemetry_is_off_by_default(self):
-        store = self._store()
-        with self.assertNoLogs(_TELEMETRY):
-            self.assertEqual(
-                store.batch_set_v1(self.keys[:2], torch.arange(4)), [True] * 2
-            )
-            runner = store._runner
-            store.close()
-        self.assertFalse(runner.config.enable_telemetry)
-        self.assertIsNone(runner.bindings.stats_factory)
-        self.assertIsNone(store._telemetry)
-
-    def test_intervals_sum_to_every_transfer_once(self):
-        with self.assertNoLogs(_STORE, "WARNING"):
-            store = self._store(enable_telemetry=True)
-
-        def blocks(lines):
-            return sum(s.get("kvcr_transfer_blocks[io].counter", 0) for _, s in lines)
-
-        with self.assertLogs(_TELEMETRY, "INFO") as logs:
-            with patch(f"{_TELEMETRY}.LOG_INTERVAL_SECONDS", 0.02):
-                store.batch_set_v1(self.keys[:2], torch.arange(4))
-                # The poll thread logs the deposits on its own.
-                deadline = time.monotonic() + 5
-                while blocks(self._lines(logs)) < 2 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-            # Back at the 5 s interval: only close() logs the deliveries.
-            polled = len(self._lines(logs))
-            store.batch_get_v1(self.keys[:2], torch.arange(4, 8))
-            store.close()
-        lines = self._lines(logs)
-        self.assertEqual(len(lines), polled + 1)
-        self.assertEqual({rank for rank, _ in lines}, {0})
-        # Two deposits and two deliveries, each in exactly one interval.
-        self.assertEqual(blocks(lines[:-1]), 2)
-        self.assertEqual(lines[-1][1]["kvcr_transfer_blocks[io].counter"], 2)
-        self.assertEqual(lines[-1][1]["kvcr_state[block_records].gauge"], 2)
-        self.assertEqual(self.exits, [])
-
-    def test_lines_wait_for_the_interval_except_at_close(self):
-        store = self._store(enable_telemetry=True)
-        with self.assertLogs(_TELEMETRY, "INFO") as logs:
-            store.batch_set_v1(self.keys[:1], torch.arange(2))
-            # The default interval is 5 s; the poll thread logs nothing yet.
-            time.sleep(0.3)
-            self.assertEqual(self._lines(logs), [])
-            store.close()
-        ((rank, stats),) = self._lines(logs)
-        self.assertEqual(stats["kvcr_transfer_blocks[io].counter"], 1)
-
-    def test_lines_name_the_rank_by_its_port_offset(self):
-        config = _config(
-            tp_rank=1,
-            tp_size=2,
-            extra_config={
-                "local_dram_bytes": 256,
-                "nixl_listen_port": 40000,
-                "enable_telemetry": True,
-            },
-        )
-        with get_parallel().override(dp_rank=1):
-            store = KVCRStore(config, _HostPool())
-            self.addCleanup(store.close)
-            # DP replica 1 of TP 2, shard 1.
-            self.assertEqual(store._nixl_port - 40000, 3)
-            with self.assertLogs(_TELEMETRY, "INFO") as logs:
-                store.batch_set_v1(self.keys[:1], torch.arange(2))
-                store.close()
-        self.assertEqual({rank for rank, _ in self._lines(logs)}, {3})
-
-    def test_stats_failure_disables_logging_but_not_io(self):
-        store = self._store(enable_telemetry=True)
-        store.batch_set_v1(self.keys[:1], torch.arange(2))
-        store._runner.stats_fail = True
-        with self.assertLogs(_TELEMETRY, "WARNING") as logs:
-            with store._lock:
-                store._telemetry.maybe_log(store._runner, force=True)
-                store._telemetry.maybe_log(store._runner, force=True)
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn("disabled", logs.output[0])
-        self.assertEqual(store.batch_get_v1(self.keys[:1], torch.arange(2, 4)), [True])
-        with self.assertNoLogs(_TELEMETRY):
-            store.close()
-        self.assertEqual(self.exits, [])
-
-    def test_enable_telemetry_must_be_a_boolean(self):
-        with self.assertRaisesRegex(ValueError, "enable_telemetry"):
-            KVCRStore(_config(extra_config={"enable_telemetry": "yes"}), _HostPool())
-
-
 class TestTelemetryLog(CustomTestCase):
-    def test_interval_stats_reduce_counters_gauges_and_histograms(self):
+    def test_due_intervals_log_one_line_until_a_failure(self):
         stats = IntervalStats()
-        self.assertTrue(stats.is_empty())
-        stats.increase_counter("blocks", 2, ("remote_deliver",))
-        stats.increase_counter("blocks", 3, ("remote_deliver",))
-        stats.set_gauge("state", 7, ("pins",))
-        for value in (0.5, 0.25):
-            stats.observe_histogram("seconds", value, ("transfer", "success"))
-        self.assertEqual(
-            stats.reduce(),
-            {
-                "blocks[remote_deliver].counter": 5,
-                "state[pins].gauge": 7,
-                "seconds[transfer,success].count": 2,
-                "seconds[transfer,success].sum": 0.75,
-                "seconds[transfer,success].max": 0.5,
-            },
-        )
-
-    def test_get_stats_is_called_once_per_interval(self):
-        clock = [100.0]
-        runner = SimpleNamespace(calls=0)
-
-        def get_stats():
-            runner.calls += 1
-            stats = IntervalStats()
-            stats.increase_counter("blocks", 1)
-            return stats
-
-        runner.get_stats = get_stats
-        with patch(f"{_TELEMETRY}.time.monotonic", lambda: clock[0]):
+        stats.increase_counter("blocks", 2, ("deliver",))
+        stats.increase_counter("blocks", 3, ("deliver",))
+        stats.set_gauge("pins", 7)
+        for seconds in (0.5, 0.25):
+            stats.observe_histogram("seconds", seconds, ("transfer", "ok"))
+        runner = Mock()
+        runner.get_stats.side_effect = [stats, IntervalStats(), RuntimeError("boom")]
+        with patch(f"{_TELEMETRY}.time") as clock, self.assertLogs(_TELEMETRY) as logs:
+            clock.monotonic.side_effect = [100.0, 104.9, 105.0, 106.0, 200.0]
             log = TelemetryLog(rank=3)
-            with self.assertLogs(_TELEMETRY, "INFO") as logs:
-                for now in (101.0, 104.9, 105.0, 107.0):
-                    clock[0] = now
-                    log.maybe_log(runner)
-                log.maybe_log(runner, force=True)
-        self.assertEqual(runner.calls, 2)
+            # Throttled, due, forced but empty, failing, then disabled.
+            for force in (False, False, True, False, True):
+                log.maybe_log(runner, force=force)
+        self.assertEqual(runner.get_stats.call_count, 3)
+        line, disabled = (record.getMessage() for record in logs.records)
+        self.assertEqual(disabled, "KVCR telemetry logging disabled after failure")
+        prefix, values = line.split(" stats=")
+        self.assertEqual(prefix, "KVCR telemetry rank=3 interval_s=5.000000")
         self.assertEqual(
-            [line.split(" stats=")[0].split("telemetry ")[1] for line in logs.output],
-            ["rank=3 interval_s=5.000000", "rank=3 interval_s=2.000000"],
+            json.loads(values),
+            {
+                "blocks[deliver].counter": 5,
+                "pins[].gauge": 7,
+                "seconds[transfer,ok].count": 2,
+                "seconds[transfer,ok].sum": 0.75,
+                "seconds[transfer,ok].max": 0.5,
+            },
         )
 
 
