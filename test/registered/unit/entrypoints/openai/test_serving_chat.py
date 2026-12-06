@@ -7497,6 +7497,31 @@ class TestQwen4Serving(CustomTestCase):
             "off",
         ),
         ({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}, None, "high"),
+        (
+            {
+                "chat_template_kwargs": {"enable_thinking": True},
+                "reasoning_effort": "off",
+            },
+            None,
+            "high",
+        ),
+        # Template effort overrides the toggle inferred from the request effort.
+        (
+            {
+                "reasoning_effort": "low",
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+            },
+            {"reasoning_effort": "high"},
+            "off",
+        ),
+        (
+            {
+                "reasoning_effort": "off",
+                "chat_template_kwargs": {"reasoning_effort": "high"},
+            },
+            {"enable_thinking": False},
+            "high",
+        ),
         # Server defaults only fill what the request left unset.
         ({}, {"reasoning_effort": "low"}, "low"),
         ({}, {"enable_thinking": False}, "off"),
@@ -7505,6 +7530,27 @@ class TestQwen4Serving(CustomTestCase):
         ({"thinking": {"type": "disabled"}}, {"reasoning_effort": "high"}, "off"),
         ({"thinking": {"type": "enabled"}}, {"reasoning_effort": "low"}, "low"),
         ({"thinking": {"type": "enabled"}}, {"reasoning_effort": "off"}, "high"),
+        (
+            {"thinking": {"type": "enabled"}, "reasoning_effort": "off"},
+            {"reasoning_effort": "low"},
+            "low",
+        ),
+        (
+            {
+                "chat_template_kwargs": {"enable_thinking": True},
+                "reasoning_effort": 0.0,
+            },
+            {"reasoning_effort": "off"},
+            "high",
+        ),
+        (
+            {
+                "thinking": {"type": "disabled"},
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+            },
+            None,
+            "off",
+        ),
     )
 
     def test_thinking_inputs_reach_template_and_parser_as_one_effort(self):
@@ -7519,11 +7565,11 @@ class TestQwen4Serving(CustomTestCase):
                     chat = self._chat(tokenizer, defaults=defaults)
                     render = Mock(wraps=self.tm.tokenizer.apply_chat_template)
                     self.tm.tokenizer.apply_chat_template = render
-                    request = ChatCompletionRequest(
-                        model="x", messages=self.MESSAGES, **copy.deepcopy(body)
+                    request = ChatCompletionRequest.model_validate(
+                        {"model": "x", "messages": self.MESSAGES, **copy.deepcopy(body)}
                     )
 
-                    chat._process_messages(request, is_multimodal=False)
+                    adapted, request = chat._convert_to_internal_request(request)
 
                     kwargs = render.call_args.kwargs
                     self.assertEqual(kwargs.get("reasoning_effort"), effort)
@@ -7534,7 +7580,72 @@ class TestQwen4Serving(CustomTestCase):
                     self.assertIs(
                         chat._get_reasoning_from_request(request), effort != "off"
                     )
+                    self.assertIs(adapted.require_reasoning, effort != "off")
                     self.assertIs(request.skip_special_tokens, False)
+
+    def test_contradictory_thinking_settings_survive_conversion(self):
+        """Request conversion must validate explicit toggles against template effort."""
+        cases = (
+            {
+                "chat_template_kwargs": {
+                    "enable_thinking": False,
+                    "reasoning_effort": "high",
+                }
+            },
+            {
+                "chat_template_kwargs": {
+                    "enable_thinking": True,
+                    "reasoning_effort": "off",
+                }
+            },
+            {
+                "thinking": {"type": "disabled"},
+                "chat_template_kwargs": {"reasoning_effort": "high"},
+            },
+            {
+                "thinking": {"type": "enabled"},
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+            },
+            {
+                "reasoning": {"enabled": True},
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+            },
+            {
+                "reasoning_effort": "off",
+                "chat_template_kwargs": {
+                    "enable_thinking": False,
+                    "reasoning_effort": "high",
+                },
+            },
+        )
+        for tokenizer, parser in ((Qwen4TokenizerFake(), None), (None, "qwen4")):
+            chat = self._chat(tokenizer, reasoning_parser=parser)
+            for body in cases:
+                with self.subTest(body=body, native=tokenizer is not None):
+                    request = ChatCompletionRequest.model_validate(
+                        {"model": "x", "messages": self.MESSAGES, **copy.deepcopy(body)}
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "Conflicting thinking settings for Qwen4"
+                    ):
+                        chat._convert_to_internal_request(request)
+
+    def test_explicit_thinking_conflict_returns_bad_request(self):
+        chat = self._chat(Qwen4TokenizerFake())
+        request = ChatCompletionRequest.model_validate(
+            {
+                "model": self.tm.served_model_name,
+                "messages": self.MESSAGES,
+                "chat_template_kwargs": {
+                    "enable_thinking": True,
+                    "reasoning_effort": "off",
+                },
+            }
+        )
+
+        response = asyncio.run(chat.handle_request(request, raw_request=None))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b"Conflicting thinking settings for Qwen4", response.body)
 
     def test_anthropic_disabled_thinking_with_an_effort_turns_thinking_off(self):
         chat = self._chat(Qwen4TokenizerFake(), defaults={"reasoning_effort": "high"})
@@ -7558,13 +7669,9 @@ class TestQwen4Serving(CustomTestCase):
         self.assertEqual(render.call_args.kwargs["reasoning_effort"], "off")
         self.assertFalse(chat._get_reasoning_from_request(request))
 
-    def test_contradictory_or_unknown_template_kwargs_are_rejected(self):
-        """Template kwargs are the client's final word, so a pair the Qwen4
-        encoder rejects is an error rather than silently rewritten."""
+    def test_invalid_thinking_template_kwargs_are_rejected(self):
         chat = self._chat(Qwen4TokenizerFake())
         for template_kwargs in (
-            {"enable_thinking": True, "reasoning_effort": "off"},
-            {"enable_thinking": False, "reasoning_effort": "high"},
             {"enable_thinking": "false"},
             {"reasoning_effort": "turbo"},
             {"reasoning_effort": True},
@@ -7576,7 +7683,7 @@ class TestQwen4Serving(CustomTestCase):
                 model="x", messages=self.MESSAGES, chat_template_kwargs=template_kwargs
             )
             with self.subTest(**template_kwargs), self.assertRaises(ValueError):
-                chat._process_messages(request, is_multimodal=False)
+                chat._convert_to_internal_request(request)
 
     def test_keys_the_tokenizer_does_not_take_stay_on_the_request(self):
         """The reasoning parser and sampling params read their own keys from
@@ -7618,10 +7725,24 @@ class TestQwen4Serving(CustomTestCase):
         request = ChatCompletionRequest(
             model="x", messages=self.MESSAGES, reasoning_effort="medium"
         )
-        chat._process_messages(request, is_multimodal=False)
+        chat._convert_to_internal_request(request)
 
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertEqual(kwargs["reasoning_effort"], "high")
+        request = ChatCompletionRequest.model_validate(
+            {
+                "model": "x",
+                "messages": self.MESSAGES,
+                "chat_template_kwargs": {
+                    "enable_thinking": True,
+                    "reasoning_effort": "off",
+                },
+            }
+        )
+        with self.assertRaisesRegex(
+            ValueError, "Conflicting thinking settings for Qwen4"
+        ):
+            chat._convert_to_internal_request(request)
 
     def test_compat_template_takes_thinking_history_as_reasoning_content(self):
         chat = self._chat()
