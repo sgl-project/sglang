@@ -265,13 +265,19 @@ def _native_embedding_spec(
 
 
 def _classification_spec(
-    *, family: str, task: EmbeddingTask, requires_embedding_flag: bool
+    *,
+    family: str,
+    task: EmbeddingTask,
+    requires_embedding_flag: bool,
+    encoder_only: bool = False,
 ) -> EmbeddingModelSpec:
     return EmbeddingModelSpec(
         family=family,
         task=task,
         execution=EmbeddingExecution.CLASSIFICATION,
-        attention=AttentionPattern.NONE,
+        attention=AttentionPattern.BIDIRECTIONAL
+        if encoder_only
+        else AttentionPattern.NONE,
         pooling=PoolingStrategy.MODEL_DEFINED,
         normalize=False,
         postprocessor="model_defined",
@@ -280,8 +286,11 @@ def _classification_spec(
         supports_token_embeddings=False,
         supports_multimodal=False,
         requires_embedding_flag=requires_embedding_flag,
-        auto_enable_embedding=False,
-        bidirectional_attention=False,
+        auto_enable_embedding=encoder_only,
+        bidirectional_attention=encoder_only,
+        encoder_only_attention=encoder_only,
+        safe_disable_radix_cache=encoder_only,
+        safe_disable_chunked_prefill=encoder_only,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
     )
 
@@ -327,6 +336,17 @@ def resolved_embedding_plan(
     }
 
 
+def uses_deberta_classifier(architectures: Sequence[str] | None) -> bool:
+    arch = "DebertaV2ForSequenceClassification"
+    if not architectures or arch not in architectures:
+        return False
+    if architectures[0] == arch:
+        return True
+    from sglang.srt.models.registry import ModelRegistry
+
+    return ModelRegistry.resolve_model_cls(list(architectures))[1] == arch
+
+
 def resolve_embedding_model_spec(
     architectures: Sequence[str] | None,
     *,
@@ -341,6 +361,13 @@ def resolve_embedding_model_spec(
     allowing model-specific support to be added in one location.
     """
 
+    if uses_deberta_classifier(architectures):
+        return _classification_spec(
+            family="sequence_classification",
+            task=EmbeddingTask.CLASSIFY,
+            requires_embedding_flag=False,
+            encoder_only=True,
+        )
     architecture_set = set(architectures or ())
 
     if "EmbeddingGemma2Model" in architecture_set:
