@@ -335,7 +335,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 self._logged_fused_gdn_commit_backend = True
                 tl_disabled = (
                     os.environ.get("SGL_NPU_DISABLE_TILELANG", "0") == "1"
-                    or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_COMMIT_TILELANG", "0")
+                    or os.environ.get("SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG", "0")
                     == "1"
                 )
                 logger.info(
