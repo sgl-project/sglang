@@ -38,6 +38,16 @@
 #define SUPPORT_CLUSTER false
 #endif
 
+// The ROCm tuning here and in topk_v2.cuh (one-pass select, extra register tiers,
+// non-temporal loads, the split plan) is measured on MI355X (gfx950) only; other
+// ROCm targets keep the generic ROCm paths. A device-pass macro: the host side asks
+// the device instead (SplitResources).
+#if defined(USE_ROCM) && defined(__gfx950__)
+#define SGL_TOPK_GFX950 1
+#else
+#define SGL_TOPK_GFX950 0
+#endif
+
 #if SUPPORT_CLUSTER
 #include <sgl_kernel/math.cuh>
 
@@ -623,6 +633,23 @@ struct TopKRadixBase : TopKConfig {
     }
   }
 
+  /// Read-once scores (gfx950): a non-temporal load, so a row that is never
+  /// re-read does not displace cache lines another pass still wants.
+  SGL_DEVICE static void load_scores_once(vec_t& v, const score_t* in, int64_t vi) {
+#if SGL_TOPK_GFX950
+    if constexpr (std::is_same_v<score_t, float> && kVecSize == 4) {
+      using F4 = float __attribute__((ext_vector_type(4)));
+      const F4 r = __builtin_nontemporal_load(reinterpret_cast<const F4*>(in) + vi);
+      v[0] = r.x;
+      v[1] = r.y;
+      v[2] = r.z;
+      v[3] = r.w;
+      return;
+    }
+#endif
+    load_scores(v, in, vi);
+  }
+
   struct Smem {
     uint32_t count_eq;
     uint32_t count_gt;
@@ -723,8 +750,10 @@ struct TopKRadixBase : TopKConfig {
 
   /// Finds the coarse bin holding the topk-th largest of `seq_len` scores in
   /// smem->histogram and calls fn(bin) on the one thread that owns it. Block-wide.
-  template <typename Smem, typename Fn>
-  SGL_DEVICE static void find_threshold(const uint32_t topk, const uint32_t seq_len, Smem* smem, Fn fn) {
+  /// kTotalFromHist counts against the histogram's own total instead of seq_len,
+  /// for a histogram that is exact only from the threshold bin up.
+  template <bool kTotalFromHist = false, typename Smem, typename Fn>
+  SGL_DEVICE static void find_threshold(const uint32_t topk, const uint32_t seq_len_, Smem* smem, Fn fn) {
     const auto tx = threadIdx.x;
     // the histogram's own size: the cluster path may bin finer than this base
     constexpr uint32_t kItems = sizeof(Smem::histogram) / sizeof(uint32_t) / kBlockSize;
@@ -749,6 +778,8 @@ struct TopKRadixBase : TopKConfig {
 
     const auto lane_warp_sum = smem->warp_sum[lane_id];
     const auto warp_prefix_sum = warp::reduce_sum(lane_id < warp_id ? lane_warp_sum : 0);
+    uint32_t seq_len = seq_len_;
+    if constexpr (kTotalFromHist) seq_len = warp::reduce_sum(lane_warp_sum);
     const auto exc_sum = static_cast<int32_t>(warp_prefix_sum + warp_exc_sum);
     const auto remained = static_cast<int32_t>(seq_len - topk - exc_sum);
     // only 1 lane will execute this
@@ -1008,7 +1039,7 @@ struct TopKRegister : TopKRadixBase<12> {
 #pragma unroll
     for (uint32_t i = 0; i < kLocalVecs; ++i) {
       const auto vi = tx + kBlockSize * i;
-      if (vi < num_full) load_scores(local_vecs[i], in, vi);
+      if (vi < num_full) load_scores_once(local_vecs[i], in, vi);
     }
 
     const auto tail_start = (problem.seq_len - 1) % kVecSize + 1;
@@ -1210,6 +1241,182 @@ struct TopKStreaming : TopKRadixBase<12> {
     handle_staged_ties(problem, smem);
   }
 };
+
+#if SGL_TOPK_GFX950
+// ---------------------------------------------------------------------------
+// One-pass streaming path (gfx950): TopKStreaming without the second read of the row.
+// The row is scanned in segments of kSegElems scores held in registers. After each
+// segment the running histogram gives the bin of the k-th largest score seen so far;
+// its lower edge bounds the row's final threshold-bin edge from below (the k-th
+// largest only grows as the row is read), so every score at or above it is kept as a
+// candidate in LDS. The final collect pass then reads the candidates instead of the
+// row: they hold every score >= the final bin's lower edge, so the selection is the
+// one TopKStreaming makes. A candidate overflow falls back to the global rescan.
+// ---------------------------------------------------------------------------
+struct TopKStreamingOnePass : TopKStreaming {
+  using Base = TopKStreaming;
+  static constexpr uint32_t kSegVecs = 4;                        // vectors per thread per segment
+  static constexpr uint32_t kSegStride = kBlockSize * kSegVecs;  // vectors per segment
+  static constexpr uint32_t kCandCap = 4096;
+
+  struct Smem : Base::Smem {
+    uint32_t cand_count;
+    uint32_t thr_bin;  // threshold bin of the scores seen so far
+    float cand_val[kCandCap];
+    uint32_t cand_idx[kCandCap];
+  };
+
+  template <bool kUsePDL>
+  SGL_DEVICE static void forward(TopKProblem problem, void* _smem) {
+    const auto tx = threadIdx.x;
+    const auto smem = static_cast<Smem*>(_smem);
+    // The candidate bound assumes every histogrammed score is a real one.
+    if (problem.input_start != 0) return Base::forward<kUsePDL>(problem, _smem);
+
+    init_histogram(smem->histogram, tx);
+    if (tx == 0) {
+      smem->count_eq = 0;
+      smem->count_gt = 0;
+      smem->cand_count = 0;
+    }
+    __syncthreads();
+    PDLWaitPrimary<kUsePDL>();
+    // Scores in bins below the running threshold bin can never reach the final one
+    // (it only grows), so they skip the histogram atomic. Their count is folded into
+    // bin 0, which then lies below every bin find_threshold can return.
+    uint32_t bound_bin = 0;
+    float bound = 0.0f;
+
+    const auto in = assume_global(problem.in);
+    const uint32_t seq_len = problem.seq_len;
+    const uint32_t num_vecs = div_ceil(seq_len, kVecSize);
+    const auto topk = problem.topk;
+
+    vec_t cur[kSegVecs], nxt[kSegVecs];
+#pragma unroll
+    for (uint32_t i = 0; i < kSegVecs; ++i) {
+      const auto vi = tx + kBlockSize * i;
+      if (vi < num_vecs) load_scores_once(cur[i], in, vi);
+    }
+    // The threshold is searched only after segments 0, 3, 15, 63, ... and the last one
+    // (each a find_threshold round and three block barriers). A stale (lower) bound
+    // only admits more candidates and histogram atomics: the final search sees the
+    // whole histogram, and every score at or above it was appended. The candidates
+    // stay a few times topk per 4x of the scores seen, and an overflow rescans.
+    uint32_t seg_id = 0;
+#pragma unroll 1
+    for (uint32_t seg = 0; seg < num_vecs; seg += kSegStride, ++seg_id) {
+      const uint32_t next = seg + kSegStride;
+      const bool search = next >= num_vecs || ((seg_id & (seg_id + 1)) == 0 && __popc(seg_id) % 2 == 0);
+      if (next < num_vecs) {
+#pragma unroll
+        for (uint32_t i = 0; i < kSegVecs; ++i) {
+          const auto vi = next + tx + kBlockSize * i;
+          if (vi < num_vecs) load_scores_once(nxt[i], in, vi);
+        }
+      }
+      uint32_t skipped = 0;
+#pragma unroll
+      for (uint32_t i = 0; i < kSegVecs; ++i) {
+        const auto vi = seg + tx + kBlockSize * i;
+        // A below-bound score counted in its own bin is as exact as one folded into
+        // bin 0, so the filter tests whole vectors: one branch per vector. fmaxf drops
+        // a NaN, so a skipped vector's NaN is counted in bin 0, where TopKStreaming bins
+        // it above +inf and never collects it. Non-finite scores can be selected
+        // differently from main; the indexer's logits are finite.
+        const float vmax = fmaxf(fmaxf(cur[i][0], cur[i][1]), fmaxf(cur[i][2], cur[i][3]));
+        const bool full = (vi + 1) * kVecSize <= seq_len;
+        if (full && extract_coarse_bin<kHistBits>(vmax) < bound_bin) {
+          skipped += kVecSize;
+        } else {
+#pragma unroll
+          for (uint32_t j = 0; j < kVecSize; ++j) {
+            if (vi * kVecSize + j < seq_len) atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits>(cur[i][j])], 1);
+          }
+        }
+      }
+      if (seg != 0) {  // bound_bin is 0 in the first segment: nothing skipped
+        skipped = warp::reduce_sum(skipped);
+        if (tx % kWarpSize == 0 && skipped != 0) atomicAdd(&smem->histogram[0], skipped);
+      }
+      if (search) {
+        const uint32_t seen = min(seq_len, next * kVecSize);
+        __syncthreads();
+        find_threshold(topk, seen, smem, [&](uint32_t threshold_bin) {
+          const auto [v_lo, v_hi] = coarse_bin_bounds<kHistBits>(threshold_bin);
+          smem->v_hi = v_hi;
+          smem->v_lo = v_lo;
+          smem->thr_bin = threshold_bin;
+          if constexpr (kExact) smem->thr_count = smem->histogram[threshold_bin];
+        });
+        bound = smem->v_lo;
+        bound_bin = smem->thr_bin;
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kSegVecs; ++i) {
+        const auto vi = seg + tx + kBlockSize * i;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j) {
+          const auto idx = vi * kVecSize + j;
+          if (idx < seq_len && cur[i][j] >= bound) {
+            const auto pos = atomicAdd(&smem->cand_count, 1u);
+            if (pos < kCandCap) {
+              smem->cand_val[pos] = cur[i][j];
+              smem->cand_idx[pos] = idx;
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kSegVecs; ++i)
+        cur[i] = nxt[i];
+    }
+
+    // The last find_threshold saw the whole row: these are TopKStreaming's edges.
+    const auto v_hi = smem->v_hi;
+    const auto v_lo = smem->v_lo;
+    const bool zero_bin = kExact && zero_bin_shortcut(v_lo);
+    if constexpr (kExact) {
+      if (!zero_bin && smem->thr_count > kMaxNumTie) [[unlikely]] {
+        __syncthreads();  // the candidate appends are done before refine_hist overlays nothing they use
+        return collect_overflow(problem, smem, v_lo, v_hi);
+      }
+    }
+    if (zero_bin && tx == 0) smem->tie_nonzero = 0;
+    __syncthreads();  // candidates and tie_nonzero are visible
+
+    const auto collect = [&](float val, uint32_t idx) {
+      if (val >= v_hi) {
+        const auto pos = atomicAdd(&smem->count_gt, 1);
+        if (pos < topk) [[likely]] {
+          problem.emit(pos, idx);
+        }
+      } else if (val >= v_lo) {
+        const auto pos = atomicAdd(&smem->count_eq, 1);
+        if (zero_bin && __float_as_uint(val) != 0u) atomicOr(&smem->tie_nonzero, 1u);
+        if (pos < kMaxNumTie) [[likely]] {
+          smem->tie_values[pos] = {val, idx};
+        }
+      }
+    };
+    const auto num_cand = smem->cand_count;
+    if (num_cand <= kCandCap) [[likely]] {
+      for (uint32_t t = tx; t < num_cand; t += kBlockSize)
+        collect(smem->cand_val[t], smem->cand_idx[t]);
+    } else {
+      for_each_input(problem.in, seq_len, collect);
+    }
+
+    __syncthreads();
+    if constexpr (kExact) {
+      if (smem->count_eq > kMaxNumTie && (!zero_bin || smem->tie_nonzero != 0)) [[unlikely]] {
+        refine_ties_cold(problem, smem, v_lo, v_hi, smem->count_eq);
+      }
+    }
+    handle_staged_ties(problem, smem);
+  }
+};
+#endif  // SGL_TOPK_GFX950
 
 // ---------------------------------------------------------------------------
 // Cluster path: very long seq_len, small batch. `kClusterSize` blocks cooperate
