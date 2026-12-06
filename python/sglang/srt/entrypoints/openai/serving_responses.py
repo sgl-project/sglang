@@ -528,9 +528,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         ):
             return self.create_error_response(
                 "web_search requires a browser backend. Set EXA_API_KEY on the "
-                "SGLang server to enable native Exa-backed web search, or "
-                "configure a browser MCP tool server. Create an Exa API key at "
-                "https://dashboard.exa.ai/api-keys."
+                "SGLang server, set SGLANG_WEB_SEARCH_PROVIDER=parallel and "
+                "PARALLEL_API_KEY, or configure a browser MCP tool server."
             )
 
         if (

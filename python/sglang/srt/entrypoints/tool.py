@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import orjson
 
@@ -9,6 +9,7 @@ from sglang.srt.entrypoints.search.exa_client import (
     ExaClient,
     ExaSearchConfig,
 )
+from sglang.srt.entrypoints.search.parallel_client import ParallelClient
 from sglang.srt.environ import envs
 from sglang.srt.utils import print_info_once, print_warning_once
 
@@ -25,21 +26,44 @@ class Tool(ABC):
         pass
 
 
-class HarmonyBrowserTool(Tool):
-    def __init__(self, client: ExaClient | None = None):
-        self.enabled = True
-        if client is not None:
-            self.exa_client = client
-            print_info_once("Browser tool initialized")
-            return
+class BrowserSearchBackend(Protocol):
+    """Return results with URLs, titles, and optional highlights or page text."""
 
+    async def search(self, query: str) -> dict[str, Any]: ...
+
+    async def contents(self, urls: list[str]) -> dict[str, Any]: ...
+
+    async def close(self) -> None: ...
+
+
+def _create_browser_backend() -> BrowserSearchBackend | None:
+    provider = envs.SGLANG_WEB_SEARCH_PROVIDER.get()
+    if provider in (None, "exa"):
         api_key = envs.EXA_API_KEY.get()
+        if api_key:
+            return ExaClient(api_key, config=ExaSearchConfig.from_env())
+        if provider is None:
+            return None
+        raise ValueError("EXA_API_KEY is required when SGLANG_WEB_SEARCH_PROVIDER=exa")
+    if provider == "parallel":
+        api_key = envs.PARALLEL_API_KEY.get()
         if not api_key:
-            self.enabled = False
+            raise ValueError(
+                "PARALLEL_API_KEY is required when SGLANG_WEB_SEARCH_PROVIDER=parallel"
+            )
+        return ParallelClient(api_key)
+    raise ValueError("SGLANG_WEB_SEARCH_PROVIDER must be 'exa' or 'parallel'")
+
+
+class HarmonyBrowserTool(Tool):
+    def __init__(self, client: BrowserSearchBackend | None = None):
+        if client is None:
+            client = _create_browser_backend()
+        self.enabled = client is not None
+        if client is None:
             print_warning_once("EXA_API_KEY is not set, browsing is disabled")
             return
-
-        self.exa_client = ExaClient(api_key, config=ExaSearchConfig.from_env())
+        self.client = client
         print_info_once("Browser tool initialized")
 
     async def get_result(self, context: "ConversationContext") -> Any:
@@ -68,12 +92,12 @@ class HarmonyBrowserTool(Tool):
             query = args.get("query")
             if not query:
                 raise ValueError("browser.search requires a query")
-            data = await self.exa_client.search(query)
+            data = await self.client.search(query)
             return self._format_search_results(context, query, data)
 
         if recipient == "browser.open":
             url = self._resolve_url(context, args)
-            data = await self.exa_client.contents([url])
+            data = await self.client.contents([url])
             return self._format_page_contents(context, url, data)
 
         if recipient == "browser.find":
@@ -85,10 +109,10 @@ class HarmonyBrowserTool(Tool):
         raise ValueError(f"Unknown browser action: {recipient}")
 
     def _browser_state(self, context: "ConversationContext") -> dict[str, Any]:
-        state = getattr(context, "_sglang_exa_browser_state", None)
+        state = getattr(context, "_sglang_browser_state", None)
         if state is None:
             state = {"pages": {}, "page_text": {}}
-            setattr(context, "_sglang_exa_browser_state", state)
+            setattr(context, "_sglang_browser_state", state)
         return state
 
     def _format_search_results(
@@ -101,7 +125,7 @@ class HarmonyBrowserTool(Tool):
         results = data.get("results") or []
         request_id = data.get("requestId")
         if request_id:
-            logger.debug("Exa search request id: %s", request_id)
+            logger.debug("Browser search request id: %s", request_id)
         lines = [f"Search results for: {query}"]
         lines.append("Use browser.open with the cursor number to inspect a result.")
 
@@ -159,14 +183,14 @@ class HarmonyBrowserTool(Tool):
             text = state["page_text"].get(cursor)
             if text is None:
                 url = self._resolve_url(context, args)
-                data = await self.exa_client.contents([url])
+                data = await self.client.contents([url])
                 self._format_page_contents(context, url, data)
                 text = state["page_text"].get(cursor, "")
             return self._format_matches(pattern, text)
 
         if args.get("url"):
             url = self._resolve_url(context, args)
-            data = await self.exa_client.contents([url])
+            data = await self.client.contents([url])
             results = data.get("results") or []
             if not results:
                 return f"No page contents returned for {url}."
