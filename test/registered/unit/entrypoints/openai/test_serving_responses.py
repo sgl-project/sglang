@@ -344,6 +344,77 @@ class InputMessageConstructionTestCase(CustomTestCase):
         )
 
 
+class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
+    def _create_responses_sampling_params(self, serving, **sampling):
+        serving.default_chat_template_kwargs = None
+        rendered = MessageProcessingResult(
+            prompt="prompt",
+            prompt_ids=[1, 2, 3],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+        captured = {}
+
+        async def fake_generate(
+            request_id,
+            request_prompt,
+            adapted_request,
+            sampling_params,
+            context,
+            **kwargs,
+        ):
+            captured["sampling_params"] = sampling_params
+            context.append_output(
+                {
+                    "text": "done",
+                    "meta_info": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 1,
+                        "cached_tokens": 0,
+                    },
+                }
+            )
+            yield context
+
+        serving._generate_with_builtin_tools = fake_generate
+        request = ResponsesRequest(
+            model="x",
+            input="answer",
+            request_id="resp_skip_special",
+            store=False,
+            **sampling,
+        )
+
+        with (
+            patch.object(
+                serving, "_apply_conversation_template", return_value=rendered
+            ),
+            patch(
+                "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
+            ) as parser_cls,
+        ):
+            parser_cls.return_value.parse_non_stream.return_value = (None, "done")
+            response = asyncio.run(serving.create_responses(request))
+
+        self.assertEqual(response.status, "completed")
+        return captured["sampling_params"]
+
+    def test_hy4_dfly_sampling_defaults_and_explicit_policy(self):
+        serving = make_serving()
+        serving.default_sampling_params = {"temperature": 0.9, "top_k": -1}
+        serving.tokenizer_manager.model_config.hf_config.architectures = [
+            "HYV4VLForConditionalGeneration"
+        ]
+        with get_context().override_server_args(speculative_algorithm="DFLY"):
+            default = self._create_responses_sampling_params(serving)
+            self.assertEqual((default["temperature"], default["top_k"]), (0, 1))
+            explicit = self._create_responses_sampling_params(serving, temperature=0.9)
+            self.assertEqual((explicit["temperature"], explicit["top_k"]), (0.9, -1))
+
+
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):
     # Every field is delimited, so the template gives no field to the JSON.
     TEMPLATE = {
