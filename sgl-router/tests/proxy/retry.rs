@@ -239,9 +239,9 @@ async fn retry_backs_off_before_the_next_attempt() {
     );
 }
 
-/// Client errors and the default single attempt are never retried.
+/// Client errors and a single attempt are never retried.
 #[tokio::test]
-async fn client_errors_and_the_default_are_not_retried() {
+async fn client_errors_and_a_single_attempt_are_not_retried() {
     for reorg in [false, true] {
         for (status, max_attempts) in [
             (StatusCode::BAD_REQUEST, 3),

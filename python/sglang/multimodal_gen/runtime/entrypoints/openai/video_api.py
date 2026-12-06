@@ -117,6 +117,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "enable_cache_dit",
     "quality",
     "skip_softmax_params",
+    "step_precision",
     "ulysses_comm_quantization",
 )
 
@@ -283,6 +284,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
             request, "attention_backend_override"
         ),
         "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        "step_precision": request_extra_value(request, "step_precision"),
         "ulysses_comm_quantization": request_extra_value(
             request, "ulysses_comm_quantization"
         ),

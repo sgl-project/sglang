@@ -310,6 +310,7 @@ async def generations(
                 request, "attention_backend_override"
             ),
             skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
+            step_precision=request_extra_value(request, "step_precision"),
             ulysses_comm_quantization=request_extra_value(
                 request, "ulysses_comm_quantization"
             ),
