@@ -461,11 +461,11 @@ SGLang supports three grammar backends:
 
 `--grammar-backend none` turns constrained decoding off.
 
-If instead you want to initialize the Outlines backend, you can use `--grammar-backend outlines` flag:
+Start a server with XGrammar to run the JSON schema, regular expression, EBNF, and Lark examples below.
 
 ```bash Command
 python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
---port 30000 --host 0.0.0.0 --grammar-backend [xgrammar|outlines|llguidance|none] # default: xgrammar
+  --port 30000 --host 0.0.0.0 --grammar-backend xgrammar
 ```
 
 ```python Example
@@ -481,7 +481,7 @@ json_schema = json.dumps({
     "required": ["name", "population"],
 })
 
-# JSON (works with both Outlines and XGrammar)
+# JSON schema
 response = requests.post(
     "http://localhost:30000/generate",
     json={
