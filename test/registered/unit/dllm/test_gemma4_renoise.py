@@ -1,8 +1,10 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+import sglang.srt.dllm.algorithm.gemma4_renoise as gemma4_renoise
 from sglang.srt.dllm.algorithm.gemma4_renoise import Gemma4Renoise, _sample_denoiser
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -92,6 +94,32 @@ class _FakeRunner:
 
 
 class TestGemma4Renoise(unittest.TestCase):
+    def test_use_split_denoiser_statistics_capability_and_platform_gate(self):
+        logits = torch.zeros(2, 16, 65536, dtype=torch.float32)
+        temperatures = torch.ones(2, dtype=torch.float32)
+        for capability in ((8, 0), (8, 9), (9, 0), (10, 0), (12, 0)):
+            with self.subTest(capability=capability), patch.object(
+                gemma4_renoise, "_is_cuda", True
+            ), patch.object(
+                gemma4_renoise.torch.cuda,
+                "get_device_capability",
+                return_value=capability,
+            ):
+                self.assertTrue(
+                    gemma4_renoise._use_split_denoiser_statistics(logits, temperatures)
+                )
+        for cuda, capability in ((True, (7, 5)), (False, (9, 4))):
+            with self.subTest(cuda=cuda, capability=capability), patch.object(
+                gemma4_renoise, "_is_cuda", cuda
+            ), patch.object(
+                gemma4_renoise.torch.cuda,
+                "get_device_capability",
+                return_value=capability,
+            ):
+                self.assertFalse(
+                    gemma4_renoise._use_split_denoiser_statistics(logits, temperatures)
+                )
+
     def _initialize(self, algorithm, batch, vocab_size=4, hidden_size=3):
         weight = torch.arange(vocab_size * hidden_size, dtype=torch.float32).view(
             vocab_size, hidden_size
