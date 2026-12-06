@@ -51,10 +51,19 @@ def _jit_moe_wna16_marlin_module(
     )
 
 
-def _is_fe2m1(b_q_type: ScalarType) -> bool:
-    from sgl_kernel.scalar_type import scalar_types
+_FE2M1: Optional[ScalarType] = None
 
-    return b_q_type == scalar_types.float4_e2m1f
+
+def _is_fe2m1(b_q_type: ScalarType) -> bool:
+    # Runs on every GEMM call: callers pass the scalar_types constant, so an
+    # identity check decides FP4, and integer types (exponent 0) never reach the
+    # full dataclass comparison.
+    global _FE2M1
+    if _FE2M1 is None:
+        from sgl_kernel.scalar_type import scalar_types
+
+        _FE2M1 = scalar_types.float4_e2m1f
+    return b_q_type is _FE2M1 or (b_q_type.exponent != 0 and b_q_type == _FE2M1)
 
 
 def _or_empty(
