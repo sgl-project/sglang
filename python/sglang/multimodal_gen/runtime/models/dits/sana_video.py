@@ -14,6 +14,7 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     fused_depthwise_conv3x3_bias_glu,
     fused_interleaved_rope_fp64,
+    fused_relu_interleaved_rope_fp64,
     tensors_equal,
     try_sana_video_linear_attention,
 )
@@ -42,6 +43,9 @@ _is_cuda = current_platform.is_cuda()
 logger = init_logger(__name__)
 
 _SANA_VIDEO_ROPE = BitExactFusionGate("SANA-Video fused RoPE")
+_SANA_VIDEO_POSITIVE_ROPE = BitExactFusionGate(
+    "SANA-Video ReLU and RoPE", per_signature=True
+)
 _SANA_VIDEO_DEPTHWISE_GLU = BitExactFusionGate(
     "SANA-Video fused depthwise GLU", per_signature=True
 )
@@ -84,6 +88,51 @@ def apply_interleaved_rotary_emb_pair(
             logger=logger,
         )
     return reference()
+
+
+def _positive_and_rotated_qk(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    freqs_cos: torch.Tensor,
+    freqs_sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def reference():
+        positive_q, positive_k = F.relu(query), F.relu(key)
+        rotated_q, rotated_k = apply_interleaved_rotary_emb_pair(
+            positive_q, positive_k, freqs_cos, freqs_sin
+        )
+        return positive_q, positive_k, rotated_q, rotated_k
+
+    if (
+        not _is_cuda
+        or not query.is_cuda
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or query.dtype is not torch.bfloat16
+        or key.dtype is not query.dtype
+        or freqs_cos.dtype is not torch.float64
+        or freqs_sin.dtype is not torch.float64
+        or query.device != key.device
+        or freqs_cos.device != query.device
+        or freqs_sin.device != query.device
+        or not all(t.is_contiguous() for t in (query, key, freqs_cos, freqs_sin))
+        or query.storage_offset() % 2
+        or key.storage_offset() % 2
+        or query.ndim != 4
+        or query.shape != key.shape
+        or query.numel() == 0
+        or query.shape[-1] % 2
+        or freqs_cos.shape != (1, query.shape[1], 1, query.shape[3])
+        or freqs_sin.shape != freqs_cos.shape
+    ):
+        return reference()
+    return _SANA_VIDEO_POSITIVE_ROPE.run(
+        lambda: fused_relu_interleaved_rope_fp64(query, key, freqs_cos, freqs_sin),
+        reference,
+        sig=(query.device, query.shape),
+        equal=tensors_equal,
+        logger=logger,
+    )
 
 
 class SanaVideoRotaryPosEmbed(nn.Module):
@@ -299,9 +348,7 @@ class SanaVideoLinearAttention(nn.Module):
         )
         value = value.view(batch_size, sequence_length, self.num_heads, self.head_dim)
 
-        query = F.relu(query)
-        key = F.relu(key)
-        query_rotate, key_rotate = apply_interleaved_rotary_emb_pair(
+        query, key, query_rotate, key_rotate = _positive_and_rotated_qk(
             query, key, *rotary_emb
         )
 
