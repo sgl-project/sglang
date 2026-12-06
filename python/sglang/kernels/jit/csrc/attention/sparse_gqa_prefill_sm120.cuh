@@ -24,6 +24,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -273,10 +274,10 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
     const uint32_t packed_a = pack_bf16(p_a_high, p_a_low);
     const uint32_t packed_b = pack_bf16(p_b_high, p_b_low);
     const int even_source = 8 * pair + (quad >> 1);
-    const uint32_t even_a = __shfl_sync(0xffffffffu, packed_a, even_source);
-    const uint32_t even_b = __shfl_sync(0xffffffffu, packed_b, even_source);
-    const uint32_t odd_a = __shfl_sync(0xffffffffu, packed_a, even_source + 4);
-    const uint32_t odd_b = __shfl_sync(0xffffffffu, packed_b, even_source + 4);
+    const uint32_t even_a = device::warp::broadcast(packed_a, even_source);
+    const uint32_t even_b = device::warp::broadcast(packed_b, even_source);
+    const uint32_t odd_a = device::warp::broadcast(packed_a, even_source + 4);
+    const uint32_t odd_b = device::warp::broadcast(packed_b, even_source + 4);
     const uint32_t even = (quad & 1) ? even_b : even_a;
     const uint32_t odd = (quad & 1) ? odd_b : odd_a;
     const uint32_t probability_low = (even & 0xffffu) | (odd << 16);
