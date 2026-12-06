@@ -4,6 +4,7 @@
 //! Plain and PD forwarding, including load tracking and streaming metrics.
 
 use super::nonempty_header;
+use super::pd_metadata::PrefillMetadata;
 use super::preparation::{
     append_fields, generate_room_id, generate_room_id_for_rank, BootstrapFields, PreparedRequest,
 };
@@ -107,6 +108,9 @@ pub(super) async fn forward_request_grpc(
     let mut duration = None;
     for attempt in 0..ctx.config.proxy.max_attempts.get() {
         if attempt > 0 {
+            if !super::has_untried_worker(ctx, &request.model, &excluded) {
+                break;
+            }
             let deadline = ctx.router_inflight_load.stale_request_timeout();
             let Some(remaining) = deadline.checked_sub(request_started_at.elapsed()) else {
                 break;
@@ -174,6 +178,7 @@ async fn dispatch<T: Transport>(
         decode,
         track_dispatch_timestamps,
     } = workers;
+    let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));
@@ -343,8 +348,9 @@ async fn dispatch<T: Transport>(
         stream_abort,
         decode_slot,
     );
-    // A logprob merge needs prefill's body, so it waits for prefill too.
-    let wait_for_prefill = ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs;
+    // Native metadata computed by prefill must arrive before returning decode's response.
+    let wait_for_prefill =
+        ctx.config.proxy.stream_after_prefill || request.prefill_metadata.requested();
     let dispatch = async {
         match prefill_task {
             Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
@@ -387,6 +393,17 @@ async fn dispatch<T: Transport>(
         decode_url_header,
         retry_excluding,
     })
+}
+
+/// Whether `prefill` answers this request with no decode: the operator opted
+/// in, the engine reports it can, and the request wants at most one token. A
+/// request with no bootstrap fields is then plain to prefill, which samples
+/// its one token, finishes it and caches the prompt.
+fn prefill_answers_alone(ctx: &AppContext, request: &PreparedRequest, prefill: &Worker) -> bool {
+    ctx.config.proxy.one_token_on_prefill_only
+        && prefill.mode() == WorkerMode::Prefill
+        && prefill.prefill_answers_alone()
+        && request.wants_at_most_one_token()
 }
 
 async fn admit_decode(
@@ -521,8 +538,10 @@ impl Transport for Http {
     ) -> Self::Response {
         if request.responder.is_some() {
             super::openai::respond(&mut request.responder, response, streaming).await
-        } else if let Some(prefill_body) = prefill_body.filter(|_| request.merges_input_logprobs) {
-            merge_input_logprobs(&prefill_body, response).await
+        } else if let Some(prefill_body) =
+            prefill_body.filter(|_| request.prefill_metadata.requested())
+        {
+            merge_prefill_metadata(request.prefill_metadata, &prefill_body, response).await
         } else {
             response
         }
@@ -584,32 +603,28 @@ impl Transport for Http {
     }
 }
 
-/// Decode's response with prefill's `meta_info.input_token_logprobs` before
-/// its own. A failure status, or a body without both lists, passes through;
-/// an unreadable decode body is a 502.
-async fn merge_input_logprobs(prefill_body: &[u8], response: Response<Body>) -> Response<Body> {
+/// Buffer the decode body once when the caller requested prefill metadata.
+async fn merge_prefill_metadata(
+    metadata: PrefillMetadata,
+    prefill_body: &[u8],
+    response: Response<Body>,
+) -> Response<Body> {
     if !response.status().is_success() {
         return response;
     }
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
     let Ok(decode_body) = axum::body::to_bytes(body, usize::MAX).await else {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::BAD_GATEWAY;
         return response;
     };
-    let body =
-        prepend_prefill_logprobs(prefill_body, &decode_body).map_or(decode_body, Bytes::from);
+    let body = if let Some(merged) = metadata.merge(prefill_body, &decode_body) {
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        Bytes::from(merged)
+    } else {
+        decode_body
+    };
     Response::from_parts(parts, Body::from(body))
-}
-
-fn prepend_prefill_logprobs(prefill_body: &[u8], decode_body: &[u8]) -> Option<Vec<u8>> {
-    const LOGPROBS: &str = "/meta_info/input_token_logprobs";
-    let prefill: serde_json::Value = serde_json::from_slice(prefill_body).ok()?;
-    let mut decode: serde_json::Value = serde_json::from_slice(decode_body).ok()?;
-    let prefill_logprobs = prefill.pointer(LOGPROBS)?.as_array()?;
-    let decode_logprobs = decode.pointer_mut(LOGPROBS)?.as_array_mut()?;
-    decode_logprobs.splice(0..0, prefill_logprobs.iter().cloned());
-    serde_json::to_vec(&decode).ok()
 }
 
 /// Forwards the shared Generate request to the selected engines.
@@ -1184,11 +1199,54 @@ impl Drop for RequestDurationGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::WorkerSpec;
+    use crate::workers::worker::EngineProfile;
     use axum::http::StatusCode;
+
+    fn worker(mode: WorkerMode, prefill_answers_alone: bool) -> Worker {
+        let spec = WorkerSpec {
+            id: WorkerId("p".into()),
+            url: "http://p:30000".into(),
+            mode,
+            model_ids: vec![ModelId("m".into())],
+            ..Default::default()
+        };
+        let profile = EngineProfile {
+            prefill_answers_alone,
+            ..EngineProfile::from(crate::workers::WireProtocol::default())
+        };
+        Worker::with_cb_config(spec, None, profile)
+    }
+
+    /// Skipping decode needs the operator's flag and a prefill engine that
+    /// reports it can answer alone; an older engine keeps prefill and decode.
+    #[test]
+    fn prefill_answers_alone_needs_the_flag_and_the_engine() {
+        let mut ctx = AppContext::stub();
+        let mut request = PreparedRequest::test_generate(Some(1));
+        let capable = worker(WorkerMode::Prefill, true);
+        assert!(!prefill_answers_alone(&ctx, &request, &capable));
+
+        ctx.config.proxy.one_token_on_prefill_only = true;
+        assert!(prefill_answers_alone(&ctx, &request, &capable));
+        assert!(!prefill_answers_alone(
+            &ctx,
+            &request,
+            &worker(WorkerMode::Prefill, false)
+        ));
+        assert!(!prefill_answers_alone(
+            &ctx,
+            &request,
+            &worker(WorkerMode::Plain, true)
+        ));
+
+        request.output_tokens = Some(2);
+        assert!(!prefill_answers_alone(&ctx, &request, &capable));
+    }
 
     #[tokio::test]
     async fn stream_after_prefill_waits_for_prefill() {
-        let prefill = Arc::new(Worker::new(crate::discovery::WorkerSpec {
+        let prefill = Arc::new(Worker::new(WorkerSpec {
             mode: WorkerMode::Prefill,
             ..Default::default()
         }));

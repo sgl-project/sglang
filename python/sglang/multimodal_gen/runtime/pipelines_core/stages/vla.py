@@ -400,14 +400,22 @@ class VLAActionDenoisingStage(PipelineStage):
             start = time.perf_counter()
             options = vla_options(group_batches[0])
             observation = vla_state(group_batches[0])["observation_group"]
-            actions = self.policy_model.sample_actions(
-                observation,
-                prefix_context,
-                noise=observation.noise,
-                num_steps=group_batches[0].num_inference_steps,
-                use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
-                generator=None,
-            )
+            if self.policy_model.ragged_actions_supported(prefix_context):
+                actions = self.policy_model.sample_actions_ragged(
+                    prefix_context,
+                    noise=observation.noise,
+                    num_steps=group_batches[0].num_inference_steps,
+                    use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
+                )
+            else:
+                actions = self.policy_model.sample_actions(
+                    observation,
+                    prefix_context,
+                    noise=observation.noise,
+                    num_steps=group_batches[0].num_inference_steps,
+                    use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
+                    generator=None,
+                )
             synchronize_vla_action_tensor(actions)
             actions_out = materialize_vla_action_batch(
                 actions,
