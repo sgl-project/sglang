@@ -59,8 +59,6 @@ from typing import (
     Union,
 )
 
-import torch
-
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
@@ -75,9 +73,6 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
-    InsertParams,
-    MatchPrefixParams,
-    zero_match_result,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.common import (
@@ -85,7 +80,7 @@ from sglang.srt.mem_cache.common import (
     prefill_load_tokens,
     touch_waiting_prefix,
 )
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+from sglang.srt.mem_cache.radix_cache import RadixCache, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.utils.common import ceil_align
@@ -262,9 +257,6 @@ class SchedulePolicy:
         self.shortest_prefill_class_boundary = math.inf
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
-
-        # It is used to find the matching prefix for in-batch prefix caching.
-        self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
@@ -595,8 +587,7 @@ class SchedulePolicy:
     def _compute_prefix_matches(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
-        temporary_deprioritized: Set[int] = set()
-        self.waiting_queue_radix_tree.reset()
+        threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
@@ -605,12 +596,22 @@ class SchedulePolicy:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                if is_mm_page_proof_namespace(r.cache_salt):
-                    # the temporary tree compares single tokens, so require an
-                    # entire cache page before counting a media match
-                    threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                request_threshold = threshold
+                is_media = is_mm_page_proof_namespace(r.cache_salt)
+                if is_media:
+                    # Media identity words must be compared as a complete page.
+                    request_threshold = ceil_align(threshold, self.tree_cache.page_size)
+                if len(prefix_ids) >= request_threshold:
+                    key_ids = prefix_ids[: max(0, request_threshold)]
+                    if is_media:
+                        key_ids = r.cache_key_token_ids(key_ids)
+                    candidates.append((r, key_ids))
+
+        # A zero-length match satisfies a nonpositive threshold, even on a forced miss.
+        if threshold <= 0:
+            return {r.rid for r, _ in candidates}
+        if envs.SGLANG_RADIX_FORCE_MISS.get():
+            return set()
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
             # The first of a shared-prefix group runs: make it the shortest, or a
@@ -624,25 +625,22 @@ class SchedulePolicy:
                 )
             )
 
-        for r, key_ids, threshold in candidates:
-            key = RadixKey.from_req(r, key_ids)
-            match_result = self.waiting_queue_radix_tree.match_prefix(
-                MatchPrefixParams(key=key)
+        # Only equality over the first threshold tokens matters. A shorter
+        # partial match can never cause another request to be deferred.
+        seen = set()
+        temporary_deprioritized = set()
+        for r, key_ids in candidates:
+            key = (
+                r.extra_key,
+                r.cache_salt or None,
+                tuple(key_ids),
+                r.media_prefix_identity.slice(0, len(key_ids)).boundaries,
             )
-            if envs.SGLANG_RADIX_FORCE_MISS.get():
-                match_result = zero_match_result(
-                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
-                )
-            if match_result.device_prefix_len >= threshold:
+            if key in seen:
                 temporary_deprioritized.add(r.rid)
             else:
-                # Insert with a dummy key
-                self.waiting_queue_radix_tree.insert(
-                    InsertParams(
-                        key=key,
-                        value=torch.empty(len(key_ids), dtype=torch.bool),
-                    )
-                )
+                seen.add(key)
+
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
