@@ -82,7 +82,7 @@ QKVR_PROJECTION_NAMES = (
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
 # Above the SM90 cold-L2 crossovers in CUDA graphs on H100 and H200 (Mini and Small
-# attention-TP shapes): 160 rows for large kvqr weights, rows x weight elements for small ones.
+# attention-TP shapes): rows >= 160 and rows x kvqr weight elements >= 6e9.
 SM90_SLICED_QKVR_MIN_TOKENS = 160
 SM90_SLICED_QKVR_MIN_MACS = 6_000_000_000
 
