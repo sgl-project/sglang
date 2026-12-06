@@ -1,7 +1,9 @@
+import itertools
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
@@ -34,6 +36,25 @@ def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
     )
 
     assert torch.equal(actual, expected)
+
+
+def test_kimi_k3_sdpa_matches_one_call_per_segment():
+    torch.manual_seed(0)
+    lengths = [5, 3, 3, 7, 1, 3]
+    bounds = [0, *itertools.accumulate(lengths)]
+    q, k, v = (torch.randn(bounds[-1], 2, 8) for _ in range(3))
+    expected = torch.cat(
+        [
+            F.scaled_dot_product_attention(
+                *(t[start:stop].transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+            for start, stop in zip(bounds[:-1], bounds[1:])
+        ]
+    ).flatten(start_dim=-2)
+
+    assert torch.equal(sdpa_varlen_attention(q, k, v, torch.tensor(bounds)), expected)
 
 
 def test_kimi_k3_vision_tower_reuses_prepared_forward_metadata(monkeypatch):

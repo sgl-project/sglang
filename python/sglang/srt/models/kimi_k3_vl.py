@@ -33,6 +33,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.attention.vision_utils import sdpa_packed_segments
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
 from sglang.srt.runtime_context import get_mm
@@ -133,17 +134,11 @@ def sdpa_varlen_attention(
             v.transpose(0, 1).unsqueeze(0),
         )
         return out.squeeze(0).transpose(0, 1).flatten(start_dim=-2)
-    outputs = []
     if segment_bounds is None:
         bounds = cu_seqlens.tolist()
-        segment_bounds = tuple(zip(bounds[:-1], bounds[1:]))
-    for start, end in segment_bounds:
-        seg_q = q[start:end].transpose(0, 1).unsqueeze(0)
-        seg_k = k[start:end].transpose(0, 1).unsqueeze(0)
-        seg_v = v[start:end].transpose(0, 1).unsqueeze(0)
-        out = F.scaled_dot_product_attention(seg_q, seg_k, seg_v)
-        outputs.append(out.squeeze(0).transpose(0, 1))
-    return torch.cat(outputs).flatten(start_dim=-2)
+    else:
+        bounds = (segment_bounds[0][0], *(end for _, end in segment_bounds))
+    return sdpa_packed_segments(q, k, v, bounds).flatten(start_dim=-2)
 
 
 def get_1d_sincos_pos_embed_from_grid(embed_dim: int, pos: np.ndarray) -> np.ndarray:
