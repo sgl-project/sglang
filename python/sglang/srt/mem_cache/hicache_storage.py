@@ -311,6 +311,36 @@ class PoolTransferResult:
         self.extra_pool_hit_pages.update(results)
 
 
+def restorable_prefix_pages_for_pool(
+    page_exists: Sequence[bool],
+    hit_policy: PoolHitPolicy,
+    trailing_pages: int = 1,
+) -> list[int]:
+    """Return sorted 1-based prefix lengths restorable by one extra pool.
+
+    - ``ALL_PAGES``: every page in ``[0, n)`` must exist.
+    - ``TRAILING_PAGES``: only the trailing window of length ``trailing_pages``
+      ending at ``n`` (clamped to ``[0, n)``) must exist.
+    """
+    n_pages = len(page_exists)
+    if n_pages == 0:
+        return []
+    if hit_policy == PoolHitPolicy.ALL_PAGES:
+        boundary = next((i for i, ok in enumerate(page_exists) if not ok), n_pages)
+        return list(range(1, boundary + 1))
+    if hit_policy == PoolHitPolicy.TRAILING_PAGES:
+        window = max(1, trailing_pages)
+        run = 0
+        restorable: list[int] = []
+        for idx, ok in enumerate(page_exists):
+            run = run + 1 if ok else 0
+            prefix_len = idx + 1
+            if run >= min(prefix_len, window):
+                restorable.append(prefix_len)
+        return restorable
+    raise ValueError(f"Unsupported PoolHitPolicy: {hit_policy!r}")
+
+
 def l3_page_span(host_pool: Any) -> int:
     """Logical slots one L3 key covers for this host pool. Under DCP a key is a
     widened (logical) page backed by one physical page on each rank; pools

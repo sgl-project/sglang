@@ -23,10 +23,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    restorable_prefix_pages_for_pool,
 )
 
 logger = logging.getLogger(__name__)
@@ -178,37 +178,31 @@ class SimHiCacheStorage(HiCacheStorage):
         kv_pages = next(
             (i for i in range(len(keys)) if keys[i] not in snapshot), len(keys)
         )
-        hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
+        if kv_pages == 0:
+            return PoolTransferResult(0, {}, [])
+        hit_count: dict[str, int] = {PoolName.KV: kv_pages}
+        restorable: list[int] = list(range(1, kv_pages + 1))
 
         for transfer in pool_transfers or []:
-            if final_pages == 0:
+            if not restorable:
                 break
             name = transfer.name
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next(
-                    (
-                        i
-                        for i in range(kv_pages)
-                        if self._scoped(name, keys[i]) not in snapshot
-                    ),
-                    kv_pages,
-                )
-            else:  # trailing_pages
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                boundary = 0
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        self._scoped(name, keys[i]) in snapshot
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
-                        break
-            if boundary:
-                hit_count[name] = boundary
-            final_pages = min(final_pages, boundary)
+            max_pages = restorable[-1]
+            page_exists = [
+                self._scoped(name, keys[i]) in snapshot for i in range(max_pages)
+            ]
+            trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+            pool_restorable = restorable_prefix_pages_for_pool(
+                page_exists, transfer.hit_policy, trailing
+            )
+            if pool_restorable:
+                hit_count[name] = pool_restorable[-1]
+            pool_restorable_set = set(pool_restorable)
+            restorable = [p for p in restorable if p in pool_restorable_set]
 
-        return PoolTransferResult(final_pages, hit_count)
+        return PoolTransferResult(
+            restorable[-1] if restorable else 0, hit_count, restorable
+        )
 
     def _batch_v2(
         self, transfers: List[PoolTransfer], gbps: float, record: bool

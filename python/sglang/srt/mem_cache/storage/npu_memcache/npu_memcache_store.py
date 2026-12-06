@@ -25,10 +25,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    restorable_prefix_pages_for_pool,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.observability.metrics_collector import StorageMetrics
@@ -475,41 +475,36 @@ class NpuMemcacheStore(HiCacheStorage):
     ) -> PoolTransferResult:
         qkeys = self._tag_keys(keys)
         kv_pages = self.batch_exists(keys, extra_info)
+        if kv_pages == 0:
+            return PoolTransferResult(0, {}, [])
 
-        hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
+        hit_count: dict = {PoolName.KV: kv_pages}
+        restorable: list[int] = list(range(1, kv_pages + 1))
 
         for transfer in pool_transfers or []:
-            if final_pages == 0:
+            if not restorable:
                 break
+            max_pages = restorable[-1]
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                qkeys, transfer
+                qkeys[:max_pages], transfer
             )
             ex = self._batch_exist(component_keys)
             page_exists = [
                 all(r == 1 for r in ex[i * key_multiplier : (i + 1) * key_multiplier])
-                for i in range(kv_pages)
+                for i in range(max_pages)
             ]
-            boundary = 0
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = page_exists.index(False)
-                except ValueError:
-                    boundary = kv_pages
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
-                        break
-            if boundary:
-                hit_count[transfer.name] = boundary
-            final_pages = min(final_pages, boundary)
+            trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+            pool_restorable = restorable_prefix_pages_for_pool(
+                page_exists, transfer.hit_policy, trailing
+            )
+            if pool_restorable:
+                hit_count[transfer.name] = pool_restorable[-1]
+            pool_restorable_set = set(pool_restorable)
+            restorable = [p for p in restorable if p in pool_restorable_set]
 
-        return PoolTransferResult(final_pages, hit_count)
+        return PoolTransferResult(
+            restorable[-1] if restorable else 0, hit_count, restorable
+        )
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool):
         # Unified v2 I/O path: each PoolTransfer can expand to one or more
