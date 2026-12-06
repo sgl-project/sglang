@@ -52,7 +52,6 @@ class Qwen3_5ForCausalLM(nn.Module):
     packed_modules_mapping = qwen3_5.Qwen3_5ForCausalLM.packed_modules_mapping
     supported_lora_modules = qwen3_5.Qwen3_5ForCausalLM.supported_lora_modules
 
-    # The body decides; it is handed this config and quantization verbatim.
     shared_experts_appended_by_layer = True
 
     @classmethod
