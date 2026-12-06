@@ -317,6 +317,14 @@ def _reject_local_mm_without_encoder(*, mm_needs_remote_encoder: bool):
         )
 
 
+def _reject_unused_audio(request_obj, mm_inputs):
+    """Reject audio that the model's processor did not turn into an audio item."""
+    if not getattr(request_obj, "audio_data", None) or mm_inputs is None:
+        return
+    if not any(item.is_audio() for item in (mm_inputs.mm_items or [])):
+        raise ValueError("This model does not accept audio input.")
+
+
 _INCREMENTAL_STREAMING_META_INFO_KEYS = (
     "output_token_logprobs",
     "output_top_logprobs",
@@ -1591,6 +1599,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         input_text=mm_processor_input,
                         request_obj=obj,
                     )
+                _reject_unused_audio(obj, mm_inputs)
 
                 if mm_inputs and mm_inputs.input_ids is not None:
                     input_ids = mm_inputs.input_ids
