@@ -2441,6 +2441,9 @@ class UpdateWeightsFromCacheReqInput(BaseReq, kw_only=True):
     target_versions: Optional[Dict[str, str]] = None
     selector: Literal["target", "draft", "all"] = "all"
     allow_delta: bool = True
+    # Skip KV cache invalidation ONLY when the daemon's manifest certifies a
+    # pure dynamic EPLB expert permutation (zero static storage or scalar changes).
+    preserve_kv_on_eplb: bool = True
     op_id: Optional[str] = None
 
 

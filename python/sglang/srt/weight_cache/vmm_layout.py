@@ -46,6 +46,12 @@ class VmmPackPlan:
     slots: List[VmmSlot]
     # Wire layout: one dict per tensor name, see plan_vmm_pack().
     entries: Dict[str, Dict[str, Any]]
+    # Role of each allocation ("static" or "moe_routed"); defaults to all "static".
+    alloc_roles: List[str] = dataclasses.field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.alloc_roles and self.alloc_sizes:
+            self.alloc_roles = ["static"] * len(self.alloc_sizes)
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -80,6 +86,7 @@ def plan_vmm_pack(
     device: torch.device,
     granularity: int,
     max_alloc_bytes: int,
+    storage_roles: Optional[Mapping[str, str]] = None,
 ) -> VmmPackPlan:
     """Assign the storage behind every tensor in ``state_tensors`` to a slot.
 
@@ -89,11 +96,11 @@ def plan_vmm_pack(
     slot would push it past ``max_alloc_bytes``; a larger storage gets an
     allocation of its own. Allocation sizes are rounded up to ``granularity``.
 
-    Each entry holds ``alloc_index``, ``offset`` (slot start, bytes),
-    ``storage_nbytes`` (slot size), ``storage_offset`` (elements, relative to
-    the slot), ``shape``, ``stride``, ``dtype`` and ``is_param``. The plan
-    owns the source storages until pack_slot() copies and releases each slot.
-    It does not retain model tensors or need to rebind them.
+    When ``storage_roles`` is provided (mapping tensor/storage name ->
+    ``"static"`` or ``"moe_routed"``), ``"static"`` and ``"moe_routed"`` slots
+    are strictly isolated into separate VMM allocations so dynamic EPLB
+    rebalancing can copy-on-write only changed ``"moe_routed"`` allocations
+    while reusing all ``"static"`` physical handles zero-copy.
     """
     if granularity <= 0 or granularity % SLOT_ALIGNMENT:
         raise ValueError(
@@ -149,34 +156,73 @@ def plan_vmm_pack(
         )
 
     tensor_slot: Dict[str, Tuple[VmmSlot, int]] = {}  # name -> (slot, byte offset)
+    slot_roles_seen: Dict[int, set] = {}
     for name, (start, nbytes) in tensor_spans.items():
         if nbytes == 0:
             continue
         group = bisect.bisect_right(group_starts, start) - 1
-        tensor_slot[name] = (group_slots[group], start - group_starts[group])
+        slot = group_slots[group]
+        tensor_slot[name] = (slot, start - group_starts[group])
+        if storage_roles is not None:
+            role = storage_roles.get(name, "static")
+            if role not in ("static", "moe_routed"):
+                raise ValueError(f"unknown storage role {role!r} for {name!r}")
+            slot_roles_seen.setdefault(id(slot), set()).add(role)
 
-    ordered: List[Tuple[int, VmmSlot]] = [
-        (groups[i][2], slot) for i, slot in enumerate(group_slots)
-    ]
+    ordered: List[Tuple[int, VmmSlot, str]] = []
+    for i, slot in enumerate(group_slots):
+        seen_r = slot_roles_seen.get(id(slot))
+        if seen_r and len(seen_r) > 1:
+            raise ValueError(
+                "overlapping storages cannot mix 'static' and 'moe_routed' VMM roles"
+            )
+        role = next(iter(seen_r)) if seen_r else "static"
+        ordered.append((groups[i][2], slot, role))
     for index, name in empty_names:
         slot = VmmSlot(alloc_index=-1, offset=-1, nbytes=0, sources=[])
-        ordered.append((index, slot))
+        role = storage_roles.get(name, "static") if storage_roles is not None else "static"
+        ordered.append((index, slot, role))
         tensor_slot[name] = (slot, 0)
     ordered.sort(key=lambda item: item[0])
-    slots = [slot for _, slot in ordered]
 
-    # Lay the slots out back to back, opening a new allocation when needed.
+    # Lay out slots into allocations. When storage_roles is supplied, isolate
+    # "static" and "moe_routed" into disjoint allocations (static first, then
+    # moe_routed) so EPLB never touches static physical blocks.
     alloc_used: List[int] = []
-    for slot in slots:
-        offset = _align_up(alloc_used[-1], SLOT_ALIGNMENT) if alloc_used else 0
-        if not alloc_used or (
-            alloc_used[-1] > 0 and offset + slot.nbytes > max_alloc_bytes
-        ):
-            alloc_used.append(0)
-            offset = 0
-        slot.alloc_index = len(alloc_used) - 1
-        slot.offset = offset
-        alloc_used[-1] = offset + slot.nbytes
+    alloc_roles: List[str] = []
+    slots: List[VmmSlot] = []
+
+    def _pack_role_group(group_items: List[Tuple[int, VmmSlot, str]], role_name: str) -> None:
+        role_alloc_started = False
+        for _, slot, _ in group_items:
+            offset = (
+                _align_up(alloc_used[-1], SLOT_ALIGNMENT)
+                if role_alloc_started and alloc_used
+                else 0
+            )
+            if (
+                not role_alloc_started
+                or (alloc_used[-1] > 0 and offset + slot.nbytes > max_alloc_bytes)
+            ):
+                alloc_used.append(0)
+                alloc_roles.append(role_name)
+                role_alloc_started = True
+                offset = 0
+            slot.alloc_index = len(alloc_used) - 1
+            slot.offset = offset
+            alloc_used[-1] = offset + slot.nbytes
+            slots.append(slot)
+
+    if storage_roles is None:
+        _pack_role_group(ordered, "static")
+    else:
+        static_items = [item for item in ordered if item[2] == "static"]
+        routed_items = [item for item in ordered if item[2] == "moe_routed"]
+        if static_items:
+            _pack_role_group(static_items, "static")
+        if routed_items:
+            _pack_role_group(routed_items, "moe_routed")
+
     alloc_sizes = [_align_up(max(used, 1), granularity) for used in alloc_used]
 
     entries: Dict[str, Dict[str, Any]] = {}
@@ -199,7 +245,12 @@ def plan_vmm_pack(
             "dtype": str(tensor.dtype).removeprefix("torch."),
             "is_param": bool(is_param),
         }
-    return VmmPackPlan(alloc_sizes=alloc_sizes, slots=slots, entries=entries)
+    return VmmPackPlan(
+        alloc_sizes=alloc_sizes,
+        slots=slots,
+        entries=entries,
+        alloc_roles=alloc_roles,
+    )
 
 
 def validate_vmm_layout(
@@ -406,8 +457,9 @@ class PinnedVmmLayout:
         *,
         alloc_roles: Optional[Sequence[str]] = None,
     ) -> "PinnedVmmLayout":
+        roles = alloc_roles if alloc_roles is not None else (plan.alloc_roles or None)
         return cls.from_wire(
-            plan.entries, plan.alloc_sizes, alloc_roles=alloc_roles
+            plan.entries, plan.alloc_sizes, alloc_roles=roles
         )
 
 
@@ -426,15 +478,6 @@ def plan_vmm_pack_pinned(
     When ``changed_alloc_indices`` is provided, only slots belonging to those
     allocations retain source storages for copying (delta repack).
     """
-    expected_names = set(pinned.entries)
-    actual_names = set(state_tensors)
-    if actual_names != expected_names:
-        missing = sorted(expected_names - actual_names)[:5]
-        extra = sorted(actual_names - expected_names)[:5]
-        raise ValueError(
-            f"pinned VMM layout tensor set mismatch: missing={missing}, extra={extra}"
-        )
-
     target_allocs = (
         None
         if changed_alloc_indices is None
@@ -444,6 +487,27 @@ def plan_vmm_pack_pinned(
         invalid = [idx for idx in target_allocs if not (0 <= idx < len(pinned.alloc_sizes))]
         if invalid:
             raise ValueError(f"changed_alloc_indices out of range: {invalid}")
+
+    # When changed_alloc_indices is provided (delta / EPLB pack), callers only
+    # need to supply tensors belonging to changed allocations (avoiding dummy
+    # allocations for unchanged static weights); any extra tensor supplied for
+    # unchanged allocations is still validated.
+    required_names = (
+        set(pinned.entries)
+        if target_allocs is None
+        else {
+            name
+            for name, entry in pinned.entries.items()
+            if entry["alloc_index"] in target_allocs
+        }
+    )
+    actual_names = set(state_tensors)
+    missing = sorted(required_names - actual_names)[:5]
+    extra = sorted(actual_names - set(pinned.entries))[:5]
+    if missing or extra:
+        raise ValueError(
+            f"pinned VMM layout tensor set mismatch: missing={missing}, extra={extra}"
+        )
 
     # Group tensor names by their pinned slot (alloc_index, offset, nbytes).
     slot_members: Dict[Tuple[int, int, int], List[str]] = {}
@@ -461,8 +525,11 @@ def plan_vmm_pack_pinned(
         seen_span: Optional[Tuple[int, int]] = None
 
         for name in members:
-            tensor, is_param = state_tensors[name]
             entry = pinned.entries[name]
+            entries_out[name] = dict(entry)
+            if name not in state_tensors:
+                continue
+            tensor, is_param = state_tensors[name]
             if tensor.device != device:
                 raise ValueError(
                     f"tensor {name!r} is on {tensor.device}, expected {device}"
@@ -497,7 +564,6 @@ def plan_vmm_pack_pinned(
                         f"tensors sharing pinned slot {slot_key} no longer alias "
                         f"the same storage (at {name!r})"
                     )
-            entries_out[name] = dict(entry)
 
         if want_sources:
             slots.append(
@@ -513,4 +579,5 @@ def plan_vmm_pack_pinned(
         alloc_sizes=list(pinned.alloc_sizes),
         slots=slots,
         entries=entries_out,
+        alloc_roles=list(pinned.alloc_roles),
     )

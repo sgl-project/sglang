@@ -343,6 +343,7 @@ class PreparedRunnerHotswap:
     version_changed: bool
     need_graph_recapture: bool
     expert_map_tensor: Optional[Any] = None  # Optional[torch.Tensor] from check_expert_map
+    is_eplb_only_swap: bool = False
 
 
 class CacheDaemonLoader(SnapshotLoader):
@@ -745,14 +746,18 @@ class CacheDaemonLoader(SnapshotLoader):
                 "[weight_cache] hot-swap policy_digest mismatch"
             )
 
-        diff = diff_manifest_hotswap(self._active_manifest, new_manifest)
-        include_expert_map = self._active_spec.role != "draft"
-        expert_map_tensor = preflight_hotswap_expert_map(
-            new_manifest, include_expert_map=include_expert_map
-        )
-        version_changed = new_manifest.version != self._active_manifest.version
         pinned = self._active_transport.pinned_layout
         assert pinned is not None
+        diff = diff_manifest_hotswap(
+            self._active_manifest, new_manifest, pinned_layout=pinned
+        )
+        include_expert_map = self._active_spec.role != "draft"
+        expert_map_tensor = preflight_hotswap_expert_map(
+            new_manifest,
+            include_expert_map=include_expert_map,
+            allow_expert_map_change=True,
+        )
+        version_changed = new_manifest.version != self._active_manifest.version
 
         # Delta fetch is selected strictly by physical pool alloc_id equality
         # (never by content digest alone, since the daemon may have allocated
@@ -802,6 +807,7 @@ class CacheDaemonLoader(SnapshotLoader):
             version_changed=version_changed,
             need_graph_recapture=diff.need_graph_recapture,
             expert_map_tensor=expert_map_tensor,
+            is_eplb_only_swap=diff.is_eplb_only_swap,
         )
 
     def apply_hotswap(

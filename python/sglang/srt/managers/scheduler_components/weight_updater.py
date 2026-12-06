@@ -851,6 +851,7 @@ class SchedulerWeightUpdaterManager:
         op_id: str,
         allow_delta: bool,
         kv_cache_available: bool = True,
+        preserve_kv_on_eplb: bool = True,
     ):
         """Run the 3-phase world-group VMM hot-swap across ``runners``."""
         from sglang.srt.weight_cache.hotswap import run_three_phase_hotswap
@@ -931,12 +932,20 @@ class SchedulerWeightUpdaterManager:
             version_changed = any(
                 prep.version_changed for prep in prepared_by_role.values()
             )
+            pure_eplb_swap = (
+                preserve_kv_on_eplb
+                and bool(prepared_by_role)
+                and all(
+                    bool(getattr(prep, "is_eplb_only_swap", False))
+                    for prep in prepared_by_role.values()
+                )
+            )
             for role, runner in runners:
                 runner.loader.apply_hotswap(
                     prepared_by_role[role],
                     model=getattr(runner, "model", None),
                 )
-            if version_changed and not self.flush_cache():
+            if version_changed and not pure_eplb_swap and not self.flush_cache():
                 raise RuntimeError(
                     "[weight_cache] cache flush refused during hot-swap; "
                     "refusing to serve stale KV cache with updated weights"
@@ -1058,6 +1067,7 @@ class SchedulerWeightUpdaterManager:
                 op_id=op_id,
                 allow_delta=recv_req.allow_delta,
                 kv_cache_available=(GPU_MEMORY_TYPE_KV_CACHE not in self.offload_tags),
+                preserve_kv_on_eplb=bool(recv_req.preserve_kv_on_eplb),
             )
         return UpdateWeightsFromCacheReqOutput(
             success=result.success,

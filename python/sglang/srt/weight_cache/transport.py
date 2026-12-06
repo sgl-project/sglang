@@ -370,7 +370,10 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         )
 
     def prepare_export(
-        self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
+        self,
+        state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]],
+        *,
+        storage_roles: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Pack ``state_tensors`` into exportable allocations.
 
@@ -389,6 +392,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             device=self._device,
             granularity=self._granularity,
             max_alloc_bytes=self._max_alloc_bytes,
+            storage_roles=storage_roles,
         )
         state_tensors.clear()
         if not plan.alloc_sizes:
@@ -1591,6 +1595,7 @@ class VmmFdTransport(WeightTransport):
         storages: Dict[str, torch.Tensor],
         metas: Optional[Dict[str, StorageMeta]] = None,
         pinned: Optional[PinnedVmmLayout] = None,
+        storage_roles: Optional[Dict[str, str]] = None,
         changed_alloc_indices: Optional[Sequence[int]] = None,
         reuse_handles: Optional[Sequence[Any]] = None,
         release_owner_va: bool = False,
@@ -1616,7 +1621,12 @@ class VmmFdTransport(WeightTransport):
             )
             self._pinned_layout = pinned
         else:
-            self._entries = self._backend.prepare_export(gpu)
+            if storage_roles is not None:
+                self._entries = self._backend.prepare_export(
+                    gpu, storage_roles=storage_roles
+                )
+            else:
+                self._entries = self._backend.prepare_export(gpu)
             self._pinned_layout = self._backend.pinned_layout
             if release_owner_va:
                 self._backend.unmap_owner_va()
@@ -1643,6 +1653,9 @@ class VmmFdTransport(WeightTransport):
             payload["alloc_ids"] = list(self._alloc_ids)
         if self._daemon_instance_id is not None:
             payload["daemon_instance_id"] = self._daemon_instance_id
+        pinned = self.pinned_layout
+        if pinned is not None and any(r != "static" for r in pinned.alloc_roles):
+            payload["allocation_roles"] = list(pinned.alloc_roles)
         return payload
 
     def payload_nbytes(self) -> int:
@@ -1739,7 +1752,9 @@ class VmmFdTransport(WeightTransport):
                 for name, entry in meta["entries"].items()
             }
             fetched, self._mapped = _place_fetched(manifest, imported, host, device)
-            pinned = PinnedVmmLayout.from_wire(meta["entries"], sizes)
+            pinned = PinnedVmmLayout.from_wire(
+                meta["entries"], sizes, alloc_roles=meta.get("allocation_roles")
+            )
             local_storages: Dict[str, torch.Tensor] = {}
             host_names: Set[str] = set()
             for name, tensor in fetched.items():
@@ -1811,7 +1826,9 @@ class VmmFdTransport(WeightTransport):
                 host,
                 {name: e["storage_nbytes"] for name, e in meta["entries"].items()},
             )
-            incoming_layout = PinnedVmmLayout.from_wire(meta["entries"], sizes)
+            incoming_layout = PinnedVmmLayout.from_wire(
+                meta["entries"], sizes, alloc_roles=meta.get("allocation_roles")
+            )
             if incoming_layout.pack_digest != self._pinned_layout.pack_digest:
                 raise RuntimeError(
                     "vmm_fd hot-swap refused: incoming VMM packing layout does "

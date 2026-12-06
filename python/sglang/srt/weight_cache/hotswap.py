@@ -67,6 +67,7 @@ class HotswapDiff:
     need_graph_recapture: bool
     expert_map_changed: bool
     changed_storage_names: Tuple[str, ...]
+    is_eplb_only_swap: bool = False
 
 
 def compute_manifest_layout_digest(manifest: SnapshotManifest) -> str:
@@ -157,6 +158,8 @@ def _ops_contain_tensor_or_module_ref(ops: Sequence[list]) -> bool:
 def diff_manifest_hotswap(
     old_manifest: SnapshotManifest,
     new_manifest: SnapshotManifest,
+    *,
+    pinned_layout: Optional[Any] = None,
 ) -> HotswapDiff:
     """Validate that ``new_manifest`` can replace ``old_manifest`` at the same VA.
 
@@ -199,6 +202,26 @@ def diff_manifest_hotswap(
         )
     )
 
+    # Pure dynamic EPLB rebalance certification: KV cache may be preserved ONLY
+    # when the daemon explicitly produced an expert-permutation manifest, no
+    # plain scalar ops changed, expert_map changed, and EVERY changed storage
+    # resides strictly in a "moe_routed" VMM allocation (zero static changes).
+    is_eplb_only = False
+    if (
+        bool(new_manifest.source.get("eplb_rebalance", False))
+        and not ops_changed
+        and expert_map_changed
+        and pinned_layout is not None
+        and changed_storages
+    ):
+        all_routed = all(
+            name in pinned_layout.entries
+            and pinned_layout.alloc_roles[pinned_layout.entries[name]["alloc_index"]]
+            == "moe_routed"
+            for name in changed_storages
+        )
+        is_eplb_only = all_routed
+
     # Plain Python scalar attributes (e.g. static FP8 KV k_scale/v_scale) can be
     # baked into CUDA Graph kernel arguments during capture: any change requires
     # graph recapture.
@@ -209,6 +232,7 @@ def diff_manifest_hotswap(
         need_graph_recapture=need_graph_recapture,
         expert_map_changed=expert_map_changed,
         changed_storage_names=changed_storages,
+        is_eplb_only_swap=is_eplb_only,
     )
 
 
@@ -366,14 +390,15 @@ def preflight_hotswap_expert_map(
     manifest: SnapshotManifest,
     *,
     include_expert_map: bool = True,
-    allow_expert_map_change: bool = False,
+    allow_expert_map_change: bool = True,
 ) -> Optional[torch.Tensor]:
     """Validate ``manifest``'s expert map before Vote 1 (zero side effects).
 
     Returns ``None`` when no expert-map update is required (either no expert map
-    or identical to the running process's layout). In Phase 1, a changed expert
-    map (dynamic EPLB rebalance) is rejected cleanly before Vote 1 unless
-    ``allow_expert_map_change=True`` (Phase 2).
+    or identical to the running process's layout), or the CPU ``int64`` tensor
+    to adopt in place via ``adopt_expert_map()`` under ``static`` / ``dynamic``
+    EP dispatch. Rejects ``lp`` (LPLB) dispatch because ``rebuild_lplb_solvers``
+    reallocates solver buffers bound to captured graphs.
     """
     if not include_expert_map or not manifest.load_diff:
         return None
@@ -383,11 +408,22 @@ def preflight_hotswap_expert_map(
     from .expert_map import check_expert_map
 
     theirs = check_expert_map(m.expert_map)
-    if theirs is not None and not allow_expert_map_change:
-        raise HotswapIncompatibleError(
-            "hot-swap rejected in Phase 1: target snapshot changes physical "
-            "expert_map layout (dynamic EPLB swap lands in Phase 2)"
-        )
+    if theirs is not None:
+        if not allow_expert_map_change:
+            raise HotswapIncompatibleError(
+                "hot-swap rejected: target snapshot changes physical expert_map layout"
+            )
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            algo = get_exec().moe.ep_dispatch_algorithm
+        except (ValueError, RuntimeError):
+            algo = None
+        if algo == "lp":
+            raise HotswapIncompatibleError(
+                "dynamic EPLB VMM hot-swap does not yet support ep_dispatch_algorithm='lp' "
+                "(LPLB solver rebuild reallocates captured graph buffers); use 'static' or 'dynamic'"
+            )
     return theirs
 
 

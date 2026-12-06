@@ -689,12 +689,35 @@ class WeightCacheDaemon:
                 # packing does not keep a second copy of the draft weights live.
                 del draft_model
 
+        routed_index = None
         draft_transport_backend = None
         if self.transport_name == VMM_FD_BACKEND:
+            # Classify routed MoE expert storages BEFORE _release_model() so
+            # plan_vmm_pack isolates "static" and "moe_routed" VMM allocations
+            # for Phase 2 dynamic EPLB copy-on-write rebalancing.
+            from .eplb_hotswap import classify_routed_expert_storages
+
+            if exported.error is None and self.model is not None:
+                routed_index = classify_routed_expert_storages(
+                    self.model, exported.storages
+                )
             # Packing consumes the exported storages: nothing else may keep
             # the originals alive next to their packed copies.
             self._release_model()
-            transport = VmmFdTransport(backend=self.transport_backend)
+            if routed_index is not None:
+                _roles = routed_index.storage_roles
+
+                class _RoleIsolatedVmmTransport(VmmFdTransport):
+                    def publish(self, *, storages, metas=None, **_kw):
+                        return super().publish(
+                            storages=storages,
+                            metas=metas,
+                            storage_roles=_roles,
+                        )
+
+                transport = _RoleIsolatedVmmTransport(backend=self.transport_backend)
+            else:
+                transport = VmmFdTransport(backend=self.transport_backend)
             if draft_owner is not None:
                 _, draft_transport_backend = create_daemon_transport_backend(
                     self.transport_name, self.gpu_id, requested=self.transport_requested
@@ -751,6 +774,7 @@ class WeightCacheDaemon:
                         getattr(model_config, "model_path", None),
                         revision=getattr(model_config, "revision", None),
                     ),
+                    "routed_index": routed_index,
                 }
             }
             if draft_owner is not None and draft_spec is not None and draft_tag is not None:
@@ -1322,6 +1346,283 @@ class WeightCacheDaemon:
             op_id=op_id,
         )
 
+    def _rebalance_experts_impl(
+        self,
+        *,
+        new_physical_to_logical_map,
+        op_id: Optional[str] = None,
+        parent_version: Optional[str] = None,
+        role: str = "target",
+        exchange_fn=None,
+        read_storages_fn=None,
+    ) -> Dict[str, Any]:
+        """Phase 2 dynamic EPLB copy-on-write rebalance on the daemon.
+
+        Maps ONLY the changed ``moe_routed`` VMM allocations read-only from the
+        current version, exchanges routed expert rows across EP ranks, packs
+        fresh physical handles ONLY for those changed allocations, and reuses
+        every ``static`` and unchanged ``moe_routed`` allocation handle zero-copy
+        in ``VmmAllocationPool``.
+        """
+        import hashlib
+
+        from sglang.srt.utils.cuda_vmm_utils import VmmReservation, tensor_from_pointer
+
+        from .coordinator import Ballot, vote
+        from .eplb_hotswap import (
+            build_rebalanced_manifest,
+            compute_eplb_rebalance_plan,
+            execute_eplb_row_exchange,
+        )
+        from .load_diff_format import decode_manifest
+        from .snapshot_loader import _group_tag, _shares_marker
+
+        ctx_map = getattr(self, "_reload_ctx_by_role", None) or {}
+        ctx = ctx_map.get(role)
+        if not ctx:
+            raise RuntimeError(
+                f"daemon rebalance context for role={role!r} was not initialized"
+            )
+        routed_index = ctx.get("routed_index")
+        if routed_index is None:
+            raise RuntimeError(f"role={role!r} has no moe_routed VMM index")
+
+        device_config = self._bind_worker_device(ctx["device_config"])
+        group = ctx["group"]
+        spec = ctx["spec"]
+        tag = ctx["tag"]
+        group_tag = _group_tag(spec, shared=_shares_marker(group))
+
+        self._coordinate_reload_start(
+            group=group,
+            op_id=op_id,
+            role=role,
+            tag=tag,
+            spec=spec,
+            parent_version=parent_version,
+        )
+
+        # Resolve current resident parent version & handles
+        cur_manifest = self.registry.find(tag, group_tag)
+        if cur_manifest is None:
+            raise RuntimeError(
+                f"rebalance_experts requires a resident parent version for {tag!r}"
+            )
+        parent_ver = cur_manifest.version
+        parent_transport = self.registry.transport(tag, parent_ver)
+        if not isinstance(parent_transport, VmmFdTransport) or parent_transport.backend is None:
+            raise RuntimeError("rebalance_experts requires an active vmm_fd transport")
+        pinned = self.registry.pinned_layout(tag)
+        if pinned is None:
+            raise RuntimeError(f"no pinned VMM layout for tag {tag!r}")
+        pool = self.allocation_pool
+        if pool is None:
+            raise RuntimeError("rebalance_experts requires VmmAllocationPool")
+        parent_alloc_ids = pool.version_alloc_ids((tag, parent_ver))
+        if parent_alloc_ids is None:
+            raise RuntimeError(
+                f"parent version {parent_ver!r} is not pinned in VmmAllocationPool"
+            )
+
+        old_m = decode_manifest(cur_manifest.load_diff)
+        if old_m.expert_map is None:
+            raise RuntimeError("parent manifest has no expert_map to rebalance")
+
+        ep_size = old_m.expert_map.ep_size
+        ep_rank = int(getattr(spec, "moe_ep_rank", 0))
+        layer_allocs = routed_index.layer_alloc_indices(pinned)
+        plan = compute_eplb_rebalance_plan(
+            old_m.expert_map.rows,
+            new_physical_to_logical_map,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            layer_to_alloc_indices=layer_allocs,
+        )
+        if not plan.changed_layers:
+            return {
+                "version": parent_ver,
+                "op_id": op_id,
+                "changed_allocs": [],
+                "reused_allocs": list(range(len(pinned.alloc_sizes))),
+            }
+
+        changed_allocs = list(plan.changed_alloc_indices)
+        changed_set = set(changed_allocs)
+        for aidx in changed_allocs:
+            if pinned.alloc_roles[aidx] != "moe_routed":
+                raise RuntimeError(
+                    f"rebalance_experts refused: allocation {aidx} has role "
+                    f"{pinned.alloc_roles[aidx]!r}, expected 'moe_routed'"
+                )
+
+        changed_storage_names = routed_index.alloc_storage_names(pinned, changed_allocs)
+        device = device_config.device
+        parent_backend = parent_transport.backend
+
+        # Build a deterministic shared new version id across all ranks
+        ver_hasher = hashlib.sha256()
+        ver_hasher.update(parent_ver.encode())
+        ver_hasher.update((op_id or "").encode())
+        ver_hasher.update(msgspec.msgpack.encode(new_physical_to_logical_map))
+        new_version = ver_hasher.hexdigest()
+
+        local_error: Optional[str] = None
+        new_transport: Optional[VmmFdTransport] = None
+        new_backend = None
+        new_manifest: Optional[Any] = None
+        reuse_alloc_ids: Dict[int, int] = {
+            i: parent_alloc_ids[i]
+            for i in range(len(parent_alloc_ids))
+            if i not in changed_set
+        }
+
+        try:
+            # 1. Read ONLY the storages inside changed_allocs (temp RO VMM map on GPU)
+            if read_storages_fn is not None:
+                src_storages = read_storages_fn(changed_storage_names)
+                dst_storages = {
+                    name: t.detach().clone() for name, t in src_storages.items()
+                }
+            else:
+                from .transport import _prefix_offsets
+
+                sel_sizes = [pinned.alloc_sizes[i] for i in changed_allocs]
+                sel_offsets = _prefix_offsets(sel_sizes)
+                idx_to_pos = {aidx: pos for pos, aidx in enumerate(changed_allocs)}
+                tmp_res = VmmReservation(
+                    sum(sel_sizes),
+                    parent_backend._prop,
+                    device.index,
+                    alignment=parent_backend._granularity,
+                    read_only=True,
+                )
+                try:
+                    for pos, aidx in enumerate(changed_allocs):
+                        tmp_res.map_existing(
+                            sel_offsets[pos],
+                            sel_sizes[pos],
+                            parent_backend._handles[aidx],
+                        )
+                    src_storages = {}
+                    dst_storages = {}
+                    for name in changed_storage_names:
+                        entry = pinned.entries[name]
+                        pos = idx_to_pos[entry["alloc_index"]]
+                        ptr = tmp_res.base + sel_offsets[pos] + entry["offset"]
+                        ro_t = tensor_from_pointer(
+                            ptr, entry["storage_nbytes"], device_id=device.index
+                        )
+                        src_storages[name] = ro_t.clone()
+                        dst_storages[name] = src_storages[name].clone()
+                    torch.cuda.synchronize(device)
+                finally:
+                    tmp_res.close(release_handles=False)
+
+            # 2. Exchange routed expert rows across EP ranks
+            ep_group = None
+            ep_rank_to_global = None
+            if exchange_fn is None and ep_size > 1:
+                from sglang.srt.distributed.parallel_state import get_moe_ep_group
+
+                ep_coord = get_moe_ep_group()
+                ep_group = ep_coord.device_group
+                ep_rank_to_global = {
+                    r: int(g) for r, g in enumerate(ep_coord.ranks)
+                }
+
+            execute_eplb_row_exchange(
+                plan=plan,
+                routed_index=routed_index,
+                src_storages=src_storages,
+                dst_storages=dst_storages,
+                ep_group=ep_group,
+                ep_rank_to_global_rank=ep_rank_to_global,
+                exchange_fn=exchange_fn,
+            )
+            del src_storages
+
+            # 3. Compute new manifest (updated expert_map + BLAKE3 digests of changed storages)
+            new_manifest = build_rebalanced_manifest(
+                parent_manifest=cur_manifest,
+                new_version=new_version,
+                new_rows=new_physical_to_logical_map,
+                num_logical_experts=old_m.expert_map.num_logical_experts,
+                ep_size=ep_size,
+                updated_storages=dst_storages,
+            )
+
+            # 4. Pack ONLY changed_allocs into fresh VMM handles, reusing parent handles for the rest
+            _, new_backend = create_daemon_transport_backend(
+                self.transport_name, self.gpu_id, requested=self.transport_requested
+            )
+            if new_backend is None:
+                raise RuntimeError("create_daemon_transport_backend returned None")
+
+            # Pack ONLY changed_allocs (zero GPU allocation for unchanged static slots)
+            new_transport = VmmFdTransport(backend=new_backend)
+            new_transport.publish(
+                storages=dst_storages,
+                pinned=pinned,
+                changed_alloc_indices=changed_allocs,
+                reuse_handles=parent_backend._handles,
+                release_owner_va=True,
+            )
+            # Keep host storages from parent transport unchanged
+            new_transport._host = dict(parent_transport._host)
+            del dst_storages
+
+            # Register in VmmAllocationPool reusing parent_alloc_ids for unchanged blocks
+            self._register_vmm_version_in_pool(
+                tag,
+                new_version,
+                new_backend,
+                transport=new_transport,
+                reuse_alloc_ids=reuse_alloc_ids,
+            )
+        except BaseException as exc:
+            local_error = f"rebalance_experts failed: {exc}"
+            if new_transport is not None:
+                try:
+                    new_transport.close()
+                except Exception:
+                    pass
+                new_transport = None
+
+        # 5. Atomic Gloo commit vote across all daemon ranks (agree on rank-uniform group_tag!)
+        try:
+            if group is not None and getattr(group, "world_size", 1) > 1:
+                agree = msgspec.msgpack.encode((group_tag, new_version, op_id or ""))
+                vote(group=group, ballot=Ballot(error=local_error, agree=agree))
+            elif local_error is not None:
+                raise RuntimeError(local_error)
+        except BaseException:
+            if pool.version_alloc_ids((tag, new_version)) is not None:
+                pool.unpin_version((tag, new_version))
+            raise
+
+        assert new_manifest is not None and new_transport is not None
+        self.registry.stage(tag, new_manifest, new_transport)
+        self.registry.show(group_tag, new_version)
+        if new_backend is not None:
+            self._transport_backends.append(new_backend)
+        reused = [i for i in range(len(pinned.alloc_sizes)) if i not in changed_set]
+        logger.info(
+            "[WeightCacheDaemon gpu=%s tp_rank=%s] EPLB rebalanced -> version %s "
+            "(changed_allocs=%s, reused_allocs=%d/%d)",
+            self.gpu_id,
+            self.tp_rank,
+            new_version[:12],
+            changed_allocs,
+            len(reused),
+            len(pinned.alloc_sizes),
+        )
+        return {
+            "version": new_version,
+            "op_id": op_id,
+            "changed_allocs": changed_allocs,
+            "reused_allocs": reused,
+        }
+
     def _start_streaming_ingest_session(
         self,
         *,
@@ -1722,6 +2023,7 @@ class WeightCacheDaemon:
             "evict",
             "reload_from_path",
             "ingest_stream",
+            "rebalance_experts",
             "status",
         )
         try:
@@ -1914,6 +2216,58 @@ class WeightCacheDaemon:
                 expected_keys=ctx.get("expected_keys"),
             )
             return True
+
+        elif req_type == "rebalance_experts":
+            role = req.get("role", "target")
+            ctx_map = getattr(self, "_reload_ctx_by_role", None) or {}
+            ctx = ctx_map.get(role)
+            if not ctx or ctx.get("routed_index") is None:
+                send_msg(
+                    conn,
+                    {
+                        "status": "error",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "message": f"rebalance_experts is not available for role={role!r} (no moe_routed VMM index)",
+                    },
+                )
+                return False
+            new_rows = req.get("new_physical_to_logical_map")
+            if not isinstance(new_rows, list) or not new_rows:
+                send_msg(
+                    conn,
+                    {
+                        "status": "error",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "message": "rebalance_experts requires non-empty new_physical_to_logical_map",
+                    },
+                )
+                return False
+            op_id = req.get("op_id") or uuid.uuid4().hex
+            parent_version = req.get("parent_version")
+            worker = self._ensure_ingest_worker()
+            futures = getattr(self, "_ingest_futures", None)
+            if futures is None:
+                futures = {}
+                self._ingest_futures = futures
+            fut = worker.submit(
+                op_id=op_id,
+                parent_version=parent_version,
+                fn=lambda nr=new_rows, oid=op_id, pv=parent_version, r=role: self._rebalance_experts_impl(
+                    new_physical_to_logical_map=nr,
+                    op_id=oid,
+                    parent_version=pv,
+                    role=r,
+                ),
+            )
+            futures[op_id] = fut
+            send_msg(
+                conn,
+                {
+                    "status": "accepted",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "op_id": op_id,
+                },
+            )
 
         elif req_type == "status":
             pool = getattr(self, "allocation_pool", None)
