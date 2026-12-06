@@ -2351,8 +2351,7 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--minimax-h3-window-count",
             type=int,
-            choices=(2, 3, 4),
-            help="Enable experimental MiniMax H3 T2VA with 2, 3 or 4 temporal denoising windows.",
+            help="Number of temporal windows for experimental MiniMax H3 T2VA (2 or more).",
         )
         parser.add_argument(
             "--minimax-h3-adaln-online",

@@ -13,21 +13,31 @@ from .packed_sequence import minimax_h3_packed_sequence
 def window_ranges(
     frames: int, count: int, offset: int = 0
 ) -> tuple[tuple[int, int], ...]:
-    if count not in (2, 3, 4) or frames < count * 2:
-        raise ValueError("MiniMax H3 requires 2–4 windows with nonempty cores")
+    if not 2 <= count < frames:
+        raise ValueError(
+            f"Cannot fit {count} overlapping windows in {frames} latent frames"
+        )
     # W2 was measured with overlap relative to the full timeline.
     overlap = max(1, round(frames * 0.08 / (1 if count == 2 else count)))
     if count == 2:
         starts = ((frames - overlap) // 2 + offset,)
     else:
         starts = tuple(
-            round(i * frames / count) + offset - overlap // 2 for i in range(1, count)
+            min(
+                max(round(i * frames / count) - overlap // 2, 1 + (i - 1) * overlap),
+                frames - 1 - (count - i) * overlap,
+            )
+            + offset
+            for i in range(1, count)
         )
     stops = tuple(start + overlap for start in starts)
-    edges = (0, *(edge for pair in zip(starts, stops) for edge in pair), frames)
-    if any(left >= right for left, right in zip(edges, edges[1:])):
+    if (
+        starts[0] <= 0
+        or stops[-1] >= frames
+        or any(stop > start for stop, start in zip(stops, starts[1:]))
+    ):
         raise ValueError(
-            "MiniMax H3 window offset leaves an empty core or triple overlap"
+            "MiniMax H3 window offset leaves an empty edge or triple overlap"
         )
     return tuple(zip((0, *starts), (*stops, frames)))
 
@@ -88,11 +98,12 @@ def prepare_window_predictor(
     positions = packed["img_position_ids"]
     video_times = positions[packed["img_pos"][::frame_rows], 0]
     audio_times = positions[audio_pos[0], 0]
-    radius = max(1, frames // 20)
+    center = window_ranges(frames, count)
+    radius = min(max(1, frames // 20), center[1][0] - 1, frames - center[-2][1] - 1)
     plans = {}
 
-    for offset in (0, radius, -radius):
-        video_ranges = window_ranges(frames, count, offset)
+    for offset in (0, radius, -radius) if radius else (0,):
+        video_ranges = window_ranges(frames, count, offset) if offset else center
         audio_ranges = tuple(
             (
                 0
@@ -104,9 +115,7 @@ def prepare_window_predictor(
             )
             for start, stop in video_ranges
         )
-        for index, ((a_start, a_stop), (v_start, v_stop)) in enumerate(
-            zip(audio_ranges, video_ranges)
-        ):
+        for index, (a_start, a_stop) in enumerate(audio_ranges):
             if (
                 a_start >= a_stop
                 or (
@@ -116,7 +125,7 @@ def prepare_window_predictor(
                     < audio_ranges[index - 1][1]
                     < a_stop
                 )
-                or (index > 1 and a_start <= audio_ranges[index - 2][1])
+                or (index > 1 and a_start < audio_ranges[index - 2][1])
             ):
                 raise ValueError(
                     "MiniMax H3 window geometry requires disjoint audio seams"

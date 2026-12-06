@@ -816,8 +816,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 "transformer", server_args.attention_backend
             )
             if (
-                window_count not in (2, 3, 4)
-                or ctx.plan is None
+                ctx.plan is None
                 or ctx.plan.task != "t2va"
                 or ctx.plan.materials
                 or ctx.keyframe is not None
