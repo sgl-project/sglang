@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -13,8 +16,10 @@ from sglang.kernels.ops.kv_canary.verify import (
     VerifyPlan,
     launch_canary_verify_kernel,
 )
+from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
@@ -25,6 +30,7 @@ from sglang.test.kv_canary.fixtures import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=16, stage="extra-a", runner_config="1-gpu-small")
+# backend-specific: covers the ROCm canary torch reference in TestRealKvSources.
 register_amd_ci(est_time=45, suite="extra-a-test-1-gpu-small-amd")
 
 
@@ -68,6 +74,92 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
         self.assertEqual(groups[PoolKind.SWA].k_head.shape[0], 8)
         self.assertIsNotNone(groups[PoolKind.SWA].swa_index_lut)
         self.assertIsNone(groups[PoolKind.FULL].swa_index_lut)
+
+
+class TestHybridLinearPool(PoolPatcherHelper, CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.pool = HybridLinearKVPool(
+            size=32,
+            page_size=16,
+            dtype=torch.float16,
+            head_num=2,
+            head_dim=8,
+            full_attention_layer_ids=[0, 3],
+            device=str(self.device),
+            mamba_pool=None,
+        )
+
+    def test_attach_to_real_hybrid_pool(self):
+        """The production pool type must dispatch and use token rows of its MHA child."""
+        config = replace(self.config, real_kv_hash_mode=RealKvHashMode.PARTIAL)
+        (group,) = attach_canary_buffers(
+            pool=self.pool,
+            config=config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+
+        self.assertEqual(group.kind, PoolKind.FULL)
+        for buffer in (group.k_head, group.k_tail, group.v_head, group.v_tail):
+            self.assertEqual(buffer.shape, (48, CANARY_SLOT_BYTES))
+        for source, buffer in (
+            (group.real_kv_sources_k[0], self.pool.full_kv_pool.k_buffer[0]),
+            (group.real_kv_sources_v[0], self.pool.full_kv_pool.v_buffer[0]),
+        ):
+            self.assertEqual(source.tensor.data_ptr(), buffer.data_ptr())
+
+    def test_reject_paged_buffer_labeled_nhd(self):
+        """A paged K/V child can inherit the NHD label even with page-major rows."""
+        child = self.pool.full_kv_pool
+        child.k_buffer = [b.view(3, 16, 2, 8) for b in child.k_buffer]
+        child.v_buffer = [b.view(3, 16, 2, 8) for b in child.v_buffer]
+
+        with self.assertRaisesRegex(ValueError, "requires NHD full-attention buffers"):
+            attach_canary_buffers(
+                pool=self.pool,
+                config=self.config,
+                device=self.device,
+                kv_token_id_vs_position_offset=0,
+            )
+
+    def test_install_rejects_prefill_decode_disaggregation(self):
+        """Hybrid canary rows cannot use the PD full-attention transfer protocol."""
+        runner = SimpleNamespace(token_to_kv_pool=self.pool)
+        for mode in ("prefill", "decode"):
+            with (
+                self.subTest(mode=mode),
+                patch(
+                    "sglang.srt.kv_canary.api.CanaryConfig.from_env",
+                    return_value=self.config,
+                ),
+                patch(
+                    "sglang.srt.kv_canary.api.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+                self.assertRaisesRegex(ValueError, "unsupported with prefill/decode"),
+            ):
+                install_canary(model_runner=runner)
+
+    def test_install_rejects_hierarchical_cache(self):
+        """Hybrid canary rows do not participate in HiCache backup/load."""
+        runner = SimpleNamespace(token_to_kv_pool=self.pool)
+        with (
+            patch(
+                "sglang.srt.kv_canary.api.CanaryConfig.from_env",
+                return_value=self.config,
+            ),
+            patch(
+                "sglang.srt.kv_canary.api.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.kv_canary.api.get_memory",
+                return_value=SimpleNamespace(enable_hierarchical_cache=True),
+            ),
+            self.assertRaisesRegex(ValueError, "unsupported with hierarchical cache"),
+        ):
+            install_canary(model_runner=runner)
 
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
