@@ -20,7 +20,9 @@ from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.utils import set_default_torch_dtype
+from sglang.srt.models import inkling2 as inkling2_model
 from sglang.srt.models.inkling2 import (
+    Inkling2DecoderLayer,
     Inkling2ForConditionalGeneration,
     Inkling2LogitsProcessor,
 )
@@ -610,6 +612,35 @@ def test_epd_rebuild_matches_colocated_expansion():
         )
     with pytest.raises(ValueError, match="images only"):
         build_encoder_inputs(images, Modality.VIDEO)
+
+
+def test_fused_attn_res_norm_kernel_by_platform(monkeypatch):
+    """SM90 takes its own fused attn_res + RMSNorm, SM120 keeps its kernel, other platforms
+    take none; a looped pass with messages on SM90 falls back without SM120's controllers."""
+    with override_platform(is_sm90=True, is_sm120=False):
+        sm90 = inkling2_model._fused_attn_res_norm()
+        monkeypatch.setattr(
+            inkling2_model.norm_ctrl_sm120,
+            "can_use_loop_ctrl_sm120",
+            lambda *a, **k: pytest.fail("SM120 loop controller on SM90"),
+        )
+        layer = SimpleNamespace(
+            is_local=True,
+            attn_norm=SimpleNamespace(pre_weight=None, weight=torch.ones(8), eps=1e-6),
+            _scaled_attn_res_query=lambda state, kind: torch.zeros(8),
+        )
+        rows = torch.zeros(1, 8)
+        state = SimpleNamespace(blocks=[rows], partial=rows)
+        fallback = Inkling2DecoderLayer._attention_input_fused(
+            layer, state, messages=object()
+        )
+    with override_platform(is_sm90=False, is_sm120=True):
+        sm120 = inkling2_model._fused_attn_res_norm()
+    with override_platform(is_sm90=False, is_sm120=False):
+        assert inkling2_model._fused_attn_res_norm() is None
+    assert sm90[1] is inkling2_model.attn_res_norm_sm90.attn_res_norm_sm90
+    assert sm120[1] is inkling2_model.norm_ctrl_sm120.attn_res_norm_bf16
+    assert fallback == (None, None)
 
 
 def test_mxfp8_cache_needs_the_fused_decode_prologue():
