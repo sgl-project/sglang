@@ -101,7 +101,7 @@ class TestSchedulerInputBlockerSwitch(CustomTestCase):
             with (
                 self.subTest(value=value),
                 envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(value),
-                get_parallel().override(attn_tp_rank=0),
+                get_parallel().override(attn_tp_rank=0, attn_cp_rank=0),
                 patch.object(scheduler_module, "create_scheduler_watchdog"),
             ):
                 scheduler = scheduler_module.Scheduler.__new__(
@@ -113,6 +113,39 @@ class TestSchedulerInputBlockerSwitch(CustomTestCase):
                     isinstance(scheduler.input_blocker, SchedulerInputBlocker),
                     enabled,
                 )
+
+    def test_input_blocker_noop_matches_dp_leader_ranks(self):
+        """Only ranks that pull raw requests (attn_tp_rank == 0 and attn_cp_rank == 0)
+        run the blocker in active mode; all other ranks must use noop=True so
+        handle(None) does not fail its assertion."""
+        override = get_context().override_server_args(
+            scheduler_recv_interval=1,
+            tp_size=4,
+            attn_cp_size=2,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        for attn_tp_rank, attn_cp_rank, expected_noop in (
+            (0, 0, False),
+            (1, 0, True),
+            (0, 1, True),
+            (1, 1, True),
+        ):
+            with (
+                self.subTest(attn_tp_rank=attn_tp_rank, attn_cp_rank=attn_cp_rank),
+                envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override("1"),
+                get_parallel().override(
+                    attn_tp_rank=attn_tp_rank, attn_cp_rank=attn_cp_rank
+                ),
+                patch.object(scheduler_module, "create_scheduler_watchdog"),
+            ):
+                scheduler = scheduler_module.Scheduler.__new__(
+                    scheduler_module.Scheduler
+                )
+                scheduler.server_args = SimpleNamespace(elastic_ep_backend=None)
+                scheduler.init_watch_dog_memory_saver_input_blocker()
+                self.assertIsInstance(scheduler.input_blocker, SchedulerInputBlocker)
+                self.assertEqual(scheduler.input_blocker._noop, expected_noop)
 
 
 if __name__ == "__main__":
