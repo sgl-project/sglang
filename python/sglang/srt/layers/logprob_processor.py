@@ -797,6 +797,13 @@ class InputLogprobProcessor:
         # so every other request computes what it would without them.
         selectors = logits_metadata.input_candidate_selectors
         plain_top_k_nums = logits_metadata.top_logprobs_nums
+        can_reuse_chunk_logits = (
+            self.enable_fast_input_logprobs
+            and num_chunks > 1  # Multi-chunk logits bypass the shared buffer.
+            and not borrow_logits_memory
+            and not borrow_logprob_memory
+            and selectors is None
+        )
         top_logprobs_weights = None
         if selectors is not None:
             plain_top_k_nums = [
@@ -883,7 +890,19 @@ class InputLogprobProcessor:
                 else nullcontext()
             )
             with borrow_scope:
-                chunk_logprobs = chunk_logits[chunk_indices]
+                # The sorted, unique host indices mirror the device indices. If
+                # the bisected range contains one index per row, it covers the
+                # whole chunk in order.
+                if (
+                    can_reuse_chunk_logits
+                    and lp_hi - lp_lo == end_idx - start_idx
+                    and chunk_logits.shape[0] == end_idx - start_idx
+                    and chunk_logits.dtype == torch.float32
+                    and chunk_logits.is_contiguous()
+                ):
+                    chunk_logprobs = chunk_logits
+                else:
+                    chunk_logprobs = chunk_logits[chunk_indices]
                 del chunk_logits
 
                 # End at the last row inside the chunk; token_to_seq_idx[end_idx]
