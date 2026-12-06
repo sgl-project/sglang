@@ -730,13 +730,26 @@ class WeightCacheDaemon:
             if self.allocation_pool is None:
                 self.allocation_pool = VmmAllocationPool()
             self._register_vmm_version_in_pool(
-                target_tag, manifest.version, self.transport_backend
+                target_tag, manifest.version, self.transport_backend, transport=transport
             )
             if draft_owner is not None and draft_transport_backend is not None:
                 assert draft_tag is not None
                 self._register_vmm_version_in_pool(
-                    draft_tag, draft_manifest.version, draft_transport_backend
+                    draft_tag,
+                    draft_manifest.version,
+                    draft_transport_backend,
+                    transport=draft_transport,
                 )
+            # Wire the production reload_from_path / streaming-ingest handler.
+            self._reload_ctx = {
+                "model_config": model_config,
+                "load_config": load_config,
+                "device_config": device_config,
+                "group": group,
+                "target_spec": owner._prepared_spec,
+                "target_tag": target_tag,
+            }
+            self._reload_fn = self._reload_from_path_impl
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Measure residual allocator
             # memory once both publications have consumed their raw storages.
@@ -800,10 +813,16 @@ class WeightCacheDaemon:
         }
 
     def _lookup_answer(self, manifest) -> Dict[str, Any]:
-        return {
+        ans: Dict[str, Any] = {
             **self._answer_fields(manifest.spec_digest),
             "manifest": msgspec.msgpack.encode(manifest),
         }
+        pool = getattr(self, "allocation_pool", None)
+        if pool is not None:
+            alloc_ids = pool.version_alloc_ids((manifest.spec_digest, manifest.version))
+            if alloc_ids is not None:
+                ans["alloc_ids"] = list(alloc_ids)
+        return ans
 
     @staticmethod
     def _assert_ipc_compatible_allocator() -> None:
@@ -860,13 +879,14 @@ class WeightCacheDaemon:
         version: str,
         backend,
         *,
+        transport=None,
         reuse_alloc_ids: Optional[Dict[int, int]] = None,
-    ) -> None:
+    ) -> Optional[tuple]:
         """Transfer ownership of ``backend``'s physical handles into ``self.allocation_pool``
         and unmap the daemon's temporary packing VA."""
         pool = getattr(self, "allocation_pool", None)
         if pool is None or backend is None or not backend._handles:
-            return
+            return None
         reuse = reuse_alloc_ids or {}
         items = [
             (handle, size, reuse.get(idx))
@@ -874,9 +894,236 @@ class WeightCacheDaemon:
                 zip(backend._handles, backend._alloc_sizes)
             )
         ]
-        pool.register_version((tag, version), items)
+        alloc_ids = pool.register_version((tag, version), items)
         backend._handles_owned_by_pool = True
         backend.unmap_owner_va()
+        if transport is not None and hasattr(transport, "set_alloc_ids"):
+            transport.set_alloc_ids(alloc_ids)
+        return alloc_ids
+
+    def _publish_reloaded_model(
+        self,
+        *,
+        owner,
+        model,
+        group,
+        target_tag: str,
+        op_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """Pack an already-loaded ``model`` against the pinned v0 VMM layout,
+        vote + publish across all daemon ranks, and register handles in
+        ``self.allocation_pool``."""
+        current_platform.synchronize()
+        current_platform.empty_cache()
+        exported = owner.export_snapshot(model=model)
+        del model
+        self._release_model()
+
+        pinned = self.registry.pinned_layout(target_tag)
+        if pinned is None:
+            raise RuntimeError(
+                f"[WeightCacheDaemon] no pinned VMM layout recorded for tag {target_tag!r}"
+            )
+        _, new_backend = create_daemon_transport_backend(
+            self.transport_name, self.gpu_id, requested=self.transport_requested
+        )
+        assert new_backend is not None
+
+        class _PinnedVmmTransport(VmmFdTransport):
+            def publish(self, *, storages, metas=None, **_kw):
+                return super().publish(
+                    storages=storages,
+                    metas=metas,
+                    pinned=pinned,
+                    release_owner_va=True,
+                )
+
+        new_transport = _PinnedVmmTransport(backend=new_backend)
+        try:
+            new_manifest = owner.publish_snapshot(
+                exported=exported, transport=new_transport, group=group
+            )
+        except BaseException:
+            new_transport.close()
+            raise
+        del exported
+
+        if self.allocation_pool is None:
+            self.allocation_pool = VmmAllocationPool()
+        self._register_vmm_version_in_pool(
+            target_tag,
+            new_manifest.version,
+            new_backend,
+            transport=new_transport,
+        )
+        self._transport_backends.append(new_backend)
+        current_platform.empty_cache()
+        logger.info(
+            "[WeightCacheDaemon gpu=%s tp_rank=%s] Reloaded version %s (op_id=%s)",
+            self.gpu_id,
+            self.tp_rank,
+            new_manifest.version[:12],
+            op_id,
+        )
+        return {"version": new_manifest.version, "op_id": op_id}
+
+    def _reload_from_path_impl(
+        self,
+        *,
+        model_path: Optional[str] = None,
+        op_id: Optional[str] = None,
+        parent_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Production reload handler: load a new checkpoint from disk once,
+        pack into the pinned v0 VMM layout, and atomically publish via Gloo vote."""
+        import copy
+        import weakref
+
+        from sglang.srt.model_loader.loader import (
+            get_model_loader,
+            on_model_constructed,
+        )
+        from sglang.srt.weight_cache import load_diff, validator
+
+        from .coordinator import Ballot, vote
+        from .daemon_loader import CacheDaemonLoader
+
+        ctx = getattr(self, "_reload_ctx", None)
+        if not ctx:
+            raise RuntimeError("daemon reload context was not initialized by load()")
+
+        base_model_config = ctx["model_config"]
+        load_config = ctx["load_config"]
+        device_config = ctx["device_config"]
+        group = ctx["group"]
+        target_spec = ctx["target_spec"]
+        target_tag = ctx["target_tag"]
+
+        reload_model_config = copy.copy(base_model_config)
+        if model_path:
+            reload_model_config.model_path = model_path
+
+        owner = CacheDaemonLoader(load_config, owner=True, registry=self.registry)
+        owner._prepared_spec = target_spec
+        owner._prepared_group = group
+
+        records: Dict[int, Any] = {}
+
+        def _record(m) -> None:
+            records[id(m)] = (
+                weakref.ref(m),
+                (
+                    load_diff.record_construction(m),
+                    validator.record_construction(m),
+                ),
+            )
+
+        try:
+            raw_loader = get_model_loader(load_config, reload_model_config)
+            with on_model_constructed(_record):
+                model = raw_loader.load_model(
+                    model_config=reload_model_config,
+                    device_config=device_config,
+                ).eval()
+            owner._constructed = records.get(id(model))
+            if owner._constructed is None:
+                raise RuntimeError(
+                    "reload_from_path could not record model construction baseline"
+                )
+            self.model = model
+            self._models = [model]
+        except BaseException as exc:
+            # Always cast an error ballot on local prep failure so peer daemons
+            # waiting in publish_snapshot's Gloo vote never hang.
+            if group is not None and getattr(group, "world_size", 1) > 1:
+                try:
+                    vote(group, Ballot(error=f"reload_from_path prep failed: {exc}"))
+                except BaseException:
+                    pass
+            self._release_model()
+            raise
+
+        return self._publish_reloaded_model(
+            owner=owner,
+            model=model,
+            group=group,
+            target_tag=target_tag,
+            op_id=op_id,
+        )
+
+    def ingest_from_stream(
+        self,
+        receiver,
+        *,
+        op_id: Optional[str] = None,
+        parent_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Single-pass streaming ingest via ``DefaultModelLoader.load_weights_and_postprocess``.
+
+        Feeds ``receiver`` (a ``StreamingWeightReceiver``) once into the native
+        SGLang model loader, then packs into the pinned v0 VMM layout and
+        publishes atomically via Gloo vote.
+        """
+        from sglang.srt.model_loader.loader import DefaultModelLoader
+        from sglang.srt.model_loader.utils import (
+            set_default_torch_dtype,
+        )
+        from sglang.srt.weight_cache import load_diff, validator
+
+        from .coordinator import Ballot, vote
+        from .daemon_loader import CacheDaemonLoader
+        from .snapshot_loader import _get_quantization_config, _initialize_model
+
+        ctx = getattr(self, "_reload_ctx", None)
+        if not ctx:
+            raise RuntimeError("daemon reload context was not initialized by load()")
+        model_config = ctx["model_config"]
+        load_config = ctx["load_config"]
+        device_config = ctx["device_config"]
+        group = ctx["group"]
+        target_spec = ctx["target_spec"]
+        target_tag = ctx["target_tag"]
+
+        owner = CacheDaemonLoader(load_config, owner=True, registry=self.registry)
+        owner._prepared_spec = target_spec
+        owner._prepared_group = group
+
+        try:
+            quant_config = _get_quantization_config(model_config, load_config)
+            with set_default_torch_dtype(model_config.dtype), torch.device(
+                device_config.device
+            ):
+                model = _initialize_model(model_config, load_config, quant_config)
+            owner._constructed = (
+                __import__("weakref").ref(model),
+                (
+                    load_diff.record_construction(model),
+                    validator.record_construction(model),
+                ),
+            )
+            default_loader = DefaultModelLoader(load_config)
+            default_loader.load_weights_and_postprocess(
+                model, receiver, device_config.device
+            )
+            model = model.eval()
+            self.model = model
+            self._models = [model]
+        except BaseException as exc:
+            if group is not None and getattr(group, "world_size", 1) > 1:
+                try:
+                    vote(group, Ballot(error=f"ingest_from_stream failed: {exc}"))
+                except BaseException:
+                    pass
+            self._release_model()
+            raise
+
+        return self._publish_reloaded_model(
+            owner=owner,
+            model=model,
+            group=group,
+            target_tag=target_tag,
+            op_id=op_id,
+        )
 
     def _ensure_ingest_worker(self) -> IngestWorker:
         worker = getattr(self, "_ingest_worker", None)
@@ -898,6 +1145,13 @@ class WeightCacheDaemon:
             except (KeyError, ValueError):
                 pass
 
+    def _reap_expired_leases(self) -> int:
+        """Sweep expired lease pipes, always unregistering from selector BEFORE close."""
+        pool = getattr(self, "allocation_pool", None)
+        if pool is None:
+            return 0
+        return pool.poll_expired_leases(on_expired=self._unregister_lease_fd)
+
     def _send_fetch_with_optional_lease(
         self,
         conn: socket.socket,
@@ -906,10 +1160,12 @@ class WeightCacheDaemon:
         version: str,
         transport,
         alloc_indices: Optional[list] = None,
+        request_lease: bool = False,
     ) -> None:
         pool = getattr(self, "allocation_pool", None)
         use_lease = (
-            isinstance(transport, VmmFdTransport)
+            bool(request_lease)
+            and isinstance(transport, VmmFdTransport)
             and pool is not None
             and pool.version_alloc_ids((tag, version)) is not None
         )
@@ -923,15 +1179,15 @@ class WeightCacheDaemon:
 
         # Strict lease ordering:
         # 1. Open pipe & register pending lease covering ALL blocks of (tag, version).
-        # 2. Register read-end r_fd in selector BEFORE sending w_fd.
+        # 2. Register read-end r_fd in selector INSIDE the rollback try block.
         # 3. Send status + layout + [w_fd, *alloc_fds] over SCM_RIGHTS.
-        # 4. On send failure, unregister r_fd & abort lease before closing w_fd.
+        # 4. On any error, unregister r_fd & abort lease before closing w_fd.
         # 5. ALWAYS close daemon's copy of w_fd in finally AFTER send_fds.
         lease_id, r_fd, w_fd = pool.open_lease(
             (tag, version), owner_tag=f"{tag[:8]}:{version[:8]}"
         )
-        self._register_lease_fd(r_fd)
         try:
+            self._register_lease_fd(r_fd)
             send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
             transport.send_payload(
                 conn, alloc_indices=alloc_indices, lease_w_fd=w_fd
@@ -1012,15 +1268,15 @@ class WeightCacheDaemon:
                     elif kind == "lease":
                         pool = getattr(self, "allocation_pool", None)
                         if pool is not None:
-                            expired, released = pool.on_lease_fd_event(payload)
-                            if expired:
-                                self._unregister_lease_fd(payload)
-                                if released:
-                                    logger.info(
-                                        "[WeightCacheDaemon gpu=%s] lease EOF released %d allocation(s)",
-                                        self.gpu_id,
-                                        released,
-                                    )
+                            expired, released = pool.on_lease_fd_event(
+                                payload, on_expired=self._unregister_lease_fd
+                            )
+                            if expired and released:
+                                logger.info(
+                                    "[WeightCacheDaemon gpu=%s] lease EOF released %d allocation(s)",
+                                    self.gpu_id,
+                                    released,
+                                )
         finally:
             self._selector = None
             sel.close()
@@ -1137,12 +1393,12 @@ class WeightCacheDaemon:
                 version=version,
                 transport=transport,
                 alloc_indices=alloc_indices,
+                request_lease=bool(req.get("lease", req_type == "fetch_delta")),
             )
 
         elif req_type == "evict":
             pool = getattr(self, "allocation_pool", None)
-            if pool is not None:
-                pool.poll_expired_leases()
+            self._reap_expired_leases()
             evicted = (
                 self.registry.evict(
                     tag=req.get("tag"),
@@ -1212,8 +1468,7 @@ class WeightCacheDaemon:
 
         elif req_type == "status":
             pool = getattr(self, "allocation_pool", None)
-            if pool is not None:
-                pool.poll_expired_leases()
+            self._reap_expired_leases()
             worker = getattr(self, "_ingest_worker", None)
             resp: Dict[str, Any] = {
                 "status": "ok",

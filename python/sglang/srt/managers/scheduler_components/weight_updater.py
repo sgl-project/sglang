@@ -145,7 +145,32 @@ class SchedulerWeightUpdaterManager:
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     _vmm_weights_suspended: bool = False
     _vmm_weights_corrupted: bool = False
+    _vmm_hotswap_in_progress: bool = False
     tp_cpu_group: Any = field(init=False)
+
+    def is_serving_blocked(self) -> bool:
+        """True when VMM weights are suspended, switching, or corrupted and
+        no forward pass may be launched."""
+        return bool(
+            self._vmm_weights_suspended
+            or self._vmm_weights_corrupted
+            or self._vmm_hotswap_in_progress
+        )
+
+    def serving_block_reason(self) -> Optional[str]:
+        if self._vmm_weights_corrupted:
+            return (
+                "VMM weights are corrupted after a failed hot-swap; "
+                "restart the engine before serving."
+            )
+        if self._vmm_hotswap_in_progress:
+            return "VMM weight hot-swap is currently in progress."
+        if self._vmm_weights_suspended:
+            return (
+                "VMM weights are suspended via release_memory_occupation; "
+                "call resume_memory_occupation before resuming generation."
+            )
+        return None
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
@@ -430,6 +455,27 @@ class SchedulerWeightUpdaterManager:
             for _, runner in runners
         )
 
+    def _vmm_topology_rejection(self) -> Optional[str]:
+        """Reject topologies not yet coordinated across all stages in Phase 1."""
+        try:
+            parallel = get_parallel()
+            if getattr(parallel, "pp_size", 1) > 1:
+                return (
+                    "[weight_cache] Phase 1 VMM hot-swap / Sleep-Wake does not yet "
+                    "support pipeline parallelism (--pp-size > 1)."
+                )
+        except ValueError:
+            pass
+        scheduler = self.scheduler
+        if scheduler is not None:
+            tree_cache = getattr(scheduler, "tree_cache", None)
+            if tree_cache is not None and getattr(tree_cache, "storage_backend", None) is not None:
+                return (
+                    "[weight_cache] VMM hot-swap is refused while persistent HiCache "
+                    "L3 storage is attached without version namespace isolation."
+                )
+        return None
+
     def _weights_memory_rejection(self, op: str) -> Optional[str]:
         """Why the weights' memory may not be released, or None (rank-uniform)."""
         from sglang.srt.weight_cache.hotswap import check_hotswap_derived_caches
@@ -443,10 +489,18 @@ class SchedulerWeightUpdaterManager:
             return dp_seed_err
         runners = self._select_runners()
         if self._all_runners_vmm_hotswap(runners):
+            if self._vmm_weights_corrupted:
+                return (
+                    f"[weight_cache] {op} rejected: weights are corrupted after a "
+                    "prior failed hot-swap; restart the engine."
+                )
+            topo_err = self._vmm_topology_rejection()
+            if topo_err is not None:
+                return topo_err
             for _, runner in runners:
                 model = getattr(runner, "model", None)
                 if model is not None:
-                    derived_err = check_hotswap_derived_caches(model)
+                    derived_err = check_hotswap_derived_caches(model, runner=runner)
                     if derived_err is not None:
                         return f"[weight_cache] {op} rejected: {derived_err}"
             return None
@@ -663,6 +717,9 @@ class SchedulerWeightUpdaterManager:
             self.flush_cache()
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
+        released_allocs = 0
+        remaining_leases = 0
+        live_cache_bytes = 0
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             runners = self._select_runners()
             if self._all_runners_vmm_hotswap(runners):
@@ -671,9 +728,17 @@ class SchedulerWeightUpdaterManager:
                 # memory_saver_adapter (weights are VMM-mapped from the daemon).
                 control_request_barrier()
                 for _, runner in runners:
-                    runner.loader.suspend_vmm(
+                    tel = runner.loader.suspend_vmm(
                         evict_daemon=bool(recv_req.evict_weight_cache)
                     )
+                    if isinstance(tel, dict):
+                        released_allocs += int(tel.get("released_allocs", 0))
+                        remaining_leases = max(
+                            remaining_leases, int(tel.get("remaining_leases", 0))
+                        )
+                        live_cache_bytes = max(
+                            live_cache_bytes, int(tel.get("live_cache_bytes", 0))
+                        )
                 self._vmm_weights_suspended = True
             else:
                 self.stashed_model_static_state = _export_static_state(
@@ -691,15 +756,37 @@ class SchedulerWeightUpdaterManager:
         # The verdict leaves on return; every peer that received the request must have released by then.
         control_request_barrier()
 
-        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+        return ReleaseMemoryOccupationReqOutput(
+            success=True,
+            message="Success",
+            released_allocs=released_allocs,
+            remaining_leases=remaining_leases,
+            live_cache_bytes=live_cache_bytes,
+        )
+
+    def _resolve_role_target_versions(
+        self,
+        runners: List[Tuple[str, Any]],
+        *,
+        target_version: Optional[str],
+        target_versions_map: Optional[Dict[str, str]],
+    ) -> Tuple[Optional[Dict[str, Optional[str]]], Optional[str]]:
+        if target_versions_map is not None:
+            return {role: target_versions_map.get(role) for role, _ in runners}, None
+        if target_version is not None and len(runners) > 1:
+            return None, (
+                "[weight_cache] ambiguous single target_version with multiple runners "
+                "(target + draft); pass explicit target_versions={'target': ..., 'draft': ...}."
+            )
+        return {role: target_version for role, _ in runners}, None
 
     def _execute_vmm_hotswap(
         self,
         *,
         runners: List[Tuple[str, Any]],
         target_version: Optional[str],
+        target_versions_map: Optional[Dict[str, str]] = None,
         op_id: str,
-        flush_cache_on_change: bool,
         allow_delta: bool,
     ):
         """Run the 3-phase world-group VMM hot-swap across ``runners``."""
@@ -715,25 +802,45 @@ class SchedulerWeightUpdaterManager:
                 "[weight_cache] weights are in a corrupted state from an earlier "
                 "failed hot-swap; restart the engine before serving or swapping again."
             )
+        elif (topo_err := self._vmm_topology_rejection()) is not None:
+            preflight_error = topo_err
         elif not self._all_runners_vmm_hotswap(runners):
             preflight_error = (
                 "[weight_cache] hot-swap requires all selected runners to hold an "
                 "active vmm_fd zero-copy weight cache mapping."
             )
         else:
-            try:
-                for role, runner in runners:
-                    prep = runner.loader.prepare_hotswap(
-                        model=getattr(runner, "model", None),
-                        target_version=target_version,
-                        allow_delta=allow_delta,
-                    )
-                    prepared_by_role[role] = prep
-                    target_versions[role] = prep.manifest.version
-                    if prep.need_graph_recapture:
-                        need_recapture = True
-            except BaseException as exc:
-                preflight_error = f"{exc}"
+            per_role_ver, ver_err = self._resolve_role_target_versions(
+                runners,
+                target_version=target_version,
+                target_versions_map=target_versions_map,
+            )
+            if ver_err is not None:
+                preflight_error = ver_err
+            else:
+                assert per_role_ver is not None
+                try:
+                    for role, runner in runners:
+                        prep = runner.loader.prepare_hotswap(
+                            model=getattr(runner, "model", None),
+                            runner=runner,
+                            target_version=per_role_ver[role],
+                            allow_delta=allow_delta,
+                        )
+                        prepared_by_role[role] = prep
+                        target_versions[role] = prep.manifest.version
+                        if prep.need_graph_recapture:
+                            if getattr(runner, "is_draft_worker", False) and not hasattr(
+                                self.draft_worker, "recapture_cuda_graphs"
+                            ):
+                                raise RuntimeError(
+                                    "[weight_cache] draft model plain-attribute change "
+                                    "requires CUDA Graph recapture, which is not supported "
+                                    "on this draft worker"
+                                )
+                            need_recapture = True
+                except BaseException as exc:
+                    preflight_error = f"{exc}"
 
         def _vote(
             phase: str, proposal: Any, local_error: Optional[str]
@@ -748,22 +855,36 @@ class SchedulerWeightUpdaterManager:
             return True, proposals, "Success"
 
         def _apply_local() -> None:
+            # All rank-local failable work runs BEFORE Vote 2 (VMM remap,
+            # private/host copy, plain scalar ops, validator.validate(),
+            # expert_map adopt, and mandatory KV cache invalidation).
             version_changed = any(
                 prep.version_changed for prep in prepared_by_role.values()
             )
             for role, runner in runners:
-                runner.loader.apply_hotswap(prepared_by_role[role])
-            if flush_cache_on_change and version_changed:
-                self.flush_cache()
+                runner.loader.apply_hotswap(
+                    prepared_by_role[role],
+                    model=getattr(runner, "model", None),
+                )
+            if version_changed and not self.flush_cache():
+                raise RuntimeError(
+                    "[weight_cache] cache flush refused during hot-swap; "
+                    "refusing to serve stale KV cache with updated weights"
+                )
 
         def _post_remap_sync(any_recapture: bool) -> None:
+            # Runs ONLY after Vote 2 passes on ALL ranks (safe for cross-rank collectives).
             for role, runner in runners:
                 runner.loader.post_remap_sync(
                     prepared_by_role[role],
                     model=getattr(runner, "model", None),
                 )
             if any_recapture:
-                for _, runner in runners:
+                for role, runner in runners:
+                    if getattr(runner, "is_draft_worker", False):
+                        if hasattr(self.draft_worker, "recapture_cuda_graphs"):
+                            self.draft_worker.recapture_cuda_graphs()
+                        continue
                     has_graphs = (
                         getattr(runner, "decode_cuda_graph_runner", None) is not None
                         or getattr(runner, "prefill_cuda_graph_runner", None)
@@ -782,17 +903,21 @@ class SchedulerWeightUpdaterManager:
                 if prep is not None:
                     runner.loader.abort_hotswap(prep)
 
-        result = run_three_phase_hotswap(
-            op_id=op_id,
-            target_versions=target_versions,
-            need_graph_recapture=need_recapture,
-            preflight_error=preflight_error,
-            vote_fn=_vote,
-            apply_local_fn=_apply_local,
-            post_remap_sync_fn=_post_remap_sync,
-            commit_local_fn=_commit_local,
-            abort_local_fn=_abort_local,
-        )
+        self._vmm_hotswap_in_progress = True
+        try:
+            result = run_three_phase_hotswap(
+                op_id=op_id,
+                target_versions=target_versions,
+                need_graph_recapture=need_recapture,
+                preflight_error=preflight_error,
+                vote_fn=_vote,
+                apply_local_fn=_apply_local,
+                post_remap_sync_fn=_post_remap_sync,
+                commit_local_fn=_commit_local,
+                abort_local_fn=_abort_local,
+            )
+        finally:
+            self._vmm_hotswap_in_progress = False
         if result.weights_corrupted:
             self._vmm_weights_corrupted = True
         return result
@@ -829,8 +954,8 @@ class SchedulerWeightUpdaterManager:
             result = self._execute_vmm_hotswap(
                 runners=runners,
                 target_version=recv_req.target_version,
+                target_versions_map=recv_req.target_versions,
                 op_id=op_id,
-                flush_cache_on_change=recv_req.flush_cache,
                 allow_delta=recv_req.allow_delta,
             )
         return UpdateWeightsFromCacheReqOutput(
@@ -839,6 +964,20 @@ class SchedulerWeightUpdaterManager:
             op_id=result.op_id,
             recaptured_graphs=result.recaptured_graphs,
         )
+
+    def _resume_kv_cache_region(self) -> None:
+        self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
+        scheduler = self.scheduler
+        if scheduler is not None:
+            if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+                queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                if queue is not None:
+                    queue.resume_memory_occupation()
+            elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+                queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+                if queue is not None:
+                    queue.resume_memory_occupation()
+        self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         tags = recv_req.tags
@@ -853,14 +992,26 @@ class SchedulerWeightUpdaterManager:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
+        # For Mode A VMM wake, resume KV cache BEFORE hot-swap so that if
+        # plain scalar attributes changed and CUDA Graph recapture runs during
+        # wake, KV pools are already mapped for warmup.
+        kv_resumed_early = False
+        if (
+            GPU_MEMORY_TYPE_WEIGHTS in tags
+            and self._vmm_weights_suspended
+            and GPU_MEMORY_TYPE_KV_CACHE in tags
+        ):
+            self._resume_kv_cache_region()
+            kv_resumed_early = True
+
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             if self._vmm_weights_suspended:
                 runners = self._select_runners()
                 result = self._execute_vmm_hotswap(
                     runners=runners,
                     target_version=recv_req.weight_version,
+                    target_versions_map=recv_req.weight_versions,
                     op_id=f"resume:{recv_req.weight_version or 'latest'}",
-                    flush_cache_on_change=True,
                     allow_delta=False,
                 )
                 if not result.success:
@@ -878,19 +1029,8 @@ class SchedulerWeightUpdaterManager:
                 del self.stashed_model_static_state
             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
-        if GPU_MEMORY_TYPE_KV_CACHE in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
-            scheduler = self.scheduler
-            if scheduler is not None:
-                if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-                elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
-                    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+        if GPU_MEMORY_TYPE_KV_CACHE in tags and not kv_resumed_early:
+            self._resume_kv_cache_region()
 
         return ResumeMemoryOccupationReqOutput()
 

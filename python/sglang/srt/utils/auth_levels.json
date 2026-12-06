@@ -79,6 +79,7 @@
   "/tokenize": "normal",
   "/unload_lora_adapter": "admin_force",
   "/update_weight_version": "admin_force",
+  "/update_weights_from_cache": "admin_force",
   "/update_weights_from_disk": "admin_force",
   "/update_weights_from_distributed": "admin_force",
   "/update_weights_from_ipc": "admin_force",

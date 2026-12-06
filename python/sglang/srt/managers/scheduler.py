@@ -2235,7 +2235,7 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused:
+            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2282,7 +2282,7 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
-            if self.pause_state.paused:
+            if self.pause_state.paused or self.weight_updater.is_serving_blocked():
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -6967,6 +6967,13 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
+        block_reason = self.weight_updater.serving_block_reason()
+        if block_reason is not None:
+            logger.error(
+                "[continue_generation] Refusing to resume generation: %s",
+                block_reason,
+            )
+            return
         if recv_req.torch_empty_cache:
             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
             current_platform.empty_cache()

@@ -295,6 +295,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         # A reader maps the owner's allocations read-only (VmmFdTransport).
         self.read_only = False
         self._handles: List[Any] = []  # daemon: retained handles to export
+        self._owned_handle_indices: Set[int] = set()
         self._handles_owned_by_pool = False
         self._alloc_sizes: List[int] = []
         self._alloc_offsets: List[int] = []  # allocation starts in the reservation
@@ -425,6 +426,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             torch.cuda.synchronize(self._device)
             torch.cuda.empty_cache()
 
+        self._owned_handle_indices = set(range(len(self._handles)))
         self._alloc_sizes = list(plan.alloc_sizes)
         self._alloc_offsets = offsets
         self._pinned_layout = PinnedVmmLayout.from_plan(plan)
@@ -532,6 +534,10 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             self._reservation = reservation
 
         self._handles = handles
+        # Only track handles newly created by this backend; borrowed parent
+        # handles (reuse_handles) must never be released if this candidate closes
+        # before being transferred to VmmAllocationPool.
+        self._owned_handle_indices = set(to_create)
         self._alloc_sizes = list(plan.alloc_sizes)
         self._alloc_offsets = offsets
         self._pinned_layout = pinned
@@ -835,6 +841,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         queued on the device (a failed load's checks) finishes first."""
         self._storages.clear()
         handles, self._handles = self._handles, []
+        owned_indices, self._owned_handle_indices = self._owned_handle_indices, set()
         owned_by_pool = self._handles_owned_by_pool
         self._handles_owned_by_pool = False
         reservation, self._reservation = self._reservation, None
@@ -852,8 +859,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             from sglang.srt.utils.cuda_vmm_utils import _get_cuda_driver
 
             drv = _get_cuda_driver()
-            for handle in handles:
-                if handle is None:
+            for idx, handle in enumerate(handles):
+                if handle is None or idx not in owned_indices:
                     continue
                 err = drv.cuMemRelease(handle)
                 err = err[0] if isinstance(err, tuple) else err
@@ -1086,12 +1093,17 @@ class VmmAllocationPool:
             alloc.release_fn(alloc.handle)
         return len(to_release)
 
-    def on_lease_fd_event(self, r_fd: int) -> Tuple[bool, int]:
+    def on_lease_fd_event(
+        self,
+        r_fd: int,
+        *,
+        on_expired: Optional[Callable[[int], None]] = None,
+    ) -> Tuple[bool, int]:
         """Handle a readability/POLLHUP event on ``r_fd``.
 
-        Returns ``(expired, released_alloc_count)``. Only closes the lease when
-        EOF is actually observed (draining any unexpected bytes if a peer wrote
-        to the pipe).
+        Returns ``(expired, released_alloc_count)``. Invokes ``on_expired(r_fd)``
+        (e.g. ``selector.unregister``) BEFORE ``os.close(r_fd)`` so a recycled FD
+        number can never collide with a stale selector registration.
         """
         try:
             data = os.read(r_fd, 64)
@@ -1111,6 +1123,11 @@ class VmmAllocationPool:
             if lease is None:
                 return False, 0
             to_release = self._release_lease_locked(lease)
+        if on_expired is not None:
+            try:
+                on_expired(r_fd)
+            except Exception:
+                logger.exception("on_expired callback failed for lease r_fd=%s", r_fd)
         try:
             os.close(r_fd)
         except OSError:
@@ -1119,7 +1136,9 @@ class VmmAllocationPool:
             alloc.release_fn(alloc.handle)
         return True, len(to_release)
 
-    def poll_expired_leases(self) -> int:
+    def poll_expired_leases(
+        self, *, on_expired: Optional[Callable[[int], None]] = None
+    ) -> int:
         """Non-blocking sweep of all active lease read-ends for EOF."""
         with self._lock:
             rfds = list(self._lease_by_rfd.keys())
@@ -1131,7 +1150,7 @@ class VmmAllocationPool:
             ready = rfds
         expired = 0
         for r_fd in ready:
-            did_expire, _ = self.on_lease_fd_event(r_fd)
+            did_expire, _ = self.on_lease_fd_event(r_fd, on_expired=on_expired)
             if did_expire:
                 expired += 1
         return expired
@@ -1465,10 +1484,13 @@ class PreparedVmmSwap:
     device: torch.device
     lease_fd: Optional[int] = None
     old_lease_fd: Optional[int] = None
+    alloc_ids: Optional[Tuple[int, ...]] = None
     applied: bool = False
 
     def abort(self) -> None:
-        """Close any unconsumed FDs and new lease FD without touching live mappings."""
+        """Close any unconsumed FDs and staged lease FD; if already applied
+        (Vote 2/3 failure entering corrupted state), also close ``old_lease_fd``
+        so superseded GPU blocks do not stay pinned."""
         fds, self.alloc_fds = self.alloc_fds, []
         for fd in fds:
             try:
@@ -1481,6 +1503,8 @@ class PreparedVmmSwap:
                 os.close(fd)
             except OSError:
                 pass
+        if self.applied and self.old_lease_fd is not None:
+            self.close_old_lease()
 
     def close_old_lease(self) -> None:
         """Release the superseded lease FD after Vote 3 commit."""
@@ -1519,10 +1543,19 @@ class VmmFdTransport(WeightTransport):
         self._mapped = False
         self._lease_fd: Optional[int] = None
         self._pinned_layout: Optional[PinnedVmmLayout] = None
+        # Owner: pool alloc_ids per allocation index; Reader: currently mapped alloc_ids.
+        self._alloc_ids: Optional[Tuple[int, ...]] = None
         # Reader-side non-shared storages (private GPU copies & host storages),
         # updated in-place via .copy_() on hot-swap to keep data_ptr() invariant.
         self._local_storages: Dict[str, torch.Tensor] = {}
         self._host_storage_names: Set[str] = set()
+
+    @property
+    def alloc_ids(self) -> Optional[Tuple[int, ...]]:
+        return self._alloc_ids
+
+    def set_alloc_ids(self, alloc_ids: Sequence[int]) -> None:
+        self._alloc_ids = tuple(int(i) for i in alloc_ids)
 
     @property
     def backend(self) -> Optional[VmmFdTransportBackend]:
@@ -1596,6 +1629,8 @@ class VmmFdTransport(WeightTransport):
             payload["alloc_indices"] = [int(i) for i in alloc_indices]
         if has_lease_fd:
             payload["has_lease_fd"] = True
+        if self._alloc_ids is not None:
+            payload["alloc_ids"] = list(self._alloc_ids)
         return payload
 
     def payload_nbytes(self) -> int:
@@ -1669,6 +1704,12 @@ class VmmFdTransport(WeightTransport):
                 host,
                 {name: e["storage_nbytes"] for name, e in meta["entries"].items()},
             )
+            raw_alloc_ids = meta.get("alloc_ids")
+            alloc_ids = (
+                tuple(int(i) for i in raw_alloc_ids)
+                if isinstance(raw_alloc_ids, list) and len(raw_alloc_ids) == len(sizes)
+                else None
+            )
             has_lease_fd = bool(meta.get("has_lease_fd", False))
             raw_fds = recv_fds(sock, len(sizes) + (1 if has_lease_fd else 0))
             if has_lease_fd:
@@ -1711,6 +1752,7 @@ class VmmFdTransport(WeightTransport):
         self._backend = backend
         self._lease_fd = lease_fd
         self._pinned_layout = pinned
+        self._alloc_ids = alloc_ids
         self._local_storages = local_storages
         self._host_storage_names = host_names
         return fetched
@@ -1720,6 +1762,7 @@ class VmmFdTransport(WeightTransport):
         reservation and close the active lease fd so the daemon can free pages."""
         if self._backend is not None:
             self._backend.unmap_pages()
+        self._alloc_ids = None
         if self._lease_fd is not None:
             fd, self._lease_fd = self._lease_fd, None
             try:
@@ -1781,6 +1824,27 @@ class VmmFdTransport(WeightTransport):
                 ):
                     raise RuntimeError(f"invalid alloc_indices in hot-swap payload: {alloc_indices!r}")
                 target_indices = list(alloc_indices)
+            raw_alloc_ids = meta.get("alloc_ids")
+            incoming_alloc_ids = (
+                tuple(int(i) for i in raw_alloc_ids)
+                if isinstance(raw_alloc_ids, list) and len(raw_alloc_ids) == len(sizes)
+                else None
+            )
+            if len(target_indices) < len(sizes):
+                # Delta fetch is only sound if every skipped allocation has the
+                # exact same physical pool alloc_id that is currently mapped here.
+                skipped = [i for i in range(len(sizes)) if i not in set(target_indices)]
+                if (
+                    incoming_alloc_ids is None
+                    or self._alloc_ids is None
+                    or any(
+                        incoming_alloc_ids[i] != self._alloc_ids[i] for i in skipped
+                    )
+                ):
+                    raise RuntimeError(
+                        "vmm_fd delta hot-swap refused: skipped allocation(s) do not "
+                        "share the same physical pool alloc_id; fall back to full fetch"
+                    )
             has_lease_fd = bool(meta.get("has_lease_fd", False))
             raw_fds = recv_fds(sock, len(target_indices) + (1 if has_lease_fd else 0))
             if has_lease_fd:
@@ -1797,6 +1861,7 @@ class VmmFdTransport(WeightTransport):
                 host_bytes=host,
                 device=device,
                 lease_fd=lease_fd,
+                alloc_ids=incoming_alloc_ids,
             )
         except BaseException:
             for fd in alloc_fds:
@@ -1869,6 +1934,8 @@ class VmmFdTransport(WeightTransport):
         prepared.old_lease_fd = self._lease_fd
         self._lease_fd = prepared.lease_fd
         prepared.lease_fd = None
+        if prepared.alloc_ids is not None:
+            self._alloc_ids = prepared.alloc_ids
         prepared.applied = True
 
     def commit_hotswap(self, prepared: PreparedVmmSwap) -> None:

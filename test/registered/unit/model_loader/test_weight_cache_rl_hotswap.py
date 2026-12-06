@@ -55,9 +55,13 @@ from sglang.srt.weight_cache.hotswap import (
     StreamingIngestError,
     StreamingWeightReceiver,
     apply_manifest_plain_ops,
+    capture_baseline_plain_values,
+    check_hotswap_derived_caches,
     compute_manifest_layout_digest,
     diff_manifest_hotswap,
+    preflight_hotswap_expert_map,
     run_three_phase_hotswap,
+    validate_post_hotswap,
 )
 from sglang.srt.weight_cache.protocol import (
     handshake_with_daemon,
@@ -871,8 +875,16 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
 
             def suspend_vmm(self, *, evict_daemon: bool = False):
                 calls.append(("suspend_vmm", evict_daemon))
+                return {
+                    "evicted_count": 1 if evict_daemon else 0,
+                    "released_allocs": 2 if evict_daemon else 0,
+                    "remaining_leases": 0,
+                    "live_cache_bytes": 0,
+                }
 
-            def prepare_hotswap(self, *, model=None, target_version=None, allow_delta=True):
+            def prepare_hotswap(
+                self, *, model=None, runner=None, target_version=None, allow_delta=True
+            ):
                 ver = target_version or "v1"
                 calls.append(("prepare", ver, allow_delta))
                 return PreparedRunnerHotswap(
@@ -891,7 +903,7 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
                     need_graph_recapture=False,
                 )
 
-            def apply_hotswap(self, prep):
+            def apply_hotswap(self, prep, *, model=None):
                 calls.append(("apply", prep.manifest.version))
 
             def post_remap_sync(self, prep, *, model=None):
@@ -935,6 +947,7 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
         mgr._plugin_state = {}
         mgr._vmm_weights_suspended = False
         mgr._vmm_weights_corrupted = False
+        mgr._vmm_hotswap_in_progress = False
         mgr.tp_cpu_group = None
 
         fake_device_mod = SimpleNamespace(synchronize=lambda: None)
@@ -972,7 +985,9 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
                 )
             )
             self.assertTrue(rel_out.success)
+            self.assertEqual(rel_out.released_allocs, 2)
             self.assertTrue(mgr._vmm_weights_suspended)
+            self.assertTrue(mgr.is_serving_blocked())
             self.assertIn(("suspend_vmm", True), calls)
             self.assertNotIn(("mem_saver_pause", GPU_MEMORY_TYPE_WEIGHTS), calls)
 
@@ -983,6 +998,7 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
             self.assertFalse(bad_b.success)
 
             # Mode A Wake to v1 (allow_delta=False because pages were unmapped)
+            # KV cache MUST resume BEFORE hot-swap prepare/recapture!
             res_out = mgr.resume_memory_occupation(
                 ResumeMemoryOccupationReqInput(
                     tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS],
@@ -991,8 +1007,13 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
             )
             self.assertTrue(res_out.success)
             self.assertFalse(mgr._vmm_weights_suspended)
+            self.assertFalse(mgr.is_serving_blocked())
             self.assertEqual(loader.version, "v1")
             self.assertIn(("prepare", "v1", False), calls)
+            self.assertLess(
+                calls.index(("mem_saver_resume", GPU_MEMORY_TYPE_KV_CACHE)),
+                calls.index(("prepare", "v1", False)),
+            )
             self.assertNotIn(("mem_saver_resume", GPU_MEMORY_TYPE_WEIGHTS), calls)
 
             # Mode B live hot-swap v1 -> v2 (allow_delta=True)
@@ -1007,6 +1028,315 @@ class TestThreePhaseHotswapAndSchedulerIntegration(unittest.TestCase):
             self.assertIn(("prepare", "v2", True), calls)
             # Flushed once on Sleep KV release, once on v0->v1 wake, once on v1->v2 swap
             self.assertEqual(flushed[0], 3)
+
+
+class TestAuditR1Regressions(unittest.TestCase):
+    """Targeted regression tests for every P0/P1 finding from GPT-6.2 R1 audit."""
+
+    def test_streaming_zero_clone_acks_only_after_consumer_and_requires_expected_keys(
+        self,
+    ):
+        staging = torch.zeros(4, dtype=torch.float32)
+        acked: list[int] = []
+        observed: list[float] = []
+
+        def producer():
+            staging.fill_(3.0)
+            yield StreamBucket(bucket_id=0, weights=[("w0", staging)])
+            # Overwrite staging immediately when producer resumes after yield
+            self.assertEqual(acked, [0])
+            staging.fill_(99.0)
+            yield StreamBucket(
+                bucket_id=1, weights=[], is_end=True, expected_keys=["w0"]
+            )
+
+        receiver = StreamingWeightReceiver(
+            producer(),
+            ack_fn=lambda bid: acked.append(bid),
+            clone_to_daemon=False,
+            sync_fn=lambda: None,
+        )
+        for _, tensor in receiver:
+            # Before ACK fires, tensor must still contain 3.0 (not 99.0)
+            self.assertEqual(acked, [])
+            observed.append(float(tensor[0].item()))
+        self.assertEqual(observed, [3.0])
+        self.assertEqual(acked, [0, 1])
+
+        # Missing expected_keys on END_OF_STREAM raises by default
+        no_keys = StreamingWeightReceiver(
+            [
+                StreamBucket(bucket_id=0, weights=[("w0", torch.ones(2))]),
+                StreamBucket(bucket_id=1, weights=[], is_end=True, expected_keys=None),
+            ]
+        )
+        with self.assertRaises(StreamingIngestError):
+            list(no_keys)
+
+    def test_plain_attr_reverts_to_construction_default_and_list_decode_order(self):
+        class _ListAttrModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(4, 4, bias=False)
+                self.k_scale: float = 1.0
+                self.scales: list[float] = [1.0, 1.0]
+
+        def _exp(k_scale: float, scales: list[float], ver: str):
+            m = _ListAttrModel()
+            base = load_diff.record_construction(m)
+            with torch.no_grad():
+                m.linear.weight.fill_(1.0)
+                m.k_scale = k_scale
+                m.scales = list(scales)
+            spec = _make_toy_spec()
+            _, ld = load_diff.export(model=m, constructed=base, spec=spec)
+            return SnapshotManifest(
+                version=ver,
+                spec_digest=spec.digest(),
+                policy_digest="pol",
+                source={"kind": VMM_FD_BACKEND},
+                storages={},
+                load_diff=ld,
+                attestation=b"",
+            )
+
+        m_v0 = _exp(0.25, [0.5, 0.75], "v0")
+        m_v1_default = _exp(1.0, [1.0, 1.0], "v1")  # reverts both back to defaults!
+
+        skeleton = _ListAttrModel()
+        baseline = capture_baseline_plain_values(skeleton, m_v0)
+        # Apply v0 ops (including list attribute -> exercises decode_value(encoded, path, ctx))
+        apply_manifest_plain_ops(
+            skeleton, m_v0, device=CPU, baseline_values=baseline
+        )
+        self.assertAlmostEqual(skeleton.k_scale, 0.25)
+        self.assertEqual(skeleton.scales, [0.5, 0.75])
+
+        # Now apply v1 which omits ops because values reverted to construction defaults
+        apply_manifest_plain_ops(
+            skeleton,
+            m_v1_default,
+            device=CPU,
+            old_manifest=m_v0,
+            baseline_values=baseline,
+        )
+        self.assertAlmostEqual(skeleton.k_scale, 1.0)
+        self.assertEqual(skeleton.scales, [1.0, 1.0])
+
+    def test_same_expert_map_wake_does_not_call_adopt_with_none(self):
+        m0, storages = _export_toy_manifest(weight_val=1.0, version="v0")
+        live = _ToyRLModel(hidden=8)
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.expert_map.check_expert_map",
+                return_value=None,
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.expert_map.adopt_expert_map",
+                side_effect=AssertionError("adopt_expert_map must not be called when unchanged"),
+            ),
+        ):
+            emap_tensor = preflight_hotswap_expert_map(m0, include_expert_map=True)
+            self.assertIsNone(emap_tensor)
+            validate_post_hotswap(
+                live,
+                storages,
+                m0,
+                expert_map_tensor=emap_tensor,
+                include_expert_map=True,
+            )
+
+    def test_selector_fd_reuse_after_status_reap_and_legacy_v5_fetch(self):
+        """Reproduces GPT P1-1 (status reap + immediate consecutive fetch reusing
+        the closed fd number) and P1-2 (legacy v5 fetch without lease=True)."""
+        before_fds = _open_fd_count()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "daemon.sock")
+            ready_path = os.path.join(tmpdir, "daemon.ready")
+            released: list[str] = []
+            pool = VmmAllocationPool(release_fn=lambda h: released.append(h))
+            registry = DaemonRegistry()
+            entries = {
+                "0": {
+                    "alloc_index": 0,
+                    "offset": 0,
+                    "storage_nbytes": 64,
+                    "storage_offset": 0,
+                    "shape": [64],
+                    "stride": [1],
+                    "dtype": "uint8",
+                    "is_param": True,
+                }
+            }
+            manifest = SnapshotManifest(
+                version="ver0",
+                spec_digest="tag0",
+                policy_digest="pol0",
+                source={"kind": VMM_FD_BACKEND},
+                storages={"0": StorageMeta(nbytes=64, device="cuda:0", sharing="shared_ro")},
+                load_diff=b"",
+                attestation=b"",
+            )
+            transport = _FakeDaemonVmmTransport([4096], entries)
+            registry.stage("tag0", manifest, transport)
+            registry.show("grp0", "ver0")
+            aids = pool.register_version(("tag0", "ver0"), [("H0", 4096, None)])
+            transport.set_alloc_ids(aids)
+
+            daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            daemon.gpu_id = 0
+            daemon.socket_path = sock_path
+            daemon.ready_path = ready_path
+            daemon.config = {}
+            daemon.transport_name = VMM_FD_BACKEND
+            daemon.registry = registry
+            daemon.packings = {}
+            daemon._packings_by_tag = {}
+            daemon.preloaded_weights_bytes = 4096
+            daemon._preloaded_bytes_by_tag = {"tag0": 4096}
+            daemon.allocation_pool = pool
+            daemon._selector = None
+            daemon._ingest_worker = None
+            daemon._ingest_futures = {}
+            daemon._reload_fn = None
+            daemon._running = False
+
+            t = threading.Thread(target=daemon.serve, daemon=True)
+            t.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while not os.path.exists(ready_path) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                from sglang.srt.weight_cache.transport import recv_fds
+
+                # 1. Baseline v5 client (no "lease" key) receives ONLY alloc fd, no lease fd
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(sock_path)
+                with s:
+                    handshake_with_daemon(s)
+                    send_msg(s, {"type": "fetch", "tag": "tag0", "version": "ver0"})
+                    self.assertEqual(recv_msg(s)["status"], "ok")
+                    meta = recv_msg(s)
+                    self.assertFalse(meta.get("has_lease_fd", False))
+                    self.assertEqual(meta["alloc_ids"], list(aids))
+                    fds = recv_fds(s, 1)
+                for fd in fds:
+                    os.close(fd)
+
+                # 2. Lease fetch -> close -> status reap -> immediate consecutive lease fetches
+                # (verifies selector.unregister happened before os.close so reused FD never raises KeyError)
+                for _ in range(5):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(sock_path)
+                    with s:
+                        handshake_with_daemon(s)
+                        send_msg(
+                            s,
+                            {
+                                "type": "fetch",
+                                "tag": "tag0",
+                                "version": "ver0",
+                                "lease": True,
+                            },
+                        )
+                        self.assertEqual(recv_msg(s)["status"], "ok")
+                        meta = recv_msg(s)
+                        self.assertTrue(meta["has_lease_fd"])
+                        fds = recv_fds(s, 2)
+                    lease_fd, alloc_fd = fds
+                    os.close(alloc_fd)
+                    os.close(lease_fd)
+
+                    s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s2.connect(sock_path)
+                    with s2:
+                        handshake_with_daemon(s2)
+                        send_msg(s2, {"type": "status"})
+                        st = recv_msg(s2)
+                    self.assertEqual(st["status"], "ok")
+                    self.assertEqual(st["active_leases"], 0)
+            finally:
+                daemon._running = False
+                t.join(timeout=5.0)
+        self.assertEqual(_open_fd_count(), before_fds)
+
+    def test_borrowed_handles_not_released_on_candidate_close(self):
+        drv = _FakeCudaDriver()
+        drv.live_handles = {100, 200}
+        backend = VmmFdTransportBackend(
+            device=CPU, prop=None, granularity=4096, max_alloc_bytes=4096
+        )
+        backend._handles = [100, 200]
+        # Index 0 is borrowed from parent; only index 1 is owned by this candidate
+        backend._owned_handle_indices = {1}
+        backend._handles_owned_by_pool = False
+        with mock.patch.object(cuda_vmm_utils, "_get_cuda_driver", return_value=drv):
+            backend.close()
+        self.assertIn(100, drv.live_handles)
+        self.assertNotIn(200, drv.live_handles)
+
+    def test_derived_cache_gate_rejects_eagle_hot_token_and_cutedsl(self):
+        m = _ToyRLModel()
+        m.hot_token_id = torch.tensor([0, 1])
+        draft_runner = SimpleNamespace(is_draft_worker=True)
+        err = check_hotswap_derived_caches(m, runner=draft_runner)
+        self.assertIsNotNone(err)
+        self.assertIn("hot_token_id", err)
+
+        m2 = _ToyRLModel()
+        m2.use_flashinfer_cutedsl_moe = True
+        err2 = check_hotswap_derived_caches(m2)
+        self.assertIsNotNone(err2)
+        self.assertIn("CuTe-DSL", err2)
+
+    def test_vote3_failure_aborts_and_closes_old_lease(self):
+        r_fd, w_fd = os.pipe()
+        try:
+            from sglang.srt.weight_cache.transport import PreparedVmmSwap
+
+            swap = PreparedVmmSwap(
+                manifest=SnapshotManifest(
+                    version="v1",
+                    spec_digest="s",
+                    policy_digest="p",
+                    source={},
+                    storages={},
+                    load_diff=b"",
+                    attestation=b"",
+                ),
+                entries={},
+                alloc_sizes=[],
+                alloc_indices=[],
+                alloc_fds=[],
+                host_bytes={},
+                device=CPU,
+                lease_fd=None,
+                old_lease_fd=w_fd,
+                applied=True,
+            )
+            res = run_three_phase_hotswap(
+                op_id="op-v3-fail",
+                target_versions={"target": "v1"},
+                need_graph_recapture=True,
+                preflight_error=None,
+                vote_fn=lambda phase, prop, err: (
+                    (err is None, [prop], err or "Success")
+                ),
+                apply_local_fn=lambda: None,
+                post_remap_sync_fn=lambda rec: (_ for _ in ()).throw(
+                    RuntimeError("graph recapture failed")
+                ),
+                commit_local_fn=lambda: None,
+                abort_local_fn=swap.abort,
+            )
+            self.assertFalse(res.success)
+            self.assertTrue(res.weights_corrupted)
+            self.assertIsNone(swap.old_lease_fd)
+            # Read end immediately sees EOF because abort() closed w_fd!
+            self.assertEqual(os.read(r_fd, 16), b"")
+        finally:
+            os.close(r_fd)
 
 
 if __name__ == "__main__":

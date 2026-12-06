@@ -2409,6 +2409,12 @@ class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str
+    # VMM weight-cache eviction telemetry (populated when weights are released
+    # via the Weight Cache Daemon; distinguishes engine unmap from physical
+    # GPU reclamation for colocated RL trainers).
+    released_allocs: int = 0
+    remaining_leases: int = 0
+    live_cache_bytes: int = 0
 
 
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
@@ -2416,8 +2422,10 @@ class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
     # Optional specific Weight Cache Daemon version to map on wake (defaults to
-    # the daemon's currently visible version).
+    # the daemon's currently visible version). Use ``weight_versions`` when
+    # targeting distinct target/draft versions explicitly.
     weight_version: Optional[str] = None
+    weight_versions: Optional[Dict[str, str]] = None
 
 
 class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -2429,8 +2437,8 @@ class UpdateWeightsFromCacheReqInput(BaseReq, kw_only=True):
     """Hot-swap VMM-mapped weights in place from the local Weight Cache Daemon."""
 
     target_version: Optional[str] = None
+    target_versions: Optional[Dict[str, str]] = None
     selector: Literal["target", "draft", "all"] = "all"
-    flush_cache: bool = True
     allow_delta: bool = True
     op_id: Optional[str] = None
 

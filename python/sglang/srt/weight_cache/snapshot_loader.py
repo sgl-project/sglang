@@ -743,6 +743,8 @@ class SnapshotLoader(BaseModelLoader):
         self._active_spec: Optional[LoadSpec] = None
         self._active_shared_marker: bool = True
         self._active_model_ref: Optional[weakref.ReferenceType[nn.Module]] = None
+        self._active_constructed: Optional[Any] = None
+        self._active_baseline_plain_values: dict[tuple, Any] = {}
 
     @property
     def supports_vmm_hotswap(self) -> bool:
@@ -1199,6 +1201,11 @@ class SnapshotLoader(BaseModelLoader):
         origin = (
             WeightsOrigin.ZERO_COPY if transport.zero_copy else WeightsOrigin.SNAPSHOT
         )
+        baseline_plain_values: dict[tuple, Any] = {}
+        if transport.zero_copy:
+            from .hotswap import capture_baseline_plain_values
+
+            baseline_plain_values = capture_baseline_plain_values(skeleton, manifest)
         install_kwargs: dict[str, Any] = dict(
             skeleton=skeleton, manifest=manifest, storages=storages
         )
@@ -1221,6 +1228,8 @@ class SnapshotLoader(BaseModelLoader):
             self._active_device_config = device_config
             self._active_spec = self._prepared_spec
             self._active_model_ref = weakref.ref(model)
+            self._active_constructed = constructed
+            self._active_baseline_plain_values = baseline_plain_values
         return model, origin
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:

@@ -326,6 +326,7 @@ class PreparedRunnerHotswap:
     vmm_swap: Any  # PreparedVmmSwap
     version_changed: bool
     need_graph_recapture: bool
+    expert_map_tensor: Optional[Any] = None  # Optional[torch.Tensor] from check_expert_map
 
 
 class CacheDaemonLoader(SnapshotLoader):
@@ -387,6 +388,7 @@ class CacheDaemonLoader(SnapshotLoader):
         version: str,
         *,
         alloc_indices: Optional[Sequence[int]] = None,
+        request_lease: bool = True,
     ) -> socket.socket:
         """A connection on which the daemon sends version ``version``'s storages."""
         sock = _connect(path)
@@ -399,9 +401,15 @@ class CacheDaemonLoader(SnapshotLoader):
                     "tag": tag,
                     "version": version,
                     "alloc_indices": [int(i) for i in alloc_indices],
+                    "lease": bool(request_lease),
                 }
             else:
-                req = {"type": "fetch", "tag": tag, "version": version}
+                req = {
+                    "type": "fetch",
+                    "tag": tag,
+                    "version": version,
+                    "lease": bool(request_lease),
+                }
             send_msg(sock, req)
             reply = recv_msg(sock)
             if not isinstance(reply, dict) or reply.get("status") != "ok":
@@ -601,17 +609,23 @@ class CacheDaemonLoader(SnapshotLoader):
 
     # -- reader runtime RL hot-swap & Sleep/Wake ------------------------------
 
-    def suspend_vmm(self, *, evict_daemon: bool = False) -> None:
+    def suspend_vmm(self, *, evict_daemon: bool = False) -> Dict[str, Any]:
         """Mode A Sleep: unmap VMM physical pages while keeping the VA
         reservation and close the client pipe lease. Optionally asks the daemon
         to unpin the evicted version so GPU memory drops to ~0 for a colocated
-        RL trainer."""
+        RL trainer. Returns daemon eviction telemetry."""
         if not self.supports_vmm_hotswap:
             raise RuntimeError(
                 "[weight_cache] suspend_vmm requires an active vmm_fd zero-copy load"
             )
         assert isinstance(self._active_transport, VmmFdTransport)
         self._active_transport.suspend_vmm()
+        telemetry = {
+            "evicted_count": 0,
+            "released_allocs": 0,
+            "remaining_leases": 0,
+            "live_cache_bytes": 0,
+        }
         if (
             evict_daemon
             and self._active_device_config is not None
@@ -628,29 +642,34 @@ class CacheDaemonLoader(SnapshotLoader):
                 },
             )
             if reply is None or reply.get("status") != "ok":
-                logger.warning(
-                    "[weight_cache] evict after suspend_vmm at %s returned %r",
-                    path,
-                    reply,
+                raise RuntimeError(
+                    f"[weight_cache] daemon evict after suspend_vmm at {path} failed: {reply!r}"
                 )
+            telemetry["evicted_count"] = int(reply.get("evicted_count", 0))
+            telemetry["released_allocs"] = int(reply.get("released_allocs", 0))
+            telemetry["remaining_leases"] = int(reply.get("active_leases", 0))
+            telemetry["live_cache_bytes"] = int(reply.get("live_bytes", 0))
+        return telemetry
 
     def prepare_hotswap(
         self,
         *,
         model: Optional[nn.Module] = None,
+        runner: Optional[Any] = None,
         target_version: Optional[str] = None,
         allow_delta: bool = True,
     ) -> PreparedRunnerHotswap:
         """Stage a same-VA VMM hot-swap BEFORE Vote 1 (zero side effects).
 
         Queries the daemon for the visible (or requested) version, validates
-        ``spec_digest``, ``policy_digest``, derived caches, and ``layout_digest``,
-        and fetches new allocation FDs + a new pipe lease without touching the
-        live mapping or closing the existing lease.
+        ``spec_digest``, ``policy_digest``, derived caches, ``expert_map``, and
+        ``layout_digest``, and fetches new allocation FDs + a new pipe lease
+        without touching the live mapping or closing the existing lease.
         """
         from .hotswap import (
             check_hotswap_derived_caches,
             diff_manifest_hotswap,
+            preflight_hotswap_expert_map,
         )
         from .snapshot_loader import SNAPSHOT_POLICY_DIGEST
 
@@ -667,7 +686,7 @@ class CacheDaemonLoader(SnapshotLoader):
         if active_model is None and self._active_model_ref is not None:
             active_model = self._active_model_ref()
         if active_model is not None:
-            derived_err = check_hotswap_derived_caches(active_model)
+            derived_err = check_hotswap_derived_caches(active_model, runner=runner)
             if derived_err is not None:
                 raise RuntimeError(
                     f"[weight_cache] hot-swap rejected: {derived_err}"
@@ -708,35 +727,37 @@ class CacheDaemonLoader(SnapshotLoader):
             )
 
         diff = diff_manifest_hotswap(self._active_manifest, new_manifest)
+        include_expert_map = self._active_spec.role != "draft"
+        expert_map_tensor = preflight_hotswap_expert_map(
+            new_manifest, include_expert_map=include_expert_map
+        )
         version_changed = new_manifest.version != self._active_manifest.version
         pinned = self._active_transport.pinned_layout
         assert pinned is not None
 
-        # When waking from Mode A Sleep (all pages unmapped), fetch ALL
-        # allocations; during Mode B live hot-swap, fetch only changed
-        # allocations when delta is allowed and fewer than all blocks changed.
+        # Delta fetch is selected strictly by physical pool alloc_id equality
+        # (never by content digest alone, since the daemon may have allocated
+        # fresh handles for unchanged blocks). Waking from Sleep always fetches
+        # all allocations because all pages were unmapped.
         alloc_indices: Optional[List[int]] = None
+        daemon_alloc_ids = reply.get("alloc_ids")
+        active_alloc_ids = self._active_transport.alloc_ids
         if (
             allow_delta
             and not self._active_transport.is_suspended
-            and diff.changed_storage_names
+            and isinstance(daemon_alloc_ids, list)
+            and active_alloc_ids is not None
+            and len(daemon_alloc_ids) == len(active_alloc_ids) == len(pinned.alloc_sizes)
         ):
-            changed_allocs = sorted(
-                {
-                    pinned.entries[name]["alloc_index"]
-                    for name in diff.changed_storage_names
-                    if name in pinned.entries
-                }
-            )
-            if 0 < len(changed_allocs) < len(pinned.alloc_sizes):
+            changed_allocs = [
+                i
+                for i, (old_aid, new_aid) in enumerate(
+                    zip(active_alloc_ids, daemon_alloc_ids)
+                )
+                if int(old_aid) != int(new_aid)
+            ]
+            if len(changed_allocs) < len(pinned.alloc_sizes):
                 alloc_indices = changed_allocs
-        elif (
-            allow_delta
-            and not self._active_transport.is_suspended
-            and not diff.changed_storage_names
-            and not version_changed
-        ):
-            alloc_indices = []
 
         request_fn = functools.partial(
             self._open_fetch,
@@ -744,6 +765,7 @@ class CacheDaemonLoader(SnapshotLoader):
             tag,
             new_manifest.version,
             alloc_indices=alloc_indices,
+            request_lease=True,
         )
         vmm_swap = self._active_transport.prepare_hotswap_fetch(
             request_fn,
@@ -756,25 +778,31 @@ class CacheDaemonLoader(SnapshotLoader):
             vmm_swap=vmm_swap,
             version_changed=version_changed,
             need_graph_recapture=diff.need_graph_recapture,
+            expert_map_tensor=expert_map_tensor,
         )
 
-    def apply_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
-        """Purely local VMM remap + in-place private/host copy (between Vote 1 and Vote 2)."""
-        assert isinstance(self._active_transport, VmmFdTransport)
-        self._active_transport.apply_hotswap(prepared.vmm_swap)
-
-    def post_remap_sync(
+    def apply_hotswap(
         self,
         prepared: PreparedRunnerHotswap,
         *,
         model: Optional[nn.Module] = None,
     ) -> None:
-        """Apply plain Python ops, refresh derived caches, and re-validate digests AFTER Vote 2."""
+        """All rank-local failable work BEFORE Vote 2:
+        1. VMM remap + in-place private/host .copy_()
+        2. Plain Python attribute ops (including construction-default restoration)
+        3. Real validator.validate() / digest verification + conditional expert_map adopt.
+
+        Running every rank-local check before Vote 2 guarantees that no rank
+        can diverge into a post-Vote-2 cross-rank collective (e.g. CUDA Graph
+        warmup barrier) while a peer fails local verification.
+        """
         from .hotswap import (
             apply_manifest_plain_ops,
-            collect_active_storages_for_validation,
-            refresh_hotswap_derived_caches,
+            validate_post_hotswap,
         )
+
+        assert isinstance(self._active_transport, VmmFdTransport)
+        self._active_transport.apply_hotswap(prepared.vmm_swap)
 
         active_model = model
         if active_model is None and self._active_model_ref is not None:
@@ -788,17 +816,35 @@ class CacheDaemonLoader(SnapshotLoader):
                     active_model,
                     prepared.manifest,
                     device=self._active_device_config.device,
+                    old_manifest=self._active_manifest,
+                    baseline_values=self._active_baseline_plain_values,
                 )
-            refresh_hotswap_derived_caches(active_model)
             include_expert_map = (
                 self._active_spec is None or self._active_spec.role != "draft"
             )
-            collect_active_storages_for_validation(
+            validate_post_hotswap(
                 active_model,
                 self._active_storages,
                 prepared.manifest,
+                constructed=self._active_constructed,
+                expert_map_tensor=prepared.expert_map_tensor,
                 include_expert_map=include_expert_map,
             )
+
+    def post_remap_sync(
+        self,
+        prepared: PreparedRunnerHotswap,
+        *,
+        model: Optional[nn.Module] = None,
+    ) -> None:
+        """Cross-rank derived cache refresh AFTER Vote 2 consensus."""
+        from .hotswap import refresh_hotswap_derived_caches
+
+        active_model = model
+        if active_model is None and self._active_model_ref is not None:
+            active_model = self._active_model_ref()
+        if active_model is not None:
+            refresh_hotswap_derived_caches(active_model)
 
     def commit_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
         """Finalize after Vote 3: release old lease FD and advance active manifest."""

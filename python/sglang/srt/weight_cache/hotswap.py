@@ -22,6 +22,7 @@ Provides:
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import dataclasses
 import hashlib
 import json
@@ -212,6 +213,60 @@ def diff_manifest_hotswap(
     )
 
 
+_MISSING_BASELINE = object()
+
+
+def _set_path_value(modules: Dict[str, nn.Module], path: tuple, value: Any) -> None:
+    if len(path) < 2:
+        raise HotswapIncompatibleError(f"cannot set value at root path {path!r}")
+    parent = resolve_path(modules, path[:-1])
+    step = path[-1]
+    step_kind, key = step
+    if value is _MISSING_BASELINE:
+        if step_kind == "a":
+            if hasattr(parent, key):
+                delattr(parent, key)
+        elif step_kind == "k":
+            parent.pop(key, None)
+        else:
+            raise HotswapIncompatibleError(f"cannot delete at step {step!r}")
+        return
+    if step_kind == "a":
+        setattr(parent, key, value)
+    elif step_kind in ("k", "i"):
+        parent[key] = value
+    else:
+        raise HotswapIncompatibleError(f"cannot set at step {step!r}")
+
+
+def capture_baseline_plain_values(
+    skeleton: nn.Module, manifest: SnapshotManifest
+) -> Dict[tuple, Any]:
+    """Snapshot the construction-default plain values of paths touched by
+    ``manifest.ops`` BEFORE ``load_diff.install`` overwrites them, so a future
+    hot-swap version that reverts a plain attribute back to its construction
+    default can restore it accurately."""
+    if not manifest.load_diff:
+        return {}
+    m: Manifest = decode_manifest(manifest.load_diff)
+    if not m.ops:
+        return {}
+    modules: Dict[str, nn.Module] = {}
+    for name, mod in skeleton.named_modules(remove_duplicate=False):
+        modules.setdefault(name, mod)
+    baseline: Dict[tuple, Any] = {}
+    for op in m.ops:
+        path = decode_path(op[1])
+        if path in baseline:
+            continue
+        try:
+            val = resolve_path(modules, path)
+            baseline[path] = copy.deepcopy(val)
+        except (KeyError, IndexError, AttributeError, TypeError):
+            baseline[path] = _MISSING_BASELINE
+    return baseline
+
+
 def _apply_single_op(
     modules: Dict[str, nn.Module],
     op: list,
@@ -221,27 +276,14 @@ def _apply_single_op(
     path = decode_path(op[1])
     if len(path) < 2:
         raise HotswapIncompatibleError(f"cannot apply op {kind!r} to root path {path!r}")
-    parent = resolve_path(modules, path[:-1])
-    step = path[-1]
-    step_kind, key = step
     if kind == "del":
-        if step_kind == "a":
-            if hasattr(parent, key):
-                delattr(parent, key)
-        elif step_kind == "k":
-            parent.pop(key, None)
-        else:
-            raise HotswapIncompatibleError(f"cannot delete at step {step!r}")
+        _set_path_value(modules, path, _MISSING_BASELINE)
         return
 
-    value = decode_value(op[2], ctx, path)
+    # Note exact load_diff_format.decode_value(encoded, path, ctx) order.
+    value = decode_value(op[2], path, ctx)
     if kind == "set":
-        if step_kind == "a":
-            setattr(parent, key, value)
-        elif step_kind in ("k", "i"):
-            parent[key] = value
-        else:
-            raise HotswapIncompatibleError(f"cannot set at step {step!r}")
+        _set_path_value(modules, path, value)
     elif kind == "fill":
         target = resolve_path(modules, path)
         if isinstance(target, dict) and isinstance(value, dict):
@@ -265,104 +307,210 @@ def apply_manifest_plain_ops(
     new_manifest: SnapshotManifest,
     *,
     device: torch.device,
+    old_manifest: Optional[SnapshotManifest] = None,
+    baseline_values: Optional[Dict[tuple, Any]] = None,
 ) -> None:
-    """Apply ``new_manifest``'s plain Python attribute ops onto ``model`` in place."""
-    m: Manifest = decode_manifest(new_manifest.load_diff)
-    if not m.ops:
-        return
-    if _ops_contain_tensor_or_module_ref(m.ops):
+    """Apply ``new_manifest``'s plain Python attribute ops onto ``model`` in place.
+
+    Also restores any path that ``old_manifest.ops`` modified but ``new_manifest.ops``
+    omits (meaning the attribute reverted to its construction default), using
+    ``baseline_values`` captured on the skeleton before initial install.
+    """
+    new_m: Manifest = decode_manifest(new_manifest.load_diff)
+    if _ops_contain_tensor_or_module_ref(new_m.ops):
         raise HotswapIncompatibleError(
             "apply_manifest_plain_ops refuses structural tensor/module ops"
         )
     modules: Dict[str, nn.Module] = {}
     for name, mod in model.named_modules(remove_duplicate=False):
         modules.setdefault(name, mod)
+
+    # First revert every path modified by old_manifest.ops back to its
+    # construction baseline so that (a) attributes reverted to construction
+    # defaults are restored, and (b) ["keep"] references inside new_manifest.ops
+    # resolve to true construction-time values rather than stale v0 values.
+    if old_manifest is not None and old_manifest.load_diff:
+        old_m: Manifest = decode_manifest(old_manifest.load_diff)
+        reverted: Set[tuple] = set()
+        for op in reversed(old_m.ops):
+            path = decode_path(op[1])
+            if path in reverted:
+                continue
+            reverted.add(path)
+            if baseline_values is None or path not in baseline_values:
+                raise HotswapIncompatibleError(
+                    f"hot-swap needs construction baseline for plain attribute {path!r}, "
+                    "but no baseline value was recorded"
+                )
+            restored = baseline_values[path]
+            if restored is not _MISSING_BASELINE:
+                restored = copy.deepcopy(restored)
+            _set_path_value(modules, path, restored)
+
+    if not new_m.ops:
+        return
+    # Capture baseline for any path newly introduced in v_{t+1} before overwriting
+    if baseline_values is not None:
+        for op in new_m.ops:
+            path = decode_path(op[1])
+            if path not in baseline_values:
+                try:
+                    baseline_values[path] = copy.deepcopy(resolve_path(modules, path))
+                except (KeyError, IndexError, AttributeError, TypeError):
+                    baseline_values[path] = _MISSING_BASELINE
     ctx = DecodeContext(modules=modules, tensors=[], device=device, built=[])
-    for op in m.ops:
+    for op in new_m.ops:
         _apply_single_op(modules, op, ctx)
 
 
-def check_hotswap_derived_caches(model: nn.Module) -> Optional[str]:
-    """Return an error string if ``model`` holds derived weight caches that
-    cannot be refreshed in place after a VMM hot-swap, or ``None``."""
+def preflight_hotswap_expert_map(
+    manifest: SnapshotManifest,
+    *,
+    include_expert_map: bool = True,
+) -> Optional[torch.Tensor]:
+    """Validate ``manifest``'s expert map before Vote 1 (zero side effects).
+
+    Returns ``None`` when no expert-map update is required (either no expert map
+    or identical to the running process's layout), or the CPU ``int64`` tensor
+    to pass to ``adopt_expert_map()`` during local apply.
+    """
+    if not include_expert_map or not manifest.load_diff:
+        return None
+    m = decode_manifest(manifest.load_diff)
+    if m.expert_map is None:
+        return None
+    from .expert_map import check_expert_map
+
+    return check_expert_map(m.expert_map)
+
+
+def check_hotswap_derived_caches(
+    model: nn.Module, *, runner: Optional[Any] = None
+) -> Optional[str]:
+    """Return an error string if ``model`` or ``runner`` holds derived weight
+    caches / rebound weight clones that cannot yet be safely refreshed in place
+    by Phase 1 VMM hot-swap, or ``None``."""
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         _unsupported_derived_weight_cache_error,
     )
 
-    return _unsupported_derived_weight_cache_error(model)
+    base_err = _unsupported_derived_weight_cache_error(model)
+    if base_err is not None:
+        return base_err
+
+    # EAGLE hot-token cloned lm_head is cloned outside snapshot storages in
+    # eagle_worker_v2 after load_diff.install(); reject in Phase 1 Vote 1.
+    if getattr(runner, "is_draft_worker", False) and (
+        getattr(model, "hot_token_id", None) is not None
+    ):
+        return (
+            "EAGLE draft model with hot_token_id cloned lm_head is not yet "
+            "supported for in-place VMM hot-swap"
+        )
+
+    # Check modules for derived caches / rebound projections without an explicit
+    # in-place refresh hook (e.g. DCP replicated Q proj or FlashInfer CuTe-DSL
+    # precomputed FP4/FP8 MoE alpha scales).
+    for name, module in model.named_modules():
+        if callable(getattr(module, "refresh_weights_after_hotswap", None)):
+            continue
+        cls_name = f"{type(module).__module__}.{type(module).__qualname__}"
+        if "cutedsl" in cls_name.lower() or getattr(
+            module, "use_flashinfer_cutedsl_moe", False
+        ):
+            return (
+                f"module {name!r} ({cls_name}) uses CuTe-DSL derived weight scales "
+                "without an in-place hot-swap refresh hook"
+            )
+        if getattr(module, "dcp_replicated_q_proj", False) or (
+            getattr(runner, "dcp_size", 1) > 1
+            and callable(getattr(module, "dcp_replicate_q_proj", None))
+        ):
+            return (
+                f"module {name!r} uses DCP replicated Q projection rebinding, "
+                "which is not yet supported for in-place VMM hot-swap"
+            )
+    return None
 
 
 def refresh_hotswap_derived_caches(model: nn.Module) -> None:
-    """Refresh known in-place-updatable derived caches AFTER Vote 2.
-
-    Called only after every rank has completed local VMM remap and agreed in
-    Vote 2, so cross-rank collectives (e.g. DCP ``dcp_replicate_q_proj``)
-    cannot deadlock due to a single rank's remap failure.
-    """
+    """Refresh modules that explicitly implement ``refresh_weights_after_hotswap``
+    AFTER Vote 2 (safe for cross-rank collectives)."""
     for _, module in model.named_modules():
         refresh_fn = getattr(module, "refresh_weights_after_hotswap", None)
         if callable(refresh_fn):
             refresh_fn()
-            continue
-        # DeepSeek / MLA context-parallel Q projection replication helper
-        replicate_q = getattr(module, "dcp_replicate_q_proj", None)
-        if callable(replicate_q):
-            replicate_q()
 
 
-def collect_active_storages_for_validation(
+def validate_post_hotswap(
     model: nn.Module,
     storages: Dict[str, torch.Tensor],
     manifest: SnapshotManifest,
     *,
+    constructed: Optional[Any] = None,
+    expert_map_tensor: Optional[torch.Tensor] = None,
     include_expert_map: bool = True,
 ) -> None:
-    """Re-validate installed tensors and storage digests after hot-swap."""
-    from . import validator
+    """Rank-local post-remap validation (runs BEFORE Vote 2 so a single rank's
+    digest/attestation failure never stalls peers in a post-Vote-2 collective).
 
-    m = decode_manifest(manifest.load_diff)
-    boundaries = {decode_path(p) for p in m.boundaries}
-    walk = walk_model(model, boundaries=boundaries)
-    if walk.problems:
-        raise HotswapIncompatibleError(
-            f"post-hotswap model walk failed: {walk.problems[:5]}"
-        )
-    # Reuse validator storage digest checks against the updated manifest.
+    When ``constructed`` and ``manifest.attestation`` are present (every real
+    production snapshot load), calls ``validator.validate()`` directly so every
+    tensor reachable from the live ``model`` is checked against the new
+    version's attestation and storage digests.
+    """
+    from . import validator
     from .load_diff_format import storage_digests
 
-    digested: List[Tuple[str, torch.Tensor, str]] = []
-    for name, meta in manifest.storages.items():
-        if meta.digest is None:
-            continue
-        tensor = storages.get(name)
-        if tensor is None:
-            raise HotswapIncompatibleError(
-                f"post-hotswap validation missing storage {name!r}"
-            )
-        digested.append((name, tensor, meta.digest))
-    if digested:
-        algorithms = {want.partition(":")[0] for _, _, want in digested}
-        if algorithms != {"blake3"}:
-            raise HotswapIncompatibleError(
-                f"unsupported digest algorithm(s): {sorted(algorithms)}"
-            )
-        found = storage_digests([t for _, t, _ in digested])
-        wrong = [
-            name
-            for (name, _, want), got in zip(digested, found)
-            if want != f"blake3:{got.hex()}"
-        ]
-        if wrong:
-            raise HotswapIncompatibleError(
-                f"post-hotswap storage digest mismatch on {wrong[:5]}"
-            )
-    if include_expert_map and m.expert_map is not None:
-        from .expert_map import adopt_expert_map, check_expert_map
+    if constructed is not None and manifest.attestation:
+        validator.validate(
+            model=model,
+            storages=storages,
+            attestation=manifest.attestation,
+            constructed=constructed,
+            include_expert_map=include_expert_map,
+        )
+    else:
+        if manifest.load_diff:
+            m = decode_manifest(manifest.load_diff)
+            boundaries = {decode_path(p) for p in m.boundaries}
+            walk = walk_model(model, boundaries=boundaries)
+            if walk.problems:
+                raise HotswapIncompatibleError(
+                    f"post-hotswap model walk failed: {walk.problems[:5]}"
+                )
+        digested: List[Tuple[str, torch.Tensor, str]] = []
+        for name, meta in manifest.storages.items():
+            if meta.digest is None:
+                continue
+            tensor = storages.get(name)
+            if tensor is None:
+                raise HotswapIncompatibleError(
+                    f"post-hotswap validation missing storage {name!r}"
+                )
+            digested.append((name, tensor, meta.digest))
+        if digested:
+            algorithms = {want.partition(":")[0] for _, _, want in digested}
+            if algorithms != {"blake3"}:
+                raise HotswapIncompatibleError(
+                    f"unsupported digest algorithm(s): {sorted(algorithms)}"
+                )
+            found = storage_digests([t for _, t, _ in digested])
+            wrong = [
+                name
+                for (name, _, want), got in zip(digested, found)
+                if want != f"blake3:{got.hex()}"
+            ]
+            if wrong:
+                raise HotswapIncompatibleError(
+                    f"post-hotswap storage digest mismatch on {wrong[:5]}"
+                )
 
-        check_expert_map(m.expert_map)
-        adopt_expert_map(m.expert_map)
-    # Keep reference to validator module for parity with initial install.
-    _ = validator
+    # Only adopt when check_expert_map() returned a new Tensor (None = unchanged).
+    if include_expert_map and expert_map_tensor is not None:
+        from .expert_map import adopt_expert_map
+
+        adopt_expert_map(expert_map_tensor)
 
 
 # ---------------------------------------------------------------------------
@@ -387,12 +535,16 @@ class StreamingWeightReceiver:
     - Never splits ingestion across multiple ``load_weights()`` calls (preserving
       cross-bucket weight fusion such as Qwen3 QKV / DeepSeek MLA and avoiding
       double ``post_load_weights()`` calls).
-    - Every received bucket is copied into daemon-owned memory (or stream-synced
-      when ``clone_to_daemon=True``) BEFORE invoking ``ack_fn(bucket_id)``, so
-      the producer may safely reuse its staging buffer only after ``BUCKET_ACK``.
+    - Producer buffer fence:
+      - When ``clone_to_daemon=True`` (default): every tensor is cloned into
+        daemon-owned memory and stream-synced BEFORE ``ack_fn(bucket_id)``, so
+        the producer may reuse its staging buffer immediately upon ACK.
+      - When ``clone_to_daemon=False``: every tensor in the bucket is yielded
+        to the consumer FIRST, then stream-synced, and ``ack_fn(bucket_id)``
+        fires ONLY AFTER the consumer finishes the bucket.
     - Publication is accepted ONLY if an explicit ``END_OF_STREAM`` marker
-      arrives AND every expected key (when specified) was received; unexpected
-      EOF or missing/duplicate keys raise ``StreamingIngestError``.
+      arrives with ``expected_keys`` (mandatory when ``require_expected_keys=True``)
+      and every expected key was received exactly once.
     """
 
     def __init__(
@@ -403,15 +555,23 @@ class StreamingWeightReceiver:
         clone_to_daemon: bool = True,
         sync_fn: Optional[Callable[[], None]] = None,
         require_unique_keys: bool = True,
+        require_expected_keys: bool = True,
     ) -> None:
         self._source = source
         self._ack_fn = ack_fn
         self._clone_to_daemon = clone_to_daemon
         self._sync_fn = sync_fn
         self._require_unique_keys = require_unique_keys
+        self._require_expected_keys = require_expected_keys
         self.received_keys: List[str] = []
         self.completed: bool = False
         self.buckets_acked: List[int] = []
+
+    def _sync_bucket(self, pairs: Sequence[Tuple[str, torch.Tensor]]) -> None:
+        if self._sync_fn is not None:
+            self._sync_fn()
+        elif pairs and pairs[0][1].device.type == "cuda":
+            torch.cuda.synchronize(pairs[0][1].device)
 
     def __iter__(self) -> Iterator[Tuple[str, torch.Tensor]]:
         seen: Set[str] = set()
@@ -428,7 +588,7 @@ class StreamingWeightReceiver:
                 self.buckets_acked.append(bucket.bucket_id)
                 break
 
-            owned_pairs: List[Tuple[str, torch.Tensor]] = []
+            pairs: List[Tuple[str, torch.Tensor]] = []
             for name, tensor in bucket.weights:
                 if self._require_unique_keys and name in seen:
                     raise StreamingIngestError(
@@ -437,27 +597,35 @@ class StreamingWeightReceiver:
                 seen.add(name)
                 self.received_keys.append(name)
                 if self._clone_to_daemon:
-                    owned = tensor.detach().clone()
+                    pairs.append((name, tensor.detach().clone()))
                 else:
-                    owned = tensor
-                owned_pairs.append((name, owned))
+                    pairs.append((name, tensor))
 
-            # Fence: ensure consumer copies complete before producer reuses its buffer.
-            if self._sync_fn is not None:
-                self._sync_fn()
-            elif owned_pairs and owned_pairs[0][1].device.type == "cuda":
-                torch.cuda.synchronize(owned_pairs[0][1].device)
-
-            if self._ack_fn is not None:
-                self._ack_fn(bucket.bucket_id)
-            self.buckets_acked.append(bucket.bucket_id)
-
-            for pair in owned_pairs:
-                yield pair
+            if self._clone_to_daemon:
+                # Daemon owns cloned tensors: sync + ACK before yielding.
+                self._sync_bucket(pairs)
+                if self._ack_fn is not None:
+                    self._ack_fn(bucket.bucket_id)
+                self.buckets_acked.append(bucket.bucket_id)
+                for pair in pairs:
+                    yield pair
+            else:
+                # Zero-clone streaming: consumer must finish consuming this
+                # bucket before producer may overwrite its staging buffer.
+                for pair in pairs:
+                    yield pair
+                self._sync_bucket(pairs)
+                if self._ack_fn is not None:
+                    self._ack_fn(bucket.bucket_id)
+                self.buckets_acked.append(bucket.bucket_id)
 
         if not saw_end:
             raise StreamingIngestError(
                 "streaming weight ingest ended without explicit END_OF_STREAM marker"
+            )
+        if self._require_expected_keys and expected_keys is None:
+            raise StreamingIngestError(
+                "END_OF_STREAM marker omitted required expected_keys list"
             )
         if expected_keys is not None and seen != expected_keys:
             missing = sorted(expected_keys - seen)[:5]
@@ -679,6 +847,10 @@ def run_three_phase_hotswap(
     # -- Vote 3: final commit & old lease release -----------------------------
     v3_ok, _, v3_err = vote_fn("hotswap_v3", op_id, sync_error)
     if not v3_ok:
+        try:
+            abort_local_fn()
+        except BaseException:
+            logger.exception("[hotswap] abort_local_fn failed after Vote 3 failure")
         return HotswapTransactionResult(
             success=False,
             message=v3_err or "Vote 3 commit failed",
