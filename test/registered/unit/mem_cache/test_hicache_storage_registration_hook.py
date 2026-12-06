@@ -130,6 +130,9 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     if cls is HybridCacheController:
         controller.pp_prefetch_command_thread = None
         controller.pp_prefetch_command_group = None
+        controller.pp_prefetch_state_lock = threading.Lock()
+        controller.pp_prefetch_states = {}
+        controller.pp_prefetch_decisions = {}
         controller.extra_host_mem_release_queues = {}
     return controller
 
@@ -235,10 +238,8 @@ class TestRegistrationBurstOrder(CustomTestCase):
         self.assertIsNone(controller.storage_backend)
 
     def test_hybrid_hook_failure_propagates(self):
-        # On the hybrid path the burst continues after super() has completed;
-        # a backend failure there propagates out of attach_storage_backend,
-        # failing the attach (the post-super section has no rollback of its
-        # own, exactly as for the v2 calls themselves).
+        # On the hybrid path a post-super registration failure rolls back the
+        # attach, closes the backend, and propagates the original error.
         order: List[str] = []
         group = _group()
         controller = _controller(
@@ -250,6 +251,9 @@ class TestRegistrationBurstOrder(CustomTestCase):
             _attach(controller, backend, order, host_pools=group.entries)
 
         self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:mamba", "complete"])
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        self.assertIsNone(controller.storage_backend)
 
     def test_dynamic_sidecar_does_not_re_fire_the_hook(self):
         order: List[str] = []

@@ -719,6 +719,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         ctrl.mem_pool_host = SimpleNamespace(entry_map={})
         ctrl.host_memory_mode = "full"
         ctrl.pp_group = None
+        ctrl.pp_prefetch_command_group = None
         ctrl.storage_backend = SimpleNamespace(
             consumes_kv_hints=lambda: False,
             register_mem_host_pool_v2=mock.MagicMock(
