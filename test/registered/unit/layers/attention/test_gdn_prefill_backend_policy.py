@@ -319,16 +319,18 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 self.assertEqual(metadata.state_checkpoint_every_n_tokens, 64)
 
     def test_decode_tracking_without_h_source_skips_checkpoint_plan(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
         backend = object.__new__(GDNAttnBackend)
         backend.device = "cpu"
         backend.kernel_dispatcher = SimpleNamespace(
-            extend_uses_state_checkpoints=True, extend_kernel=None
+            extend_uses_state_checkpoints=True,
+            extend_kernel=SimpleNamespace(wants_int64_query_start_loc=False),
         )
         metadata = SimpleNamespace(has_mamba_track_mask=True, track_ssm_h_src=None)
         forward_batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(
-                is_target_verify=lambda: False, is_extend=lambda: False
-            ),
+            forward_mode=ForwardMode.DECODE,
+            logical_forward_mode=ForwardMode.DECODE,
             multi_item_delimiter_indices=None,
             mamba_track_mask=torch.tensor([True]),
             mamba_track_indices=torch.tensor([7]),
@@ -341,6 +343,33 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             backend.init_forward_metadata(forward_batch)
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
+
+    def test_mixed_dp_relabeled_decode_skips_query_start_loc_i64(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = object.__new__(GDNAttnBackend)
+        backend.kernel_dispatcher = SimpleNamespace(
+            extend_kernel=SimpleNamespace(wants_int64_query_start_loc=True)
+        )
+        backend.forward_metadata = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            query_start_loc_i64=None,
+        )
+        mixed_dp_decode = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.DECODE,
+        )
+        backend._maybe_populate_query_start_loc_i64(mixed_dp_decode)
+        self.assertIsNone(backend.forward_metadata.query_start_loc_i64)
+
+        real_extend = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.EXTEND,
+        )
+        backend._maybe_populate_query_start_loc_i64(real_extend)
+        self.assertEqual(
+            backend.forward_metadata.query_start_loc_i64.dtype, torch.int64
+        )
 
     def _run_flydsl_extend(self, *, eager_mixed_as_extend):
         extend_kernel = MagicMock(spec=FlyDSLGDNKernel)
