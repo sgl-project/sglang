@@ -188,6 +188,7 @@ class Ideogram4Pipeline(LoRAPipeline, ComposedPipelineBase):
 
 class Ideogram4Nvfp4Pipeline(Ideogram4Pipeline):
     pipeline_name = "Ideogram4Nvfp4Pipeline"
+    supports_model_checksum = False
     _model_resolution: Ideogram4Nvfp4ModelResolution | None = None
 
     def _get_model_resolution(
@@ -262,6 +263,7 @@ class Ideogram4Nvfp4Pipeline(Ideogram4Pipeline):
 
 
 class Ideogram4DistilledPipeline(Ideogram4Pipeline):
+    supports_model_checksum = False
     _required_config_modules = [
         "text_encoder",
         "tokenizer",

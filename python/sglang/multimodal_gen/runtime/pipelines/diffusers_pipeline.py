@@ -347,6 +347,7 @@ class DiffusersPipeline(ComposedPipelineBase):
     """
 
     pipeline_name = "DiffusersPipeline"
+    supports_model_checksum = False
     is_video_pipeline = False
     _required_config_modules: list[str] = []
 
@@ -367,6 +368,7 @@ class DiffusersPipeline(ComposedPipelineBase):
         self.server_args = server_args
         self._disagg_role = server_args.disagg_role
         self.model_path = model_path
+        self._check_model_checksum_support(server_args)
         self._stages: list[PipelineStage] = []
         self._stage_name_mapping: dict[str, PipelineStage] = {}
         self.modules: dict[str, Any] = {}
