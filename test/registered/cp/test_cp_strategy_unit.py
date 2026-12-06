@@ -10,7 +10,11 @@ from sglang.srt.layers.cp.base import (
     init_cp_strategy,
 )
 from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
-from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+from sglang.srt.layers.cp.interleave import (
+    InterleaveCPStrategy,
+    _use_interleave_rows,
+    run_indexer_with_kv_gather,
+)
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
     pad_local_rows,
@@ -849,6 +853,241 @@ class TestCPInterleaveStrategy(CustomTestCase):
         self.assertIsNone(stream)
         self.assertTrue(torch.equal(full_k_nope, full_latent[:, :3].unsqueeze(1)))
         self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
+
+    def test_interleave_ragged_pre_gather_skips_copy_and_ignores_tail_garbage(self):
+        cp_size = 4
+        total_tokens = 10
+        x = torch.arange(total_tokens * 3).view(total_tokens, 3)
+        rank_tensors = []
+        metas = []
+
+        for rank in range(cp_size):
+            metadata = self._metadata_for_rank(
+                rank,
+                cp_size=cp_size,
+                seq_lens=[total_tokens],
+                extend_seq_lens=[total_tokens],
+            )
+            with patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                return_value=4,
+            ):
+                pad_logical_token_to_physical(metadata)
+            fb = self._forward_batch(metadata, [total_tokens])
+            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                local_x = InterleaveCPStrategy(cp_size=cp_size).shard_hidden_states(
+                    x, fb
+                )
+            logical_len = metadata.per_rank_logical_token[rank]
+            local_x[logical_len:] = 999999 + rank
+            metas.append(metadata)
+            rank_tensors.append(local_x)
+
+        seen_input_ptrs = []
+
+        def all_gather(output, input_tensor):
+            seen_input_ptrs.append(input_tensor.data_ptr())
+            torch.cat(rank_tensors, dim=0, out=output)
+
+        for rank in range(cp_size):
+            fb = self._forward_batch(metas[rank], [total_tokens])
+            with (
+                get_parallel().override(
+                    attn_cp_rank=rank,
+                    attn_cp_size=cp_size,
+                    attn_cp_group=object(),
+                ),
+                patch(
+                    "sglang.srt.layers.cp.interleave.attn_cp_all_gather_into_tensor",
+                    side_effect=all_gather,
+                ),
+                patch(
+                    "sglang.srt.layers.cp.interleave.is_allocation_symmetric",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.layers.cp.interleave.use_symmetric_memory",
+                    return_value=torch.no_grad(),
+                ),
+            ):
+                gathered = InterleaveCPStrategy(cp_size=cp_size).gather_hidden_states(
+                    rank_tensors[rank], fb, stream=None
+                )
+
+            self.assertEqual(seen_input_ptrs[-1], rank_tensors[rank].data_ptr())
+            self.assertTrue(torch.equal(gathered, x))
+
+    def test_interleave_short_shard_and_1d_guard(self):
+        cp_size = 4
+        total_tokens = 2
+        x = torch.arange(total_tokens * 2).view(total_tokens, 2)
+        positions = torch.arange(total_tokens)
+        metas, rank_tensors = self._rank_tensors(
+            x,
+            cp_size=cp_size,
+            seq_lens=[total_tokens],
+            extend_seq_lens=[total_tokens],
+        )
+        max_rank_len = max(t.shape[0] for t in rank_tensors)
+        padded_rank_tensors = []
+        for tensor in rank_tensors:
+            padded = tensor.new_zeros((max_rank_len, *tensor.shape[1:]))
+            padded[: tensor.shape[0]] = tensor
+            padded_rank_tensors.append(padded)
+
+        for rank in range(cp_size):
+            fb = self._forward_batch(metas[rank], [total_tokens])
+            with (
+                get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size),
+                self._patch_interleave_all_gather(padded_rank_tensors),
+            ):
+                strategy = InterleaveCPStrategy(cp_size=cp_size)
+                local_pos = strategy.shard_local_tokens(positions)
+                self.assertEqual(local_pos.shape, (1 if rank < 2 else 0,))
+                gathered = strategy.gather_hidden_states(
+                    rank_tensors[rank], fb, stream=None
+                )
+            self.assertTrue(torch.equal(gathered, x))
+
+        fake_gpu_1d = SimpleNamespace(
+            device=SimpleNamespace(type="cuda"),
+            ndim=1,
+            is_contiguous=lambda: True,
+        )
+        self.assertFalse(_use_interleave_rows(fake_gpu_1d))
+
+    def test_run_indexer_with_kv_gather_preallocates_without_record_stream(self):
+        cp_size = 4
+        for total_tokens in (8, 10):
+            for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+                raw = torch.arange(total_tokens * 4, dtype=torch.uint8).view(
+                    total_tokens, 4
+                )
+                kv = (
+                    raw.view(torch.float8_e4m3fn)
+                    if dtype == torch.float8_e4m3fn
+                    else raw.to(dtype)
+                )
+                rank_tensors = []
+                metas = []
+                for rank in range(cp_size):
+                    metadata = self._metadata_for_rank(
+                        rank,
+                        cp_size=cp_size,
+                        seq_lens=[total_tokens],
+                        extend_seq_lens=[total_tokens],
+                    )
+                    with patch(
+                        "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                        return_value=4,
+                    ):
+                        pad_logical_token_to_physical(metadata)
+                    phys = metadata.per_rank_actual_token[rank]
+                    logical = metadata.per_rank_logical_token[rank]
+                    local_raw = raw[rank::cp_size].contiguous()
+                    padded_raw = torch.full((phys, 4), 251, dtype=torch.uint8)
+                    padded_raw[:logical] = local_raw
+                    local_kv = (
+                        padded_raw.view(torch.float8_e4m3fn)
+                        if dtype == torch.float8_e4m3fn
+                        else padded_raw.to(dtype)
+                    )
+                    metas.append(metadata)
+                    rank_tensors.append(local_kv)
+
+                all_gather_src = [
+                    t.view(torch.uint8) if dtype == torch.float8_e4m3fn else t
+                    for t in rank_tensors
+                ]
+
+                for rank in range(cp_size):
+                    events = []
+
+                    class _FakeStream:
+                        def __init__(self, name):
+                            self.name = name
+
+                        def wait_stream(self, other):
+                            events.append((f"{self.name}.wait", other.name))
+
+                    main_stream = _FakeStream("main")
+                    side_stream = _FakeStream("side")
+
+                    @contextmanager
+                    def fake_stream_ctx(s):
+                        events.append(("enter_stream", s.name))
+                        try:
+                            yield
+                        finally:
+                            events.append(("exit_stream", s.name))
+
+                    def all_gather(output, input_tensor):
+                        events.append(("all_gather", input_tensor.data_ptr()))
+                        torch.cat(all_gather_src, dim=0, out=output)
+
+                    class _FakeIndexer:
+                        def forward_cuda(self, **kwargs):
+                            events.append(("indexer_forward", kwargs["use_cuda_graph"]))
+                            return torch.arange(2, dtype=torch.int32)
+
+                    fb = self._forward_batch(metas[rank], [total_tokens])
+                    with (
+                        get_parallel().override(
+                            attn_cp_rank=rank,
+                            attn_cp_size=cp_size,
+                            attn_cp_group=object(),
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.torch.cuda.current_stream",
+                            return_value=main_stream,
+                        ),
+                        patch(
+                            "sglang.srt.runtime_context.get_stream",
+                            return_value=side_stream,
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.torch.cuda.stream",
+                            side_effect=fake_stream_ctx,
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.attn_cp_all_gather_into_tensor",
+                            side_effect=all_gather,
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.is_allocation_symmetric",
+                            return_value=False,
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.interleave.use_symmetric_memory",
+                            return_value=torch.no_grad(),
+                        ),
+                        patch.object(
+                            torch.Tensor,
+                            "record_stream",
+                            side_effect=AssertionError(
+                                "record_stream must not be called on pre-allocated KV"
+                            ),
+                        ),
+                    ):
+                        topk, kv_full = run_indexer_with_kv_gather(
+                            _FakeIndexer(),
+                            x=torch.empty(0),
+                            q_lora=torch.empty(0),
+                            positions=torch.empty(0),
+                            forward_batch=fb,
+                            layer_id=0,
+                            kv_local=rank_tensors[rank],
+                        )
+
+                    self.assertEqual(topk.tolist(), [0, 1])
+                    self.assertEqual(kv_full.dtype, dtype)
+                    if dtype == torch.float8_e4m3fn:
+                        self.assertTrue(torch.equal(kv_full.view(torch.uint8), raw))
+                    else:
+                        self.assertTrue(torch.equal(kv_full, kv))
+                    self.assertEqual(events[0], ("side.wait", "main"))
+                    self.assertEqual(events[-1], ("main.wait", "side"))
+                    self.assertIn(("all_gather", rank_tensors[rank].data_ptr()), events)
 
 
 if __name__ == "__main__":

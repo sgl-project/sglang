@@ -51,6 +51,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -128,8 +129,25 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
 
 
 def _use_interleave_rows(x) -> bool:
-    """interleave_rows is a Triton kernel: any GPU device, contiguous rows."""
-    return x.device.type != "cpu" and x.is_contiguous()
+    """interleave_rows is a Triton kernel: any GPU device, contiguous >=2D rows."""
+    return x.device.type != "cpu" and x.ndim >= 2 and x.is_contiguous()
+
+
+def _interleave_rank_rows(total_tokens: int, cp_rank: int, cp_size: int) -> int:
+    if total_tokens <= cp_rank:
+        return 0
+    return (total_tokens + cp_size - 1 - cp_rank) // cp_size
+
+
+def _can_interleave_reorder(
+    total_tokens: int, cp_size: int, actual_rank_lens: List[int], physical_rank_len: int
+) -> bool:
+    if total_tokens > cp_size * physical_rank_len:
+        return False
+    return all(
+        int(actual_rank_lens[r]) >= _interleave_rank_rows(total_tokens, r, cp_size)
+        for r in range(cp_size)
+    )
 
 
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
@@ -233,11 +251,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
         tokens = len(input_)
         if tokens % cp_size != 0:
-            cur_len = tokens // cp_size + (tokens % cp_size > cp_rank)
-            if cur_len == 0:
-                return input_.new_empty(0, *input_.shape[1:])
-            indices = torch.arange(cp_rank, tokens, cp_size, device=input_.device)
-            return input_[indices]
+            return input_[cp_rank:tokens:cp_size].contiguous()
 
         return input_.view(-1, cp_size, *input_.shape[1:])[:, cp_rank].contiguous()
 
@@ -315,9 +329,17 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 
-        # Equal shards already have the collective shape. Avoid a zero fill
-        # and D2D staging copy before launching the attention KV collective.
-        if local_logical_len == physical_rank_len and x.is_contiguous():
+        # Standard interleave gather (gather_index is None) trims interleaved
+        # rows at total_tokens, so padded slots at >= local_logical_len on
+        # non-full ranks are discarded by the slice below. Avoid zero-fill and
+        # D2D staging copy whenever x already provides physical_rank_len rows.
+        can_slice_directly = local_logical_len == physical_rank_len or (
+            metadata.gather_index is None
+            and local_logical_len
+            >= _interleave_rank_rows(total_tokens, self.cp_rank, self.cp_size)
+            and x.shape[0] >= physical_rank_len
+        )
+        if can_slice_directly and x.is_contiguous():
             padded_x = x[:physical_rank_len]
         else:
             padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
@@ -332,11 +354,12 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if metadata.gather_index is not None:
             return gathered.index_select(0, metadata.gather_index)
 
-        # Equal per-rank lengths: one interleave copy restores the original
-        # token order; cheaper than the index_select fallback below.
+        # One interleave copy restores sequence order and trims padded tail rows
+        # whenever each rank holds at least its interleaved token share; cheaper
+        # than constructing flat gather_indices + index_select on ragged shards.
         actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
+        if _can_interleave_reorder(
+            total_tokens, self.cp_size, actual, physical_rank_len
         ):
             if _use_interleave_rows(gathered):
                 from sglang.kernels.ops.memory.interleave_rows import interleave_rows
@@ -345,7 +368,8 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             return (
                 gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
                 .transpose(0, 1)
-                .reshape(total_tokens, *x.shape[1:])
+                .reshape(-1, *x.shape[1:])[:total_tokens]
+                .contiguous()
             )
 
         flat_indices = torch.arange(total_tokens, device=x.device)
@@ -564,6 +588,14 @@ def indexer_with_cp_kv(
     )
 
 
+def _is_stream_capturing() -> bool:
+    return (
+        get_is_capture_mode()
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
 def run_indexer_with_kv_gather(
     indexer, x, q_lora, positions, forward_batch, layer_id, kv_local
 ):
@@ -578,6 +610,100 @@ def run_indexer_with_kv_gather(
 
     current_stream = torch.cuda.current_stream()
     stream = get_stream("dsa_cp_kv")
+
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    strategy = get_cp_strategy()
+    if (
+        type(strategy) is InterleaveCPStrategy
+        and "gather_kv_cache" not in strategy.__dict__
+        and metadata is not None
+        and metadata.gather_index is None
+        and not _is_stream_capturing()
+        and kv_local.is_contiguous()
+    ):
+        total_tokens = int(metadata.total_seq_lens)
+        actual = metadata.per_rank_actual_token
+        physical_rank_len = max(actual) if actual else 0
+        cp_size = strategy.cp_size
+        full_slots = cp_size * physical_rank_len
+        if (
+            physical_rank_len > 0
+            and total_tokens >= 0
+            and _can_interleave_reorder(
+                total_tokens, cp_size, actual, physical_rank_len
+            )
+        ):
+            logical_rank_lens = metadata.per_rank_logical_token or actual
+            local_logical_len = logical_rank_lens[strategy.cp_rank]
+            if kv_local.shape[0] >= local_logical_len:
+                # Pre-allocate staging and output buffers on current_stream and
+                # release staging only after current_stream.wait_stream(stream).
+                # Avoiding side-stream allocation + record_stream(current_stream)
+                # prevents CUDACachingAllocator cudaEventQuery polling storms.
+                is_fp8 = kv_local.dtype == torch.float8_e4m3fn
+                kv_src = kv_local.view(torch.uint8) if is_fp8 else kv_local
+                tail_shape = kv_src.shape[1:]
+                can_slice_directly = local_logical_len == physical_rank_len or (
+                    local_logical_len
+                    >= _interleave_rank_rows(total_tokens, strategy.cp_rank, cp_size)
+                    and kv_src.shape[0] >= physical_rank_len
+                )
+                if can_slice_directly:
+                    padded_src = kv_src[:physical_rank_len]
+                else:
+                    padded_src = kv_src.new_zeros((physical_rank_len, *tail_shape))
+                    padded_src[:local_logical_len] = kv_src[:local_logical_len]
+                with use_symmetric_memory(
+                    get_parallel().attn_cp_group,
+                    disabled=not is_allocation_symmetric(),
+                ):
+                    gathered = kv_src.new_empty((full_slots, *tail_shape))
+                kv_full_raw = kv_src.new_empty((total_tokens, *tail_shape))
+                stream.wait_stream(current_stream)
+                try:
+                    with torch.cuda.stream(stream):
+                        attn_cp_all_gather_into_tensor(gathered, padded_src)
+                        if total_tokens > 0:
+                            if _use_interleave_rows(gathered):
+                                from sglang.kernels.ops.memory.interleave_rows import (
+                                    interleave_rows,
+                                )
+
+                                interleave_rows(
+                                    gathered,
+                                    cp_size,
+                                    total_tokens,
+                                    out=kv_full_raw,
+                                )
+                            else:
+                                transposed = gathered.view(
+                                    cp_size, physical_rank_len, *tail_shape
+                                ).transpose(0, 1)
+                                if total_tokens == full_slots:
+                                    kv_full_raw.view(
+                                        physical_rank_len, cp_size, *tail_shape
+                                    ).copy_(transposed)
+                                else:
+                                    kv_full_raw.copy_(
+                                        transposed.reshape(-1, *tail_shape)[
+                                            :total_tokens
+                                        ]
+                                    )
+                    topk = indexer.forward_cuda(
+                        x=x,
+                        q_lora=q_lora,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        layer_id=layer_id,
+                        # This region already owns the eager break and stable BCG buffers.
+                        use_cuda_graph=False,
+                    )
+                finally:
+                    current_stream.wait_stream(stream)
+                del gathered, padded_src
+                kv_full = kv_full_raw.view(kv_local.dtype) if is_fp8 else kv_full_raw
+                return topk, kv_full
+
     stream.wait_stream(current_stream)
 
     def gather_kv():
@@ -585,12 +711,10 @@ def run_indexer_with_kv_gather(
             # Match the serial TRT-LLM FP8 path: communicate and reorder raw
             # bytes, since not all collectives/indexing kernels support FP8.
             if kv_local.dtype == torch.float8_e4m3fn:
-                return (
-                    get_cp_strategy()
-                    .gather_kv_cache(kv_local.view(torch.uint8), forward_batch)
-                    .view(kv_local.dtype)
-                )
-            return get_cp_strategy().gather_kv_cache(kv_local, forward_batch)
+                return strategy.gather_kv_cache(
+                    kv_local.view(torch.uint8), forward_batch
+                ).view(kv_local.dtype)
+            return strategy.gather_kv_cache(kv_local, forward_batch)
 
     try:
         kv_full = gather_kv()
