@@ -645,6 +645,8 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    save_kv_cache: bool = True
+
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
@@ -661,6 +663,7 @@ class DeepseekMLARocmForwardMixin:
             eligible = (
                 _use_aiter_gfx95
                 and self.dcp_size > 1
+                and self.save_kv_cache
                 and self.rotary_emb is not None
                 and _dcp_fused_kv_write_matches_pool()
                 and self._dcp_q_gather_dtype() == torch.float8_e4m3fn
@@ -1070,7 +1073,7 @@ class DeepseekMLARocmForwardMixin:
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
     ):
-        save_kv_cache = True
+        save_kv_cache = self.save_kv_cache
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -1163,7 +1166,7 @@ class DeepseekMLARocmForwardMixin:
                         q_rope=q_pe,
                         k_rope=k_pe,
                         # Prepare wrote the KV with the asm query.
-                        save_kv_cache=not asm_q8,
+                        save_kv_cache=save_kv_cache and not asm_q8,
                         asm_q8=asm_q8,
                         **extra_args,
                         **(
@@ -1180,6 +1183,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        save_kv_cache=save_kv_cache,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
