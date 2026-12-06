@@ -148,13 +148,7 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             path = batch.video_path
             if isinstance(path, list):
                 path = path[0]
-            src = _video(path, size, limit)
-            frames = src.size(2)
-            padded = max(9, frames) + (1 - max(9, frames)) % 4
-            if padded != frames:
-                src = torch.cat(
-                    [src, src[:, :, -1:].expand(-1, -1, padded - frames, -1, -1)], dim=2
-                )
+            src, frames = _video(path, size, limit)
             refs = [_image(path) for path in batch.reference_images]
         batch.extra.update(source=src, references=refs, valid_frames=frames)
         batch.height, batch.width = src.size(-2) * 2, src.size(-1) * 2

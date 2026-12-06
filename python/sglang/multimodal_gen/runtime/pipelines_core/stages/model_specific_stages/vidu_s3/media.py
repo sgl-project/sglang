@@ -126,13 +126,14 @@ def _video(path, size, limit):
         limit,
         ["-f", "rawvideo", "-pix_fmt", "rgb24"],
     )
-    _check_frames(len(raw) // (width * height * 3), limit)
-    return (
-        torch.from_numpy(
-            np.frombuffer(raw, np.uint8).reshape(-1, height, width, 3).copy()
-        )
-        .permute(3, 0, 1, 2)[None]
-        .float()
-        .div_(127.5)
-        .sub_(1)
-    )
+    frames = len(raw) // (width * height * 3)
+    _check_frames(frames, limit)
+    rgb = np.frombuffer(raw, np.uint8).reshape(frames, height, width, 3)
+
+    # The VAE consumes at least nine frames and then groups of four.
+    padded = max(9, frames)
+    padded += (1 - padded) % 4
+    pixels = np.empty((3, padded, height, width), dtype=np.float32)
+    pixels[:, :frames] = rgb.transpose(3, 0, 1, 2)
+    pixels[:, frames:] = pixels[:, frames - 1 : frames]
+    return torch.from_numpy(pixels)[None].div_(127.5).sub_(1), frames

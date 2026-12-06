@@ -20,11 +20,11 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.entrypoints import diffusion_generator
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
+    media,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.audio import (
     _read_avatar_waveform,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3.media import (
-    _video,
 )
 from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
     resolve_ffmpeg_exe,
@@ -373,11 +373,29 @@ def test_editing_rotated_clip_admission(rotated_clip, limit):
         with pytest.raises(ValueError, match="6 frames at 24 fps"):
             params.prepare_video_request_for_queue(req)
         with pytest.raises(ValueError, match="6 frames at 24 fps"):
-            _video(rotated_clip, (32, 64), limit)
+            media._video(rotated_clip, (32, 64), limit)
     else:
         params.prepare_video_request_for_queue(req)
         assert (params.width, params.height) == (736, 1440)
-        assert _video(rotated_clip, (32, 64), limit).shape[2] == (limit or 6)
+        pixels, frames = media._video(rotated_clip, (32, 64), limit)
+        assert frames == (limit or 6)
+        assert pixels.shape == (1, 3, 9, 64, 32)
+
+
+@pytest.mark.parametrize("frames", [1, 9, 12, 13])
+def test_editing_video_normalization_and_tail(monkeypatch, frames):
+    rgb = np.arange(frames * 8 * 16 * 3, dtype=np.uint8).reshape(frames, 8, 16, 3)
+    monkeypatch.setattr(media, "_read_video", lambda *args: rgb.tobytes())
+    actual, valid = media._video("clip.mp4", (16, 8), frames)
+    expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float() / 127.5 - 1
+    padded = 9 if frames <= 9 else 13
+    assert valid == frames
+    assert actual.shape == (1, 3, padded, 8, 16)
+    assert torch.equal(actual[:, :, :frames], expected)
+    assert torch.equal(
+        actual[:, :, frames:],
+        expected[:, :, -1:].expand(-1, -1, padded - frames, -1, -1),
+    )
 
 
 @pytest.mark.parametrize("flag", ["enable_frame_interpolation", "enable_upscaling"])
