@@ -171,8 +171,9 @@ class RowBucketGraphRunner:
         changes the recording; ``context`` and ``batch_scope`` wrap capture and
         replay with the breaks' and the body's batch; ``bucket_from`` picks the
         bucket from another row count. Returns views valid until the next replay,
-        cut to ``out_rows`` rows; buckets of a key can share their output buffers. ``global_num_rows`` opts into a separate GLOBAL
-        device count and localizes the LOCAL count for the bucket's TP shards.
+        cut to ``out_rows`` rows; buckets of a key can share their output buffers.
+        ``global_num_rows`` opts into a separate GLOBAL device count and localizes
+        the LOCAL count for the bucket's TP shards.
         local_num_rows bounds valid local rows when live includes CP collective
         padding; eager breaks still receive every physical live row.
         Returns None, running nothing, when the graph is missing and

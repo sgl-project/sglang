@@ -903,6 +903,7 @@ class TestCpBoundedBCGBridge(CustomTestCase):
         )
         runner.raw_num_tokens = 4
         runner.enable_cp_bcg_capture = True
+        runner._input_scattered_configured = False
         runner.backend = SimpleNamespace(replay_session=contextlib.nullcontext)
         runner.model_runner = None
         runner.device_module = None
@@ -1595,7 +1596,7 @@ class TestTailGraphStartup(CustomTestCase):
             arithmetic.append((x, count, bias))
             return x + count + bias, None, []
 
-        def record(body, rows, count, capture_batch, start, free_before):
+        def record(body, rows, count, capture_batch, start, free_before, *, output_key):
             outputs = body()
             x, bound, bias = arithmetic[-1]
             graph = SimpleNamespace(replay=lambda: outputs[0].copy_(x + bound + bias))
@@ -1983,6 +1984,7 @@ class TestTailGraphStartup(CustomTestCase):
                         batch,
                         kw["input_ids"],
                         kw["input_ids_global"],
+                        boundary_reduction="ar",
                         use_cp=True,
                         cp_return_contiguous=True,
                     )
@@ -2002,7 +2004,9 @@ class TestTailGraphStartup(CustomTestCase):
                             result = result + ids[:, None]
                     return transport.return_output(result), None, []
 
-                def record(body, rows, count, capture_batch, start, free_before):
+                def record(
+                    body, rows, count, capture_batch, start, free_before, *, output_key
+                ):
                     program = make_fx(body)()
                     outputs = program()
 

@@ -377,7 +377,7 @@ class TestDecoderTailMoeBound(CustomTestCase):
                 replay_tail.bcg_tail_kv_store(attention, x, positions, None)
                 return x + positions[:, None], None, []
 
-            def record(body, rows, local, batch, start, free_before):
+            def record(body, rows, local, batch, start, free_before, *, output_key):
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
