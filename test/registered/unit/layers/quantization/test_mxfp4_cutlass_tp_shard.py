@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.runtime_context import override_platform
@@ -180,6 +181,116 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
                 ]
             self.assertTrue(torch.equal(got, expected), name)
             self.assertFalse((got == 127).any(), name)
+
+    def test_sm120_layout_and_swiglu_params_cpu(self):
+        cases = (
+            (
+                "gpt-oss",
+                {"gemm1_alpha": 1.702, "gemm1_clamp_limit": 7.0},
+                True,
+                (1.702, 1.0, 7.0),
+                False,
+            ),
+            ("silu", {}, False, (None, None, None), False),
+            (
+                "custom-swiglu",
+                {
+                    "gate_up_interleaved": False,
+                    "gemm1_alpha": 1.5,
+                    "gemm1_clamp_limit": 5.0,
+                },
+                False,
+                (1.5, 1.0, 5.0),
+                False,
+            ),
+            ("clamped-silu", {"swiglu_limit": 6.0}, False, (1.0, 0.0, 6.0), False),
+            (
+                "post-silu-clamp",
+                {"gemm1_clamp_limit": 2.0},
+                False,
+                (1.0, 0.0, 2.0),
+                True,
+            ),
+        )
+        # Pre-import flashinfer_cutlass before patching sys.modules so its
+        # @register_fused_func decorators run only once across subtests.
+        import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
+
+        fake_flashinfer = types.ModuleType("flashinfer")
+        fake_flashinfer.block_scale_interleave = lambda x: x
+
+        for name, cfg_kwargs, interleaved, swiglu_params, expect_step in cases:
+            with self.subTest(case=name):
+                layer = self._create_weights("cutlass_sm120", tp_size=4, tp_rank=0)
+                method = self.method
+                # TP=4 shard on 2880: 736 -> 768 padded intermediate, 2880 -> 2944 hidden.
+                n_un = loader_rank_intermediate(GPT_OSS_INTERMEDIATE, 4)
+                n_pad = method._padded_intermediate
+                k_un = GPT_OSS_HIDDEN
+                self.assertEqual((n_un, n_pad), (736, 768))
+
+                gen = torch.Generator().manual_seed(17)
+                w13 = torch.randint(
+                    0, 256, layer.w13_weight.shape, dtype=torch.uint8, generator=gen
+                )
+                w13_s = torch.randint(
+                    100,
+                    140,
+                    layer.w13_weight_scale.shape,
+                    dtype=torch.uint8,
+                    generator=gen,
+                )
+                w13_b = torch.randn(
+                    layer.w13_weight_bias.shape, dtype=torch.bfloat16, generator=gen
+                )
+                layer.w13_weight.data.copy_(w13)
+                layer.w13_weight_scale.data.copy_(w13_s)
+                layer.w13_weight_bias.data.copy_(w13_b)
+
+                method.moe_runner_config = MoeRunnerConfig(
+                    num_experts=layer.num_local_experts,
+                    num_local_experts=layer.num_local_experts,
+                    hidden_size=k_un,
+                    intermediate_size_per_partition=n_un,
+                    top_k=2,
+                    activation="silu",
+                    is_gated=True,
+                    **cfg_kwargs,
+                )
+                with (
+                    mock.patch.dict(sys.modules, {"flashinfer": fake_flashinfer}),
+                    mock.patch.object(torch.cuda, "empty_cache"),
+                ):
+                    method._process_weights_for_sm120_cutlass(layer)
+
+                gate = slice(0, None, 2) if interleaved else slice(n_un)
+                up = slice(1, None, 2) if interleaved else slice(n_un, None)
+                gate_out = slice(n_pad, n_pad + n_un)
+                expected_w13 = torch.zeros_like(layer.w13_weight)
+                expected_w13[:, :n_un, : k_un // 2] = w13[:, up]
+                expected_w13[:, gate_out, : k_un // 2] = w13[:, gate]
+                expected_s = torch.zeros_like(layer.w13_weight_scale)
+                expected_s[:, :n_un, : k_un // MXFP4_BLOCK] = w13_s[:, up]
+                expected_s[:, gate_out, : k_un // MXFP4_BLOCK] = w13_s[:, gate]
+                expected_b = torch.zeros_like(layer.w13_weight_bias)
+                expected_b[:, :n_un] = w13_b[:, up]
+                expected_b[:, gate_out] = w13_b[:, gate]
+
+                self.assertTrue(torch.equal(layer.w13_weight, expected_w13))
+                self.assertTrue(torch.equal(layer.w13_weight_scale, expected_s))
+                self.assertTrue(torch.equal(layer.w13_weight_bias, expected_b))
+                self.assertIs(method._use_swiglu_step, expect_step)
+                self.assertEqual(layer._mxfp4_backend, "flashinfer_cutlass_sm120")
+                for actual, expected in zip(
+                    (layer.swiglu_alpha, layer.swiglu_beta, layer.swiglu_limit),
+                    swiglu_params,
+                ):
+                    if expected is None:
+                        self.assertIsNone(actual)
+                    else:
+                        torch.testing.assert_close(
+                            actual, torch.full_like(actual, expected)
+                        )
 
 
 if __name__ == "__main__":
