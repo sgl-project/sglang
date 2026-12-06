@@ -468,9 +468,14 @@ class GPTQXPUConfig(GPTQConfig):
     """Config class for GPTQ on Intel XPU.
 
     Dense int4 GPTQ lowers to torch's native
-    ``_weight_int4pack_mm_with_scales_and_zeros`` op (no Marlin on XPU). MoE is
-    out of scope for the dense phase.
+    ``_weight_int4pack_mm_with_scales_and_zeros`` op (no Marlin on XPU).
     """
+
+    @classmethod
+    def from_config(cls, config):
+        obj = super().from_config(config)
+        obj.full_config = config
+        return obj
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -482,8 +487,10 @@ class GPTQXPUConfig(GPTQConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
-            raise NotImplementedError(
-                "GPTQ MoE is not yet supported on XPU (dense-only phase)."
+            from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+
+            return MoeWNA16Config.from_config(self.full_config).get_quant_method(
+                layer, prefix
             )
         handled, unquant_method = self._resolve_unquantized_linear_method(layer, prefix)
         if handled:

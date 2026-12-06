@@ -334,8 +334,13 @@ class AWQXPUConfig(AWQConfig):
     """AWQ int4 dense linear on Intel XPU.
 
     Lowers to torch's native ``_weight_int4pack_mm_with_scales_and_zeros`` op.
-    MoE is out of scope for the dense phase (mirrors ``GPTQXPUConfig``).
     """
+
+    @classmethod
+    def from_config(cls, config):
+        obj = super().from_config(config)
+        obj.full_config = config
+        return obj
 
     def get_supported_act_dtypes(self) -> List[torch.dtype]:
         return [torch.float16, torch.bfloat16]
@@ -346,8 +351,10 @@ class AWQXPUConfig(AWQConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
-            raise NotImplementedError(
-                "AWQ MoE is not yet supported on XPU (dense-only phase)."
+            from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+
+            return MoeWNA16Config.from_config(self.full_config).get_quant_method(
+                layer, prefix
             )
         return super().get_quant_method(layer, prefix)
 
