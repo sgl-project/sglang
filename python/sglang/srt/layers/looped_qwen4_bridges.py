@@ -132,11 +132,13 @@ class HCWorkspaceEntry(nn.Module):
         ns = self.norm_s(sf)
         na = self.norm_a(af)
         if self.s_hat_mode == "mul_ref_rms":
-            # What the reference vLLM plugin and the MLX trainer both compute.
+            # Scale the normalized previous-pass state by the anchor's per-stream
+            # RMS, keeping the normalization's own scale.
             s_hat = ns * _rms_per_stream(af, self.hc_count, self.eps)
         else:
-            # What the released sidecar JSON declares. The two differ by ~2% of
-            # output scale, so the choice is material and must stay switchable.
+            # Rescale the normalized state onto the anchor's per-stream RMS.
+            # The two differ by about 2% of output scale, so the adapter's choice
+            # is honoured rather than assumed.
             s_hat = _rms_match_per_stream(ns, af, self.hc_count, self.eps)
 
         cat = torch.cat([ns, na], dim=-1)
