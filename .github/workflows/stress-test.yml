@@ -14,6 +14,11 @@ on:
         default: '45'
         type: string
 
+env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
+
 jobs:
   stress-test:
     if: github.repository == 'sgl-project/sglang'
