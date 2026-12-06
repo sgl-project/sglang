@@ -710,36 +710,22 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             self.assertEqual(bf16_keys, ["k1_r0_draft_k", "k1_r0_draft_v"])
             self.assertNotEqual(fp4_keys, bf16_keys)
             self.assertIn(host_a.storage_format_tag, fp4_keys[0])
+
+            ctrl = HybridCacheController.__new__(HybridCacheController)
+            ctrl.mem_pool_host = SimpleNamespace(entry_map={})
+            with mock.patch.object(
+                HybridCacheController.__mro__[1], "attach_storage_backend"
+            ) as base_attach:
+                with self.assertRaises(NotImplementedError):
+                    ctrl.attach_storage_backend(
+                        "file",
+                        None,
+                        host_pools=[SimpleNamespace(host_pool=host_a, name="draft")],
+                    )
+                base_attach.assert_not_called()
         finally:
             host_a.destroy()
             host_b.destroy()
-
-        detached = []
-        ctrl = HybridCacheController.__new__(HybridCacheController)
-        ctrl.mem_pool_host = SimpleNamespace(entry_map={})
-        ctrl.host_memory_mode = "full"
-        ctrl.pp_group = None
-        ctrl.pp_prefetch_command_group = None
-        ctrl.storage_backend = SimpleNamespace(
-            consumes_kv_hints=lambda: False,
-            register_mem_host_pool_v2=mock.MagicMock(
-                side_effect=NotImplementedError("fp4 unsupported")
-            ),
-            on_host_pools_registered=mock.MagicMock(),
-        )
-        ctrl.page_get_func = object()
-        ctrl._generic_page_get = object()
-        ctrl.detach_storage_backend = lambda: detached.append(True)
-        with mock.patch.object(
-            HybridCacheController.__mro__[1], "attach_storage_backend"
-        ):
-            with self.assertRaises(NotImplementedError):
-                ctrl.attach_storage_backend(
-                    "file",
-                    None,
-                    host_pools=[SimpleNamespace(host_pool=object(), name="draft")],
-                )
-        self.assertEqual(detached, [True])
 
 
 if __name__ == "__main__":
