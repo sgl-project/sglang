@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    declare_resolution,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
@@ -49,6 +50,15 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+
+    # Treat explicit "NONE" as omitted before any handler
+    # consumes the speculative algorithm.
+    if (cfg.speculative_algorithm or "").upper() == "NONE":
+        declare_resolution(
+            server_args,
+            "normalize_speculative_algorithm",
+            speculative_algorithm=None,
+        )
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
