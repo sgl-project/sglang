@@ -16,10 +16,10 @@ plugin also requires:
   it per pass, and the released adapter was trained with it unlooped.
 * Pipeline parallelism is not supported. A looped core spans a contiguous window
   that a PP split would cut.
-* Passes share one KV cache (``share_cache``) or each gets its own
-  (``cache_layer_id``), mirroring ``configs/inkling2.py``. Sharing is what makes
-  the loop affordable on a small card, at the cost of passes overwriting each
-  other's attention cache -- see the note in ``cache_layer_id``.
+* Every pass of a core layer gets its own attention cache
+  (``cache_layer_id``), mirroring ``configs/inkling2.py``. Sharing one cache
+  across passes is not offered: it would make pass ``p+1`` attend over pass
+  ``p``'s keys and values for every earlier token.
 """
 
 from __future__ import annotations
@@ -49,7 +49,6 @@ ENV_ADAPTER = "SGLANG_LOOPED_QWEN4_ADAPTER"
 ENV_PASSES = "SGLANG_LOOPED_QWEN4_NUM_PASSES"
 ENV_CD_OMEGA = "SGLANG_LOOPED_QWEN4_CD_OMEGA"
 ENV_CD_REF = "SGLANG_LOOPED_QWEN4_CD_REF"
-ENV_SHARE_CACHE = "SGLANG_LOOPED_QWEN4_SHARE_CACHE"
 ENV_S_HAT_MODE = "SGLANG_LOOPED_QWEN4_S_HAT_MODE"
 
 # Geometry of the released 35B adapter. Used when the sidecar JSON is absent.
@@ -85,7 +84,6 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         self.num_passes = int(
             os.environ.get(ENV_PASSES, meta.get("num_passes", 3))
         )
-        self.share_cache = os.environ.get(ENV_SHARE_CACHE, "0") == "1"
         self.cd_omega = float(os.environ.get(ENV_CD_OMEGA, "0.0"))
         # The code default upstream is "prev", but the released 35B JSON and the
         # published scorecard both used "first". Default to the trained value.
@@ -135,12 +133,11 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         _load_sidecar(self, adapter, self.num_passes)
         logger.info(
             "Looped Qwen4-Exp: core [%d, %d) x %d passes, mixers %s, "
-            "share_cache=%s, cd_omega=%.3f, cd_ref=%s",
+            "cd_omega=%.3f, cd_ref=%s",
             self.core_start,
             self.core_end,
             self.num_passes,
             list(self.mixer_layers),
-            self.share_cache,
             self.cd_omega,
             self.cd_ref,
         )
@@ -158,7 +155,7 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
         Only the full_attention layers in the core need this: the GDN layers keep
         a small fixed-size recurrent state rather than a growing KV cache.
         """
-        if self.share_cache or self.num_passes <= 1:
+        if self.num_passes <= 1:
             return
 
         import copy as _copy
@@ -214,11 +211,12 @@ class LoopedQwen4ExpModel(Qwen4ExpVLModel):
     def cache_layer_id(self, layer_id: int, pass_idx: int) -> int:
         """KV cache layer of one layer visit.
 
-        With ``share_cache`` every pass reads and writes the physical layer's
-        cache. That is what makes looping affordable on a small card, but it means
-        pass ``p >= 1`` overwrites pass 0's attention state for that layer.
+        Every pass of a core layer gets its own cache. Sharing one cache across
+        passes would make pass ``p+1`` attend over pass ``p``'s keys and values
+        for every earlier token, which is not the recurrence the adapter was
+        trained with.
         """
-        if self.share_cache or pass_idx == 0:
+        if pass_idx == 0:
             return layer_id
         core = self.core_end - self.core_start
         return len(self.layers) + (pass_idx - 1) * core + layer_id - self.core_start
