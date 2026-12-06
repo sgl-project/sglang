@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import RequestOutputStats
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,
@@ -13,7 +13,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _REQUEST_STATS = RequestOutputStats(
     prompt_tokens=0,

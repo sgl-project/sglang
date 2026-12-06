@@ -84,6 +84,15 @@ from sglang.srt.entrypoints.anthropic.protocol import (
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.cohere.protocol import (
+    CohereEmbedRequest,
+    CohereEmbedResponse,
+    CohereErrorResponse,
+)
+from sglang.srt.entrypoints.cohere.serving_embedding import (
+    CohereServingEmbedding,
+    render_request_errors,
+)
 from sglang.srt.entrypoints.engine import (
     Engine,
     init_tokenizer_manager,
@@ -180,6 +189,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -206,6 +216,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.plugins import load_plugins
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
@@ -260,8 +271,9 @@ async def init_multi_tokenizer() -> ServerArgs:
     Initialization function for multi-process tokenizer mode.
     It read args information from shm and inits tokenizer manager for current process.
     """
-    # Workers do not re-run the launcher module, which applies these filters.
+    # Fresh HTTP workers do not re-run the launcher module.
     suppress_noisy_warnings()
+    load_plugins()
 
     # Read configuration from shared memory
     main_pid = get_main_process_id()
@@ -312,8 +324,6 @@ async def init_multi_tokenizer() -> ServerArgs:
 
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
-    grpc_handle = None
-    sidecar = None
     warmup_thread = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
@@ -356,6 +366,9 @@ async def lifespan(fast_api_app: FastAPI):
         )
     )
     fast_api_app.state.openai_serving_embedding = OpenAIServingEmbedding(
+        _global_state.tokenizer_manager, _global_state.template_manager
+    )
+    fast_api_app.state.cohere_serving_embedding = CohereServingEmbedding(
         _global_state.tokenizer_manager, _global_state.template_manager
     )
     fast_api_app.state.openai_serving_classify = OpenAIServingClassify(
@@ -441,27 +454,10 @@ async def lifespan(fast_api_app: FastAPI):
         )
         logger.info("Warmup ended")
 
-    # Start the native gRPC server and warmup inside the try so a failure in
-    # either still runs the finally cleanup below. Native gRPC is enabled via
-    # --grpc-port / SGLANG_GRPC_PORT; only the single-tokenizer process is
-    # gRPC-capable (__post_init__ rejects --tokenizer-worker-num > 1).
+    # Start the warmup inside the try so a failure still runs the finally
+    # cleanup below. Native gRPC (--grpc-port / SGLANG_GRPC_PORT) is served by
+    # the Rust server only; __post_init__ rejects it without SGLANG_RUST_SERVER.
     try:
-        if (
-            getattr(fast_api_app, "is_single_tokenizer_mode", False)
-            and get_serving().grpc_port is not None
-        ):
-            grpc_handle = _start_native_grpc_server_for_runtime(
-                server_args=server_args,
-                tokenizer_manager=_global_state.tokenizer_manager,
-                template_manager=_global_state.template_manager,
-                scheduler_info=_global_state.scheduler_info,
-                grpc_port=get_serving().grpc_port,
-            )
-            if get_serving().sidecar is not None:
-                from sglang.srt.entrypoints.sidecar import start_sidecar
-
-                sidecar = start_sidecar()
-
         # Execute the general warmup
         warmup_thread = threading.Thread(
             target=_wait_and_warmup,
@@ -472,12 +468,6 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if sidecar is not None:
-            try:
-                sidecar.stop()
-            except Exception:
-                logger.exception("Failed to stop sidecar")
-        _shutdown_native_grpc_server(grpc_handle)
         if tool_server is not None and hasattr(tool_server, "aclose"):
             await tool_server.aclose()
         if warmup_thread is not None:
@@ -1937,6 +1927,37 @@ async def openai_v1_embeddings(request: EmbeddingRequest, raw_request: Request):
     )
 
 
+class CohereRoute(ORJSONRoute):
+    """Keeps /v2/embed failures in the Cohere error envelope at the route itself,
+    so the app-wide exception handlers need no knowledge of this endpoint."""
+
+    def get_route_handler(self):
+        return render_request_errors(super().get_route_handler())
+
+
+async def cohere_v2_embed(request: CohereEmbedRequest, raw_request: Request):
+    """Cohere-compatible embeddings endpoint."""
+    return await raw_request.app.state.cohere_serving_embedding.handle_request(
+        request, raw_request
+    )
+
+
+app.router.add_api_route(
+    "/v2/embed",
+    cohere_v2_embed,
+    methods=["POST"],
+    route_class_override=CohereRoute,
+    dependencies=[Depends(validate_json_request)],
+    response_model=CohereEmbedResponse,
+    response_model_exclude_none=True,
+    responses={
+        400: {"model": CohereErrorResponse},
+        404: {"model": CohereErrorResponse},
+        500: {"model": CohereErrorResponse},
+    },
+)
+
+
 @app.post(
     "/v1/classify",
     response_class=ORJSONResponse,
@@ -2321,8 +2342,6 @@ async def vertex_generate(
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
         return ORJSONResponse({"predictions": orjson.loads(ret.body)})
     return ret
-
-    return ORJSONResponse({"predictions": ret})
 
 
 def _create_error_response(e):
@@ -3288,47 +3307,9 @@ def _setup_and_run_http_server(
         if get_serving().tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
+            unlink_pushed_counts(port_args.instance_id)
             if _global_state is not None:
                 _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
-
-
-def _start_native_grpc_server_for_runtime(
-    server_args,
-    tokenizer_manager,
-    template_manager,
-    scheduler_info,
-    grpc_port,
-):
-    from sglang.srt.entrypoints.grpc_bridge import RuntimeHandle
-    from sglang.srt.rust_extensions import load_rust_extension
-
-    grpc_native = load_rust_extension("sglang.srt.rust_extensions._grpc")
-
-    runtime_handle = RuntimeHandle(
-        tokenizer_manager=tokenizer_manager,
-        template_manager=template_manager,
-        server_args=server_args,
-        scheduler_info=scheduler_info or {},
-    )
-
-    grpc_handle = grpc_native.start_server(
-        host=get_serving().host,
-        port=grpc_port,
-        runtime_handle=runtime_handle,
-        worker_threads=get_serving().grpc_worker_threads,
-        response_timeout_secs=get_serving().grpc_response_timeout_secs,
-    )
-    logger.info(f"Native gRPC server started on {get_serving().host}:{grpc_port}")
-    return grpc_handle
-
-
-def _shutdown_native_grpc_server(grpc_handle) -> None:
-    if grpc_handle is None:
-        return
-    try:
-        grpc_handle.shutdown()
-    except Exception as e:
-        logger.warning(f"Failed to shut down native gRPC server: {e}")
 
 
 def launch_server(

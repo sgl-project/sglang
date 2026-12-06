@@ -2,6 +2,7 @@
 title: EmbeddingGemma 2
 description: Serve Google's multimodal EmbeddingGemma 2 model (text, image, video, audio) with SGLang.
 tag: NEW
+modalities: [text]
 ---
 
 ## Overview

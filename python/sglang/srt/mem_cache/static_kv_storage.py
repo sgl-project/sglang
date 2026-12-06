@@ -41,7 +41,8 @@ from sglang.srt.utils import is_npu
 _WINDOW = BaseSWAKVPool.WINDOW_SUB_POOL
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
@@ -260,13 +261,14 @@ class StaticKVStorage:
 
     def reset_new_rows(self) -> None:
         """Reset the request-scoped state of the rows handed out since the last
-        call, on the current stream (`RowResets`)."""
+        call, the KV pool's included, on the current stream (`RowResets`)."""
         self._row_resets.apply()
 
     def _reset_request_rows(self, rows: List[int]) -> None:
         state = self._allocator.state
         if state is not None:
             state.reset_request_rows(rows, device=self.requests.device)
+        self._allocator.get_kvcache().reset_request_rows(rows)
 
     def take_tokens(
         self,
@@ -1067,12 +1069,20 @@ def _static_state_entries(
                 c128_ptrs, c128_lens, c128_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )
+                # Layer ids pair a split prefill's rings with the full decode
+                # peer's; request rings are unsharded, so ptrs stay non-empty
+                # for split ranks too.
                 if c128_ptrs:
                     add(
                         StateType.DSV4_REQUEST_STATE,
                         c128_ptrs,
                         c128_lens,
                         c128_item_lens,
+                        layer_ids=(
+                            token_to_kv_pool.get_request_state_layer_ids()
+                            if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
+                            else None
+                        ),
                     )
         elif router.wrapped_view() is not None:
             dim = (
@@ -1224,15 +1234,18 @@ def _static_state_entries(
                     add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
+        # Register unconditionally: under layer split a rank may own no
+        # ratio-128 layers, and the bootstrap requires every rank of one
+        # pipeline stage to publish an identical state wire. The empty
+        # component pairs with the peer's span by layer ids.
         c128_ptrs, c128_lens, c128_item_lens = token_to_kv_pool.get_c128_kv_buf_infos()
-        if c128_ptrs:
-            add(
-                StateType.DSV4_C128,
-                c128_ptrs,
-                c128_lens,
-                c128_item_lens,
-                layer_ids=token_to_kv_pool.get_c128_layer_ids(),
-            )
+        add(
+            StateType.DSV4_C128,
+            c128_ptrs,
+            c128_lens,
+            c128_item_lens,
+            layer_ids=token_to_kv_pool.get_c128_layer_ids(),
+        )
 
     # DSV4 NextN shares the target allocator, so target and draft use the same
     # local SWA indices. Keep draft buffers in a separate positional component

@@ -33,6 +33,22 @@ sgl-router --model-id qwen3 --service-discovery \
   --pd-version-group-label sglang.ai/version-group
 ```
 
+### Single-token requests on prefill
+
+A PD prefill engine samples the first output token itself, so a request whose
+whole output is that token (prompt scoring, classification, a yes/no judge)
+does not need decode. With `--pd-one-token-on-prefill-only`, the router sends
+a chat, completions or `/generate` request for at most one token, one sample and
+one prompt to the chosen prefill worker alone, with no bootstrap fields. Decode
+reserves no KV for it and no KV is transferred; the prompt still enters that
+prefill's prefix cache. Routing and the DP rank are chosen as for any request.
+
+The router does this only for prefill workers whose `/server_info` reports
+`prefill_answers_alone: true`. A worker running an SGLang that predates the
+field, or one on the `fake` transfer backend, keeps the normal prefill and
+decode path, so the flag is safe to set during a rolling upgrade. A request
+without an explicit `max_tokens` (or `max_new_tokens`) always uses decode.
+
 ### External KV indexer
 
 ```bash
@@ -250,7 +266,7 @@ and fan-out requests go to decode at once.
 
 ### Retries
 
-`--retry-max-attempts N` (default 1, which disables retries; 3 is typical) lets
+`--retry-max-attempts N` (default 2; 1 disables retries) lets
 a request that fails before any response reaches the client be sent again to a
 worker it has not tried yet. A failure is a transport error, an open circuit
 breaker, a 5xx, a 429, or a timeout: `--request-timeout-secs` bounds a whole
@@ -269,7 +285,8 @@ Each retry first waits out a jittered exponential backoff: a random delay in
 `[d/2, d]`, where `d` starts at `--retry-initial-backoff-ms` (default 50),
 doubles per retry, and is capped at `--retry-max-backoff-ms` (default 2000).
 Set the initial backoff to 0 to retry immediately. A backoff never waits past
-the request's stale deadline.
+the request's stale deadline, and none is taken when no untried worker is
+registered: the last failure returns at once.
 
 Separately, a send whose pooled HTTP/1.1 connection the worker closed before
 answering (reset, broken pipe or EOF) is repeated once, immediately, on the same
@@ -536,6 +553,20 @@ well, and its response carries prefill's `meta_info.input_token_logprobs` ahead
 of decode's, since only prefill computed the prompt. A streamed, batch, or
 `n > 1` request returns decode's logprobs alone.
 
+For a buffered PD request with `return_routed_experts: true`, the router
+returns the prompt's expert IDs from prefill and the generated-token IDs from
+decode in `meta_info.routed_experts`. Each sample in a batch uses its own
+prompt length. `routed_experts_start_len` skips the same initial prompt
+positions as on a plain worker, and `-1` keeps the last prompt row only; a
+flag or start value the router cannot read as a bool or an integer is forwarded
+without a merge. A buffered `/v1/completions` or
+`/v1/chat/completions` with `n` of 1 gets the same merge in
+`sglext.routed_experts`; with `n > 1` the engine keeps one sample's tensor and
+the router returns decode's response as is. A chat request with
+`return_meta_info: true` gets the merge in `choices[0].meta_info.routed_experts`
+instead, whose raw `prompt_tokens` also pairs the rows of an adapter that
+under-reports `usage.prompt_tokens`.
+
 ## OpenAI over /generate
 
 `/v1/completions` and `/v1/chat/completions` behave as the engine's own routes,
@@ -564,6 +595,12 @@ The router reads the model's `config.json` and `generation_config.json` beside
 path should point into the model's directory. Engine env vars that change the
 layer (`SGLANG_TOOL_STRICT_LEVEL`, `SGLANG_FORWARD_UNKNOWN_TOOLS`) are taken as
 unset. `sgl_router_openai_route_total` counts each outcome.
+
+Use `--strict-openai-lowering` to send generation requests only to a worker's `/generate`.
+For a request the router cannot lower, it returns HTTP 400 with
+`openai_lowering_failed` and the lowering reason. It returns 503 while
+the workers have no common OpenAI settings. This also applies to
+`/v1/messages` and `/v1/responses`, which the router converts to chat.
 
 ## Embeddings
 
@@ -793,12 +830,13 @@ is re-registered; its circuit breaker will open in the meantime.
 `--grpc-port` serves `sglang.api.v1.SglangService/Generate`
 (`proto/sglang/api/v1/service.proto`). A single text prompt or token sequence is
 routed like HTTP `/generate` and forwarded to the selected engine's native
-`api.v1` gRPC server. Engines must run with `--grpc-port`; the router reads that
-port from each worker's `/server_info`. HTTP requests still reach engines over
+`api.v1` gRPC server. Engines must run the native Rust server
+(`SGLANG_RUST_SERVER=1`) with `--grpc-port`, which is the only engine that
+serves `api.v1`; the router reads that port from each worker's `/server_info`. HTTP requests still reach engines over
 HTTP.
 
-This replaces the legacy runtime service. Clients and workers must use `api.v1`;
-there is no legacy fallback. OpenAI, embedding, classify, and rerank gRPC methods
+This replaces the legacy `runtime.v1` service, which engines no longer serve.
+Clients and workers must use `api.v1`; there is no legacy fallback. OpenAI, embedding, classify, and rerank gRPC methods
 are no longer served. Their HTTP endpoints remain available. The other `api.v1`
 RPCs, including health, metadata, detokenization, and administrative calls, answer
 `UNIMPLEMENTED` at the router.
@@ -832,3 +870,22 @@ The legacy `--cache-threshold`, `--balance-abs-threshold`, and
 `--balance-rel-threshold` flags have also been removed. They do not have
 one-to-one replacements; remove them and review the current `sgl-router
 --help` output when tuning Cache-Aware routing.
+
+## Upgrading from the legacy routing path
+
+The bucket routing path that [ARCHITECTURE.md](ARCHITECTURE.md) describes is
+the default; `--chat-routing reorg` is accepted and redundant. Two things
+change for a launch that passed no `--chat-routing`:
+
+- `--policy` defaults to `power_of_two` instead of `round_robin`.
+- Flags only the previous path supports fail at startup, and the error names
+  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
+  `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
+  `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
+  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
+  other than 2; the pressure-guard flags; `--worker-queue-limit`,
+  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
+
+`--chat-routing legacy` restores the previous path with all of the above, and
+logs a warning at startup. A later release removes it.

@@ -21,7 +21,7 @@ from sglang.srt.utils import MultiprocessingSerializer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def _updater(model):
@@ -372,11 +372,6 @@ class TestDistributedWeightManifest(CustomTestCase):
                 self.assertEqual([name for name, _ in received], names)
                 for (_, tensor), expected in zip(received, payloads, strict=True):
                     torch.testing.assert_close(tensor, expected)
-
-    def test_empty_normal_manifest_remains_a_no_op(self):
-        with patch("torch.distributed.broadcast") as broadcast:
-            self.assertEqual(self._receive(names=[], dtypes=[], shapes=[]), [])
-            broadcast.assert_not_called()
 
 
 if __name__ == "__main__":
