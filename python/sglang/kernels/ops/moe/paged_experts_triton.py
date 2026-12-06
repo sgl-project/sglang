@@ -5,8 +5,9 @@ JIT CUDA build (Intel XPU). Same contract as ``moe/paged_experts.cuh``, plan for
 The decide is one program over the layer's residency state, run in phases separated by work-group
 barriers instead of the CUDA kernel's serial eviction loop: the victims are the candidate slots in
 (last use, slot) order and the page-ins the distinct missing experts in entry order, so the k-th
-page-in takes the k-th victim, which is the plan the serial loop makes. ``tl.debug_barrier`` fences global memory on XPU (OpenCL ``barrier(3)``) and on CUDA
-(``bar.sync``), so a phase reads what the one before wrote.
+page-in takes the k-th victim, which is the plan the serial loop makes. ``tl.debug_barrier`` fences
+global memory on XPU (OpenCL ``barrier(3)``) and on CUDA (``bar.sync``), so a phase reads what the
+one before wrote.
 """
 
 from __future__ import annotations
