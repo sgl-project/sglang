@@ -71,7 +71,9 @@ def _make_host(layout: str = "page_first"):
     return host
 
 
-def _make_fp4_buffer_info(layer_num: int = LAYER_NUM, total_slots: int = 16):
+def _make_fp4_buffer_info(
+    layer_num: int = LAYER_NUM, total_slots: int = 16, recipe: str | None = None
+):
     k_bufs = tuple(
         torch.zeros((total_slots, HEAD_NUM, PHYS_HEAD_DIM), dtype=torch.uint8)
         for _ in range(layer_num)
@@ -103,7 +105,9 @@ def _make_fp4_buffer_info(layer_num: int = LAYER_NUM, total_slots: int = 16):
         v_head_dim=PHYS_HEAD_DIM,
         dtype=torch.uint8,
         device=torch.device("cpu"),
-        scales=KVScaleBuffers(k=k_scales, v=v_scales, layout=KVScaleLayout.TOKEN),
+        scales=KVScaleBuffers(
+            k=k_scales, v=v_scales, layout=KVScaleLayout.TOKEN, recipe=recipe
+        ),
     )
 
 
@@ -644,6 +648,97 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
                 file_backend.register_mem_host_pool_v2(host, "kv")
         finally:
             host.destroy()
+
+    def test_hashed_draft_tag_mooncake_draft_keys_and_attach_rollback(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        target_info = _make_fp4_buffer_info(recipe="fp4_e4m3_block16")
+        d1 = _make_fp4_buffer_info(layer_num=1, recipe="fp4_e4m3_block16")
+        d2 = _make_fp4_buffer_info(layer_num=1, recipe="fp4_mx_block16")
+        host_a = MHATokenToKVPoolFP4Host(
+            target_info,
+            1.0,
+            0,
+            PAGE_SIZE,
+            "page_first",
+            pin_memory=False,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=LAYER_NUM,
+            draft_buffer_infos=[d1, d1, d1],
+        )
+        host_b = MHATokenToKVPoolFP4Host(
+            target_info,
+            1.0,
+            0,
+            PAGE_SIZE,
+            "page_first",
+            pin_memory=False,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=LAYER_NUM,
+            draft_buffer_infos=[d1, d2, d1],
+        )
+        try:
+            self.assertLess(len(host_a.storage_format_tag), 40)
+            self.assertNotEqual(host_a.storage_format_tag, host_b.storage_format_tag)
+
+            store = MooncakeStore.__new__(MooncakeStore)
+            store.unified_suffixes = None
+            store.mha_suffix = "r0"
+            store.mla_suffix = "mla"
+            store.is_mla_backend = False
+            store.registered_pools = {
+                PoolName.DRAFT: SimpleNamespace(storage_format_tag=None)
+            }
+            draft_transfer = SimpleNamespace(name=PoolName.DRAFT)
+            bf16_keys, _ = store._get_hybrid_page_component_keys(
+                ["k1"], draft_transfer
+            )
+            store.registered_pools[PoolName.DRAFT] = host_a
+            fp4_keys, _ = store._get_hybrid_page_component_keys(
+                ["k1"], draft_transfer
+            )
+            self.assertEqual(bf16_keys, ["k1_r0_draft_k", "k1_r0_draft_v"])
+            self.assertNotEqual(fp4_keys, bf16_keys)
+            self.assertIn(host_a.storage_format_tag, fp4_keys[0])
+        finally:
+            host_a.destroy()
+            host_b.destroy()
+
+        detached = []
+        ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl.mem_pool_host = SimpleNamespace(entry_map={})
+        ctrl.host_memory_mode = "full"
+        ctrl.pp_group = None
+        ctrl.storage_backend = SimpleNamespace(
+            consumes_kv_hints=lambda: False,
+            register_mem_host_pool_v2=mock.MagicMock(
+                side_effect=NotImplementedError("fp4 unsupported")
+            ),
+            on_host_pools_registered=mock.MagicMock(),
+        )
+        ctrl.page_get_func = object()
+        ctrl._generic_page_get = object()
+        ctrl.detach_storage_backend = lambda: detached.append(True)
+        with mock.patch.object(
+            HybridCacheController.__mro__[1], "attach_storage_backend"
+        ):
+            with self.assertRaises(NotImplementedError):
+                ctrl.attach_storage_backend(
+                    "file",
+                    None,
+                    host_pools=[SimpleNamespace(host_pool=object(), name="draft")],
+                )
+        self.assertEqual(detached, [True])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Sequence
 
 import torch
@@ -154,7 +155,12 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
         )
         recipe = recipes[0]
         if draft_buffer_infos and any(recipes):
-            recipe = "-draft-".join(item or "unknown" for item in recipes)
+            # Hash the ordered recipe tuple to keep storage filenames bounded
+            # even with multiple packed drafts and long served model names.
+            digest = hashlib.sha256(
+                "|".join(item or "unknown" for item in recipes).encode()
+            ).hexdigest()[:12]
+            recipe = f"{recipes[0] or 'unknown'}_d{digest}"
         if recipe:
             self.storage_format_tag = (
                 f"{self.storage_format_tag}_{recipe}"

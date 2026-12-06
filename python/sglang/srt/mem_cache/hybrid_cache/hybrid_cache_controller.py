@@ -578,9 +578,15 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend,
             )
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
+        try:
+            for entry in host_pools or []:
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
+            self.storage_backend.on_host_pools_registered()
+        except Exception:
+            self.detach_storage_backend()
+            raise
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
