@@ -134,9 +134,11 @@ def _video(path, size, limit):
     padded = max(9, frames)
     padded += (1 - padded) % 4
     if padded == frames:
-        pixels = rgb.astype(np.float32).transpose(3, 0, 1, 2)
+        pixels = rgb.copy().transpose(3, 0, 1, 2)
     else:
-        pixels = np.empty((3, padded, height, width), dtype=np.float32)
+        pixels = np.empty((3, padded, height, width), dtype=np.uint8)
         pixels[:, :frames] = rgb.transpose(3, 0, 1, 2)
         pixels[:, frames:] = pixels[:, frames - 1 : frames]
-    return torch.from_numpy(pixels)[None].div_(127.5).sub_(1), frames
+    # Release the decoded bytes before expanding the padded clip to float32.
+    del raw, rgb
+    return torch.from_numpy(pixels)[None].float().div_(127.5).sub_(1), frames
