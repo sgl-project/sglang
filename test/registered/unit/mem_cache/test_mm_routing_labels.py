@@ -24,6 +24,8 @@ from sglang.srt.managers.io_struct import (
     msgpack_decode,
     msgpack_encode,
 )
+from sglang.srt.managers.mm_utils import pad_mm_tokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
@@ -206,6 +208,73 @@ class TestMmRoutingLabels(CustomTestCase):
         )
         self.assertEqual(
             [item.routing_label for item in output.mm_items], ["V1", "I1", "V2", "I2"]
+        )
+
+    def test_video_slice_groups_keep_labels_off_cache_keys(self):
+        events.MM_ROUTING_LABELS = events.MmRoutingLabels(capacity=32)
+        events.enable_mm_routing_labels()
+        ids = array("q", [1, 99, 2, 99, 3, 99, 4, 99])
+        items = [
+            MultimodalDataItem(
+                modality=modality,
+                hash=index + 1,
+                offsets=[(2 * index + 1, 2 * index + 1)],
+                routing_group_index=group,
+            )
+            for index, (modality, group) in enumerate(
+                [
+                    (Modality.VIDEO, 0),
+                    (Modality.VIDEO, 0),
+                    (Modality.IMAGE, None),
+                    (Modality.VIDEO, None),
+                ]
+            )
+        ]
+        keys = [item.cache_key for item in items]
+        events.attach_mm_routing_labels(
+            items, {"image": ["image"], "video": [LABEL_U, LABEL_V]}
+        )
+        self.assertEqual(
+            [item.routing_label for item in items], [LABEL_U, LABEL_U, "image", LABEL_V]
+        )
+        for index, item in enumerate(items):
+            item.clear_identity()
+            item.hash = index + 1
+        self.assertEqual([item.cache_key for item in items], keys)
+        output = MultimodalProcessorOutput(
+            input_ids=list(ids), mm_items=items, im_token_id=99, video_token_id=99
+        )
+        wire = TokenizedGenerateReqInput(
+            input_text="",
+            input_ids=ids,
+            input_embeds=None,
+            mm_inputs=output,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        decoded = msgpack_decode(msgpack_encode(wire)).mm_inputs
+        self.assertEqual(
+            [item.routing_group_index for item in decoded.mm_items], [0, 0, None, None]
+        )
+        prefill = MultimodalInputs.from_processor_output(output)
+        decode = MultimodalInputs.from_processor_output(decoded)
+        self.assertEqual(pad_mm_tokens(ids, prefill), pad_mm_tokens(ids, decode))
+        self.assertEqual(list(ids), output.input_ids)
+        self.assertEqual([item.cache_key for item in decode.mm_items], keys)
+        salts = []
+        for inputs in (prefill, decode):
+            req = SimpleNamespace(multimodal_inputs=inputs, _user_cache_salt=None)
+            Req.bind_multimodal_cache_namespace(req)
+            salts.append(req.cache_salt)
+        self.assertEqual(*salts)
+        self.assertEqual(
+            events.mm_routing_spans(pad_mm_tokens(ids, decode), 8, 1),
+            [[(1, 1, LABEL_U), (3, 1, LABEL_U), (5, 1, "image"), (7, 1, LABEL_V)]],
         )
 
     def test_radix_cache_insert_reports_spans_in_the_dynamo_format(self):
