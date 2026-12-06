@@ -38,7 +38,7 @@ def _make_sampling_info(
     *,
     temperature: float = 1.0,
     is_all_greedy: bool = False,
-    sampling_seed=None,
+    sampling_seeds=None,
 ):
     return SimpleNamespace(
         facts=SamplingFacts(all_greedy=is_all_greedy, any_greedy=is_all_greedy),
@@ -50,7 +50,7 @@ def _make_sampling_info(
         sampling_mask_batch_indices=None,
         sampling_support_logprobs_capture_indices=None,
         grammars=None,
-        sampling_seed=sampling_seed,
+        sampling_seeds=sampling_seeds,
     )
 
 
