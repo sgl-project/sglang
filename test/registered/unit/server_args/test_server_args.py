@@ -1909,6 +1909,42 @@ class TestKV4Compatibility(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PD disaggregation"):
             handle_kv4_compatibility(args)
 
+    @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
+    def test_fp4_pd_rejects_decode_radix_cache(self):
+        # PD sends FP4 block scales for the whole prompt, so a decode radix hit
+        # would overwrite the scales of a cached prefix it keeps.
+        for kv_cache_dtype in ("fp4_mx_block16", "nvfp4"):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype):
+                args = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype=kv_cache_dtype,
+                    attention_backend="triton",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_radix_cache=True,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "disaggregation-decode-enable-radix-cache"
+                ):
+                    handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
+    def test_fp4_pd_rejects_radix_cache_on_role_switch_prefill(self):
+        # A role switch flips prefill to decode without rerunning arg hooks,
+        # so the decode radix guard must fire at prefill startup.
+        def make_args(**kwargs):
+            return ServerArgs(
+                model_path="dummy",
+                kv_cache_dtype="fp4_mx_block16",
+                attention_backend="triton",
+                disaggregation_mode="prefill",
+                disaggregation_decode_enable_radix_cache=True,
+                **kwargs,
+            )
+
+        with self.assertRaisesRegex(ValueError, "enable-pd-role-switch"):
+            handle_kv4_compatibility(make_args(enable_pd_role_switch=True))
+        handle_kv4_compatibility(make_args())
+
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_rejects_unified_memory(self):
         args = self._make_nvfp4_args(enable_unified_memory=True)
