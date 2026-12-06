@@ -101,7 +101,8 @@ def _verify_window_combine_stage2(
             other=float("-inf"),
         )
         m = tl.max(lse, axis=0)
-        w = tl.exp(lse - tl.where(m == float("-inf"), 0.0, m)[None, :])
+        w = tl.exp(lse - tl.where(m > float("-inf"), m, 0.0)[None, :])
+        split_valid = lse > float("-inf")
         o_s = tl.load(
             Att_Out
             + cur_batch * stride_ob
@@ -109,12 +110,18 @@ def _verify_window_combine_stage2(
             + offs_s[:, None, None] * stride_os
             + offs_r[None, :, None] * stride_ol
             + offs_dv[None, None, :],
-            mask=mask_s[:, None, None] & mask_r[None, :, None] & mask_dv[None, None, :],
+            mask=split_valid[:, :, None] & mask_dv[None, None, :],
             other=0.0,
         ).to(tl.float32)
         l_acc = tl.sum(w, axis=0)
-        o_prefix = tl.sum(o_s * w[:, :, None], axis=0) / l_acc[:, None]
-        lse_prefix = m + tl.log(l_acc)
+        has_prefix = l_acc > 0.0
+        o_prefix = tl.where(
+            has_prefix[:, None],
+            tl.sum(o_s * w[:, :, None], axis=0)
+            / tl.where(has_prefix, l_acc, 1.0)[:, None],
+            0.0,
+        )
+        lse_prefix = tl.where(has_prefix, m + tl.log(l_acc), float("-inf"))
 
         # ---- (b) these rows against the draft keys ----------------------------
         q = tl.load(
