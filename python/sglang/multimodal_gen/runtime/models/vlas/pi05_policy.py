@@ -79,6 +79,7 @@ class Pi05CheckpointManifest:
     model_path: str
     safetensor_files: list[str] = field(default_factory=list)
     skipped_lm_head_keys: list[str] = field(default_factory=list)
+    vision_tower_without_vision_model: bool = False
 
 
 class Pi05ActionExpert(nn.Module):
@@ -679,6 +680,7 @@ class Pi05PolicyModel(nn.Module):
         # Its pre/postprocessor files can contain the same tensor names.
         safetensor_files = sorted(str(p) for p in weight_files)
         skipped_lm_head_keys: list[str] = []
+        vision_model_level = False
 
         for filename in safetensor_files:
             with safe_open(filename, framework="pt", device="cpu") as f:
@@ -688,11 +690,14 @@ class Pi05PolicyModel(nn.Module):
                         and key == "paligemma_with_expert.gemma_expert.lm_head.weight"
                     ):
                         skipped_lm_head_keys.append(key)
+                    if ".vision_tower.vision_model." in key:
+                        vision_model_level = True
 
         return Pi05CheckpointManifest(
             model_path=model_path,
             safetensor_files=safetensor_files,
             skipped_lm_head_keys=skipped_lm_head_keys,
+            vision_tower_without_vision_model=not vision_model_level,
         )
 
     @staticmethod
@@ -784,6 +789,11 @@ class Pi05PolicyModel(nn.Module):
         target_state: dict[str, torch.Tensor],
         target_params: dict[str, nn.Parameter],
     ) -> tuple[str, Any | None] | None:
+        manifest = self.__dict__.get("manifest")
+        if manifest is not None and manifest.vision_tower_without_vision_model:
+            source_key = source_key.replace(
+                ".vision_tower.", ".vision_tower.vision_model.", 1
+            )
         candidates = self._candidate_target_weights(source_key)
         if not candidates:
             return None
@@ -866,6 +876,7 @@ class Pi05PolicyModel(nn.Module):
         target_state = self.core_model.state_dict()
         target_params = dict(self.core_model.named_parameters())
         loaded_keys: set[str] = set()
+        loaded_shards: dict[str, set[Any]] = {}
         unexpected = 0
         mismatched = 0
         stream_to_gpu = self._should_stream_weights_to_gpu(
@@ -916,14 +927,27 @@ class Pi05PolicyModel(nn.Module):
                 if not self._load_tensor_to_target(target, tensor, shard_id):
                     mismatched += 1
                     continue
-                loaded_keys.add(target_key)
+                if shard_id is None:
+                    loaded_keys.add(target_key)
+                else:
+                    loaded_shards.setdefault(target_key, set()).add(shard_id)
 
+        incomplete = {}
+        for key, shards in loaded_shards.items():
+            expected = {
+                s for fused, _, s in self._FUSED_WEIGHT_MAPPINGS if fused in key
+            }
+            if shards >= expected:
+                loaded_keys.add(key)
+            elif key not in loaded_keys:
+                incomplete[key] = sorted(expected - shards)
         missing = [key for key in target_state if key not in loaded_keys]
         if missing or mismatched:
             raise RuntimeError(
                 f"Pi05 weight load failed: {len(missing)} missing weights, "
                 f"{mismatched} mismatched weights. Running a robot policy with "
                 "uninitialized or partially loaded weights is unsafe."
+                + (f" Incomplete fused weights: {incomplete}" if incomplete else "")
             )
         if unexpected:
             logger.warning(
