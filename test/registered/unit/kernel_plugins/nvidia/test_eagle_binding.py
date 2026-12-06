@@ -88,12 +88,13 @@ class QsaPool(KvPool):
 
 
 def _qsa(pool):
-    return _backend(
+    backend = _backend(
         QwenSparseAttnBackend,
         forward_metadata=SimpleNamespace(),
-        token_to_kv_pool=pool,
         _mtp_shared_sparse_indices=None,
     )
+    backend.token_to_kv_pool = pool
+    return backend
 
 
 def _state_pool():
