@@ -301,5 +301,6 @@ def _ensure_model_padders_registered() -> None:
         qwen_image,
         qwen_image21,
         sana_video,
+        wan,
         zimage,
     )
