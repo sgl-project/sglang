@@ -1706,7 +1706,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     f"{ragged_layout.graph_num_tokens}"
                 )
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
-            self._set_dp_real_num_tokens(self.raw_num_token)
+            self._set_dp_real_num_tokens(
+                0 if forward_batch.forward_mode.is_idle() else self.raw_num_token
+            )
             self._set_dp_real_rows(forward_batch)
             self._copy_replay_inputs(forward_batch)
             if (
@@ -1816,13 +1818,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
         # from the planner already padded to the tier, invalid slots zeroed.
-        self._set_dp_real_num_tokens(raw_num_token)
+        is_idle = forward_batch.forward_mode.is_idle()
+        self._set_dp_real_num_tokens(0 if is_idle else raw_num_token)
         self._set_dp_real_rows(forward_batch)
         if self.enable_two_batch_overlap:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,
                 bs=bs,
-                num_token_non_padded=len(forward_batch.input_ids),
+                num_token_non_padded=(0 if is_idle else len(forward_batch.input_ids)),
                 spec_info=forward_batch.spec_info,
             )
         if (
