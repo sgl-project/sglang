@@ -514,6 +514,112 @@
         ]
     },
     "scenarios": {
+        "hunyuanvideo15_i2v_step_distilled": {
+            "stages_ms": {
+                "InputValidationStage": 5.42,
+                "HunyuanVideo15ConditionImageStage": 9.11,
+                "TextEncodingStage": 44.32,
+                "ImageEncodingStage": 12.4,
+                "ImageVAEEncodingStage": 14.26,
+                "LatentPreparationStage": 0.21,
+                "TimestepPreparationStage": 2.19,
+                "HunyuanVideo15MeanFlowDenoisingStage": 3649.29,
+                "DecodingStage": 1653.52,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {
+                "0": 326.46,
+                "1": 141.25,
+                "2": 310.42,
+                "3": 329.26,
+                "4": 313.08,
+                "5": 312.8,
+                "6": 322.71,
+                "7": 318.42,
+                "8": 314.56,
+                "9": 320.26,
+                "10": 319.53,
+                "11": 314.18
+            },
+            "expected_e2e_ms": 5430.82,
+            "expected_load_ms": 43107.01,
+            "expected_avg_denoise_ms": 303.95,
+            "expected_median_denoise_ms": 316.68,
+            "load_peak_vram_mb": 33726.0,
+            "runtime_peak_vram_mb": 45840.0,
+            "warmup_peak_vram_mb": 39608.0,
+            "load_peak_allocated_mb": 33541.84,
+            "runtime_peak_allocated_mb": 40685.55,
+            "load_peak_host_anon_mb": 2536.72,
+            "runtime_peak_host_anon_mb": 2536.72,
+            "estimated_full_test_time_s": 58.9
+        },
+        "hunyuanvideo15_t2v": {
+            "stages_ms": {
+                "InputValidationStage": 0.07,
+                "TextEncodingStage": 46.28,
+                "LatentPreparationStage": 0.13,
+                "TimestepPreparationStage": 1.85,
+                "DenoisingStage": 4475.15,
+                "DecodingStage": 1804.83,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {
+                "0": 442.13,
+                "1": 580.25,
+                "2": 571.18,
+                "3": 584.0,
+                "4": 569.54,
+                "5": 581.1,
+                "6": 572.16,
+                "7": 577.26
+            },
+            "expected_e2e_ms": 6334.58,
+            "expected_load_ms": 41436.71,
+            "expected_avg_denoise_ms": 559.18,
+            "expected_median_denoise_ms": 574.88,
+            "load_peak_vram_mb": 32150.0,
+            "runtime_peak_vram_mb": 44354.0,
+            "warmup_peak_vram_mb": 38122.0,
+            "load_peak_allocated_mb": 31987.67,
+            "runtime_peak_allocated_mb": 39177.17,
+            "load_peak_host_anon_mb": 4065.21,
+            "runtime_peak_host_anon_mb": 4065.21,
+            "estimated_full_test_time_s": 58.2
+        },
+        "hunyuanvideo15_t2v_2gpu_ulysses": {
+            "stages_ms": {
+                "InputValidationStage": 0.05,
+                "TextEncodingStage": 42.99,
+                "LatentPreparationStage": 0.12,
+                "TimestepPreparationStage": 1.51,
+                "DenoisingStage": 2570.45,
+                "DecodingStage": 1220.4,
+                "per_frame_generation": null
+            },
+            "denoise_step_ms": {
+                "0": 303.15,
+                "1": 305.03,
+                "2": 322.66,
+                "3": 338.97,
+                "4": 318.88,
+                "5": 324.51,
+                "6": 334.33,
+                "7": 320.21
+            },
+            "expected_e2e_ms": 3950.58,
+            "expected_load_ms": 30843.51,
+            "expected_avg_denoise_ms": 321.1,
+            "expected_median_denoise_ms": 322.98,
+            "load_peak_vram_mb": 33410.0,
+            "runtime_peak_vram_mb": 46886.0,
+            "warmup_peak_vram_mb": 39418.0,
+            "load_peak_allocated_mb": 31982.54,
+            "runtime_peak_allocated_mb": 39494.66,
+            "load_peak_host_anon_mb": 2502.62,
+            "runtime_peak_host_anon_mb": 2502.62,
+            "estimated_full_test_time_s": 45.1
+        },
         "flux3_image_t2i_2_gpus": {
             "stages_ms": {
                 "Flux3ImageTextEncodeStage": 22.72,
