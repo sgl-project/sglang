@@ -67,6 +67,7 @@ from sglang.srt.beam_search.output import (
 from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
+    is_minimax_sparse,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
@@ -206,6 +207,7 @@ from sglang.srt.observability.request_metrics_exporter import (
 from sglang.srt.observability.trace import SpanAttributes, extract_trace_headers
 from sglang.srt.runtime_context import (
     assert_published,
+    attention_backends,
     get_context,
     get_device,
     get_disagg,
@@ -239,6 +241,7 @@ from sglang.srt.server_args import (
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -1774,11 +1777,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
         input_len = len(input_ids) if input_ids is not None else 0
+        is_bidir = isinstance(obj, GenerateReqInput) and (
+            obj.bidir_prefix_len not in (None, -1)
+        )
         error_msg = get_input_length_error(
-            input_len, self.max_req_input_len, is_multimodal=is_multimodal
+            input_len=input_len,
+            max_req_input_len=self.max_req_input_len,
+            is_multimodal=is_multimodal,
+            is_bidir=is_bidir,
         )
         if error_msg is not None:
-            if is_multimodal or not self.allow_auto_truncate:
+            if is_multimodal or is_bidir or not self.allow_auto_truncate:
                 raise ValueError(error_msg)
             logger.warning(
                 f"The input ({input_len} tokens) is longer than the maximum "
@@ -1865,6 +1874,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "The server is not configured to enable custom logit processor. "
                     "Please set `--enable-custom-logit-processor` to enable this feature."
                 )
+            self._validate_bidir_prefix_len(obj=obj, input_ids=input_ids)
             if (
                 obj.return_sampling_mask
                 and obj.custom_logit_processor
@@ -1886,6 +1896,102 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "return_flat_raw_sampling_mask can only be set when "
                     "return_sampling_mask=true."
                 )
+
+    def _validate_bidir_prefix_len(
+        self,
+        *,
+        obj: GenerateReqInput,
+        input_ids: Optional[List[int]],
+    ) -> None:
+        if obj.bidir_prefix_len is None:
+            return
+        if type(obj.bidir_prefix_len) is not int or obj.bidir_prefix_len < -1:
+            raise ValueError(
+                "bidir_prefix_len must be an integer >= -1 for each prompt, "
+                f"got {obj.bidir_prefix_len!r}."
+            )
+        if obj.bidir_prefix_len < 0:
+            return
+        attn_chunk = self.model_config.attention_chunk_size
+        sliding_window = self.model_config.sliding_window_size
+        budget_ratio = get_schedule().shortest_prefill_budget_min_ratio
+        if (
+            attention_backends()[0] != "triton"
+            or get_schedule().page_size != 1
+            or self.model_config.is_hybrid_swa
+            or (
+                sliding_window is not None
+                and sliding_window > 0
+                and not self.model_config.has_inactive_beam_window
+            )
+            or self.model_config.has_custom_sliding_window
+            or (attn_chunk is not None and attn_chunk > 0)
+            or get_exec().deterministic.enable_deterministic_inference
+            or get_parallel().attn_dcp_size > 1
+            or get_exec().overlap.enable_two_batch_overlap
+            or (
+                get_schedule().shortest_prefill_boundary_halving_chunks
+                and (budget_ratio is None or 0 < budget_ratio < 1)
+            )
+        ):
+            raise ValueError(
+                "bidir_prefix_len requires --attention-backend triton with "
+                "--page-size 1 and no sliding-window or "
+                "chunked local attention, without "
+                "--enable-deterministic-inference, DCP, "
+                "--enable-two-batch-overlap, or a "
+                "--shortest-prefill-boundary-halving-chunks prefill token "
+                "budget."
+            )
+        memory = get_memory()
+        if memory.enable_flexkv or memory.radix_cache_backend == "flexkv":
+            # FlexKV keys lookup and store by token ids alone, dropping extra_key.
+            raise ValueError("bidir_prefix_len cannot be combined with FlexKV.")
+        if memory.enable_lmcache:
+            # LMCache salts lookup and store through one caller-controlled string space.
+            raise ValueError("bidir_prefix_len cannot be combined with LMCache.")
+        if (
+            not self.model_config.is_generation
+            or self.model_config.is_encoder_decoder
+            or self.model_config.has_noncausal_attention
+            or get_exec().dllm.dllm_algorithm is not None
+        ):
+            # extend_attention_fwd applies block_boundaries only on causal layers.
+            raise ValueError(
+                "bidir_prefix_len requires a causal decoder generation model "
+                "without --dllm-algorithm."
+            )
+        if is_minimax_sparse(self.model_config.hf_config):
+            # Sparse layers run their own prefill kernel, which takes no block boundary.
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with MiniMax sparse attention."
+            )
+        if SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_eagle():
+            # Non-hybrid EAGLE trees key by bigram: a P-token state has only P - 1 keys.
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with EAGLE/NEXTN "
+                "speculative decoding."
+            )
+        if obj.session_params is not None:
+            raise ValueError("bidir_prefix_len cannot be combined with session_params.")
+        if obj.input_embeds is not None:
+            raise ValueError("bidir_prefix_len cannot be combined with input_embeds.")
+        if obj.contains_mm_input():
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with multimodal input."
+            )
+        prompt_len = len(input_ids) if input_ids is not None else 0
+        chunk = get_schedule().chunked_prefill_size
+        if obj.bidir_prefix_len > prompt_len or (
+            chunk is not None and 0 < chunk < prompt_len
+        ):
+            raise ValueError(
+                f"bidir_prefix_len ({obj.bidir_prefix_len}) must lie within "
+                f"the prompt ({prompt_len} tokens), and the prompt must fit "
+                f"in --chunked-prefill-size ({chunk})."
+            )
 
     def _validate_joint_schema_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
@@ -2190,6 +2296,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 session_id=obj.session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
+                bidir_prefix_len=(
+                    obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
+                ),
                 require_reasoning=obj.require_reasoning,
                 return_hidden_states=obj.return_hidden_states,
                 return_routed_experts=obj.return_routed_experts,

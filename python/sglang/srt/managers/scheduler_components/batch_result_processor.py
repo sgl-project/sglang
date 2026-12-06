@@ -1961,6 +1961,7 @@ class SchedulerBatchResultProcessor:
         if (
             req.kv.mamba_ping_pong_track_buffer is None
             or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+            or req.bidir_prefix_len >= 0
         ):
             return
 
