@@ -1,7 +1,7 @@
 import random
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -10,6 +10,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     Mamba2AttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     Mamba2Metadata,
@@ -66,8 +67,8 @@ def make_forward_batch(lengths, starts, cpu_lengths, mode=ForwardMode.EXTEND):
     )
 
 
-def make_metadata_backend():
-    backend = object.__new__(MambaAttnBackendBase)
+def make_metadata_backend(backend_type=MambaAttnBackendBase):
+    backend = object.__new__(backend_type)
     backend.device = "cpu"
     backend.topk = 1
     backend.req_to_token_pool = SimpleNamespace(get_mamba_indices=lambda rows: rows)
@@ -309,6 +310,24 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
 class TestDpDecodeRelabel(unittest.TestCase):
     """Decode rows relabeled as 1-token extends for DP MAX_LEN padding must keep
     decode semantics on the mamba side."""
+
+    def test_tracked_decode_skips_flydsl_prefill_planning(self):
+        backend = make_metadata_backend(GDNAttnBackend)
+        backend.kernel_dispatcher = SimpleNamespace(extend_uses_state_checkpoints=False)
+        planner = Mock(wraps=backend._build_flydsl_metadata_unless_snapshot_needed)
+        backend._build_flydsl_prefill_metadata = planner
+        batch = make_relabeled_decode_batch(
+            [8, 8], num_tokens=4, track_mask=[True, False]
+        )
+
+        backend.init_forward_metadata(batch)
+
+        planner.assert_not_called()
+        self.assertIsNone(backend.kernel_prefill_metadata)
+        torch.testing.assert_close(
+            backend.forward_metadata.conv_states_mask_indices,
+            batch.mamba_track_indices[:1],
+        )
 
     def test_two_batch_overlap_rejects_relabeled_batches(self):
         with self.assertRaisesRegex(AssertionError, "Two-batch overlap"):

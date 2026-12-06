@@ -76,6 +76,72 @@ _gdn_packed_decode_op = register_custom_op(
 )
 
 
+def _indexed_chunk_state(states, indices, inplace, track_state, track_chunk_idx):
+    return {
+        "initial_state": states,
+        "initial_state_indices": indices,
+        "inplace_update": inplace,
+    }
+
+
+def _snapshot_chunk_state(states, indices, inplace, track_state, track_chunk_idx):
+    return {
+        "initial_state": states,
+        "initial_state_indices": indices,
+        "inplace_update": inplace,
+        "track_state": track_state,
+        "track_chunk_idx": track_chunk_idx,
+    }
+
+
+def _extend_cpu(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    ssm_states,
+    cache_indices,
+    query_start_loc,
+    inplace_update=True,
+    use_qk_l2norm_in_kernel=True,
+    out=None,
+    output_indices=None,
+    **kwargs,
+):
+    if (out is None) != (output_indices is None):
+        raise ValueError("out and output_indices must be supplied together")
+    if out is not None:
+        raise NotImplementedError(
+            "mapped GDN MIS output requires the Triton chunk kernel"
+        )
+    if not inplace_update:
+        raise NotImplementedError(
+            "GDN multi-item scoring is not supported by the CPU chunk kernel"
+        )
+    return chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=ssm_states,
+        initial_state_indices=cache_indices,
+        cu_seqlens=query_start_loc,
+        head_first=False,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+
+
+def _npu_chunk_state(states, indices, inplace, track_state, track_chunk_idx):
+    if not inplace:
+        raise NotImplementedError(
+            "GDN multi-item scoring is not supported by the NPU chunk kernel"
+        )
+    return {"initial_state": states[indices]}
+
+
 class TritonGDNKernel(LinearAttnKernelBase):
     """Triton-based kernel for GDN (Gated Delta Network) linear attention."""
 
@@ -88,9 +154,20 @@ class TritonGDNKernel(LinearAttnKernelBase):
     extend_honors_slot_pitch: bool = True
 
     def __init__(self, *, round_beta_to_input_dtype: bool = False):
+        self.configure_chunk_state(self.supports_track_state_snapshot)
         self._recurrent_kwargs = (
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
         )
+
+    def configure_chunk_state(self, fp32_snapshots: bool) -> None:
+        if is_cpu():
+            self.extend = _extend_cpu
+        elif is_npu():
+            self._chunk_state_args = _npu_chunk_state
+        elif fp32_snapshots:
+            self._chunk_state_args = _snapshot_chunk_state
+        else:
+            self._chunk_state_args = _indexed_chunk_state
 
     def packed_decode(
         self,
@@ -235,11 +312,10 @@ class TritonGDNKernel(LinearAttnKernelBase):
         use_qk_l2norm_in_kernel: bool = True,
         out: Optional[torch.Tensor] = None,
         output_indices: Optional[torch.Tensor] = None,
+        track_state: Optional[torch.Tensor] = None,
+        track_chunk_idx: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> tuple:
-        recurrent_state = ssm_states
-        recurrent_state_indices_args = {"initial_state_indices": cache_indices}
-        inplace_update_args = {"inplace_update": inplace_update}
         output_args = {}
         if (out is None) != (output_indices is None):
             raise ValueError("out and output_indices must be supplied together")
@@ -249,12 +325,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
                     "mapped GDN MIS output requires the Triton chunk kernel"
                 )
             output_args = {"out": out, "output_indices": output_indices}
-        track_args = {}
-        if self.supports_track_state_snapshot:
-            track_args = {
-                "track_state": kwargs.get("track_state"),
-                "track_chunk_idx": kwargs.get("track_chunk_idx"),
-            }
         # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
         graph_table_args = {}
         if kwargs.get("chunk_indices") is not None:
@@ -262,36 +332,18 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "chunk_indices": kwargs["chunk_indices"],
                 "chunk_offsets": kwargs["chunk_offsets"],
             }
-        if is_cpu():
-            if not inplace_update:
-                raise NotImplementedError(
-                    "GDN multi-item scoring is not supported by the CPU chunk kernel"
-                )
-            inplace_update_args = {}
-        elif is_npu():
-            if not inplace_update:
-                raise NotImplementedError(
-                    "GDN multi-item scoring is not supported by the NPU chunk kernel"
-                )
-            recurrent_state = ssm_states[cache_indices]
-            recurrent_state_indices_args = {}
-            # The external NPU kernel does not expose the optional write-back
-            # control. Its existing behavior is equivalent to True.
-            inplace_update_args = {}
-
         return chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
             g=g,
             beta=beta,
-            initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
             head_first=False,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            **recurrent_state_indices_args,
-            **inplace_update_args,
-            **track_args,
+            **self._chunk_state_args(
+                ssm_states, cache_indices, inplace_update, track_state, track_chunk_idx
+            ),
             **graph_table_args,
             **output_args,
         )
