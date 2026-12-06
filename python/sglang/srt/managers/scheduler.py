@@ -755,6 +755,7 @@ class Scheduler(
                 cache_controller.forward_on_fence_stream = (
                     get_schedule().launches_before_result
                 )
+        self.maybe_init_retraction_backup_fence()
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 
@@ -1466,6 +1467,36 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+
+    def maybe_init_retraction_backup_fence(self) -> None:
+        """Order host-pool retraction backups after the forwards queued before them,
+        and let them return before their copies end where page reuse follows the
+        forward stream."""
+        if get_disagg().disaggregation_decode_retraction_backup != "host_pool":
+            return
+        cache_controller = self.tree_cache.cache_controller
+        # HiCache already wires this fence.
+        if not self.enable_hierarchical_cache:
+            cache_controller.write_fence_stream = (
+                self.tp_worker.model_runner.forward_stream
+            )
+        # Without overlap, forwards run on the schedule stream, which the fence misses.
+        self.tree_cache.nonblocking_retraction_backup = (
+            get_schedule().launches_before_result
+            and self.token_to_kv_pool_allocator.frees_follow_forward_stream
+            and not any(
+                entry.host_pool.backup_needs_host_wait
+                for entry in self.tree_cache.host_pool_group.entries
+            )
+        )
+        logger.info(
+            "Host-pool retraction backups %s",
+            (
+                "return before their copies end"
+                if self.tree_cache.nonblocking_retraction_backup
+                else "wait for their copies on the host"
+            ),
+        )
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
@@ -2517,7 +2548,12 @@ class Scheduler(
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:
         """Advance the grammar FSM over the queued results and return each custom
-        logit processor request's pending output ids. Idempotent."""
+        logit processor request's pending output ids. Idempotent.
+
+        The resolve has waited for each result's tokens, so a scheduler that
+        opts in (_emits_output_at_grammar_barrier) also streams them from here.
+        """
+        emit_output = self._emits_output_at_grammar_barrier()
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
@@ -2539,7 +2575,24 @@ class Scheduler(
                 pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(
                     output_ids[i]
                 )
+            if emit_output:
+                # The barrier runs under the forward stream; device work a streamer
+                # does at stream time stays on the schedule stream, as at the retire.
+                with self.device_module.StreamContext(self.schedule_stream):
+                    self.batch_result_processor.emit_decode_output(
+                        prev_result, prev_batch
+                    )
         return pending_output_ids
+
+    def _emits_output_at_grammar_barrier(self) -> bool:
+        """Whether the sampling barrier also streams the queued results' output
+        (emit_decode_output), instead of leaving it to process_batch_result.
+
+        Off here. A subclass turns it on for a worker once nothing that runs
+        between the barrier and process_batch_result, in the worker or in the
+        scheduler, reads or withholds a request's finish state.
+        """
+        return False
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
@@ -2750,6 +2803,10 @@ class Scheduler(
             return [local_error]
 
         world_size = torch.distributed.get_world_size(group=self.dp_tp_cpu_group)
+        if world_size == 1:
+            # all_gather_object still pickles and runs two collectives on a
+            # one-rank group, on the scheduler thread for every multimodal request.
+            return [local_error]
         errors = [None] * world_size
         torch.distributed.all_gather_object(
             errors,
@@ -3195,24 +3252,20 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: (
                 self.total_prefill_uncached_tokens
             ),
-            get_total_prefill_busy_us=lambda: self._get_total_prefill_busy_us(),
+            get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
+            # The embedded Rust listener counts its generations as it drains
+            # them; the receiver counts a TokenizerManager's.
+            get_received=lambda: (
+                self.rust_server.received
+                if self.rust_server is not None
+                else self.request_receiver.received
+            ),
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
             ),
         )
-
-    def _get_total_prefill_busy_us(self) -> int:
-        """Prefill busy time: all non-idle wall time on a PD prefill engine, else step time."""
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            return self.metrics_reporter.prefill_busy_clock.read_us()
-        return self.total_prefill_busy_us
-
-    def _carry_prefill_busy_us(self, busy_us: int) -> None:
-        """Continue the published prefill busy time from busy_us in either role."""
-        self.total_prefill_busy_us = busy_us
-        self.metrics_reporter.prefill_busy_clock.restart(busy_us)
 
     def init_kv_weight_version_tracker(self) -> None:
         self.kv_weight_version_tracker = KvWeightVersionTracker.maybe_create(
@@ -5793,6 +5846,15 @@ class Scheduler(
                     ),
                 )
             self.new_token_ratio_tracker.current = new_token_ratio
+            # 503: nothing resumes the request (no KV backup, no recompute).
+            num_unresumable = sum(
+                req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+                for req in reqs_to_abort
+            )
+            if self.metrics_reporter.enable_metrics and num_unresumable:
+                self.metrics_reporter.metrics_collector.increment_retraction_aborts(
+                    num_unresumable
+                )
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
@@ -6420,10 +6482,6 @@ class Scheduler(
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
-        pd_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
-        if pd_prefill:
-            # Count the step's tokens before a snapshot that carries busy time up to now.
-            self._record_step_counters(batch, result)
         # Extend and idle results always publish; decode steps are throttled
         # to the publish interval. An idle batch exists only to join
         # attention-DP collectives while other ranks have work, and on_idle
@@ -6463,8 +6521,7 @@ class Scheduler(
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
-        if not pd_prefill:
-            self._record_step_counters(batch, result)
+        self._record_step_counters(batch, result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
 
@@ -6484,10 +6541,6 @@ class Scheduler(
         if not (is_prefill or mode.is_decode() or mode.is_target_verify()):
             return
         if all(is_health_check_generate_req(req) for req in batch.reqs):
-            return
-        if is_prefill and self.disaggregation_mode == DisaggregationMode.PREFILL:
-            # PD prefill busy time is the metrics reporter's prefill_busy_clock.
-            self.total_prefill_uncached_tokens += batch.extend_num_tokens
             return
         start_iter, start_ts = batch.forward_iter, batch.launch_ts
         prev = self._prev_step
@@ -7659,16 +7712,6 @@ class Scheduler(
         if check_retirements and self.enable_cancel_retirement_receipts:
             self._check_cancellation_retirements()
 
-    def _start_pause_window(self) -> None:
-        """Stop counting busy time; a repeated pause keeps the first start."""
-        self.pause_state.start_window()
-        self.metrics_reporter.prefill_busy_clock.pause()
-
-    def _resume_pause(self) -> None:
-        """Close the pause window and count busy time again from now."""
-        self.pause_state.resume()
-        self.metrics_reporter.prefill_busy_clock.resume()
-
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")
         self.pause_state.pause()
@@ -7681,12 +7724,12 @@ class Scheduler(
             # chunked_req cleanup, and overlap result processing through
             # the standard code paths. This avoids duplicating batch
             # manipulation logic and the accounting bugs that come with it.
-            self._start_pause_window()
+            self.pause_state.start_window()
             return
 
         if get_parallel().pp_size > 1:
             # The PP loops hold this pause until no micro-batch is in flight.
-            self._start_pause_window()
+            self.pause_state.start_window()
             self._pp_retract_microbatches()
             self._publish_paused_state()
             return
@@ -7703,7 +7746,7 @@ class Scheduler(
         elif self.enable_overlap_mlx:
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
-        self._start_pause_window()
+        self.pause_state.start_window()
         self._retract_batches([(self.running_batch, self.last_batch)])
         self.last_batch = None
         self.cur_batch_for_debug = None
@@ -7828,7 +7871,7 @@ class Scheduler(
             and self.disagg_decode_prealloc_queue is not None
         ):
             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
-        self._resume_pause()
+        self.pause_state.resume()
 
     def handle_scale_elastic_ep(
         self, recv_req: ScaleElasticEPReqInput
