@@ -587,6 +587,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
     Args:
         stream_reasoning (bool): If False, accumulates reasoning content until the end tag.
             If True, streams reasoning content as it arrives.
+        enable_thinking (bool, optional): An explicit False disables extraction unless
+            the resolved template forces reasoning. Literal tags then remain content.
     """
 
     def __init__(
@@ -596,7 +598,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        enable_thinking: Optional[bool] = None,
     ):
+        self._reasoning_disabled = enable_thinking is False and not force_reasoning
         think_excluded_tokens = [
             "<tool_call>",
             "</tool_call>",
@@ -618,6 +622,16 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
         )
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        if self._reasoning_disabled:
+            return StreamingParseResult(normal_text=text)
+        return super()._detect_and_parse_impl(text)
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        if self._reasoning_disabled:
+            return StreamingParseResult(normal_text=new_text)
+        return super()._parse_streaming_increment_impl(new_text)
 
 
 class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
@@ -2573,6 +2587,8 @@ class ReasoningParser:
 
         # Only pass force_reasoning if explicitly set, let detectors use their defaults
         kwargs = {"stream_reasoning": stream_reasoning}
+        if model_type.lower() == "qwen3":
+            kwargs["enable_thinking"] = chat_template_kwargs.get("enable_thinking")
         if force_reasoning is not None:
             kwargs["force_reasoning"] = force_reasoning
 
