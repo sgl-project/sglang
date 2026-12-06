@@ -119,6 +119,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "preview_interval",
     "skip_softmax_params",
     "vae_decoder",
+    "step_precision",
 )
 
 
@@ -286,6 +287,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
             request, "attention_backend_override"
         ),
         "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        "step_precision": request_extra_value(request, "step_precision"),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,
         "frame_interpolation_scale": request.frame_interpolation_scale,
