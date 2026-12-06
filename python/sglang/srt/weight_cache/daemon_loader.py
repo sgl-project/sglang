@@ -12,6 +12,7 @@ are the snapshot loader's.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import os
@@ -20,7 +21,7 @@ import socket
 import stat
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import msgspec
 import torch.nn as nn
@@ -183,7 +184,8 @@ def _connect(path: str) -> Optional[socket.socket]:
 
 class DaemonRegistry:
     """Daemon side: the manifests this daemon staged, the transport that
-    publishes each one's storages, and the version each group tag shows."""
+    publishes each one's storages, pinned VMM layouts, and the version each
+    group tag shows."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -191,13 +193,19 @@ class DaemonRegistry:
             Tuple[str, str], Tuple[SnapshotManifest, WeightTransport]
         ] = {}
         self._visible: Dict[str, str] = {}  # group tag -> version
+        self._committed: set = set()  # versions published via show() and not retracted
         self._retracted: set = set()  # (group tag, version), never shown again
+        self._pinned_layouts: Dict[str, Any] = {}  # tag -> PinnedVmmLayout
+        self._tag_group: Dict[str, str] = {}  # tag -> group_tag
 
     def stage(
         self, tag: str, manifest: SnapshotManifest, transport: WeightTransport
     ) -> None:
         with self._lock:
             self._staged[tag, manifest.version] = (manifest, transport)
+            pinned = getattr(transport, "pinned_layout", None)
+            if pinned is not None and tag not in self._pinned_layouts:
+                self._pinned_layouts[tag] = pinned
 
     def withdraw(self, tag: str, version: str) -> None:
         with self._lock:
@@ -208,26 +216,116 @@ class DaemonRegistry:
             if (group_tag, version) in self._retracted:
                 raise RuntimeError(f"version {version} was revoked")
             self._visible[group_tag] = version
+            self._committed.add(version)
+            for tag, ver in self._staged:
+                if ver == version:
+                    self._tag_group[tag] = group_tag
 
     def retract(self, group_tag: str, version: str) -> None:
         with self._lock:
             self._retracted.add((group_tag, version))
+            self._committed.discard(version)
             if self._visible.get(group_tag) == version:
                 del self._visible[group_tag]
 
-    def find(self, tag: str, group_tag: str) -> Optional[SnapshotManifest]:
-        """The manifest of ``tag`` at the version ``group_tag`` shows."""
+    def find(
+        self,
+        tag: str,
+        group_tag: str,
+        *,
+        version: Optional[str] = None,
+    ) -> Optional[SnapshotManifest]:
+        """The manifest of ``tag`` at ``version`` (if committed) or at the
+        version ``group_tag`` currently shows."""
         with self._lock:
-            entry = self._staged.get((tag, self._visible.get(group_tag)))
+            if version is not None:
+                if version not in self._committed or (group_tag, version) in self._retracted:
+                    return None
+                wanted = version
+            else:
+                wanted = self._visible.get(group_tag)
+            if wanted is None:
+                return None
+            entry = self._staged.get((tag, wanted))
         return None if entry is None else entry[0]
 
     def transport(self, tag: str, version: str) -> Optional[WeightTransport]:
-        """The transport of a version that some group tag shows."""
+        """The transport of a committed version."""
         with self._lock:
-            if version not in self._visible.values():
+            if version not in self._visible.values() and version not in self._committed:
                 return None
             entry = self._staged.get((tag, version))
         return None if entry is None else entry[1]
+
+    def transport_for_version(
+        self, tag: str, version: str
+    ) -> Optional[WeightTransport]:
+        """Direct staged transport lookup by ``(tag, version)``."""
+        with self._lock:
+            entry = self._staged.get((tag, version))
+        return None if entry is None else entry[1]
+
+    def pinned_layout(self, tag: str) -> Optional[Any]:
+        with self._lock:
+            return self._pinned_layouts.get(tag)
+
+    def set_pinned_layout(self, tag: str, layout: Any) -> None:
+        with self._lock:
+            self._pinned_layouts[tag] = layout
+
+    def visible_versions(self) -> Dict[str, str]:
+        with self._lock:
+            return dict(self._visible)
+
+    def pinned_versions(self, tag: Optional[str] = None) -> List[Tuple[str, str]]:
+        with self._lock:
+            if tag is None:
+                return list(self._staged.keys())
+            return [(t, v) for (t, v) in self._staged if t == tag]
+
+    def evict(
+        self,
+        *,
+        tag: Optional[str] = None,
+        version: Optional[str] = None,
+        keep_visible: bool = False,
+    ) -> List[Tuple[str, str, WeightTransport]]:
+        """Remove staged versions matching ``(tag, version)`` (wildcards if None).
+
+        Returns ``[(tag, version, transport), ...]`` removed so the daemon can
+        unpin them in ``VmmAllocationPool`` or close their transport.
+        """
+        evicted: List[Tuple[str, str, WeightTransport]] = []
+        with self._lock:
+            visible_vals = set(self._visible.values())
+            for key in list(self._staged.keys()):
+                t, v = key
+                if tag is not None and t != tag:
+                    continue
+                if version is not None and v != version:
+                    continue
+                if keep_visible and v in visible_vals:
+                    continue
+                _, transport = self._staged.pop(key)
+                evicted.append((t, v, transport))
+                for gt in [g for g, gv in self._visible.items() if gv == v]:
+                    # Only clear visible pointer if no other tag shares it or tag matched
+                    if tag is None or self._tag_group.get(t) == gt:
+                        del self._visible[gt]
+                if not any(sv == v for _, sv in self._staged):
+                    self._committed.discard(v)
+        return evicted
+
+
+@dataclasses.dataclass
+class PreparedRunnerHotswap:
+    """Per-runner staged hot-swap state produced before Vote 1."""
+
+    manifest: SnapshotManifest
+    diff: Any  # HotswapDiff
+    vmm_swap: Any  # PreparedVmmSwap
+    version_changed: bool
+    need_graph_recapture: bool
 
 
 class CacheDaemonLoader(SnapshotLoader):
@@ -282,13 +380,29 @@ class CacheDaemonLoader(SnapshotLoader):
             raise RuntimeError(f"[weight_cache] The daemon at {path} sent {reply!r}")
         return reply
 
-    def _open_fetch(self, path: str, tag: str, version: str) -> socket.socket:
+    def _open_fetch(
+        self,
+        path: str,
+        tag: str,
+        version: str,
+        *,
+        alloc_indices: Optional[Sequence[int]] = None,
+    ) -> socket.socket:
         """A connection on which the daemon sends version ``version``'s storages."""
         sock = _connect(path)
         if sock is None:
             raise RuntimeError(f"[weight_cache] The daemon at {path} has exited")
         try:
-            send_msg(sock, {"type": "fetch", "tag": tag, "version": version})
+            if alloc_indices is not None:
+                req: Dict[str, Any] = {
+                    "type": "fetch_delta",
+                    "tag": tag,
+                    "version": version,
+                    "alloc_indices": [int(i) for i in alloc_indices],
+                }
+            else:
+                req = {"type": "fetch", "tag": tag, "version": version}
+            send_msg(sock, req)
             reply = recv_msg(sock)
             if not isinstance(reply, dict) or reply.get("status") != "ok":
                 raise RuntimeError(
@@ -484,6 +598,219 @@ class CacheDaemonLoader(SnapshotLoader):
                 time.perf_counter() - tic,
             )
         return model
+
+    # -- reader runtime RL hot-swap & Sleep/Wake ------------------------------
+
+    def suspend_vmm(self, *, evict_daemon: bool = False) -> None:
+        """Mode A Sleep: unmap VMM physical pages while keeping the VA
+        reservation and close the client pipe lease. Optionally asks the daemon
+        to unpin the evicted version so GPU memory drops to ~0 for a colocated
+        RL trainer."""
+        if not self.supports_vmm_hotswap:
+            raise RuntimeError(
+                "[weight_cache] suspend_vmm requires an active vmm_fd zero-copy load"
+            )
+        assert isinstance(self._active_transport, VmmFdTransport)
+        self._active_transport.suspend_vmm()
+        if (
+            evict_daemon
+            and self._active_device_config is not None
+            and self._active_spec is not None
+            and self._active_manifest is not None
+        ):
+            path = self._socket_path(self._active_device_config)
+            reply = self._ask(
+                path,
+                {
+                    "type": "evict",
+                    "tag": self._active_spec.digest(),
+                    "version": self._active_manifest.version,
+                },
+            )
+            if reply is None or reply.get("status") != "ok":
+                logger.warning(
+                    "[weight_cache] evict after suspend_vmm at %s returned %r",
+                    path,
+                    reply,
+                )
+
+    def prepare_hotswap(
+        self,
+        *,
+        model: Optional[nn.Module] = None,
+        target_version: Optional[str] = None,
+        allow_delta: bool = True,
+    ) -> PreparedRunnerHotswap:
+        """Stage a same-VA VMM hot-swap BEFORE Vote 1 (zero side effects).
+
+        Queries the daemon for the visible (or requested) version, validates
+        ``spec_digest``, ``policy_digest``, derived caches, and ``layout_digest``,
+        and fetches new allocation FDs + a new pipe lease without touching the
+        live mapping or closing the existing lease.
+        """
+        from .hotswap import (
+            check_hotswap_derived_caches,
+            diff_manifest_hotswap,
+        )
+        from .snapshot_loader import SNAPSHOT_POLICY_DIGEST
+
+        if not self.supports_vmm_hotswap:
+            raise RuntimeError(
+                "[weight_cache] hot-swap requires an active vmm_fd zero-copy load"
+            )
+        assert isinstance(self._active_transport, VmmFdTransport)
+        assert self._active_manifest is not None
+        assert self._active_device_config is not None
+        assert self._active_spec is not None
+
+        active_model = model
+        if active_model is None and self._active_model_ref is not None:
+            active_model = self._active_model_ref()
+        if active_model is not None:
+            derived_err = check_hotswap_derived_caches(active_model)
+            if derived_err is not None:
+                raise RuntimeError(
+                    f"[weight_cache] hot-swap rejected: {derived_err}"
+                )
+
+        tag = self._active_spec.digest()
+        group_tag = _group_tag(self._active_spec, shared=self._active_shared_marker)
+        path = self._socket_path(self._active_device_config)
+        req: Dict[str, Any] = {
+            "type": "lookup",
+            "tag": tag,
+            "group_tag": group_tag,
+        }
+        if target_version is not None:
+            req["version"] = target_version
+        role = getattr(self._active_spec, "role", None)
+        if role is not None:
+            req["role"] = role
+        reply = self._ask(path, req)
+        if reply is None or reply.get("status") != "found":
+            raise RuntimeError(
+                f"[weight_cache] daemon at {path} has no ready version for hot-swap: {reply!r}"
+            )
+        if reply.get("transport") != VMM_FD_BACKEND:
+            raise RuntimeError(
+                f"[weight_cache] daemon at {path} serves transport={reply.get('transport')!r}, "
+                "expected 'vmm_fd' for runtime hot-swap"
+            )
+        new_manifest = msgspec.msgpack.decode(reply["manifest"], type=SnapshotManifest)
+        if new_manifest.spec_digest != tag:
+            raise RuntimeError(
+                f"[weight_cache] hot-swap spec_digest mismatch: "
+                f"daemon={new_manifest.spec_digest}, engine={tag}"
+            )
+        if new_manifest.policy_digest != SNAPSHOT_POLICY_DIGEST:
+            raise RuntimeError(
+                "[weight_cache] hot-swap policy_digest mismatch"
+            )
+
+        diff = diff_manifest_hotswap(self._active_manifest, new_manifest)
+        version_changed = new_manifest.version != self._active_manifest.version
+        pinned = self._active_transport.pinned_layout
+        assert pinned is not None
+
+        # When waking from Mode A Sleep (all pages unmapped), fetch ALL
+        # allocations; during Mode B live hot-swap, fetch only changed
+        # allocations when delta is allowed and fewer than all blocks changed.
+        alloc_indices: Optional[List[int]] = None
+        if (
+            allow_delta
+            and not self._active_transport.is_suspended
+            and diff.changed_storage_names
+        ):
+            changed_allocs = sorted(
+                {
+                    pinned.entries[name]["alloc_index"]
+                    for name in diff.changed_storage_names
+                    if name in pinned.entries
+                }
+            )
+            if 0 < len(changed_allocs) < len(pinned.alloc_sizes):
+                alloc_indices = changed_allocs
+        elif (
+            allow_delta
+            and not self._active_transport.is_suspended
+            and not diff.changed_storage_names
+            and not version_changed
+        ):
+            alloc_indices = []
+
+        request_fn = functools.partial(
+            self._open_fetch,
+            path,
+            tag,
+            new_manifest.version,
+            alloc_indices=alloc_indices,
+        )
+        vmm_swap = self._active_transport.prepare_hotswap_fetch(
+            request_fn,
+            manifest=new_manifest,
+            device=self._active_device_config.device,
+        )
+        return PreparedRunnerHotswap(
+            manifest=new_manifest,
+            diff=diff,
+            vmm_swap=vmm_swap,
+            version_changed=version_changed,
+            need_graph_recapture=diff.need_graph_recapture,
+        )
+
+    def apply_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
+        """Purely local VMM remap + in-place private/host copy (between Vote 1 and Vote 2)."""
+        assert isinstance(self._active_transport, VmmFdTransport)
+        self._active_transport.apply_hotswap(prepared.vmm_swap)
+
+    def post_remap_sync(
+        self,
+        prepared: PreparedRunnerHotswap,
+        *,
+        model: Optional[nn.Module] = None,
+    ) -> None:
+        """Apply plain Python ops, refresh derived caches, and re-validate digests AFTER Vote 2."""
+        from .hotswap import (
+            apply_manifest_plain_ops,
+            collect_active_storages_for_validation,
+            refresh_hotswap_derived_caches,
+        )
+
+        active_model = model
+        if active_model is None and self._active_model_ref is not None:
+            active_model = self._active_model_ref()
+        assert self._active_device_config is not None
+        assert self._active_storages is not None
+
+        if active_model is not None:
+            if prepared.diff.ops_changed:
+                apply_manifest_plain_ops(
+                    active_model,
+                    prepared.manifest,
+                    device=self._active_device_config.device,
+                )
+            refresh_hotswap_derived_caches(active_model)
+            include_expert_map = (
+                self._active_spec is None or self._active_spec.role != "draft"
+            )
+            collect_active_storages_for_validation(
+                active_model,
+                self._active_storages,
+                prepared.manifest,
+                include_expert_map=include_expert_map,
+            )
+
+    def commit_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
+        """Finalize after Vote 3: release old lease FD and advance active manifest."""
+        assert isinstance(self._active_transport, VmmFdTransport)
+        self._active_transport.commit_hotswap(prepared.vmm_swap)
+        self._active_manifest = prepared.manifest
+        if self._served:
+            self._served["version"] = prepared.manifest.version
+
+    def abort_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
+        """Abort a staged hot-swap before or after failure (closes unconsumed FDs)."""
+        prepared.vmm_swap.abort()
 
     # -- owner (the daemon) ---------------------------------------------------
 

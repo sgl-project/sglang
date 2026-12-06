@@ -2400,6 +2400,10 @@ class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Optional tags to identify the memory region, which is primarily used for RL
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
+    # When weights are mapped from the Weight Cache Daemon (vmm_fd), also ask
+    # the daemon to unpin the suspended version so colocated RL trainers can
+    # reclaim the physical GPU memory.
+    evict_weight_cache: bool = False
 
 
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -2411,10 +2415,31 @@ class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Optional tags to identify the memory region, which is primarily used for RL
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
+    # Optional specific Weight Cache Daemon version to map on wake (defaults to
+    # the daemon's currently visible version).
+    weight_version: Optional[str] = None
 
 
 class ResumeMemoryOccupationReqOutput(BaseReq, kw_only=True):
-    pass
+    success: bool = True
+    message: str = "Success"
+
+
+class UpdateWeightsFromCacheReqInput(BaseReq, kw_only=True):
+    """Hot-swap VMM-mapped weights in place from the local Weight Cache Daemon."""
+
+    target_version: Optional[str] = None
+    selector: Literal["target", "draft", "all"] = "all"
+    flush_cache: bool = True
+    allow_delta: bool = True
+    op_id: Optional[str] = None
+
+
+class UpdateWeightsFromCacheReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str
+    op_id: str = ""
+    recaptured_graphs: bool = False
 
 
 class BeginWeightUpdateReqInput(BaseReq, kw_only=True):

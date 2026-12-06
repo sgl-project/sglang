@@ -174,6 +174,7 @@ from sglang.srt.managers.io_struct import (
     SlowDownReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromCacheReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
@@ -1688,6 +1689,24 @@ async def resume_memory_occupation(
         await _global_state.tokenizer_manager.resume_memory_occupation(obj, request)
     except Exception as e:
         return _create_error_response(e)
+
+
+@app.api_route("/update_weights_from_cache", methods=["POST"])
+async def update_weights_from_cache(
+    obj: Annotated[Optional[UpdateWeightsFromCacheReqInput], Body()] = None,
+    request: Request = None,
+):
+    """Hot-swap VMM-mapped weights in place from the local Weight Cache Daemon."""
+    if obj is None:
+        obj = UpdateWeightsFromCacheReqInput()
+    success, message = (
+        await _global_state.tokenizer_manager.update_weights_from_cache(obj, request)
+    )
+    content = {"success": success, "message": message}
+    return ORJSONResponse(
+        content,
+        status_code=200 if success else HTTPStatus.BAD_REQUEST,
+    )
 
 
 @app.api_route("/weights_checker", methods=["GET", "POST"])

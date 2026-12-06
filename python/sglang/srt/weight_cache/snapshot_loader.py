@@ -733,6 +733,33 @@ class SnapshotLoader(BaseModelLoader):
         # publish_snapshot (some owner rank shared a storage; conservative, as a
         # transport may copy). See shares_weights.
         self.has_shared_weights = False
+        # Active snapshot state retained after a zero-copy vmm_fd load so
+        # runtime RL hot-swap (Mode A Sleep/Wake & Mode B live remap) can
+        # unmap/remap physical pages at the exact same virtual addresses.
+        self._active_transport: Optional[WeightTransport] = None
+        self._active_manifest: Optional[SnapshotManifest] = None
+        self._active_storages: Optional[dict[str, torch.Tensor]] = None
+        self._active_device_config: Optional[DeviceConfig] = None
+        self._active_spec: Optional[LoadSpec] = None
+        self._active_shared_marker: bool = True
+        self._active_model_ref: Optional[weakref.ReferenceType[nn.Module]] = None
+
+    @property
+    def supports_vmm_hotswap(self) -> bool:
+        """True if this loader holds an active read-only VmmFdTransport mapping."""
+        from .transport import VmmFdTransport
+
+        return (
+            not self._owner
+            and self.origin is WeightsOrigin.ZERO_COPY
+            and isinstance(self._active_transport, VmmFdTransport)
+            and self._active_manifest is not None
+            and self._active_transport.pinned_layout is not None
+        )
+
+    @property
+    def active_version(self) -> Optional[str]:
+        return self._active_manifest.version if self._active_manifest is not None else None
 
     @abstractmethod
     def _find(
@@ -793,6 +820,7 @@ class SnapshotLoader(BaseModelLoader):
     ) -> Optional[SnapshotManifest]:
         """Find this rank's snapshot; ``shared_marker`` as from _shares_marker."""
         self.close()
+        self._active_shared_marker = shared_marker
         tag, group_tag = spec.digest(), _group_tag(spec, shared=shared_marker)
         deadline = time.monotonic() + self._max_pending_wait
         while isinstance(
@@ -1186,6 +1214,13 @@ class SnapshotLoader(BaseModelLoader):
         if self._prepared_spec is not None and self._prepared_spec.role == "draft":
             validate_kwargs["include_expert_map"] = False
         validator.validate(**validate_kwargs)
+        if transport.zero_copy:
+            self._active_transport = transport
+            self._active_manifest = manifest
+            self._active_storages = storages
+            self._active_device_config = device_config
+            self._active_spec = self._prepared_spec
+            self._active_model_ref = weakref.ref(model)
         return model, origin
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:

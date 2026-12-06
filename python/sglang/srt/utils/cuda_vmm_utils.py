@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from functools import cache
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -664,6 +664,104 @@ class VmmReservation:
             raise
 
         self._mappings.append((address, size, None))
+
+    @property
+    def mapped_ranges(self) -> List[Tuple[int, int]]:
+        """Currently mapped ``(offset, size)`` intervals relative to ``self.base``."""
+        return [(address - self.base, size) for address, size, _ in self._mappings]
+
+    def unmap_range(
+        self,
+        offsets_and_sizes: Optional[Sequence[Tuple[int, int]]] = None,
+        *,
+        release_handles: bool = True,
+    ) -> List[Tuple[int, int]]:
+        """Unmap mapped ranges while keeping the ``[self.base, self.base + self.size)`` VA reservation.
+
+        When ``offsets_and_sizes`` is ``None``, every currently mapped range is
+        unmapped. Otherwise each requested ``(offset, size)`` must match an
+        active mapping. Returns the list of ``(offset, size)`` ranges unmapped.
+        The VA reservation stays alive so ``remap_existing`` can attach new
+        physical memory at the exact same virtual addresses (preserving CUDA
+        Graphs and non-owning storage pointers).
+        """
+        if self._closed:
+            raise RuntimeError("VmmReservation.unmap_range after close")
+        drv = _get_cuda_driver()
+        if offsets_and_sizes is None:
+            targets = list(self._mappings)
+            remaining = []
+        else:
+            wanted = {(self.base + int(off), int(sz)) for off, sz in offsets_and_sizes}
+            targets = []
+            remaining = []
+            for entry in self._mappings:
+                key = (entry[0], entry[1])
+                if key in wanted:
+                    targets.append(entry)
+                    wanted.remove(key)
+                else:
+                    remaining.append(entry)
+            if wanted:
+                missing = sorted((addr - self.base, sz) for addr, sz in wanted)
+                raise ValueError(
+                    f"unmap_range requested unmapped interval(s): {missing}"
+                )
+
+        unmapped: List[Tuple[int, int]] = []
+        unmapped_keys = set()
+        try:
+            for address, size, handle in reversed(targets):
+                check_drv(drv.cuMemUnmap(address, size), "cuMemUnmap(range)")
+                unmapped.append((address - self.base, size))
+                unmapped_keys.add((address, size))
+                if release_handles and handle is not None:
+                    check_drv(drv.cuMemRelease(handle), "cuMemRelease(range)")
+        finally:
+            self._mappings = remaining + [
+                entry for entry in targets if (entry[0], entry[1]) not in unmapped_keys
+            ]
+        return unmapped
+
+    def remap_existing(
+        self, items: Sequence[Tuple[int, int, Any]]
+    ) -> None:
+        """Map caller-owned ``(offset, size, handle)`` physical allocations into
+        previously unmapped slots of this reservation, keeping ``self.base``.
+
+        Rolls back all mappings added by this call if any step fails.
+        """
+        if self._closed:
+            raise RuntimeError("VmmReservation.remap_existing after close")
+        validated: List[Tuple[int, int, Any]] = []
+        active_intervals = [(addr - self.base, sz) for addr, sz, _ in self._mappings]
+        for offset, size, handle in items:
+            off, sz = int(offset), int(size)
+            if off < 0 or sz <= 0 or off + sz > self.size:
+                raise ValueError(
+                    f"remap [{off}, {off + sz}) is outside reservation [0, {self.size})"
+                )
+            for a_off, a_sz in active_intervals:
+                if off < a_off + a_sz and a_off < off + sz:
+                    raise ValueError(
+                        f"remap [{off}, {off + sz}) overlaps active mapping "
+                        f"[{a_off}, {a_off + a_sz})"
+                    )
+            active_intervals.append((off, sz))
+            validated.append((off, sz, handle))
+
+        added: List[Tuple[int, int]] = []
+        try:
+            for off, sz, handle in validated:
+                self.map_existing(off, sz, handle)
+                added.append((off, sz))
+        except BaseException:
+            if added:
+                try:
+                    self.unmap_range(added, release_handles=False)
+                except BaseException:
+                    logger.exception("VmmReservation.remap_existing rollback failed")
+            raise
 
     def close(self, *, release_handles: bool = True) -> None:
         """Unmap allocations, optionally release retained handles, and free VA."""

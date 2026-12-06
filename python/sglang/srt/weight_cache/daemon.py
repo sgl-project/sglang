@@ -50,9 +50,11 @@ import logging
 import multiprocessing
 import os
 import pickle
+import selectors
 import signal
 import socket
 import time
+import uuid
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import msgspec
@@ -87,10 +89,12 @@ from .protocol import (
     resolve_cache_quantization,
     send_msg,
 )
+from .hotswap import IngestWorker
 from .transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransport,
+    VmmAllocationPool,
     VmmFdTransport,
     create_daemon_transport_backend,
     resolve_daemon_transport,
@@ -285,6 +289,11 @@ class WeightCacheDaemon:
         self.registry = None
         self.packings: Dict[str, str] = {}
         self._packings_by_tag: Dict[str, Dict[str, str]] = {}
+        self.allocation_pool: Optional[VmmAllocationPool] = None
+        self._selector: Optional[selectors.BaseSelector] = None
+        self._ingest_worker: Optional[IngestWorker] = None
+        self._ingest_futures: Dict[str, Any] = {}
+        self._reload_fn: Optional[Any] = None
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -715,6 +724,19 @@ class WeightCacheDaemon:
                 f"preloaded_weights_bytes={self._preloaded_bytes_by_tag[draft_tag]})."
             )
         if self.transport_name == VMM_FD_BACKEND:
+            # Register immutable physical handles in VmmAllocationPool so leases
+            # and eviction reclaim GPU memory cleanly, and release the daemon's
+            # own temporary packing VA (handles stay live in the pool).
+            if self.allocation_pool is None:
+                self.allocation_pool = VmmAllocationPool()
+            self._register_vmm_version_in_pool(
+                target_tag, manifest.version, self.transport_backend
+            )
+            if draft_owner is not None and draft_transport_backend is not None:
+                assert draft_tag is not None
+                self._register_vmm_version_in_pool(
+                    draft_tag, draft_manifest.version, draft_transport_backend
+                )
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Measure residual allocator
             # memory once both publications have consumed their raw storages.
@@ -832,8 +854,102 @@ class WeightCacheDaemon:
             )
         )
 
+    def _register_vmm_version_in_pool(
+        self,
+        tag: str,
+        version: str,
+        backend,
+        *,
+        reuse_alloc_ids: Optional[Dict[int, int]] = None,
+    ) -> None:
+        """Transfer ownership of ``backend``'s physical handles into ``self.allocation_pool``
+        and unmap the daemon's temporary packing VA."""
+        pool = getattr(self, "allocation_pool", None)
+        if pool is None or backend is None or not backend._handles:
+            return
+        reuse = reuse_alloc_ids or {}
+        items = [
+            (handle, size, reuse.get(idx))
+            for idx, (handle, size) in enumerate(
+                zip(backend._handles, backend._alloc_sizes)
+            )
+        ]
+        pool.register_version((tag, version), items)
+        backend._handles_owned_by_pool = True
+        backend.unmap_owner_va()
+
+    def _ensure_ingest_worker(self) -> IngestWorker:
+        worker = getattr(self, "_ingest_worker", None)
+        if worker is None:
+            worker = IngestWorker(name=f"WeightCacheIngest-gpu{getattr(self, 'gpu_id', 0)}")
+            self._ingest_worker = worker
+        return worker
+
+    def _register_lease_fd(self, r_fd: int) -> None:
+        sel = getattr(self, "_selector", None)
+        if sel is not None:
+            sel.register(r_fd, selectors.EVENT_READ, data=("lease", r_fd))
+
+    def _unregister_lease_fd(self, r_fd: int) -> None:
+        sel = getattr(self, "_selector", None)
+        if sel is not None:
+            try:
+                sel.unregister(r_fd)
+            except (KeyError, ValueError):
+                pass
+
+    def _send_fetch_with_optional_lease(
+        self,
+        conn: socket.socket,
+        *,
+        tag: str,
+        version: str,
+        transport,
+        alloc_indices: Optional[list] = None,
+    ) -> None:
+        pool = getattr(self, "allocation_pool", None)
+        use_lease = (
+            isinstance(transport, VmmFdTransport)
+            and pool is not None
+            and pool.version_alloc_ids((tag, version)) is not None
+        )
+        if not use_lease:
+            send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
+            if isinstance(transport, VmmFdTransport) and alloc_indices is not None:
+                transport.send_payload(conn, alloc_indices=alloc_indices)
+            else:
+                transport.send_payload(conn)
+            return
+
+        # Strict lease ordering:
+        # 1. Open pipe & register pending lease covering ALL blocks of (tag, version).
+        # 2. Register read-end r_fd in selector BEFORE sending w_fd.
+        # 3. Send status + layout + [w_fd, *alloc_fds] over SCM_RIGHTS.
+        # 4. On send failure, unregister r_fd & abort lease before closing w_fd.
+        # 5. ALWAYS close daemon's copy of w_fd in finally AFTER send_fds.
+        lease_id, r_fd, w_fd = pool.open_lease(
+            (tag, version), owner_tag=f"{tag[:8]}:{version[:8]}"
+        )
+        self._register_lease_fd(r_fd)
+        try:
+            send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
+            transport.send_payload(
+                conn, alloc_indices=alloc_indices, lease_w_fd=w_fd
+            )
+        except BaseException:
+            self._unregister_lease_fd(r_fd)
+            pool.abort_lease(lease_id)
+            raise
+        finally:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+
     def serve(self):
-        """Block and serve IPC handles over Unix socket."""
+        """Run the non-blocking selectors event loop for control RPCs and lease EOFs."""
+        import threading
+
         # Do NOT unlink an existing socket here: stale-file cleanup is the launch
         # path's job (cleanup_stale_daemon_files refuses to remove a socket whose
         # .ready still points at a live PID). A leftover live socket makes bind()
@@ -844,8 +960,8 @@ class WeightCacheDaemon:
             sock.bind(self.socket_path)
         finally:
             os.umask(old_umask)
-        sock.listen(8)
-        sock.settimeout(1.0)  # Allow periodic shutdown check
+        sock.listen(16)
+        sock.setblocking(False)
 
         # Write ready file
         with open(self.ready_path, "w") as f:
@@ -864,32 +980,57 @@ class WeightCacheDaemon:
             )
             self._running = False
 
-        signal.signal(signal.SIGTERM, _signal_handler)
-        signal.signal(signal.SIGINT, _signal_handler)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _signal_handler)
+            signal.signal(signal.SIGINT, _signal_handler)
+
+        sel = selectors.DefaultSelector()
+        self._selector = sel
+        sel.register(sock, selectors.EVENT_READ, data=("listen", None))
 
         try:
             while self._running:
-                try:
-                    conn, _ = sock.accept()
-                    # The listen-socket timeout above only bounds accept(); the
-                    # accepted connection is blocking by default. Since we serve
-                    # connections serially, a client that connects but never sends
-                    # (or dies mid-send) would block recv_msg forever and stall
-                    # every other engine rank. Bound each exchange instead.
-                    conn.settimeout(CLIENT_CONNECTION_TIMEOUT)
-                    try:
-                        self._handle_connection(conn)
-                    except Exception as e:
-                        logger.error(
-                            f"[WeightCacheDaemon gpu={self.gpu_id}] "
-                            f"Error handling connection: {e}",
-                            exc_info=True,
-                        )
-                    finally:
-                        conn.close()
-                except socket.timeout:
-                    continue
+                events = sel.select(timeout=0.5)
+                for key, _ in events:
+                    kind, payload = key.data
+                    if kind == "listen":
+                        try:
+                            conn, _ = sock.accept()
+                        except BlockingIOError:
+                            continue
+                        conn.settimeout(CLIENT_CONNECTION_TIMEOUT)
+                        try:
+                            self._handle_connection(conn)
+                        except Exception as e:
+                            logger.error(
+                                f"[WeightCacheDaemon gpu={self.gpu_id}] "
+                                f"Error handling connection: {e}",
+                                exc_info=True,
+                            )
+                        finally:
+                            conn.close()
+                    elif kind == "lease":
+                        pool = getattr(self, "allocation_pool", None)
+                        if pool is not None:
+                            expired, released = pool.on_lease_fd_event(payload)
+                            if expired:
+                                self._unregister_lease_fd(payload)
+                                if released:
+                                    logger.info(
+                                        "[WeightCacheDaemon gpu=%s] lease EOF released %d allocation(s)",
+                                        self.gpu_id,
+                                        released,
+                                    )
         finally:
+            self._selector = None
+            sel.close()
+            worker = getattr(self, "_ingest_worker", None)
+            if worker is not None:
+                worker.close()
+                self._ingest_worker = None
+            pool = getattr(self, "allocation_pool", None)
+            if pool is not None:
+                pool.close_all()
             sock.close()
             if os.path.exists(self.socket_path):
                 os.unlink(self.socket_path)
@@ -901,13 +1042,21 @@ class WeightCacheDaemon:
         """Handle a single client connection."""
         req = recv_msg(conn)
 
+        _HANDSHAKE_REQUIRED = (
+            "lookup",
+            "fetch",
+            "fetch_delta",
+            "evict",
+            "reload_from_path",
+            "status",
+        )
         try:
             handshake = req.get("type") == "handshake"
             if handshake:
                 check_protocol_version(req.get("protocol_version"))
                 send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
                 req = recv_msg(conn)
-            if req.get("type") in ("lookup", "fetch") and not handshake:
+            if req.get("type") in _HANDSHAKE_REQUIRED and not handshake:
                 # A snapshot is described and served only after the versions
                 # matched on this connection.
                 raise ProtocolVersionError(
@@ -924,12 +1073,14 @@ class WeightCacheDaemon:
             )
             return
 
-        if req.get("type") == "lookup":
+        req_type = req.get("type")
+
+        if req_type == "lookup":
             # The version published for the engine's LoadSpec (its digest is
             # the tag), or the daemon's own LoadSpec so the engine can say
             # which fields differ.
             manifest = self.registry and self.registry.find(
-                req.get("tag"), req.get("group_tag")
+                req.get("tag"), req.get("group_tag"), version=req.get("version")
             )
             if manifest is None:
                 role = req.get("role")
@@ -950,24 +1101,157 @@ class WeightCacheDaemon:
             else:
                 send_msg(conn, self._lookup_answer(manifest))
 
-        elif req.get("type") == "fetch":
-            transport = self.registry and self.registry.transport(
-                req.get("tag"), req.get("version")
-            )
+        elif req_type in ("fetch", "fetch_delta"):
+            tag = req.get("tag")
+            version = req.get("version")
+            transport = self.registry and self.registry.transport(tag, version)
             if transport is None:
                 send_msg(
                     conn,
                     {
                         "status": "error",
                         "protocol_version": PROTOCOL_VERSION,
-                        "message": f"no published version {req.get('version')!r}",
+                        "message": f"no published version {version!r}",
                     },
                 )
                 return
-            send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
-            transport.send_payload(conn)
+            alloc_indices = None
+            if req_type == "fetch_delta":
+                alloc_indices = req.get("alloc_indices")
+                if not isinstance(alloc_indices, list) or not all(
+                    isinstance(i, int) and not isinstance(i, bool)
+                    for i in alloc_indices
+                ):
+                    send_msg(
+                        conn,
+                        {
+                            "status": "error",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "message": f"invalid alloc_indices: {alloc_indices!r}",
+                        },
+                    )
+                    return
+            self._send_fetch_with_optional_lease(
+                conn,
+                tag=tag,
+                version=version,
+                transport=transport,
+                alloc_indices=alloc_indices,
+            )
 
-        elif req.get("type") == "ping":
+        elif req_type == "evict":
+            pool = getattr(self, "allocation_pool", None)
+            if pool is not None:
+                pool.poll_expired_leases()
+            evicted = (
+                self.registry.evict(
+                    tag=req.get("tag"),
+                    version=req.get("version"),
+                    keep_visible=bool(req.get("keep_visible", False)),
+                )
+                if self.registry is not None
+                else []
+            )
+            released_allocs = 0
+            for t, v, transport in evicted:
+                if pool is not None and pool.version_alloc_ids((t, v)) is not None:
+                    released_allocs += pool.unpin_version((t, v))
+                else:
+                    try:
+                        transport.close()
+                    except Exception:
+                        logger.exception("Error closing evicted transport %s:%s", t, v)
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "evicted_count": len(evicted),
+                    "released_allocs": released_allocs,
+                    "live_bytes": pool.live_bytes if pool is not None else 0,
+                    "active_leases": pool.active_lease_count if pool is not None else 0,
+                },
+            )
+
+        elif req_type == "reload_from_path":
+            reload_fn = getattr(self, "_reload_fn", None)
+            if reload_fn is None:
+                send_msg(
+                    conn,
+                    {
+                        "status": "error",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "message": "reload_from_path is not configured on this daemon",
+                    },
+                )
+                return
+            op_id = req.get("op_id") or uuid.uuid4().hex
+            parent_version = req.get("parent_version")
+            model_path = req.get("model_path")
+            worker = self._ensure_ingest_worker()
+            futures = getattr(self, "_ingest_futures", None)
+            if futures is None:
+                futures = {}
+                self._ingest_futures = futures
+            fut = worker.submit(
+                op_id=op_id,
+                parent_version=parent_version,
+                fn=lambda mp=model_path, oid=op_id, pv=parent_version: reload_fn(
+                    model_path=mp, op_id=oid, parent_version=pv
+                ),
+            )
+            futures[op_id] = fut
+            send_msg(
+                conn,
+                {
+                    "status": "accepted",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "op_id": op_id,
+                },
+            )
+
+        elif req_type == "status":
+            pool = getattr(self, "allocation_pool", None)
+            if pool is not None:
+                pool.poll_expired_leases()
+            worker = getattr(self, "_ingest_worker", None)
+            resp: Dict[str, Any] = {
+                "status": "ok",
+                "protocol_version": PROTOCOL_VERSION,
+                "visible_versions": (
+                    self.registry.visible_versions()
+                    if self.registry is not None
+                    else {}
+                ),
+                "pinned_versions": (
+                    self.registry.pinned_versions()
+                    if self.registry is not None
+                    else []
+                ),
+                "active_leases": pool.active_lease_count if pool is not None else 0,
+                "live_allocs": pool.live_alloc_count if pool is not None else 0,
+                "live_bytes": pool.live_bytes if pool is not None else 0,
+                "in_flight_op_id": worker.in_flight_op_id if worker is not None else None,
+            }
+            op_id = req.get("op_id")
+            if op_id is not None:
+                futures = getattr(self, "_ingest_futures", None) or {}
+                fut = futures.get(op_id)
+                if fut is None:
+                    resp["op_status"] = "unknown"
+                elif not fut.done():
+                    resp["op_status"] = "pending"
+                else:
+                    exc = fut.exception()
+                    if exc is not None:
+                        resp["op_status"] = "failed"
+                        resp["op_error"] = repr(exc)
+                    else:
+                        resp["op_status"] = "succeeded"
+                        resp["op_result"] = fut.result()
+            send_msg(conn, resp)
+
+        elif req_type == "ping":
             send_msg(conn, {"status": "ok", "protocol_version": PROTOCOL_VERSION})
 
         else:
@@ -976,7 +1260,7 @@ class WeightCacheDaemon:
                 {
                     "status": "error",
                     "protocol_version": PROTOCOL_VERSION,
-                    "message": f"Unknown request type: {req.get('type')}",
+                    "message": f"Unknown request type: {req_type}",
                 },
             )
 

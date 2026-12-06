@@ -215,6 +215,7 @@ from sglang.srt.managers.io_struct import (
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
     UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromCacheReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
@@ -2073,6 +2074,10 @@ class Scheduler(
                 (
                     ResumeMemoryOccupationReqInput,
                     self.weight_updater.resume_memory_occupation,
+                ),
+                (
+                    UpdateWeightsFromCacheReqInput,
+                    self.weight_updater.update_weights_from_cache,
                 ),
                 (
                     CheckWeightsReqInput,

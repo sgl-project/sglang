@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+import hashlib
+import json
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -304,3 +306,212 @@ def pack_slot(
         src = torch.empty(0, dtype=torch.uint8, device=source.device).set_(source)
         dst[rel : rel + source.nbytes()].copy_(src)
     slot.sources.clear()
+
+
+def compute_pack_digest(
+    entries: Mapping[str, Mapping[str, Any]],
+    alloc_sizes: Sequence[int],
+    alloc_roles: Optional[Sequence[str]] = None,
+) -> str:
+    """Canonical SHA-256 of VMM allocation sizes, roles, and slot/view layout.
+
+    Independent of tensor byte values: two versions with identical VMM packing
+    geometry produce the same ``pack_digest`` and can be swapped in place
+    without changing virtual addresses or rebuilding CUDA Graphs.
+    """
+    roles = (
+        list(alloc_roles)
+        if alloc_roles is not None
+        else ["static"] * len(alloc_sizes)
+    )
+    canonical = {
+        "alloc_sizes": [int(s) for s in alloc_sizes],
+        "alloc_roles": roles,
+        "entries": [
+            [
+                name,
+                int(entry["alloc_index"]),
+                int(entry["offset"]),
+                int(entry["storage_nbytes"]),
+                int(entry["storage_offset"]),
+                [int(v) for v in entry["shape"]],
+                [int(v) for v in entry["stride"]],
+                str(entry["dtype"]),
+                bool(entry["is_param"]),
+            ]
+            for name, entry in sorted(entries.items())
+        ],
+    }
+    blob = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+@dataclasses.dataclass(frozen=True)
+class PinnedVmmLayout:
+    """Fixed VMM allocation geometry frozen on v0 for same-VA hot-swap.
+
+    Subsequent RL weight versions pack into these exact ``alloc_sizes`` and
+    per-storage ``(alloc_index, offset, storage_nbytes)`` slots so readers can
+    ``cuMemUnmap`` / ``cuMemMap`` new physical handles into their existing
+    ``VmmReservation`` without moving any virtual address.
+    """
+
+    alloc_sizes: Tuple[int, ...]
+    alloc_roles: Tuple[str, ...]
+    entries: Dict[str, Dict[str, Any]]
+    pack_digest: str
+
+    @classmethod
+    def from_wire(
+        cls,
+        entries: Mapping[str, Mapping[str, Any]],
+        alloc_sizes: Sequence[int],
+        *,
+        alloc_roles: Optional[Sequence[str]] = None,
+    ) -> "PinnedVmmLayout":
+        validate_vmm_layout(entries, alloc_sizes)
+        sizes_t = tuple(int(s) for s in alloc_sizes)
+        if alloc_roles is None:
+            roles_t = tuple("static" for _ in sizes_t)
+        else:
+            roles_t = tuple(str(r) for r in alloc_roles)
+            if len(roles_t) != len(sizes_t):
+                raise ValueError(
+                    f"alloc_roles length {len(roles_t)} != alloc_sizes length {len(sizes_t)}"
+                )
+        copied_entries = {
+            name: {
+                "alloc_index": int(e["alloc_index"]),
+                "offset": int(e["offset"]),
+                "storage_nbytes": int(e["storage_nbytes"]),
+                "storage_offset": int(e["storage_offset"]),
+                "shape": [int(v) for v in e["shape"]],
+                "stride": [int(v) for v in e["stride"]],
+                "dtype": str(e["dtype"]),
+                "is_param": bool(e["is_param"]),
+            }
+            for name, e in entries.items()
+        }
+        return cls(
+            alloc_sizes=sizes_t,
+            alloc_roles=roles_t,
+            entries=copied_entries,
+            pack_digest=compute_pack_digest(copied_entries, sizes_t, roles_t),
+        )
+
+    @classmethod
+    def from_plan(
+        cls,
+        plan: VmmPackPlan,
+        *,
+        alloc_roles: Optional[Sequence[str]] = None,
+    ) -> "PinnedVmmLayout":
+        return cls.from_wire(
+            plan.entries, plan.alloc_sizes, alloc_roles=alloc_roles
+        )
+
+
+def plan_vmm_pack_pinned(
+    state_tensors: Mapping[str, Tuple[torch.Tensor, bool]],
+    *,
+    pinned: PinnedVmmLayout,
+    device: torch.device,
+    changed_alloc_indices: Optional[Sequence[int]] = None,
+) -> VmmPackPlan:
+    """Pack ``state_tensors`` into the exact slots frozen in ``pinned``.
+
+    Every storage name, dtype, shape, stride, storage_offset, and storage byte
+    length must match ``pinned.entries``; any drift raises ``ValueError`` so
+    that hot-swap rejects mismatched layouts before touching any mapping.
+    When ``changed_alloc_indices`` is provided, only slots belonging to those
+    allocations retain source storages for copying (delta repack).
+    """
+    expected_names = set(pinned.entries)
+    actual_names = set(state_tensors)
+    if actual_names != expected_names:
+        missing = sorted(expected_names - actual_names)[:5]
+        extra = sorted(actual_names - expected_names)[:5]
+        raise ValueError(
+            f"pinned VMM layout tensor set mismatch: missing={missing}, extra={extra}"
+        )
+
+    target_allocs = (
+        None
+        if changed_alloc_indices is None
+        else {int(idx) for idx in changed_alloc_indices}
+    )
+    if target_allocs is not None:
+        invalid = [idx for idx in target_allocs if not (0 <= idx < len(pinned.alloc_sizes))]
+        if invalid:
+            raise ValueError(f"changed_alloc_indices out of range: {invalid}")
+
+    # Group tensor names by their pinned slot (alloc_index, offset, nbytes).
+    slot_members: Dict[Tuple[int, int, int], List[str]] = {}
+    for name, entry in pinned.entries.items():
+        slot_key = (entry["alloc_index"], entry["offset"], entry["storage_nbytes"])
+        slot_members.setdefault(slot_key, []).append(name)
+
+    slots: List[VmmSlot] = []
+    entries_out: Dict[str, Dict[str, Any]] = {}
+    for slot_key in sorted(slot_members):
+        alloc_index, offset, slot_nbytes = slot_key
+        members = slot_members[slot_key]
+        want_sources = target_allocs is None or alloc_index in target_allocs
+        sources: List[Tuple[torch.UntypedStorage, int]] = []
+        seen_span: Optional[Tuple[int, int]] = None
+
+        for name in members:
+            tensor, is_param = state_tensors[name]
+            entry = pinned.entries[name]
+            if tensor.device != device:
+                raise ValueError(
+                    f"tensor {name!r} is on {tensor.device}, expected {device}"
+                )
+            storage = tensor.untyped_storage()
+            dtype_str = str(tensor.dtype).removeprefix("torch.")
+            if (
+                storage.nbytes() != slot_nbytes
+                or dtype_str != entry["dtype"]
+                or list(tensor.shape) != entry["shape"]
+                or list(tensor.stride()) != entry["stride"]
+                or tensor.storage_offset() != entry["storage_offset"]
+                or bool(is_param) != entry["is_param"]
+            ):
+                raise ValueError(
+                    f"tensor {name!r} violates pinned VMM layout: "
+                    f"got (nbytes={storage.nbytes()}, dtype={dtype_str}, "
+                    f"shape={list(tensor.shape)}, stride={list(tensor.stride())}, "
+                    f"offset={tensor.storage_offset()}, is_param={bool(is_param)}), "
+                    f"expected (nbytes={slot_nbytes}, dtype={entry['dtype']}, "
+                    f"shape={entry['shape']}, stride={entry['stride']}, "
+                    f"offset={entry['storage_offset']}, is_param={entry['is_param']})"
+                )
+            if slot_nbytes > 0:
+                span = (storage.data_ptr(), storage.nbytes())
+                if seen_span is None:
+                    seen_span = span
+                    if want_sources:
+                        sources.append((storage, 0))
+                elif span != seen_span:
+                    raise ValueError(
+                        f"tensors sharing pinned slot {slot_key} no longer alias "
+                        f"the same storage (at {name!r})"
+                    )
+            entries_out[name] = dict(entry)
+
+        if want_sources:
+            slots.append(
+                VmmSlot(
+                    alloc_index=alloc_index,
+                    offset=offset,
+                    nbytes=slot_nbytes,
+                    sources=sources,
+                )
+            )
+
+    return VmmPackPlan(
+        alloc_sizes=list(pinned.alloc_sizes),
+        slots=slots,
+        entries=entries_out,
+    )
+
