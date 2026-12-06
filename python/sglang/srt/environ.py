@@ -1064,6 +1064,9 @@ class Envs:
     MOONCAKE_TENANT_ID = EnvStr("default")
     MOONCAKE_ENABLE_EGM_STORE_POOL = EnvBool(False)
     MOONCAKE_EGM_NUMA_NODES = EnvStr(None)
+    # HBM each rank lends to the pool when the Mooncake config omits
+    # hbm_segment_size: bytes, "<n>gb", or "auto".
+    MOONCAKE_HBM_SEGMENT_SIZE = EnvStr(None)
 
     # ===================================================================
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache

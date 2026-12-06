@@ -380,6 +380,10 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
+    MooncakeHbmLender,
+    lender_hbm_segment_size,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
@@ -847,6 +851,8 @@ class Scheduler(
         self.init_request_receiver()
 
         self.maybe_init_decode_offload_manager()
+
+        self.maybe_init_hbm_lender()
 
         self.init_batch_result_processor()
 
@@ -2313,6 +2319,8 @@ class Scheduler(
         self.tree_cache.release_host_resources()
         if self.decode_offload_manager is not None:
             self.decode_offload_manager.release_host_resources()
+        if self.hbm_lender is not None:
+            self.hbm_lender.close()
         destroy_global_experts_capturer()
         destroy_global_indexer_capturer()
 
@@ -3308,6 +3316,16 @@ class Scheduler(
                 tp_group=self.dp_tp_cpu_group,
                 tree_cache=self.tree_cache,
                 request_retirer=self.request_retirer,
+            )
+
+    def maybe_init_hbm_lender(self) -> None:
+        self.hbm_lender = None
+        if size := lender_hbm_segment_size():
+            self.hbm_lender = MooncakeHbmLender(
+                size=size,
+                device=torch.cuda.current_device(),
+                tp_rank=get_parallel().attn_tp_rank,
+                mem_fraction_static=get_schedule().mem_fraction_static,
             )
 
     def init_batch_result_processor(self) -> None:
