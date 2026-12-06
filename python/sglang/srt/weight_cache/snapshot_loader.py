@@ -94,6 +94,8 @@ _SNAPSHOT_QUANT_METHODS = frozenset(
         "modelopt_fp4",
         "modelopt_mixed",
         "mxfp4",
+        "compressed-tensors",
+        "compressed_tensors",
     }
 )
 
@@ -229,7 +231,10 @@ def snapshot_settings(model_config: Optional[ModelConfig] = None) -> SnapshotSet
             mxfp4_precision and str(mxfp4_precision) != "default"
         ),
         nondefault_nvfp4_activation=nondefault_nvfp4_activation,
-        npu_mxfp4=bool(current_platform.is_npu() and quant_method == "mxfp4"),
+        npu_mxfp4=bool(
+            current_platform.is_npu()
+            and quant_method in ("mxfp4", "compressed-tensors", "compressed_tensors")
+        ),
         spec_unsupported=unsupported_reason_from_context() is not None,
     )
 
@@ -324,7 +329,7 @@ _SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
 # a rule changes its meaning, and list every rule.
 _SNAPSHOT_POLICY = (
     "sglang-snapshot-policy",
-    3,
+    4,
     (
         "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
         "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
@@ -341,10 +346,28 @@ SNAPSHOT_POLICY_DIGEST = hashlib.sha256(
 # LoadSpec.quant_method uses those knobs; unrelated env vars must not block
 # unquantized/other-quant models.
 _SETTING_QUANT_METHODS: dict[str, frozenset[str]] = {
-    "force_fp8_marlin": frozenset({"fp8", "modelopt", "modelopt_fp8", "modelopt_mixed"}),
-    "nondefault_mxfp4_precision": frozenset({"mxfp4", "fp8"}),
+    "force_fp8_marlin": frozenset(
+        {
+            "fp8",
+            "modelopt",
+            "modelopt_fp8",
+            "modelopt_mixed",
+            "compressed-tensors",
+            "compressed_tensors",
+        }
+    ),
+    "nondefault_mxfp4_precision": frozenset(
+        {"mxfp4", "fp8", "compressed-tensors", "compressed_tensors"}
+    ),
     "nondefault_nvfp4_activation": frozenset(
-        {"modelopt", "modelopt_fp4", "modelopt_mixed", "fp8"}
+        {
+            "modelopt",
+            "modelopt_fp4",
+            "modelopt_mixed",
+            "fp8",
+            "compressed-tensors",
+            "compressed_tensors",
+        }
     ),
 }
 

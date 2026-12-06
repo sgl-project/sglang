@@ -1270,6 +1270,35 @@ def launch_weight_cache_daemons(
         )
 
 
+def _prepare_daemon_server_argv(server_argv: list[str]) -> list[str]:
+    """Allow starting a base-model daemon with bare ``--enable-lora`` without
+    requiring ``--lora-paths`` or ``--max-lora-rank`` / ``--lora-target-modules``.
+
+    The daemon loads only the unadapted base weights (in LoRA-compatible layout);
+    each client engine attaches its own adapters independently.
+    """
+    argv = list(server_argv)
+    has_enable_lora = any(
+        a == "--enable-lora" or a.startswith("--enable-lora=") for a in argv
+    )
+    if not has_enable_lora:
+        return argv
+    has_paths = any(a == "--lora-paths" or a.startswith("--lora-paths=") for a in argv)
+    has_rank = any(
+        a == "--max-lora-rank" or a.startswith("--max-lora-rank=") for a in argv
+    )
+    has_targets = any(
+        a == "--lora-target-modules" or a.startswith("--lora-target-modules=")
+        for a in argv
+    )
+    if not has_paths:
+        if not has_rank:
+            argv += ["--max-lora-rank", "8"]
+        if not has_targets:
+            argv += ["--lora-target-modules", "all"]
+    return argv
+
+
 if __name__ == "__main__":
     worker_parser = argparse.ArgumentParser(add_help=False)
     WeightCacheDaemonArgs.add_cli_args(worker_parser)
@@ -1277,7 +1306,7 @@ if __name__ == "__main__":
 
     from sglang.srt.server_args import prepare_server_args
 
-    server_args = prepare_server_args(server_argv)
+    server_args = prepare_server_args(_prepare_daemon_server_argv(server_argv))
     daemon_args = WeightCacheDaemonArgs.from_cli_args(worker_ns)
     if daemon_args.gpu_id is not None or daemon_args.tp_rank is not None:
         gpu_id = (

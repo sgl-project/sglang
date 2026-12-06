@@ -374,6 +374,9 @@ class FusedMoE(torch.nn.Module):
     # True on shared-expert FusedMoE subclasses (e.g. Inkling's sink); lets
     # backend resolution distinguish them from routed experts.
     is_shared_fused_moe = False
+    # Marlin MoE lock buffer written on every call: valid in one process only,
+    # so a weight snapshot gives each reader its own private copy.
+    _process_local_fields = frozenset({"workspace"})
 
     # Attached by quant methods for a quantized MoE layer; see LinearBase.scheme.
     scheme = None

@@ -660,6 +660,78 @@ class TestStoreSource(_Case):
         ):
             self.assertTrue(is_serialized_modelopt_checkpoint(mc_draft_online))
 
+    def test_compressed_tensors_and_enable_lora_base_sharing(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.weight_cache import config as wc_config
+        from sglang.srt.weight_cache.daemon import _prepare_daemon_server_argv
+        from sglang.srt.weight_cache.snapshot_loader import (
+            snapshot_settings,
+            snapshot_support,
+        )
+
+        # 1. compressed-tensors / compressed_tensors admitted; scoped guards apply.
+        for qm in ("compressed-tensors", "compressed_tensors"):
+            spec = SimpleNamespace(
+                model_class="", role="target", quant_method=qm, enable_eplb=False
+            )
+            self.assertIsNone(snapshot_support(spec, settings=snapshot_settings()))
+            with mock.patch.dict(os.environ, {"SGLANG_FORCE_FP8_MARLIN": "1"}):
+                self.assertIsNotNone(
+                    snapshot_support(spec, settings=snapshot_settings())
+                )
+
+        # 2. FusedMoE declares workspace as process-local for Marlin MoE schemes.
+        self.assertIn("workspace", FusedMoE._process_local_fields)
+
+        # 3. LoadSpec distinguishes enable_lora on target (draft always False).
+        mc_target = _model_config()
+        mc_draft = _model_config()
+        mc_draft.is_draft_model = True
+        with mock.patch.object(
+            wc_config, "get_lora", return_value=SimpleNamespace(enable_lora=False)
+        ):
+            spec_off = wc_config.build_load_spec(
+                mc_target, checkpoint_id="rev1", device=torch.device("cpu")
+            )
+        with mock.patch.object(
+            wc_config, "get_lora", return_value=SimpleNamespace(enable_lora=True)
+        ):
+            spec_on = wc_config.build_load_spec(
+                mc_target, checkpoint_id="rev1", device=torch.device("cpu")
+            )
+            spec_draft = wc_config.build_load_spec(
+                mc_draft, checkpoint_id="rev1", device=torch.device("cpu")
+            )
+        self.assertFalse(spec_off.enable_lora)
+        self.assertTrue(spec_on.enable_lora)
+        self.assertFalse(spec_draft.enable_lora)
+        self.assertNotEqual(spec_off.digest(), spec_on.digest())
+
+        # 4. Bare --enable-lora daemon argv fills placeholder rank/targets without
+        # touching explicit flags or non-LoRA invocations.
+        self.assertEqual(
+            _prepare_daemon_server_argv(["--model-path", "/m"]),
+            ["--model-path", "/m"],
+        )
+        self.assertEqual(
+            _prepare_daemon_server_argv(["--model-path", "/m", "--enable-lora"]),
+            [
+                "--model-path",
+                "/m",
+                "--enable-lora",
+                "--max-lora-rank",
+                "8",
+                "--lora-target-modules",
+                "all",
+            ],
+        )
+        self.assertEqual(
+            _prepare_daemon_server_argv(
+                ["--model-path", "/m", "--enable-lora", "--lora-paths", "a=/p"]
+            ),
+            ["--model-path", "/m", "--enable-lora", "--lora-paths", "a=/p"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

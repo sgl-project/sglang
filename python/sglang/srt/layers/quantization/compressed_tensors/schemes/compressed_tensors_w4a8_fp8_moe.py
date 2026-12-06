@@ -77,6 +77,11 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
     """W4AFP8 MoE: INT4 weights (pack-quantized) + dynamic per-token 8-bit activations,
     using CUTLASS W4A8 grouped GEMM kernel."""
 
+    # Scratch written on every grouped GEMM call; stride tables stay shared.
+    _process_local_fields = frozenset(
+        {"expert_offsets", "problem_sizes1", "problem_sizes2"}
+    )
+
     def __init__(
         self,
         quant_config: CompressedTensorsConfig,

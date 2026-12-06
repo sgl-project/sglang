@@ -81,6 +81,10 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     bf16_gemm_backend: str
     flashinfer_cutedsl_swap_ab: Optional[bool]
     enable_fp32_lm_head: bool
+    # LoRA disables certain post-load weight fusions (e.g. fused in-proj /
+    # shared-expert fusion / interleaved SwiGLU), so base-model snapshots are
+    # keyed by whether the target was built for LoRA adapter sharing.
+    enable_lora: bool = False
 
     # Environment: the process that post-processes the weights.
     device_capability: str

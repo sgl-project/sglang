@@ -91,6 +91,9 @@ def get_quant_method_name(quant_config: Any) -> str:
 def resolve_cache_quantization(model_config: ModelConfig) -> tuple[str, Any]:
     """Resolve the method and config used by IPC checks and LoadSpec."""
     config = getattr(model_config.hf_config, "quantization_config", None)
+    if config is None:
+        # compressed-tensors checkpoints may store config under compression_config.
+        config = getattr(model_config.hf_config, "compression_config", None)
     method = get_quant_method_name(model_config.quantization)
     return method or get_quant_method_name(config), config
 
@@ -140,6 +143,8 @@ IPC_QUANT_ALLOWLIST = {
     "modelopt_fp4": _always_supported,
     "modelopt_mixed": _always_supported,
     "mxfp4": _always_supported,
+    "compressed-tensors": _always_supported,
+    "compressed_tensors": _always_supported,
 }
 
 

@@ -110,6 +110,8 @@ def _pad_marlin_n(t: torch.Tensor, size_n: int) -> torch.Tensor:
 
 class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
     _kernel_backends_being_used: set[str] = set()
+    # Marlin lock buffer written on every call: valid in one process only.
+    _process_local_fields = frozenset({"workspace"})
 
     def __init__(self,
                  strategy: str,

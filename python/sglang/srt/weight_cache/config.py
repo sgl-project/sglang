@@ -22,6 +22,7 @@ from sglang.srt.model_loader.utils import get_model_architecture
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_lora,
     get_model,
     get_parallel,
     get_spec,
@@ -315,6 +316,14 @@ def build_load_spec(
     ):
         swap_ab = use_cutedsl_moe_swap_ab(device)
 
+    if model_config.is_draft_model:
+        enable_lora = False
+    else:
+        try:
+            enable_lora = bool(get_lora().enable_lora)
+        except ValueError:
+            enable_lora = False
+
     return LoadSpec(
         # Model config.
         checkpoint_id=checkpoint_id,
@@ -366,6 +375,7 @@ def build_load_spec(
         bf16_gemm_backend=get_bf16_gemm_backend().value,
         flashinfer_cutedsl_swap_ab=swap_ab,
         enable_fp32_lm_head=execution.features.enable_fp32_lm_head,
+        enable_lora=enable_lora,
         # Environment.
         **compute_env_stamp(),
     )

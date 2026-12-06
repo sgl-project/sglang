@@ -206,7 +206,7 @@ class TestLoadSpec(CustomTestCase):
                 # Kernel config.
                 *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
                 *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
-                *("flashinfer_cutedsl_swap_ab", "enable_fp32_lm_head"),
+                *("flashinfer_cutedsl_swap_ab", "enable_fp32_lm_head", "enable_lora"),
                 # Environment.
                 *("device_capability", "torch_version"),
             ),
@@ -713,8 +713,26 @@ class TestIpcQuantAllowlist(CustomTestCase):
             "modelopt_fp4",
             "modelopt_mixed",
             "mxfp4",
+            "compressed-tensors",
+            "compressed_tensors",
         ):
             self.assertTrue(is_ipc_quant_supported(method, None), method)
+
+    def test_resolve_cache_quantization_reads_compression_config(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.weight_cache.protocol import resolve_cache_quantization
+
+        comp_cfg = {"quant_method": "compressed-tensors", "format": "float-quantized"}
+        mc = SimpleNamespace(
+            quantization="compressed-tensors",
+            hf_config=SimpleNamespace(
+                quantization_config=None, compression_config=comp_cfg
+            ),
+        )
+        method, cfg = resolve_cache_quantization(mc)
+        self.assertEqual(method, "compressed-tensors")
+        self.assertEqual(cfg, comp_cfg)
 
     def test_unknown_method_rejected(self):
         self.assertFalse(is_ipc_quant_supported("gptq_marlin", None))
