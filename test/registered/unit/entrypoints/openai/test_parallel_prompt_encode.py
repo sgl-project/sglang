@@ -46,7 +46,7 @@ try:
 except ImportError:
     _TokenizerShim = None
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 _TRAIN_CORPUS = [
     "the quick brown fox jumps over the lazy dog",
