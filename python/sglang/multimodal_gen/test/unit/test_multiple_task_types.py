@@ -240,6 +240,21 @@ def png_bytes():
 @pytest.mark.parametrize(
     "http_client", [(Cosmos3Config, Cosmos3SamplingParams)], indirect=True
 )
+def test_video_rejects_unsupported_audio_upload(http_client):
+    client, admitted, _ = http_client
+    response = client.post(
+        "/v1/videos",
+        data={"prompt": "hello"},
+        files={"audio_reference": ("drive.wav", b"audio", "audio/wav")},
+    )
+    assert response.status_code == 400
+    assert "does not accept an audio upload" in response.json()["detail"]
+    assert not admitted
+
+
+@pytest.mark.parametrize(
+    "http_client", [(Cosmos3Config, Cosmos3SamplingParams)], indirect=True
+)
 @pytest.mark.parametrize("task", [None, "t2i"])
 def test_cosmos3_image_endpoint_selects_image_task(http_client, task):
     client, admitted, config = http_client

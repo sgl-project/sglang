@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+import io
 import json
 import subprocess
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -158,6 +160,48 @@ def test_cli_and_http_admit_the_same_request(
         assert reason in response.json()["detail"]
         with pytest.raises(ValueError, match=reason):
             generator.generate(sampling_params_kwargs={**offline, **cli_fields})
+    assert not queued
+
+
+@pytest.mark.parametrize(
+    "http_client",
+    [
+        (
+            partial(ViduS3PipelineConfig, task_type=ModelTaskType.S2V),
+            ViduS3SamplingParams,
+        )
+    ],
+    indirect=True,
+)
+def test_avatar_multipart_saves_portrait_and_soundtrack(
+    http_client, monkeypatch, tmp_path
+):
+    client, queued, _ = http_client
+    video_api.get_global_server_args().input_save_path = str(tmp_path)
+    monkeypatch.setattr(
+        SamplingParams,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: ViduS3SamplingParams()),
+    )
+    portrait = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(portrait, format="PNG")
+    audio = io.BytesIO()
+    sf.write(audio, np.zeros(16000), 16000, format="WAV", subtype="FLOAT")
+    files = {
+        "input_reference": ("input.bin", portrait.getvalue(), "image/png"),
+        "audio_reference": ("input.bin", audio.getvalue(), "audio/wav"),
+    }
+    data = {"prompt": "speak", "num_frames": "25", "size": "128x128"}
+    response = client.post("/v1/videos", data=data, files=files)
+    assert response.status_code == 200, response.text
+    req = queued.pop()
+    assert Path(req.image_path).read_bytes() == portrait.getvalue()
+    assert Path(req.audio_path).read_bytes() == audio.getvalue()
+    response = client.post(
+        "/v1/videos", data={**data, "audio_path": req.audio_path}, files=files
+    )
+    assert response.status_code == 400
+    assert "only one of audio_reference and audio_path" in response.json()["detail"]
     assert not queued
 
 

@@ -253,6 +253,7 @@ class SGLDiffusionServerAPI:
         extra_fields: Optional[Dict[str, Any]] = None,
         progress_callback: Optional[Callable[[int], None]] = None,
         check_interrupt: Optional[Callable[[], None]] = None,
+        audio_wav: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """
         Generate a video using SGLang Diffusion API and wait for completion.
@@ -277,6 +278,7 @@ class SGLDiffusionServerAPI:
             enable_teacache: Enable TEA cache acceleration
             generator_device: Device for random generator ("cuda" or "cpu")
             input_reference: Path to input reference image for image-to-video
+            audio_wav: WAV bytes for an audio-conditioned video.
             video_path: Source clip for video-to-video. A local file is
                 uploaded; a URL or server-side path is sent as is
             extra_fields: Model-specific request fields merged into the payload
@@ -348,7 +350,12 @@ class SGLDiffusionServerAPI:
                 string_fields[json_key] = path
 
         try:
-            if uploads:
+            if uploads or audio_wav is not None:
+                # Multipart accepts an image location under reference_url.
+                if "input_reference" in string_fields:
+                    string_fields["reference_url"] = string_fields.pop(
+                        "input_reference"
+                    )
                 # JSON, not repr: the server json-decodes form values, so a
                 # nested dict or False must not arrive as Python's repr
                 data = {
@@ -366,6 +373,8 @@ class SGLDiffusionServerAPI:
                         )
                         for form_key, path in uploads.items()
                     }
+                    if audio_wav is not None:
+                        files["audio_reference"] = ("audio.wav", audio_wav, "audio/wav")
                     response = requests.post(
                         f"{self.base_url}/videos",
                         files=files,

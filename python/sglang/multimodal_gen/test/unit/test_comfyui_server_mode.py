@@ -389,7 +389,7 @@ def _capture_video_request(client, **kwargs):
 
     def fake_post(url, json=None, headers=None, timeout=None, files=None, data=None):
         seen["files"] = files and {
-            key: (name, fh.read(), content_type)
+            key: (name, fh if isinstance(fh, bytes) else fh.read(), content_type)
             for key, (name, fh, content_type) in files.items()
         }
         seen["data"] = data
@@ -407,6 +407,46 @@ def _capture_video_request(client, **kwargs):
     ):
         client.generate_video(prompt="a cat", **kwargs)
     return seen
+
+
+@pytest.mark.parametrize("channels,rate", [(1, 16000), (2, 48000)])
+def test_video_node_uploads_portrait_and_original_audio_samples(channels, rate):
+    from scipy.io import wavfile
+
+    client = SGLDiffusionServerAPI(base_url="http://127.0.0.1:1234")
+    samples = (
+        torch.arange(16 * channels, dtype=torch.float32).reshape(1, channels, 16) / 37
+    )
+    audio = {"waveform": samples, "sample_rate": rate}
+    portrait = torch.zeros((1, 16, 16, 3))
+    with mock.patch.object(
+        client, "generate_video", return_value={"file_path": "/tmp/result.mp4"}
+    ) as generate:
+        NODES.SGLDiffusionGenerateVideo().generate_video(
+            client, "speak", image=portrait, audio=audio
+        )
+    args = generate.call_args.kwargs
+    seen = _capture_video_request(
+        client, input_reference=args["input_reference"], audio_wav=args["audio_wav"]
+    )
+    assert seen["json"] is None
+    assert set(seen["files"]) == {"input_reference", "audio_reference"}
+    assert Image.open(io.BytesIO(seen["files"]["input_reference"][1])).size == (16, 16)
+    _, wav, mime = seen["files"]["audio_reference"]
+    assert mime == "audio/wav"
+    decoded_rate, decoded = wavfile.read(io.BytesIO(wav))
+    assert decoded_rate == rate
+    assert torch.equal(
+        torch.from_numpy(decoded.copy()).reshape(-1, channels), samples[0].T
+    )
+
+
+def test_audio_upload_preserves_remote_portrait_url():
+    client = SGLDiffusionServerAPI(base_url="http://127.0.0.1:1234")
+    portrait = "https://example.com/portrait.png"
+    seen = _capture_video_request(client, input_reference=portrait, audio_wav=b"wav")
+    assert seen["data"]["reference_url"] == portrait
+    assert set(seen["files"]) == {"audio_reference"}
 
 
 def test_generate_video_uploads_local_source_video_as_video_reference():

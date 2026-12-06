@@ -451,6 +451,7 @@ async def create_video(
     input_reference: Optional[UploadFile] = File(None),
     reference_url: Optional[str] = Form(None),
     video_reference: Optional[UploadFile] = File(None),
+    audio_reference: Optional[UploadFile] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
@@ -517,6 +518,20 @@ async def create_video(
         )
         try:
             if is_multipart:
+                if audio_reference is not None:
+                    if "audio_path" not in get_declared_request_extra_fields(
+                        sampling_params_cls, "video"
+                    ):
+                        raise ValueError(
+                            "The selected model does not accept an audio upload"
+                        )
+                    if extra_from_form.get("audio_path") is not None:
+                        raise ValueError(
+                            "Supply only one of audio_reference and audio_path"
+                        )
+                    extra_from_form["audio_path"] = await save_first_input_image(
+                        audio_reference, f"audio_{request_id}", uploads_dir
+                    )
                 video_input_path = None
                 image_sources = merge_image_input_list(input_reference, reference_url)
                 if video_reference is not None:

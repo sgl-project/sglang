@@ -133,8 +133,11 @@ On four GPUs, Mini also supports `--tp-size 2 --sp-degree 2 --ulysses-degree 2` 
 
 ## 4. Run in ComfyUI
 
-**Editing.** Start the SGLang server with the desired Editing variant. In the [SGLDiffusion plugin](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion), connect `SGLDiffusion Server Model` to `SGLDiffusion Generate Video`. Supply the source clip and one reference image. Set steps to 2, CFG to 1, fps to 24, and both dimensions to positive multiples of 32. Choose a frame count the source covers at 24 fps. For two reference images, use the offline Editing command above.
+Install the `ComfyUI_SGLDiffusion` custom nodes from the same SGLang checkout as the server. Start the server with the variant you want to run. In ComfyUI, open the JSON file from the plugin’s `workflows/` directory, then set **SGLDiffusion Server Model → base_url** to the server address reachable from ComfyUI (for example, `http://127.0.0.1:30000/v1`). Copy the example files from section 1 into `ComfyUI/input/`, or select your own files in the load nodes.
 
-The plugin client was tested against an Editing Mini server with a six-frame clip. Editing Pro uses the same request fields. The full ComfyUI canvas workflow has not been validated.
+| Workflow | Inputs | Example output |
+| --- | --- | --- |
+| `vidu_s3_avatar.json` | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
+| `vidu_s3_editing.json` | **Load Video** for the source clip and **Load Image** for the reference | 832×1248, 48 frames at 24 fps |
 
-**Avatar.** The generic video node has no driving audio input. Use the offline Avatar command above to pass the portrait and soundtrack together.
+Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. For Editing with two ordered reference images, use the offline command in section 3.
