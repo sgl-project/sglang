@@ -3514,10 +3514,11 @@ class KVCacheConfigurator:
         if host_only_mamba_checkpoint():
             if not get_exec().mamba.enable_mamba_extra_buffer:
                 return 1
+            # Capacity uses the peak tracking-slot count: lazy defers the
+            # initial allocation but the slot is still needed per request.
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
                 overlap=get_schedule().launches_before_result,
-                lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
         skip_decode_lock = envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
@@ -3531,10 +3532,11 @@ class KVCacheConfigurator:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
+            # Capacity uses the peak tracking-slot count: lazy defers the
+            # initial allocation but the slot is still needed per request.
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
                 overlap=get_schedule().launches_before_result,
-                lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
             # no_buffer under skip: add the base drop back so effective stays 3,
