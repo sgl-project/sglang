@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Parity, determinism, and CUDA graph tests for the SM120 fused HC layer boundary."""
 
+import sys
+
 import pytest
 import torch
 
@@ -109,3 +111,7 @@ def test_hc_boundary_cuda_graph(rows: int):
     g.replay()
     for got, want in zip(captured, expected):
         assert torch.equal(got, want)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
