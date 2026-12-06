@@ -6,6 +6,7 @@ use crate::discovery::{DiscoveryEvent, ModelId, WorkerId, WorkerMode, WorkerSpec
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::state::kv_events::KvEventIndex;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadRegistry;
+use crate::tls::WorkerTls;
 use crate::workers::control::{
     worker_urls_equal, WorkerControlAction, WorkerControlCommand, WorkerControlService,
 };
@@ -114,6 +115,18 @@ pub async fn run(rx: mpsc::Receiver<DiscoveryEvent>, registry: Arc<WorkerRegistr
     run_with_config(rx, registry, None, None, None).await;
 }
 
+/// Introspector with a 2-second timeout, sending `--worker-api-key` and applying
+/// the worker TLS settings when `cfg` carries them.
+fn introspector_for(cfg: Option<&Config>) -> WorkerIntrospector {
+    let server = cfg.map(|cfg| &cfg.server);
+    let no_tls = WorkerTls::default();
+    WorkerIntrospector::with_client(worker_client(
+        SERVER_INFO_TIMEOUT,
+        server.and_then(|server| server.worker_auth.clone()),
+        server.map_or(&no_tls, |server| &server.worker_tls),
+    ))
+}
+
 /// Run the worker manager, optionally honoring per-model circuit-breaker
 /// configuration from `cfg`, an optional KV-event index that is notified
 /// on every worker add / remove, and an optional active-load registry
@@ -140,8 +153,7 @@ pub async fn run_with_config(
     kv_index: Option<Arc<KvEventIndex>>,
     router_inflight_load: Option<Arc<RouterInflightLoadRegistry>>,
 ) {
-    let auth = cfg.as_ref().and_then(|c| c.server.worker_auth.clone());
-    let introspector = WorkerIntrospector::with_client(worker_client(SERVER_INFO_TIMEOUT, auth));
+    let introspector = introspector_for(cfg.as_deref());
     run_with_introspector(
         rx,
         registry,
@@ -163,8 +175,7 @@ pub async fn run_with_config_and_control(
     metrics: Option<Arc<crate::server::metrics::MetricsRegistry>>,
 ) {
     let registry = control.registry();
-    let auth = cfg.as_ref().and_then(|c| c.server.worker_auth.clone());
-    let introspector = WorkerIntrospector::with_client(worker_client(SERVER_INFO_TIMEOUT, auth));
+    let introspector = introspector_for(cfg.as_deref());
     run_manager(
         rx,
         Some(control_rx),

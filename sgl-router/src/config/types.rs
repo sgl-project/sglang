@@ -1,7 +1,9 @@
 use crate::config::sampling::SamplingOverrides;
+use crate::tls::WorkerTls;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 /// Single-model configuration built and validated by [`crate::config::Cli::into_config`].
 #[derive(Debug, Clone)]
@@ -330,6 +332,12 @@ pub struct ServerConfig {
     pub worker_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
     pub worker_management_auth: Option<HeaderValue>,
+    /// Certificate and key for serving HTTPS on `port`, from `--tls-cert-path`
+    /// and `--tls-key-path`; `None` serves cleartext. Native gRPC stays cleartext.
+    pub listener_tls: Option<Arc<rustls::ServerConfig>>,
+    /// Trust roots and client identity for the router's HTTP requests to workers,
+    /// from `--ca-cert-paths` and `--client-cert-path` / `--client-key-path`.
+    pub worker_tls: WorkerTls,
 }
 
 impl ServerConfig {
@@ -363,6 +371,8 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             worker_auth: None,
             worker_management_auth: None,
+            listener_tls: None,
+            worker_tls: WorkerTls::default(),
         }
     }
 }

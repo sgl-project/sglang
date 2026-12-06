@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Parser;
 use reqwest::header::HeaderValue;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use crate::config::sampling::{parse_sampling_overrides, ConflictPolicy};
 use crate::config::types::is_selector_empty;
@@ -23,6 +24,7 @@ use crate::config::{
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
+use crate::tls::{load_server_config, WorkerTls};
 
 const DEFAULT_KV_INDEXER_QUERY_TIMEOUT_MS: u64 = 100;
 const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUERY_MAX_INFLIGHT;
@@ -160,6 +162,29 @@ pub struct ServerArgs {
     /// API key required by Worker management mutation endpoints.
     #[arg(long)]
     pub worker_management_api_key: Option<String>,
+
+    /// PEM certificate chain for serving HTTPS on --port instead of cleartext
+    /// HTTP. Native gRPC (--grpc-port) stays cleartext.
+    #[arg(long, value_name = "PEM", requires = "tls_key_path")]
+    pub tls_cert_path: Option<PathBuf>,
+
+    /// PEM private key for --tls-cert-path.
+    #[arg(long, value_name = "PEM", requires = "tls_cert_path")]
+    pub tls_key_path: Option<PathBuf>,
+
+    /// PEM CA bundles trusted, in addition to the built-in public roots, when
+    /// the router verifies an https:// worker.
+    #[arg(long, value_name = "PEM", num_args = 1..)]
+    pub ca_cert_paths: Vec<PathBuf>,
+
+    /// PEM client certificate the router presents to https:// workers that
+    /// require mutual TLS.
+    #[arg(long, value_name = "PEM", requires = "client_key_path")]
+    pub client_cert_path: Option<PathBuf>,
+
+    /// PEM private key for --client-cert-path.
+    #[arg(long, value_name = "PEM", requires = "client_cert_path")]
+    pub client_key_path: Option<PathBuf>,
 
     /// Upstream timeout in seconds: the whole response of a non-streaming request,
     /// the response headers of a streaming one. SGLang's chat endpoint sends those
@@ -702,6 +727,27 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        // clap's `requires` guarantees each certificate arrives with its key.
+        let listener_tls = self
+            .server
+            .tls_cert_path
+            .as_deref()
+            .zip(self.server.tls_key_path.as_deref())
+            .map(|(cert, key)| load_server_config(cert, key))
+            .transpose()?;
+        ensure!(
+            listener_tls.is_none() || !has_peer_selector,
+            "--tls-cert-path cannot be combined with --kv-peer-selector: peer routers \
+             fetch KV snapshots from --port over cleartext HTTP"
+        );
+        let worker_tls = WorkerTls::load(
+            self.server
+                .client_cert_path
+                .as_deref()
+                .zip(self.server.client_key_path.as_deref()),
+            &self.server.ca_cert_paths,
+        )
+        .context("load worker TLS settings")?;
         let config = Config {
             server: ServerConfig {
                 host: self.server.host,
@@ -712,6 +758,8 @@ impl Cli {
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
                 worker_management_auth,
+                listener_tls,
+                worker_tls,
             },
             observability: ObservabilityConfig {
                 log_level: self.server.log_level,
@@ -3650,6 +3698,89 @@ mod tests {
             .to_string();
         assert!(
             err.contains("cache candidate tuning flags require --policy cache_aware"),
+            "got: {err}"
+        );
+    }
+
+    fn tls_fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/tls/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn tls_cfg(extra: &[&str]) -> Result<Config> {
+        let mut args = vec!["--model-id", "m", "--worker-urls", "https://w:30000"];
+        args.extend_from_slice(extra);
+        into_config(&args)
+    }
+
+    #[test]
+    fn tls_flags_load_their_pem_files_at_startup() {
+        assert!(tls_cfg(&[]).unwrap().server.listener_tls.is_none());
+
+        let (cert, key) = (tls_fixture("server.pem"), tls_fixture("server.key"));
+        let (client_cert, client_key) = (tls_fixture("client.pem"), tls_fixture("client.key"));
+        let ca = tls_fixture("ca.pem");
+        let config = tls_cfg(&[
+            "--tls-cert-path",
+            &cert,
+            "--tls-key-path",
+            &key,
+            "--client-cert-path",
+            &client_cert,
+            "--client-key-path",
+            &client_key,
+            "--ca-cert-paths",
+            &ca,
+            &ca,
+        ])
+        .unwrap();
+        assert!(config.server.listener_tls.is_some());
+
+        // A wrong path stops startup rather than failing requests later.
+        let unreadable: [[&str; 4]; 3] = [
+            ["--tls-cert-path", "/missing.pem", "--tls-key-path", &key],
+            [
+                "--client-cert-path",
+                &client_cert,
+                "--client-key-path",
+                "/missing.key",
+            ],
+            ["--ca-cert-paths", "/missing.pem", "--ca-cert-paths", &ca],
+        ];
+        for flags in unreadable {
+            let err = tls_cfg(&flags).unwrap_err();
+            assert!(format!("{err:#}").contains("/missing."), "got: {err:#}");
+        }
+    }
+
+    #[test]
+    fn tls_certificates_and_keys_come_in_pairs() {
+        let pem = tls_fixture("server.pem");
+        for lone in [
+            "--tls-cert-path",
+            "--tls-key-path",
+            "--client-cert-path",
+            "--client-key-path",
+        ] {
+            assert!(tls_cfg(&[lone, &pem]).is_err(), "{lone} alone must fail");
+        }
+    }
+
+    /// Peer routers fetch snapshots from `--port` over cleartext HTTP.
+    #[test]
+    fn rejects_https_listener_with_peer_bootstrap() {
+        let (cert, key) = (tls_fixture("server.pem"), tls_fixture("server.key"));
+        let err = peer_cfg(&[
+            "--kv-peer-selector",
+            "app=sgl-router",
+            "--tls-cert-path",
+            &cert,
+            "--tls-key-path",
+            &key,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--tls-cert-path cannot be combined"),
             "got: {err}"
         );
     }

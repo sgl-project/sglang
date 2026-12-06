@@ -13,6 +13,7 @@ design, policies and bucket configuration are in [ARCHITECTURE.md](ARCHITECTURE.
 - [Anthropic Messages](#anthropic-messages)
 - Per-model rendering: [DeepSeek V4 and V4.1](#deepseek-v4-and-v41), [GLM-5.3](#glm-53), [Qwen3.8](#qwen38), [Kimi-K3](#kimi-k3), [MiniMax-M3](#minimax-m3), [StepFun](#stepfun)
 - [HTTP/2](#http2)
+- [TLS](#tls)
 - [Native gRPC](#native-grpc)
 - [Upgrading from `cache_aware_zmq`](#upgrading-from-cache_aware_zmq)
 
@@ -790,7 +791,9 @@ automatically, and HTTP/1.1 remains a supported peer on both edges.
 **Inbound.** The listener accepts cleartext HTTP/2 (h2c, prior knowledge) and
 HTTP/1.1 on the same `--port`, chosen per connection. A mesh sidecar or
 load balancer that prefers h2c multiplexes over one connection instead of
-opening one per request; an HTTP/1.1 client is unaffected.
+opening one per request; an HTTP/1.1 client is unaffected. With
+[`--tls-cert-path`](#tls) the port serves HTTPS instead, and the two protocols
+are negotiated by ALPN.
 
 **Outbound.** At registration the router reads each worker's `/server_info` and
 forwards over cleartext h2c only when that worker reports `--enable-http2` (the
@@ -824,6 +827,49 @@ fresh reading; under `--worker-urls` the fan-out happens once at startup and
 nothing re-registers. So a worker registered over h2c that later stops serving
 it (a proxy interposed on its port, say) is not detected until it
 is re-registered; its circuit breaker will open in the meantime.
+
+## TLS
+
+TLS is off unless configured, and the two HTTP edges are configured separately.
+Every PEM file is read once at startup; an unreadable file, or a key that does
+not match its certificate, stops the router before it serves.
+
+```bash
+sgl-router --model-id qwen3 \
+  --worker-urls https://worker-0:30000 https://worker-1:30000 \
+  --tls-cert-path /etc/router/tls.crt --tls-key-path /etc/router/tls.key \
+  --ca-cert-paths /etc/router/worker-ca.pem \
+  --client-cert-path /etc/router/client.crt --client-key-path /etc/router/client.key
+```
+
+**Inbound.** `--tls-cert-path` and `--tls-key-path` (a certificate chain and its
+private key, always together) make `--port` serve HTTPS in place of cleartext
+HTTP: there is no cleartext fallback on that port, so health and readiness
+probes must use HTTPS too. Clients are not asked for a certificate. Shutdown
+drains in-flight requests exactly as it does for cleartext.
+
+**Outbound.** A worker is dialed over TLS when its URL is `https://`, whether it
+comes from `--worker-urls` or is registered through `POST /workers`. The router
+always verifies the worker's certificate chain and hostname, against the
+built-in public roots plus every certificate in `--ca-cert-paths` (one or more
+PEM bundles), which is how a worker signed by a private CA is trusted.
+`--client-cert-path` and `--client-key-path` are the certificate the router
+presents to workers that require mutual TLS. Both settings apply to every HTTP
+request the router makes to a worker: forwarded requests, `/flush_cache`, and
+the `/server_info` and `/model_info` reads at registration.
+
+When the handshake with a worker fails, the `introspect: request failed` warning
+in the router log carries the reason, such as an unknown issuer or a missing
+client certificate.
+
+Not covered:
+
+- Workers found by Kubernetes service discovery are always dialed over cleartext
+  `http://`, so the outbound settings do not apply to them.
+- Native gRPC, inbound and outbound, and the ZMQ KV-event stream from workers
+  stay cleartext.
+- `--tls-cert-path` cannot be combined with `--kv-peer-selector`, because peer
+  routers fetch KV snapshots from `--port` over cleartext HTTP.
 
 ## Native gRPC
 
