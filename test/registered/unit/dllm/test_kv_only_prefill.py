@@ -40,6 +40,7 @@ def make_runner():
         device="cuda",
         is_multimodal=False,
         is_draft_worker=False,
+        prefill_attention_backend_str="flashinfer",
         server_args=SimpleNamespace(
             dllm_algorithm="LowConfidence",
             dllm_fdfo=True,
@@ -94,6 +95,12 @@ class TestKvOnlyPrefillEligibility(CustomTestCase):
         self.runner.model.supports_dllm_kv_only_prefill = False
         self.assertFalse(supports_kv_only_prefill(self.runner))
 
+    def test_omitted_attention_backend_uses_resolved_runner_backend(self):
+        with patch.object(self.runner.server_args, "attention_backend", None):
+            self.assertTrue(supports_kv_only_prefill(self.runner))
+            with patch.object(self.runner, "prefill_attention_backend_str", "triton"):
+                self.assertFalse(supports_kv_only_prefill(self.runner))
+
     def test_launch_configurations_fall_back(self):
         changes = {
             "dllm_algorithm": "JointThreshold",
@@ -102,7 +109,6 @@ class TestKvOnlyPrefillEligibility(CustomTestCase):
             "pp_size": 2,
             "dp_size": 2,
             "attn_cp_size": 2,
-            "attention_backend": "triton",
             "moe_runner_backend": "flashinfer_trtllm",
             "enable_lora": True,
             "enable_torch_compile": True,
@@ -124,6 +130,8 @@ class TestKvOnlyPrefillEligibility(CustomTestCase):
             ("device", "cpu"),
             ("is_multimodal", True),
             ("is_draft_worker", True),
+            ("prefill_attention_backend_str", "triton"),
+            ("prefill_attention_backend_str", None),
         ):
             with self.subTest(field=field), patch.object(self.runner, field, value):
                 self.assertFalse(supports_kv_only_prefill(self.runner))
