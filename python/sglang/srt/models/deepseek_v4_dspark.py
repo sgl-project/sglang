@@ -1084,6 +1084,41 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             markov_head=self.markov_head,
         )
 
+    def filter_checkpoint_weight_names(
+        self, weight_names: Iterable[str]
+    ) -> Optional[set[str]]:
+        """Return checkpoint tensor names consumed by DSpark draft loading so
+        streaming loaders skip target layers and CPU Engram tables."""
+        use_npu_remap = _is_npu and not is_npu_arch35()
+        kept = {
+            raw_name
+            for raw_name in weight_names
+            if self._resolve_dspark_weight_name(raw_name, use_npu_remap=use_npu_remap)
+            is not None
+        }
+        return kept or None
+
+    def _resolve_dspark_weight_name(
+        self, raw_name: str, *, use_npu_remap: bool
+    ) -> Optional[str]:
+        mapped = (
+            remap_dspark_weight_name_npu(raw_name)
+            if use_npu_remap
+            else self._remap_dspark_weight_name(raw_name)
+        )
+        if mapped is None:
+            return None
+        if _is_npu and mapped in ("embed_tokens.weight", "lm_head.weight"):
+            if not self.uses_own_vocab_modules:
+                return None
+            stage_idx = int(raw_name.split(".", 2)[1])
+            vocab_stage = 0 if mapped == "embed_tokens.weight" else self.num_stages - 1
+            if stage_idx != vocab_stage:
+                return None
+        if mapped.startswith("confidence_head.") and self.confidence_head is None:
+            return None
+        return mapped
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())
         loaded_params = set()
@@ -1101,24 +1136,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             num_experts=(n_routed_experts + self.num_fused_shared_experts),
         )
 
+        use_npu_remap = _is_npu and not is_npu_arch35()
         for name, loaded_weight in weights:
-            mapped = (
-                remap_dspark_weight_name_npu(name)
-                if (_is_npu and not is_npu_arch35())
-                else self._remap_dspark_weight_name(name)
-            )
+            mapped = self._resolve_dspark_weight_name(name, use_npu_remap=use_npu_remap)
             if mapped is None:
-                continue
-            if _is_npu and mapped in ("embed_tokens.weight", "lm_head.weight"):
-                if not self.uses_own_vocab_modules:
-                    continue
-                stage_idx = int(name.split(".", 2)[1])
-                vocab_stage = (
-                    0 if mapped == "embed_tokens.weight" else self.num_stages - 1
-                )
-                if stage_idx != vocab_stage:
-                    continue
-            if mapped.startswith("confidence_head.") and self.confidence_head is None:
                 continue
             if self.num_fused_shared_experts > 0 and ".mlp.shared_experts." in mapped:
                 mapped = mapped.replace(
