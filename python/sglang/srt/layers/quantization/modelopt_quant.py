@@ -102,12 +102,18 @@ def _make_per_tensor_scale_parameter(
     return scale
 
 
-try:
-    from flashinfer import mm_fp4 as flashinfer_fp4_gemm
-    from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_sf_a
+if get_platform().has_flashinfer:
+    try:
+        from flashinfer import mm_fp4 as flashinfer_fp4_gemm
+        from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_sf_a
 
-    enable_flashinfer_fp4_gemm = True
-except ImportError:
+        enable_flashinfer_fp4_gemm = True
+    except ImportError:
+        enable_flashinfer_fp4_gemm = False
+        reorder_rows_for_gated_act_gemm = None
+        shuffle_matrix_a = None
+        shuffle_matrix_sf_a = None
+else:
     enable_flashinfer_fp4_gemm = False
     reorder_rows_for_gated_act_gemm = None
     shuffle_matrix_sf_a = None

@@ -8,6 +8,7 @@ import logging
 import torch
 from torch import nn
 
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import log_info_on_rank0
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -47,6 +48,8 @@ def prepare_capture_state(
 
 
 def _probe_flashinfer_norm_cluster_size() -> None:
+    if not get_platform().has_flashinfer:
+        return
     # FlashInfer >= 0.7.4 loads a module at the first norm call, breaking SAVE capture;
     # no eager forward precedes it. Drop once FlashInfer probes outside capture.
     try:

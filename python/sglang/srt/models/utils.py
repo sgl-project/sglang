@@ -415,7 +415,12 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     tuple. For ModelOpt and compressed-tensors W4A4 NVFP4 projections.
     Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1.
     """
-    if envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get():
+    from sglang.srt.runtime_context import get_platform
+
+    if (
+        not get_platform().has_flashinfer
+        or envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get()
+    ):
         return
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,

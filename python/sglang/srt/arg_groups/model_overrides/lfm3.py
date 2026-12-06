@@ -26,7 +26,11 @@ def _lfm3_overrides(server_args: Any, hf_config: Any) -> dict:
     updates = {}
     backend = cfg.attention_backend
     if backend is None:
-        backend = "aiter" if get_platform().is_hip else "flashinfer"
+        platform = get_platform()
+        if platform.is_hip:
+            backend = "aiter"
+        else:
+            backend = "flashinfer" if platform.has_flashinfer else "triton"
         updates["attention_backend"] = backend
         logger.info(f"Use {backend} as attention backend for LFM3")
 

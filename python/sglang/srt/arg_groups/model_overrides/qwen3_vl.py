@@ -126,7 +126,11 @@ def _qwen3vl_hopper_serving_overrides(server_args: Any, hf_config: Any) -> dict:
         updates["radix_eviction_policy"] = "priority"
     if cfg.prefill_decode_interval is None:
         updates["prefill_decode_interval"] = 22
-    if cfg.attention_backend is None and cfg.decode_attention_backend is None:
+    if (
+        get_platform().has_flashinfer
+        and cfg.attention_backend is None
+        and cfg.decode_attention_backend is None
+    ):
         updates["decode_attention_backend"] = "flashinfer"
 
     if updates:

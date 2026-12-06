@@ -8,6 +8,7 @@ import math
 import torch
 
 from sglang.kernels.arch import current_arch
+from sglang.srt.runtime_context import get_platform
 
 WORKSPACE_BYTES = 256 * 1024 * 1024
 _PAGE_SIZE = 128
@@ -34,6 +35,9 @@ class FlashInferQ8K8Decode:
         sm_scale: float,
         workspace_buffer: torch.Tensor | None = None,
     ) -> None:
+        if not get_platform().has_flashinfer:
+            raise ValueError("MSA-v1 Q8K8 decode requires enabled FlashInfer support")
+
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
 
         required = {"enable_block_sparse_attention", "multi_ctas_kv_counter_buffer"}

@@ -99,8 +99,11 @@ def eligible_group(
     *, group_name: Optional[str], world_size: int, deterministic: bool
 ) -> bool:
     """Whether ``GroupCoordinator`` should build this backend for a group."""
+    from sglang.srt.runtime_context import get_platform
+
     if not (
         envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.get()
+        and get_platform().has_flashinfer
         and world_size > 1
         and group_name in _ELIGIBLE_GROUP_NAMES
     ):
