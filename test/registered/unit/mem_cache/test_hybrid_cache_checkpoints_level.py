@@ -160,6 +160,45 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.unlock(req.lock)
         cache.sanity_check()
 
+    def test_level2_prompt_end_without_a_free_state_slot_publishes_at_finish(self):
+        """A prompt end that finds no free state slot keeps its state, so a
+        short answer that tracks nothing new still caches the prompt."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+        held = pool.mamba_allocator.alloc(pool.mamba_allocator.available_size())
+        cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, len(PROMPT))
+        pool.mamba_allocator.free(held)
+
+        req.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_level2_finishes_when_running_requests_lock_every_int8_checkpoint(self):
+        """A request whose prompt-end checkpoint holds the only int8 slot still
+        finishes, and the tree keeps that checkpoint."""
+        for extra_buffer in (False, True):
+            with self.subTest(extra_buffer=extra_buffer):
+                cache, allocator, pool = _build(
+                    2,
+                    page_size=1,
+                    enable_mamba_extra_buffer=extra_buffer,
+                    enable_int8_mamba_checkpoint=True,
+                    int8_mamba_ckpt_size=1,
+                )
+                req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+                cache.checkpoint(req, up_to=len(PROMPT))
+                self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+
+                req.finished_reason = FINISH_LENGTH(length=0)
+                cache.checkpoint(req, up_to=len(PROMPT))
+                self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+                cache.unlock(req.lock)
+                cache.sanity_check()
+
     def test_level2_keeps_every_chunk_with_sliding_window(self):
         cache, allocator, pool = _build(
             2,

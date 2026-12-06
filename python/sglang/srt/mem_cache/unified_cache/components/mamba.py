@@ -919,7 +919,8 @@ class MambaComponent(TreeComponent):
         storage, sub_pool = self._state()
         return storage.quantizes_checkpoints(sub_pool)
 
-    def _alloc_int8_ckpt_slot(self) -> torch.Tensor:
+    def _try_alloc_int8_ckpt_slot(self) -> Optional[torch.Tensor]:
+        """A checkpoint slot, or None when running requests lock every cached state."""
         storage, sub_pool = self._state()
         slot = storage.take_checkpoint_slot(sub_pool)
         if slot is None:
@@ -927,14 +928,23 @@ class MambaComponent(TreeComponent):
             # allocation demand reads: free one cached state outright.
             self.cache.evict(EvictParams(mamba_num=1))
             slot = storage.take_checkpoint_slot(sub_pool)
-            assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
         return slot
 
-    def _commit_int8_checkpoint(self, active_slots: torch.Tensor) -> torch.Tensor:
-        ckpt_slot = self._alloc_int8_ckpt_slot()
-        storage, sub_pool = self._state()
-        storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
+    def _commit_int8_checkpoint(
+        self, active_slots: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        ckpt_slot = self._try_alloc_int8_ckpt_slot()
+        if ckpt_slot is not None:
+            storage, sub_pool = self._state()
+            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
         return ckpt_slot
+
+    @staticmethod
+    def _keep_unpublished_state(insert_params: InsertParams) -> int:
+        # No slot to publish into: the request keeps its state and tracked
+        # length, so a later checkpoint or its finish can still publish it.
+        insert_params.mamba_checkpoint_deferred = True
+        return 0
 
     def _free_mamba_value(self, mamba_value: torch.Tensor) -> None:
         storage, sub_pool = self._state()
@@ -1023,6 +1033,9 @@ class MambaComponent(TreeComponent):
                 return cache_len
             if self.quantizes_checkpoints:
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
+                if insert_params.mamba_value is None:
+                    # Running requests lock every checkpoint; the tree keeps its own.
+                    return 0
             else:
                 insert_params.mamba_value = active_value
             return cache_len
@@ -1049,19 +1062,26 @@ class MambaComponent(TreeComponent):
                 if self.cache.enable_mamba_extra_buffer:
                     new_slot = self._try_alloc_mamba_slot(req)
                     if new_slot is None:
-                        return 0
+                        return self._keep_unpublished_state(insert_params)
                     storage, sub_pool = self._state()
+                    ckpt_slot = self._try_alloc_int8_ckpt_slot()
+                    if ckpt_slot is None:
+                        storage.free_state_slots(sub_pool, new_slot)
+                        return self._keep_unpublished_state(insert_params)
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
-                    mamba_value_donated = self._commit_int8_checkpoint(src_active)
+                    storage.store_checkpoint(sub_pool, src_active, ckpt_slot)
                     storage.free_state_slots(sub_pool, src_active)
+                    mamba_value_donated = ckpt_slot
                 else:
                     mamba_value_donated = self._commit_int8_checkpoint(
                         req.kv.mamba_pool_idx.view(-1)
                     )
+                    if mamba_value_donated is None:
+                        return self._keep_unpublished_state(insert_params)
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
-                    return 0
+                    return self._keep_unpublished_state(insert_params)
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(
                     sub_pool, req, new_slot
