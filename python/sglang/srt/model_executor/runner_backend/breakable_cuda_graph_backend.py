@@ -160,8 +160,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 self._graphs[shape_key], self._outputs[shape_key] = persisted
                 self._capture_inputs[shape_key] = capture_inputs
                 return
-            # None: Foundry fell back, possibly after running the capture; a buffer
-            # that capture allocated belongs to its abandoned pool. Capture natively.
+            # None: Foundry fell back, possibly after running the capture; drop the buffer
+            # that capture allocated, the native path allocates its own from the warm-up.
             if not had_output_buffer:
                 self._shared_output_buffer = None
 
