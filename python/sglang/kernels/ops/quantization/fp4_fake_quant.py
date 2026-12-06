@@ -1,4 +1,4 @@
-"""Pure-torch FP4 fake quantization for DeepSeek-V4.1.
+"""Pure-torch E2M1 packing and FP4 fake quantization for DeepSeek-V4.1.
 
 Indexer values use per-32 UE8M0 scales; compressed KV uses per-16 E4M3 scales.
 Both paths round to the E2M1 grid with ties to even.
@@ -37,6 +37,23 @@ def round_fp4(x: torch.Tensor) -> torch.Tensor:
     magnitude = x.abs()
     step = torch.where(magnitude < 2.0, 0.5, torch.where(magnitude < 4.0, 1.0, 2.0))
     return torch.round(magnitude / step) * step * torch.sign(x)
+
+
+def pack_e2m1(x: torch.Tensor) -> torch.Tensor:
+    """Pack pairs along the last axis, rounding to nearest even and saturating."""
+    ax = x.abs()
+    # Midpoints between 0, .5, 1, 1.5, 2, 3, 4, 6; ties go to the even code.
+    magnitude = (
+        (ax > 0.25).to(torch.uint8)
+        + (ax >= 0.75)
+        + (ax > 1.25)
+        + (ax >= 1.75)
+        + (ax > 2.5)
+        + (ax >= 3.5)
+        + (ax > 5.0)
+    )
+    codes = magnitude | (torch.signbit(x).to(torch.uint8) << 3)
+    return codes[..., 0::2] | (codes[..., 1::2] << 4)
 
 
 def fake_quant_fp4(x: torch.Tensor, block_size: int = FP4_BLOCK_SIZE) -> torch.Tensor:

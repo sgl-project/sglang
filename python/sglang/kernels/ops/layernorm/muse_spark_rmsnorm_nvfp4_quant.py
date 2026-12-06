@@ -17,6 +17,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.quantization.fp4_fake_quant import pack_e2m1
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
@@ -110,22 +111,6 @@ def _fused_norm_fp4_quant_jit(
     return fp4, sf, pts, normed
 
 
-def _e2m1_codes(x: torch.Tensor) -> torch.Tensor:
-    """Round-to-nearest-even, saturating E2M1 nibble (sign in bit 3) of fp32 ``x``."""
-    ax = x.abs()
-    # Midpoints between 0, .5, 1, 1.5, 2, 3, 4, 6; ties go to the even code.
-    magnitude = (
-        (ax > 0.25).to(torch.uint8)
-        + (ax >= 0.75)
-        + (ax > 1.25)
-        + (ax >= 1.75)
-        + (ax > 2.5)
-        + (ax >= 3.5)
-        + (ax > 5.0)
-    )
-    return magnitude | (torch.signbit(x).to(torch.uint8) << 3)
-
-
 def _nvfp4_quantize_per_token_native(
     rows: torch.Tensor, global_scale_inv: float
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -147,8 +132,7 @@ def _nvfp4_quantize_per_token_native(
     out_scale = torch.where(
         sf_f32 == 0, 0.0, 1.0 / (sf_f32 * (1.0 / encode_scale[:, None]))
     )
-    codes = _e2m1_codes(blocks * out_scale[..., None]).view(m, hidden_size)
-    fp4 = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    fp4 = pack_e2m1(blocks * out_scale[..., None]).view(m, hidden_size // 2)
     return fp4, sf.view(torch.uint8), per_token_scale
 
 

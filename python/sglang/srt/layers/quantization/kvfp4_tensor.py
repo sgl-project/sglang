@@ -144,7 +144,7 @@ class NVFP4KVQuantizeUtil:
     (global FP32 + block FP8 E4M3).
 
     Quantize formula:  x_fp4 * block_scale * global_scale = x_bf16
-    - Quantize: ``nvfp4_kv_quantize`` (SM100+), fallback ``fp4_quantize`` (SM90)
+    - Quantize: ``nvfp4_kv_quantize`` (SM100+), pure PyTorch (SM90)
     - Dequantize: ``nvfp4_kv_dequantize`` (SM100+)
     """
 
@@ -155,7 +155,7 @@ class NVFP4KVQuantizeUtil:
         """Quantize BF16/FP16 tensor to NVFP4 format.
 
         Requires SM90+.  Uses ``nvfp4_kv_quantize`` on SM100+ (native PTX),
-        falls back to ``fp4_quantize`` on SM90.
+        falls back to pure PyTorch on SM90.
 
         Args:
             tensor: Input tensor of shape [B, M, N]
@@ -195,19 +195,18 @@ class NVFP4KVQuantizeUtil:
             # nvfp4_kv_quantize takes global_scale directly (not inverted)
             fp4_2d, scales_2d = nvfp4_kv_quantize(tensor_2d, global_scale)
         else:
-            # SM90: fp4_quantize takes inverted global_scale
-            from flashinfer import fp4_quantize
+            from sglang.kernels.ops.quantization.fp4_fake_quant import pack_e2m1
 
-            global_scale_inv = 1.0 / global_scale
-            fp4_2d, scales_2d = fp4_quantize(
-                tensor_2d,
-                global_scale_inv,
-                sf_vec_size=16,
-                sf_use_ue8m0=False,
-                is_sf_swizzled_layout=False,
-                is_sf_8x4_layout=False,
-                enable_pdl=None,
+            blocks = tensor_2d.float().unflatten(-1, (-1, 16))
+            amax = blocks.abs().amax(dim=-1)
+            scale = (amax * (1.0 / E2M1_MAX)) * global_scale.reciprocal()
+            scales_2d = scale.clamp(max=torch.finfo(torch.float8_e4m3fn).max).to(
+                torch.float8_e4m3fn
             )
+            # A nonzero block can round to a zero E4M3 scale.
+            sf = scales_2d.float()
+            inv_scale = torch.where(sf != 0, (sf * global_scale).reciprocal(), 0.0)
+            fp4_2d = pack_e2m1(blocks * inv_scale.unsqueeze(-1)).flatten(1)
 
         fp4_data = fp4_2d.view(b, m, fp4_2d.shape[-1])
         block_scales = scales_2d.view(b, m, scales_2d.shape[-1]).view(

@@ -77,6 +77,48 @@ class TestCPUFP8KVCacheMethod(CustomTestCase):
 class TestNVFP4KVCacheMethod(CustomTestCase):
     """Test NVFP4KVCacheMethod buffer creation and properties."""
 
+    def test_sm90_quantize(self):
+        from sglang.srt.layers.quantization import kvfp4_tensor
+        from sglang.test.quant_ref_utils import nvfp4_kv_quantize
+
+        # Exact E2M1 midpoints, with one extremum to set the block scale.
+        midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0])
+        block = torch.cat([midpoints, -midpoints])
+        # Give each head different scales, including an all-zero block.
+        x = torch.stack([torch.zeros_like(block)] + [block * i for i in range(1, 8)])
+        x = x.reshape(2, 2, 32)
+        global_scale = torch.tensor([0.5])
+        platform = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
+        with patch.object(kvfp4_tensor, "get_platform", return_value=platform):
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(dtype=dtype):
+                    inputs = x.to(dtype).transpose(0, 1)
+                    packed, scales, scale = kvfp4_tensor.NVFP4KVQuantizeUtil.quantize(
+                        inputs, global_scale
+                    )
+                    ref_packed, ref_scales = nvfp4_kv_quantize(
+                        inputs.reshape(-1, 32), global_scale
+                    )
+                    torch.testing.assert_close(packed, ref_packed.reshape(2, 2, 16))
+                    self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+                    torch.testing.assert_close(
+                        scales.view(torch.uint8), ref_scales.reshape(2, 2, 2)
+                    )
+                    self.assertIs(scale, global_scale)
+
+    def test_sm90_quantize_scale_limits(self):
+        from sglang.srt.layers.quantization import kvfp4_tensor
+
+        # The first E4M3 block scale rounds to zero; the second saturates at 448.
+        inputs = torch.tensor([1e-5, -1e-5] * 8 + [4096, -4096] * 8).to(torch.float16)
+        platform = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
+        with patch.object(kvfp4_tensor, "get_platform", return_value=platform):
+            packed, scales, _ = kvfp4_tensor.NVFP4KVQuantizeUtil.quantize(
+                inputs.reshape(1, 1, 32), 1.0
+            )
+        self.assertEqual(scales.float().tolist(), [[[0.0, 448.0]]])
+        self.assertEqual(packed.tolist(), [[[0x80] * 8 + [0xF7] * 8]])
+
     def test_native_v_scale_swizzle_reference(self):
         from sglang.test.kernels.nvfp4_kv_reference import (
             nvfp4_v_scale_swizzle_indices,
