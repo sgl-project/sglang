@@ -92,6 +92,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 _is_cpu = is_cpu()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = is_hip() and envs.SGLANG_USE_AITER.get() and is_gfx1250_supported()
@@ -104,6 +105,42 @@ def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool
         _use_aiter_lm_head
         and hidden_states.dim() == 2
         and hidden_states.dtype == weight.dtype == torch.bfloat16
+    )
+
+
+_FP8_LM_HEAD_MAX_ROWS = 48
+
+
+def _quantize_fp8_lm_head(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-row FP8 copy of a bf16 lm_head weight, preshuffled for aiter's a8w8 GEMM."""
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_weight
+
+    fp8_max = torch.finfo(dtypes.fp8).max
+    scale = weight.abs().amax(dim=-1, keepdim=True).float().clamp_(min=1e-12) / fp8_max
+    q = torch.empty(weight.shape, dtype=dtypes.fp8, device=weight.device)
+    # Row chunks keep the fp32 temporary small.
+    for i in range(0, weight.shape[0], 4096):
+        q[i : i + 4096] = (
+            (weight[i : i + 4096].float() / scale[i : i + 4096])
+            .clamp_(-fp8_max, fp8_max)
+            .to(dtypes.fp8)
+        )
+    return shuffle_weight(q, layout=(16, 16)), scale
+
+
+def _fp8_lm_head(
+    hidden_states: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    import aiter
+    from aiter import dtypes
+
+    rows = hidden_states.shape[0]
+    x_q = torch.empty(hidden_states.shape, dtype=dtypes.fp8, device=weight.device)
+    x_scale = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
+    aiter.dynamic_per_token_scaled_quant(x_q, hidden_states, x_scale)
+    return aiter.gemm_a8w8_bpreshuffle(
+        x_q, weight, x_scale, weight_scale, dtype=torch.bfloat16
     )
 
 
@@ -554,9 +591,13 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        is_draft: bool = False,
     ):
         super().__init__()
         self.config = config
+        # An EAGLE draft head: its logits only propose tokens, and the target's head
+        # decides what is accepted.
+        self.is_draft = is_draft
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
@@ -587,6 +628,9 @@ class LogitsProcessor(nn.Module):
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
+        # A draft's FP8 copy of its bf16 lm_head (set_fp8_lm_head).
+        self.register_buffer("fp8_lm_head_weight", None, persistent=False)
+        self.register_buffer("fp8_lm_head_scale", None, persistent=False)
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
             and self.do_tensor_parallel_all_gather
@@ -609,6 +653,11 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        # A draft's plain TP gather on HIP is all-gather + movedim copy + fp32 cast;
+        # _gather_softcap_fused does the last two in one pass.
+        self.fuse_plain_gather_cast = (
+            self.is_draft and _is_hip and not self.final_logit_softcapping
+        )
 
         self.return_full_logits = return_full_logits
         features = get_exec().features
@@ -708,6 +757,33 @@ class LogitsProcessor(nn.Module):
         elif self.rl_on_policy_target is not None:
             dtype = torch.bfloat16
         return self._logits_gatherer.prebuild(hidden_size=shard_width, dtype=dtype)
+
+    def set_fp8_lm_head(self, weight: torch.Tensor) -> None:
+        """Build the draft's FP8 copy of ``weight``, or refresh it in place so that
+        captured graphs read the new values."""
+        assert self.is_draft, "only a draft head proposes with an FP8 lm_head"
+        q, scale = _quantize_fp8_lm_head(weight)
+        if (
+            self.fp8_lm_head_weight is not None
+            and self.fp8_lm_head_weight.shape == q.shape
+        ):
+            self.fp8_lm_head_weight.copy_(q)
+            self.fp8_lm_head_scale.copy_(scale)
+        else:
+            self.fp8_lm_head_weight = q
+            self.fp8_lm_head_scale = scale
+
+    def _fp8_lm_head_applies(
+        self, hidden_states: torch.Tensor, weight: torch.Tensor
+    ) -> bool:
+        return (
+            self.fp8_lm_head_weight is not None
+            and self.fp8_lm_head_weight.shape == weight.shape
+            and hidden_states.dim() == 2
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= _FP8_LM_HEAD_MAX_ROWS
+            and hidden_states.is_contiguous()
+        )
 
     def forward(
         self,
@@ -1353,14 +1429,20 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> bool:
+        softcap = bool(self.final_logit_softcapping)
+        plain_fused = (
+            self.fuse_plain_gather_cast
+            and not self.defer_verify_gather
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        )
         return (
             self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
-            and bool(self.final_logit_softcapping)
+            and (softcap or plain_fused)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            and (logits.dtype == torch.float32 or plain_fused)
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(
@@ -1457,7 +1539,9 @@ class LogitsProcessor(nn.Module):
                 (num_tokens, width), dtype=torch.float32, device=logits.device
             )
         assert output.dtype == torch.float32
-        return gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
+        return gathered_softcap_logits(
+            gathered, self.final_logit_softcapping or None, output
+        )
 
     def _compute_lm_head(
         self,
@@ -1530,6 +1614,10 @@ class LogitsProcessor(nn.Module):
                 # Due to tie-weight, we may not be able to change lm_head's weight dtype
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
+                )
+            elif self._fp8_lm_head_applies(hidden_states, lm_head.weight):
+                logits = _fp8_lm_head(
+                    hidden_states, self.fp8_lm_head_weight, self.fp8_lm_head_scale
                 )
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
