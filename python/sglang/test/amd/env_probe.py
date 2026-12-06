@@ -36,7 +36,7 @@ COMPONENTS = (
 
 def git_commit(path: Path) -> str:
     result = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "HEAD"],
+        ["git", "-c", "safe.directory=*", "-C", str(path), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
     )
