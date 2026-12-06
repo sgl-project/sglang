@@ -11,6 +11,7 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
 from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qsa.kernel import (
+    average_pool_qsa_keys,
     expand_qsa_block_indices,
     qsa_fast_topk,
     qsa_sparse_attention,
@@ -19,6 +20,8 @@ from sglang.srt.layers.attention.qsa.kernel import (
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
+    build_group_ring_slots,
+    build_pending_ring_slots,
     build_qsa_row_ranges,
 )
 from sglang.srt.layers.attention.qsa.mqa import (
@@ -37,7 +40,9 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool, qsa_pending_ring_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_spec
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mem_cache_utils import routed
 
@@ -387,7 +392,7 @@ def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
         raise AssertionError("QSA must fail when no indexer metadata exists")
 
 
-def test_qsa_draft_extend_backend_decision_follows_profile():
+def test_qsa_draft_extend_backend_decision_follows_profile(qsa_spec_config):
     from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
     from sglang.srt.speculative.draft_utils import DraftBackendFactory
 
@@ -395,6 +400,9 @@ def test_qsa_draft_extend_backend_decision_follows_profile():
         runner = SimpleNamespace(
             model_config=SimpleNamespace(hf_config=config),
             draft_attention_backend=None,
+            token_to_kv_pool=SimpleNamespace(
+                qsa_compress_ratio=config.indexer_compress_ratio
+            ),
         )
         return DraftBackendFactory(
             draft_model_runner=runner,
@@ -512,6 +520,173 @@ def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
     assert all(t.count_nonzero().item() == 0 for t in others)
 
 
+@pytest.fixture
+def qsa_spec_config():
+    with get_context().override_server_args():
+        yield get_spec()
+
+
+@pytest.mark.parametrize("draft_tokens", [None, 4])
+def test_qsa_pending_pool_allocation_and_transfer(draft_tokens, qsa_spec_config):
+    with qsa_spec_config.override(
+        speculative_num_draft_tokens=draft_tokens,
+        max_speculative_num_draft_tokens=None,
+    ):
+        pool = QSATokenToKVPool(
+            size=64,
+            dtype=torch.bfloat16,
+            page_size=4,
+            head_num=1,
+            head_dim=16,
+            full_attention_layer_ids=[3, 7],
+            device="cpu",
+            mamba_pool=None,
+            qsa_index_kv_heads=1,
+            qsa_index_head_dim=16,
+            qsa_compress_ratio=4,
+            qsa_token_topk=16,
+            num_request_slots=3,
+        )
+    ring_size = 8
+    assert pool.qsa_ring_size == ring_size
+    buffers = [*pool.qsa_key_state_buffer_pool, pool.qsa_rope_position_buffer]
+    assert all(buf.shape[0] == 3 * ring_size for buf in buffers)
+    _, total_bytes, item_bytes = pool.get_qsa_pending_state_buf_infos()
+    assert item_bytes == [ring_size * 16 * 2] * 2 + [ring_size * 3 * 8]
+    assert total_bytes == [3 * size for size in item_bytes]
+    base_k, base_v = pool.full_kv_pool.get_kv_size_bytes()
+    k_size, v_size = pool.get_kv_size_bytes()
+    assert k_size - base_k == sum(
+        buf.nbytes for buf in [*buffers, *pool.qsa_compressed_k_buffer_pool]
+    )
+    assert v_size == base_v
+
+
+@pytest.mark.parametrize(
+    ("ratio", "active", "maximum", "front", "supported"),
+    [
+        (2, 4, 4, 0, False),
+        (2, 2, 4, 0, False),
+        (2, 2, 2, 1, False),
+        (4, 4, 4, 0, True),
+        (2, 2, 2, 0, True),
+    ],
+    ids=[
+        "smaller-draft-ratio",
+        "adaptive-maximum",
+        "widened-front",
+        "same-ratio",
+        "safe-smaller-ratio",
+    ],
+)
+def test_qsa_draft_extend_width_guard(
+    ratio, active, maximum, front, supported, qsa_spec_config
+):
+    from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+    from sglang.srt.speculative.draft_utils import DraftBackendFactory
+
+    config = _compressed_config_namespace(
+        indexer_compress_ratio=ratio, indexer_budget=ratio * 512
+    )
+    pool = QSATokenToKVPool(
+        size=64,
+        dtype=torch.bfloat16,
+        page_size=4,
+        head_num=1,
+        head_dim=16,
+        full_attention_layer_ids=[0],
+        device="cpu",
+        mamba_pool=None,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=16,
+        qsa_compress_ratio=ratio,
+        qsa_token_topk=ratio * 512,
+        num_request_slots=3,
+    )
+    runner = SimpleNamespace(
+        token_to_kv_pool=pool,
+        model_config=SimpleNamespace(hf_config=config),
+        draft_attention_backend=None,
+        device="cpu",
+    )
+    factory = DraftBackendFactory(
+        runner,
+        topk=1,
+        speculative_num_steps=active - 1,
+        qsa_profile=parse_qsa_profile(config),
+        draft_extend_num_front_tokens=front,
+    )
+    with qsa_spec_config.override(
+        speculative_num_draft_tokens=active,
+        max_speculative_num_draft_tokens=maximum,
+    ):
+        if supported:
+            backend = factory.create_draft_extend_backend()
+            assert backend.token_to_kv_pool is pool
+        else:
+            with pytest.raises(
+                NotImplementedError, match="draft pool's compress ratio"
+            ) as exc_info:
+                factory.create_draft_extend_backend()
+            if front:
+                assert "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX=0" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("draft_tokens", [1, 2, 3, 4])
+@pytest.mark.parametrize("offset", [0, 1, 2, 3])
+def test_qsa_pending_ring_preserves_committed_groups(draft_tokens, offset):
+    """Prefill then verify with partial acceptance, replacing rejected keys each round."""
+    ratio = 4
+    ring_size = qsa_pending_ring_size(ratio)
+    reqs = torch.tensor([2])  # Include a nonzero request stride.
+    ring = torch.full((3 * ring_size, 1, 2), -1, dtype=torch.float32)
+    committed = torch.arange((8 + offset) * 2, dtype=torch.float32).view(-1, 1, 2)
+
+    def slots(positions, length, is_extend=False):
+        return build_pending_ring_slots(
+            token_to_batch_idx=torch.zeros(positions.numel(), dtype=torch.long),
+            req_pool_indices=reqs,
+            sequence_lengths=torch.tensor([length]),
+            logical_positions=positions,
+            compress_ratio=ratio,
+            ring_size=ring_size,
+            is_extend=is_extend,
+        )
+
+    # Prefill stores only its incomplete tail. Complete groups use packed keys.
+    positions = torch.arange(len(committed))
+    initial_slots = slots(positions, len(committed), is_extend=True)
+    tail = positions >= len(committed) // ratio * ratio
+    assert (initial_slots[~tail] < ring_size).all()
+    assert (initial_slots[tail] >= 2 * ring_size).all()
+    ring[initial_slots[tail]] = committed[tail]
+    checked = 0
+    for step, accepted in enumerate([draft_tokens, 1, min(2, draft_tokens), 1] * 3):
+        length = len(committed)
+        positions = torch.arange(length, length + draft_tokens)
+        # Rejected positions are recomputed with different raw keys next round.
+        keys = (
+            (1000 * (step + 1) + torch.arange(draft_tokens * 2)).float().view(-1, 1, 2)
+        )
+        ring[slots(positions, length + draft_tokens)] = keys
+        ends = positions[(positions + 1) % ratio == 0]
+        members = build_group_ring_slots(
+            req_pool_indices=reqs,
+            group_end_positions=ends,
+            sequence_ids=torch.zeros(len(ends), dtype=torch.long),
+            compress_ratio=ratio,
+            ring_size=ring_size,
+        )
+        compressed = average_pool_qsa_keys(ring[members])
+        committed = torch.cat((committed, keys[:accepted]))
+        for end, key in zip(ends.tolist(), compressed):
+            if end < len(committed):
+                expected = committed[end + 1 - ratio : end + 1].mean(dim=0)
+                torch.testing.assert_close(key, expected, rtol=0, atol=0)
+                checked += 1
+    assert checked > 0
+
+
 def test_qsa_target_verify_rejects_branching_speculation():
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
     backend.compress_ratio = 4
@@ -523,8 +698,7 @@ def test_qsa_target_verify_rejects_branching_speculation():
         assert "topk=1" in str(exc)
     else:
         raise AssertionError("QSA target verification must reject tree branches")
-    # The pending-group ring keys state by position % ratio: a verify window
-    # wider than the ratio would collide within one forward.
+    # Wider windows remain unsupported independently of the pending-ring size.
     try:
         backend._require_chain_speculation(
             ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
@@ -907,6 +1081,7 @@ class _FakeQSAPool:
     qsa_index_head_dim = 128
     qsa_compressed_page_size = 64
     qsa_compress_ratio = COMPRESS_RATIO
+    qsa_ring_size = COMPRESS_RATIO
     qsa_token_topk = TOKEN_TOPK
     qsa_block_topk = BLOCK_TOPK
 
@@ -1036,7 +1211,7 @@ class _DispatchIndexer:
 
 
 class _DispatchMetadata:
-    token_to_kv_pool = None
+    token_to_kv_pool = SimpleNamespace(qsa_ring_size=COMPRESS_RATIO)
     out_cache_loc = None
     compress_member_rows = None
     decode_logical_positions = None
@@ -1467,8 +1642,9 @@ def test_qsa_mtp_step_out_cache_loc_matches_draft_forward_layout():
     assert torch.equal(backend._step_out_cache_loc(fb, 0), flat)
 
 
+@pytest.mark.parametrize("ring_size", [4, 8])
 @pytest.mark.parametrize("max_pages", [32, 129, 2048, 8193])
-def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
+def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages, ring_size):
     """For decode rows and target-verify fan-out (boundary and non-boundary),
     replay kernels and the host refresh must build identical graph buffers."""
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
@@ -1478,6 +1654,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = ring_size
         # compressed slots per full-KV page (page 64 tokens / ratio 4)
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
@@ -1646,6 +1823,7 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = ratio
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
 
@@ -1783,9 +1961,10 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
     )
 
 
+@pytest.mark.parametrize("ring_size", [4, 8])
 @pytest.mark.parametrize("bs", [1, 3, 128])
 @pytest.mark.parametrize("padding", [0, 1])
-def test_qsa_draft_metadata_multi_step_graph(bs, padding):
+def test_qsa_draft_metadata_multi_step_graph(bs, padding, ring_size):
     from types import SimpleNamespace
 
     from sglang.srt.layers.attention.qsa.graph_metadata import (
@@ -1795,7 +1974,9 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
     )
 
     pages, ratio, full_page = 129, 4, 64
-    pool = SimpleNamespace(qsa_compress_ratio=ratio, qsa_compressed_page_size=16)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=ratio, qsa_ring_size=ring_size, qsa_compressed_page_size=16
+    )
     table = torch.arange(
         (bs + 2) * pages * full_page, dtype=torch.int32, device="cuda"
     ).reshape(bs + 2, -1)
