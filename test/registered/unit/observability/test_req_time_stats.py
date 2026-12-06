@@ -128,6 +128,33 @@ class TestConvertToGenAiSpanAttrs(CustomTestCase):
         )
 
 
+class TestInitTraceCtx(CustomTestCase):
+    def test_health_checks_are_not_traced(self):
+        """In sync and async tracing alike, a health check gets no trace
+        context and a normal request gets the one of the mode in use."""
+        for async_tracing, matching_name, other_name in (
+            (False, "TraceReqContext", "TraceReqContextAsync"),
+            (True, "TraceReqContextAsync", "TraceReqContext"),
+        ):
+            with (
+                self.subTest(async_tracing=async_tracing),
+                mock.patch.object(
+                    rts, "is_async_tracing_available", return_value=async_tracing
+                ),
+                mock.patch.object(rts, matching_name) as matching,
+                mock.patch.object(rts, other_name) as other,
+            ):
+                stats = rts.APIServerReqTimeStats()
+                stats.init_trace_ctx(rid="HEALTH_CHECK_1f2e", bootstrap_room=None)
+                self.assertIsInstance(stats.trace_ctx, rts.TraceNullContext)
+                matching.assert_not_called()
+                other.assert_not_called()
+
+                stats.init_trace_ctx(rid="req-1", bootstrap_room=None)
+                self.assertIs(stats.trace_ctx, matching.return_value)
+                other.assert_not_called()
+
+
 class TestSetFinishedTimeSpanAttrs(CustomTestCase):
     def _tracing_stats(self) -> rts.APIServerReqTimeStats:
         stats = rts.APIServerReqTimeStats()
