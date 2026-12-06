@@ -1,4 +1,4 @@
-"""DeepSeek MoE transport isolates overlapping microbatches."""
+"""DeepSeek MoE transport tests."""
 
 import unittest
 from types import SimpleNamespace
