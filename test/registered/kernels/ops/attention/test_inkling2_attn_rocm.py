@@ -9,7 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
-register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=50, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
@@ -541,6 +541,273 @@ def test_verify_indptrs_matches_torch(bs, dtype, window):
     assert lens.dtype == ref_lens.dtype and torch.equal(lens, ref_lens)
     assert start.dtype == ref_start.dtype and torch.equal(start, ref_start)
     assert torch.equal(win, ref_win) and torch.equal(offsets, ref_offsets)
+
+
+# ===== split-KV decode (inkling2_decode_split_hip) =====
+
+
+def _split_decode_problem(kv_lens, seed, heads=H, kv_heads=HKV):
+    torch.manual_seed(seed)
+    batch, total = len(kv_lens), sum(kv_lens)
+    k_buf = torch.randn(total + 7, kv_heads, D, device="cuda", dtype=torch.bfloat16)
+    v_buf = torch.randn_like(k_buf)
+    kvp = torch.tensor(
+        [0, *torch.tensor(kv_lens).cumsum(0).tolist()], device="cuda", dtype=torch.int32
+    )
+    kvi = torch.randperm(total + 7, device="cuda")[:total].long()
+    q = torch.randn(batch, heads, D, device="cuda", dtype=torch.bfloat16) * 2
+    bias = torch.randn(batch, heads, EXT, device="cuda", dtype=torch.bfloat16)
+    # strided gate and sinks, as the qkvr split hands them over
+    gate = torch.randn(batch, 3 * heads * D, device="cuda", dtype=torch.bfloat16)[
+        :, heads * D : 2 * heads * D
+    ]
+    sinks = torch.randn(batch, 2 * heads, device="cuda", dtype=torch.bfloat16)[
+        :, :heads
+    ]
+    return q, k_buf, v_buf, kvp, kvi, bias, gate, sinks
+
+
+def _split_decode_reference(q, k_buf, v_buf, kvp, kvi, bias, gate, sinks):
+    out = []
+    heads, group = q.shape[1], q.shape[1] // k_buf.shape[1]
+    for b in range(q.shape[0]):
+        idx = kvi[kvp[b] : kvp[b + 1]]
+        k = k_buf[idx].double().repeat_interleave(group, 1)
+        v = v_buf[idx].double().repeat_interleave(group, 1)
+        n = k.shape[0]
+        dist = torch.arange(n - 1, -1, -1, device=q.device)
+        bb = torch.where(dist < EXT, bias[b].double()[:, dist.clamp(max=EXT - 1)], 0.0)
+        s = torch.einsum("hd,nhd->hn", q[b].double(), k) * D**-0.5 + bb
+        lse = torch.logsumexp(s, -1)
+        o = torch.einsum("hn,nhd->hd", torch.softmax(s, -1), v)
+        g = (
+            torch.sigmoid(gate[b].double().view(heads, D))
+            * torch.sigmoid(lse - sinks[b].double())[:, None]
+        )
+        out.append(o * g)
+    return torch.stack(out)
+
+
+def _split_decode(
+    q, k_buf, v_buf, kvp, kvi, bias, gate, sinks, num_splits, num_stages=1
+):
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
+        split_decode_attention,
+    )
+
+    o = torch.empty(q.shape, device="cuda", dtype=torch.bfloat16)
+    return split_decode_attention(
+        q=q,
+        k_buf=k_buf,
+        v_buf=v_buf,
+        o=o,
+        kv_indptr=kvp,
+        kv_indices=kvi,
+        rel_bias=bias,
+        gate=gate,
+        sinks=sinks,
+        sm_scale=D**-0.5,
+        num_splits=num_splits,
+        num_stages=num_stages,
+    )
+
+
+def _gated_decode_attention_fwd(q, k_buf, v_buf, kvp, kvi, bias, gate, sinks, splits=8):
+    from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
+    from sglang.kernels.ops.attention.score_mod import relative_bias_score_mod
+
+    batch, heads = q.shape[:2]
+    o = torch.empty(q.shape, device="cuda", dtype=torch.bfloat16)
+    decode_attention_fwd(
+        q,
+        k_buf,
+        v_buf,
+        o,
+        kvp,
+        kvi,
+        torch.empty(batch, heads, splits, D, device="cuda"),
+        torch.empty(batch, heads, splits, device="cuda"),
+        torch.full((batch,), splits, device="cuda", dtype=torch.int32),
+        splits,
+        D**-0.5,
+        1.0,
+        1.0,
+        score_mod=relative_bias_score_mod,
+        aux_tensors=[bias],
+        gate_sink=(gate, sinks),
+    )
+    return o
+
+
+# key counts below, at and across one 64-key block, the window, and beyond the extent
+SPLIT_DECODE_KV_LENS = [
+    (1,),
+    (5, 63, 64, 65),
+    (1024, 700, 3, 1024),
+    (3000, 1, 2048, 9000),
+]
+
+
+@pytest.mark.parametrize("kv_lens", SPLIT_DECODE_KV_LENS)
+@pytest.mark.parametrize("num_splits", [1, 4, 17, 128])
+def test_split_decode_matches_reference(kv_lens, num_splits):
+    args = _split_decode_problem(kv_lens, seed=len(kv_lens) + num_splits)
+    ref = _split_decode_reference(*args)
+    out = _split_decode(*args, num_splits=num_splits)
+    assert not out.isnan().any()
+    # bf16 output: one rounding of an O(1) value
+    assert _rel(out, ref) < 5e-3
+    # the path it replaces lands within the same bound of it
+    assert _rel(out, _gated_decode_attention_fwd(*args)) < 5e-3
+
+
+@pytest.mark.parametrize("heads, kv_heads", [(16, 4), (64, 8)])
+@pytest.mark.parametrize("batch", [16, 17])
+def test_split_decode_gqa_groups(heads, kv_heads, batch):
+    """Several KV heads (query groups of 4 and 8), at and past the 16-request
+    threshold, with key counts mixing short window-style lists and long ones."""
+    kv_lens = [(5, 64, 300, 1500)[i % 4] for i in range(batch)]
+    args = _split_decode_problem(kv_lens, seed=batch, heads=heads, kv_heads=kv_heads)
+    ref = _split_decode_reference(*args)
+    for num_splits in (1, 13):
+        for num_stages in (1, 2):
+            out = _split_decode(*args, num_splits=num_splits, num_stages=num_stages)
+            assert _rel(out, ref) < 5e-3, (num_splits, num_stages, _rel(out, ref))
+    assert _rel(_gated_decode_attention_fwd(*args), ref) < 5e-3
+
+
+def test_plan_splits():
+    """Two programs per CU over the batch, at least one split, at most 128 on global
+    layers and one 64-key block of the window per split on window layers."""
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import plan_splits
+
+    def plan(batch, is_window=False, extent=1024, kv_heads=1):
+        return plan_splits(
+            is_window=is_window,
+            batch=batch,
+            kv_heads=kv_heads,
+            extent=extent,
+            num_cus=256,
+        )
+
+    assert [plan(b) for b in (1, 4, 16, 64, 512, 4096)] == [128, 128, 32, 8, 1, 1]
+    assert plan(1, is_window=True, extent=1024) == 17
+    assert plan(1, is_window=True, extent=128) == 3
+    assert plan(64, is_window=True) == 8
+    # the work is requests x KV heads
+    assert plan(16, kv_heads=4) == plan(64) == 8
+
+
+@pytest.mark.parametrize("window", [None, 512])
+def test_forward_split_decode_graph_replay(window):
+    """The backend entry, captured once at 16 requests, replays new KV lengths, key
+    slots and queries like an eager call: the split count depends only on the batch,
+    and the FP32 partials it allocates during capture come from the graph's pool."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention.triton_backend_hip import forward_split_decode
+
+    bs, pool, heads, kv_heads = 16, 40_000, 16, 4
+    g = torch.Generator(device="cuda").manual_seed(0)
+    k_buf = torch.randn(
+        pool, kv_heads, D, device="cuda", dtype=torch.bfloat16, generator=g
+    )
+    v_buf = torch.randn(
+        pool, kv_heads, D, device="cuda", dtype=torch.bfloat16, generator=g
+    )
+    kv = SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf)
+    backend = SimpleNamespace(
+        kv_layers=SimpleNamespace(read=lambda layer_id: kv),
+        device_core_count=torch.cuda.get_device_properties(0).multi_processor_count,
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        sliding_window_size=window,
+        tp_q_head_num=heads,
+        tp_k_head_num=kv_heads,
+        qk_head_dim=D,
+        v_head_dim=D,
+        scaling=D**-0.5,
+    )
+    q = torch.empty(bs, heads * D, device="cuda", dtype=torch.bfloat16)
+    o = torch.empty_like(q)
+    kv_indptr = torch.zeros(bs + 1, device="cuda", dtype=torch.int32)
+    kv_indices = torch.zeros(pool, device="cuda", dtype=torch.int64)
+    bias = torch.empty(bs, heads, EXT, device="cuda", dtype=torch.bfloat16)
+    gate = torch.empty(bs, heads * D, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.empty(bs, heads, device="cuda", dtype=torch.bfloat16)
+
+    def fill(lens):
+        q.copy_(torch.randn(q.shape, device="cuda", generator=g))
+        bias.copy_(torch.randn(bias.shape, device="cuda", generator=g))
+        gate.copy_(torch.randn(gate.shape, device="cuda", generator=g))
+        sinks.copy_(torch.randn(sinks.shape, device="cuda", generator=g))
+        kv_indptr[1:] = torch.tensor(lens, device="cuda").cumsum(0)
+        kv_indices[: sum(lens)] = torch.randperm(pool, device="cuda", generator=g)[
+            : sum(lens)
+        ]
+
+    def run(out):
+        return forward_split_decode(
+            backend,
+            q=q,
+            o=out,
+            layer=layer,
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            rel_bias=bias,
+            gate_sink=(gate, sinks),
+        )
+
+    fill([64] * bs)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(o)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(o)
+    mixed = [(1, 63, 64, 65, 1500)[i % 5] for i in range(bs)]
+    for lens in ([1] * bs, [2000] * bs, mixed, [0] + mixed[1:]):
+        fill(lens)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = run(torch.empty_like(o))
+        assert torch.equal(o, eager) and not o.isnan().any()
+        # a row without keys (never a real decode request) only needs to stay finite
+        rows = [i for i, n in enumerate(lens) if n]
+        ref = _split_decode_reference(
+            q.view(bs, heads, D), k_buf, v_buf, kv_indptr, kv_indices, bias, gate, sinks
+        )
+        assert _rel(o.view(bs, heads, D)[rows], ref[rows]) < 5e-3
+
+
+def test_split_decode_deterministic():
+    args = _split_decode_problem((3000, 1, 2048, 9000, 64), seed=7)
+    a = _split_decode(*args, num_splits=32)
+    b = _split_decode(*args, num_splits=32)
+    assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("kv_lens", SPLIT_DECODE_KV_LENS)
+@pytest.mark.parametrize("num_splits", [1, 17, 128])
+def test_split_decode_pipelined_matches(kv_lens, num_splits):
+    """The pipelined key loop (num_stages 2, the backend's setting) changes only the
+    schedule of the key loop: same reference bound, and within one bf16 ulp of the
+    unpipelined kernel at the output's scale."""
+    args = _split_decode_problem(kv_lens, seed=len(kv_lens) + num_splits)
+    ref = _split_decode_reference(*args)
+    one = _split_decode(*args, num_splits=num_splits, num_stages=1)
+    two = _split_decode(*args, num_splits=num_splits, num_stages=2)
+    assert not two.isnan().any()
+    assert _rel(two, ref) < 5e-3
+    # Within 1 bf16 ulp at the output's scale; elementwise, outputs near zero can
+    # differ by more ulps (even in sign) after the different FP32 accumulation order.
+    assert (two.float() - one.float()).abs().max() <= 2**-7 * one.float().abs().max()
+    # measured rel <= 9e-5 (the FP32 accumulation order only)
+    assert _rel(two, one) < 2e-4, _rel(two, one)
+    assert torch.equal(two, _split_decode(*args, num_splits=num_splits, num_stages=2))
 
 
 if __name__ == "__main__":

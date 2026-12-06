@@ -2708,6 +2708,28 @@ class TritonAttnBackend(AttentionBackend):
             kv_indptr = self.forward_metadata.kv_indptr
             kv_indices = self.forward_metadata.kv_indices
 
+        if _is_hip and _hip.takes_split_decode(
+            self,
+            q=q,
+            layer=layer,
+            forward_batch=forward_batch,
+            rel_bias=rel_bias,
+            gate_sink=gate_sink,
+            return_lse=return_lse,
+            logits_soft_cap=logits_soft_cap,
+            sinks=sinks,
+        ):
+            return _hip.forward_split_decode(
+                self,
+                q=q,
+                o=o,
+                layer=layer,
+                kv_indptr=kv_indptr,
+                kv_indices=kv_indices,
+                rel_bias=rel_bias,
+                gate_sink=gate_sink,
+            )
+
         if _is_hip and self.enable_deterministic and rel_bias is not None:
             return _hip.forward_decode_unified(
                 self,
