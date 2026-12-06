@@ -210,6 +210,81 @@ def load_kv_cache_scales(*, model, kv_cache_dtype: str, device: str) -> None:
             )
 
 
+def _scalar_scale(value) -> float:
+    # Ordinary FP8 uses 1.0 when no explicit scale is present.
+    if value is None:
+        return 1.0
+
+    if isinstance(value, torch.Tensor):
+        if value.numel() != 1:
+            raise ValueError(
+                "Scalar KV scale fingerprinting requires scalar scales."
+            )
+        value = value.detach().cpu().item()
+
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Invalid KV cache scale: {value}")
+
+    return value
+
+
+def get_kv_cache_scale_fingerprint(
+    model,
+    *,
+    kv_cache_dtype: str,
+) -> str | None:
+    # Scope: ordinary E4M3 KV with per-layer scalar calibration.
+    if kv_cache_dtype != "fp8_e4m3":
+        return None
+
+    records = []
+
+    for module_name, module in model.named_modules():
+        if not isinstance(module, RadixAttention):
+            continue
+
+        scales = []
+
+        for name in ("k_scale", "v_scale"):
+            device_value = _scalar_scale(getattr(module, name, None))
+
+            host_value = getattr(module, f"{name}_float", None)
+            if host_value is None:
+                host_value = device_value
+            else:
+                host_value = _scalar_scale(host_value)
+
+            # Record both representations used by the current implementation.
+            scales.append(
+                (name, device_value.hex(), host_value.hex())
+            )
+
+        records.append(
+            (module.layer_id, module_name, scales)
+        )
+
+    if not records:
+        return None
+
+    records.sort(key=lambda item: (item[0], item[1]))
+
+    descriptor = {
+        "schema": "ordinary-fp8-kv-scales-v1",
+        "dtype": kv_cache_dtype,
+        "layers": records,
+    }
+
+    encoded = json.dumps(
+        descriptor,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+
+    return "kvscale-v1-" + hashlib.sha256(encoded).hexdigest()
+
+
 def resolve_sliding_window_size(model, model_config: ModelConfig) -> int | None:
     # Parse other args
     sliding_window_size = None
