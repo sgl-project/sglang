@@ -3,9 +3,11 @@ a draft quantized differently from the target answers with its own method."""
 
 import tempfile
 import unittest
+from unittest import mock
 
 from transformers import LlamaConfig
 
+from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.model_execution import (
@@ -176,6 +178,38 @@ class TestFlashRlQuantization(CustomTestCase):
             ).quantization,
             "fp8",
         )
+
+    def test_load_format_is_matched_as_the_load_config_normalizes_it(self):
+        # LoadConfig lowercases a string format before picking the loader.
+        for spelling in ("FLASH_RL", "Flash_RL", LoadFormat.FLASH_RL):
+            with self.subTest(spelling=spelling):
+                config = ModelConfig(model_path=self.checkpoint, load_format=spelling)
+                self.assertEqual(config.quantization, "fp8")
+                loader = get_model_loader(LoadConfig(load_format=spelling), config)
+                self.assertIsInstance(loader, QuantizedRLModelLoader)
+
+    def test_a_format_the_path_replaces_does_not_decide_the_method(self):
+        # An object-store URI streams and a remote URL loads remotely whatever
+        # --load-format names. A config built before the load-format hook
+        # declares that must already answer for the final format.
+        self.assertEqual(
+            load_format_forced_by_path("s3://bucket/model"), "runai_streamer"
+        )
+        self.assertEqual(
+            load_format_forced_by_path("gs://bucket/model"), "runai_streamer"
+        )
+        self.assertIsNone(load_format_forced_by_path(self.checkpoint))
+        with mock.patch(
+            "sglang.srt.arg_groups.model_path_hook.load_format_forced_by_path",
+            return_value="runai_streamer",
+        ):
+            self.assertIsNone(self._model_config(load_format="flash_rl").quantization)
+            # A draft named no format of its own: it follows the target's.
+            self.assertIsNone(
+                self._model_config(
+                    is_draft_model=True, load_format="flash_rl"
+                ).quantization
+            )
 
     def test_entry_and_loader_agree_on_the_resolved_method(self):
         model_config = self._model_config(load_format="flash_rl")

@@ -1135,12 +1135,23 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        # The format the role loads with once resolution finishes. A config
+        # built before the load-format hook runs must not answer with a format
+        # the path is about to replace, so the path's rule is applied here too.
         # A draft loads with its own format when one is named, else the target's.
-        load_format = (
-            (cfg.speculative_draft_load_format or cfg.load_format)
-            if is_draft_model
-            else cfg.load_format
-        )
+        from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path
+
+        load_format = load_format_forced_by_path(cfg.model_path) or cfg.load_format
+        if is_draft_model:
+            draft_path = cfg.speculative_draft_model_path
+            draft_forced = (
+                "runai_streamer"
+                if draft_path is not None and is_runai_obj_uri(draft_path)
+                else None
+            )
+            load_format = (
+                cfg.speculative_draft_load_format or draft_forced or load_format
+            )
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -2277,6 +2288,9 @@ class ModelConfig:
         """A load format that quantizes an unquantized checkpoint itself
         decides the method the model is built with: ``flash_rl`` serves it
         with native FP8."""
+        # Compared as ``LoadConfig`` normalizes it: a string in any case.
+        if isinstance(load_format, str):
+            load_format = load_format.lower()
         if load_format == LoadFormat.FLASH_RL and not self.quantization:
             logger.info(
                 "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
