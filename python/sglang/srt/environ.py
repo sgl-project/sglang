@@ -972,6 +972,11 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # PD prefill + write_back: Full-leaf eviction backups (D2H) wait only for
+    # work issued before the in-flight forward; 0 waits for that forward too.
+    SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE = EnvBool(True)
+    # Also apply the relaxed fence under pipeline parallelism (needs the flag above).
+    SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE_PP = EnvBool(False)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
