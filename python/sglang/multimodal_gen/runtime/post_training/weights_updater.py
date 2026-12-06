@@ -174,7 +174,9 @@ def _validate_weight_files(
     return weights_map, missing
 
 
-def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
+def _load_weights_into_module(
+    module: torch.nn.Module, weights_iter, *, from_disk: bool = False
+) -> None:
     """Load weights into a module, handling offload-managed parameters.
 
     For offloaded modules, updates CPU buffers directly via
@@ -192,15 +194,19 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     """
     with torch.inference_mode():
         restore_weight_snapshot(module)
-        model_params = dict(module.named_parameters())
-        weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
-
         offload_managers: list = []
         if is_layerwise_offloaded_module(module):
             offload_managers = [
                 m for m in module.layerwise_offload_managers if m.enabled
             ]
 
+        if from_disk and not offload_managers:
+            disk_loader = getattr(module, "load_weights_for_disk_refit", None)
+            if disk_loader is not None and disk_loader(weights_iter):
+                return
+
+        model_params = dict(module.named_parameters())
+        weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
         if offload_managers:
             entries = list(weights_iter)
             if any(shard_id is not None for _, _, shard_id in entries):
@@ -482,7 +488,7 @@ class WeightsUpdater:
         for module_name, module in modules_to_update:
             try:
                 weights_iter = _get_weights_iter(weights_map[module_name])
-                _load_weights_into_module(module, weights_iter)
+                _load_weights_into_module(module, weights_iter, from_disk=True)
                 updated_modules.append(module_name)
             except Exception as e:
                 rollback_list = updated_modules + [module_name]
@@ -524,7 +530,7 @@ class WeightsUpdater:
             if not weights_dir.exists():
                 continue
             weights_iter = _get_weights_iter(str(weights_dir))
-            _load_weights_into_module(module, weights_iter)
+            _load_weights_into_module(module, weights_iter, from_disk=True)
 
     def update_weights_from_tensor(
         self,
