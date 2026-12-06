@@ -306,6 +306,26 @@ class TestFastInputLogprobs(CustomTestCase):
         self.assertEqual(got_i[0].tolist(), [3, 7, 500])
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_fused_top1_across_blocks(self):
+        from sglang.srt.layers.logsumexp import row_logsumexp, row_logsumexp_topk
+
+        block = 16384
+        # Strided columns, a partial final block, and both intra- and
+        # inter-block ties. An all-masked row still picks a real index.
+        logits = torch.full((4, 2 * (block + 3)), float("-inf"), device="cuda")[:, ::2]
+        logits[0, [4, block // 2, block + 1]] = 5
+        logits[1, 1] = 1
+        logits[1, [block, block + 2]] = 2
+        logits[3, [block + 1, block + 2]] = float("inf")
+
+        got_max, got_log_sum, got_values, got_indices = row_logsumexp_topk(logits, 1)
+        ref_max, ref_log_sum = row_logsumexp(logits)
+        self.assertTrue(torch.equal(got_max, ref_max))
+        self.assertTrue(torch.equal(got_log_sum, ref_log_sum))
+        self.assertEqual(got_indices[:, 0].tolist(), [4, block, 0, block + 1])
+        self.assertTrue(torch.equal(got_values[:, 0], ref_max))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fused_topk_inf_rows(self):
         from sglang.srt.layers.logsumexp import row_logsumexp_topk
 

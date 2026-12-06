@@ -222,8 +222,13 @@ def _row_logsumexp_topk_kernel(
             avail2 = avail2 & (i2 != cand_idxs[:, None])
 
             cand_keys = _pack_key(cand_vals, cand_idxs)
-            go = tl.max(cand_keys) > kth_key
-            if go:
+            if K == 1:
+                # The best segment candidate is already the block's top-1.
+                kth_key = tl.maximum(kth_key, tl.max(cand_keys))
+                go = False
+            else:
+                go = tl.max(cand_keys) > kth_key
+            if K > 1 and go:
                 # Sorted-sequence merge: max(A, reverse(B)) holds exactly the
                 # top-K_PAD of the union (both inputs sorted descending, keys
                 # distinct), then re-sort. Compare-exchange networks only; no
@@ -235,13 +240,19 @@ def _row_logsumexp_topk_kernel(
 
     tl.store(out_max_ptr + row, m_i)
     tl.store(out_log_sum_ptr + row, tl.log(l_i))
-    out_mask = slots < K
-    tl.store(out_top_vals_ptr + row * K + slots, _unpack_val(run_keys), mask=out_mask)
-    tl.store(
-        out_top_idx_ptr + row * K + slots,
-        _unpack_idx(run_keys).to(tl.int64),
-        mask=out_mask,
-    )
+    if K == 1:
+        tl.store(out_top_vals_ptr + row, _unpack_val(kth_key))
+        tl.store(out_top_idx_ptr + row, _unpack_idx(kth_key).to(tl.int64))
+    else:
+        out_mask = slots < K
+        tl.store(
+            out_top_vals_ptr + row * K + slots, _unpack_val(run_keys), mask=out_mask
+        )
+        tl.store(
+            out_top_idx_ptr + row * K + slots,
+            _unpack_idx(run_keys).to(tl.int64),
+            mask=out_mask,
+        )
 
 
 def row_logsumexp_topk(
