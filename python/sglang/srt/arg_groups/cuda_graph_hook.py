@@ -403,6 +403,9 @@ def _unpersisted_feature(cfg: Any) -> Optional[str]:
         return "--debug-cuda-graph"
     if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
         return "graph dedup (SGLANG_ENABLE_CUDA_GRAPH_DEDUP)"
+    if envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.get():
+        # It runs its own FlashInfer tuning pass.
+        return "the PCIe IPC all-reduce (SGLANG_ENABLE_PCIE_IPC_ALLREDUCE)"
     return None
 
 
