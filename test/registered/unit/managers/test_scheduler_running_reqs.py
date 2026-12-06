@@ -1,3 +1,4 @@
+import time
 import unittest
 from array import array
 from collections import deque
@@ -22,6 +23,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.lora.eviction_policy import LRUEvictionPolicy
+from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
@@ -630,6 +632,48 @@ class TestPendingPrefillAdmission(CustomTestCase):
         self.assertFalse(s.running_batch.batch_is_full)
         self.assertEqual(s.req_to_token_pool.available_size(), 1)
 
+    def _enable_lora(self, *, slots, pinned=(), overlap=True):
+        """Adapter A loaded in a pool of `slots`; returns the per-slot weights."""
+        s = self.s
+        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool.max_loras_per_batch = slots
+        pool.uid_to_buffer_id = {"A": 0}
+        pool.buffer_id_to_uid = ["A", *[None] * (slots - 1)]
+        pool.eviction_policy = LRUEvictionPolicy()
+        pool.eviction_policy.mark_used("A")
+        weights = list(pool.buffer_id_to_uid)
+        pool.load_lora_weight_to_buffer = lambda uid, index, *args: weights.__setitem__(
+            index, uid
+        )
+        manager = LoRAManager.__new__(LoRAManager)
+        manager.device = "cpu"
+        manager.memory_pool = pool
+        manager.max_loras_per_batch = slots
+        manager.num_pinned_loras = len(pinned)
+        manager.lora_refs = {
+            uid: SimpleNamespace(pinned=uid in pinned) for uid in ("A", "B")
+        }
+        manager.loras = {}
+        manager.lora_modules = []
+        manager.embed_tokens_module = manager.lm_head_module = None
+        manager.pending_lora_load_events = {}
+        manager._notify_lora_slots_updated = Mock()
+        s.tp_worker.model_runner.lora_manager = manager
+        s.enable_lora = True
+        s.enable_lora_overlap_loading = overlap
+        s.lora_drainer = None
+        device = MagicMock()
+        device.Event.return_value.query.return_value = True
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.lora.lora_overlap_loader.torch.get_device_module",
+                return_value=device,
+            ),
+        )
+        s.lora_overlap_loader = LoRAOverlapLoader(manager)
+        return weights
+
     def _check_one_slot_lora(
         self,
         *,
@@ -673,61 +717,32 @@ class TestPendingPrefillAdmission(CustomTestCase):
         if finished:
             a.finish_outside_step(FINISH_ABORT())
         move([b], s.waiting_queue)
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 1
-        pool.uid_to_buffer_id = {"A": 0}
-        pool.buffer_id_to_uid = ["A"]
-        pool.eviction_policy = LRUEvictionPolicy()
-        pool.eviction_policy.mark_used("A")
-        weights = ["A"]
-        pool.load_lora_weight_to_buffer = lambda uid, index, *args: weights.__setitem__(
-            index, uid
+        weights = self._enable_lora(slots=1)
+        self.assertEqual(
+            self._admit(), [a] if chunked and not abort_before_result else []
         )
-        manager = LoRAManager.__new__(LoRAManager)
-        manager.device = "cpu"
-        manager.memory_pool = pool
-        manager.max_loras_per_batch = 1
-        manager.num_pinned_loras = 0
-        manager.lora_refs = {uid: SimpleNamespace(pinned=False) for uid in ("A", "B")}
-        manager.loras = {}
-        manager.lora_modules = []
-        manager.embed_tokens_module = manager.lm_head_module = None
-        manager.pending_lora_load_events = {}
-        manager._notify_lora_slots_updated = Mock()
-        device = MagicMock()
-        device.Event.return_value.query.return_value = True
-        s.enable_lora = s.enable_lora_overlap_loading = True
-        s.lora_drainer = None
-        with patch(
-            "sglang.srt.lora.lora_overlap_loader.torch.get_device_module",
-            return_value=device,
-        ):
-            s.lora_overlap_loader = LoRAOverlapLoader(manager)
-            self.assertEqual(
-                self._admit(), [a] if chunked and not abort_before_result else []
+        self.assertEqual(weights, ["A"])
+        self.assertEqual(a.inflight_steps, 1)
+        if not abort_before_result:
+            self.assertIs(a.owner_list, s.prefill_launched_reqs)
+        self._embedding_processor(generation=generation)
+        result = (
+            GenerationBatchResult(
+                logits_output=LogitsProcessorOutput(next_token_logits=None),
+                next_token_ids=torch.tensor([2]),
             )
-            self.assertEqual(weights, ["A"])
-            self.assertEqual(a.inflight_steps, 1)
-            if not abort_before_result:
-                self.assertIs(a.owner_list, s.prefill_launched_reqs)
-            self._embedding_processor(generation=generation)
-            result = (
-                GenerationBatchResult(
-                    logits_output=LogitsProcessorOutput(next_token_logits=None),
-                    next_token_ids=torch.tensor([2]),
-                )
-                if generation
-                else EmbeddingBatchResult(embeddings=torch.tensor([[1.0, 2.0]]))
-            )
-            s.process_batch_result(submitted, result)
-            if generation:
-                self.assertEqual(list(a.output_ids), [2])
-            if (chunked and not abort_before_result) or generation:
-                # A middle chunk retains its row until a deferred abort.
-                s.request_retirer.abort(a)
-            self.assertEqual(a.inflight_steps, 0)
-            self.assertEqual(self._admit(), [b])
-            self.assertEqual(weights, ["B"])
+            if generation
+            else EmbeddingBatchResult(embeddings=torch.tensor([[1.0, 2.0]]))
+        )
+        s.process_batch_result(submitted, result)
+        if generation:
+            self.assertEqual(list(a.output_ids), [2])
+        if (chunked and not abort_before_result) or generation:
+            # A middle chunk retains its row until a deferred abort.
+            s.request_retirer.abort(a)
+        self.assertEqual(a.inflight_steps, 0)
+        self.assertEqual(self._admit(), [b])
+        self.assertEqual(weights, ["B"])
         # Reset only the admitted boundary; it allocated no row.
         s.request_retirer.release(b, checkpoint=False)
 
@@ -749,6 +764,76 @@ class TestPendingPrefillAdmission(CustomTestCase):
 
     def test_chunk_result_keeps_its_lora_until_abort(self):
         self._check_one_slot_lora(chunked=True)
+
+    def _launch_score(self, req):
+        s = self.s
+        self._hold(req, s.prefill_launched_reqs)
+        batch = _batch([req], ForwardMode.EXTEND)
+        batch.is_prefill_only = True
+        s._on_step_launch(batch)
+        s.last_batch = batch
+        return batch.copy()
+
+    def _retire_score(self, submitted):
+        self._embedding_processor()
+        self.s.process_batch_result(
+            submitted, EmbeddingBatchResult(embeddings=torch.tensor([[1.0, 2.0]]))
+        )
+
+    def test_back_to_back_scores_cannot_starve_a_drain(self):
+        """Pending A scores must count toward the drainer, or a fresh A score
+        keeps reusing the one slot and B never gets it."""
+        s = self.s
+        a1, a2, a3, b = (_req(x) for x in ("a1", "a2", "a3", "B"))
+        for req in (a1, a2, a3):
+            req.lora_id = "A"
+            req.sampling_params.max_new_tokens = 0
+        b.lora_id = "B"
+        b.sampling_params.max_new_tokens = 1
+        weights = self._enable_lora(slots=1)
+        s.lora_drainer = LoRADrainer(max_loras_per_batch=1, max_wait_time_secs=0.0)
+        submitted_a1 = self._launch_score(a1)
+        move([b, a2], s.waiting_queue)
+        now = time.monotonic()
+        b.time_stats.wait_queue_entry_time = now - 10.0
+        a2.time_stats.wait_queue_entry_time = now
+        # A drains for B; a score ending no later than A's anchor may still join.
+        self.assertEqual(self._admit(), [a2])
+        self.assertEqual(s.lora_drainer.drained_adapter_to_drain["A"].anchor_req, a1)
+        # Reset the admitted boundary, then launch a2 with its row.
+        s.request_retirer.release(a2, checkpoint=False)
+        submitted_a2 = self._launch_score(a2)
+        self._retire_score(submitted_a1)
+        move([a3], s.waiting_queue)
+        a3.time_stats.wait_queue_entry_time = time.monotonic()
+        # The anchor is done, so A takes nothing new while a2 still holds its slot.
+        self.assertEqual(self._admit(), [])
+        self._retire_score(submitted_a2)
+        self.assertEqual(self._admit(), [b])
+        self.assertEqual(weights, ["B"])
+        s.request_retirer.release(b, checkpoint=False)
+
+    def test_unloaded_lora_leaves_protection_once_its_forward_is_fenced(self):
+        """A finished request's extra decode step can still name A after A is
+        unloaded; admitting pinned B must not look A up again."""
+        s = self.s
+        r, b = _req("r"), _req("B")
+        r.lora_id, b.lora_id = "A", "B"
+        b.sampling_params.max_new_tokens = 1
+        self._enable_lora(slots=2, pinned=("B",), overlap=False)
+        self._hold(r, s.running_reqs)
+        batch = _batch([r], ForwardMode.DECODE)
+        s._on_step_launch(batch)
+        s.last_batch = batch
+        _finish(r)
+        s.request_retirer.release(r, checkpoint=False)
+        self.assertIsNone(r.owner_list)
+        self.assertEqual(r.inflight_steps, 1)
+        # Scheduler.unload_lora_adapter fences the launched forward, then drops A.
+        del s.tp_worker.model_runner.lora_manager.lora_refs["A"]
+        move([b], s.waiting_queue)
+        self.assertEqual(self._admit(), [b])
+        s.request_retirer.release(b, checkpoint=False)
 
 
 class TestRunningReqsHooks(CustomTestCase):

@@ -4962,15 +4962,12 @@ class Scheduler(
 
             # Ownership survives a requested finish/abort until result retirement;
             # those forwards can still read their adapters on another stream.
-            running_loras.update(
-                req.lora_id
-                for reqs in (
-                    self.running_reqs,
-                    self.prefill_launched_reqs,
-                    self.chunked_reqs,
-                )
-                for req in reqs
-            )
+            owned_reqs = [
+                *self.running_reqs,
+                *self.prefill_launched_reqs,
+                *self.chunked_reqs,
+            ]
+            running_loras.update(req.lora_id for req in owned_reqs)
             # Chunk abort/retraction can drop ownership before a launched
             # step retires; filtering its batch must not drop this protection.
             running_loras.update(
@@ -4980,15 +4977,24 @@ class Scheduler(
                 for req in batch.launched_reqs
                 if req.inflight_steps > 0
             )
+            # Unloading fences the launched forwards before it drops the adapter,
+            # so an adapter no longer registered has nothing left to protect.
+            lora_manager = self.tp_worker.model_runner.lora_manager
+            running_loras = {
+                uid
+                for uid in running_loras
+                if uid is None or uid in lora_manager.lora_refs
+            }
 
             # Account for LoRAs that are already loaded in the adder, such as chunked requests
             running_loras.update(req.lora_id for req in adder.can_run_list)
 
             if self.lora_drainer:
-                lora_manager = self.tp_worker.model_runner.lora_manager
+                # Pending prefill-only requests hold their adapter's slot outside
+                # the running batch; the drainer must see them to drain it.
                 self.lora_drainer.update_draining_state(
                     self.waiting_queue,
-                    [*running_reqs, *adder.can_run_list],
+                    [*running_reqs, *owned_reqs, *adder.can_run_list],
                     pinned_loras=(
                         {
                             uid
