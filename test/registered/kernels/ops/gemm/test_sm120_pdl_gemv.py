@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Parity, row independence, and CUDA graph tests for the SM120 PDL GEMV."""
 
+import sys
+
 import pytest
 import torch
 
@@ -59,3 +61,7 @@ def test_pdl_gemv_cuda_graph(rows: int):
         captured = sm120_pdl_gemv(x, w)
     g.replay()
     assert torch.equal(captured, expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
