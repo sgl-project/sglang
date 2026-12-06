@@ -151,6 +151,10 @@ KIMI_K2_5_EAGLE3_MODEL_PATH = (
 )
 GLM_4_7_FLASH_MODEL_PATH = "/root/.cache/modelscope/hub/models/ZhipuAI/GLM-4.7-Flash"
 QWEN3_5_9B_MODEL_PATH = "/root/.cache/modelscope/hub/models/Qwen/Qwen3.5-9B"
+ORNITH_1_5_9B_MODEL_PATH = "/root/.cache/modelscope/hub/models/ornith-ai/Ornith-1.5-9B"
+ORNITH_1_5_35B_A3B_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/ornith-ai/Ornith-1.5-35B-A3B"
+)
 MOONLIGHT_16B_A3B_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/moonshotai/Moonlight-16B-A3B-Instruct"
 )
