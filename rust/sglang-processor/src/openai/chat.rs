@@ -616,6 +616,7 @@ pub fn lower_chat(
         },
         include_usage,
         continuous_usage_stats,
+        prompt_usage_at_start: false,
         settings: settings.clone(),
         tokenizer,
         created: now(),
@@ -1069,6 +1070,7 @@ pub struct ChatResponder {
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
+    prompt_usage_at_start: bool,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -1082,6 +1084,12 @@ pub struct ChatResponder {
 }
 
 impl ChatResponder {
+    pub fn include_prompt_usage_at_start(&mut self) {
+        self.prompt_usage_at_start = true;
+        self.continuous_usage_stats = false;
+        self.settings.enable_cache_report = true;
+    }
+
     /// `_handle_non_streaming_request` over a `/generate` response.
     pub fn unary(self, mut ret: Vec<GenerateResponse>) -> Option<Reply> {
         for item in &mut ret {
@@ -1226,7 +1234,14 @@ impl ChatResponder {
                 index,
                 json!({"reasoning_content": null, "role": "assistant", "content": ""}),
                 None,
-                None,
+                self.prompt_usage_at_start.then(|| {
+                    super::wire::usage(
+                        meta.prompt_tokens.into(),
+                        0,
+                        0,
+                        Some(meta.cached_tokens.into()),
+                    )
+                }),
             ));
         }
 

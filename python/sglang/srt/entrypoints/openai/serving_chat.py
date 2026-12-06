@@ -2435,7 +2435,16 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming chat completion request"""
-        wire_response = self.chat_wire.new_response(request, created=int(time.time()))
+        if (
+            raw_request is not None
+            and raw_request.headers.get("x-sgl-messages-stream") == "1"
+        ):
+            request._is_anthropic_messages = True
+        wire_response = (
+            chat_encoding_adapters.OPENAI_CHAT_WIRE
+            if request._is_anthropic_messages and self.chat_encoding_spec == "kimi_k3"
+            else self.chat_wire.new_response(request, created=int(time.time()))
+        )
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
         )
@@ -2577,10 +2586,6 @@ class OpenAIServingChat(OpenAIServingBase):
                     "reasoning_tokens", 0
                 )
                 cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
-                if kimi_messages:
-                    cached_tokens[index] = min(
-                        cached_tokens[index] or 0, prompt_tokens[index]
-                    )
                 hidden_states[index] = content["meta_info"].get("hidden_states", None)
                 routed_experts[index] = content["meta_info"].get("routed_experts", None)
                 cached_tokens_details[index] = content["meta_info"].get(
@@ -2679,7 +2684,9 @@ class OpenAIServingChat(OpenAIServingBase):
                                 prompt_tokens=prompt_tokens[index],
                                 completion_tokens=0,
                                 cached_tokens=PromptTokensDetails(
-                                    cached_tokens=cached_tokens[index]
+                                    cached_tokens=min(
+                                        cached_tokens[index] or 0, prompt_tokens[index]
+                                    )
                                 ),
                             ).model_dump()
                             if kimi_messages
@@ -2853,6 +2860,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 total_video_tokens = sum(
                     tok for idx, tok in video_tokens.items() if idx % request.n == 0
                 )
+                if kimi_messages:
+                    cached_tokens = {
+                        idx: min(count or 0, prompt_tokens[idx])
+                        for idx, count in cached_tokens.items()
+                    }
                 usage = UsageProcessor.calculate_streaming_usage(
                     prompt_tokens,
                     reasoning_tokens,
