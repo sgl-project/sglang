@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.common import storage_prefetch_end
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -681,11 +682,15 @@ class UnifiedCacheLinkerWrapper:
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
+        token_ids = req.full_untruncated_fill_ids
+        match_end = storage_prefetch_end(
+            self.cache, req, req._compute_max_prefix_len(len(token_ids))
+        )
         key = RadixKey.from_req(
             req,
-            req.full_untruncated_fill_ids,
+            token_ids,
             is_bigram=self.cache.tree_core.is_eagle,
-            limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+            limit=match_end,
         ).page_aligned(page)
         start = req.prefix_len
         last_hash = self.cache.get_last_hash_value(req.last_node)

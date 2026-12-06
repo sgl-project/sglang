@@ -574,6 +574,28 @@ class TestLinkerDevicePrefetch(CustomTestCase):
 
         assert self._match(cache, req).device_prefix_len == 6
 
+    def test_prefetch_stops_at_swa_reprefill_boundary(self):
+        """The prefetched SWA window must land at the reusable prefix endpoint."""
+        for async_lookup in (False, True):
+            with self.subTest(async_lookup=async_lookup):
+                cache, backend, req, _ = self._fixture(
+                    swa=True, async_lookup=async_lookup
+                )
+                cache.decoder_swa_bounded_replay = True
+
+                # Seven input tokens, a two-token SWA tail, and two-token pages
+                # make four tokens reusable. Publishing six would bind the
+                # only restored SWA window past the request's match boundary.
+                self._enqueue(cache, req)
+                backend.prefetch_futures[-1].set_result(True)
+                cache.linker.check_prefetch_events()
+                assert cache.pop_prefetch_loaded_span(req.cache_request_handle) == (
+                    4,
+                    0,
+                )
+                req.init_next_round_input(cache)
+                assert req.prefix_len == 4
+
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
             with self.subTest(mamba=mamba):
