@@ -508,7 +508,12 @@ class MediaArtifactCacheMixin:
         A feature in shared memory is also sent on a hit without another copy.
         """
         feature = artifact.feature
-        if not isinstance(feature, torch.Tensor) or feature.device.type != "cpu":
+        if (
+            not isinstance(feature, torch.Tensor)
+            or feature.device.type != "cpu"
+            # The cache would refuse it, so a copy would only be thrown away.
+            or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
+        ):
             return artifact
         owned = await asyncio.wrap_future(
             self.io_executor.submit(self._owned_feature, feature)
