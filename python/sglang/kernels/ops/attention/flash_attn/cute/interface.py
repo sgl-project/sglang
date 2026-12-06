@@ -369,6 +369,23 @@ def _resolve_causal_local_window(
     return causal, local, window_size_left, window_size_right
 
 
+def _clamp_local_window(
+    local, window_size_left, window_size_right, max_seqlen_q, max_seqlen_k
+):
+    """Clamp each local window side to the longest sequence it can see.
+
+    A left side of at least seqlen_k - 1, or a right side of at least seqlen_q - 1, masks nothing,
+    so clamping keeps the result. The kernels add the sides to positions in 32 bits
+    (block_info.py, mask.py), so an unclamped huge side such as 2**31 - 1 would wrap.
+    """
+    if local:
+        if window_size_left is not None:
+            window_size_left = min(window_size_left, max_seqlen_k)
+        if window_size_right is not None:
+            window_size_right = min(window_size_right, max_seqlen_q)
+    return window_size_left, window_size_right
+
+
 def _group_tile_bias(qhead_per_kvhead_packgqa=1):
     return 128
 
@@ -795,6 +812,15 @@ def _flash_attn_fwd(
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
         causal, window_size_left, window_size_right, mask_mod
     )
+    q_capacity = seqlen_q if cu_seqlens_q is None else total_q
+    k_capacity = (
+        page_table.shape[1] * page_size if page_table is not None else seqlen_k
+    )
+    # The kernels get the clamped sides. Config selection and rel_bias extent checks
+    # keep the window as given.
+    kernel_window_left, kernel_window_right = _clamp_local_window(
+        local, window_size_left, window_size_right, q_capacity, k_capacity
+    )
 
     requested_use_clc_scheduler = utils._get_use_clc_scheduler_default()
     requested_disable_2cta = utils._get_disable_2cta_default(is_fwd=True)
@@ -877,7 +903,7 @@ def _flash_attn_fwd(
         intra_wg_overlap = fwd_cfg.intra_wg_overlap
 
     if max_seqlen_q is None:
-        max_seqlen_q = seqlen_q if cu_seqlens_q is None else total_q
+        max_seqlen_q = q_capacity
     if max_seqlen_k is None:
         max_seqlen_k = seqlen_k
     if cu_seqlens_k is None and seqused_k is None:
@@ -1178,6 +1204,9 @@ def _flash_attn_fwd(
         tile_bias = (
             (seqlen_q_packgqa + 7) // 8 * 8 if seqlen_q_packgqa < tile_m else tile_m
         )
+    # Config selection and rel_bias extent checks are done; from here on the window
+    # only reaches the kernels, so use the clamped sides.
+    window_size_left, window_size_right = kernel_window_left, kernel_window_right
     if rel_bias is not None and rel_bias_presheared:
         # The caller already wrote the sheared layout this call's shear step
         # would produce: (round_up(total_q, tile_m), num_head, rel_extent + 256).
