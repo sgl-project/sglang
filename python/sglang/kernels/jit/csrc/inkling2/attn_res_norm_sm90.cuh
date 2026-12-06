@@ -20,7 +20,8 @@ namespace ptx = device::ptx;
 constexpr int32_t kVec = 8;  // bf16 per 16-byte access
 // Inkling 2 Small: 48 layers in blocks of 6, so the output norm sees 8 completed blocks.
 constexpr int32_t kMaxStack = 8;
-// Resident warps per SM the register cap is sized for (registers are split over 4 sub-partitions of 16K).
+// Warps per SM that __launch_bounds__ makes room for, the fastest on H100: with 9-warp CTAs, 3 CTAs at 72
+// registers (one query) and 2 at 96 (three queries; 72 spills).
 constexpr int32_t warps_per_sm(int32_t const n_q) {
   return n_q == 1 ? 32 : 24;
 }
@@ -39,10 +40,8 @@ SGL_DEVICE float unpack(u32x4_t const& v, int32_t const i) {
   return __uint_as_float(i % 2 == 0 ? v[i / 2] << 16 : v[i / 2] & 0xffff0000u);
 }
 
-/**
- * Sums each of v[0..M) over the warp and returns the total of v[lane / (32 / M)]: halving exchanges, then a
- * butterfly over the lanes that share an index, M - 1 + log2(32 / M) shuffles where one butterfly each takes 5 M.
- */
+// Returns, in every lane, the warp total of v[lane / (32 / M)]: halving exchanges, then a butterfly over the
+// lanes that share an index, M - 1 + log2(32 / M) shuffles in all.
 template <int32_t M>
 SGL_DEVICE float reduce_scatter(float (&v)[M], int32_t const lane) {
   static_assert(M >= 1 && M <= 32 && (M & (M - 1)) == 0);
@@ -63,20 +62,32 @@ SGL_DEVICE float reduce_scatter(float (&v)[M], int32_t const lane) {
   return sum;
 }
 
-// Stores v at `slot` of cluster CTA `peer` (this one included) and completes 4 bytes on that CTA's `bar`.
-SGL_DEVICE void st_async(float* slot, uint64_t* bar, uint32_t const peer, float const v) {
-  asm volatile(
-      "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];" ::"r"(ptx::mapa_shared(slot, peer)),
-      "r"(__float_as_uint(v)),
-      "r"(ptx::mapa_shared(bar, peer))
-      : "memory");
+// Stores v at `slot` of every CTA of the cluster, this one included, completing 4 bytes on each one's `bar`.
+template <int32_t kCluster>
+SGL_DEVICE void push(float* slot, uint64_t* bar, float const v) {
+#pragma unroll
+  for (uint32_t r = 0; r < kCluster; ++r)
+    asm volatile(
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];" ::"r"(ptx::mapa_shared(slot, r)),
+        "r"(__float_as_uint(v)),
+        "r"(ptx::mapa_shared(bar, r))
+        : "memory");
+}
+
+// a[0][j] + a[1][j] + ... in that order, so every CTA that folds the same rows gets the same bits.
+template <int32_t N, int32_t M>
+SGL_DEVICE float fold(float const (&a)[N][M], int32_t const j) {
+  float v = a[0][j];
+#pragma unroll
+  for (int32_t r = 1; r < N; ++r)
+    v += a[r][j];
+  return v;
 }
 
 /**
  * One row per cluster of kCluster CTAs (a lone CTA when 1), each owning D / kCluster contiguous columns at 8 per
  * thread. Every source row is read once into registers and serves all N_Q queries, the softmax and the weighted
- * sum. Stats of source n: [n * (1 + N_Q)] sum of squares, [n * (1 + N_Q) + 1 + q] dot with query q. A CTA's sums
- * go to every CTA of the cluster by st.async and are added in rank order, so all of them compute the same weights.
+ * sum. Stats of source n: [n * (1 + N_Q)] sum of squares, [n * (1 + N_Q) + 1 + q] dot with query q.
  */
 template <int32_t D, int32_t kCluster, int32_t N_STACK, int32_t N_Q, bool HAS_ADDEND>
 __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * kCluster * kVec / D)
@@ -94,14 +105,14 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   constexpr int32_t N_SRC = N_STACK + 1;
   constexpr int32_t kPerSrc = 1 + N_Q;
   constexpr int32_t kStats = N_SRC * kPerSrc;
-  constexpr int32_t kChunk = 8;  // stats per reduce_scatter
+  constexpr int32_t kChunk = 8;  // stats per reduce_scatter; picked to hold 8 live sums, other sizes not measured
   static_assert(D % (kCluster * kVec * 32) == 0 && kStats <= 64);
   __shared__ float s_part[kWarps][kStats];
   __shared__ float s_stats[kCluster][kStats];
   __shared__ float s_w[N_Q][N_SRC];
   __shared__ float s_sq[kWarps][N_Q];
   __shared__ float s_sq_all[kCluster][N_Q];
-  __shared__ uint64_t s_bar[2];  // kCluster > 1: every CTA's s_stats, s_sq_all row has landed
+  __shared__ uint64_t s_bar[2];  // kCluster > 1: [0] s_stats, [1] s_sq_all hold every CTA's row
 
   int32_t const tid = static_cast<int32_t>(threadIdx.x);
   int32_t const lane = tid % 32;
@@ -158,7 +169,7 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   }
   auto src = [&](int32_t const n, int32_t const i) { return n < N_STACK ? unpack(xs[n], i) : last[i]; };
 
-  // Per-warp stats, kChunk at a time: lane l holds the warp total of stat c + l / 4 of the chunk.
+  // Per-warp stats, kChunk at a time: lane l holds the warp total of stat c + l / (32 / kChunk).
 #pragma unroll
   for (int32_t c = 0; c < kStats; c += kChunk) {
     float v[kChunk];
@@ -183,37 +194,23 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   if (warp == 0) {
 #pragma unroll
     for (int32_t s = lane; s < kStats; s += 32) {
-      float v = s_part[0][s];
-#pragma unroll
-      for (int32_t w = 1; w < kWarps; ++w)
-        v += s_part[w][s];
-      if constexpr (kCluster == 1) {
-        s_stats[0][s] = v;
-      } else {
-#pragma unroll
-        for (uint32_t r = 0; r < kCluster; ++r)
-          st_async(&s_stats[rank][s], &s_bar[0], r, v);
-      }
+      if constexpr (kCluster == 1)
+        s_stats[0][s] = fold(s_part, s);
+      else
+        push<kCluster>(&s_stats[rank][s], &s_bar[0], fold(s_part, s));
     }
-    if constexpr (kCluster == 1) {
+    if constexpr (kCluster == 1)
       __syncwarp();
-    } else {
+    else
       ptx::mbar_wait_parity_cluster(&s_bar[0], 0);
-    }
     if (lane < N_Q) {
       float inv_rms[N_SRC], logit[N_SRC];
       float max_logit = -std::numeric_limits<float>::infinity();
 #pragma unroll
       for (int32_t n = 0; n < N_SRC; ++n) {
-        float sq = s_stats[0][n * kPerSrc];
-        float dot = s_stats[0][n * kPerSrc + 1 + lane];
-#pragma unroll
-        for (int32_t r = 1; r < kCluster; ++r) {
-          sq += s_stats[r][n * kPerSrc];
-          dot += s_stats[r][n * kPerSrc + 1 + lane];
-        }
-        inv_rms[n] = rsqrtf(fmaf(sq, 1.0f / D, eps));
-        logit[n] = dot * inv_rms[n];
+        // Folded in rank order: every CTA of the row computes the same weights.
+        inv_rms[n] = rsqrtf(fmaf(fold(s_stats, n * kPerSrc), 1.0f / D, eps));
+        logit[n] = fold(s_stats, n * kPerSrc + 1 + lane) * inv_rms[n];
         max_logit = fmaxf(max_logit, logit[n]);
       }
       float sum = 0.0f;
@@ -230,8 +227,8 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   }
   __syncthreads();
 
-  // One query: unpack the sources again below instead of keeping the FP32 copies of the stats, 4 registers a
-  // source instead of 8 (8 blocks then fit 72 without spills). Three queries measured faster without it on H100.
+  // One query: unpack the sources again below instead of keeping their FP32 copies from the stats, 4 registers a
+  // source instead of 8 (8 blocks then fit the 72-register cap). Three queries measured faster without it on H100.
   if constexpr (N_Q == 1) {
 #pragma unroll
     for (int32_t n = 0; n < N_STACK; ++n) {
@@ -275,30 +272,13 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
   }
   __syncthreads();
   if constexpr (kCluster > 1) {
-    if (warp == 0 && lane < N_Q) {
-      float v = s_sq[0][lane];
-#pragma unroll
-      for (int32_t w = 1; w < kWarps; ++w)
-        v += s_sq[w][lane];
-#pragma unroll
-      for (uint32_t r = 0; r < kCluster; ++r)
-        st_async(&s_sq_all[rank][lane], &s_bar[1], r, v);
-    }
+    if (warp == 0 && lane < N_Q) push<kCluster>(&s_sq_all[rank][lane], &s_bar[1], fold(s_sq, lane));
     ptx::mbar_wait_parity_cluster(&s_bar[1], 0);
   }
 
 #pragma unroll
   for (int32_t q = 0; q < N_Q; ++q) {
-    float sq = 0.0f;
-    if constexpr (kCluster == 1) {
-#pragma unroll
-      for (int32_t w = 0; w < kWarps; ++w)
-        sq += s_sq[w][q];
-    } else {
-#pragma unroll
-      for (int32_t r = 0; r < kCluster; ++r)
-        sq += s_sq_all[r][q];
-    }
+    float const sq = kCluster == 1 ? fold(s_sq, q) : fold(s_sq_all, q);  // rank order, as the weights
     float const rstd = rsqrtf(fmaf(sq, 1.0f / D, norm_eps));
     bf16x8_t wv, y;
     wv.load(norm_w + q * D + col);

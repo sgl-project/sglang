@@ -22,10 +22,7 @@ EPS = 1e-6
 
 @pytest.fixture(scope="module", autouse=True)
 def _build_all():
-    parallel_compile(
-        functools.partial(fused._module, d, fused.CLUSTER[d])
-        for d in fused.HIDDEN_SIZES
-    )
+    parallel_compile(functools.partial(fused._module, d) for d in fused.HIDDEN_SIZES)
 
 
 def _inputs(hidden, n_blocks, n_q, addend, tokens, seed):

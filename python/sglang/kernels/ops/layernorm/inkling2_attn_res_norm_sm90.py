@@ -18,8 +18,8 @@ CLUSTER = {2304: 1, 4608: 2}
 
 
 @cache_once
-def _module(hidden: int, cluster: int):
-    args = make_cpp_args(hidden, cluster)
+def _module(hidden: int):
+    args = make_cpp_args(hidden, CLUSTER[hidden])
     return load_jit(
         "inkling2_attn_res_norm_sm90",
         *args,
@@ -89,8 +89,7 @@ def attn_res_norm_sm90(
     partial = partial.contiguous()
     out = partial.new_empty((queries.shape[0], *partial.shape))
     slots = [b.contiguous() for b in blocks] + [None] * (MAX_BLOCKS - len(blocks))
-    hidden = partial.shape[1]
-    _module(hidden, CLUSTER[hidden]).attn_res_norm(
+    _module(partial.shape[1]).attn_res_norm(
         *slots,
         partial,
         addend.contiguous() if addend is not None else None,
