@@ -2,6 +2,7 @@
 """Weightless Nomas tests: DiT segment session, pipeline stages and request contracts."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -320,6 +321,61 @@ def test_offline_graph_replays_with_current_action_mask(with_camera):
     assert torch.equal(results[0], results[-1])
     for changed in results[1:-1]:
         assert not torch.equal(results[0], changed)
+    model.release_cuda_graphs()
+    assert not runner.entries and model.offline_graph(warmup=False) is None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+@torch.inference_mode()
+def test_offline_graph_uses_current_per_layer_history():
+    from functools import partial
+
+    from msgspec.structs import replace
+
+    model = tiny_model("cuda", "flex").bfloat16()
+    runner = model.offline_graph(warmup=True)
+    shape = (2, 2, 2)
+    second = replace(
+        condition("cuda", torch.bfloat16, True),
+        camera_embedding=None,
+        camera_has_mask=None,
+    )
+    finals = []
+    for i, padded in enumerate((True, False, True)):
+        first = replace(
+            condition("cuda", torch.bfloat16, padded),
+            camera_embedding=None,
+            camera_has_mask=None,
+        )
+
+        def generate(predict):
+            session = NomasLatentSession(model, cache_capacity=16, seed=17, steps=2)
+            if predict is not None:
+                predict = partial(predict, cache=session.cache)
+            first_latent = session.generate_segment(
+                shape, first, cache_segment=True, graph_predict=predict
+            )
+            assert session.cache.valid_length == 16
+            history = [
+                {k: t.clone() for k, t in v.items()} for v in session.cache.layers
+            ]
+            second_latent = session.generate_segment(
+                shape, second, cache_segment=False, graph_predict=predict
+            )
+            return first_latent, history, second_latent
+
+        ref, reference_cache, last = generate(None)
+        out, cache, actual = generate(partial(runner.predict, warmup=i == 0))
+        assert torch.equal(ref, out) and torch.equal(last, actual)
+        assert len(runner.entries) == 1
+        for ref_layer, layer in zip(reference_cache, cache, strict=True):
+            for name in ("k", "v"):
+                assert torch.equal(ref_layer[name], layer[name])
+        finals.append(actual)
+    assert torch.equal(finals[0], finals[2]) and not torch.equal(finals[0], finals[1])
     model.release_cuda_graphs()
     assert not runner.entries and model.offline_graph(warmup=False) is None
 
@@ -1298,14 +1354,15 @@ def test_offline_request_with_several_outputs_runs_one_sample_per_output():
     assert not torch.equal(outputs[0].latents, outputs[1].latents)
 
 
-def _fp8_linear(in_features, out_features, device=None):
+def _fp8_linear(in_features, out_features, device=None, quant_config=None):
     with torch.device(device or "cpu"):
         return Fp8Linear(
             in_features,
             out_features,
             bias=False,
             params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(
+            quant_config=quant_config
+            or Fp8Config(
                 is_checkpoint_fp8_serialized=True,
                 weight_block_size=[128, 128],
                 activation_block_size=(128, 128),
@@ -1341,6 +1398,47 @@ def test_pixelumm_fp8_linear_quantized_reference(tokens):
     torch.testing.assert_close(output, reference, rtol=0.008, atol=0.008)
 
 
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() < (8, 9),
+    reason="requires NVIDIA SM89+ FP8 tensor cores",
+)
+@torch.inference_mode()
+def test_pixelumm_fp8_gate_up_share_only_the_current_input():
+    torch.manual_seed(17)
+    gate = _fp8_linear(256, 256, "cuda").eval()
+    up = _fp8_linear(256, 128, "cuda", gate.quant_method.quant_config).eval()
+    for layer in (gate, up):
+        weight = torch.randn_like(layer.weight, dtype=torch.bfloat16)
+        layer.weight.data, scales = _quantize_block_fp8_activation(weight)
+        layer.weight_scale_inv.data = scales[::128].contiguous()
+
+    x = torch.randn(2, 256, 65, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    quantizer = _quantize_block_fp8_activation
+    with patch(
+        f"{quantizer.__module__}.{quantizer.__name__}", wraps=quantizer
+    ) as quant:
+
+        def check(value, expected_calls):
+            reference = gate(value), up(value)
+            quant.reset_mock()
+            result = gate.project_pair(value, up)
+            assert quant.call_count == expected_calls
+            for actual, expected in zip(result, reference, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        check(x, 1)
+        check(x + 1, 1)
+        check(x, 1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            check(x.float(), 1)
+            check(x[:, :0].float(), 0)
+        with up.register_forward_pre_hook(lambda _, args: (args[0] + 1,)):
+            check(x, 2)
+        up.train()
+        with pytest.raises(RuntimeError, match="requires eval"):
+            gate.project_pair(x, up)
+
+
 @pytest.mark.skipif(not is_nvidia_cuda, reason="requires CUDA transfers")
 @pytest.mark.parametrize("non_blocking", [False, True])
 def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
@@ -1350,13 +1448,21 @@ def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
     layer.weight_scale_inv.data = torch.full((2, 2), 0.01003).pin_memory()
     expected = {name: value.clone() for name, value in model.named_parameters()}
     stream = torch.cuda.Stream()
-    ready = torch.cuda.Event()
-    with torch.cuda.stream(stream):
-        # A blocking copy would also wait for this preceding stream work.
-        torch.cuda._sleep(100_000_000)
-        ready.record()
-        model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
-    assert ready.query() is (not non_blocking)
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error" if non_blocking else "warn")
+        # observe the copy's synchronization directly, independent of runner speed
+        expected_sync = (
+            nullcontext()
+            if non_blocking
+            else pytest.warns(
+                UserWarning, match="called a synchronizing CUDA operation"
+            )
+        )
+        with torch.cuda.stream(stream), expected_sync:
+            model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
     stream.synchronize()
     for name, value in model.named_parameters():
         assert value.is_cuda

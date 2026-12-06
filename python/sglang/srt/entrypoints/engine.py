@@ -98,7 +98,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
 )
-from sglang.srt.managers.load_snapshot import remove_instance_load_snapshot
+from sglang.srt.managers.load_snapshot import (
+    remove_instance_load_snapshot,
+    unlink_pushed_counts,
+)
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -1508,6 +1511,7 @@ class Engine(EngineScoreMixin, EngineBase):
             except FileNotFoundError:
                 pass
             self._multi_tokenizer_shm = None
+            unlink_pushed_counts(self.port_args.instance_id)
         try:
             if (
                 self.tokenizer_manager is not None

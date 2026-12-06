@@ -52,7 +52,7 @@ from sglang.srt.mem_cache.kv.requests import RowState
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
 
 
 def window_tail_len(
