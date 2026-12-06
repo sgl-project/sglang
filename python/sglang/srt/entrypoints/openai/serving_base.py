@@ -12,7 +12,11 @@ from fastapi.responses import ORJSONResponse, StreamingResponse
 
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
-from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
+from sglang.srt.entrypoints.openai.protocol import (
+    ErrorResponse,
+    OpenAIServingRequest,
+    ScoringRequest,
+)
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability
@@ -104,8 +108,9 @@ class OpenAIServingBase(ABC):
             )
 
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):
-                # Only set timing fields if adapted_request supports them
                 adapted_request.received_time = received_time
+            elif isinstance(adapted_request, ScoringRequest):
+                adapted_request._received_time = received_time
 
             # Note(Xinyuan): raw_request below is only used for detecting the connection of the client
             if hasattr(request, "stream") and request.stream:
