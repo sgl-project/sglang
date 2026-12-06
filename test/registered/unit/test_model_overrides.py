@@ -229,6 +229,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "num_continuous_decode_steps",
                     "disable_radix_cache",
                     "uses_mamba_radix_cache",
+                    "eplb_by_model",
                     "decode_state_free_radix_default",
                     "mamba_radix_cache_strategy",
                     "mamba_full_memory_ratio",
@@ -678,6 +679,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 attention_backend="fa4",
                 prefill_attention_backend=None,
                 decode_attention_backend=None,
+                enable_eplb=False,
             )
             with override_platform(
                 is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
@@ -695,6 +697,87 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
         ):
             page_size(spec="DSPARK")
+
+    def test_inkling2_enable_eplb_is_the_models_placement(self):
+        """--enable-eplb on Inkling-2 is the model's own placement: on ROCm it resolves eplb_by_model, which keeps
+        the generic EPLB manager (which would crash on this model) off; knobs the placement cannot honour, an a2a
+        backend, non-ROCm platforms and prefill chunks too small to count raise at arg resolution instead of being
+        silently ignored."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
+
+        def resolve(is_hip=True, **changed):
+            hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
+            fields = dict(
+                tool_call_parser="inkling2",
+                reasoning_parser="inkling",
+                tp_size=8,
+                moe_dp_size=1,
+                ep_size=8,
+                attn_dp_size=1,
+                moe_a2a_backend="none",
+                moe_runner_backend="auto",
+                kv_cache_dtype="auto",
+                page_size=None,
+                speculative_algorithm=None,
+                swa_full_tokens_ratio=0.1,
+                mamba_full_memory_ratio=0.1,
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_radix_cache=False,
+                attention_backend="triton",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                enable_eplb=True,
+                ep_num_redundant_experts=0,
+                init_expert_location="trivial",
+                eplb_algorithm="auto",
+                eplb_rebalance_num_iterations=1000,
+                eplb_rebalance_layers_per_chunk=None,
+                eplb_min_rebalancing_utilization_threshold=1.0,
+                ep_dispatch_algorithm=None,
+                expert_distribution_recorder_mode=None,
+                chunked_prefill_size=16384,
+                disaggregation_mode="null",
+            )
+            fields.update(changed)
+            with override_platform(
+                is_hip=is_hip,
+                is_gfx95=is_hip,
+                is_cuda=not is_hip,
+                device_sm=None if is_hip else 100,
+                is_sm90=False,
+                is_sm120=False,
+            ):
+                return _inkling_overrides(SimpleNamespace(**fields), hf)
+
+        self.assertTrue(resolve()["eplb_by_model"])
+        self.assertNotIn("eplb_by_model", resolve(enable_eplb=False))
+        for flag, value in (
+            ("ep_num_redundant_experts", 8),
+            ("init_expert_location", "/tmp/placement.json"),
+            ("eplb_algorithm", "deepseek"),
+            ("eplb_rebalance_num_iterations", 500),
+            ("eplb_rebalance_layers_per_chunk", 4),
+            ("eplb_min_rebalancing_utilization_threshold", 0.5),
+            ("ep_dispatch_algorithm", "static"),
+            ("expert_distribution_recorder_mode", "stat"),
+            ("moe_a2a_backend", "mori"),
+        ):
+            with (
+                self.subTest(flag),
+                self.assertRaisesRegex(ValueError, "drop --" + flag.replace("_", "-")),
+            ):
+                resolve(**{flag: value})
+        with self.assertRaisesRegex(ValueError, "ROCm"):
+            resolve(is_hip=False)
+        # counting needs prefill steps of COUNT_MIN_TOKENS (8192) tokens
+        with self.assertRaisesRegex(ValueError, "never refit"):
+            resolve(chunked_prefill_size=4096)
+        self.assertTrue(resolve(chunked_prefill_size=8192)["eplb_by_model"])
+        self.assertTrue(resolve(chunked_prefill_size=None)["eplb_by_model"])
+        # a decode server never runs a counted prefill
+        with self.assertRaisesRegex(ValueError, "decode server"):
+            resolve(disaggregation_mode="decode")
+        self.assertTrue(resolve(disaggregation_mode="prefill")["eplb_by_model"])
 
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(

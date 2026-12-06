@@ -1094,6 +1094,16 @@ class ExecMoe(msgspec.Struct):
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    eplb_by_model: A[
+        bool,
+        Arg(
+            help="(Derived) under --enable-eplb the model places its own experts "
+            "and the generic EPLB manager is not built; resolved from the model "
+            "architecture, no CLI surface.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = False
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",

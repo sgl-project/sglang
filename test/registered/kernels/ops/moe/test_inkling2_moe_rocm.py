@@ -231,6 +231,31 @@ def test_fused_route_matches_separate_kernels(rank, with_bias, local_heavy, toke
             assert torch.equal(a.view(torch.int32), b.view(torch.int32))
 
 
+@pytest.mark.parametrize("renorm", [False, True])
+@pytest.mark.parametrize("tokens", [1, 300, 8192])
+def test_route_topk_counts_routed_rows(renorm, tokens):
+    """route_topk with a counts buffer (the expert placement's counting variant) routes
+    bitwise as without it, and adds exactly each expert's routed rows, across calls."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    experts = 384
+    torch.manual_seed(tokens + renorm)
+    partials = torch.randn(5, tokens, experts, device="cuda") * 3
+    bias = torch.randn(experts, device="cuda") * 0.1
+    one = torch.ones((), device="cuda")
+    args = (8.0, one) if renorm else (None, None)
+    ref = route_topk(partials, bias, 8, *args)
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    for call in range(2):
+        out = route_topk(partials, bias, 8, *args, counts=counts)
+        for a, b in zip(out, ref):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+        expected = torch.bincount(ref[1].flatten().long(), minlength=experts) * (
+            call + 1
+        )
+        assert torch.equal(counts.long(), expected)
+
+
 @pytest.mark.parametrize(
     "quant,out_dtype",
     [("nvfp4", torch.bfloat16), ("nvfp4", torch.float16), ("mxfp8", torch.bfloat16)],

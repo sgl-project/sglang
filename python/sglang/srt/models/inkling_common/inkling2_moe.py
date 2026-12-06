@@ -74,6 +74,9 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.models.inkling_common.inkling2_eplb import (
+    COUNT_MIN_TOKENS as EPLB_COUNT_MIN_TOKENS,
+)
 from sglang.srt.models.inkling_common.inkling2_expert_placement import (
     expert_slots_for_layer,
 )
@@ -139,10 +142,13 @@ class Inkling2Gate(nn.Module):
         )
         # Row s scores the logical expert in physical slot s, so routed ids are slot ids.
         self.expert_slots = expert_slots
-        if expert_slots is not None:
-            for param in (self.weight, self.bias):
-                if param is not None:
-                    set_weight_attrs(param, {"weight_loader": self._load_placed_rows})
+        # Routed rows per physical slot for the dynamic expert placement (inkling2_eplb); None when it is off.
+        self.eplb_counts = None
+        self.eplb_counting = False
+        # Always placed: the expert placement renumbers expert_slots at runtime, and a reload must follow it.
+        for param in (self.weight, self.bias):
+            if param is not None:
+                set_weight_attrs(param, {"weight_loader": self._load_placed_rows})
 
     def _load_placed_rows(self, param, loaded):
         # Keeps default_weight_loader's size check: index_select would silently
@@ -151,7 +157,9 @@ class Inkling2Gate(nn.Module):
             raise ValueError(
                 f"Gate tensor shape mismatch: {tuple(loaded.shape)} != {tuple(param.shape)}"
             )
-        param.data.copy_(loaded.index_select(0, self.expert_slots.to(loaded.device)))
+        if self.expert_slots is not None:
+            loaded = loaded.index_select(0, self.expert_slots.to(loaded.device))
+        param.data.copy_(loaded)
 
     def partials(self, x):
         """FP32 router split-K partials, [groups, tokens, experts]."""
@@ -161,12 +169,18 @@ class Inkling2Gate(nn.Module):
 
     def forward(self, x):
         partials = self.partials(x)
+        # The token count is fixed per captured graph, so a graph either always counts or never does.
+        counts = (
+            self.eplb_counts
+            if self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
+            else None
+        )
         if self.topk == 8:
             _, ids, weights = route_topk(
-                partials, self.bias, self.topk, self.route_scale, self._one
+                partials, self.bias, self.topk, self.route_scale, self._one, counts
             )
             return weights, ids
-        logits, ids = route_topk(partials, self.bias, self.topk)
+        logits, ids = route_topk(partials, self.bias, self.topk, counts=counts)
         weights, _ = renorm_topk_logits_scaled(
             logits, ids, 0, self.route_scale, self._one
         )

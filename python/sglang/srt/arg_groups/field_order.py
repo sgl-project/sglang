@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "eplb_by_model",
 )
 # fmt: on

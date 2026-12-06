@@ -918,7 +918,10 @@ def handle_elastic_ep(server_args: Any):
 
 def handle_eplb_and_dispatch(server_args: Any):
     cfg = resolving_view(server_args)
-    if cfg.enable_eplb and (cfg.expert_distribution_recorder_mode is None):
+    # A model placing its own experts (eplb_by_model) has no expert-location
+    # metadata for the generic recorder and dispatch.
+    generic_eplb = cfg.enable_eplb and not cfg.eplb_by_model
+    if generic_eplb and (cfg.expert_distribution_recorder_mode is None):
         declare_resolution(
             server_args,
             "_handle_eplb_and_dispatch",
@@ -928,7 +931,7 @@ def handle_eplb_and_dispatch(server_args: Any):
             "EPLB is enabled. The expert_distribution_recorder_mode is automatically set."
         )
 
-    if cfg.enable_eplb and cfg.expert_distribution_recorder_mode in (
+    if generic_eplb and cfg.expert_distribution_recorder_mode in (
         "per_pass",
         "per_token",
     ):
@@ -942,7 +945,7 @@ def handle_eplb_and_dispatch(server_args: Any):
     # sum their partial outputs, so the pick has to agree across ranks.
     needs_rank_invariant_dispatch = resolved_view(server_args).moe_a2a_backend == "none"
 
-    if (cfg.enable_eplb or (cfg.init_expert_location != "trivial")) and (
+    if (generic_eplb or (cfg.init_expert_location != "trivial")) and (
         cfg.ep_dispatch_algorithm is None
     ):
         declare_resolution(

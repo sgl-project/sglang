@@ -685,6 +685,29 @@ class TestPrepareServerArgs(CustomTestCase):
             with self.subTest(mode=mode):
                 handle_eplb_and_dispatch(make_args(mode))
 
+    def test_eplb_by_model_skips_the_generic_recorder_and_dispatch(self):
+        """A model placing its own experts (eplb_by_model) has no expert-location
+        metadata: the generic recorder, which asserts at startup without it, and
+        the dispatch default stay off; other EPLB models still get both."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        def resolve(by_model):
+            args = ServerArgs(
+                model_path="dummy",
+                tp_size=2,
+                ep_size=2,
+                enable_eplb=True,
+                eplb_by_model=by_model,
+            )
+            handle_eplb_and_dispatch(args)
+            view = resolving_view(args)
+            return view.expert_distribution_recorder_mode, view.ep_dispatch_algorithm
+
+        self.assertEqual(resolve(True), (None, None))
+        recorder, dispatch = resolve(False)
+        self.assertEqual(recorder, "stat")
+        self.assertIsNotNone(dispatch)
+
     def test_instanttensor_requires_cuda_device(self):
         for device in ("cpu", "xpu", "npu", "musa", "hpu", "mps"):
             with (

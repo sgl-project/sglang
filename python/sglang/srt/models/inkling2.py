@@ -625,6 +625,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
             raise ValueError(
                 "Inkling2 attention residuals do not support pipeline parallelism"
             )
+        # Dynamic expert placement (inkling2_eplb), set after loading where it applies; the model runner calls it.
+        self.expert_placement = None
+        # --enable-eplb on this model: its own expert placement (inkling2_eplb), not the generic EPLB manager.
+        self.eplb_by_model = get_exec().moe.eplb_by_model
         # EPD: encoders build only the vision tower, language servers only the LLM.
         self.encoder_only = get_disagg().encoder_only
         self.language_only = get_disagg().language_only
@@ -841,6 +845,8 @@ class Inkling2ForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
+        if self.expert_placement is not None:
+            self.expert_placement.quiesce()
         for module in self.modules():
             if isinstance(module, Inkling2Experts):
                 module.discard_staged_reload()
@@ -972,6 +978,18 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 module.scale_queries()
             elif isinstance(module, Inkling2CausalLLM):
                 module.prepare_loop()
+        # A reload keeps the controller: weights load into the slots its placement chose.
+        # An encoder-only server (EPD) has no MoE layers to place.
+        if (
+            self.eplb_by_model
+            and self.expert_placement is None
+            and not self.encoder_only
+        ):
+            from sglang.srt.models.inkling_common import inkling2_eplb
+
+            self.expert_placement = inkling2_eplb.create(
+                [m for m in self.modules() if isinstance(m, Inkling2MoE)]
+            )
 
     def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
         if ".attn.kvqr." not in param_name or not param_name.endswith(

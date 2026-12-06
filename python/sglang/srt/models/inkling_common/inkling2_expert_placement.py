@@ -7,18 +7,12 @@ per-layer combine waits for the most loaded one. A placement file reorders
 which physical slot holds which logical expert, per layer, so routed load
 evens out across ranks.
 
-The placement is applied at load time and nowhere else: the gate's output rows
-are permuted so it emits physical slot ids directly, and each rank loads the
-experts for its own slots. Every downstream consumer already treats routed ids
-as contiguous rank-owned ranges, which physical slot ids are, so no kernel or
-forward-path code changes.
-
-Build a placement from per-layer routing counts:
-
-    python -m sglang.srt.models.inkling_common.inkling2_expert_placement \\
-        --counts counts.json --ep-size 8 --out placement.json
-
-where counts.json is {"<layer_id>": [tokens routed to each logical expert]}.
+The placement is applied at load time (and, with --enable-eplb, updated at
+runtime by inkling2_eplb): the gate's output rows are permuted so it emits
+physical slot ids directly, and each rank loads the experts for its own slots.
+Every downstream consumer already treats routed ids as contiguous rank-owned
+ranges, which physical slot ids are; the static placement changes no kernel
+(the runtime one adds the gate's routed-row counts).
 """
 
 from __future__ import annotations

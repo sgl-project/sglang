@@ -947,7 +947,10 @@ class ModelRunner:
                 get_expert_backup_client=lambda: self.expert_backup_client,
                 get_weight_updater=lambda: self.weight_updater,
             )
-            if get_exec().moe.enable_eplb and (not self.is_draft_worker)
+            # eplb_by_model: the model places its own experts and has no routed_experts_weights_of_layer to rebalance.
+            if get_exec().moe.enable_eplb
+            and not get_exec().moe.eplb_by_model
+            and (not self.is_draft_worker)
             else None
         )
 

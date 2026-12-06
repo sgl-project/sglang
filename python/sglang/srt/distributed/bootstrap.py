@@ -195,6 +195,8 @@ def init_parallel_runtime(
         device == "cuda"
         and backend == "nccl"
         and get_exec().moe.enable_eplb
+        # A model placing its own experts warms its own move group at load.
+        and not get_exec().moe.eplb_by_model
         and get_exec().moe.elastic_ep_backend is None
         and parallel.pp_size == 1
         and parallel.moe_ep_size == parallel.tp_size > 1
