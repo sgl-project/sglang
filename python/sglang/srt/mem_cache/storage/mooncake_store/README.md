@@ -46,6 +46,12 @@ Full/SWA/Mamba within existing linker layout limits and requires PP=1.
 All attention TP ranks read into private GPU slots; only complete KV confirmed
 successful by every rank joins the radix tree. Failed reads fall back to recomputation.
 
+With pipeline parallelism, use `layer_wise` in PD prefill mode. PP0 checks every
+stage's objects for a batch of arriving requests with one query and forwards the
+restorable prefix with each request, so every stage admits the same prefix. A
+stage whose read fails reports the request through the pipeline, and every stage
+aborts it. An offload is committed only after every stage has stored its part.
+
 Set `prefetch_policy` in the same JSON:
 
 - `best_effort`: use completed KV at admission; otherwise stop waiting and recompute.
@@ -58,6 +64,20 @@ Stopping the wait cancels queued reads. Running reads retain their private slots
 until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
+
+### Staged loads
+
+Each load reads every page object's layers as separate ranges, one transfer per
+page, layer and pool. Mooncake's NVLink transport serves each range at a fixed
+cost of a few microseconds, which caps loads from peer HBM far below link
+bandwidth. Set `linker_load_staging_mb` in the linker JSON to read whole objects
+into a per-rank device buffer of that size and scatter their layers with one
+kernel launch; both load modes use it. It requires protocol `nvlink`, the
+transport for HBM segments that engines lend to the pool; RDMA loses only about
+1.5x to per-range cost. Size it to the largest load you expect in one pass;
+larger loads take several passes. The buffer is allocated after the KV pool and
+is not counted in `--mem-fraction-static`, so lower that fraction to leave room
+for it.
 
 ### Decode context parallelism (DCP)
 

@@ -25,7 +25,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import enter_override
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -106,6 +106,7 @@ class MockReq:
         self.lock = lock
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = None
         self._user_cache_salt = None
         self.prefix_len = 0
         self.priority = 0
@@ -599,7 +600,6 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             token_to_kv_pool_allocator=None,
             tree_cache=cache,
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=None,
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )

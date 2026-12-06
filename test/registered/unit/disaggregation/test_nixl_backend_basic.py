@@ -1,5 +1,6 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
+import contextlib
 import sys
 import threading
 import types
@@ -12,6 +13,7 @@ import numpy as np
 import requests
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
@@ -23,6 +25,7 @@ from sglang.srt.disaggregation.nixl.buffers import (
 )
 from sglang.srt.disaggregation.nixl.conn import (
     _STATE_LAYOUT,
+    GUARD,
     KVArgsRegisterInfo,
     NixlKVManager,
     TransferInfo,
@@ -40,7 +43,7 @@ from sglang.test.test_utils import CustomTestCase
 
 DONE = Result(Status.DONE)
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class StagingFakeAgent:
@@ -269,6 +272,7 @@ class TestNixlTransferWorker(CustomTestCase):
             "agent": SimpleNamespace(
                 unified_layout_error=None,
                 decode_tp_size=1,
+                decode_tp_rank=0,
                 dst_kv_ptrs=[0],
                 dst_aux_ptrs=[0],
                 dst_aux_item_lens=None,
@@ -506,16 +510,21 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.attn_tp_size = 1
         mgr.attn_cp_size = mgr.kv_shard_size = mgr.state_tp_size = n
         mgr.kv_args.engine_rank = 1
+        # register_to_bootstrap advertises CP rank 1 as TP rank 1 of n.
+        mgr.aux_writer_tp = (n, 1)
         mgr.transfer_infos[room]["agent"].required_dst_info_num = n
         mgr.decode_kv_args_table["agent"].decode_tp_size = n
 
     def test_kv_sharded_completion_waits_for_handles(self):
-        for peer_only, decode_tp_rank, is_peer in (
-            (True, 1, True),
-            (True, 2, False),
-            (True, 5, True),
-            (True, 6, False),
-            (False, 2, True),
+        # Without peer_only every rank sends its state, and the rank-matched
+        # one alone the aux row.
+        for peer_only, decode_tp_rank, sends_state, sends_aux in (
+            (True, 1, True, True),
+            (True, 2, False, False),
+            (True, 5, True, True),
+            (True, 6, False, False),
+            (False, 1, True, True),
+            (False, 2, True, False),
         ):
             with self.subTest(peer_only=peer_only, decode_tp_rank=decode_tp_rank):
                 room = 24
@@ -552,12 +561,12 @@ class TestNixlTransferWorker(CustomTestCase):
 
                 self._run_worker_once(mgr, chunk)
 
-                # Only the rank-matched peer sends state and aux.
-                self.assertEqual(mgr.maybe_send_extra.call_count, int(is_peer))
-                self.assertEqual(mgr.send_aux.call_count, int(is_peer))
+                self.assertEqual(mgr.maybe_send_extra.call_count, int(sends_state))
+                self.assertEqual(mgr.send_aux.call_count, int(sends_aux))
+                sent = {"state_handle": sends_state, "aux_handle": sends_aux}
                 self.assertEqual(
                     set(polls),
-                    {"aux_handle", "state_handle"} if is_peer else set(),
+                    {handle for handle, was_sent in sent.items() if was_sent},
                 )
                 self.assertTrue(all(count >= 2 for count in polls.values()))
                 self.assertEqual(notification_counts_at_poll, [0] * sum(polls.values()))
@@ -611,7 +620,7 @@ class TestNixlTransferWorker(CustomTestCase):
                 mgr.send_aux.assert_not_called()
                 mgr.maybe_send_extra.assert_not_called()
 
-    def test_dcp_destinations_use_disjoint_pack_regions_before_chunk_barrier(self):
+    def test_dcp_destinations_use_disjoint_pack_regions_before_window_barrier(self):
         room = 23
         mgr = self._make_manager(room)
         agents = ("agent0a", "agent0b", "agent1")
@@ -659,10 +668,13 @@ class TestNixlTransferWorker(CustomTestCase):
             aux_item_lens=[64],
         )
         mgr._dcp_pack_buffers = [SimpleNamespace(get_size=lambda: 16)]
+        mgr._dcp_pack_max_tokens = 4
 
-        packed_rank0 = ([0x9000], np.arange(2, dtype=np.int64))
-        packed_rank1 = ([0x9008], np.arange(2, dtype=np.int64))
-        try_pack = MagicMock(side_effect=[packed_rank0, packed_rank1])
+        packs = [
+            ([0x9000 + i], np.arange(2, dtype=np.int64))
+            for i in (0, 8, 100, 108)  # (window, DCP rank) packs
+        ]
+        try_pack = MagicMock(side_effect=packs)
         dcp_pack_module = types.ModuleType("sglang.srt.disaggregation.common.dcp_pack")
         dcp_pack_module.try_pack_dcp_src = try_pack
         submitted = []
@@ -680,8 +692,9 @@ class TestNixlTransferWorker(CustomTestCase):
             return DONE
 
         mgr.transport = SimpleNamespace(status=status)
-        chunk = self._make_chunk(room, [1], is_last_chunk=False)
-        chunk.num_kv_tokens = 4
+        # Two pages, two windows of one page each.
+        chunk = self._make_chunk(room, [1, 5], is_last_chunk=False)
+        chunk.num_kv_tokens = 8
 
         with patch.dict(
             sys.modules,
@@ -689,20 +702,24 @@ class TestNixlTransferWorker(CustomTestCase):
         ):
             self._run_worker_once(mgr, chunk)
 
-        self.assertEqual(try_pack.call_count, 2)
         self.assertEqual(
             [call.kwargs["pack_offset_bytes"] for call in try_pack.call_args_list],
-            [0, 8],
+            [0, 8, 0, 8],
         )
         self.assertEqual(
             submitted,
             [
-                ("agent0a", packed_rank0),
-                ("agent0b", packed_rank0),
-                ("agent1", packed_rank1),
+                ("agent0a", packs[0]),
+                ("agent0b", packs[0]),
+                ("agent1", packs[1]),
+                ("agent0a", packs[2]),
+                ("agent0b", packs[2]),
+                ("agent1", packs[3]),
             ],
         )
-        self.assertEqual(submitted_counts_at_poll, [3, 3, 3])
+        # Each window settles before the next repacks; the chunk barrier
+        # polls every handle again.
+        self.assertEqual(submitted_counts_at_poll, [3] * 3 + [6] * 9)
 
     def test_success_is_sent_after_kv_aux_and_state_handles_complete(self):
         room = 24
@@ -1592,6 +1609,77 @@ class TestNixlUnifiedMemory(CustomTestCase):
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+
+
+class TestNixlPrefillComplete(CustomTestCase):
+    def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
+        mgr = object.__new__(NixlKVManager)
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.request_status = {1: KVPoll.Bootstrapping, 2: KVPoll.WaitingForInput}
+        mgr.transfer_infos = {2: {"agent": SimpleNamespace(dst_port=7)}}
+        mgr.req_to_decode_prefix_len = {}
+        mgr.is_mla_backend = False
+        mgr.enable_staging = False
+        puts = []
+        mgr.transfer_queues = [
+            SimpleNamespace(
+                put=lambda chunk: puts.append((chunk, threading.current_thread()))
+            )
+        ]
+        mgr.deferred_bootstrap = DeferredBootstrap(8)
+        owner = object()
+        mgr.deferred_bootstrap.open(1, owner)
+        mgr.deferred_bootstrap.complete(1, owner)
+        mgr._prefill_unique_rank = MagicMock(return_value=0)
+        mgr._send_multipart_locked = MagicMock()
+
+        # A parked request's last send, built before decode's transfer info.
+        mgr.add_transfer_request(1, np.array([3], np.int32), slice(0, 1), True, 0)
+        self.assertEqual(puts, [])
+        self.assertEqual(mgr.send_counts(1), (1, 0))
+
+        mgr.server_socket = SimpleNamespace(
+            recv_multipart=MagicMock(
+                side_effect=[
+                    [b"BOOTSTRAP", b"1", b"decode", b"2"],
+                    [GUARD, b"1", b"decode", b"2", b"agent"]
+                    + [np.array([5], np.int32).tobytes(), b"0", b"1"],
+                    SystemExit(),
+                ]
+            )
+        )
+        threads = []
+        real_thread = threading.Thread
+
+        def make_thread(target):
+            def run():
+                # The fake socket ends the loop with SystemExit.
+                with contextlib.suppress(SystemExit):
+                    target()
+
+            threads.append(real_thread(target=run))
+            return threads[-1]
+
+        with patch.object(threading, "Thread", side_effect=make_thread):
+            mgr._start_bootstrap_thread()
+        threads[0].join(5)
+        self.assertFalse(threads[0].is_alive())
+
+        # BOOTSTRAP registered decode's endpoint, which heard the readiness.
+        [(endpoint, parts), _] = mgr._send_multipart_locked.call_args
+        self.assertEqual(endpoint, "tcp://decode:2")
+        self.assertEqual(parts[0], b"KV_STATUS")
+        self.assertEqual(int(parts[2]), KVPoll.WaitingForInput)
+        [(chunk, thread)] = puts
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertIs(thread, threads[0])
+        self.assertEqual(mgr.send_counts(1), (1, 0))
+
+        # A send after the transfer info is queued and counted at once.
+        mgr.add_transfer_request(2, np.array([4], np.int32), slice(0, 1), True, 0)
+        self.assertEqual(len(puts), 2)
+        self.assertIs(puts[1][1], threading.current_thread())
+        self.assertEqual(mgr.send_counts(2), (1, 0))
 
 
 if __name__ == "__main__":
