@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_supported,
@@ -275,6 +276,7 @@ class GatedResidual(nn.Module):
             self._sm120_boundary_ok
             and hyper_input.ndim == 2
             and 1 <= hyper_input.shape[0] <= 16
+            and not is_batch_invariant_mode_enabled()
         ):
             return None
         from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_sm120
@@ -341,7 +343,13 @@ class GatedResidual(nn.Module):
             if fused is not None:
                 return fused
 
-        if self._sm120_mix_ok and hyper_input.ndim == 2 and hyper_input.shape[0] <= 16:
+        # Past 16 rows the generic mix rounds differently, so batch-invariant mode stays on it.
+        if (
+            self._sm120_mix_ok
+            and hyper_input.ndim == 2
+            and hyper_input.shape[0] <= 16
+            and not is_batch_invariant_mode_enabled()
+        ):
             from sglang.kernels.ops.gemm.hc_mix_sm120 import (
                 can_use_hc_mix_sm120,
                 hc_mix_sm120,
