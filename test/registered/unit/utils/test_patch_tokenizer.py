@@ -1,9 +1,12 @@
 import random
 import unittest
+from collections import namedtuple
 from contextlib import contextmanager
 
 from transformers import AutoTokenizer
 
+from sglang.srt.environ import envs
+from sglang.srt.utils.kimi_encode_fast import KimiEncodeFastPatcher
 from sglang.srt.utils.patch_tokenizer import (
     _PadPaddingSideShim,
     _SpecialTokensCachePatcher,
@@ -250,6 +253,104 @@ class TestPadPaddingSideShimUnitTest(unittest.TestCase):
             self.assertEqual(tokenizer.padding_side, "right")
         finally:
             unpatch_tokenizer(tokenizer)
+
+
+class TestKimiEncodeFastPatcherUnitTest(unittest.TestCase):
+    """The segment cache and the run check must return exactly the token ids of
+    the reference encoder, including for runs the encoder must split."""
+
+    MAX_RUN = 25_000
+
+    def _conversation(self, turns):
+        long_word = "w" * (self.MAX_RUN + 7)
+        # U+3000 is whitespace to both str.isspace() and re's \s.
+        long_space = "\u3000" * (self.MAX_RUN + 3)
+        segments = [_Segment("<|system|>", True), _Segment("Be brief.", False)]
+        for turn in range(turns):
+            segments += [
+                _Segment("<|user|>", True),
+                _Segment(f"question {turn} <|user|> literal", False),
+                _Segment(f"x{long_word}y" if turn == 1 else "short", False),
+                _Segment(f"a{long_space}b" if turn == 2 else "\n\t ", False),
+                _Segment("<|assistant|>", True),
+            ]
+        return segments
+
+    def test_cached_encoding_matches_reference_ids(self):
+        tokenizer = _new_fake_kimi_tokenizer()
+        conversations = [self._conversation(turns) for turns in range(1, 5)]
+        reference = [tokenizer._encode_chat_segments(c) for c in conversations]
+
+        # A small budget: the long segments skip the cache, the rest evict.
+        budget = 64
+        KimiEncodeFastPatcher.patch(tokenizer, max_chars=budget)
+        self.addCleanup(KimiEncodeFastPatcher.unpatch, tokenizer)
+        for _ in range(2):
+            patched = [tokenizer._encode_chat_segments(c) for c in conversations]
+            self.assertEqual(patched, reference)
+
+        cache = type(tokenizer)._sglang_kimi_segment_cache
+        self.assertGreater(cache.stats()["hits"], 0)
+        self.assertLessEqual(cache.chars, budget)
+
+    def test_unset_budget_keeps_the_reference_encoder(self):
+        tokenizer = _new_fake_kimi_tokenizer()
+        cls = type(tokenizer)
+        original = cls._encode_chat_segments
+
+        with envs.SGLANG_KIMI_ENCODE_CACHE.override(0):
+            KimiEncodeFastPatcher.patch(tokenizer)
+
+        self.assertIs(cls._encode_chat_segments, original)
+        self.assertFalse(getattr(cls, "_sglang_kimi_encode_fast_patched", False))
+
+
+_Segment = namedtuple("_Segment", ["text", "allow_special"])
+
+
+def _new_fake_kimi_tokenizer():
+    """A fresh class each call: the patch is class-level. Ids depend on the
+    run split, so an unsplit long run changes them."""
+
+    class _FakeKimiTokenizer:
+        _SPECIAL = {"<|system|>": 1, "<|user|>": 2, "<|assistant|>": 3}
+
+        @staticmethod
+        def _split_whitespaces_or_nonwhitespaces(s, max_consecutive_slice_len):
+            start = run = 0
+            for i, ch in enumerate(s):
+                if i and ch.isspace() == s[i - 1].isspace():
+                    run += 1
+                else:
+                    run = 1
+                if run > max_consecutive_slice_len:
+                    yield s[start:i]
+                    start, run = i, 1
+            yield s[start:]
+
+        def _encode_text_piece(self, text, allow_special_tokens):
+            if allow_special_tokens and text in self._SPECIAL:
+                return [self._SPECIAL[text]]
+            ids = []
+            for piece in self._split_whitespaces_or_nonwhitespaces(
+                text, TestKimiEncodeFastPatcherUnitTest.MAX_RUN
+            ):
+                ids.append(0)  # piece boundary
+                ids.extend(ord(ch) + 16 for ch in piece[:8])
+                ids.append(len(piece))
+            return ids
+
+        def _encode_chat_segments(self, segments):
+            ids = []
+            for segment in segments:
+                ids.extend(
+                    self._encode_text_piece(
+                        segment.text, allow_special_tokens=segment.allow_special
+                    )
+                )
+            return ids
+
+    return _FakeKimiTokenizer()
 
 
 class _FakeStaleTokenizer:
