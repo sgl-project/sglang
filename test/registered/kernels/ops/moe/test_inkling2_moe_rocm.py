@@ -111,6 +111,42 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts, n, k):
     assert torch.equal(run()[local], out[local])
 
 
+@pytest.mark.parametrize("tokens", [1, 40, 300])
+def test_expert_gemm_tensor_parallel_widths(tokens):
+    """MXFP8 experts sliced for MoE tensor parallelism (moe_tp 8 leaves 288 input and
+    576 output columns per rank, which the swept tiles do not divide) still run and
+    match float64."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+
+    torch.manual_seed(tokens)
+    num_experts, top_k = 16, 8  # 300 tokens: ~150 rows per expert, the prefill tiles
+    for n, k in ((576, 4608), (4608, 288)):
+        w = (torch.randn(num_experts, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+        s = torch.randint(120, 130, (num_experts, n, k // 32), device="cuda").to(
+            torch.uint8
+        )
+        x = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 2
+        xq = experts_sm90.fake_quantize_mxfp8(x)
+        ids = torch.stack(
+            [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]
+        ).int()
+        rows = ids.numel()
+        cfg = experts_hip.default_config(rows, num_experts)
+        route = experts_hip.route(
+            ids.flatten(), 0, num_experts, num_experts, block_m=cfg.bm
+        )
+        partials = experts_hip.expert_gemm(
+            xq, w, s, route, n, top_k, torch.float32, rows, num_experts=num_experts
+        )
+        out = _sum_splits(partials, torch.float32)
+        flat = ids.flatten().long()
+        wd = _dequant(w, s)
+        xr = xq.double()[torch.arange(rows, device="cuda") // top_k]
+        ref = torch.stack([xr[r] @ wd[flat[r]].T for r in range(rows)])
+        assert _rel(out, ref) < 1e-6
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("tokens", [1, 40])
 def test_consumers_sum_split_k_partials(fmt, tokens):
