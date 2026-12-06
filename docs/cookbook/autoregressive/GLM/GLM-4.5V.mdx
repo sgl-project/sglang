@@ -2,6 +2,7 @@
 title: GLM-4.5V
 metatags:
     description: "Deploy GLM-4.5V vision-language model with SGLang - SOTA multimodal performance, 64K context, image reasoning and video understanding."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

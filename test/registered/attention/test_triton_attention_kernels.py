@@ -29,7 +29,7 @@ from sglang.test.kernels.extend_attention import redundant_attention
 from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
 
 # Triton attention kernel unit tests (decode, extend, prefill)
-register_cuda_ci(est_time=19, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=55, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 
 
@@ -952,6 +952,57 @@ class TestTritonAttention(CustomTestCase):
         for S in seq_lens:
             for B, H_Q, H_KV, D, D_V in configs:
                 self._test_grouped_decode_attention_once(B, S, H_Q, H_KV, D, D_V)
+
+    def test_grouped_decode_attention_v_tokens_last_bitwise(self):
+        """The V_TOKENS_LAST form of the grouped kernel matches the default form bitwise:
+        shuffled kv_indices and a partial last tile, with and without paged addressing."""
+        from unittest import mock
+
+        from sglang.kernels.ops.attention import decode_attention as da
+
+        if is_in_amd_ci():
+            self.skipTest("V_TOKENS_LAST is not enabled on AMD")
+        device = get_device()
+        dtype = torch.bfloat16
+        # 1000 tokens = 31 tiles of 32 and a partial one
+        H_Q, H_KV, D, seq_len, splits = 64, 8, 64, 1000, 4
+        torch.manual_seed(0)
+        q = torch.randn(1, H_Q, D, dtype=dtype, device=device)
+        k_buffer = torch.randn(2 * seq_len, H_KV, D, dtype=dtype, device=device)
+        v_buffer = torch.randn(2 * seq_len, H_KV, D, dtype=dtype, device=device)
+        kv_indices = torch.randperm(2 * seq_len, device=device)[:seq_len]
+        kv_indptr = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+        num_kv_splits = torch.full((1,), splits, dtype=torch.int32, device=device)
+
+        def run(v_tokens_last, page_size):
+            o = torch.zeros(1, H_Q, D, dtype=dtype, device=device)
+            mid_o = torch.empty(1, H_Q, splits, D, dtype=torch.float32, device=device)
+            mid_lse = torch.empty(1, H_Q, splits, dtype=torch.float32, device=device)
+            with mock.patch.object(da, "_v_tokens_last", return_value=v_tokens_last):
+                decode_attention_fwd_grouped(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    o,
+                    kv_indptr,
+                    kv_indices,
+                    mid_o,
+                    mid_lse,
+                    num_kv_splits,
+                    splits,
+                    D**-0.5,
+                    1.0,
+                    page_size=page_size,
+                )
+            return o, mid_lse
+
+        for page_size in (1, 16):
+            (o_new, lse_new), (o_ref, lse_ref) = (
+                run(True, page_size),
+                run(False, page_size),
+            )
+            self.assertTrue(torch.equal(o_new, o_ref), f"page_size={page_size}")
+            self.assertTrue(torch.equal(lse_new, lse_ref), f"page_size={page_size}")
 
     def test_grouped_decode_attention_split_programs_bitwise(self):
         """Above _MAX_SPLIT_PROGRAMS splits (deterministic mode sizes the split budget
