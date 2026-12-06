@@ -677,6 +677,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     _original_num_tokens: Optional[int] = None
     global_num_tokens_cpu: Optional[List[int]] = None
     global_num_tokens_gpu: Optional[torch.Tensor] = None
+    # Full cross-DP token counts and their rank-invariant padded max, retained
+    # even when global_num_tokens_cpu is a local singleton.
+    all_dp_global_num_tokens_cpu: Optional[List[int]] = None
+    dp_max_num_tokens_cpu: Optional[int] = None
     # Has to be None when cuda graph is captured.
     global_num_tokens_for_logprob_cpu: Optional[List[int]] = None
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor] = None
@@ -943,9 +947,33 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_num_tokens = global_num_tokens_source
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
 
+        all_dp_global_num_tokens = None
+        if len(global_num_tokens) == 1:
+            all_dp_global_num_tokens_source = getattr(
+                batch, "all_dp_global_num_tokens", None
+            )
+            if (
+                all_dp_global_num_tokens_source is not None
+                and len(all_dp_global_num_tokens_source) > 1
+            ):
+                from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+                if get_moe_a2a_backend().is_megamoe():
+                    if (
+                        self.spec_info is not None
+                        and not batch.dp_spec_prefill_coordination_applied
+                    ):
+                        all_dp_global_num_tokens = [
+                            x * self.spec_info.num_tokens_per_req
+                            for x in all_dp_global_num_tokens_source
+                        ]
+                    else:
+                        all_dp_global_num_tokens = all_dp_global_num_tokens_source
+
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
+        self.all_dp_global_num_tokens_cpu = all_dp_global_num_tokens
         if _kernel_writes_metadata(device):
             # One kernel writes both: a pinned host-to-device copy would queue on
             # the copy engine behind bulk transfers (such as host KV restores)
@@ -1905,6 +1933,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         self.global_dp_buffer_len = buffer_len
         self.global_num_tokens_padded_cpu = global_num_tokens
+        if (
+            sync_group_size == 1
+            and self.all_dp_global_num_tokens_cpu is not None
+            and len(self.all_dp_global_num_tokens_cpu) > 1
+        ):
+            all_dp_aligned = [
+                ceil_align(n, attn_tp_size) for n in self.all_dp_global_num_tokens_cpu
+            ]
+            all_dp_max = max(all_dp_aligned)
+            all_dp_idle_allowed = (
+                min(all_dp_aligned) > 0
+                if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+                else True
+            )
+            if (
+                self.can_run_dp_prefill_cuda_graph
+                and self.is_extend_in_batch
+                and prefill_cg.bs
+                and all_dp_max <= max(prefill_cg.bs)
+                and all_dp_idle_allowed
+                and not prefill_graph_tolerates_sum_len()
+            ):
+                all_dp_max = min(size for size in prefill_cg.bs if size >= all_dp_max)
+            self.dp_max_num_tokens_cpu = all_dp_max
+        else:
+            self.dp_max_num_tokens_cpu = None
         set_dp_buffer_len_from_batch(self)
         set_is_extend_in_batch(self.is_extend_in_batch)
 

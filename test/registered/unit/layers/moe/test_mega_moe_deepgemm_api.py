@@ -69,6 +69,249 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
 
+    def test_selector_uses_largest_sp_moe_shard(self):
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with (
+            get_context().override_server_args(
+                tp_size=16,
+                attn_dp_size=2,
+                ep_size=16,
+                _model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[])
+                ),
+            ),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            cap.override(1024),
+            patch.multiple(
+                mega_moe,
+                _is_hip=False,
+                is_mega_moe_experts_ready=lambda _: True,
+            ),
+        ):
+            moe = SimpleNamespace(experts=None)
+            local = torch.empty((512, 1))
+            for dp_rows, selected in (
+                ([4096, 8192], True),
+                ([4096, 8200], False),
+                ([4096], False),
+            ):
+                with patch.object(
+                    mega_moe, "get_dp_global_num_tokens", return_value=dp_rows
+                ):
+                    self.assertEqual(mega_moe.should_use_mega_moe(moe, local), selected)
+
+            localized_moe = SimpleNamespace(
+                experts=SimpleNamespace(_mega_moe_weights_localized=True)
+            )
+            with patch.object(
+                mega_moe, "get_dp_global_num_tokens", return_value=[4096, 8192]
+            ):
+                self.assertTrue(mega_moe.should_use_mega_moe(localized_moe, local))
+            with (
+                patch.object(
+                    mega_moe, "get_dp_global_num_tokens", return_value=[4096, 8200]
+                ),
+                self.assertRaisesRegex(AssertionError, "1025 tokens per rank"),
+            ):
+                mega_moe.should_use_mega_moe(localized_moe, local)
+
+            with (
+                get_parallel().override(attn_cp_size=2, attn_tp_size=4),
+                patch.object(
+                    mega_moe, "get_dp_global_num_tokens", return_value=[4096, 8192]
+                ),
+            ):
+                self.assertFalse(mega_moe.should_use_mega_moe(moe, local))
+
+            # With attn_dp_size == 1 (e.g. TP4/EP4), use local FFN input rows
+            # even when get_dp_global_num_tokens() publishes the pre-slice count.
+            with (
+                get_context().override_server_args(
+                    tp_size=4,
+                    attn_dp_size=1,
+                    ep_size=4,
+                    _model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(architectures=[])
+                    ),
+                ),
+                cap.override(256),
+                patch.object(mega_moe, "get_dp_global_num_tokens", return_value=[512]),
+            ):
+                self.assertTrue(
+                    mega_moe.should_use_mega_moe(localized_moe, torch.empty((128, 1)))
+                )
+                self.assertFalse(
+                    mega_moe.should_use_mega_moe(moe, torch.empty((257, 1)))
+                )
+                with self.assertRaisesRegex(AssertionError, "257 tokens per rank"):
+                    mega_moe.should_use_mega_moe(localized_moe, torch.empty((257, 1)))
+
+    def test_selector_singleton_dp_counts_stay_rank_consistent(self):
+        from sglang.srt.layers.dp_attention import (
+            DpPaddingMode,
+            get_dp_max_num_tokens,
+            require_gathered_buffer,
+            require_mlp_tp_gather,
+            set_dp_buffer_len,
+            set_dp_buffer_len_from_batch,
+        )
+        from sglang.srt.managers.scheduler_components.dp_attn import (
+            _update_gather_batch,
+        )
+
+        # Verify scheduler retains full DP counts for cross-DP max even when
+        # require_mlp_tp_gather=False publishes a singleton global_num_tokens.
+        batch = SimpleNamespace(
+            global_num_tokens=None,
+            global_num_tokens_for_logprob=None,
+            all_dp_global_num_tokens=None,
+            is_extend_in_batch=False,
+            tbo_split_seq_index=None,
+            global_forward_mode=None,
+            can_run_decode_cuda_graph=False,
+            can_run_dp_draft_cuda_graph=False,
+            can_run_dp_prefill_cuda_graph=False,
+            dp_prefill_cuda_graph_max_prefix_len=0,
+        )
+        mlp_sync_info = SimpleNamespace(
+            num_tokens=8192,
+            num_tokens_for_logprob=1,
+            global_num_tokens=[8192, 512],
+            global_num_tokens_for_logprob=[1, 1],
+            is_extend_in_batch=True,
+            tbo_split_seq_index=None,
+            global_forward_mode=None,
+            can_run_decode_cuda_graph=False,
+            can_run_draft_cuda_graph=False,
+            can_run_prefill_cuda_graph=False,
+            prefill_cuda_graph_max_prefix_len=0,
+        )
+        _update_gather_batch(batch, mlp_sync_info, require_mlp_tp_gather=False)
+        self.assertEqual(batch.global_num_tokens, [8192])
+        self.assertEqual(batch.all_dp_global_num_tokens, [8192, 512])
+
+        # Normal multi-DP gather leaves all_dp_global_num_tokens unset.
+        _update_gather_batch(batch, mlp_sync_info, require_mlp_tp_gather=True)
+        self.assertEqual(batch.global_num_tokens, [8192, 512])
+        self.assertIsNone(batch.all_dp_global_num_tokens)
+
+        # ForwardBatch.init_mlp_sync_metadata keeps all_dp_global_num_tokens_cpu
+        # strictly on the singleton MegaMoE path (never on DeepEP or multi-DP).
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.speculative.dp_spec_prefill_coordination import (
+            DPSpecPrefillCoordinationPlan,
+        )
+
+        coord_batch = SimpleNamespace(
+            global_num_tokens=[256],
+            global_num_tokens_for_logprob=[1],
+            all_dp_global_num_tokens=[256, 96],
+            draft_global_num_tokens=None,
+            dp_spec_prefill_coordination_applied=False,
+            is_extend_in_batch=False,
+            can_run_decode_cuda_graph=True,
+            can_run_dp_draft_cuda_graph=True,
+            can_run_dp_prefill_cuda_graph=True,
+        )
+        plan = DPSpecPrefillCoordinationPlan(
+            counts=[256, 96],
+            logprob_counts=[1, 96],
+            prefills=torch.tensor([1, 0]),
+            draft_width=1,
+            verify_width=4,
+        )
+        plan.apply(coord_batch, "target", rank=0, local_only=True)
+        self.assertEqual(coord_batch.global_num_tokens, [256])
+        self.assertEqual(coord_batch.all_dp_global_num_tokens, [256, 384])
+
+        for backend, expected_all_dp in (
+            (MoeA2ABackend.DEEPEP, None),
+            (MoeA2ABackend.MEGAMOE, [256, 384]),
+        ):
+            with get_flags().moe.override(a2a_backend=backend):
+                fb = ForwardBatch(
+                    forward_mode=None,
+                    batch_size=1,
+                    input_ids=torch.empty(0),
+                    req_pool_indices=torch.empty(0),
+                    seq_lens=torch.empty(0),
+                    out_cache_loc=torch.empty(0),
+                    seq_lens_sum=0,
+                )
+                fb.init_mlp_sync_metadata(coord_batch, device="cpu")
+                self.assertEqual(fb.all_dp_global_num_tokens_cpu, expected_all_dp)
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with (
+            get_context().override_server_args(
+                tp_size=8,
+                attn_dp_size=2,
+                ep_size=8,
+                moe_dense_tp_size=1,
+                enable_dp_lm_head=True,
+                _model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[])
+                ),
+            ),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            cap.override(2048),
+            patch.multiple(
+                mega_moe,
+                _is_hip=False,
+                is_mega_moe_experts_ready=lambda _: True,
+            ),
+        ):
+            self.assertFalse(require_mlp_tp_gather())
+            self.assertTrue(require_gathered_buffer())
+
+            moe = SimpleNamespace(experts=None)
+            localized_moe = SimpleNamespace(
+                experts=SimpleNamespace(_mega_moe_weights_localized=True)
+            )
+            local = torch.empty((2048, 1))
+
+            try:
+                # Both DP ranks see the same cross-DP max (8192 -> 2048/rank).
+                for local_dp_rows in ([8192], [512]):
+                    fb = SimpleNamespace(
+                        global_num_tokens_padded_cpu=local_dp_rows,
+                        global_num_tokens_cpu=local_dp_rows,
+                        global_dp_buffer_len=local_dp_rows[0],
+                        dp_padding_mode=DpPaddingMode.SUM_LEN,
+                        global_num_tokens_gpu=None,
+                        dp_max_num_tokens_cpu=8192,
+                    )
+                    set_dp_buffer_len_from_batch(fb)
+                    self.assertEqual(get_dp_max_num_tokens(), 8192)
+                    self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
+                    self.assertTrue(mega_moe.should_use_mega_moe(localized_moe, local))
+
+                # When DP0 exceeds cap (8200 -> 2050/rank), DP1 ([512]) must
+                # also fall back so all EP ranks stay on the same dispatch path.
+                for local_dp_rows in ([8200], [512]):
+                    set_dp_buffer_len(
+                        local_dp_rows[0],
+                        local_dp_rows[0],
+                        False,
+                        local_dp_rows,
+                        None,
+                        dp_max_num_tokens=8200,
+                    )
+                    self.assertFalse(mega_moe.should_use_mega_moe(moe, local))
+                    with self.assertRaisesRegex(AssertionError, "2050 tokens per rank"):
+                        mega_moe.should_use_mega_moe(localized_moe, local)
+
+                # Under attention DP, layer_boundary sparse FFN still slices
+                # across attn_tp even with --disable-attn-tp-gather.
+                with get_parallel().override(disable_attn_tp_gather=True):
+                    self.assertFalse(require_gathered_buffer())
+                    set_dp_buffer_len(
+                        8192, 8192, False, [8192], None, dp_max_num_tokens=8192
+                    )
+                    self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
+            finally:
+                set_dp_buffer_len(0, 0, False, None, None, dp_max_num_tokens=None)
+
     def test_buffer_allocation_failure_restores_sm_budget(self):
         deep_gemm = self.deep_gemm
         deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(

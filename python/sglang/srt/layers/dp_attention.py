@@ -276,6 +276,7 @@ class _DpGatheredBufferWrapper:
     _dp_max_padding: bool = False
     _global_num_tokens: Optional[List[int]] = None
     _global_num_tokens_gpu: Optional[torch.Tensor] = None
+    _dp_max_num_tokens: Optional[int] = None
 
     @classmethod
     def set_metadata(cls, hidden_size: int, dtype: torch.dtype, device: torch.device):
@@ -292,12 +293,14 @@ class _DpGatheredBufferWrapper:
         dp_max_padding: bool,
         global_num_tokens: Optional[List[int]] = None,
         global_num_tokens_gpu: Optional[torch.Tensor] = None,
+        dp_max_num_tokens: Optional[int] = None,
     ):
         cls._global_dp_buffer_len = global_dp_buffer_len
         cls._local_dp_buffer_len = local_dp_buffer_len
         cls._dp_max_padding = dp_max_padding
         cls._global_num_tokens = global_num_tokens
         cls._global_num_tokens_gpu = global_num_tokens_gpu
+        cls._dp_max_num_tokens = dp_max_num_tokens
 
     @classmethod
     def get_global_dp_buffer(cls, group: GroupCoordinator) -> torch.Tensor:
@@ -345,6 +348,10 @@ class _DpGatheredBufferWrapper:
         return cls._global_num_tokens_gpu
 
     @classmethod
+    def get_dp_max_num_tokens(cls) -> Optional[int]:
+        return cls._dp_max_num_tokens
+
+    @classmethod
     def get_dp_hidden_size(cls) -> int:
         return get_flags().dp.buffer_hidden_size
 
@@ -367,6 +374,7 @@ def set_dp_buffer_len(
     dp_max_padding: bool,
     global_num_tokens: Optional[List[int]] = None,
     global_num_tokens_gpu: Optional[torch.Tensor] = None,
+    dp_max_num_tokens: Optional[int] = None,
 ):
     _DpGatheredBufferWrapper.set_dp_buffer_len(
         global_dp_buffer_len,
@@ -374,6 +382,7 @@ def set_dp_buffer_len(
         dp_max_padding,
         global_num_tokens,
         global_num_tokens_gpu,
+        dp_max_num_tokens,
     )
 
 
@@ -418,11 +427,16 @@ def set_dp_buffer_len_from_batch(forward_batch: ForwardBatch) -> None:
         forward_batch.dp_padding_mode.is_max_len(),
         global_num_tokens,
         forward_batch.global_num_tokens_gpu,
+        getattr(forward_batch, "dp_max_num_tokens_cpu", None),
     )
 
 
 def get_dp_global_num_tokens() -> List[int]:
     return _DpGatheredBufferWrapper.get_dp_global_num_tokens()
+
+
+def get_dp_max_num_tokens() -> Optional[int]:
+    return _DpGatheredBufferWrapper.get_dp_max_num_tokens()
 
 
 def ascend_allgather_row_sizes_for_batch(
