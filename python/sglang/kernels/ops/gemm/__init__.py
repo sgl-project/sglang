@@ -696,3 +696,13 @@ register_kernel(
         capabilities=_SM90,
     )
 )
+for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
+    register_kernel(
+        KernelSpec(
+            op=f"gemm.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.gemm.hc_mix_sm120:{_fn}",
+            capabilities=_SM120,
+        )
+    )
+del _fn
