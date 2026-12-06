@@ -357,6 +357,64 @@ class TestDecodeAttention(CustomTestCase):
                 kvcache_dtype=torch.float8_e4m3fn,
             )
 
+    def test_swa_index_mapping_decode(self):
+        """SWA decode translates full-pool read and write indices."""
+        batch_size, num_heads, head_size, seq_len = 1, 2, 16, 5
+        dtype = torch.bfloat16
+        query = torch.randn(batch_size, num_heads, head_size, dtype=dtype)
+        key_cache = torch.randn(6, num_heads, head_size, dtype=dtype)
+        value_cache = torch.randn_like(key_cache)
+        key = torch.randn(batch_size, num_heads, head_size, dtype=dtype)
+        value = torch.randn_like(key)
+        req_to_token = torch.tensor([[12, 13, 14, 15, 16]], dtype=torch.int32)
+        req_pool_indices = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([seq_len], dtype=torch.int64)
+        loc = torch.tensor([16], dtype=torch.int64)
+        mapping = torch.full((17,), -1, dtype=torch.int64)
+        mapped_tokens = torch.tensor([2, 0, 4, 1, 3], dtype=torch.int64)
+        mapping[12:17] = mapped_tokens
+        output = torch.empty(batch_size, num_heads, head_size, dtype=dtype)
+        attn_logits = torch.empty(batch_size, num_heads, 8, head_size + 1)
+
+        torch.ops.sgl_kernel.decode_attention_cpu(
+            query,
+            key_cache,
+            value_cache,
+            1.0,
+            1.0,
+            output,
+            key,
+            value,
+            loc,
+            attn_logits,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            1.0 / (head_size**0.5),
+            0.0,
+            False,
+            0,
+            None,
+            None,
+            mapping,
+            1,
+        )
+
+        self.assertTrue(torch.equal(key_cache[3], key[0]))
+        self.assertTrue(torch.equal(value_cache[3], value[0]))
+        expected = torch.empty_like(output)
+        self._run_sdpa_forward_decode(
+            query,
+            expected,
+            key_cache,
+            value_cache,
+            mapped_tokens.to(torch.int32).view(1, -1),
+            req_pool_indices,
+            seq_lens,
+            scaling=1.0 / (head_size**0.5),
+        )
+        torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
+
     def test_grouped_decode_attention(self):
         self._test_grouped_decode_attention("cpu")
 
