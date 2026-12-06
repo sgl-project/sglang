@@ -7,6 +7,25 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
+# Minimum free GPU memory required before lazily caching unpacked W4A8 weights.
+# Keeps 32 GiB cards and layerwise-offloaded runs on the zero-overhead packed path.
+_DERIVED_CACHE_MIN_FREE_BYTES = 20 * 1024**3
+
+
+def _can_cache_derived_weight(weight: Tensor, extra_bytes: int) -> bool:
+    if (
+        not weight.is_cuda
+        or torch.version.hip is not None
+        or getattr(weight, "_sglang_layerwise_offloaded", False)
+    ):
+        return False
+    free_bytes, _ = torch.cuda.mem_get_info(weight.device)
+    return free_bytes - extra_bytes >= _DERIVED_CACHE_MIN_FREE_BYTES
+
+
+def _weight_cache_key(tensor: Tensor) -> tuple[int, int, torch.device]:
+    return (tensor.data_ptr(), tensor._version, tensor.device)
+
 
 def hold_int8_weights_in_bf16(model: nn.Module, device: torch.device) -> None:
     """On SM103, keep every Int8Linear weight's INT8 values in BF16.
@@ -66,6 +85,16 @@ class Int8Linear(nn.Module):
         out = int8_linear(x, self.weight, self.weight_scale)
         return out if self.bias is None else out + self.bias
 
+    def forward_swiglu(
+        self, fc1_out: Tensor, *, out_dtype: torch.dtype | None = None
+    ) -> Tensor:
+        from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_swiglu_linear
+
+        out = int8_swiglu_linear(
+            fc1_out, self.weight, self.weight_scale, out_dtype=out_dtype
+        )
+        return out if self.bias is None else out + self.bias
+
 
 class W4A8Linear(nn.Module):
     """Sign-magnitude W4, G16 integer scales, per-channel scale and input smoothing.
@@ -100,6 +129,42 @@ class W4A8Linear(nn.Module):
         self.bias = (
             nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
         )
+        self._unpacked_key: (
+            tuple[tuple[int, int, torch.device], tuple[int, int, torch.device]] | None
+        ) = None
+        self._unpacked_weight: Tensor | None = None
+
+    def _apply(self, fn, recurse=True):
+        self._unpacked_key = None
+        self._unpacked_weight = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_unpacked_weight(self) -> Tensor | None:
+        if not self.weight.is_cuda or torch.version.hip is not None:
+            return None
+        cap = torch.cuda.get_device_capability(self.weight.device)
+        if cap < (9, 0):
+            return None
+        key = (_weight_cache_key(self.weight), _weight_cache_key(self.group_scale))
+        if self._unpacked_key != key:
+            from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight
+
+            # SM103 uses BF16-TC; SM90/SM100 use native INT8 Tensor Cores (torch._int_mm).
+            target_dtype = torch.bfloat16 if cap == (10, 3) else torch.int8
+            padded_k = self.weight.shape[-1] * 2
+            extra_bytes = (
+                self.weight.shape[0]
+                * padded_k
+                * (2 if target_dtype == torch.bfloat16 else 1)
+            )
+            if _can_cache_derived_weight(self.weight, extra_bytes):
+                self._unpacked_weight = unpack_w4a8_weight(
+                    self.weight, self.group_scale, dtype=target_dtype
+                )
+            else:
+                self._unpacked_weight = None
+            self._unpacked_key = key
+        return self._unpacked_weight
 
     def forward(self, x: Tensor) -> Tensor:
         from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_linear
@@ -109,7 +174,12 @@ class W4A8Linear(nn.Module):
                 f"Expected {self.in_features} input channels, got {x.shape[-1]}"
             )
         out = w4a8_linear(
-            x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth
+            x,
+            self.weight,
+            self.group_scale,
+            self.channel_scale,
+            self.inv_smooth,
+            unpacked_weight=self._get_unpacked_weight(),
         )
         return out if self.bias is None else out + self.bias
 
@@ -137,6 +207,37 @@ class GroupedW4A8Linear(nn.Module):
         self.register_buffer(
             "inv_smooth", torch.empty(num_experts, padded, dtype=torch.float32)
         )
+        self._unpacked_key: (
+            tuple[tuple[int, int, torch.device], tuple[int, int, torch.device]] | None
+        ) = None
+        self._unpacked_weight: Tensor | None = None
+
+    def _apply(self, fn, recurse=True):
+        self._unpacked_key = None
+        self._unpacked_weight = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_unpacked_weight(self) -> Tensor | None:
+        if not self.weight.is_cuda or torch.version.hip is not None:
+            return None
+        cap = torch.cuda.get_device_capability(self.weight.device)
+        if cap < (9, 0):
+            return None
+        key = (_weight_cache_key(self.weight), _weight_cache_key(self.group_scale))
+        if self._unpacked_key != key:
+            from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight
+
+            # Keep grouped expert weights in INT8 (1 byte/weight) for HBM efficiency;
+            # SM90/SM100 run native INT8 TMA dots and SM103 widens to BF16 in registers.
+            extra_bytes = self.weight.numel() * 2
+            if _can_cache_derived_weight(self.weight, extra_bytes):
+                self._unpacked_weight = unpack_w4a8_weight(
+                    self.weight, self.group_scale, dtype=torch.int8
+                )
+            else:
+                self._unpacked_weight = None
+            self._unpacked_key = key
+        return self._unpacked_weight
 
     def forward(self, x: Tensor, routing, *, gather: bool = False) -> Tensor:
         from sglang.kernels.ops.moe.vidu_s3_moe import grouped_w4a8_linear
@@ -153,4 +254,5 @@ class GroupedW4A8Linear(nn.Module):
             self.inv_smooth,
             routing,
             gather=gather,
+            unpacked_weight=self._get_unpacked_weight(),
         )

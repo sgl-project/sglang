@@ -17,6 +17,7 @@ from .quantized import Int8Linear
 
 logger = init_logger(__name__)
 _SWIGLU = BitExactFusionGate("Vidu S3 FP32 SwiGLU", per_signature=True)
+_SWIGLU_INT8 = BitExactFusionGate("Vidu S3 fused SwiGLU+INT8", per_signature=True)
 
 
 def _swiglu(packed: Tensor, dtype: torch.dtype) -> Tensor:
@@ -158,7 +159,38 @@ class GatedMLP(nn.Module):
                 )
 
     def forward(self, x: Tensor) -> Tensor:
-        hidden = _swiglu(self.linear_fc1(x), x.dtype)
+        fc1_out = self.linear_fc1(x)
+        if (
+            isinstance(self.linear_fc2, Int8Linear)
+            and fc1_out.is_cuda
+            and torch.version.hip is None
+            and fc1_out.dtype == x.dtype == torch.bfloat16
+            and not fc1_out.requires_grad
+            and not torch.compiler.is_compiling()
+        ):
+            out_dtype = torch.float32 if self.tp_group is not None else None
+
+            def eager() -> Tensor:
+                hidden = _swiglu(fc1_out, x.dtype)
+                if out_dtype is not None:
+                    hidden = hidden.to(out_dtype)
+                return self.linear_fc2(hidden)
+
+            out = _SWIGLU_INT8.run(
+                lambda: self.linear_fc2.forward_swiglu(fc1_out, out_dtype=out_dtype),
+                eager,
+                sig=(
+                    fc1_out.device,
+                    fc1_out.shape[-1],
+                    self.linear_fc2.weight.dtype,
+                    out_dtype,
+                ),
+                logger=logger,
+            )
+            if self.tp_group is None:
+                return out
+            return self.tp_group.all_reduce(out).to(x.dtype)
+        hidden = _swiglu(fc1_out, x.dtype)
         if self.tp_group is None:
             return self.linear_fc2(hidden)
         # Round only after combining the partial products of the INT8 K groups.
