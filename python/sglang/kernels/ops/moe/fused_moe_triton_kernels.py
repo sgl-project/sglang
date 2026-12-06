@@ -797,10 +797,12 @@ def _get_b_tma_desc_cached(B: torch.Tensor, block_n: int, block_k: int):
         [1, block_n, block_k],
     )
 
-    _B_DESC_CACHE[key] = desc
-    _B_DESC_CACHE.move_to_end(key)
-    if len(_B_DESC_CACHE) > _B_DESC_CACHE_MAX:
-        _B_DESC_CACHE.popitem(last=False)
+    # A cached descriptor pins B; offloaders mark staged weights to opt out.
+    if not getattr(B, "_sglang_layerwise_offloaded", False):
+        _B_DESC_CACHE[key] = desc
+        _B_DESC_CACHE.move_to_end(key)
+        if len(_B_DESC_CACHE) > _B_DESC_CACHE_MAX:
+            _B_DESC_CACHE.popitem(last=False)
 
     return desc
 
