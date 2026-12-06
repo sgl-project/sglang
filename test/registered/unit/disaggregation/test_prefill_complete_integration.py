@@ -1208,6 +1208,7 @@ class TestAllocationIntegration(CustomTestCase):
             # The worker has finished writes and decremented its counter, but
             # is still deleting room-indexed state.
             self.assertEqual(mgr._staging_outstanding[room], 0)
+            self.assertFalse(mgr.is_shutdown_quiescent())
             during_cleanup()
             cleanup_observed.append(room)
 

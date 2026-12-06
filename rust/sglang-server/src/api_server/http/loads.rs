@@ -723,6 +723,7 @@ mod tests {
             let request = SchedulerRequest {
                 header: bytes::Bytes::from_static(b"generate"),
                 buffers: Vec::new(),
+                pipeline_guard: None,
             };
             assert!(tx.try_push_generation(request, 1200));
         }

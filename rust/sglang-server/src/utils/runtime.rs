@@ -242,6 +242,27 @@ impl Runtime {
         self.core.begin_drain(force);
     }
 
+    /// Prefill/Decode scheduler quiescence (see
+    /// [`CoreHandle::report_scheduler_idle`]).
+    pub fn report_scheduler_idle(&self, idle: bool) {
+        self.core.report_scheduler_idle(idle);
+    }
+
+    /// Start a scheduler intake poll before releasing any pipeline guards.
+    /// Python may report idle again only after an empty, fully-idle poll.
+    pub fn recv_requests(
+        &self,
+        max: usize,
+    ) -> (Vec<crate::message::request::SchedulerRequest>, Option<bool>) {
+        let mut requests = self.to_scheduler_rx.drain(max);
+        let previous_idle = self.core.finish_scheduler_poll(
+            requests
+                .iter_mut()
+                .filter_map(|request| request.pipeline_guard.take()),
+        );
+        (requests, previous_idle)
+    }
+
     /// Python's `--warmups` finished (see [`CoreHandle::finish_custom_warmups`]).
     pub fn finish_custom_warmups(&self) {
         self.core.finish_custom_warmups();
@@ -320,9 +341,6 @@ impl Runtime {
     ) -> std::io::Result<std::os::fd::OwnedFd> {
         use std::io::Read;
 
-        if let Some(notify) = notify {
-            let _ = self.drain_notify.set(notify);
-        }
         let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
         // Python requires a non-blocking wakeup fd.
         rustix::fs::fcntl_setfl(&write, rustix::fs::OFlags::NONBLOCK)?;
@@ -347,6 +365,11 @@ impl Runtime {
                     }
                 }
             })?;
+        if let Some(name) = notify {
+            let _ = self.drain_notify.set(name.clone());
+            self.core
+                .install_shutdown_owner(force, move || notify_launcher(&name, b"rpc-started"));
+        }
         Ok(write)
     }
 
@@ -370,21 +393,16 @@ impl Drop for Runtime {
     }
 }
 
-/// Send the drain-ended datagram to the abstract Unix socket `name`; best
-/// effort, since the launching process falls back to scheduler exits.
-fn notify_drained(name: &str) {
+/// A successful send queues the datagram on the launcher's bound socket.
+fn notify_launcher(name: &str, payload: &[u8]) -> std::io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
 
-    // Non-blocking: a full receive queue (EAGAIN) loses only this report.
-    let sent = SocketAddr::from_abstract_name(name).and_then(|addr| {
-        let socket = UnixDatagram::unbound()?;
-        socket.set_nonblocking(true)?;
-        socket.send_to_addr(b"drained", &addr)
-    });
-    if let Err(error) = sent {
-        tracing::warn!(%error, name, "could not report the drain's end");
-    }
+    let addr = SocketAddr::from_abstract_name(name)?;
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.send_to_addr(payload, &addr)?;
+    Ok(())
 }
 
 /// Boot the whole frontend, `http_layer` wrapping the HTTP app (see
@@ -716,14 +734,17 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 // Every listener is closed: report it before dropping the
                 // runtime, whose drop waits for blocking tasks (media fetches)
                 // and ends the connections still open.
+                if core_for_close.is_draining()
+                    && let Some(name) = drain_notify.get()
+                    && let Err(error) =
+                        notify_launcher(name, core_for_close.shutdown_notification())
+                {
+                    tracing::warn!(%error, name, "could not report the drain's end");
+                }
+                // Publish the outcome before letting the scheduler exit.
                 listeners_closed.store(true, Ordering::SeqCst);
                 if core_for_close.is_draining() {
-                    // The scheduler stops at once rather than at its next idle
-                    // wake-up, and the launching process learns the drain ended.
                     let _ = waker.send(());
-                    if let Some(name) = drain_notify.get() {
-                        notify_drained(name);
-                    }
                 }
                 drop(rt);
             })
@@ -950,6 +971,73 @@ mod tests {
         }
     }
 
+    /// A reader may leave while its request is still on the Rust intake
+    /// ring. Draining that ring must invalidate the old idle report before
+    /// releasing the pipeline guard; otherwise the listener could close
+    /// before Python installs the request in its scheduler lists.
+    #[test]
+    fn pd_orphan_ring_work_needs_a_fresh_idle_after_scheduler_handoff() {
+        use crate::api_server::core::ReceivedAs;
+        use crate::message::config::DisaggregationMode;
+        use crate::message::request::GenerateRequest;
+
+        let (addr, _) = free_loopback_addrs();
+        let mut cfg = test_config(addr, None);
+        let args = Arc::make_mut(&mut cfg.server_args);
+        args.disaggregation_mode = DisaggregationMode::Prefill;
+        args.deployment_info.pd_shutdown_supported = true;
+        let rt = start(cfg, None).expect("start prefill runtime");
+        take_startup_freeze_gc(&rt);
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = client
+            .block_on(rt.core.generate(
+                GenerateRequest {
+                    input_ids: Some(vec![1, 2, 3]),
+                    ..Default::default()
+                },
+                ReceivedAs::without_headers(),
+            ))
+            .unwrap();
+        assert!(rt.to_scheduler_rx.wait(std::time::Duration::from_secs(5)));
+        drop(call);
+        rt.begin_drain(false);
+        rt.report_scheduler_idle(true);
+        assert!(client.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(100), rt.core.drain_ended())
+                .await
+                .is_err()
+        }));
+
+        let (pending, previous_idle) = rt.recv_requests(256);
+        assert!(!pending.is_empty());
+        assert!(
+            pending
+                .iter()
+                .all(|request| request.pipeline_guard.is_none())
+        );
+        assert_eq!(previous_idle, Some(false));
+        // Reproduce Python processing the nonempty poll: no fresh idle ack.
+        assert!(client.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(100), rt.core.drain_ended())
+                .await
+                .is_err()
+        }));
+        assert!(!rt.drain_complete());
+        let route = read_response(send_http(
+            addr,
+            "GET",
+            "/route?prefill_dp_rank=-1&prefill_cp_rank=-1&target_tp_rank=-1&target_pp_rank=-1",
+            "",
+        ));
+        assert!(route.starts_with("HTTP/1.1 503"), "{route}");
+        assert_eq!(rt.recv_requests(256).1, Some(false));
+        rt.report_scheduler_idle(true);
+        wait_drain_complete(&rt);
+    }
+
     /// The graceful drain, as Python's SIGTERM handling: health answers 503
     /// at once without probing the scheduler, an in-flight stream runs to its
     /// `[DONE]`, a request arriving during the drain is still admitted and
@@ -1170,6 +1258,33 @@ mod tests {
         assert!(rt.from_scheduler_tx.push(terminal_token_frame(rid, &[8])));
         assert!(read_response(streaming).contains("data: [DONE]"));
         wait_drain_complete(&rt);
+        rt.request_shutdown();
+    }
+
+    #[test]
+    fn rpc_queues_started_and_clean_terminal_before_reporting_complete() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let name = format!("sglang-rpc-result-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(&name).unwrap();
+        let launcher = UnixDatagram::bind_addr(&addr).unwrap();
+        launcher
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (tcp, _) = free_loopback_addrs();
+        let rt = start(test_config(tcp, None), None).expect("start runtime");
+        let _wakeup = rt.drain_signal_fd(15, false, Some(name)).unwrap();
+        assert!(
+            rt.core
+                .request_shutdown(rt.core.owning_instance_id())
+                .unwrap()
+        );
+        wait_drain_complete(&rt);
+        let mut buf = [0; 32];
+        for expected in [b"rpc-started".as_slice(), b"rpc-drained"] {
+            let size = launcher.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..size], expected);
+        }
         rt.request_shutdown();
     }
 

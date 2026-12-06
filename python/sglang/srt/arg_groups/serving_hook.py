@@ -319,11 +319,12 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        if cfg.api_key or cfg.admin_api_key:
+        # Native management methods check the admin key in the gRPC service.
+        # Generate does not authenticate an inference key.
+        if cfg.api_key:
             raise ValueError(
-                "--grpc-port is incompatible with --api-key/--admin-api-key "
-                "(or SGLANG_ADMIN_API_KEY): "
-                "the native gRPC listener bypasses HTTP auth middleware."
+                "--grpc-port is incompatible with --api-key: the native gRPC "
+                "listener does not implement inference-key authentication."
             )
         # Only the Rust server serves native gRPC (sglang.api.v1); the Python
         # server's sglang.runtime.v1 bridge was removed.

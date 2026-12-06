@@ -602,6 +602,11 @@ pub struct Request {
     pub sink: ResponseSink,
     /// Discriminant + variant body (generate vs control).
     pub kind: RequestKind,
+    /// Prefill/Decode pipeline drain guard: follows this request through
+    /// Intake/Tokenizer/MM and into [`SchedulerRequest`] until native
+    /// `recv_requests` hands it to Python. Only generation requests on
+    /// engines with the native P/D drain gate carry a guard.
+    pub(crate) pipeline_guard: Option<crate::utils::inflight::InFlight>,
 }
 
 /// One to_scheduler channel entry: the scalar `header` (msgpack; `input_ids`
@@ -612,6 +617,9 @@ pub struct Request {
 pub struct SchedulerRequest {
     pub header: Bytes,
     pub buffers: Vec<Buffer>,
+    /// Moved from [`Request::pipeline_guard`]. `Runtime::recv_requests` takes
+    /// and releases the poll's guards together before Python conversion.
+    pub(crate) pipeline_guard: Option<crate::utils::inflight::InFlight>,
 }
 
 /// Request variant — selects the request branch, scheduler wire message, and
