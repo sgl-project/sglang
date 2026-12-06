@@ -399,6 +399,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # the 24.2 GiB checkpoint. Expert knobs (GPU slot count, fp32 rebuild)
     # live in envs.py as SGLANG_DIFFUSION_MINIMAX_H3_ADALN_*.
     minimax_h3_adaln_host_cache_gb: float | None = None
+    minimax_h3_chunk_count: int | None = None
     # Explicit quantization method override (e.g. "mxfp8", "fp8", "modelslim").
     # When set, the transformer loader uses it instead of auto-detection.
     quantization: str | None = None
@@ -2383,6 +2384,12 @@ class ServerArgs(DisaggServerArgsMixin):
                 "fixed timestep plans all fit on the GPU. Groups are evicted "
                 "LRU and over-cap groups just recompute. 0 disables the tier."
             ),
+        )
+        parser.add_argument(
+            "--minimax-h3-chunk-count",
+            type=int,
+            choices=(2, 3, 4),
+            help="Enable experimental MiniMax H3 T2VA with 2, 3 or 4 sequential latent chunks.",
         )
         parser.add_argument(
             "--minimax-h3-adaln-cache-path",
