@@ -15,7 +15,10 @@ from sglang.srt.layers.quantization.humming import (
     HummingLinearMethod,
     HummingMoEMethod,
 )
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp4Config,
+    ModelOptNvFp4FusedMoEMethod,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -92,10 +95,10 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
         init_single_process_dist(master_port=29637)
         torch.set_default_device("cuda")
 
-    def _scope(self):
+    def _scope(self, runner=MoeRunnerBackend.AUTO):
         return (
             get_context().override_server_args(model_path="dummy"),
-            get_flags().moe.override(runner_backend=MoeRunnerBackend.AUTO),
+            get_flags().moe.override(runner_backend=runner),
             get_parallel().override(
                 moe_ep_size=1,
                 moe_ep_rank=0,
@@ -106,7 +109,14 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
             ),
         )
 
-    def _moe(self, activation, w3_scale_ratio=1.0, quant_algo="NVFP4"):
+    def _moe(
+        self,
+        activation,
+        w3_scale_ratio=1.0,
+        quant_algo="NVFP4",
+        routed_scaling_factor=None,
+        runner=MoeRunnerBackend.AUTO,
+    ):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 
@@ -129,7 +139,8 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
             w2.append(dense["w2"])
         w13, w2 = torch.stack(w13), torch.stack(w2)
 
-        scope = self._scope()
+        scope = self._scope(runner)
+        humming = runner == MoeRunnerBackend.AUTO
         with scope[0], scope[1], scope[2]:
             model = torch.nn.Module()
             model.experts = FusedMoE(
@@ -142,8 +153,12 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
                 quant_config=_quant_config(quant_algo),
                 prefix="model.layers.0.mlp.experts",
                 activation=activation,
+                routed_scaling_factor=routed_scaling_factor,
             ).cuda()
-            self.assertIs(type(model.experts.quant_method), HummingMoEMethod)
+            self.assertIs(
+                type(model.experts.quant_method),
+                HummingMoEMethod if humming else ModelOptNvFp4FusedMoEMethod,
+            )
             for (expert_id, shard_id), tensors in shards.items():
                 prefix = "w2" if shard_id == "w2" else "w13"
                 for suffix, tensor in tensors.items():
@@ -165,7 +180,16 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
                 topk_output = select_experts(
                     hidden_states=x,
                     router_logits=torch.randn(m, E, dtype=torch.float32),
-                    topk_config=TopKConfig(top_k=TOPK, renormalize=True),
+                    # As DeepSeek builds it: top-k applies the factor only
+                    # when the layer fuses it there.
+                    topk_config=TopKConfig(
+                        top_k=TOPK,
+                        renormalize=True,
+                        routed_scaling_factor=routed_scaling_factor,
+                        apply_routed_scaling_factor_on_output=(
+                            model.experts.should_fuse_routed_scaling_factor_in_topk
+                        ),
+                    ),
                 )
                 if invalid:
                     topk_output.topk_ids[0, 1] = -1
@@ -176,7 +200,8 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
                 ) as single_token:
                     out = model.experts.forward(x.clone(), topk_output)
                 # One decode token takes the one-warp alignment, as on Marlin.
-                self.assertEqual(single_token.called, m == 1)
+                if humming:
+                    self.assertEqual(single_token.called, m == 1)
                 if not isinstance(out, torch.Tensor):
                     out = out[0] if isinstance(out, tuple) else out.hidden_states
                 ref = torch.zeros(m, H, device=DEVICE)
@@ -189,7 +214,12 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
                         gate_up = w13[e] @ x[t].float()
                         h = act(gate_up[:N_INTER]) * gate_up[N_INTER:]
                         ref[t] += topk_output.topk_weights[t, k].float() * (w2[e] @ h)
+                if not model.experts.should_fuse_routed_scaling_factor_in_topk:
+                    # Otherwise the top-k weights above already carry it.
+                    ref *= routed_scaling_factor or 1.0
                 with self.subTest(
+                    runner=runner.value,
+                    routed_scaling_factor=routed_scaling_factor,
                     activation=activation,
                     num_tokens=m,
                     invalid_id=invalid,
@@ -206,6 +236,13 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
     def test_moe_keeps_separate_gate_and_up_global_scales(self):
         """A checkpoint whose w1 and w3 carry different global scales."""
         self._moe("silu", w3_scale_ratio=1.5)
+
+    def test_moe_applies_routed_scaling_factor_once_like_marlin(self):
+        """A model that sets routed_scaling_factor and does not fuse it into
+        top-k (DeepSeek, GLM) gets it from the runner. Humming must scale the
+        output exactly once, as the ModelOpt Marlin method it replaces does."""
+        for runner in (MoeRunnerBackend.AUTO, MoeRunnerBackend.MARLIN):
+            self._moe("silu", routed_scaling_factor=2.5, runner=runner)
 
     def test_merged_linear_keeps_each_shards_global_scale(self):
         """A fused projection whose shards carry different global scales, as

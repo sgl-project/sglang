@@ -52,6 +52,7 @@ def _gpu(
     paged_experts=False,
     kt_weight_path=None,
     tp_size=1,
+    deterministic=False,
 ):
     """A worker on a GPU of ``capability`` with the given GEMM, MoE runner and
     all-to-all backends. The ModelOpt methods are replaced by mocks, so a test
@@ -61,6 +62,7 @@ def _gpu(
         moe=SimpleNamespace(
             enable_paged_experts=paged_experts, kt_weight_path=kt_weight_path
         ),
+        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
     )
     with (
         mock.patch.object(modelopt_quant, "is_cuda", return_value=True),
@@ -239,6 +241,16 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
 
     def test_tensor_parallel_keeps_the_modelopt_methods(self):
         with _gpu(tp_size=2) as modelopt:
+            config = _fp4_config()
+            linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+            moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
+        self.assertIs(linear, modelopt.linear.return_value)
+        self.assertIs(moe, modelopt.moe.return_value)
+
+    def test_deterministic_inference_keeps_the_modelopt_methods(self):
+        """Humming's tile and stream-K split follow the batch size, so
+        batch-invariant mode keeps Marlin."""
+        with _gpu(deterministic=True) as modelopt:
             config = _fp4_config()
             linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
             moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
