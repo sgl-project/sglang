@@ -31,6 +31,7 @@ import psutil
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
@@ -269,6 +270,9 @@ class RustServer:
         # Batches whose customized_info could not be sent (see
         # `_customized_info_json`).
         self._dropped_customized_info = 0
+        # The generations taken off the ring, for the load snapshot (see
+        # `drain`).
+        self.received = IntakeCounter()
         # The `--warmups` thread, if any (see `rust_server.warmups`).
         self.warmup_thread: Optional[threading.Thread] = None
         # Set on the scheduler loop's first `drain`, from when the listener's
@@ -935,6 +939,12 @@ class RustServer:
         out = []
         for req in self.server.recv_requests(limit):
             buffers = dict(req.buffers)
+            # Every generation intake pushed counts as received once off the
+            # ring (only generations carry `input_ids`), before anything
+            # here, or in a subclass, can reject it.
+            input_ids = buffers.get("input_ids")
+            if input_ids is not None:
+                self.received.add(len(input_ids))
             # Rust holds the unlink duty for every shm segment until this loop
             # settles the request: released to the stubs on admission, unlinked
             # on rejection. The wrapper never decides this (see `_wrap_mm_result`).
