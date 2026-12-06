@@ -43,24 +43,35 @@ class _NvJpegDecoderPool:
                     options=_DECODER_OPTIONS,
                 )
                 self._created += 1
-                return decoder
+                # Waiting on its own stream does not wait for the caller's
+                # stream, which may be running a model forward.
+                return decoder, torch.cuda.Stream(self._device_id)
 
         return self._decoders.get()
 
     def decode(self, image_bytes: bytes) -> torch.Tensor:
-        decoder = self._acquire()
+        decoder, stream = self._acquire()
         try:
-            stream = torch.cuda.current_stream(self._device_id)
-            image = decoder.decode(
-                image_bytes,
-                params=self._decode_params,
-                cuda_stream=stream.cuda_stream,
-            )
-            if image is None:
-                raise RuntimeError("nvImageCodec could not decode the JPEG image")
-            return torch.from_dlpack(image.to_dlpack(cuda_stream=stream.cuda_stream))
+            consumer = torch.cuda.current_stream(self._device_id)
+            with torch.cuda.stream(stream):
+                image = decoder.decode(
+                    image_bytes,
+                    params=self._decode_params,
+                    cuda_stream=stream.cuda_stream,
+                )
+                if image is None:
+                    raise RuntimeError("nvImageCodec could not decode the JPEG image")
+                decoded = torch.from_dlpack(
+                    image.to_dlpack(cuda_stream=stream.cuda_stream)
+                )
+                # nvImageCodec frees its buffer on release without waiting for
+                # queued work, so copy into PyTorch memory and wait first.
+                pixels = decoded.clone(memory_format=torch.contiguous_format)
+            stream.synchronize()
         finally:
-            self._decoders.put(decoder)
+            self._decoders.put((decoder, stream))
+        pixels.record_stream(consumer)
+        return pixels
 
 
 @lru_cache(maxsize=None)
@@ -73,8 +84,9 @@ def decode_jpeg_with_fancy_upsampling(image_bytes: bytes) -> torch.Tensor:
 
     torchvision's CUDA JPEG decoder creates nvJPEG with its default flags,
     which use nearest-neighbor chroma upsampling. nvImageCodec exposes nvJPEG's
-    interpolated ("fancy") upsampling and exports the result to PyTorch through
-    DLPack without copying it.
+    interpolated ("fancy") upsampling. The pixels are copied out of
+    nvImageCodec's buffer, so the caller may drop the tensor with work still
+    queued on it, as with any PyTorch tensor.
     """
     device_id = torch.cuda.current_device()
     image = _get_decoder_pool(device_id).decode(image_bytes)
