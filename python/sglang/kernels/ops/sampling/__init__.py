@@ -159,12 +159,23 @@ def _torch_row_argmax(logits: torch.Tensor) -> torch.Tensor:
     return torch.argmax(logits, dim=-1)
 
 
+_UNRESOLVED = object()
+_npu_sample_ops = _UNRESOLVED
+
+
 def _npu_row_argmax(logits: torch.Tensor) -> torch.Tensor:
     # This operator group is imported for metadata even on non-NPU hosts.
-    global _npu_row_argmax
-    op = optional_npu_ops("sample", "row_argmax")
-    _npu_row_argmax = _torch_row_argmax if op is None else op
-    return _npu_row_argmax(logits)
+    global _npu_sample_ops
+    if _npu_sample_ops is _UNRESOLVED:
+        if optional_npu_ops("sample", "row_argmax") is not None:
+            import sgl_kernel_npu.operators.sample as sample
+
+            _npu_sample_ops = sample
+        else:
+            _npu_sample_ops = None
+    if _npu_sample_ops is None:
+        return _torch_row_argmax(logits)
+    return _npu_sample_ops.row_argmax(logits)
 
 
 def argmax(logits: torch.Tensor) -> torch.Tensor:

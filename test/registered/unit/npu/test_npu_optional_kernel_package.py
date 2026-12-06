@@ -260,6 +260,48 @@ with patch.object(sys.meta_path[0], "find_spec", wraps=sys.meta_path[0].find_spe
         )
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
 
+    def test_argmax_reads_npu_op_from_module_each_call(self):
+        with TemporaryDirectory() as tmp:
+            operators = Path(tmp) / "sgl_kernel_npu" / "operators"
+            operators.mkdir(parents=True)
+            (operators.parent / "__init__.py").touch()
+            (operators / "__init__.py").touch()
+            (operators / "sample.py").write_text(
+                "import torch\n"
+                "\n"
+                "def row_argmax(logits):\n"
+                "    return torch.argmax(logits, dim=-1)\n"
+            )
+            proc = _run(
+                """
+import torch
+from unittest.mock import patch
+
+import sgl_kernel_npu.operators.sample as sample
+from sglang.kernels.ops.sampling import PlatformInfo, argmax
+
+
+class NpuLogits(torch.Tensor):
+    is_cuda = True
+
+
+logits = torch.zeros(2, 4096)
+logits[0, 29] = logits[1, 73] = 1
+logits = logits.as_subclass(NpuLogits)
+with patch.object(PlatformInfo, "detect", return_value=PlatformInfo(device_type="npu")):
+    assert argmax(logits).tolist() == [29, 73]
+    for values in ([101, 202], [303, 404]):
+        expected = torch.tensor(values, dtype=torch.int64)
+        with patch.object(sample, "row_argmax", return_value=expected) as row_argmax:
+            actual = argmax(logits)
+            row_argmax.assert_called_once_with(logits)
+            assert actual.dtype == torch.int64
+            torch.testing.assert_close(actual, expected)
+""",
+                pythonpath=tmp,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
