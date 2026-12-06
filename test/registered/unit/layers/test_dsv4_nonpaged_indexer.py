@@ -1,5 +1,6 @@
 import sys
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -425,29 +426,40 @@ class TestChunkedPagedDecode(CustomTestCase):
         return inputs, data
 
     def _mocks(self):
-        width = self.width
-        deep_gemm = MagicMock(
-            side_effect=lambda q, *_args, **_kwargs: torch.zeros(
-                (q[0].shape[0], width), dtype=torch.float32
-            )
-        )
-        selector = MagicMock(can_overlap_streams=True)
-        selector.amax_blocks.side_effect = lambda _logits, lens, _nblocks, topk_blocks: (
-            torch.zeros((lens.shape[0], topk_blocks), dtype=torch.int32)
-        )
-        return deep_gemm, selector
+        previous_logits = None
+        self.topk_calls = []
 
-    def _assert_chunked_calls(self, deep_gemm, selector):
+        def score(q, *_args, **_kwargs):
+            nonlocal previous_logits
+            if previous_logits is not None:
+                self.assertIsNone(
+                    previous_logits(), "previous logits tile is still live"
+                )
+            logits = torch.zeros((q[0].shape[0], self.width), dtype=torch.float32)
+            previous_logits = weakref.ref(logits)
+            return logits
+
+        def select(_logits, _metadata, _out, *, rows, plan):
+            self.topk_calls.append((rows, plan))
+
+        def amax_blocks(_logits, lens, _nblocks, topk_blocks):
+            return torch.zeros((lens.shape[0], topk_blocks), dtype=torch.int32)
+
+        selector = SimpleNamespace(
+            can_overlap_streams=True,
+            paged_from_metadata=select,
+            amax_blocks=amax_blocks,
+        )
+        return MagicMock(side_effect=score), selector
+
+    def _assert_chunked_calls(self, deep_gemm):
         self.assertEqual(deep_gemm.call_count, len(self.chunks))
         for call, plan in zip(deep_gemm.call_args_list, self.plans):
             self.assertIs(call.args[5], plan)
             self.assertIsInstance(call.args[5], torch.Tensor)
-        topk = selector.paged_from_metadata
-        self.assertEqual(
-            [call.kwargs["rows"] for call in topk.call_args_list], self.chunks
-        )
-        for call, plan in zip(topk.call_args_list, self.topk_plans):
-            self.assertIs(call.kwargs["plan"], plan)
+        self.assertEqual([rows for rows, _ in self.topk_calls], self.chunks)
+        for (_, actual_plan), plan in zip(self.topk_calls, self.topk_plans):
+            self.assertIs(actual_plan, plan)
 
     def test_candidate_publisher_takes_one_schedule_per_call(self):
         from sglang.srt.layers.attention.dsv4.v41_indexer import sparse_table as mod
@@ -486,7 +498,7 @@ class TestChunkedPagedDecode(CustomTestCase):
         ):
             table = backend.publish_decode(inputs)
 
-        self._assert_chunked_calls(deep_gemm, selector)
+        self._assert_chunked_calls(deep_gemm)
         self.assertEqual(table.blocks.shape, (self.num_rows, backend.topk_blocks))
         self.assertEqual(table.phys_blocks.shape, table.blocks.shape)
         self.assertEqual(table.valid_lens.shape, (self.num_rows,))
@@ -507,7 +519,7 @@ class TestChunkedPagedDecode(CustomTestCase):
         ):
             indexer.topk_decode(inputs)
 
-        self._assert_chunked_calls(deep_gemm, selector)
+        self._assert_chunked_calls(deep_gemm)
 
 
 class TestGroupedVerifyRows(CustomTestCase):
