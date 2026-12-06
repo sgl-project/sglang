@@ -65,24 +65,24 @@ def _build(
         return build_fixture(cfg, mamba_cache_chunk_size=4)
 
 
-def _running_req(cache, allocator, pool, up_to):
+def _running_req(cache, allocator, pool, up_to, *, tokens=PROMPT, rid="running"):
     req = Req(
-        rid="running",
+        rid=rid,
         origin_input_text="",
-        origin_input_ids=array("q", PROMPT),
+        origin_input_ids=array("q", tokens),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
     acquire_rows(pool, pool.state, [req])
     req.output_ids = array("q")
     req.refresh_fill_ids()
-    req.kv.kv_committed_len = len(PROMPT)
-    req.kv.kv_allocated_len = len(PROMPT)
+    req.kv.kv_committed_len = len(tokens)
+    req.kv.kv_allocated_len = len(tokens)
     req.kv.cache_protected_len = 0
     if cache.enable_mamba_extra_buffer:
         req.kv.mamba_last_track_seqlen = up_to
     pool.write(
-        (req.kv.req_pool_idx, slice(0, len(PROMPT))),
-        allocator.alloc(len(PROMPT)),
+        (req.kv.req_pool_idx, slice(0, len(tokens))),
+        allocator.alloc(len(tokens)),
     )
     req.last_node = cache.root_node_handle()
     req.lock = None
@@ -169,6 +169,33 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.checkpoint(req, up_to=8)
         self.assertEqual(_cached_len(cache, PROMPT), 8)
         cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_level2_preserves_unaligned_branching_checkpoint_on_finish(self):
+        cache, allocator, pool = _build(2, page_size=1, enable_mamba_extra_buffer=True)
+        shared = [1, 2, 3, 4, 5, 6]  # 6 % 4 == 2 -> branching depth 4
+        t0 = shared + [101, 102, 103, 104, 105, 106]
+        t1 = shared + [201, 202, 203, 204, 205, 206]
+        t2 = shared + [301, 302, 303, 304, 305, 306]
+
+        req0 = _running_req(cache, allocator, pool, up_to=12, tokens=t0, rid="r0")
+        req0.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req0, up_to=12)
+        cache.unlock(req0.lock)
+
+        m1 = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", t1))))
+        self.assertEqual(m1.mamba_branching_seqlen, 4)
+
+        req1 = _running_req(cache, allocator, pool, up_to=4, tokens=t1, rid="r1")
+        req1.mamba_branching_seqlen = m1.mamba_branching_seqlen
+        cache.checkpoint(req1, up_to=12)
+
+        req1.kv.mamba_last_track_seqlen = 12
+        req1.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req1, up_to=12)
+        cache.unlock(req1.lock)
+
+        self.assertEqual(_cached_len(cache, t2), 4)
         cache.sanity_check()
 
 
