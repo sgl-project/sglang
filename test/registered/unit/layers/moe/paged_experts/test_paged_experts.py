@@ -804,6 +804,20 @@ class TestSizing(CustomTestCase):
             )
             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
 
+    def test_the_budget_starts_at_the_smallest_k_the_runner_serves(self):
+        """A runner that serves no fewer than 8 slots (sgl-kernel-xpu) at top-2: a budget of 5
+        slots per layer warns that the 8 built do not fit, rather than silently overrunning
+        it."""
+        with patch.object(
+            RunnerContract, "round_slots", SglKernelXpuContract.round_slots
+        ):
+            with self.assertLogs(sizing.logger, "WARNING") as logs:
+                ks, *_ = self._sized(budget_slots=5)
+            self.assertEqual(ks, [8, 8])
+            self.assertIn("smallest expert slots the MoE runner serves", logs.output[0])
+            ks, *_ = self._sized(budget_slots=16)  # grows from 8 to every expert
+            self.assertEqual(ks, [16, 16])
+
 
 def _tiered_layer(
     folder,

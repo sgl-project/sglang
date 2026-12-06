@@ -105,15 +105,22 @@ def _unrounded_pinned_blocks():
     hands a cached block only to a request it holds (the free list scans sizes)."""
     with _ROUND_LOCK:
         set_settings = torch._C._accelerator_setAllocatorSettings
-        found = re.search(
-            rf"{_ROUND_KEY}:(\d+)", torch._C._accelerator_getAllocatorSettings()
-        )
-        set_settings(f"{_ROUND_KEY}:0")
+        previous = torch._C._accelerator_getAllocatorSettings()
+        found = re.search(rf"{_ROUND_KEY}:(\d+)", previous)
+        # Each set reparses the whole configuration and resets the device allocator's keys it
+        # does not name (max_split_size_mb, garbage_collection_threshold), so carry them along.
+        others = [
+            part
+            for part in previous.split(",")
+            if part.strip() and not part.strip().startswith(f"{_ROUND_KEY}:")
+        ]
+        set_settings(",".join([*others, f"{_ROUND_KEY}:0"]))
         try:
             yield
         finally:
+            # Named: a set that leaves this key out keeps its last value.
             restore = found.group(1) if found else _ROUND_DEFAULT_MB
-            set_settings(f"{_ROUND_KEY}:{restore}")
+            set_settings(",".join([*others, f"{_ROUND_KEY}:{restore}"]))
 
 
 def pinned_rows_take_direct_io() -> bool:

@@ -3,10 +3,10 @@
 Used by ``sglang.srt.layers.moe.paged_experts`` so a decode step pages experts without a host
 sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU.
 
-Two implementations of one contract: the JIT CUDA kernels (``moe/paged_experts.cuh``, CUDA and
-ROCm), and Triton ports of decide, gather and the pre-copy plan (``paged_experts_triton``) for
-devices without a CUDA build, which is the only path on Intel XPU. The disk tier's kernels
-(rows_to_slots, tiered_plan, await_rows) exist for CUDA only: the tier is refused elsewhere.
+Two implementations of decide and gather: the JIT CUDA kernels (``moe/paged_experts.cuh``, CUDA
+and ROCm), and Triton ports (``paged_experts_triton``) for devices without a CUDA build, which are
+the only path on Intel XPU. The pre-copy plan and the disk tier's kernels (rows_to_slots,
+tiered_plan, await_rows) exist for CUDA only: pre-copy and the tier are off or refused elsewhere.
 """
 
 from __future__ import annotations
@@ -158,26 +158,6 @@ def paged_experts_precopy_plan(
     into ``counts`` ``[4]`` int32 (planned, used, wasted, below the margin or resident) before this
     one.
     """
-    if not _on_cuda(logits):
-        from sglang.kernels.ops.moe import paged_experts_triton
-
-        paged_experts_triton.paged_experts_precopy_plan(
-            logits,
-            int(top_k),
-            float(margin),
-            int(max_copies),
-            step,
-            slot_expert,
-            expert_slot,
-            slot_lastuse,
-            src,
-            dst,
-            count,
-            last,
-            last_stamp,
-            counts,
-        )
-        return
     _jit_module().paged_experts_precopy_plan(
         logits,
         int(top_k),
@@ -275,9 +255,11 @@ def paged_experts_await_rows(
 
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
     """The address under which the GPU reads the pinned host tensor ``pinned``."""
-    if torch.version.cuda is None and torch.version.hip is None:
-        # XPU: torch's pinned memory is a USM host allocation, which the device reads at its
-        # host address.
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is not None and accelerator.type == "xpu":
+        # torch's pinned memory is a USM host allocation, which the device reads at its host
+        # address. Other non-CUDA devices get the JIT module's error, not an address they may
+        # not map.
         if not pinned.is_pinned():
             raise ValueError("paged_experts_host_device_pointer needs pinned memory")
         return pinned.data_ptr()
