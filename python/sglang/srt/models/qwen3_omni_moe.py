@@ -612,14 +612,12 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         else:
                             load_fused_expert_weights(
@@ -627,7 +625,6 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Skip loading extra parameters for GPTQ/modelopt models.

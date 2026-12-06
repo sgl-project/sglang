@@ -941,15 +941,15 @@ class Llama4ForConditionalGeneration(nn.Module):
                         expert_id=expert_id,
                     )
             else:
-                # Multiple experts case - load each expert's weights
-                for expert_id in range(num_experts):
-                    weight_loader(
-                        param,
-                        weight_chunk[expert_id].T,
-                        param_name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                    )
+                # Multiple experts case; expert_id None: the MoE layer takes
+                # the stack whole, or expert by expert.
+                weight_loader(
+                    param,
+                    weight_chunk.transpose(-1, -2),
+                    param_name,
+                    shard_id=shard_id,
+                    expert_id=None,
+                )
 
         return True
 

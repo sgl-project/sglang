@@ -21,6 +21,7 @@ from sglang.srt.layers.quantization.quark.quark import (
 )
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
+    _rank_chunk_padding_loader,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -514,6 +515,30 @@ class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
             )
         self.assertIsInstance(scheme, QuarkW4A4MXFp4MoE)
         self.assertTrue(scheme.quantize_shared_expert_online)
+
+
+class TestRankChunkPaddingLoader(CustomTestCase):
+    def test_stacked_tensor_is_padded_as_its_per_expert_calls(self):
+        """expert_id None carries every expert stacked; each is padded like its own call."""
+        num_experts, hidden, tp_size, real, padded = 3, 5, 2, 3, 4
+        calls = []
+
+        def inner(param, loaded_weight, weight_name, shard_id, expert_id):
+            calls.append((expert_id, loaded_weight.clone()))
+
+        loader = _rank_chunk_padding_loader(inner, tp_size=tp_size)
+        param = torch.empty(num_experts, hidden, padded)
+        stack = torch.randn(num_experts, hidden, tp_size * real)
+
+        for expert_id in range(num_experts):
+            loader(param, stack[expert_id], "w2_weight", "w2", expert_id)
+        per_expert, calls[:] = list(calls), []
+        loader(param, stack, "w2_weight", "w2", None)
+
+        self.assertEqual([e for e, _ in calls], list(range(num_experts)))
+        for (_, expected), (_, actual) in zip(per_expert, calls):
+            self.assertEqual(actual.shape, (hidden, tp_size * padded))
+            self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":
