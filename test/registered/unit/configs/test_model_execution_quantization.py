@@ -91,6 +91,18 @@ class TestQuantizationPerModel(CustomTestCase):
             self.assertEqual(get_model().quantization, "fp8")
         self.assertIsNone(get_model().quantization)
 
+    def test_target_method_without_a_table_ignores_the_current_scope(self):
+        # Tools and tests that install no table: a runner still binds its own
+        # method, and a draft's must not answer for the target.
+        override = get_context().override_server_args(quantization="modelopt_fp4")
+        override.install()
+        self.addCleanup(override.restore)
+        self.assertEqual(target_model_quantization(), "modelopt_fp4")
+        with get_model().override(quantization=None):
+            self.assertIsNone(get_model().quantization)
+            self.assertEqual(target_model_quantization(), "modelopt_fp4")
+        self.assertEqual(target_model_quantization(), "modelopt_fp4")
+
     def test_unquantized_draft_does_not_take_the_fp4_all_gather(self):
         self._install(target="modelopt_fp4", draft=None)
         with model_role_scope(ModelRole.TARGET):

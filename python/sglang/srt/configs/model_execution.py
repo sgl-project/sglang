@@ -248,13 +248,14 @@ def draft_moe_backend_names() -> tuple[str, str]:
 def target_model_quantization() -> Optional[str]:
     """The served model's quantization method, for code working on its draft
     that asks how the target is quantized. Without an installed entry (tools
-    and tests that resolve no table), the published ``--quantization``."""
-    from sglang.srt.runtime_context import get_model
+    and tests that resolve no table), the launch's ``--quantization``: never
+    the method a model scope has bound, which may be the draft's."""
+    from sglang.srt.runtime_context import published_quantization
 
     entry = model_execution_config(ModelRole.TARGET)
     if entry is not None:
         return entry.quantization
-    return get_model().quantization
+    return published_quantization()
 
 
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
