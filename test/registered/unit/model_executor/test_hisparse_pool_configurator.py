@@ -86,6 +86,8 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
                     _req_pool_pre_alloc_size=lambda: 0,
                 )
                 configurator = object.__new__(DefaultPoolConfigurator)
+                configurator._kvc = SimpleNamespace(sparse_kv_budget_plan=None)
+                configurator._fused_sparse_kv = False
                 configurator._cell_size = 64 * 1024
                 configurator._fixed_overhead_bytes = 0
                 configurator._hisparse_workspace = (

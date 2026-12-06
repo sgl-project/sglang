@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from prometheus_client import CollectorRegistry
 from safetensors.torch import save_file
@@ -12,6 +13,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 import sglang.multimodal_gen.runtime.layers.linear as linear
 from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+from sglang.multimodal_gen.runtime.distributed import group_coordinator, parallel_state
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
@@ -27,6 +29,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.peft_adapter import (
     load_peft_config,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
+from sglang.multimodal_gen.runtime.pipelines_core.lora.request_adapters import (
+    RequestLoRARegistry,
+)
+from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
+from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_lora
 from sglang.srt.layers import amx_utils
 from sglang.srt.utils import cpu_has_amx_support
@@ -67,6 +74,7 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
     pipeline.lora_layers_transformer_2 = {}
     pipeline.lora_layers_critic = {}
     pipeline.is_lora_merged = {}
+    pipeline._request_registry = RequestLoRARegistry({}, capacity=8)
 
     pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.ones(1, 2)
     pipeline.lora_adapters["adapter"]["linear.lora_B"] = torch.ones(2, 1)
@@ -561,6 +569,74 @@ def test_merged_lora_still_uses_weight_update_context():
     assert pipeline.is_lora_merged["transformer"]
 
 
+def test_ipc_lora_sync_updates_pipeline_state():
+    """After an IPC LoRA sync, set_lora must reapply and unmerge must restore base."""
+    layer = _make_layer()
+    base_weight = layer.base_layer.weight.detach().clone()
+    pipeline = _make_pipeline(layer)
+    pipeline.server_args.lora_merge_mode = "merge"
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="merge"
+        )
+    synced = [
+        ("linear.lora_A", torch.full((1, 2), 3.0)),
+        ("linear.lora_B", torch.ones(2, 1)),
+    ]
+    ok, message = WeightsUpdater(pipeline).update_weights_from_tensor(
+        {"transformer": synced}, weight_update_mode="lora_merge"
+    )
+    assert ok, message
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode="merge"
+        )
+    torch.testing.assert_close(layer.base_layer.weight, base_weight + 1)
+
+    pipeline.unmerge_lora_weights()
+    torch.testing.assert_close(layer.base_layer.weight, base_weight)
+
+
+@pytest.mark.parametrize("merge_mode", ["merge", "dynamic"])
+def test_ipc_lora_sync_reconciles_layers_omitted_from_payload(merge_mode):
+    """A partial IPC sync must disable omitted layers and not leave them merged."""
+    layer, other = _make_layer(), _make_layer()
+    base_weight = other.base_layer.weight.detach().clone()
+    pipeline = _make_pipeline(layer)
+    pipeline.lora_layers["other"] = other
+    pipeline.lora_adapters["adapter"]["other.lora_A"] = torch.ones(1, 2)
+    pipeline.lora_adapters["adapter"]["other.lora_B"] = torch.ones(2, 1)
+    pipeline.server_args.lora_merge_mode = merge_mode
+    pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])
+
+    with patch(_RANK_PATCH, return_value=0):
+        pipeline.set_lora(
+            "adapter", "/adapter", target="transformer", merge_mode=merge_mode
+        )
+    expect_merged = merge_mode == "merge"
+    assert layer.merged == expect_merged and other.merged == expect_merged
+    assert not other.disable_lora
+
+    synced = [
+        ("linear.lora_A", torch.full((1, 2), 3.0)),
+        ("linear.lora_B", torch.ones(2, 1)),
+    ]
+    ok, message = WeightsUpdater(pipeline).update_weights_from_tensor(
+        {"transformer": synced}, weight_update_mode="lora_merge"
+    )
+    assert ok, message
+    assert not other.merged
+    assert other.disable_lora
+    assert not layer.disable_lora
+    torch.testing.assert_close(other.base_layer.weight, base_weight)
+    assert pipeline.is_lora_merged["transformer"] == layer.merged
+
+    pipeline.unmerge_lora_weights()
+    torch.testing.assert_close(other.base_layer.weight, base_weight)
+
+
 def test_repeated_auto_lora_kept_unmerged_is_skipped():
     layer = BaseLayerWithLoRA(torch.nn.Linear(64, 96, bias=False, dtype=torch.bfloat16))
     pipeline = _make_pipeline(layer)
@@ -632,6 +708,45 @@ def test_lora_alpha_override_updates_cached_adapter_scale():
     assert pipeline.loaded_adapter_alphas["adapter"] == 8
     assert layer.lora_rank == 1
     assert layer.lora_alpha == 8
+
+
+def _rank0_download_fails(rank, init_method):
+    with patch.object(group_coordinator, "current_platform", CpuPlatform()):
+        parallel_state.init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=init_method,
+            backend="gloo",
+            timeout=30,
+        )
+    try:
+        pipeline = _make_pipeline(_make_layer())
+        pipeline.server_args.lora_path = None
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline.maybe_download_lora",
+                side_effect=(
+                    OSError("404 org/typo")
+                    if rank == 0
+                    else AssertionError("rank 1 must not download")
+                ),
+            ),
+            pytest.raises(OSError if rank == 0 else RuntimeError, match="404 org/typo"),
+        ):
+            pipeline.load_lora_adapter("org/typo", "typo", rank=rank)
+    finally:
+        parallel_state.destroy_distributed_environment()
+
+
+def test_rank0_download_failure_raises_on_every_rank(tmp_path):
+    """A failed rank-0 LoRA download must fail every rank, not hang the others."""
+    mp.spawn(
+        _rank0_download_fails,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        join=True,
+    )
 
 
 def test_fractional_layer_alpha_scales_merged_delta():

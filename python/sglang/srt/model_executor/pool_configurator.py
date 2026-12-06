@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_minimax_sparse_index_dtype,
@@ -113,6 +114,10 @@ class MemoryPoolConfig:
 
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+        BudgetPlan,
+        SparseKVHBMSizing,
+    )
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
 logger = logging.getLogger(__name__)
@@ -324,6 +329,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     """
 
     def __init__(self, kvc: KVCacheConfigurator):
+        self._kvc = kvc
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         dcp_size = get_parallel().attn_dcp_size
         # Determine effective number of layers for KV cache
@@ -336,6 +342,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers = len(effective_layer_ids)
         else:
             num_layers = kvc.layer_info.num_effective_layers
+        self._num_layers = num_layers
 
         self._cell_size = self._compute_cell_size(kvc, num_layers)
         self._hisparse_workspace = None
@@ -372,6 +379,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc,
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+            is_fused_sparse_kv_offload_enabled,
+        )
+
+        self._fused_sparse_kv = is_fused_sparse_kv_offload_enabled(
+            model_config=kvc.model_config,
+            use_mla_backend=kvc.use_mla_backend,
+            is_draft_worker=kvc.is_draft_worker,
+        )
 
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
@@ -397,30 +413,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
                 if is_deepseek_dsa(kvc.model_config.hf_config):
-                    target_indexer_size = self._compute_dsa_indexer_cell_size(
-                        kvc=kvc,
-                        num_layers=num_layers,
-                    )
-                    if not dsa_shards_index_k():
-                        target_indexer_size *= dcp_size
-                    target_kv_size = self._cell_size - target_indexer_size
-                    from sglang.srt.layers.cp.utils import (
-                        get_glm_dsa_layer_split_effective_num_layers,
-                    )
-
-                    target_kv_num_layers = get_glm_dsa_layer_split_effective_num_layers(
-                        kvc, num_layers
-                    )
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
-                    if draft_kv_cache_dtype == kvc.kv_cache_dtype:
-                        draft_kv_size = (
-                            int(
-                                target_kv_size * draft_num_layers / target_kv_num_layers
-                            )
-                            * draft_loc_space_scale
-                        )
-                    else:
-                        # A draft with its own KV dtype has its own row layout.
+                    if (
+                        self._fused_sparse_kv
+                        or draft_kv_cache_dtype != kvc.kv_cache_dtype
+                    ):
+                        # Size full draft rows when the target stores only
+                        # index-K or the KV dtypes differ.
                         from sglang.srt.mem_cache.kv_cache_configurator import (
                             calculate_mla_kv_cache_dim,
                         )
@@ -432,8 +431,28 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                             )
                             * torch._utils._element_size(draft_kv_cache_dtype)
                             * draft_num_layers
-                            * draft_loc_space_scale
                         )
+                    else:
+                        from sglang.srt.layers.cp.utils import (
+                            get_glm_dsa_layer_split_effective_num_layers,
+                        )
+
+                        target_indexer_size = self._compute_dsa_indexer_cell_size(
+                            kvc=kvc,
+                            num_layers=num_layers,
+                        )
+                        if not dsa_shards_index_k():
+                            target_indexer_size *= dcp_size
+                        target_kv_size = self._cell_size - target_indexer_size
+                        target_kv_num_layers = (
+                            get_glm_dsa_layer_split_effective_num_layers(
+                                kvc, num_layers
+                            )
+                        )
+                        draft_kv_size = int(
+                            target_kv_size * draft_num_layers / target_kv_num_layers
+                        )
+                    draft_kv_size *= draft_loc_space_scale
                     # _compute_dsa_indexer_cell_size already applies the
                     # HiSparse logical-space ratio to the draft indexer.
                     draft_indexer_size = self._compute_dsa_indexer_cell_size(
@@ -707,7 +726,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 cell_size += (
                     n * (model_config.head_dim + model_config.v_head_dim) * num_layers
                 ) // scale_block_size
-                if get_platform().is_sm120 and num_layers:
+                if mxfp8_kv_via_bf16(platform=get_platform()) and num_layers:
                     # One BF16 row per token for FA4 (MHATokenToKVPoolMXFP8).
                     cell_size += (
                         n
@@ -786,21 +805,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype, dtype
                 )
-                if indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
-                    if get_dsa_index_kpool(kvc.model_config.hf_config) > 1:
-                        raise ValueError(
-                            "INT8 indexer KV cache is not supported with NPU KPool."
-                        )
-                    indexer_size_per_token = (
-                        index_head_dim + torch._utils._element_size(torch.float16)
+                if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+                    indexer_size_per_token = ceil_div(
+                        index_head_dim + torch._utils._element_size(torch.float16),
+                        get_dsa_index_kpool(kvc.model_config.hf_config),
                     )
                     element_size = 1
                 else:
                     indexer_size_per_token = ceil_div(
                         index_head_dim, get_dsa_index_kpool(kvc.model_config.hf_config)
                     )
-                    # The unquantized indexer keeps its own dtype, which stays
-                    # BF16 under an INT8 main KV.
                     element_size = torch._utils._element_size(
                         resolve_npu_kv_capability(dtype).indexer_kv_dtype
                     )
@@ -826,10 +840,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             _should_elide_dsa_index_k,
         )
 
-        if (
-            allocate_all_layers
-            or kvc.server_args.enable_hisparse
-            or not _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker)
+        if allocate_all_layers or not _should_elide_dsa_index_k(
+            is_draft_worker=kvc.is_draft_worker
         ):
             num_indexer_layers = num_layers
         else:
@@ -879,6 +891,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        published_budget = self._kvc.sparse_kv_budget_plan
+        if not self._fused_sparse_kv:
+            budget = None
+        elif published_budget is not None:
+            budget = published_budget
+        else:
+            budget = self._build_sparse_kv_budget(
+                available_bytes - self._fixed_overhead_bytes, page_size
+            )
+
+        if budget is not None:
+            available_bytes -= budget.managed_hbm_bytes
         available_bytes = max(available_bytes - self._fixed_overhead_bytes, 0)
         max_total_num_tokens = (
             available_bytes // self._cell_size
@@ -890,7 +914,40 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             max_total_num_tokens = self._fit_hisparse_workspace(
                 available_bytes, max_total_num_tokens, page_size
             )
-        return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+        config = MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+        if published_budget is None and budget is not None:
+            self._kvc.sparse_kv_budget_plan = budget
+        return config
+
+    def _build_sparse_kv_budget(self, pool_bytes: int, page_size: int) -> BudgetPlan:
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+            build_sparse_kv_budget_options,
+            get_sparse_kv_budget,
+        )
+
+        kvc = self._kvc
+        options = build_sparse_kv_budget_options(
+            model_config=kvc.model_config,
+            kv_dtype=kvc.kv_cache_dtype,
+            num_layers=self._num_layers,
+            attn_dp_size=kvc.attn_dp_size,
+        )
+        budget = get_sparse_kv_budget(
+            **options,
+            available_bytes=pool_bytes,
+            index_k_and_draft_bytes_per_token=self._cell_size,
+        )
+        if budget.prefill_workspace_tokens:
+            min_tokens = max(budget.context_len, 2 * (budget.request_rows - 1))
+            token_cap = get_schedule().max_total_tokens
+            if token_cap is not None:
+                min_tokens = min(min_tokens, token_cap)
+            index_k_and_draft_bytes = (
+                ceil_align(min_tokens, page_size) * self._cell_size
+            )
+            if budget.managed_hbm_bytes + index_k_and_draft_bytes > pool_bytes:
+                return budget.without_prefill_workspace()
+        return budget
 
     def _fit_hisparse_workspace(
         self, available_bytes: int, capacity: int, page_size: int
@@ -924,6 +981,31 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     ) -> MemoryPoolConfig:
         max_total_num_tokens = max_total_num_tokens // page_size * page_size
         return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+
+    def get_sparse_kv_hbm_sizing(
+        self, available_bytes: int, max_total_num_tokens: int
+    ) -> SparseKVHBMSizing | None:
+        if not self._fused_sparse_kv:
+            return None
+        budget = self._kvc.sparse_kv_budget_plan
+        if budget is None:
+            return None
+
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+            SparseKVHBMSizing,
+        )
+
+        index_k_and_draft_bytes = max_total_num_tokens * self._cell_size
+        return SparseKVHBMSizing(
+            available_bytes=available_bytes,
+            planned_bytes=self._fixed_overhead_bytes
+            + budget.managed_hbm_bytes
+            + index_k_and_draft_bytes,
+            index_k_and_draft_bytes=index_k_and_draft_bytes,
+            full_context_bytes_per_request=budget.full_context_bytes_per_request(
+                self._cell_size
+            ),
+        )
 
 
 class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
@@ -1000,7 +1082,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
             ) // scale_block_size
         self._full_dequant_per_token = self._swa_dequant_per_token = 0
-        if self.kv_cache_dtype_str == "mxfp8" and get_platform().is_sm120:
+        if self.kv_cache_dtype_str == "mxfp8" and mxfp8_kv_via_bf16(
+            platform=get_platform()
+        ):
             bf16_size = torch._utils._element_size(torch.bfloat16)
             if self._full_layers_num:
                 self._full_dequant_per_token = (
@@ -1367,7 +1451,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
 
-    def __init__(self, kvc: KVCacheConfigurator):
+    def __init__(
+        self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
+    ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
@@ -1473,6 +1559,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             use_fp4_indexer=not self._npu_low_ratio_bf16,
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
+
+        if row_bytes is not None:
+            self.kv_bytes, self.indexer_bytes_per_token = row_bytes
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
@@ -1711,8 +1800,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            if self._npu_low_ratio_bf16 and compress_ratio in (0, 1, 2):
-                return self.attn_head_dim * torch.bfloat16.itemsize
             return self.kv_bytes
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             resolve_compressed_kv_layout,
@@ -1771,32 +1858,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            if self._npu_low_ratio_bf16:
-                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                    DSV41_INDEX_PAGE_SIZE,
-                )
-
-                # A3 physical NPU pools reserve one page beyond their `size`.
-                # Indexer size already includes the reserved FULL logical page.
-                # Include SWA's reserved page here as well (not in the token
-                # coefficient, regardless of whether SWA uses cap or ratio sizing).
-                padding = (
-                    self.page_size
-                    * self._get_paged_kv_bytes_per_token()
-                    * (self.num_layers_total + self._npu_dspark_draft_layers)
-                )
-                for ratio in (1, 2):
-                    page = self.page_size // ratio
-                    size = (full_tokens + self.page_size) // ratio
-                    index_slots = (
-                        (size + DSV41_INDEX_PAGE_SIZE + 1) // DSV41_INDEX_PAGE_SIZE
-                    ) * DSV41_INDEX_PAGE_SIZE
-                    padding += self.num_layers(ratio) * (
-                        page * self._get_paged_kv_bytes_per_token(ratio)
-                        + (index_slots - full_tokens // ratio)
-                        * self.low_ratio_index_bytes
-                    )
-                return padding
             return 0
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
@@ -2121,6 +2182,12 @@ def create_memory_pool_configurator(
             )
 
             return Ernie5_5PoolConfigurator(kvc)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator import (
+                DSV4NPUPoolConfigurator,
+            )
+
+            return DSV4NPUPoolConfigurator(kvc)
         return DSV4PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
