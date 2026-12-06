@@ -1639,5 +1639,155 @@ class TestGuidanceOffPipeline(unittest.TestCase):
         self.assertTrue(validator(batch.negative_prompt_embeds))
 
 
+class TestMagi2UlyssesOverlap(unittest.TestCase):
+    def test_env_parsing(self):
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.layers import usp
+
+        for raw, want in (
+            ("", ""),
+            ("off", ""),
+            ("0", ""),
+            ("invalid", ""),
+            ("in", "in"),
+            ("OUT", "out"),
+            ("both", "both"),
+            ("1", "both"),
+            ("true", "both"),
+            ("all", "both"),
+            ("  Both ", "both"),
+        ):
+            with self.subTest(raw=raw):
+                with mock.patch.object(
+                    envs, "SGLANG_DIFFUSION_MAGI2_ULYSSES_OVERLAP", raw
+                ):
+                    self.assertEqual(usp.magi2_ulysses_overlap_mode(), want)
+
+        for raw, want in ((0, 0), (1, 1), (4, 4), (-3, 0), (None, 0)):
+            with self.subTest(chunks=raw):
+                with mock.patch.object(envs, "SGLANG_DIFFUSION_MAGI2_NORM_CHUNKS", raw):
+                    self.assertEqual(usp.magi2_norm_chunks(), want)
+
+    def test_overlap_usable_guards(self):
+        from sglang.multimodal_gen.runtime.layers import usp
+
+        fake_cuda = SimpleNamespace(
+            is_cuda=True, numel=lambda: 1024, element_size=lambda: 2
+        )
+        fake_pg = object()
+        fake_sp = SimpleNamespace(ulysses_group=fake_pg)
+
+        def check(**overrides):
+            world = overrides.get("world", 8)
+            compiling = overrides.get("compiling", False)
+            grad = overrides.get("grad", False)
+            capturing = overrides.get("capturing", False)
+            fi = overrides.get("flashinfer", False)
+            ipc2 = overrides.get("ipc2", None)
+            plain_multi = overrides.get("plain_multi", False)
+            tensor = overrides.get("tensor", fake_cuda)
+            uncached = overrides.get("uncached", False)
+
+            ctx = usp.uncached_a2a_staging() if uncached else contextlib.nullcontext()
+            with (
+                ctx,
+                mock.patch.object(
+                    usp, "get_ulysses_parallel_world_size", lambda: world
+                ),
+                mock.patch.object(
+                    usp.torch.compiler, "is_compiling", lambda: compiling
+                ),
+                mock.patch.object(usp.torch, "is_grad_enabled", lambda: grad),
+                mock.patch.object(
+                    usp.torch.cuda, "is_current_stream_capturing", lambda: capturing
+                ),
+                mock.patch.object(usp.flashinfer_ulysses, "enabled", lambda: fi),
+                mock.patch.object(usp, "_ipc_ready_group", lambda: ipc2),
+                mock.patch.object(usp, "get_sp_group", lambda: fake_sp),
+                mock.patch(
+                    "sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi.plain_exchange_ready",
+                    lambda pg, nbytes: plain_multi,
+                ),
+            ):
+                return usp.magi2_ulysses_overlap_usable(tensor)
+
+        self.assertTrue(check())
+        self.assertFalse(check(tensor=torch.zeros(4)))
+        self.assertFalse(check(world=1))
+        self.assertFalse(check(uncached=True))
+        self.assertFalse(check(compiling=True))
+        self.assertFalse(check(grad=True))
+        self.assertFalse(check(capturing=True))
+        self.assertFalse(check(flashinfer=True))
+        # 2-rank CUDA-IPC fast path takes precedence over side-stream NCCL.
+        self.assertFalse(check(world=2, ipc2=fake_pg))
+        self.assertTrue(check(world=2, ipc2=None))
+        # Multi-rank copy-engine transport takes precedence when ready.
+        self.assertFalse(check(plain_multi=True))
+
+    def test_chunked_norm_rope_matches_whole_bitwise(self):
+        from sglang.multimodal_gen.configs.models.dits.magi2 import (
+            Magi2PreviewArchConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewAttention,
+        )
+
+        cfg = Magi2PreviewArchConfig(
+            hidden_size=64,
+            num_attention_heads=4,
+            head_dim=16,
+            num_modality=3,
+            sink_token_num=1,
+        )
+        torch.manual_seed(7)
+        for num_modality in (1, 3):
+            attn = Magi2PreviewAttention(cfg, num_modality=num_modality)
+            with torch.no_grad():
+                attn.q_norm.weight.copy_(torch.randn_like(attn.q_norm.weight))
+            for tokens, chunks, id_kind in (
+                (16, 4, "per_token"),
+                (17, 4, "per_token"),
+                (5, 4, "per_token"),
+                (3, 4, "per_token"),
+                (13, 3, "scalar"),
+            ):
+                with self.subTest(
+                    num_modality=num_modality,
+                    tokens=tokens,
+                    chunks=chunks,
+                    id_kind=id_kind,
+                ):
+                    qkv = torch.randn(tokens, 3, 4, 16, dtype=torch.bfloat16)
+                    q = qkv[:, 0]  # non-contiguous view, matching forward()
+                    cos = torch.randn(tokens, 6, dtype=torch.float32)
+                    sin = torch.randn(tokens, 6, dtype=torch.float32)
+                    if id_kind == "scalar":
+                        mids = torch.tensor([1], dtype=torch.long)
+                    else:
+                        mids = torch.randint(0, num_modality, (tokens,))
+                    ref = attn._norm_rope(
+                        attn.q_norm, q, mids, cos, sin, torch.bfloat16, 0
+                    )
+                    got = attn._norm_rope(
+                        attn.q_norm, q, mids, cos, sin, torch.bfloat16, chunks
+                    )
+                    self.assertTrue(torch.equal(got, ref))
+
+    def test_mhc_prepare_output_matches_mix_output_bitwise(self):
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import Magi2MHC
+
+        torch.manual_seed(3)
+        mhc = Magi2MHC(num_stream=4, hidden_size=32)
+        streams = torch.randn(9, 4, 32, dtype=torch.bfloat16)
+        block_out = torch.randn(9, 32, dtype=torch.bfloat16)
+        h_post = torch.randn(9, 4)
+        h_res = torch.randn(9, 4, 4)
+        ref = mhc.mix_output(streams, block_out, h_post, h_res)
+        prepared = mhc.prepare_output(h_post, h_res)
+        got = mhc.mix_output(streams, block_out, h_post, h_res, prepared=prepared)
+        self.assertTrue(torch.equal(got, ref))
+
+
 if __name__ == "__main__":
     unittest.main()
