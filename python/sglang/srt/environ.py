@@ -1906,6 +1906,15 @@ class Envs:
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;
     # set False to fall back to the per-image loop.
     SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED = EnvBool(True)
+    # Max pre-merge patches per ViT forward in Qwen3-VL
+    # (Qwen3VLForConditionalGeneration._get_visual_feature). A prefill step
+    # can otherwise pack every uncached image into one ViT forward, whose
+    # activation memory scales with the step's total patch count and OOMs the
+    # scheduler under a burst of concurrent large images (see #55738). Groups
+    # of consecutive images are encoded per call and concatenated, which is
+    # exact because ViT attention/position embeddings are per image; a single
+    # image above the cap runs alone. 0 disables the bound (single call).
+    SGLANG_VIT_MAX_PATCHES = EnvInt(65536)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)

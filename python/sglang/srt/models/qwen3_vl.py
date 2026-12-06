@@ -1453,12 +1453,62 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             items, range(len(items)), preserve_for_reprefill=True
         )
         assert pixel_values.dim() == 2, pixel_values.dim()
-        visual_features = self.visual(pixel_values, grid_thw=grid_thw)
+        visual_features = self._run_visual_patch_bounded(pixel_values, grid_thw)
         if borrowed_items:
             self._offload_packed_visual_inputs(
                 pixel_values, borrowed_items, packed_ready
             )
         return visual_features
+
+    def _run_visual_patch_bounded(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+    ) -> torch.Tensor:
+        """Run the ViT with a bound on the pre-merge patches per forward.
+
+        A prefill step can otherwise pack every uncached image into one
+        ``self.visual`` call, so ViT activation memory scales with the whole
+        step's patch count and a burst of concurrent large images OOMs the
+        scheduler (see #55738). Consecutive grid rows (images / video frame
+        groups) are encoded in groups of at most
+        ``SGLANG_VIT_MAX_PATCHES`` patches and the outputs concatenated in
+        order. This is exact: the ViT's attention is segmented per image via
+        ``cu_seqlens`` and its position embeddings are computed per image,
+        so no information flows across grid rows. A single row above the cap
+        runs alone. ``SGLANG_VIT_MAX_PATCHES=0`` disables the bound.
+
+        The data-parallel path is left untouched: it shards the vision model
+        across ranks and has a different memory profile.
+        """
+        max_patches = envs.SGLANG_VIT_MAX_PATCHES.get()
+        patches_per_row = grid_thw.prod(dim=1)
+        total_patches = int(patches_per_row.sum())
+        if max_patches is None or max_patches <= 0 or total_patches <= max_patches:
+            return self.visual(pixel_values, grid_thw=grid_thw)
+
+        outputs = []
+        row_start = 0
+        patch_start = 0
+        patch_budget = 0
+        for row in range(grid_thw.shape[0]):
+            row_patches = int(patches_per_row[row])
+            if patch_budget > 0 and patch_budget + row_patches > max_patches:
+                outputs.append(
+                    self.visual(
+                        pixel_values[patch_start : patch_start + patch_budget],
+                        grid_thw=grid_thw[row_start:row],
+                    )
+                )
+                row_start = row
+                patch_start += patch_budget
+                patch_budget = 0
+            patch_budget += row_patches
+        outputs.append(
+            self.visual(
+                pixel_values[patch_start : patch_start + patch_budget],
+                grid_thw=grid_thw[row_start:],
+            )
+        )
+        return torch.cat(outputs, dim=0)
 
     def _materialize_visual_items(
         self,
