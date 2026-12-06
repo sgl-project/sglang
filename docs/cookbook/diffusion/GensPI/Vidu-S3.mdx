@@ -41,6 +41,30 @@ echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_promp
 
 <Deployment config={config} />
 
+<Accordion title="Download the completed video">
+
+Copy the `id` from the request response and paste it at the prompt. If the server uses a different address, set `SGLANG_BASE_URL` to its origin. The script saves the MP4 in the current directory.
+
+```bash
+(
+  set -eu
+  read -r -p 'Video job id: ' video_id
+  origin="${SGLANG_BASE_URL:-http://127.0.0.1:30000}"
+  base="${origin%/}/v1/videos/$video_id"
+  while true; do
+    job=$(curl -fsS "$base")
+    case "$(jq -er '.status' <<< "$job")" in
+      completed) break ;;
+      queued|in_progress) sleep 1 ;;
+      *) jq '{status, error}' <<< "$job" >&2; exit 1 ;;
+    esac
+  done
+  curl -fS "$base/content" -o "$video_id.mp4"
+)
+```
+
+</Accordion>
+
 The following HTTP timings include generation, MP4 encoding and retrieval by one client on the server host. The servers used resident weights, the native quantized checkpoint, PyTorch SDPA, fixed synthetic inputs and seed 42. Each warm median covers six requests across two fresh servers in an A/B/B/A comparison. The first request after each restart is reported separately.
 
 | Variant | Hardware | Output (W×H at 24 fps) | Previous warm | Current warm | First request on two fresh servers |
@@ -60,7 +84,9 @@ The spatial VAE encoder moves each GPU’s source slice and its neighboring pixe
 
 Editing keeps FFmpeg’s decoded RGB bytes through the CPU broadcast. Each VAE rank normalizes just its source region. On four B300s the serialized batch for a 145-frame 416×624 source fell from 454.8 to 116.1 MB. For 832×1248 Editing Pro output, warm HTTP latency fell from 14.75 to 12.82 s with repeated input and from 15.33 to 13.47 s with fresh 144/145-frame clips. Each version ran on two fresh servers, with six repeated and four fresh-input measurements. All 24 downloaded MP4s matched the first native output for their input. [RGB transport and precision tests](https://github.com/mickqian/sglang/commit/d4fa5aaaef555bda4fcc62385c904feda3c065ea)
 
-On one B200, the default INT8 kernel gave warm HTTP medians of 7.83 s for Editing Mini (48 frames at 832×1248) and 7.25 s for Avatar Mini (49 frames at 768×1376). Running the B300 kernel configuration on the same B200 took 8.97 s and 8.15 s respectively. Each median covers six warm requests across two fresh servers. All 32 downloaded MP4s matched their corresponding first native B200 output.
+On one B200, Vidu S3 uses TMA to load INT8 tiles for native integer Tensor Core projections. Warm HTTP latency including MP4 download fell from 7.78 to 6.78 s for Editing Mini (832×1248, 48 frames) and from 7.21 to 6.45 s for Avatar Mini (768×1376, 49 frames). Each median covers six warm requests across two independent server starts. With the shared disk compilation cache, the first requests on the two TMA servers took 19.68 and 11.26 s for Editing, and 12.07 and 8.82 s for Avatar. All 32 responses matched the first native B200 output for their workload.
+
+With a separate empty Triton cache on each of four Editing server starts, the first request took 21.12 and 21.21 s on the previous runtime and 19.12 and 18.94 s with TMA. The model files and the host and driver caches were already in place. [Kernel and dispatch](https://github.com/mickqian/sglang/commit/66568f215eb1f47677b1acb1f575962cae533177)
 
 ## 2. Model capabilities
 
