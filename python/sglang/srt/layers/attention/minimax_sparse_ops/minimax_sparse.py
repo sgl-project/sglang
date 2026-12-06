@@ -24,6 +24,9 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.topk_sparse import (
     flash_prefill_with_gqa_share_sparse,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.minimax_sparse_ops import (
+    flydsl_prefill as _flydsl_prefill,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 _use_aiter_gfx95 = envs.SGLANG_USE_AITER.get() and is_hip() and is_gfx95_supported()
@@ -184,8 +187,27 @@ def minimax_sparse_prefill(
     # MSA paths only replace this step; the indexer above is unchanged. MSA has
     # no attn-sink input, so keep the Triton path when sink is present.
     o = None
+    if _use_aiter_gfx95 and _flydsl_prefill.can_use_flydsl_prefill_attn(
+        q, k_cache, v_cache, sink, topk_idx, block_size_k, seq_lens_cpu,
+        seqlens_cpu, q_scale, k_scale, v_scale, loc_mapping,
+    ):  # fmt: skip
+        # None past the scratch cap or when the scratch is out of memory: the paths below run.
+        o = _flydsl_prefill.flydsl_sparse_prefill(
+            q,
+            k_cache,
+            v_cache,
+            topk_idx,
+            req_to_token,
+            slot_ids,
+            cu_seqlens,
+            prefix_lens,
+            seq_lens_cpu,
+            seqlens_cpu,
+            sm_scale=sm_scale,
+        )
     if (
-        _use_aiter_gfx95
+        o is None
+        and _use_aiter_gfx95
         and envs.SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL.get()
         # the scratch gather reads pool slots without the HiSparse remap
         and loc_mapping is None
