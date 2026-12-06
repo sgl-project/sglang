@@ -949,9 +949,15 @@ class MambaComponent(TreeComponent):
         # None means donate nothing, not "no slot found".
         pool = self.cache.req_to_token_pool
         keep_idx = pool.get_mamba_ping_pong_keep_idx(req)
-        cache_len = req.kv.mamba_last_track_seqlen or 0
+        empty = getattr(req.kv, "mamba_ping_pong_empty", None)
+        cache_len = req.kv.mamba_last_track_seqlen
+
+        if cache_len is None or cache_len <= 0:
+            return None
 
         if cache_len <= token_ids_len:
+            if empty is not None and empty[keep_idx]:
+                return None
             return cache_len, keep_idx
 
         # Overshoot: the latest state ran past the key. The other slot always
@@ -960,10 +966,14 @@ class MambaComponent(TreeComponent):
         if (
             pool.mamba_ping_pong_track_buffer_size != 2
             or previous_cache_len is None
+            or previous_cache_len <= 0
             or previous_cache_len > token_ids_len
         ):
             return None
-        return previous_cache_len, pool.get_mamba_ping_pong_other_idx(keep_idx)
+        other_idx = pool.get_mamba_ping_pong_other_idx(keep_idx)
+        if empty is not None and empty[other_idx]:
+            return None
+        return previous_cache_len, other_idx
 
     def _defers_checkpoint(
         self, req: Req, token_ids_len: int, checkpoint_len: int
@@ -1019,6 +1029,8 @@ class MambaComponent(TreeComponent):
                     req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1).clone()
                 )
             else:
+                if cache_len <= 0:
+                    return 0
                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
             if self._mamba_host_only_checkpoint():
                 self._stash_host_checkpoint_source(insert_params, active_value)
@@ -1029,7 +1041,7 @@ class MambaComponent(TreeComponent):
                 insert_params.mamba_value = active_value
             return cache_len
         else:
-            if cache_len is None:
+            if cache_len is None or cache_len <= 0:
                 return 0
             if self._defers_checkpoint(req, token_ids_len, cache_len):
                 insert_params.mamba_checkpoint_deferred = True

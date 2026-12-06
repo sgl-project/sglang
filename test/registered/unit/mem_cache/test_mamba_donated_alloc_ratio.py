@@ -759,5 +759,162 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                 )
 
 
+class TestFinishedCheckpointSentinelGuard(CustomTestCase):
+    def _make_component(self, *, enable_mamba_extra_buffer: bool = True):
+        comp = object.__new__(MambaComponent)
+        comp.component_type = ComponentType.MAMBA
+        comp.host_only_checkpoint = False
+        comp.checkpoints_level = 3
+        comp.cache = SimpleNamespace(
+            enable_mamba_extra_buffer=enable_mamba_extra_buffer,
+            req_to_token_pool=SimpleNamespace(
+                mamba_ping_pong_track_buffer_size=2,
+                get_mamba_ping_pong_keep_idx=lambda req: 0,
+                get_mamba_ping_pong_other_idx=lambda idx: 1 - idx,
+            ),
+        )
+        return comp
+
+    def test_untracked_finished_req_does_not_quantize_sentinel_slot(self):
+        comp = self._make_component()
+        commit_calls = []
+        comp._commit_int8_checkpoint = lambda val: commit_calls.append(val)
+        comp._mamba_host_only_checkpoint = lambda: False
+
+        for last_seqlen in (None, 0):
+            with self.subTest(last_seqlen=last_seqlen):
+                req = SimpleNamespace(
+                    kv=SimpleNamespace(
+                        mamba_last_track_seqlen=last_seqlen,
+                        mamba_prev_track_seqlen=None,
+                        mamba_ping_pong_track_buffer=torch.tensor(
+                            [-1, -1], dtype=torch.int64
+                        ),
+                        mamba_ping_pong_empty=[True, True],
+                    )
+                )
+                insert_params = InsertParams()
+                with (
+                    patch.object(
+                        MambaComponent,
+                        "quantizes_checkpoints",
+                        new_callable=PropertyMock,
+                        return_value=True,
+                    ),
+                    patch.object(
+                        torch.Tensor,
+                        "item",
+                        side_effect=AssertionError("unexpected device sync"),
+                    ),
+                ):
+                    cache_len = comp.prepare_for_caching_req(
+                        req=req,
+                        insert_params=insert_params,
+                        token_ids_len=16,
+                        is_finished=True,
+                    )
+
+                self.assertEqual(cache_len, 0)
+                self.assertEqual(commit_calls, [])
+                self.assertIsNone(insert_params.mamba_value)
+                self.assertIsNone(insert_params.mamba_keep_idx)
+
+    def test_empty_ping_pong_slot_skips_checkpoint_without_device_read(self):
+        comp = self._make_component()
+        commit_calls = []
+        comp._commit_int8_checkpoint = lambda val: commit_calls.append(val)
+        comp._mamba_host_only_checkpoint = lambda: False
+
+        # Direct hit on an empty keep slot, and overshoot onto an empty other slot.
+        cases = [
+            (16, None, 32, [True, True]),
+            (64, 16, 32, [False, True]),
+        ]
+        for last_seqlen, prev_seqlen, token_ids_len, empty in cases:
+            with self.subTest(last_seqlen=last_seqlen, prev_seqlen=prev_seqlen):
+                req = SimpleNamespace(
+                    kv=SimpleNamespace(
+                        mamba_last_track_seqlen=last_seqlen,
+                        mamba_prev_track_seqlen=prev_seqlen,
+                        mamba_ping_pong_track_buffer=torch.tensor(
+                            [-1, -1], dtype=torch.int64
+                        ),
+                        mamba_ping_pong_empty=empty,
+                    )
+                )
+                insert_params = InsertParams()
+                with (
+                    patch.object(
+                        MambaComponent,
+                        "quantizes_checkpoints",
+                        new_callable=PropertyMock,
+                        return_value=True,
+                    ),
+                    patch.object(
+                        torch.Tensor,
+                        "item",
+                        side_effect=AssertionError("unexpected device sync"),
+                    ),
+                ):
+                    cache_len = comp.prepare_for_caching_req(
+                        req=req,
+                        insert_params=insert_params,
+                        token_ids_len=token_ids_len,
+                        is_finished=True,
+                    )
+                self.assertEqual(cache_len, 0)
+                self.assertEqual(commit_calls, [])
+                self.assertIsNone(insert_params.mamba_value)
+                self.assertIsNone(insert_params.mamba_keep_idx)
+
+    def test_overshoot_with_zero_prev_seqlen_returns_none(self):
+        comp = self._make_component()
+        req = SimpleNamespace(
+            kv=SimpleNamespace(
+                mamba_last_track_seqlen=64,
+                mamba_prev_track_seqlen=0,
+                mamba_ping_pong_track_buffer=torch.tensor([3, -1], dtype=torch.int64),
+                mamba_ping_pong_empty=[False, True],
+            )
+        )
+        self.assertIsNone(comp._select_finished_checkpoint(req, token_ids_len=32))
+
+    def test_no_buffer_zero_cache_len_skips_int8_commit(self):
+        comp = self._make_component(enable_mamba_extra_buffer=False)
+        commit_calls = []
+        comp._commit_int8_checkpoint = lambda val: commit_calls.append(val)
+        comp._mamba_host_only_checkpoint = lambda: False
+        comp._state = lambda: (
+            SimpleNamespace(settle_replay=lambda sub_pool, idx: 16),
+            "sub_pool",
+        )
+        req = SimpleNamespace(
+            kv=SimpleNamespace(mamba_pool_idx=torch.tensor(3, dtype=torch.int64))
+        )
+        insert_params = InsertParams()
+        with (
+            patch.object(
+                MambaComponent,
+                "quantizes_checkpoints",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
+            patch.object(
+                torch.Tensor,
+                "item",
+                side_effect=AssertionError("unexpected device sync"),
+            ),
+        ):
+            cache_len = comp.prepare_for_caching_req(
+                req=req,
+                insert_params=insert_params,
+                token_ids_len=16,
+                is_finished=True,
+            )
+        self.assertEqual(cache_len, 0)
+        self.assertEqual(commit_calls, [])
+        self.assertIsNone(insert_params.mamba_value)
+
+
 if __name__ == "__main__":
     unittest.main()
