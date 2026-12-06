@@ -67,6 +67,28 @@ Copy the `id` from the request response and paste it at the prompt. If the serve
 
 ### Measured HTTP latency
 
+The refiner uses a single CUDA kernel for RMS normalization, per-token scaling and the optional residual addition. It follows the PyTorch FP32 reduction order and rounds to BF16 immediately before the residual addition.
+
+| Variant | Hardware | W×H, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First requests with fusion (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Editing Mini | 1 × B200 | 832×1248, 48 | 6.404 → 5.976 | 23,810 → 23,810 | 17.89, 10.51 |
+| Avatar Mini | 1 × B200 | 768×1376, 49 | 6.180 → 5.918 | 36,028 → 35,898 | 8.36, 8.37 |
+| Editing Mini | 1 × B300 | 832×1248, 48 | 7.888 → 7.475 | 23,810 → 23,810 | 22.56, 13.55 |
+| Avatar Mini | 1 × B300 | 768×1376, 49 | 7.536 → 7.280 | 36,028 → 35,898 | 10.88, 10.89 |
+| Editing Pro | 4 × B300 | 832×1248, 48 | 4.709 → 4.559 | 26,412 → 26,412 | 10.83, 10.79 |
+| Avatar Pro | 4 × B300 | 768×1376, 49 | 4.829 → 4.719 | 31,096 → 31,096 | 11.09, 11.05 |
+
+Each version ran twice in A/B/B/A order with resident weights, PyTorch SDPA, synthetic inputs and seed 42. The medians use six warm requests per version and include MP4 download. Disk compilation caches were shared across starts. All 96 MP4s matched the first native output for the same input and GPU topology. The observed warm ranges overlapped for Editing Pro (4 × B300). [Runtime and tests](https://github.com/mickqian/sglang/commit/a94790d95c4b8846a98b688729e4a8c6653c329c)
+
+Each of the following server starts used an independent empty Triton cache with the checkpoint already on disk. The prebuild process ran before the server, with the same assembler and cache directory. We matched the worker-generated binary keys from the empty-cache control and verified that the worker created no additional RMSNorm binaries after prebuilding. Prebuild time is separate from first-request time and is paid once per matching persistent cache. The CUDA driver and SGLang CUDA JIT caches were warm.
+
+| Workload | Previous first requests (s) | Fused first requests (s) | First requests after prebuild (s) | Separate prebuild process (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Editing Mini, 1 × B200 | 18.60, 24.92 | 20.89, 20.66 | 17.97, 17.92 | 8.83, 8.49 |
+| Editing Pro, 4 × B300 | 31.77, 31.30 | 32.82, 32.80 | 30.68, 30.74 | 9.71, 9.77 |
+
+<Accordion title="Earlier SwiGLU, projection and video-path measurements">
+
 The dense MLP runs its packed SwiGLU in one CUDA kernel. It computes SiLU and the gate product in FP32 and rounds the result once to BF16. The first call at each projected width on a device verifies the output against PyTorch.
 
 | Variant | Hardware | Width×height, frames | Warm HTTP, previous → fused (s) | Service peak, previous → fused (MB) | First request with fusion, two starts (s) |
@@ -81,8 +103,6 @@ The dense MLP runs its packed SwiGLU in one CUDA kernel. It computes SiLU and th
 Each median covers six warm requests across two starts per version in A/B/B/A order with disk compilation caches shared across starts. One client on the server host timed submission through MP4 download. The servers used resident weights, PyTorch SDPA, fixed synthetic media and seed 42. The warm ranges overlapped for Editing Pro and Avatar Pro on four B300s. All 96 HTTP responses matched their same-device first native outputs.
 
 On one B200 with the checkpoint already on disk, an independent empty SGLang CUDA JIT cache for each server start gave first Editing Mini requests of 15.99, 16.04 s before fusion and 22.75, 22.69 s with fusion. The Triton and driver caches were reused. [Runtime change](https://github.com/mickqian/sglang/commit/85e39ce429606e2e13a05e8e65ce9653b928ec7b)
-
-<Accordion title="Earlier projection and video-path measurements">
 
 The following HTTP timings include generation, MP4 encoding and retrieval by one client on the server host. The servers used resident weights, the native quantized checkpoint, PyTorch SDPA, fixed synthetic inputs and seed 42. Each warm median covers six requests across two fresh servers in an A/B/B/A comparison. The first request after each restart is reported separately.
 
@@ -216,7 +236,7 @@ The Vidu model, loader and request tests generate their own fixtures. From the S
 )
 ```
 
-With one NVIDIA GPU, the RoPE, quantized projection, MoE and FP32 SwiGLU tests also run on synthetic tensors.
+With one NVIDIA GPU, the RoPE, quantized projection, MoE, FP32 SwiGLU and refiner RMSNorm tests also run on synthetic tensors.
 
 ```bash
 python test/registered/kernels/ops/attention/test_vidu_s3_rope.py -f
@@ -224,6 +244,28 @@ python test/registered/kernels/ops/gemm/test_vidu_s3_quantized_linear.py -f
 python test/registered/kernels/ops/moe/test_vidu_s3_moe.py -f
 python -m pytest -q test/registered/kernels/ops/activation/test_activation.py \
   -k test_silu_and_mul_fp32_gate_rounds_only_the_final_product
+python -m pytest -q test/registered/kernels/ops/diffusion/test_norm.py -k rmsnorm_indexed_scale
+```
+
+### Prebuild the refiner RMSNorm kernel
+
+Use a GPU with the same architecture and software environment as the serving workers. Keep the exported Triton cache directory on a persistent filesystem and use the same assembler in both processes. On the tested B200 image, run `export TRITON_PTXAS_BLACKWELL_PATH="$(command -v ptxas)"` before the snippet and before serving. On the tested B300 image, the worker used Triton’s bundled ptxas. For prebuilding on that image, point `TRITON_PTXAS_BLACKWELL_PATH` to the wheel’s `triton/backends/nvidia/bin/ptxas-blackwell` executable. The command compiles the shared-scale and per-token paths, with and without a residual, using synthetic BF16 rows.
+
+```bash
+export TRITON_CACHE_DIR="$HOME/.cache/triton/vidu-s3"
+python - <<'PYTHON'
+import torch
+from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import rmsnorm_indexed_scale_bitexact
+with torch.inference_mode():
+    table = torch.ones((2, 4096), dtype=torch.float32, device="cuda")
+    for rows in (16, 17):
+        x = torch.ones((1, rows, 4096), dtype=torch.bfloat16, device="cuda")
+        mask = torch.zeros(rows, dtype=torch.bool, device="cuda")
+        for scale, selector in ((table[0], None), (table, mask)):
+            for residual in (None, x):
+                rmsnorm_indexed_scale_bitexact(x, scale, selector, residual)
+    torch.cuda.synchronize()
+PYTHON
 ```
 
 ### Prebuild the CUDA activation
