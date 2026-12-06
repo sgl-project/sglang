@@ -261,20 +261,20 @@ class TestPrefillAdder(CustomTestCase):
             self.create_running_batch(), page_size=256, rem_chunk_tokens=chunk_tokens
         )
 
-    def test_capped_chunk_holds_its_rest_from_later_requests(self):
-        """A request admitted beside a capped chunk may not take the KV the
-        chunk's rest needs next pass; an uncapped chunk holds only itself."""
+    def test_held_chunk_protects_its_rest_from_ahead_requests(self):
+        """An ahead request admitted while a continuation is held may not take
+        the KV the continuation's rest needs next pass; an unheld chunk holds
+        only its current chunk."""
         self.create_shortest_prefill_adder()
-        # Capped: a 512-token chunk + a page, and the 4564-token rest paged to
-        # 4608 + 1 decode token, hold 5185; a 256-token request needs 256 + a
-        # page + 1 = 321 more. Uncapped: a 1024-token chunk + a page = 1088,
-        # and the spent chunk budget turns the request away.
-        for cap, available, held, admitted in (
-            (512, 5400, 5185, ["long"]),
-            (512, 5600, 5185, ["long", "short"]),
-            (None, 5400, 1088, ["long"]),
+        # Held (min_progress=64): 64 + a page + 5012 rest paged to 5056 + 1 decode = 5185;
+        # a 256-token request needs 256 + a page + 1 = 321 more.
+        # Unheld: 1024-token chunk + a page = 1088, and the spent chunk turns short away.
+        for hold, available, held_offset, admitted in (
+            (True, 5400, 5185, ["long"]),
+            (True, 5600, 5185, ["long", "short"]),
+            (False, 5400, 1088, ["long"]),
         ):
-            with self.subTest(cap=cap, available=available):
+            with self.subTest(hold=hold, available=available):
                 self.mock_token_allocator.available_size.return_value = available
                 long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
                 long_req.full_untruncated_fill_ids = list(range(6100))
@@ -284,18 +284,33 @@ class TestPrefillAdder(CustomTestCase):
                 adder = self.create_adder(
                     self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
                 )
-                adder.chunked_req_limit = cap
                 before = adder.memory_budget.total_offset
-                self.assertIs(adder.add_chunked_req(long_req), long_req)
-                self.assertEqual(adder.memory_budget.total_offset - before, held)
-                result = adder.add_one_req(
-                    short, has_chunked_req=True, truncation_align_size=None
-                )
+                if hold:
+                    self.assertTrue(adder.hold_chunked_req(long_req))
+                    self.assertEqual(
+                        adder.memory_budget.total_offset - before, held_offset
+                    )
+                    result = adder.add_one_req(
+                        short, has_chunked_req=True, truncation_align_size=None
+                    )
+                    adder.release_chunked_req_hold()
+                    self.assertIs(adder.add_chunked_req(long_req), long_req)
+                    if admitted == ["long"]:
+                        self.assertEqual(result, AddReqResult.NO_TOKEN)
+                        self.assertEqual(long_req.extend_len, 1024)
+                    else:
+                        self.assertEqual(long_req.extend_len, 768)
+                else:
+                    self.assertIs(adder.add_chunked_req(long_req), long_req)
+                    self.assertEqual(
+                        adder.memory_budget.total_offset - before, held_offset
+                    )
+                    adder.add_one_req(
+                        short, has_chunked_req=True, truncation_align_size=None
+                    )
                 self.assertEqual([r.rid for r in adder.can_run_list], admitted)
-                if cap is not None and admitted == ["long"]:
-                    self.assertEqual(result, AddReqResult.NO_TOKEN)
 
-    def test_shortest_prefill_reserves_space_for_complete_waiting_requests(self):
+    def test_shortest_prefill_hold_first_admits_ahead_then_sizes_continuation(self):
         adder = self.create_shortest_prefill_adder()
         policy = SchedulePolicy(
             policy="shortest-prefill-first",
@@ -311,26 +326,25 @@ class TestPrefillAdder(CustomTestCase):
             req.origin_input_ids = list(range(length))
             req.full_untruncated_fill_ids = list(range(length))
             req.num_matched_prefix_tokens = 0
-        adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
-            continuation,
-            waiting,
-            adder.rem_chunk_tokens,
-            adder.page_size,
-            processed_tokens=0,
+        ahead, behind = policy.split_ahead_of_chunked(
+            waiting, continuation, processed_tokens=0
         )
+        self.assertEqual(ahead, waiting)
+        self.assertEqual(behind, [])
+        self.assertTrue(adder.hold_chunked_req(continuation))
+        for req in ahead:
+            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None)
+        adder.release_chunked_req_hold()
         self.assertIs(adder.add_chunked_req(continuation), continuation)
         self.assertEqual(continuation.extend_len, 2560)
-        for req in waiting:
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None)
         self.assertEqual(adder.can_run_list, [continuation, *waiting])
         self.assertIsNone(adder.new_chunked_req)
         self.assertEqual(adder.rem_chunk_tokens, 0)
         self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
-    def test_shortest_prefill_reserves_encoder_replay_rows_of_hits(self):
-        # Admission charges a hit's replay rows to the chunk. A reservation
-        # without them leaves the hit unable to fit whole, so it waits and the
-        # room reserved for it goes unused.
+    def test_shortest_prefill_hold_first_accounts_for_encoder_replay_rows(self):
+        # Because ahead hits run real admission before continuation is sized,
+        # encoder replay rows are charged naturally without prediction.
         adder = self.create_shortest_prefill_adder(encoder_replay=True)
         policy = SchedulePolicy(
             policy="shortest-prefill-first",
@@ -348,18 +362,134 @@ class TestPrefillAdder(CustomTestCase):
         hit.prefix_len = 4096
         hit.kv.req_pool_idx = None
         hit.is_retracted = False
-        adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
-            continuation,
-            [hit],
-            adder.rem_chunk_tokens,
-            adder.page_size,
-            processed_tokens=0,
+        ahead, _ = policy.split_ahead_of_chunked(
+            [hit], continuation, processed_tokens=0
         )
-        adder.add_chunked_req(continuation)
-        # 1024 extend + 128 replay rows reserved, page-floored: 4096 - 1280.
-        self.assertEqual(continuation.extend_len, 2816)
+        self.assertEqual(ahead, [hit])
+        self.assertTrue(adder.hold_chunked_req(continuation))
         adder.add_one_req(hit, has_chunked_req=True, truncation_align_size=None)
+        adder.release_chunked_req_hold()
+        adder.add_chunked_req(continuation)
+        # 1024 extend + 128 replay rows charged -> continuation gets remaining 2944
+        # (floored to 2944 / page-aligned 2816 by rem_chunk_tokens).
         self.assertEqual(adder.can_run_list, [continuation, hit])
+        self.assertEqual(continuation.extend_len, 4096 - 1024 - 128)
+
+    def test_hold_first_cases_1_2_3_and_unaligned_tail(self):
+        """End-to-end PrefillAdder verification of Cases 1, 2, 3, and unaligned tails."""
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+
+        # Case 1: ahead request fails admission (host miss) -> continuation takes full 4096.
+        adder = self.create_shortest_prefill_adder(chunk_tokens=4096)
+        cont = self.create_shared_req("L")
+        cont.full_untruncated_fill_ids = list(range(16384))
+        host_miss = self.create_shared_req("A-miss")
+        host_miss.origin_input_ids = list(range(8192))
+        host_miss.full_untruncated_fill_ids = host_miss.origin_input_ids
+        host_miss.num_matched_prefix_tokens = 8192 - 2048
+        host_miss.prefix_len = 0
+        host_miss.host_hit_length = 8192 - 2048
+        host_miss.best_match_node = host_miss.last_node
+        host_miss.needs_host_load_back.return_value = True
+        self.mock_tree_cache.init_load_back.return_value = (0, host_miss.last_node)
+
+        ahead, behind = policy.split_ahead_of_chunked(
+            [host_miss], cont, processed_tokens=0
+        )
+        self.assertEqual(ahead, [host_miss])
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(
+            adder.add_one_req(
+                host_miss, has_chunked_req=True, truncation_align_size=None
+            ),
+            AddReqResult.OTHER,
+        )
+        adder.release_chunked_req_hold()
+        self.assertIs(adder.add_chunked_req(cont), cont)
+        self.assertEqual(cont.extend_len, 4096)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+
+        # Case 3: ahead A (512) admitted, continuation L (2048 left) finishes,
+        # behind D (8192) immediately starts a 1536-token chunk -> 4096/4096 full pass.
+        adder = self.create_shortest_prefill_adder(chunk_tokens=4096)
+        cont = self.create_shared_req("L")
+        cont.full_untruncated_fill_ids = list(range(2048))
+        short = self.create_shared_req("A")
+        short.origin_input_ids = list(range(512))
+        short.full_untruncated_fill_ids = short.origin_input_ids
+        long_behind = self.create_shared_req("D")
+        long_behind.origin_input_ids = list(range(8192))
+        long_behind.full_untruncated_fill_ids = long_behind.origin_input_ids
+
+        ahead, behind = policy.split_ahead_of_chunked(
+            [short, long_behind], cont, processed_tokens=0
+        )
+        self.assertEqual(ahead, [short])
+        self.assertEqual(behind, [long_behind])
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(
+            adder.add_one_req(short, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        adder.release_chunked_req_hold()
+        self.assertIsNone(adder.add_chunked_req(cont))
+        self.assertEqual(cont.extend_len, 2048)
+        self.assertEqual(adder.rem_chunk_tokens, 1536)
+        # Behind D now runs with has_chunked_req=False and starts chunking.
+        adder.add_one_req(
+            long_behind, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertIs(adder.new_chunked_req, long_behind)
+        self.assertEqual(long_behind.extend_len, 1536)
+        self.assertEqual(adder.can_run_list, [cont, short, long_behind])
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+
+        # Unaligned prompt tail (3073 tokens, page_size=256) finishes cleanly after A (512).
+        adder = self.create_shortest_prefill_adder(chunk_tokens=4096)
+        cont_unaligned = self.create_shared_req("L-unaligned")
+        cont_unaligned.full_untruncated_fill_ids = list(range(3073))
+        short2 = self.create_shared_req("A2")
+        short2.origin_input_ids = list(range(512))
+        short2.full_untruncated_fill_ids = short2.origin_input_ids
+        self.assertTrue(adder.hold_chunked_req(cont_unaligned))
+        self.assertEqual(
+            adder.add_one_req(short2, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        adder.release_chunked_req_hold()
+        self.assertIsNone(adder.add_chunked_req(cont_unaligned))
+        self.assertEqual(cont_unaligned.extend_len, 3073)
+        self.assertEqual(adder.rem_chunk_tokens, 256)
+        self.assertEqual(adder.can_run_list, [cont_unaligned, short2])
+
+    def test_hold_chunked_req_respects_prefill_max_requests(self):
+        adder = self.create_shortest_prefill_adder(chunk_tokens=4096)
+        adder.prefill_max_requests = 2
+        cont = self.create_shared_req("L")
+        cont.full_untruncated_fill_ids = list(range(16384))
+        a = self.create_shared_req("A")
+        a.full_untruncated_fill_ids = list(range(512))
+        b = self.create_shared_req("B")
+        b.full_untruncated_fill_ids = list(range(512))
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(
+            adder.add_one_req(a, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        # Second ahead waiter is rejected because 1 held + 1 admitted == prefill_max_requests (2).
+        self.assertEqual(
+            adder.add_one_req(b, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.OTHER,
+        )
+        adder.release_chunked_req_hold()
+        self.assertIs(adder.add_chunked_req(cont), cont)
+        self.assertEqual(adder.can_run_list, [cont, a])
 
     def test_shortest_prefill_rejects_second_unfinished_chunk(self):
         adder = self.create_shortest_prefill_adder(chunk_tokens=512)

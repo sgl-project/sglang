@@ -273,53 +273,29 @@ class TestShortestPrefillFirst(CustomTestCase):
         self.policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
         self.assertEqual(queue, [short, replay])
 
-    def test_chunk_limit_reserves_complete_short_prefills(self):
-        continuation = self.make_req("continuation", 16384)
-        waiting = [self.make_req("a", 512), self.make_req("b", 1024)]
-        self.assertEqual(
-            self.policy.shortest_prefill_chunk_limit(
-                continuation, waiting, 4096, 256, processed_tokens=0
-            ),
-            2560,
-        )
-
-    def test_reservation_rounds_to_pages_and_keeps_continuation_progress(self):
-        continuation = self.make_req("continuation", 16384)
-        self.assertEqual(
-            self.policy.shortest_prefill_chunk_limit(
-                continuation,
-                [self.make_req("short", 257)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            3584,
-        )
-        self.assertEqual(
-            self.policy.shortest_prefill_chunk_limit(
-                continuation,
-                [self.make_req("short", 3840)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            256,
-        )
-
-    def test_no_reservation_when_request_cannot_fit_or_is_not_shorter(self):
+    def test_split_ahead_of_chunked_selects_shorter_requests(self):
         continuation = self.make_req("continuation", 8192)
-        for waiting, budget in [
-            ([], 4096),
-            ([self.make_req("same", 8192)], 4096),
-            ([self.make_req("too-large", 4096)], 4096),
-            ([self.make_req("short", 1)], 256),
-        ]:
-            with self.subTest(budget=budget, waiting=[req.rid for req in waiting]):
-                self.assertIsNone(
-                    self.policy.shortest_prefill_chunk_limit(
-                        continuation, waiting, budget, 256, processed_tokens=0
-                    )
-                )
+        a = self.make_req("a", 512)
+        b = self.make_req("b", 1024)
+        same = self.make_req("same", 8192)
+        longer = self.make_req("longer", 16384)
+        ahead, behind = self.policy.split_ahead_of_chunked(
+            [a, b, same, longer], continuation, processed_tokens=0
+        )
+        self.assertEqual([r.rid for r in ahead], ["a", "b"])
+        self.assertEqual([r.rid for r in behind], ["same", "longer"])
+
+        ahead_empty, behind_empty = self.policy.split_ahead_of_chunked(
+            [], continuation, processed_tokens=0
+        )
+        self.assertEqual(ahead_empty, [])
+        self.assertEqual(behind_empty, [])
+
+        ahead_none, behind_all = self.policy.split_ahead_of_chunked(
+            [same, longer], continuation, processed_tokens=0
+        )
+        self.assertEqual(ahead_none, [])
+        self.assertEqual([r.rid for r in behind_all], ["same", "longer"])
 
     def test_staged_storage_prefix_counts_as_cached(self):
         # A buffer-mode storage hit stays outside the tree until admission.
@@ -342,16 +318,13 @@ class TestShortestPrefillFirst(CustomTestCase):
             self.policy.poll_storage_prefetches(queue)
             self.policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
             self.assertEqual(queue, [staged, short])
-            self.assertEqual(
-                self.policy.shortest_prefill_chunk_limit(
-                    self.make_req("continuation", 16384),
-                    [staged],
-                    4096,
-                    256,
-                    processed_tokens=0,
-                ),
-                3840,
+            ahead, behind = self.policy.split_ahead_of_chunked(
+                [staged],
+                self.make_req("continuation", 100),
+                processed_tokens=0,
             )
+            self.assertEqual(ahead, [staged])
+            self.assertEqual(behind, [])
             # Neither a stop policy that polling would cut short nor another
             # schedule policy polls.
             can_poll.return_value = False
@@ -383,19 +356,18 @@ class TestShortestPrefillFirst(CustomTestCase):
         self.assertEqual(queue, [old_long, new_short])
 
         continuation = self.make_req("continuation", 16384)
-        self.assertEqual(
-            policy.shortest_prefill_chunk_limit(
-                continuation, [new_short], 4096, 256, processed_tokens=3000
-            ),
-            3840,
+        ahead, behind = policy.split_ahead_of_chunked(
+            [new_short], continuation, processed_tokens=3000
         )
+        self.assertEqual(ahead, [new_short])
+        self.assertEqual(behind, [])
         fresh_short = self.make_req("fresh_short", 10)
         fresh_short.arrival_processed_tokens = 40000
-        self.assertIsNone(
-            policy.shortest_prefill_chunk_limit(
-                continuation, [fresh_short], 4096, 256, processed_tokens=40000
-            )
+        ahead_aged, behind_aged = policy.split_ahead_of_chunked(
+            [fresh_short], continuation, processed_tokens=40000
         )
+        self.assertEqual(ahead_aged, [])
+        self.assertEqual(behind_aged, [fresh_short])
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
@@ -551,19 +523,17 @@ class TestShortestPrefillLoadScaling(CustomTestCase):
         ]
         queue = self.sort(policy, queue, chunked_req=continuation)
         self.assertEqual(policy.shortest_prefill_class_boundary, 1024)
-        self.assertEqual(
-            policy.shortest_prefill_chunk_limit(
-                continuation, queue, 4096, 256, processed_tokens=0
-            ),
-            3584,
+        ahead, behind = policy.split_ahead_of_chunked(
+            queue, continuation, processed_tokens=0
         )
-        # Without the boundary, the mid-size request fits beside the small one.
-        self.assertEqual(
-            self.make_policy(halving_chunks=0).shortest_prefill_chunk_limit(
-                continuation, queue, 4096, 256, processed_tokens=0
-            ),
-            2304,
-        )
+        self.assertEqual([r.rid for r in ahead], ["small"])
+        self.assertEqual([r.rid for r in behind], ["mid"])
+        # Without the boundary, the mid-size request ranks ahead beside the small one.
+        ahead_no_cap, behind_no_cap = self.make_policy(
+            halving_chunks=0
+        ).split_ahead_of_chunked(queue, continuation, processed_tokens=0)
+        self.assertEqual([r.rid for r in ahead_no_cap], ["small", "mid"])
+        self.assertEqual(behind_no_cap, [])
 
     def test_token_budget_scales_with_backlog_and_rounds_to_page_and_alignment(self):
         for min_ratio, doubling_chunks, page_size, align, backlog, budget in (

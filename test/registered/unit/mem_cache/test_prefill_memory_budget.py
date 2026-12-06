@@ -706,6 +706,35 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                 self.assertEqual(swa_on - swa_off, window_rest)
                 self.assertEqual(cur_on, cur_off)
 
+    def test_hold_reserve_reverts_only_its_own_delta(self):
+        """Releasing a continuation hold removes only the hold's delta while
+        preserving every reservation made while the hold was active."""
+        for cls in (
+            SWATokenToKVPoolAllocator,
+            PureSWATokenToKVPoolAllocator,
+        ):
+            with self.subTest(allocator=cls.__name__):
+                allocator = self._allocator(cls)
+                budget = create_prefill_budget(allocator, _cache())
+                release = budget.hold_reserve(
+                    8,
+                    0,
+                    chunk_limit=16,
+                    is_chunked_continuation=True,
+                    unfinished_input_len=40,
+                    deferred_max_new_tokens=2,
+                    commit_unfinished=True,
+                )
+                # Another request reserves while the hold is active.
+                budget.reserve(12, 4, chunk_limit=16)
+                release()
+
+                ref = create_prefill_budget(self._allocator(cls), _cache())
+                ref.reserve(12, 4, chunk_limit=16)
+                self.assertEqual(budget.total_offset, ref.total_offset)
+                self.assertEqual(budget.current_offset, ref.current_offset)
+                self.assertEqual(budget.swa_offset, ref.swa_offset)
+
 
 if __name__ == "__main__":
     unittest.main()
