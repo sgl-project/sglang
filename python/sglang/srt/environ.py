@@ -1290,6 +1290,11 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # Use the gfx950 small-M FP8 GEMM for the rowwise (per-token x per-channel) dense
+    # projections listed in smallm_fp8_gfx950.MINIMAX_M31_SHAPES, at the row counts listed there.
+    # Default off. Valid: 0/1/true/false (anything else raises ValueError). Takes effect
+    # only on gfx950 with the AITER backend; elsewhere it is inert. Measured on MI355X only.
+    SGLANG_SMALLM_FP8_GEMM = EnvBool(False)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
