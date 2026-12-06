@@ -929,8 +929,7 @@ class _FakeResolvedArgs:
 
 
 class TestMoeFlagsGroup(_IsolatedServerArgs):
-    """flags.moe: materialized by initialize_moe_config; the ACTIVE backends
-    swap under the speculative contexts and restore on exit."""
+    """``flags.moe``: process-seeded choices; model scopes select per-model entries."""
 
     def _init(self, **kw):
         from sglang.srt.layers.moe.utils import initialize_moe_config
