@@ -43,6 +43,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+
+# a module import: it imports this package back, so its names resolve at call time
+from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -74,6 +77,7 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     _usp_output_all_to_all,
     _usp_output_all_to_all_varlen,
     ring_attn,
+    ulysses_attention_in_format,
     ulysses_head_group_pipelined_attention,
     uncached_a2a_staging,
 )
@@ -1573,6 +1577,15 @@ class USPAttention(nn.Module):
             sp_size > 1
             and not qkv_pre_all_to_all
             and get_ring_parallel_world_size() == 1
+        ):
+            out = self._forward_in_qkv_format(q, k, v)
+            if out is not None:
+                return out
+
+        if (
+            sp_size > 1
+            and not qkv_pre_all_to_all
+            and get_ring_parallel_world_size() == 1
             and not self.enable_packed_qkv_input_a2a
         ):
 
@@ -1648,6 +1661,42 @@ class USPAttention(nn.Module):
             out = _usp_output_all_to_all(out, head_dim=2)
 
         return out
+
+    def _forward_in_qkv_format(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
+
+        The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
+        fewer of them on the wire. A request that opted into FP8 exchanges
+        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
+        None when neither applies.
+        """
+        if (
+            torch.compiler.is_compiling()
+            or get_request_skip_softmax_params() is not None
+        ):
+            return None
+        qkv_format = None
+        # duck-typed impls that are not AttentionImpl subclasses offer no format
+        offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        world = get_ulysses_parallel_world_size()
+        if (
+            qkv_format is None
+            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
+        ):
+            metadata = get_forward_context().attn_metadata
+            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                world,
+                q.shape[-1],
+            )
+        if qkv_format is None:
+            return None
+        return ulysses_attention_in_format(qkv_format, q, k, v)
 
     def _new_bcg_output(
         self,

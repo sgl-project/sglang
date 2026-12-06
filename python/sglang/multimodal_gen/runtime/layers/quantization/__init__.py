@@ -56,6 +56,9 @@ QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 # after loading; these are the ones that take --quantization-ignored-layers.
 ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
 
+# Formats supported for per-layer overrides.
+MIXED_PRECISION_FORMATS = frozenset({"fp8", "mxfp4", "convrot_int8"})
+
 _BUILTIN_CONFIG_NAMES = {
     "auto-round": "AutoRoundConfig",
     "bitsandbytes": "BitsAndBytesConfig",
@@ -83,6 +86,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
 
 
 __all__ = [
+    "MIXED_PRECISION_FORMATS",
     "ONLINE_QUANTIZATIONS",
     "QUANTIZATION_METHODS",
     "QuantizationConfig",
