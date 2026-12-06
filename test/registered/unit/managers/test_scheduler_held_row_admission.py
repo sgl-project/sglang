@@ -4,6 +4,7 @@ load scaling reaches admission."""
 
 import inspect
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.inflight_prompt_cache import InflightPromptCache
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -112,13 +114,15 @@ class _BatchBuilt(Exception):
 class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
         s = Scheduler.__new__(Scheduler)
+        s.inflight_prompt_cache = None
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([final_chunk], s.chunked_reqs)
+        if final_chunk is not None:
+            move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
         s.policy = Mock(
@@ -158,9 +162,10 @@ class TestHeldRowAdmission(CustomTestCase):
         s.truncation_align_size = None
         s.model_config = None
         s.spec_algorithm = None
-        # The final chunk and the running requests hold rows; one row is free.
+        # Account for the rows held by running requests and any final chunk.
+        held_rows = len(running) + int(final_chunk is not None)
         s.req_to_token_pool = SimpleNamespace(
-            available_size=lambda: NUM_ROWS - len(running) - 1
+            available_size=lambda: NUM_ROWS - held_rows
         )
         s.beam_coordinator = SimpleNamespace(
             pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
@@ -197,6 +202,84 @@ class TestHeldRowAdmission(CustomTestCase):
             final_chunk,
             waiting,
         )
+
+    def test_identical_prompt_waits_for_first_prefill_checkpoint(self):
+        """Identical waiting prompts must not both enter the first prefill batch."""
+        first = _Req(holds_row=False, rid="leader", input_len=1024)
+        second = _Req(holds_row=False, rid="follower", input_len=1024)
+        third = _Req(holds_row=False, rid="third", input_len=1024)
+        for req in (first, second, third):
+            req.origin_input_ids = array("q", req.origin_input_ids)
+            req._compute_max_prefix_len = lambda length: length - 1
+            req.input_embeds = None
+            req.multimodal_inputs = None
+            req.extra_key = None
+            req.cache_salt = None
+            req.skip_radix_cache_insert = False
+            req.return_logprob = False
+            req.session = None
+            req.positional_embed_overrides = None
+            req.is_retracted = False
+            req.finished = lambda: False
+
+        s = self._scheduler([], None, [first, second, third])
+        s.page_size = 64
+        s.tree_cache.window_reprefill_tail_tokens = lambda req: 0
+        s.inflight_prompt_cache = InflightPromptCache(s.tree_cache, s.page_size)
+        s.tree_cache.supports_prefix_sharing = lambda: True
+        s.tree_cache.supports_mamba = lambda: False
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(
+                pp_max_micro_batch_size=NUM_ROWS,
+                disaggregation_mode=DisaggregationMode.NULL.value,
+            ),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+            self.assertEqual(built.exception.args[0], [first])
+            self.assertEqual(list(s.waiting_queue), [second, third])
+
+            # The first request's successful checkpoint makes its KV visible.
+            first.prefix_len = len(first.origin_input_ids)
+            second.prefix_len = third.prefix_len = 960
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+            self.assertEqual(built.exception.args[0], [second, third])
+
+    def test_unadmitted_request_is_not_registered(self):
+        class RejectAdder(_Adder):
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                if self.can_run_list:
+                    return AddReqResult.OTHER
+                return super().add_one_req(req, has_chunked_req, truncation_align_size)
+
+        first = _Req(holds_row=False, rid="first", input_len=64)
+        queued = _Req(holds_row=False, rid="queued", input_len=64)
+        queued.kv.holds_mamba = False
+        s = self._scheduler([], None, [first, queued], RejectAdder)
+        s.tree_cache.supports_prefix_sharing = lambda: True
+        s.tree_cache.supports_mamba = lambda: False
+        s.inflight_prompt_cache = Mock(should_wait=lambda req: False)
+
+        with (
+            get_context().override_server_args(
+                pp_max_micro_batch_size=NUM_ROWS,
+                disaggregation_mode=DisaggregationMode.NULL.value,
+            ),
+            patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+            self.assertRaises(_BatchBuilt),
+        ):
+            s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        self.assertEqual(list(s.waiting_queue), [queued])
+        s.inflight_prompt_cache.admit.assert_called_once_with(first, is_chunked=False)
 
     def test_final_chunk_leaves_the_free_row_to_a_waiting_request(self):
         for mode in (DisaggregationMode.NULL, DisaggregationMode.PREFILL):
