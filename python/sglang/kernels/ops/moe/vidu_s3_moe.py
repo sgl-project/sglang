@@ -38,9 +38,9 @@ def expert_bucket(raw_id, num_experts: tl.constexpr):
     return tl.where(active, raw_id, 0).to(tl.int32), active
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROUTES"])
 def count_routes(
-    INDICES, COUNTS, ROUTES: tl.constexpr, EXPERTS: tl.constexpr, BLOCK: tl.constexpr
+    INDICES, COUNTS, ROUTES, EXPERTS: tl.constexpr, BLOCK: tl.constexpr
 ):
     route = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     expert, _ = expert_bucket(
@@ -70,14 +70,14 @@ def prefix_routes(
     tl.store(CURSORS + expert, rows - counts, expert < EXPERTS)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROUTES"])
 def scatter_routes(
     INDICES,
     CURSORS,
     TOKEN_INDICES,
     EXPERT_INDICES,
     REVERSE_INDICES,
-    ROUTES: tl.constexpr,
+    ROUTES,
     TOP_K: tl.constexpr,
     EXPERTS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -268,6 +268,91 @@ def grouped_matmul(
         )
 
 
+@triton.jit
+def grouped_matmul_unpacked_tma(
+    a_desc,
+    ROW_SCALE,
+    b_desc,
+    CHANNEL_SCALE,
+    OUT_ptr,
+    ROW_OFFSETS,
+    TILE_OFFSETS,
+    EXPERTS: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    IS_INT8_DOT: tl.constexpr,
+    CAST_IN_REG: tl.constexpr,
+):
+    """Bit-exact unpacked grouped W4A8 GEMM via TMA (INT8 on SM90/SM100, BF16-TC on SM103)."""
+    tile = tl.program_id(1)
+    if tile >= tl.load(TILE_OFFSETS + EXPERTS):
+        return
+    col0 = tl.program_id(0) * BN
+
+    lower = 0
+    upper = EXPERTS
+    for _ in tl.static_range(SEARCH_STEPS):
+        middle = (lower + upper) // 2
+        go_right = tl.load(TILE_OFFSETS + middle) <= tile
+        lower = tl.where(go_right, middle, lower)
+        upper = tl.where(go_right, upper, middle)
+    expert = lower
+    first_tile = tl.load(TILE_OFFSETS + expert)
+    first_row = tl.load(ROW_OFFSETS + expert)
+    last_row = tl.load(ROW_OFFSETS + expert + 1)
+    row0 = first_row + (tile - first_tile) * BM
+    if row0 >= last_row:
+        return
+
+    rows = row0.to(tl.int64) + tl.arange(0, BM)
+    cols = col0.to(tl.int64) + tl.arange(0, BN)
+    rmask = rows < last_row
+    cmask = cols < N
+    b_row0 = expert * N + col0
+
+    if IS_INT8_DOT:
+        acc_i32 = tl.zeros((BM, BN), dtype=tl.int32)
+        for k0 in tl.range(0, K, BK):
+            a = a_desc.load([row0, k0])
+            b = b_desc.load([b_row0, k0])
+            acc_i32 = tl.dot(a, b.T, acc_i32, out_dtype=tl.int32)
+        acc_f32 = acc_i32.to(tl.float32)
+    else:
+        if K <= 512:
+            acc_f32 = tl.zeros((BM, BN), dtype=tl.float32)
+            for k0 in tl.range(0, K, BK):
+                a = a_desc.load([row0, k0])
+                b = b_desc.load([b_row0, k0])
+                if CAST_IN_REG:
+                    a = a.to(tl.bfloat16)
+                    b = b.to(tl.bfloat16)
+                acc_f32 = tl.dot(a, b.T, acc_f32, out_dtype=tl.float32)
+        else:
+            acc_i32 = tl.zeros((BM, BN), dtype=tl.int32)
+            for k0 in tl.range(0, K, BK):
+                a = a_desc.load([row0, k0])
+                b = b_desc.load([b_row0, k0])
+                if CAST_IN_REG:
+                    a = a.to(tl.bfloat16)
+                    b = b.to(tl.bfloat16)
+                dot = tl.dot(a, b.T, out_dtype=tl.float32)
+                acc_i32 += dot.to(tl.int32)
+            acc_f32 = acc_i32.to(tl.float32)
+
+    rs = tl.load(ROW_SCALE + rows, rmask, other=0.0)
+    cs = tl.load(CHANNEL_SCALE + expert.to(tl.int64) * N + cols, cmask, other=0.0)
+    out = (acc_f32 * rs[:, None]) * cs[None, :]
+    tl.store(
+        OUT_ptr + rows[:, None] * N + cols[None, :],
+        out,
+        rmask[:, None] & cmask[None, :],
+    )
+
+
 def quantize_grouped_rows(
     x: Tensor,
     inv_smooth: Tensor,
@@ -305,6 +390,7 @@ def grouped_w4a8_linear(
     routing: ExpertRouting,
     *,
     gather: bool = False,
+    unpacked_weight: Tensor | None = None,
 ) -> Tensor:
     """Apply contiguous K128/G16 expert weights with routing returned by dispatch."""
     if (
@@ -349,22 +435,91 @@ def grouped_w4a8_linear(
             raise ValueError(
                 f"Grouped W4A8 {name} must be contiguous, with shape {shape}, dtype {dtype} and device {x.device}"
             )
+    if unpacked_weight is not None and (
+        unpacked_weight.shape != (experts, n, padded_k)
+        or unpacked_weight.device != x.device
+        or unpacked_weight.dtype not in (torch.int8, torch.bfloat16)
+        or not unpacked_weight.is_contiguous()
+    ):
+        raise ValueError(
+            "Unpacked grouped W4A8 weight must be contiguous [experts, N, padded_K] INT8 or BF16 on x's device"
+        )
     x = x.contiguous()
     output = torch.empty((rows, n), device=x.device, dtype=x.dtype)
     if rows:
-        sm103 = torch.cuda.get_device_capability(x.device) == (10, 3)
+        cap = torch.cuda.get_device_capability(x.device)
+        sm103 = cap == (10, 3)
         block_m = expert_tile_rows(rows, experts, sm103=sm103)
-        exact_bf16_dot = (
-            sm103 and block_m == 64 and n >= 512 and 512 <= padded_k < INT32_DOT_K_LIMIT
-        )
-        block_n = 128 if exact_bf16_dot else 64
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
-        col_tiles = triton.cdiv(n, block_n)
-        grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
         with torch.cuda.device(x.device):
             quantized, row_scale = quantize_grouped_rows(
                 x, inv_smooth, routing, padded_k, gather
             )
+            if (
+                unpacked_weight is not None
+                and torch.version.hip is None
+                and not torch.compiler.is_compiling()
+                and cap >= (9, 0)
+                and padded_k % 128 == 0
+                and padded_k < INT32_DOT_K_LIMIT
+                and max(rows, experts * n, padded_k) < (1 << 31)
+                and quantized.data_ptr() % 16 == 0
+                and unpacked_weight.data_ptr() % 16 == 0
+                and (unpacked_weight.dtype == torch.int8 or sm103)
+            ):
+                from triton.tools.tensor_descriptor import TensorDescriptor
+
+                is_int8_dot = not sm103
+                cast_in_reg = sm103 and unpacked_weight.dtype == torch.int8
+                a_t = (
+                    quantized.to(torch.bfloat16)
+                    if (sm103 and not cast_in_reg)
+                    else quantized
+                )
+                if a_t.data_ptr() % 16 == 0:
+                    if sm103:
+                        bn = 128 if (n >= 1024 or block_m <= 32) else 64
+                        ns = 4 if (block_m == 64 and bn == 128) else 3
+                    else:
+                        bn = 128 if n >= 128 else 64
+                        ns = 3
+                    a_desc = TensorDescriptor.from_tensor(a_t, [block_m, 128])
+                    b_desc = TensorDescriptor.from_tensor(
+                        unpacked_weight.view(experts * n, padded_k), [bn, 128]
+                    )
+                    col_tiles = triton.cdiv(n, bn)
+                    grouped_matmul_unpacked_tma[(col_tiles, row_tiles)](
+                        a_desc,
+                        row_scale,
+                        b_desc,
+                        channel_scale,
+                        output,
+                        routing.row_offsets,
+                        routing.tile_offsets,
+                        experts,
+                        n,
+                        padded_k,
+                        experts.bit_length(),
+                        block_m,
+                        bn,
+                        128,
+                        is_int8_dot,
+                        cast_in_reg,
+                        num_warps=4,
+                        num_stages=ns,
+                        enable_fp_fusion=False,
+                    )
+                    return output
+
+            exact_bf16_dot = (
+                sm103
+                and block_m == 64
+                and n >= 512
+                and 512 <= padded_k < INT32_DOT_K_LIMIT
+            )
+            block_n = 128 if exact_bf16_dot else 64
+            col_tiles = triton.cdiv(n, block_n)
+            grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
             grouped_matmul[grid](
                 quantized,
                 row_scale,

@@ -598,3 +598,133 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
                 quantized, scales = quantize_rows(flat, k // groups)
                 int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+@triton.jit(do_not_specialize=["M"])
+def fused_swiglu_quantize_groups(
+    FC1_OUT,
+    QUANTIZED,
+    SCALES,
+    M,
+    K: tl.constexpr,
+    GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+    SCALES_BY_GROUP: tl.constexpr = False,
+):
+    """Fused ``(F.silu(gate.float()) * up.float()).to(bf16)`` + groupwise INT8 quantize."""
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    group = tl.program_id(1).to(tl.int64)
+    lanes = tl.arange(0, BLOCK_K)
+    columns = group * GROUP_SIZE + lanes
+    valid = (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE)
+    in_base = rows[:, None] * (2 * K) + columns[None, :]
+    gate = tl.load(FC1_OUT + in_base, valid, other=0).to(tl.float32)
+    up = tl.load(FC1_OUT + in_base + K, valid, other=0).to(tl.float32)
+    silu_gate = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+    # Preserve the reference BF16 rounding boundary before groupwise quantization.
+    hidden_bf16 = (silu_gate * up).to(tl.bfloat16)
+    values = tl.where(valid, hidden_bf16.to(tl.float32), 0.0)
+    amax = tl.reduce(tl.abs(values), axis=1, combine_fn=maximum_with_nan)
+    scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
+    quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+    quantized_i8 = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
+    out_offsets = rows[:, None] * K + columns[None, :]
+    if OUT_BF16:
+        tl.store(QUANTIZED + out_offsets, quantized_i8.to(tl.bfloat16), valid)
+    else:
+        tl.store(QUANTIZED + out_offsets, quantized_i8, valid)
+    if SCALES_BY_GROUP:
+        tl.store(SCALES + group * M + rows, scale, rows < M)
+    else:
+        tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+
+
+def swiglu_quantize_rows(
+    flat: Tensor,
+    group_size: int,
+    dtype: torch.dtype = torch.int8,
+    *,
+    scales_by_group: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Fused SwiGLU(BF16) + groupwise INT8 quantize, stored as ``dtype`` (INT8 or BF16)."""
+    m, two_k = flat.shape
+    k = two_k // 2
+    groups = k // group_size
+    out_bf16 = dtype == torch.bfloat16
+    quantized = torch.empty((m, k), device=flat.device, dtype=dtype)
+    if scales_by_group:
+        scales = torch.empty((groups, m), device=flat.device, dtype=torch.float32).T
+    else:
+        scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
+    if m:
+        block_k = max(32, triton.next_power_of_2(group_size))
+        fused_swiglu_quantize_groups[(triton.cdiv(m, 16), groups)](
+            flat,
+            quantized,
+            scales,
+            m,
+            k,
+            groups,
+            group_size,
+            16,
+            block_k,
+            out_bf16,
+            SCALES_BY_GROUP=scales_by_group,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return quantized, scales
+
+
+def int8_swiglu_linear(
+    fc1_out: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> Tensor:
+    """Fused SwiGLU(fc1_out) + groupwise INT8 quantization + INT8/BF16-held GEMM.
+
+    Bit-exact with ``int8_linear((F.silu(gate.float()) * up.float()).to(bf16), ...)``.
+    """
+    if not fc1_out.is_cuda or fc1_out.dtype != torch.bfloat16:
+        raise ValueError("Fused SwiGLU INT8 linear requires CUDA BF16 activations")
+    if fc1_out.ndim < 1 or fc1_out.shape[-1] % 2:
+        raise ValueError(
+            "Fused SwiGLU INT8 linear requires an even trailing dimension"
+        )
+    k = fc1_out.shape[-1] // 2
+    n, groups = weight_layout(weight, weight_scale, k, fc1_out.device)
+    group_size = k // groups
+    flat = fc1_out.reshape(-1, 2 * k).contiguous()
+    m = flat.shape[0]
+    target_dtype = out_dtype or fc1_out.dtype
+    output = torch.empty((m, n), device=fc1_out.device, dtype=target_dtype)
+    if m:
+        with torch.cuda.device(fc1_out.device):
+            if (
+                weight.dtype == torch.int8
+                and scales_by_group_supported(fc1_out.device)
+                and min(m, n) >= 128
+                and group_size in (64, 128)
+                and k % 16 == 0
+                and weight.data_ptr() % 16 == 0
+                and not torch.compiler.is_compiling()
+            ):
+                quantized, scales = swiglu_quantize_rows(
+                    flat, group_size, torch.int8, scales_by_group=True
+                )
+                by_group_matmul(quantized, scales, weight, weight_scale, output)
+                return output.reshape(*fc1_out.shape[:-1], n)
+            weight_scale = weight_scale.contiguous()
+            out_bf16 = weight.dtype == torch.bfloat16
+            q_dtype = torch.bfloat16 if out_bf16 else torch.int8
+            quantized, scales = swiglu_quantize_rows(flat, group_size, q_dtype)
+            if out_bf16:
+                bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
+            else:
+                int8_matmul(quantized, scales, weight, weight_scale, output)
+    return output.reshape(*fc1_out.shape[:-1], n)
