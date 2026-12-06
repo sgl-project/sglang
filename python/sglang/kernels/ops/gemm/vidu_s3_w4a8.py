@@ -132,7 +132,15 @@ def packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
-    packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+    block_m, block_n, stages = 16, 64, 3
+    if (
+        m >= 128
+        and n >= 1024
+        and torch.cuda.get_device_capability(quantized.device) == (10, 3)
+    ):
+        # Reuse each unpacked K128 weight tile across more video tokens on B300.
+        block_m, block_n, stages = 64, 128, 2
+    packed_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         row_scale,
         weight,
@@ -142,11 +150,11 @@ def packed_matmul_into(
         m,
         n,
         quantized.shape[1],
-        16,
-        64,
+        block_m,
+        block_n,
         128,
         num_warps=4,
-        num_stages=3,
+        num_stages=stages,
         enable_fp_fusion=False,
     )
 
