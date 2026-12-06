@@ -1977,14 +1977,30 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "Native NVFP4 TRT-LLM prefill does not yet support context parallelism."
             )
 
-        # The two-sided plan reads the K/V tensors, which the fused path consumes.
         two_sided_plan = self._two_sided_window_plan(layer, forward_batch)
+        two_sided_out = None
+        if two_sided_plan is not None:
+            # K and V are read before the cache write, which can divide them by
+            # their FP8 scales in place. The mask holds the window on both sides
+            # of each query.
+            two_sided_out = two_sided_plan.forward(
+                q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                k.view(-1, layer.tp_k_head_num, layer.head_dim),
+                v.view(-1, layer.tp_v_head_num, layer.head_dim),
+                causal=False,
+                sm_scale=layer.scaling,
+                window_left=-1,
+                logits_soft_cap=layer.logit_cap,
+            )
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
-        use_fused_fp8_path = two_sided_plan is None and self._should_use_fused_fp8_path(
+        use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        # A layer on the two-sided plan needs no FP8 Q for the TRT-LLM kernels.
+        use_fused_qkv = (
+            use_fused_fp8_path and not self.is_xqa_impl and two_sided_out is None
+        )
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2022,18 +2038,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         *self._kv_write_scales(layer),
                     )
 
-        if two_sided_plan is not None:
-            # The mask holds the window on both sides of each query.
-            o = two_sided_plan.forward(
-                q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                k.view(-1, layer.tp_k_head_num, layer.head_dim),
-                v.view(-1, layer.tp_v_head_num, layer.head_dim),
-                causal=False,
-                sm_scale=layer.scaling,
-                window_left=-1,
-                logits_soft_cap=layer.logit_cap,
-            )
-            return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        if two_sided_out is not None:
+            return two_sided_out.view(-1, layer.tp_q_head_num * layer.head_dim)
 
         uses_decode_kernel = (
             forward_batch.forward_mode.is_target_verify()
