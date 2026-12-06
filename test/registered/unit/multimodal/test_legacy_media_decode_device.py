@@ -7,6 +7,7 @@ other threads, so nvJPEG and GPU video decode opened a context on GPU 0.
 import io
 import threading
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,7 +16,11 @@ from PIL import Image
 from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultimodalProcessor,
+    MultimodalSpecialTokens,
+)
+from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -51,6 +56,15 @@ class _FakeCuda:
     def current_device(self):
         return self._current.index
 
+    @contextmanager
+    def device(self, index):
+        previous = self._current.index
+        self._current.index = int(index)
+        try:
+            yield
+        finally:
+            self._current.index = previous
+
     def record(self, device):
         # A bare "cuda" runs on the calling thread's current device.
         device = torch.device(device)
@@ -81,6 +95,7 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
                 "torch.cuda",
                 set_device=self.cuda.set_device,
                 current_device=self.cuda.current_device,
+                device=self.cuda.device,
                 is_available=lambda: True,
             ),
             patch(f"{BASE}.is_cuda_alike", return_value=True),
@@ -108,7 +123,7 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
             self.processor._load_single_item, data, modality
         ).result()
 
-    def test_jpeg_decodes_on_base_gpu(self):
+    def _decode_jpeg(self):
         def decode_jpeg(data, mode, device):
             self.cuda.record(device)
             return torch.zeros((3, 8, 8), dtype=torch.uint8)
@@ -119,6 +134,16 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
         ):
             self._load(_jpeg_bytes(), Modality.IMAGE)
 
+    def test_jpeg_decodes_on_base_gpu(self):
+        self._decode_jpeg()
+        self.assertEqual(set(self.cuda.used), {1})
+
+    def test_processor_declaring_only_media_tokens_decodes_on_base_gpu(self):
+        """A processor with no HF image processor (MiMo-V2) still decodes JPEGs
+        through the shared loader, which must use the base GPU too."""
+        self.processor = self._make_processor()
+        self.processor.mm_tokens = MultimodalSpecialTokens(image_token="<image>")
+        self._decode_jpeg()
         self.assertEqual(set(self.cuda.used), {1})
 
     def test_video_read_on_another_thread_decodes_on_base_gpu(self):
@@ -149,12 +174,34 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
 
         self.assertEqual(set(self.cuda.used), {1})
 
-    def test_processor_without_visual_media_opens_no_context(self):
+    def test_processors_that_never_decode_on_the_gpu_open_no_context(self):
         """set_device opens a CUDA context, about 0.5 GiB on the serving GPU,
-        which an audio-only processor never needed."""
-        processor = self._make_processor()
-        processor.io_executor.submit(lambda: None).result()
+        which a processor that decodes nothing on the GPU never needed: an
+        audio-only one, or an image-only one with GPU image decode off (Nemotron
+        Parse), although GPU video decode is on by default."""
+        image_only = self._make_processor(image_processor=object())
+        image_only.gpu_image_decode = False
+        for processor in (self._make_processor(), image_only):
+            processor.io_executor.submit(lambda: None).result()
         self.assertEqual(self.cuda.set_calls, [])
+
+    def test_kimi_k3_inline_image_preprocessing_stays_on_base_gpu(self):
+        """Without a processor worker, Kimi-K3 preprocesses images on the event
+        loop, where its bare "cuda" copied images decoded on the base GPU to
+        cuda:0."""
+        cuda = self.cuda
+
+        class Wrapper:
+            def prepare_image_features(self, images):
+                cuda.record("cuda")
+                return images
+
+        processor = object.__new__(KimiK3ImageProcessor)
+        processor.server_args = self.server_args
+        processor._processor = Wrapper()
+        processor._prepare_image_features([torch.zeros((3, 2, 2), dtype=torch.uint8)])
+
+        self.assertEqual(cuda.used, [1])
 
 
 if __name__ == "__main__":
