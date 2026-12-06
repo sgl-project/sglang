@@ -30,7 +30,7 @@ from sglang.srt.entrypoints.context import (
     SimpleContext,
     StreamingHarmonyContext,
 )
-from sglang.srt.entrypoints.harmony_utils import get_encoding
+from sglang.srt.entrypoints.harmony_utils import get_encoding, parse_remaining_state
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     MessageProcessingResult,
@@ -61,6 +61,124 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class InputMessageConstructionTestCase(CustomTestCase):
+    @staticmethod
+    def _history_call(arguments, **extra):
+        return {
+            "type": "function_call",
+            "call_id": "call_weather",
+            "name": "weather",
+            "arguments": arguments,
+            **extra,
+        }
+
+    def test_fresh_invalid_function_arguments_return_input_error(self):
+        for arguments in (
+            '{"city": "Beij',
+            "[]",
+            '"city"',
+            "1",
+            "true",
+            "null",
+            [],
+            1,
+            False,
+        ):
+            for stream, use_harmony in ((False, False), (True, False), (False, True)):
+                with self.subTest(
+                    arguments=arguments, stream=stream, use_harmony=use_harmony
+                ):
+                    serving = make_serving()
+                    serving.use_harmony = use_harmony
+                    request = ResponsesRequest(
+                        model="x",
+                        input=[
+                            {"role": "user", "content": "weather?"},
+                            self._history_call(arguments),
+                        ],
+                        stream=stream,
+                        store=False,
+                    )
+                    response = asyncio.run(serving.create_responses(request))
+                    self.assertIsInstance(response, ORJSONResponse)
+                    self.assertEqual(response.status_code, 400)
+                    error = orjson.loads(response.body)["error"]
+                    self.assertEqual(error["type"], "invalid_request_error")
+                    self.assertEqual(error["param"], "input")
+                    self.assertEqual(
+                        error["message"],
+                        "input[1] (call_id='call_weather'): function_call "
+                        "arguments must be a valid JSON object",
+                    )
+                    serving.tokenizer_manager.generate_request.assert_not_called()
+
+    def test_accepted_function_arguments_reach_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        for arguments, extra, expected in (
+            ('{ "city": "Beijing" }', {}, '{ "city": "Beijing" }'),
+            ("{}", {}, "{}"),
+            ("", {}, "{}"),
+            ("  ", {}, "{}"),
+            (None, {}, "{}"),
+            ({"city": "Beijing"}, {}, '{"city":"Beijing"}'),
+            # A truncated call this server emitted, echoed back by a stateless client.
+            ('{"city": "Beij', {"status": "incomplete"}, "{}"),
+            ('{"city": "Beij', {"status": "in_progress"}, "{}"),
+        ):
+            for use_harmony in (False, True):
+                with self.subTest(arguments=arguments, use_harmony=use_harmony):
+                    serving = make_serving()
+                    serving.use_harmony = use_harmony
+                    request = ResponsesRequest(
+                        model="x",
+                        input=[self._history_call(arguments, **extra)],
+                        store=False,
+                    )
+                    target = (
+                        "_make_request_with_harmony" if use_harmony else "_make_request"
+                    )
+                    with patch.object(serving, target, side_effect=Rendered):
+                        with self.assertRaises(Rendered):
+                            asyncio.run(serving.create_responses(request))
+                    if not use_harmony:
+                        messages = serving._construct_input_messages(request)
+                        self.assertEqual(
+                            messages[0]["tool_calls"][0]["function"]["arguments"],
+                            expected,
+                        )
+
+    def test_harmony_truncated_call_echo_reaches_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        parser = Mock(
+            current_content='{"city": "Beij',
+            current_role=Role.ASSISTANT,
+            current_recipient="functions.weather",
+            current_channel="commentary",
+        )
+        (item,) = parse_remaining_state(parser)
+        serving = make_serving()
+        serving.use_harmony = True
+        request = ResponsesRequest(model="x", input=[item.model_dump()], store=False)
+        with patch.object(serving, "_make_request_with_harmony", side_effect=Rendered):
+            with self.assertRaises(Rendered):
+                asyncio.run(serving.create_responses(request))
+
+    def test_stored_invalid_arguments_keep_legacy_fallback(self):
+        for arguments in ('{"city": "Beij', "[]", "null", [], False):
+            with self.subTest(arguments=arguments):
+                serving = make_serving()
+                serving.msg_store["resp_prev"] = [self._history_call(arguments)]
+                request = ResponsesRequest(
+                    model="x", previous_response_id="resp_prev", input="continue"
+                )
+                messages = serving._construct_input_messages(request)
+                self.assertEqual(
+                    messages[0]["tool_calls"][0]["function"]["arguments"], "{}"
+                )
+
     def test_previous_response_replays_assistant_text_not_instructions(self):
         serving = make_serving()
         prev_response = Mock(id="resp_prev")
