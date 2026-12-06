@@ -11,9 +11,7 @@ from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
 )
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.parameter import (
-    ChannelQuantScaleParameter,
     GroupQuantScaleParameter,
-    PackedColumnParameter,
     PackedvLLMParameter,
     RowvLLMParameter,
 )
@@ -29,7 +27,13 @@ if TYPE_CHECKING:
 __all__ = ["GPTQIntelAMXLinearScheme", "GPTQIntelAMXMoEScheme"]
 
 
-def _check_cpu_amx_support(quant_config: GPTQConfig) -> None:
+def _check_cpu_amx_support(quant_config: GPTQConfig, *, is_moe: bool = False) -> None:
+    if quant_config.weight_bits == 8 and quant_config.desc_act:
+        raise ValueError(
+            "8-bit weights with desc_act=True are not supported on CPU with AMX. "
+            "W8 load-time requantization assumes sequential groups and does not "
+            "apply GPTQ g_idx."
+        )
     if quant_config.desc_act and not (
         quant_config.true_sequential and quant_config.static_groups
     ):
@@ -37,8 +41,12 @@ def _check_cpu_amx_support(quant_config: GPTQConfig) -> None:
             "Currently, desc_act (True) is only supported with sequential "
             "and static group on CPU with AMX."
         )
-    if quant_config.weight_bits != 4:
-        raise ValueError("Currently, only 4bits is supported on CPU with AMX.")
+    if quant_config.weight_bits not in (4, 8):
+        raise ValueError(
+            "Currently, only 4-bit and 8-bit weights are supported on CPU with AMX."
+        )
+    if is_moe and quant_config.weight_bits != 4:
+        raise ValueError("Currently, only 4-bit MoE is supported on CPU with AMX.")
     if quant_config.checkpoint_format == "gptq_v2":
         raise ValueError("Currently, gptq_v2 is not supported on CPU with AMX.")
 
@@ -81,7 +89,6 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
             group_size = input_size
 
         scale_and_zero_size = input_size_per_partition // group_size
-        scale_and_zero_input_dim = 0
 
         qweight = PackedvLLMParameter(
             data=torch.empty(
@@ -123,25 +130,16 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
             ),
             "weight_loader": weight_loader,
         }
-        if scale_and_zero_input_dim is None:
-            scales = ChannelQuantScaleParameter(output_dim=1, **weight_scale_args)
-            qzeros = PackedColumnParameter(
-                output_dim=1,
-                packed_dim=1,
-                packed_factor=self.quant_config.pack_factor,
-                **qzeros_args,
-            )
-        else:
-            scales = GroupQuantScaleParameter(
-                output_dim=1, input_dim=0, **weight_scale_args
-            )
-            qzeros = PackedvLLMParameter(
-                input_dim=0,
-                output_dim=1,
-                packed_dim=1,
-                packed_factor=self.quant_config.pack_factor,
-                **qzeros_args,
-            )
+        scales = GroupQuantScaleParameter(
+            output_dim=1, input_dim=0, **weight_scale_args
+        )
+        qzeros = PackedvLLMParameter(
+            input_dim=0,
+            output_dim=1,
+            packed_dim=1,
+            packed_factor=self.quant_config.pack_factor,
+            **qzeros_args,
+        )
 
         layer.register_parameter("qweight", qweight)
         layer.register_parameter("g_idx", g_idx)
@@ -167,7 +165,7 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
-        _check_cpu_amx_support(self.quant_config)
+        _check_cpu_amx_support(self.quant_config, is_moe=True)
         pack_factor = self.quant_config.pack_factor
 
         if self.quant_config.group_size != -1:
