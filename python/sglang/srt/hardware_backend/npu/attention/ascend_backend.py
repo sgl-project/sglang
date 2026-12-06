@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -2961,8 +2962,6 @@ class AscendAttnBackend(AttentionBackend):
                     and layer.qk_head_dim <= 512
                     and q.dtype in (torch.bfloat16, torch.float16)
                 ):
-                    from itertools import accumulate
-
                     if (
                         not hasattr(self, "_fa_tnd_mask")
                         or self._fa_tnd_mask.device != q.device
