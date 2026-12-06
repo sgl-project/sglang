@@ -87,13 +87,14 @@ class TestLabelsCopyAndGuard(TestRayWrapperBase):
 
 class _TokenizerCollectorCase(CustomTestCase):
     _BUCKETS = [0.05, 0.1, 0.5, 1.0]
-    _LABELS = {"model_name": "m"}
+    _LABELS = {"model_name": "m", "team": ""}
 
     def setUp(self):
         super().setUp()
         override = get_context().override_server_args(
             prompt_tokens_buckets=None,
             generation_tokens_buckets=None,
+            tokenizer_metrics_allowed_custom_labels=["team"],
         )
         self.server_args = override.install()
         self.addCleanup(override.restore)
@@ -148,7 +149,7 @@ class TestTokenizerLatencyAccounting(_TokenizerCollectorCase):
     """``TokenizerManager.collect_metrics`` against the default-backend histogram
     path, where a negative token weight lands in the buckets unchecked."""
 
-    def _run(self, role, completion_tokens, *, finish_type=None):
+    def _run(self, role, completion_tokens, *, finish_type=None, custom_labels=None):
         collector = self._build_collector(force_fallback=False)
         manager = SimpleNamespace(
             metrics_collector=collector,
@@ -157,7 +158,7 @@ class TestTokenizerLatencyAccounting(_TokenizerCollectorCase):
             _request_has_grammar=lambda obj: False,
         )
         state = SimpleNamespace(
-            obj=SimpleNamespace(stream=False),
+            obj=SimpleNamespace(stream=False, custom_labels=custom_labels),
             ttft_observed=False,
             last_completion_tokens=1,
             finished=False,
@@ -218,6 +219,17 @@ class TestTokenizerLatencyAccounting(_TokenizerCollectorCase):
         weight, which breaks histogram_quantile and rate()."""
         collector = self._run("prefill", [0, 1, 8, 0], finish_type="stop")
         self.assertEqual(self._itl_samples(collector), [0.0] * 6)
+
+    def test_request_labels_outside_the_allowed_set_are_dropped(self):
+        """/generate takes custom_labels from the request body. An allowed label is
+        recorded; any other is dropped, neither raising nor replacing a built-in."""
+        collector = self._run(
+            "null", [1], custom_labels={"team": "a", "tenant": "x", "model_name": "x"}
+        )
+        his = collector.histogram_time_to_first_token.labels(
+            model_name="m", team="a", is_streaming="false"
+        )
+        self.assertEqual(sum(b.get() for b in his._buckets), 1)
 
     def test_token_count_decrease_resets_baseline(self):
         """A decreasing count must restart the baseline, not subtract tokens."""
