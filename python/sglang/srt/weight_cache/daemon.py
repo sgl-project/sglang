@@ -748,7 +748,8 @@ class WeightCacheDaemon:
                     "spec": target_spec,
                     "tag": target_tag,
                     "expected_keys": self._discover_checkpoint_weight_keys(
-                        getattr(model_config, "model_path", None)
+                        getattr(model_config, "model_path", None),
+                        revision=getattr(model_config, "revision", None),
                     ),
                 }
             }
@@ -761,7 +762,8 @@ class WeightCacheDaemon:
                     "spec": draft_spec,
                     "tag": draft_tag,
                     "expected_keys": self._discover_checkpoint_weight_keys(
-                        getattr(draft_model_config, "model_path", None)
+                        getattr(draft_model_config, "model_path", None),
+                        revision=getattr(draft_model_config, "revision", None),
                     ),
                 }
             self._reload_fn = self._reload_from_path_impl
@@ -994,16 +996,26 @@ class WeightCacheDaemon:
     @staticmethod
     def _discover_checkpoint_weight_keys(
         model_path: Optional[str],
+        *,
+        revision: Optional[str] = None,
     ) -> Optional[list]:
-        """Read independent checkpoint weight-key inventory from local safetensors
-        index/headers when available so streaming ingest does not trust only the
-        producer's self-reported EOS key list."""
-        if not model_path or not os.path.isdir(model_path):
+        """Read independent checkpoint weight-key inventory from local directory
+        or HF Hub cached snapshot safetensors index/headers so streaming ingest
+        never relies solely on producer-reported EOS keys."""
+        if not model_path:
             return None
+        resolved_dir = model_path
+        if not os.path.isdir(resolved_dir):
+            from .protocol import resolve_hf_cached_snapshot
+
+            snap_dir, _ = resolve_hf_cached_snapshot(model_path, revision=revision)
+            if not snap_dir or not os.path.isdir(snap_dir):
+                return None
+            resolved_dir = snap_dir
         import glob
         import json
 
-        index_file = os.path.join(model_path, "model.safetensors.index.json")
+        index_file = os.path.join(resolved_dir, "model.safetensors.index.json")
         if os.path.isfile(index_file):
             try:
                 with open(index_file, "r", encoding="utf-8") as f:
@@ -1014,7 +1026,7 @@ class WeightCacheDaemon:
                 logger.warning(
                     "Could not read weight_map from %s", index_file, exc_info=True
                 )
-        sf_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+        sf_files = sorted(glob.glob(os.path.join(resolved_dir, "*.safetensors")))
         if not sf_files:
             return None
         try:
@@ -1027,7 +1039,7 @@ class WeightCacheDaemon:
             return sorted(set(keys)) if keys else None
         except Exception:
             logger.warning(
-                "Could not inspect safetensors keys in %s", model_path, exc_info=True
+                "Could not inspect safetensors keys in %s", resolved_dir, exc_info=True
             )
             return None
 
@@ -1066,6 +1078,8 @@ class WeightCacheDaemon:
                         "create_daemon_transport_backend returned None for vmm_fd reload"
                     )
             except BaseException as exc:
+                # Immediately drop raw GPU storages so retry has full VRAM headroom.
+                exported.storages.clear()
                 exported = Exported(
                     storages={},
                     spec=exported.spec,
@@ -1324,15 +1338,39 @@ class WeightCacheDaemon:
         import threading
 
         from sglang.srt.utils import MultiprocessingSerializer
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
         from .hotswap import StreamBucket, StreamingIngestError, StreamingWeightReceiver
 
+        if not expected_keys:
+            send_msg(
+                conn,
+                {
+                    "status": "error",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "op_id": op_id,
+                    "message": (
+                        "ingest_stream refused: daemon has no independent checkpoint "
+                        "expected_keys inventory to verify stream completeness"
+                    ),
+                },
+            )
+            conn.close()
+            return
+
+        # Install torch CUDA reduction monkey-patch so CUDA IPC buckets serialized
+        # by standard RL trainers deserialize cleanly in this daemon process.
+        monkey_patch_torch_reductions()
+
         bucket_q: "queue.Queue[Any]" = queue.Queue(maxsize=4)
         send_lock = threading.Lock()
+        final_sent = threading.Event()
         _EOF = object()
 
         def _send_ack(bucket_id: int) -> None:
             with send_lock:
+                if final_sent.is_set():
+                    return
                 send_msg(
                     conn,
                     {
@@ -1374,9 +1412,40 @@ class WeightCacheDaemon:
         )
         futures[op_id] = fut
 
+        def _on_worker_early_error(f) -> None:
+            exc = f.exception()
+            if exc is None or final_sent.is_set():
+                return
+            with send_lock:
+                if final_sent.is_set():
+                    return
+                final_sent.set()
+                try:
+                    send_msg(
+                        conn,
+                        {
+                            "status": "error",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "op_id": op_id,
+                            "message": str(exc),
+                        },
+                    )
+                except Exception:
+                    pass
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        fut.add_done_callback(_on_worker_early_error)
+
         def _pump_stream() -> None:
             try:
+                if fut.done() and fut.exception() is not None:
+                    return
                 with send_lock:
+                    if final_sent.is_set():
+                        return
                     send_msg(
                         conn,
                         {
@@ -1385,7 +1454,7 @@ class WeightCacheDaemon:
                             "op_id": op_id,
                         },
                     )
-                while True:
+                while not final_sent.is_set():
                     msg = recv_msg(conn)
                     mtype = msg.get("type")
                     if mtype == "bucket":
@@ -1421,15 +1490,19 @@ class WeightCacheDaemon:
                         )
                 res = fut.result()
                 with send_lock:
-                    send_msg(
-                        conn,
-                        {
-                            "status": "ok",
-                            "protocol_version": PROTOCOL_VERSION,
-                            "op_id": op_id,
-                            "version": res.get("version") if isinstance(res, dict) else None,
-                        },
-                    )
+                    if not final_sent.is_set():
+                        final_sent.set()
+                        send_msg(
+                            conn,
+                            {
+                                "status": "ok",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "op_id": op_id,
+                                "version": (
+                                    res.get("version") if isinstance(res, dict) else None
+                                ),
+                            },
+                        )
             except BaseException as exc:
                 # Unblock worker iterator if it is waiting for more buckets
                 try:
@@ -1440,19 +1513,21 @@ class WeightCacheDaemon:
                     )
                 except queue.Full:
                     pass
-                try:
-                    with send_lock:
-                        send_msg(
-                            conn,
-                            {
-                                "status": "error",
-                                "protocol_version": PROTOCOL_VERSION,
-                                "op_id": op_id,
-                                "message": str(exc),
-                            },
-                        )
-                except Exception:
-                    pass
+                with send_lock:
+                    if not final_sent.is_set():
+                        final_sent.set()
+                        try:
+                            send_msg(
+                                conn,
+                                {
+                                    "status": "error",
+                                    "protocol_version": PROTOCOL_VERSION,
+                                    "op_id": op_id,
+                                    "message": str(exc),
+                                },
+                            )
+                        except Exception:
+                            pass
             finally:
                 try:
                     conn.close()

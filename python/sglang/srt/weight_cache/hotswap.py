@@ -426,7 +426,11 @@ def check_hotswap_derived_caches(
                 "EAGLE inner draft model holds hot_token_id cloned lm_head; "
                 "not yet supported for in-place VMM hot-swap"
             )
-        if getattr(dw, "target_worker", None) is not None and inner_runner is not None:
+        if (
+            "eagle" in type(dw).__name__.lower()
+            and getattr(dw, "target_worker", None) is not None
+            and inner_runner is not None
+        ):
             return (
                 "EAGLE draft worker shares target embedding/lm_head across role "
                 "snapshots; not yet supported for Phase 1 VMM hot-swap"
@@ -570,9 +574,7 @@ def validate_post_hotswap(
         for name, mod in model.named_modules(remove_duplicate=False):
             modules.setdefault(name, mod)
 
-        mismatches: List[str] = []
-        for entry in m.tensors:
-            path = decode_path(entry.home)
+        def _check_tensor_at(path: tuple, entry) -> None:
             mod = modules.get(path[0])
             if (
                 len(path) == 2
@@ -580,17 +582,37 @@ def validate_post_hotswap(
                 and mod is not None
                 and _is_runtime_expanded_rotary_buffer(mod, path[1][1])
             ):
-                continue
-            if _is_lora_wrapper_module(mod):
-                continue
+                return
+            if len(path) >= 2 and isinstance(path[-1][1], str) and _is_lora_wrapper_tensor(
+                path[-1][1]
+            ):
+                return
+            # For LoRA-wrapped linear modules, the shared base weight lives on
+            # mod.base_layer if the module itself was wrapped after install.
             try:
                 live_t = resolve_path(modules, path)
             except (KeyError, IndexError, AttributeError, TypeError):
-                mismatches.append(f"{path_str(path)}: missing on live model")
-                continue
+                if (
+                    _is_lora_wrapper_module(mod)
+                    and hasattr(mod, "base_layer")
+                    and len(path) == 2
+                ):
+                    base_mod = getattr(mod, "base_layer")
+                    base_name = path[0] + ".base_layer"
+                    modules.setdefault(base_name, base_mod)
+                    try:
+                        live_t = resolve_path(modules, (base_name, path[1]))
+                    except (KeyError, IndexError, AttributeError, TypeError):
+                        mismatches.append(f"{path_str(path)}: missing on live model")
+                        return
+                else:
+                    mismatches.append(f"{path_str(path)}: missing on live model")
+                    return
             if not isinstance(live_t, torch.Tensor):
-                mismatches.append(f"{path_str(path)}: not a Tensor ({type(live_t).__name__})")
-                continue
+                mismatches.append(
+                    f"{path_str(path)}: not a Tensor ({type(live_t).__name__})"
+                )
+                return
             if (
                 dtype_name(live_t.dtype) != entry.dtype
                 or list(live_t.shape) != list(entry.shape)
@@ -601,14 +623,14 @@ def validate_post_hotswap(
                     f"(got {dtype_name(live_t.dtype)} {list(live_t.shape)} {list(live_t.stride())}, "
                     f"want {entry.dtype} {entry.shape} {entry.stride})"
                 )
-                continue
+                return
             storage_entry = m.storages[entry.sid]
             if storage_entry.nbytes == 0:
-                continue
+                return
             expected_t = storages.get(str(entry.sid))
             if expected_t is None:
                 mismatches.append(f"{path_str(path)}: missing storage {entry.sid}")
-                continue
+                return
             expected_ptr = expected_t.untyped_storage().data_ptr() + entry.offset
             actual_ptr = (
                 live_t.untyped_storage().data_ptr()
@@ -619,6 +641,28 @@ def validate_post_hotswap(
                     f"{path_str(path)}: pointer/slot mismatch "
                     f"(got 0x{actual_ptr:x}, expected storage {entry.sid}+0x{entry.offset:x} = 0x{expected_ptr:x})"
                 )
+
+        mismatches: List[str] = []
+        checked_paths: Set[tuple] = set()
+        for entry in m.tensors:
+            path = decode_path(entry.home)
+            checked_paths.add(path)
+            _check_tensor_at(path, entry)
+        # Also verify every secondary registered alias and plain-attr place
+        # so rebinding a second alias to a stale tensor cannot slip past home.
+        for reg in m.registered:
+            for item in reg.entries:
+                if item.tid is None:
+                    continue
+                path = (reg.module, ("p", item.name))
+                if path not in checked_paths:
+                    checked_paths.add(path)
+                    _check_tensor_at(path, m.tensors[item.tid])
+        for place in m.places:
+            path = decode_path(place.path)
+            if path not in checked_paths:
+                checked_paths.add(path)
+                _check_tensor_at(path, m.tensors[place.tid])
         if mismatches:
             raise HotswapIncompatibleError(
                 f"post-hotswap live model tensor binding check failed: {mismatches[:5]}"
@@ -690,8 +734,12 @@ class StreamingWeightReceiver:
     def _sync_bucket(self, pairs: Sequence[Tuple[str, torch.Tensor]]) -> None:
         if self._sync_fn is not None:
             self._sync_fn()
-        elif pairs and pairs[0][1].device.type == "cuda":
-            torch.cuda.synchronize(pairs[0][1].device)
+            return
+        cuda_devices = {
+            tensor.device for _, tensor in pairs if tensor.device.type == "cuda"
+        }
+        for dev in cuda_devices:
+            torch.cuda.synchronize(dev)
 
     def __iter__(self) -> Iterator[Tuple[str, torch.Tensor]]:
         seen: Set[str] = set()
@@ -833,7 +881,11 @@ class IngestWorker:
                             job.op_id,
                         )
                 if not job.future.done():
-                    job.future.set_exception(exc)
+                    # Store a detached summary exception (no live traceback frames)
+                    # so failed jobs never retain GPU tensor/storage references in
+                    # _ingest_futures across retries.
+                    summary = RuntimeError(f"{type(exc).__name__}: {exc}")
+                    job.future.set_exception(summary)
             else:
                 if not job.future.done():
                     job.future.set_result(result)
