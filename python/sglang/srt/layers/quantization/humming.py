@@ -801,6 +801,23 @@ class HummingLayerQuantizationConfig(HummingConfig):
         weight_schema = BaseWeightSchema.from_config(config)
         return cls(weight_schema)
 
+    @classmethod
+    def for_modelopt_nvfp4_w4a16(
+        cls, has_input_scale: bool
+    ) -> "HummingLayerQuantizationConfig":
+        """A ModelOpt NVFP4 layer run as W4A16: FP4 weights, 16-bit activations.
+        An NVFP4 (W4A4) checkpoint still loads its ``input_scale``, which the
+        16-bit input schema then drops."""
+        _lazy_import_humming()
+        config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        return cls(
+            weight_schema=BaseWeightSchema.from_config(config),
+            input_schema=(
+                BaseInputSchema.from_config(config) if has_input_scale else None
+            ),
+            force_input_schema=HummingInputSchema() if has_input_scale else None,
+        )
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
