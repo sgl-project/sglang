@@ -39,8 +39,9 @@ SERVER_ARGS = [
     "--skip-server-warmup",
     "--max-total-tokens",
     "4096",
+    # gpt-oss-20b's unpaged weights take 0.6 of a 24 GB B60; the token cap bounds the KV pool.
     "--mem-fraction-static",
-    "0.6",
+    "0.7",
     "--disable-radix-cache",
 ]
 # 16 slots: a multiple of 8, as XPU's default MoE kernel needs, and fewer than the experts.
