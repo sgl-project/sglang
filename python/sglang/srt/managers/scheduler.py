@@ -4120,6 +4120,7 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        req.register_mm_routing_labels()
         if self._uses_pp_linker_boundary():
             if self._bind_pp_linker_arrival(req, recv_req, batch_ingress=batch_ingress):
                 return
@@ -4659,6 +4660,8 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
+
+        req.register_mm_routing_labels()
 
         # Copy more attributes
         req.logprob_start_len = -1
