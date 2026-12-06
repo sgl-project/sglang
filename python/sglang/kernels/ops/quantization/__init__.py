@@ -192,6 +192,15 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="quantization.awq_to_quack_w4a16",
+        backend=KernelBackend.TORCH,
+        target=("sglang.kernels.ops.quantization.awq_quack_repack:awq_to_quack_w4a16"),
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
 # KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
 register_kernel(
