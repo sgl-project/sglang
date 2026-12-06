@@ -1368,6 +1368,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 thinking_end=request._response_parser_thinking_end,
                 answer_excludes_calls=request._response_parser_answer_excludes_calls,
+                # As in streaming: the JSON-answer detector decides whether an
+                # empty response before the tools opener is a call turn.
+                json_answer_channel=request._response_parser_json_answer_channel,
+                json_answer_after_thinking=(
+                    request._response_parser_answer_after_thinking
+                ),
             )
             answers = parser.answers_without_calls(content)
             content = parser.strip_thinking(content)
