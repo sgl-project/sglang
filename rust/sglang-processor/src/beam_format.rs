@@ -285,11 +285,20 @@ fn scan_beam_regions(
 
 /// Region left open by a Beam prompt prefix after the last `<|start|>assistant`
 /// (`parser/response_template.py:ResponseTemplateToolDetector.__init__`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BeamPrefixState {
     Outside,
     InThinking,
     InContent,
+    InToolCall { tool_name: String },
+}
+
+/// The assistant-turn suffix of `prefix` after the last `<|start|>assistant` anchor.
+pub(crate) fn beam_assistant_tail(prefix: &str) -> &str {
+    match prefix.rfind(START_ANCHOR) {
+        Some(idx) => &prefix[idx + START_ANCHOR.len()..],
+        None => prefix,
+    }
 }
 
 /// Which Beam region `prefix` leaves open after the last `<|start|>assistant`.
@@ -299,7 +308,8 @@ pub(crate) fn beam_prefix_region_state(prefix: &str) -> BeamPrefixState {
     match state {
         RawRegionState::InContent => BeamPrefixState::InContent,
         RawRegionState::InThinking => BeamPrefixState::InThinking,
-        RawRegionState::Outside | RawRegionState::InToolCall { .. } => BeamPrefixState::Outside,
+        RawRegionState::InToolCall { tool_name } => BeamPrefixState::InToolCall { tool_name },
+        RawRegionState::Outside => BeamPrefixState::Outside,
     }
 }
 
@@ -582,17 +592,19 @@ pub(crate) fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<S
         let Some(params) = func.get("parameters").filter(|v| v.is_object()) else {
             continue;
         };
+        let mut hoisted = params.clone();
+        hoist_json_schema_defs(&mut hoisted);
         let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
-        let held = strict || matches!(strict_xml_arguments(params, false), Ok(Some(_)));
+        let held = strict || matches!(strict_xml_arguments(&hoisted, false), Ok(Some(_)));
         if !held {
             continue;
         }
-        let Some(props) = params.get("properties").and_then(Value::as_object) else {
+        let Some(props) = hoisted.get("properties").and_then(Value::as_object) else {
             continue;
         };
         let mut keys = HashSet::new();
         for (key, prop_schema) in props {
-            let resolved = resolve_property_schema(prop_schema, params);
+            let resolved = resolve_property_schema(prop_schema, &hoisted);
             let types = schema_types(&resolved);
             if !types.is_empty() && !types.iter().any(|t| t == "string") {
                 keys.insert(key.clone());
@@ -1765,6 +1777,197 @@ fn beam_reply_format(xgrammar_dump: bool) -> Value {
     st_sequence(elems)
 }
 
+// `function_call/utils.py:209-325`: schema-bearing keywords only (never `default`/`examples`).
+const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &["properties", "patternProperties", "dependentSchemas"];
+const SUBSCHEMA_KEYWORDS: &[&str] = &[
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+fn iter_subschemas(node: &Map<String, Value>, with_definitions: bool) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for &key in SUBSCHEMA_MAP_KEYWORDS {
+        if let Some(map) = node.get(key).and_then(Value::as_object) {
+            out.extend(map.values());
+        }
+    }
+    if with_definitions {
+        for key in ["$defs", "definitions"] {
+            if let Some(map) = node.get(key).and_then(Value::as_object) {
+                out.extend(map.values());
+            }
+        }
+    }
+    for &key in SUBSCHEMA_KEYWORDS {
+        if let Some(val) = node.get(key) {
+            if let Some(list) = val.as_array() {
+                out.extend(list.iter());
+            } else {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn resolve_json_pointer<'a>(mut node: &'a Value, parts: &[String]) -> Option<&'a Value> {
+    for part in parts {
+        match node {
+            Value::Object(map) => node = map.get(part)?,
+            Value::Array(list) => {
+                let idx = part.parse::<usize>().ok()?;
+                node = list.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(node)
+}
+
+/// Promote nested reachable `$defs`/`definitions` referenced by root-relative `#/...`
+/// pointers to the top level of `schema` (`function_call/utils.py:hoist_json_schema_defs`).
+pub(crate) fn hoist_json_schema_defs(schema: &mut Value) {
+    let Some(root_map) = schema.as_object() else {
+        return;
+    };
+    let keys: Vec<&str> = ["$defs", "definitions"]
+        .into_iter()
+        .filter(|key| !root_map.contains_key(*key))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let mut collected: HashMap<&str, Map<String, Value>> =
+        keys.iter().map(|&k| (k, Map::new())).collect();
+
+    fn collect(
+        node: &Value,
+        is_root: bool,
+        keys: &[&str],
+        collected: &mut HashMap<&str, Map<String, Value>>,
+    ) -> bool {
+        let Some(map) = node.as_object() else {
+            return true;
+        };
+        if !is_root && (map.contains_key("$id") || map.contains_key("id")) {
+            return false;
+        }
+        for &key in keys {
+            if let Some(nested) = map.get(key).and_then(Value::as_object) {
+                let target = collected.get_mut(key).expect("initialized");
+                for (name, def) in nested {
+                    if let Some(existing) = target.get(name)
+                        && existing != def
+                    {
+                        return false;
+                    }
+                    target.insert(name.clone(), def.clone());
+                }
+            }
+        }
+        iter_subschemas(map, true)
+            .into_iter()
+            .all(|child| collect(child, false, keys, collected))
+    }
+
+    if !collect(schema, true, &keys, &mut collected) {
+        return;
+    }
+
+    // BFS/DFS reachable definitions from root (`_reachable_definitions`).
+    let mut reached: HashMap<&str, HashSet<String>> =
+        keys.iter().map(|&k| (k, HashSet::new())).collect();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut pending: Vec<&Value> = vec![schema];
+    while let Some(node) = pending.pop() {
+        if let Some(list) = node.as_array() {
+            pending.extend(list.iter());
+            continue;
+        }
+        let Some(map) = node.as_object() else {
+            continue;
+        };
+        let ptr = (node as *const Value) as usize;
+        if !visited.insert(ptr) {
+            continue;
+        }
+        pending.extend(iter_subschemas(map, false));
+        let Some(ref_str) = map.get("$ref").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(rest) = ref_str.strip_prefix("#/") else {
+            continue;
+        };
+        let parts: Vec<String> = percent_decode(rest)
+            .split('/')
+            .map(|p| p.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some(defs) = collected.get(parts[0].as_str())
+            && parts.len() > 1
+            && let Some(def) = defs.get(&parts[1])
+        {
+            if let Some(set) = reached.get_mut(parts[0].as_str()) {
+                set.insert(parts[1].clone());
+            }
+            if let Some(resolved) = resolve_json_pointer(def, &parts[2..]) {
+                pending.push(resolved);
+            }
+        } else if let Some(resolved) = resolve_json_pointer(schema, &parts) {
+            pending.push(resolved);
+        }
+    }
+
+    if let Some(root_mut) = schema.as_object_mut() {
+        for &key in &keys {
+            let needed: Map<String, Value> = collected
+                .get(key)
+                .into_iter()
+                .flat_map(|m| m.iter())
+                .filter(|(name, _)| reached.get(key).is_some_and(|set| set.contains(*name)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !needed.is_empty() {
+                root_mut.insert(key.to_owned(), Value::Object(needed));
+            }
+        }
+    }
+}
+
 fn beam_tool_calls_elements_opt(
     tools: &[(&str, Option<&Value>, bool)],
     parallel_tool_calls: bool,
@@ -1776,10 +1979,13 @@ fn beam_tool_calls_elements_opt(
     // always falls back to JSON if any explicit `strict: true` tool is inexpressible.
     let mut arg_formats = Vec::with_capacity(tools.len());
     for &(_, parameters, strict) in tools {
-        let params = parameters.unwrap_or(&default_params);
+        let mut hoisted = parameters
+            .cloned()
+            .unwrap_or_else(|| default_params.clone());
+        hoist_json_schema_defs(&mut hoisted);
         // `BeamDetector.strict_arguments = True`: hold arguments to schema where possible;
         // explicit `strict: true` never silently downgrades to unconstrained XML.
-        let args = match strict_xml_arguments(params, xgrammar_dump) {
+        let args = match strict_xml_arguments(&hoisted, xgrammar_dump) {
             Ok(Some(fmt)) => fmt,
             Ok(None) if strict => return Ok(None),
             Ok(None) => beam_any_parameters(xgrammar_dump),
@@ -2026,6 +2232,19 @@ mod tests {
                 "...<|start|>assistant<|channel|>final<|message|>Hi<|return|>"
             )
             .is_none()
+        );
+        // R3-A: prefix region state preserves open thinking and open tool call regions.
+        assert_eq!(
+            beam_prefix_region_state("...<|start|>assistant<|channel|>analysis<|message|>"),
+            BeamPrefixState::InThinking
+        );
+        assert_eq!(
+            beam_prefix_region_state(
+                "...<|start|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|>"
+            ),
+            BeamPrefixState::InToolCall {
+                tool_name: "bash".to_owned()
+            }
         );
     }
 

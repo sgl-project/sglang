@@ -787,7 +787,7 @@ pub fn lower_chat_with_prompt(
         no_stop_trim: request.no_stop_trim,
         call_token_id: beam_call_token_id,
         caller_stop_token_ids,
-        prompt_prefix: beam_prompt_prefix,
+        prompt_prefix: beam_prompt_prefix.clone(),
     };
     let reasoning = parser
         .filter(|_| request.separate_reasoning)
@@ -797,6 +797,7 @@ pub fn lower_chat_with_prompt(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
+                rendered_prefix: Some(beam_prompt_prefix),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
                 beam_constrained,
@@ -1155,7 +1156,7 @@ fn valid_tool_call(call: &Value) -> bool {
 }
 
 /// `protocol.py:Tool`: `type` defaults to `"function"` (non-null string) and `function.name` is required.
-fn valid_tool_definition(tool: &Value) -> bool {
+pub fn valid_tool_definition(tool: &Value) -> bool {
     let Some(tool) = tool.as_object() else {
         return false;
     };

@@ -25,6 +25,9 @@ pub struct ReasoningOptions {
     pub stream_reasoning: bool,
     /// The final assistant message continued under `continue_final_message`.
     pub previous_content: Option<String>,
+    /// The rendered prompt text (including any continuation) for prefix-aware
+    /// detectors such as Beam (`parser/reasoning_parser.py:2630`).
+    pub rendered_prefix: Option<String>,
     pub force_nonempty_content: bool,
     /// Whether Beam's tool structural tag constrains this request (`parser/response_template.py`).
     pub beam_constrained: bool,
@@ -41,6 +44,7 @@ impl Default for ReasoningOptions {
             force_reasoning: None,
             stream_reasoning: true,
             previous_content: None,
+            rendered_prefix: None,
             force_nonempty_content: false,
             beam_constrained: false,
             beam_json_keys: HashMap::new(),

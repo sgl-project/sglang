@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::beam_format::{
     BeamGrammarStart, CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES,
-    closer_prefix_at_eof, find_beam_tool_closer, find_earliest_literal, find_tool_opener,
-    longest_literal_prefix_hold, partial_tool_opener_len,
+    beam_assistant_tail, closer_prefix_at_eof, find_beam_tool_closer, find_earliest_literal,
+    find_tool_opener, longest_literal_prefix_hold, partial_tool_opener_len,
 };
 use crate::think::ReasoningOptions;
 
@@ -56,15 +56,26 @@ impl BeamThinkDetector {
             buffered_reasoning: String::new(),
             open_reasoning: String::new(),
         };
-        if options.beam_grammar_start != Some(BeamGrammarStart::FromStart)
-            && let Some(prev) = options.previous_content.as_deref()
-            && !prev.is_empty()
-        {
-            let primed = format!("{CONTENT_OPEN}{prev}");
-            let _ = detector.push(&primed);
-            detector.prefix_tail = detector.buf.len();
-            detector.buffered_reasoning.clear();
-            detector.open_reasoning.clear();
+        if options.beam_grammar_start != Some(BeamGrammarStart::FromStart) {
+            let primed = options
+                .rendered_prefix
+                .as_deref()
+                .map(beam_assistant_tail)
+                .filter(|tail| !tail.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    options
+                        .previous_content
+                        .as_deref()
+                        .filter(|prev| !prev.is_empty())
+                        .map(|prev| format!("{CONTENT_OPEN}{prev}"))
+                });
+            if let Some(primed) = primed {
+                let _ = detector.push(&primed);
+                detector.prefix_tail = detector.buf.len();
+                detector.buffered_reasoning.clear();
+                detector.open_reasoning.clear();
+            }
         }
         detector
     }
@@ -419,5 +430,30 @@ mod tests {
         let (r2, c2) = det2.parse("{\"name\":\"f\",\"parameters\":{}}");
         assert!(r2.is_empty());
         assert_eq!(c2, "{\"name\":\"f\",\"parameters\":{}}");
+    }
+
+    #[test]
+    fn rendered_prefix_primes_prefilled_reasoning_channel() {
+        let opts = ReasoningOptions {
+            force_reasoning: Some(true),
+            rendered_prefix: Some(format!("...<|start|>assistant{THINK_OPEN}")),
+            ..Default::default()
+        };
+        let mut det = BeamThinkDetector::new(&opts);
+        let input = format!("plan<|end|><|start|>assistant{CONTENT_OPEN}42");
+        let (r, c) = det.parse(&input);
+        assert_eq!(r, "plan");
+        assert_eq!(c, "42");
+
+        let mut stream_det = BeamThinkDetector::new(&opts);
+        let (mut sr, mut sc) = stream_det.push("pl");
+        let (r2, c2) = stream_det.push(&format!("an<|end|><|start|>assistant{CONTENT_OPEN}42"));
+        let (r3, c3) = stream_det.finish();
+        sr.push_str(&r2);
+        sr.push_str(&r3);
+        sc.push_str(&c2);
+        sc.push_str(&c3);
+        assert_eq!(sr, "plan");
+        assert_eq!(sc, "42");
     }
 }

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::beam_format::{
     BeamPrefixState, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, beam_json_param_keys,
     beam_prefix_region_state, closer_prefix_at_eof, coerce_xml_value, find_beam_tool_closer,
-    find_earliest_literal, find_tool_opener, longest_literal_prefix_hold,
+    find_earliest_literal, find_tool_opener, hoist_json_schema_defs, longest_literal_prefix_hold,
     parse_xml_parameters_with_json_keys, partial_tool_opener_len, resolve_property_schema,
     schema_types,
 };
@@ -43,7 +43,7 @@ pub(crate) struct BeamToolDetector {
 impl BeamToolDetector {
     /// Construct a Beam tool detector over OpenAI request `tools`
     /// (`parser/response_template.py:ResponseTemplateToolDetector.__init__`).
-    #[cfg(feature = "parser")]
+    #[cfg(any(feature = "parser", test))]
     pub(crate) fn new_constrained(tools: &[Value], constrained: bool) -> Self {
         Self::new_with_prefix(tools, constrained, "")
     }
@@ -58,7 +58,11 @@ impl BeamToolDetector {
                 let params = tool["function"]
                     .get("parameters")
                     .filter(|v| !v.is_null())
-                    .cloned();
+                    .cloned()
+                    .map(|mut schema| {
+                        hoist_json_schema_defs(&mut schema);
+                        schema
+                    });
                 known_tools.insert(name.to_owned(), params);
             }
         }
@@ -77,9 +81,17 @@ impl BeamToolDetector {
         } else {
             BeamPrefixState::Outside
         };
-        let (state, ended_at_answer) = match prefix_state {
+        let (state, ended_at_answer) = match &prefix_state {
             BeamPrefixState::InContent => (ToolState::Outside, true),
             BeamPrefixState::InThinking => (ToolState::InThinking, false),
+            BeamPrefixState::InToolCall { tool_name } => (
+                ToolState::InCall {
+                    name: tool_name.clone(),
+                    body: String::new(),
+                    name_streamed: false,
+                },
+                false,
+            ),
             BeamPrefixState::Outside => (ToolState::Outside, false),
         };
         Self {
@@ -349,8 +361,9 @@ impl ToolDetector for BeamToolDetector {
         if !self.constrained {
             return find_tool_opener(text).is_some();
         }
-        let mut rest = match self.prefix_state {
+        let mut rest = match &self.prefix_state {
             BeamPrefixState::InContent => return false,
+            BeamPrefixState::InToolCall { .. } => return true,
             BeamPrefixState::InThinking => {
                 let Some((close_pos, close_len)) = find_earliest_literal(text, THINK_CLOSES) else {
                     return false;
@@ -390,9 +403,17 @@ impl ToolDetector for BeamToolDetector {
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
-        let (state, ended_at_answer) = match self.prefix_state {
+        let (state, ended_at_answer) = match &self.prefix_state {
             BeamPrefixState::InContent => (ToolState::Outside, true),
             BeamPrefixState::InThinking => (ToolState::InThinking, false),
+            BeamPrefixState::InToolCall { tool_name } => (
+                ToolState::InCall {
+                    name: tool_name.clone(),
+                    body: String::new(),
+                    name_streamed: false,
+                },
+                false,
+            ),
             BeamPrefixState::Outside => (ToolState::Outside, false),
         };
         let mut detector = Self {
@@ -400,7 +421,7 @@ impl ToolDetector for BeamToolDetector {
             constrained: self.constrained,
             json_keys: self.json_keys.clone(),
             forward_unknown: self.forward_unknown,
-            prefix_state: self.prefix_state,
+            prefix_state: self.prefix_state.clone(),
             state,
             buf: String::new(),
             ended_at_answer,

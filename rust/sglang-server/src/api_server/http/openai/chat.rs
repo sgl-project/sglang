@@ -94,7 +94,7 @@ pub(super) struct ChatRequest {
 /// Normalize mixed-case generic roles (not `"user"`) and Beam name-only tool results
 /// on a throwaway copy for Dynamo's stricter typed request model, while preserving the
 /// original `raw` JSON for SGLang prompt rendering (`protocol.py:745-780`).
-fn normalize_for_dynamo(raw: &Value) -> Value {
+fn normalize_for_dynamo(raw: &Value) -> Result<Value, String> {
     let mut normalized = raw.clone();
     if let Some(messages) = normalized.get_mut("messages").and_then(Value::as_array_mut) {
         const GENERIC_ROLES: &[&str] = &[
@@ -118,9 +118,26 @@ fn normalize_for_dynamo(raw: &Value) -> Value {
                     // preserves the original role for SGLang prompt rendering.
                     let dynamo_role = match lower.as_str() {
                         "latest_reminder" => {
-                            // `serving_chat.py:668`: only `root`/`system`/`developer`
-                            // messages contribute effective tools, never `latest_reminder`.
-                            obj.remove("tools");
+                            // `protocol.py:750`: validate `tools` before stripping it
+                            // (`serving_chat.py:668`: `latest_reminder` never contributes
+                            // effective tools).
+                            if let Some(tools) = obj.remove("tools")
+                                && !tools.is_null()
+                            {
+                                let Some(items) = tools.as_array() else {
+                                    return Err(
+                                        "latest_reminder message tools must be an array".to_owned()
+                                    );
+                                };
+                                if !items
+                                    .iter()
+                                    .all(sglang_processor::openai::valid_tool_definition)
+                                {
+                                    return Err(
+                                        "invalid tool in latest_reminder message".to_owned()
+                                    );
+                                }
+                            }
                             if obj.get("content").is_none_or(Value::is_null) {
                                 obj.insert("content".into(), Value::String(String::new()));
                             }
@@ -147,7 +164,7 @@ fn normalize_for_dynamo(raw: &Value) -> Value {
             }
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 /// A chat request with its raw JSON, which SGLang's renderers read for fields
@@ -160,7 +177,7 @@ pub(super) struct ChatBody {
 impl<'de> Deserialize<'de> for ChatBody {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Value::deserialize(deserializer)?;
-        let dynamo_raw = normalize_for_dynamo(&raw);
+        let dynamo_raw = normalize_for_dynamo(&raw).map_err(serde::de::Error::custom)?;
         let request = ChatRequest::deserialize(&dynamo_raw).map_err(serde::de::Error::custom)?;
         Ok(Self { request, raw })
     }
@@ -634,7 +651,7 @@ async fn chat_completions(
             .as_ref()
             .and_then(super::OpenAiChat::beam_call_token_id),
         caller_stop_token_ids: sampling.stop_token_ids.clone().unwrap_or_default(),
-        prompt_prefix: full_prompt,
+        prompt_prefix: full_prompt.clone(),
     };
     let gemma4_reasoning_prefilled = rendered.continuation.is_empty()
         && prompt_opens_gemma4_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
@@ -644,6 +661,7 @@ async fn chat_completions(
             .or(force_reasoning),
         stream_reasoning,
         previous_content,
+        rendered_prefix: Some(full_prompt),
         force_nonempty_content,
         beam_constrained,
         beam_json_keys,
@@ -2820,7 +2838,7 @@ mod tests {
                 {"role": "user", "content": "hi"}
             ]
         });
-        let normalized = super::normalize_for_dynamo(&raw);
+        let normalized = super::normalize_for_dynamo(&raw).unwrap();
         assert_eq!(normalized["messages"][0]["role"], "system");
         assert!(normalized["messages"][0]["tools"].is_array());
         assert_eq!(normalized["messages"][1]["role"], "system");
@@ -2829,5 +2847,15 @@ mod tests {
         assert_eq!(raw["messages"][0]["role"], "root");
         assert_eq!(raw["messages"][1]["role"], "latest_reminder");
         assert!(raw["messages"][1]["tools"].is_array());
+
+        // R4-4: malformed `latest_reminder.tools` is rejected before stripping.
+        let invalid = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "latest_reminder", "content": "note", "tools": [null]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(super::normalize_for_dynamo(&invalid).is_err());
     }
 }

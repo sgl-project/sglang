@@ -23,9 +23,10 @@ use super::ChatToolCallDelta;
 use crate::ProcessorError;
 use crate::beam_format::{
     BeamStopSettlementConfig, beam_json_param_keys, beam_supports_tool_call_structural_tag,
-    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, settle_beam_stop,
+    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, hoist_json_schema_defs,
+    settle_beam_stop,
 };
-use crate::py::python_json;
+use crate::py::{python_json, python_json_reencode};
 use crate::tool_call::{
     ToolDetector, beam_open_tool_call_closer as open_beam_call_closer, tool_call_id, tool_detector,
     tool_detector_with_prefix,
@@ -291,197 +292,6 @@ pub fn tool_constraint(
     Ok(Some(ToolConstraint::JsonSchema(schema.to_string())))
 }
 
-// `function_call/utils.py:209-325`: schema-bearing keywords only (never `default`/`examples`).
-const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &["properties", "patternProperties", "dependentSchemas"];
-const SUBSCHEMA_KEYWORDS: &[&str] = &[
-    "anyOf",
-    "oneOf",
-    "allOf",
-    "prefixItems",
-    "items",
-    "additionalProperties",
-    "not",
-    "if",
-    "then",
-    "else",
-    "contains",
-    "propertyNames",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-];
-
-fn iter_subschemas(node: &serde_json::Map<String, Value>, with_definitions: bool) -> Vec<&Value> {
-    let mut out = Vec::new();
-    for &key in SUBSCHEMA_MAP_KEYWORDS {
-        if let Some(map) = node.get(key).and_then(Value::as_object) {
-            out.extend(map.values());
-        }
-    }
-    if with_definitions {
-        for key in ["$defs", "definitions"] {
-            if let Some(map) = node.get(key).and_then(Value::as_object) {
-                out.extend(map.values());
-            }
-        }
-    }
-    for &key in SUBSCHEMA_KEYWORDS {
-        if let Some(val) = node.get(key) {
-            if let Some(list) = val.as_array() {
-                out.extend(list.iter());
-            } else {
-                out.push(val);
-            }
-        }
-    }
-    out
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
-}
-
-fn resolve_json_pointer<'a>(mut node: &'a Value, parts: &[String]) -> Option<&'a Value> {
-    for part in parts {
-        match node {
-            Value::Object(map) => node = map.get(part)?,
-            Value::Array(list) => {
-                let idx = part.parse::<usize>().ok()?;
-                node = list.get(idx)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(node)
-}
-
-/// Promote nested reachable `$defs`/`definitions` referenced by root-relative `#/...`
-/// pointers to the top level of `schema` (`function_call/utils.py:hoist_json_schema_defs`).
-fn hoist_json_schema_defs(schema: &mut Value) {
-    let Some(root_map) = schema.as_object() else {
-        return;
-    };
-    let keys: Vec<&str> = ["$defs", "definitions"]
-        .into_iter()
-        .filter(|key| !root_map.contains_key(*key))
-        .collect();
-    if keys.is_empty() {
-        return;
-    }
-    let mut collected: HashMap<&str, serde_json::Map<String, Value>> =
-        keys.iter().map(|&k| (k, serde_json::Map::new())).collect();
-
-    fn collect(
-        node: &Value,
-        is_root: bool,
-        keys: &[&str],
-        collected: &mut HashMap<&str, serde_json::Map<String, Value>>,
-    ) -> bool {
-        let Some(map) = node.as_object() else {
-            return true;
-        };
-        if !is_root && (map.contains_key("$id") || map.contains_key("id")) {
-            return false;
-        }
-        for &key in keys {
-            if let Some(nested) = map.get(key).and_then(Value::as_object) {
-                let target = collected.get_mut(key).expect("initialized");
-                for (name, def) in nested {
-                    if let Some(existing) = target.get(name)
-                        && existing != def
-                    {
-                        return false;
-                    }
-                    target.insert(name.clone(), def.clone());
-                }
-            }
-        }
-        iter_subschemas(map, true)
-            .into_iter()
-            .all(|child| collect(child, false, keys, collected))
-    }
-
-    if !collect(schema, true, &keys, &mut collected) {
-        return;
-    }
-
-    // BFS/DFS reachable definitions from root (`_reachable_definitions`).
-    let mut reached: HashMap<&str, HashSet<String>> =
-        keys.iter().map(|&k| (k, HashSet::new())).collect();
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut pending: Vec<&Value> = vec![schema];
-    while let Some(node) = pending.pop() {
-        if let Some(list) = node.as_array() {
-            pending.extend(list.iter());
-            continue;
-        }
-        let Some(map) = node.as_object() else {
-            continue;
-        };
-        let ptr = (node as *const Value) as usize;
-        if !visited.insert(ptr) {
-            continue;
-        }
-        pending.extend(iter_subschemas(map, false));
-        let Some(ref_str) = map.get("$ref").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(rest) = ref_str.strip_prefix("#/") else {
-            continue;
-        };
-        let parts: Vec<String> = percent_decode(rest)
-            .split('/')
-            .map(|p| p.replace("~1", "/").replace("~0", "~"))
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
-        if let Some(defs) = collected.get(parts[0].as_str())
-            && parts.len() > 1
-            && let Some(def) = defs.get(&parts[1])
-        {
-            if let Some(set) = reached.get_mut(parts[0].as_str()) {
-                set.insert(parts[1].clone());
-            }
-            if let Some(resolved) = resolve_json_pointer(def, &parts[2..]) {
-                pending.push(resolved);
-            }
-        } else if let Some(resolved) = resolve_json_pointer(schema, &parts) {
-            pending.push(resolved);
-        }
-    }
-
-    if let Some(root_mut) = schema.as_object_mut() {
-        for &key in &keys {
-            let needed: serde_json::Map<String, Value> = collected
-                .get(key)
-                .into_iter()
-                .flat_map(|m| m.iter())
-                .filter(|(name, _)| reached.get(key).is_some_and(|set| set.contains(*name)))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if !needed.is_empty() {
-                root_mut.insert(key.to_owned(), Value::Object(needed));
-            }
-        }
-    }
-}
-
 /// Special tokens a parser leaves as content after a call; they are dropped.
 pub(super) fn post_tool_terminal_markers(parser: Option<&str>) -> &'static [&'static str] {
     match parser.map(dynamo_tool_parser_name) {
@@ -553,31 +363,179 @@ fn forward_unknown_tools() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+fn scan_json_value_slice(text: &str, mut pos: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let start = pos;
+    let &first = bytes.get(pos)?;
+    match first {
+        b'"' => {
+            pos += 1;
+            let mut escape = false;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                pos += 1;
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    return Some((&text[start..pos], pos));
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                pos += 1;
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Some((&text[start..pos], pos));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        }
+        _ => {
+            while pos < bytes.len()
+                && !matches!(
+                    bytes[pos],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                pos += 1;
+            }
+            (pos > start).then_some((&text[start..pos], pos))
+        }
+    }
+}
+
+/// Extract `(name, raw_params_json)` pairs from a forced JSON tool object or array
+/// without decoding parameter numbers through `serde_json::Value` (preserving arbitrary-
+/// precision integers > `u64::MAX`, matching Python `json.loads` / `json.dumps`).
+fn extract_raw_tool_calls(text: &str) -> Option<Vec<(String, Option<&str>)>> {
+    let bytes = text.as_bytes();
+    let skip_ws = |mut p: usize| {
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        p
+    };
+    let parse_object = |mut pos: usize| -> Option<((String, Option<&str>), usize)> {
+        if *bytes.get(pos)? != b'{' {
+            return None;
+        }
+        pos = skip_ws(pos + 1);
+        let mut name: Option<String> = None;
+        let mut parameters: Option<&str> = None;
+        let mut arguments: Option<&str> = None;
+        if *bytes.get(pos)? == b'}' {
+            return None;
+        }
+        loop {
+            let (key_raw, next) = scan_json_value_slice(text, pos)?;
+            let key = serde_json::from_str::<String>(key_raw).ok()?;
+            pos = skip_ws(next);
+            if *bytes.get(pos)? != b':' {
+                return None;
+            }
+            let (val_raw, next) = scan_json_value_slice(text, pos + 1)?;
+            match key.as_str() {
+                "name" => name = Some(serde_json::from_str::<String>(val_raw).ok()?),
+                "parameters" => parameters = Some(val_raw),
+                "arguments" => arguments = Some(val_raw),
+                _ => {
+                    python_json_reencode(val_raw)?;
+                }
+            }
+            pos = skip_ws(next);
+            match *bytes.get(pos)? {
+                b',' => pos = skip_ws(pos + 1),
+                b'}' => {
+                    pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        Some(((name?, parameters.or(arguments)), pos))
+    };
+
+    let mut pos = skip_ws(0);
+    let &first = bytes.get(pos)?;
+    let mut calls = Vec::new();
+    match first {
+        b'{' => {
+            let (call, next) = parse_object(pos)?;
+            pos = skip_ws(next);
+            if pos != bytes.len() {
+                return None;
+            }
+            calls.push(call);
+        }
+        b'[' => {
+            pos = skip_ws(pos + 1);
+            if *bytes.get(pos)? == b']' {
+                pos = skip_ws(pos + 1);
+                return (pos == bytes.len()).then_some(calls);
+            }
+            loop {
+                let (call, next) = parse_object(pos)?;
+                calls.push(call);
+                pos = skip_ws(next);
+                match *bytes.get(pos)? {
+                    b',' => pos = skip_ws(pos + 1),
+                    b']' => {
+                        pos = skip_ws(pos + 1);
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            if pos != bytes.len() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(calls)
+}
+
 /// Parse a generic forced-tool JSON object or array (`{"name": ..., "parameters": ...}` or
 /// `[{"name": ..., "parameters": ...}]`) when `required`/named falls back from native
 /// structural tags to `json_schema` (`entrypoints/openai/serving_chat.py:3365-3409`).
-/// Preserves unknown tool names and serializes every parameter value with Python's
-/// `json.dumps(..., ensure_ascii=False)` (including quoted JSON strings).
+/// Preserves unknown tool names, arbitrary-precision integers, and Python
+/// `json.dumps(..., ensure_ascii=False)` formatting (including quoted JSON strings).
 pub fn parse_json_array_tool_calls(text: &str) -> Option<Vec<ToolCallResponse>> {
-    let trimmed = text.trim();
-    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
-    let items = match parsed {
-        Value::Array(items) => items,
-        Value::Object(obj) if obj.get("name").and_then(Value::as_str).is_some() => {
-            vec![Value::Object(obj)]
-        }
-        _ => return None,
-    };
-    let mut calls = Vec::with_capacity(items.len());
-    for item in items {
-        let obj = item.as_object()?;
-        let name = obj.get("name")?.as_str()?.to_owned();
-        let params = obj
-            .get("parameters")
-            .or_else(|| obj.get("arguments"))
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Default::default()));
-        let arguments = python_json(&params, false);
+    let raw_calls = extract_raw_tool_calls(text.trim())?;
+    let mut calls = Vec::with_capacity(raw_calls.len());
+    for (name, params_raw) in raw_calls {
+        let arguments = match params_raw {
+            Some(raw) => python_json_reencode(raw)?,
+            None => "{}".to_owned(),
+        };
         calls.push(ToolCallResponse {
             id: tool_call_id(),
             tp: ToolCallType::Function,
@@ -600,11 +558,11 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
     len
 }
 
-/// Best-effort partial JSON parser for streaming object/array tool arguments
-/// (`function_call/utils.py:_partial_json_loads`).
-fn parse_partial_json(raw: &str) -> Option<Value> {
-    if let Ok(val) = serde_json::from_str::<Value>(raw) {
-        return Some(val);
+/// Best-effort partial JSON re-encoder preserving arbitrary-precision integers and Python
+/// `json.dumps(..., ensure_ascii=False)` formatting (`function_call/utils.py:_partial_json_loads`).
+fn parse_partial_json_reencode(raw: &str) -> Option<String> {
+    if let Some(dumped) = python_json_reencode(raw) {
+        return Some(dumped);
     }
     let bytes = raw.as_bytes();
     let mut stack: Vec<(u8, usize)> = Vec::new();
@@ -641,7 +599,7 @@ fn parse_partial_json(raw: &str) -> Option<Value> {
         }
     }
     let close_from =
-        |prefix: &str, close_string: bool, brackets: &[(u8, usize)]| -> Option<Value> {
+        |prefix: &str, close_string: bool, brackets: &[(u8, usize)]| -> Option<String> {
             let mut s = prefix.to_owned();
             if close_string {
                 if s.ends_with('\\') {
@@ -660,21 +618,21 @@ fn parse_partial_json(raw: &str) -> Option<Value> {
             for &(open, _) in brackets.iter().rev() {
                 trimmed.push(if open == b'{' { '}' } else { ']' });
             }
-            serde_json::from_str::<Value>(&trimmed).ok()
+            python_json_reencode(&trimmed)
         };
-    if let Some(val) = close_from(raw, in_string, &stack) {
-        return Some(val);
+    if let Some(dumped) = close_from(raw, in_string, &stack) {
+        return Some(dumped);
     }
     // Trim incomplete trailing member/element back to the last comma or container opener.
     if let Some(Some(comma_pos)) = last_comma_at_top.last()
-        && let Some(val) = close_from(&raw[..*comma_pos], false, &stack)
+        && let Some(dumped) = close_from(&raw[..*comma_pos], false, &stack)
     {
-        return Some(val);
+        return Some(dumped);
     }
     if let Some(&(_, open_pos)) = stack.last()
-        && let Some(val) = close_from(&raw[..=open_pos], false, &stack)
+        && let Some(dumped) = close_from(&raw[..=open_pos], false, &stack)
     {
-        return Some(val);
+        return Some(dumped);
     }
     None
 }
@@ -838,15 +796,14 @@ impl JsonToolStreamParser {
         if self.cur_skip {
             return;
         }
-        let parsed = if complete {
-            serde_json::from_str::<Value>(&self.cur_raw_params).ok()
+        let cur_json = if complete {
+            python_json_reencode(&self.cur_raw_params)
         } else {
-            parse_partial_json(&self.cur_raw_params)
+            parse_partial_json_reencode(&self.cur_raw_params)
         };
-        let Some(val) = parsed else {
+        let Some(cur_json) = cur_json else {
             return;
         };
-        let cur_json = python_json(&val, false);
         if self.cur_index.is_none() {
             if complete {
                 self.cur_pending_args = cur_json;
@@ -1122,10 +1079,7 @@ impl JsonToolStreamParser {
                             break;
                         }
                         let lit = &self.buf[start..self.pos];
-                        let formatted = match serde_json::from_str::<Value>(lit) {
-                            Ok(val) => python_json(&val, false),
-                            Err(_) => lit.to_owned(),
-                        };
+                        let formatted = python_json_reencode(lit).unwrap_or_else(|| lit.to_owned());
                         self.emit_args_delta(&formatted, &mut out);
                         self.field = JsonFieldState::ExpectKeyOrEnd;
                     }
@@ -1771,5 +1725,53 @@ mod tests {
             .filter_map(|d| d.function?.arguments)
             .collect();
         assert_eq!(str_args, "\"abc\"");
+
+        // R4-2: arbitrary-precision integers > u64::MAX keep exact digits in unary and streaming.
+        let big_json = r#"{"name":"ok","parameters":{"counter":18446744073709551617}}"#;
+        let big_unary = parse_json_array_tool_calls(big_json).expect("big int unary");
+        assert_eq!(
+            big_unary[0].function.arguments,
+            "{\"counter\": 18446744073709551617}"
+        );
+        let mut big_stream = JsonToolStreamParser::new(Some(std::slice::from_ref(&ok_tool)));
+        let mut big_args = String::new();
+        for ch in [
+            r#"{"name":"ok","parameters":{"counter":18446744073"#,
+            r#"709551617}}"#,
+        ] {
+            for d in big_stream.feed(ch) {
+                if let Some(arg) = d.function.and_then(|f| f.arguments) {
+                    big_args.push_str(&arg);
+                }
+            }
+        }
+        assert_eq!(big_args, "{\"counter\": 18446744073709551617}");
+
+        // R4-3: strict `auto` tool with nested `$defs` under `definitions.Holder.$defs`
+        // resolves in native XML structural tags instead of failing with HTTP 400.
+        let strict_nested_defs = ToolDefinition {
+            name: "run_code".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "definitions": {
+                    "Holder": {
+                        "$defs": {"Code": {"type": "string"}}
+                    }
+                },
+                "properties": {"code": {"$ref": "#/$defs/Code"}},
+                "required": ["code"]
+            })),
+            strict: Some(true),
+        };
+        assert!(matches!(
+            tool_constraint(
+                Some("beam"),
+                &ToolChoice::Auto,
+                std::slice::from_ref(&strict_nested_defs),
+                None,
+            )
+            .unwrap(),
+            Some(ToolConstraint::StructuralTag(_))
+        ));
     }
 }

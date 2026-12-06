@@ -18,7 +18,7 @@ use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
 pub use chat::{
     ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, lower_chat,
-    lower_chat_with_prompt, valid_chat_message,
+    lower_chat_with_prompt, valid_chat_message, valid_tool_definition,
 };
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
