@@ -160,6 +160,20 @@ identical to the BF16 exchange. On two RTX PRO 6000 GPUs over PCIe, one Wan2.1
 dense Ulysses path (no replicated tokens, masks or ring). A backend offers its
 format through `AttentionImpl.ulysses_qkv_format`.
 
+A request can also carry both all-to-alls of dense 16-bit attention in FP8
+with `ulysses_comm_quantization="fp8"`. Each (token, head) row of Q, K, V and
+the attention output travels as E4M3 with one FP32 scale (its maximum / 448),
+52% of the BF16 bytes for head_dim 128, and attention runs on the dequantized
+operands. This changes the output, so it is an explicit opt-in that
+`quality="exact"` rejects; it pays off where the exchange is slow, on PCIe
+groups and across nodes, and costs time on NVLink, where it also gives up the
+pipelined exchange. It applies to the dense Ulysses path; a backend that takes
+the exchange in its own format keeps that format.
+
+On two RTX PRO 6000 GPUs over PCIe, one Wan2.1 14B 480p attention layer on
+cuDNN SDPA took 40 ms instead of 52 ms; with NCCL sent over TCP loopback as a
+stand-in for an Ethernet link between nodes, 137 ms instead of 238 ms.
+
 Independently of the transport, the default path already packs the three
 Q/K/V input exchanges into one destination-major collective. A handful of
 models (e.g. LTX-2) instead opt into `enable_packed_qkv_input_a2a`, which

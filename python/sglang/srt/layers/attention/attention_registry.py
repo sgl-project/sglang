@@ -107,15 +107,24 @@ def _check_runner_linear_attn_facts(runner) -> None:
     )
 
 
-def _create_linear_attention_backend(runner, fallback):
+def oot_linear_attention_backend_factory(backend_class_name):
+    """The current platform's replacement for a backend class, or None."""
     from sglang.srt.platforms import current_platform
 
-    factory = fallback
-    if current_platform.is_out_of_tree():
-        backend_class_name = f"{fallback.__module__}.{fallback.__qualname__}"
-        factory = OOT_LINEAR_ATTENTION_BACKENDS.get(
-            current_platform.get_dispatch_key_name(), {}
-        ).get(backend_class_name, fallback)
+    if not current_platform.is_out_of_tree():
+        return None
+    return OOT_LINEAR_ATTENTION_BACKENDS.get(
+        current_platform.get_dispatch_key_name(), {}
+    ).get(backend_class_name)
+
+
+def _create_linear_attention_backend(runner, fallback):
+    factory = (
+        oot_linear_attention_backend_factory(
+            f"{fallback.__module__}.{fallback.__qualname__}"
+        )
+        or fallback
+    )
     backend = factory(runner)
     if factory is not fallback:
         logger.info("Using OOT linear attention backend: %s", type(backend).__name__)

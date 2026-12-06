@@ -389,6 +389,9 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract(config_cls, model_cls)
     encoder.use_image_processor_gpu = True
     media = {"type": "image", "image": [Image.new("RGB", size) for size in sizes]}
     with (
+        patch(
+            "sglang.srt.multimodal.kimi_k3_image_processing.is_cuda", return_value=True
+        ),
         ThreadPoolExecutor(max_workers=1) as encoder.io_executor,
         ThreadPoolExecutor(max_workers=1) as encoder.preproc_executor,
     ):

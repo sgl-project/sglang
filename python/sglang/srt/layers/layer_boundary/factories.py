@@ -1265,8 +1265,6 @@ def connect_layer_line(declarations, origins, *, previous, following, final_read
         line[-1] = _handed_off(line[-1])
     line = _return_before_trailing_attention(line)
     if following is None:
-        # Without a stage on a later rank, the last one ends the model's stack,
-        # read by the final read.
         line[-1] = _ended(replace(line[-1], terminal=True), final_read)
     producer = facts_of(_handed_off(previous))
     chained = []

@@ -79,6 +79,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
+    current_shared_experts,
     filter_moe_weight_param_global_expert,
     sum_post_experts_output,
     uses_per_rank_fused_shared_slots,
@@ -178,6 +179,51 @@ def can_fuse_shared_expert(
                 return False
 
     return True
+
+
+# Fusion hooks for the entry classes whose layers build Qwen2MoeSparseMoeBlock;
+# the block only reads the layout they resolve.
+
+
+def _qwen_fuses_on_this_platform(fuses_on_cuda: bool) -> bool:
+    return _use_aiter or (_is_cuda and fuses_on_cuda)
+
+
+def qwen_shared_experts_fusion_disable_reason(
+    config: PretrainedConfig,
+    quant_config: Optional[QuantizationConfig],
+    *,
+    fuses_on_cuda: bool,
+) -> Optional[str]:
+    """Why a Qwen checkpoint cannot fuse on this platform, or None."""
+    if not _qwen_fuses_on_this_platform(fuses_on_cuda):
+        return None
+    if can_fuse_shared_expert(config, quant_config):
+        return None
+    return "Qwen MoE: shared-expert fusion not supported for this checkpoint."
+
+
+def num_fusable_qwen_shared_experts(
+    config: PretrainedConfig, *, fuses_on_cuda: bool
+) -> int:
+    """The number of shared experts a Qwen MoE block fuses."""
+    if not _qwen_fuses_on_this_platform(fuses_on_cuda):
+        return 0
+    num_shared_experts = get_num_shared_experts(config)
+    if (
+        num_shared_experts > 0
+        and uses_per_rank_fused_shared_slots()
+        and get_parallel().moe_ep_size > 1
+    ):
+        logger.warning_once(
+            "Disabling Qwen shared-expert fusion: it uses a single global "
+            "shared slot with a per-token gate, which is incompatible with "
+            "per-rank EP shared-slot backends (e.g. DeepEP/MoRI) at "
+            "moe_ep_size=%d. Using the separate shared-expert MLP instead.",
+            get_parallel().moe_ep_size,
+        )
+        return 0
+    return num_shared_experts
 
 
 class Qwen2MoeMLP(nn.Module):
@@ -289,8 +335,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
         prefix: str = "",
         is_nextn: bool = False,
-        support_shared_expert_fusion: bool = False,
-        enable_cuda_shared_expert_fusion: bool = False,
         reduce_results: bool = True,
     ):
         super().__init__()
@@ -308,32 +352,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         self.num_experts = config.num_experts
         self.num_shared_experts = get_num_shared_experts(config)
-        self.num_fused_shared_experts = 0
-
-        self.enable_shared_expert_fusion = False  # default to False
-        if support_shared_expert_fusion and (
-            _use_aiter or (_is_cuda and enable_cuda_shared_expert_fusion)
-        ):
-            self.enable_shared_expert_fusion = (
-                self.num_shared_experts > 0
-                and can_fuse_shared_expert(config, quant_config)
+        # Decided once for the model (``num_fusable_qwen_shared_experts``).
+        shared_experts = current_shared_experts()
+        self.num_fused_shared_experts = shared_experts.num_fused_shared_experts
+        if self.num_fused_shared_experts > 0 and not shared_experts.appended_by_layer:
+            raise ValueError(
+                "Qwen2MoeSparseMoeBlock appends its fused shared expert after "
+                "routing; the model class must declare "
+                "shared_experts_appended_by_layer."
             )
-        if (
-            self.enable_shared_expert_fusion
-            and uses_per_rank_fused_shared_slots()
-            and get_parallel().moe_ep_size > 1
-        ):
-            logger.warning_once(
-                "Disabling Qwen shared-expert fusion: it uses a single global "
-                "shared slot with a per-token gate, which is incompatible with "
-                "per-rank EP shared-slot backends (e.g. DeepEP/MoRI) at "
-                "moe_ep_size=%d. Using the separate shared-expert MLP instead.",
-                get_parallel().moe_ep_size,
-            )
-            self.enable_shared_expert_fusion = False
-
-        if self.enable_shared_expert_fusion:
-            self.num_fused_shared_experts = self.num_shared_experts
+        self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
 
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
