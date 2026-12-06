@@ -1159,6 +1159,46 @@ class VmmAllocationPool:
                 expired += 1
         return expired
 
+    def pin_internal(self, version_key: Tuple[str, str]) -> Tuple[int, ...]:
+        """Hold an in-process reference on all allocations of ``version_key``
+        (e.g. while ``_rebalance_experts_impl`` reads and reuses parent handles)
+        so concurrent ``evict`` cannot release them mid-operation. Pair with
+        ``unpin_internal(alloc_ids)`` in a ``finally`` block."""
+        with self._lock:
+            ids = self._version_allocs.get(version_key)
+            if ids is None:
+                raise KeyError(f"version {version_key!r} is not pinned in pool")
+            for aid in ids:
+                alloc = self._allocs.get(aid)
+                if alloc is None or alloc.released:
+                    raise RuntimeError(
+                        f"allocation {aid} of version {version_key!r} is already released"
+                    )
+            for aid in ids:
+                self._allocs[aid].lease_refs += 1
+            return ids
+
+    def unpin_internal(self, alloc_ids: Sequence[int]) -> int:
+        """Release an in-process pin acquired via ``pin_internal``."""
+        to_release: List[_PoolAllocation] = []
+        with self._lock:
+            for aid in alloc_ids:
+                alloc = self._allocs.get(int(aid))
+                if alloc is None:
+                    continue
+                alloc.lease_refs = max(0, alloc.lease_refs - 1)
+                if (
+                    alloc.version_refs == 0
+                    and alloc.lease_refs == 0
+                    and not alloc.released
+                ):
+                    alloc.released = True
+                    self._allocs.pop(int(aid), None)
+                    to_release.append(alloc)
+        for alloc in to_release:
+            alloc.release_fn(alloc.handle)
+        return len(to_release)
+
     def close_all(self) -> None:
         """Shutdown: close every remaining lease fd and release all live handles."""
         with self._lock:

@@ -925,27 +925,37 @@ class SchedulerWeightUpdaterManager:
                 return False, proposals, f"[{phase}] " + " | ".join(errors)
             return True, proposals, "Success"
 
+        local_preserve_kv = (
+            preserve_kv_on_eplb
+            and preflight_error is None
+            and bool(prepared_by_role)
+            and all(
+                bool(getattr(prep, "is_eplb_only_swap", False))
+                for prep in prepared_by_role.values()
+            )
+        )
+        consensus_preserve_kv = [False]
+
+        def _on_v1_consensus(all_preserve: bool) -> None:
+            consensus_preserve_kv[0] = all_preserve
+
         def _apply_local() -> None:
             # All rank-local failable work runs BEFORE Vote 2 (VMM remap,
             # private/host copy, plain scalar ops, validator.validate(),
-            # expert_map adopt, and mandatory KV cache invalidation).
+            # expert_map adopt, and rank-uniform KV cache invalidation).
             version_changed = any(
                 prep.version_changed for prep in prepared_by_role.values()
-            )
-            pure_eplb_swap = (
-                preserve_kv_on_eplb
-                and bool(prepared_by_role)
-                and all(
-                    bool(getattr(prep, "is_eplb_only_swap", False))
-                    for prep in prepared_by_role.values()
-                )
             )
             for role, runner in runners:
                 runner.loader.apply_hotswap(
                     prepared_by_role[role],
                     model=getattr(runner, "model", None),
                 )
-            if version_changed and not pure_eplb_swap and not self.flush_cache():
+            if (
+                version_changed
+                and not consensus_preserve_kv[0]
+                and not self.flush_cache()
+            ):
                 raise RuntimeError(
                     "[weight_cache] cache flush refused during hot-swap; "
                     "refusing to serve stale KV cache with updated weights"
@@ -1024,6 +1034,8 @@ class SchedulerWeightUpdaterManager:
                 post_remap_sync_fn=_post_remap_sync,
                 commit_local_fn=_commit_local,
                 abort_local_fn=_abort_local,
+                preserve_kv_eplb=local_preserve_kv,
+                on_v1_consensus=_on_v1_consensus,
             )
         finally:
             self._vmm_hotswap_in_progress = False

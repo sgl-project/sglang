@@ -226,11 +226,18 @@ class TestClassifyAndEp2RowExchange(unittest.TestCase):
             storages_by_rank.append(storages)
             indices_by_rank.append(idx)
 
-        # Rebalance ONLY layer 1: [0, 1, 2, 3] -> [2, 0, 3, 2] (cross-rank move + redundant expert 2!)
+        # Rebalance ONLY layer 1: [0, 1, 2, 3] -> [2, 0, 3, 1] (cross-rank move, full logical coverage!)
         old_rows = [[0, 1, 2, 3], [0, 1, 2, 3]]
-        new_rows = [[0, 1, 2, 3], [2, 0, 3, 2]]
+        new_rows = [[0, 1, 2, 3], [2, 0, 3, 1]]
+        # Missing logical expert 1 ([2, 0, 3, 2]) MUST be rejected by planner!
+        with self.assertRaises(ValueError):
+            compute_eplb_rebalance_plan(
+                old_rows, [[0, 1, 2, 3], [2, 0, 3, 2]], ep_size=2, ep_rank=0, num_logical_experts=4
+            )
         plans = [
-            compute_eplb_rebalance_plan(old_rows, new_rows, ep_size=2, ep_rank=r)
+            compute_eplb_rebalance_plan(
+                old_rows, new_rows, ep_size=2, ep_rank=r, num_logical_experts=4
+            )
             for r in range(2)
         ]
         self.assertEqual(plans[0].changed_layers, (1,))
@@ -835,6 +842,253 @@ class TestDaemonEndToEndEp2RebalanceAndPoolReuse(unittest.TestCase):
             finally:
                 daemon._running = False
                 t.join(timeout=5.0)
+
+
+class TestPhase2AuditR1Regressions(unittest.TestCase):
+    """Targeted regression tests for every P0/P1 finding from Phase 2 GPT R1 audit."""
+
+    def test_asymmetric_rank0_only_swap_preserves_kv_uniformly_and_skips_rank1_alloc(
+        self,
+    ):
+        """P0-1 + P1-3: [0,1,2,3] -> [1,0,2,3] changes ONLY rank 0; rank 1 has
+        0 changed_alloc_indices, BOTH ranks certify is_eplb_only_swap=True, and
+        Vote 1 ANDs preserve_kv across ranks."""
+        old_rows = [[0, 1, 2, 3], [0, 1, 2, 3]]
+        new_rows = [[0, 1, 2, 3], [1, 0, 2, 3]]
+        layer_allocs = {0: (1,), 1: (2,)}
+        p0 = compute_eplb_rebalance_plan(
+            old_rows, new_rows, ep_size=2, ep_rank=0, num_logical_experts=4, layer_to_alloc_indices=layer_allocs
+        )
+        p1 = compute_eplb_rebalance_plan(
+            old_rows, new_rows, ep_size=2, ep_rank=1, num_logical_experts=4, layer_to_alloc_indices=layer_allocs
+        )
+        self.assertEqual(p0.changed_alloc_indices, (2,))
+        # Rank 1's own slots [2, 3] did NOT change -> 0 new allocations on rank 1!
+        self.assertEqual(p1.changed_alloc_indices, ())
+
+        # On rank 1, changed_storages is empty, yet diff_manifest_hotswap MUST still
+        # certify is_eplb_only_swap=True so rank 0 and rank 1 agree on preserving KV!
+        m = _ToyMoEModel(num_local_experts=2, hidden=8)
+        base = load_diff.record_construction(m)
+        spec = _make_moe_spec(ep_rank=1, ep_size=2)
+        old_emap = ExpertMap(
+            num_logical_experts=4,
+            ep_size=2,
+            rows=old_rows,
+            digest=expert_map_digest(old_rows),
+        )
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map",
+            return_value=old_emap,
+        ):
+            storages, ld = load_diff.export(model=m, constructed=base, spec=spec)
+        idx = classify_routed_expert_storages(m, storages)
+        assert idx is not None
+        pack = plan_vmm_pack(
+            {k: (t, True) for k, t in storages.items()},
+            device=CPU,
+            granularity=4096,
+            max_alloc_bytes=2048,
+            storage_roles=idx.storage_roles,
+        )
+        pinned = PinnedVmmLayout.from_plan(pack)
+        decoded = decode_manifest(ld)
+        metas = {
+            str(sid): StorageMeta(
+                nbytes=e.nbytes,
+                device="cpu",
+                sharing="shared_ro",
+                digest=f"blake3:{e.digest.hex()}",
+            )
+            for sid, e in enumerate(decoded.storages)
+            if e.nbytes > 0
+        }
+        v0 = SnapshotManifest(
+            version="v0",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages=metas,
+            load_diff=ld,
+            attestation=b"",
+        )
+        # Rank 1 has empty updated_storages (its local bytes didn't change)
+        v1 = build_rebalanced_manifest(
+            parent_manifest=v0,
+            new_version="v1",
+            new_rows=new_rows,
+            num_logical_experts=4,
+            ep_size=2,
+            updated_storages={},
+        )
+        diff_r1 = diff_manifest_hotswap(v0, v1, pinned_layout=pinned)
+        self.assertTrue(diff_r1.is_eplb_only_swap)
+
+        # P0-2: Skipping an intermediate RL version (v0 -> v1_rl -> v2_eplb)
+        # MUST NOT certify is_eplb_only_swap when installed is v0 != v1_rl!
+        v1_rl = SnapshotManifest(
+            version="v1_rl",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages=metas,
+            load_diff=ld,
+            attestation=b"",
+        )
+        v2_from_v1 = build_rebalanced_manifest(
+            parent_manifest=v1_rl,
+            new_version="v2_eplb",
+            new_rows=new_rows,
+            num_logical_experts=4,
+            ep_size=2,
+            updated_storages={},
+        )
+        diff_skip = diff_manifest_hotswap(v0, v2_from_v1, pinned_layout=pinned)
+        self.assertFalse(diff_skip.is_eplb_only_swap)
+
+    def test_lazy_value_qwen3_moe_and_reduced_per_tensor_fp8_detection(self):
+        """P0-5 (LazyValue unwrap for Qwen3-MoE) & P0-6 (static per-tensor FP8 scale)."""
+
+        class _FakeLazyValue:
+            def __init__(self, val):
+                self.value = val
+
+        class _Qwen3LikeMoE(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = nn.Linear(8, 8, bias=False)
+                self.w13_weight = nn.Parameter(torch.ones(2, 8, 8))
+                # Static per-tensor FP8 reduced scalar scale across 2 local experts
+                self.register_buffer("w13_input_scale", torch.tensor(0.5))
+                self.routed_experts_weights_of_layer = _FakeLazyValue(
+                    {0: [self.w13_weight]}
+                )
+
+        m = _Qwen3LikeMoE()
+        base = load_diff.record_construction(m)
+        spec = _make_moe_spec(ep_rank=0, ep_size=2)
+        with mock.patch(
+            "sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None
+        ):
+            storages, _ = load_diff.export(model=m, constructed=base, spec=spec)
+        idx = classify_routed_expert_storages(m, storages)
+        self.assertIsNotNone(idx)
+        self.assertEqual(len(idx.tensors_by_layer), 1)
+        self.assertTrue(idx.has_reduced_per_tensor_fp8_scale)
+
+    def test_rebalanced_attestation_passes_cold_start_validator_install(self):
+        """P0-4: A brand-new Warm Standby engine cold-starting on a rebalanced
+        version MUST pass full load_diff.install() + validator.validate()."""
+        m = _ToyMoEModel(num_local_experts=2, hidden=8)
+        base_ld = load_diff.record_construction(m)
+        base_val = validator.record_construction(m)
+        with torch.no_grad():
+            m.attn.weight.fill_(1.0)
+            m.l0_w13[0].fill_(10.0)
+            m.l0_w13[1].fill_(20.0)
+            m.l1_w13[0].fill_(30.0)
+            m.l1_w13[1].fill_(40.0)
+        spec = _make_moe_spec(ep_rank=0, ep_size=1)
+        old_rows = [[0, 1], [0, 1]]
+        new_rows = [[0, 1], [1, 0]]
+        old_emap = ExpertMap(
+            num_logical_experts=2,
+            ep_size=1,
+            rows=old_rows,
+            digest=expert_map_digest(old_rows),
+        )
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.load_diff.export_expert_map",
+                return_value=old_emap,
+            ),
+            mock.patch(
+                "sglang.srt.weight_cache.validator._expert_map", return_value=None
+            ),
+        ):
+            storages, ld = load_diff.export(model=m, constructed=base_ld, spec=spec)
+            att0 = validator.attest(
+                model=m,
+                storages=storages,
+                constructed=base_val,
+                include_expert_map=False,
+            )
+        idx = classify_routed_expert_storages(m, storages)
+        assert idx is not None
+        decoded = decode_manifest(ld)
+        metas = {
+            str(sid): StorageMeta(
+                nbytes=e.nbytes,
+                device="cpu",
+                sharing="shared_ro",
+                digest=f"blake3:{e.digest.hex()}",
+            )
+            for sid, e in enumerate(decoded.storages)
+            if e.nbytes > 0
+        }
+        v0 = SnapshotManifest(
+            version="v0",
+            spec_digest=spec.digest(),
+            policy_digest="pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages=metas,
+            load_diff=ld,
+            attestation=att0,
+        )
+
+        # Swap layer 1 slots 0 <-> 1
+        l1_name = idx.tensors_by_layer[1][0].storage_name
+        new_storages = {k: t.clone() for k, t in storages.items()}
+        plan = compute_eplb_rebalance_plan(
+            old_rows, new_rows, ep_size=1, ep_rank=0, num_logical_experts=2
+        )
+        execute_eplb_row_exchange(
+            plan=plan,
+            routed_index=idx,
+            src_storages=storages,
+            dst_storages=new_storages,
+        )
+        v1 = build_rebalanced_manifest(
+            parent_manifest=v0,
+            new_version="v1_eplb",
+            new_rows=new_rows,
+            num_logical_experts=2,
+            ep_size=1,
+            updated_storages={l1_name: new_storages[l1_name]},
+        )
+
+        # Cold-start second reader installs v1 and runs REAL validator.validate()!
+        with torch.device("meta"):
+            skel = _ToyMoEModel(num_local_experts=2, hidden=8)
+        skel_val = validator.record_construction(skel)
+        installed = load_diff.install(
+            skeleton=skel,
+            manifest=v1,
+            storages=new_storages,
+            include_expert_map=False,
+        )
+        validator.validate(
+            model=installed,
+            storages=new_storages,
+            attestation=v1.attestation,
+            constructed=skel_val,
+            include_expert_map=False,
+        )
+        self.assertTrue(torch.allclose(installed.l1_w13[0], torch.full((8, 8), 40.0)))
+        self.assertTrue(torch.allclose(installed.l1_w13[1], torch.full((8, 8), 30.0)))
+
+    def test_internal_pin_blocks_concurrent_evict_until_released(self):
+        """P1-2: VmmAllocationPool.pin_internal keeps parent blocks alive across concurrent evict."""
+        released: list[str] = []
+        pool = VmmAllocationPool(release_fn=lambda h: released.append(h))
+        pool.register_version(("tag", "v0"), [("H0", 4096, None)])
+        pin = pool.pin_internal(("tag", "v0"))
+        # Concurrent evict unpins version_refs -> 0, but pin_internal keeps H0 alive!
+        self.assertEqual(pool.unpin_version(("tag", "v0")), 0)
+        self.assertEqual(released, [])
+        # Once rebalance finishes and releases pin_internal, H0 is reclaimed!
+        self.assertEqual(pool.unpin_internal(pin), 1)
+        self.assertEqual(released, ["H0"])
 
 
 if __name__ == "__main__":

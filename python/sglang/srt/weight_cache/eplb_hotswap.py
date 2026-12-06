@@ -62,6 +62,10 @@ class RoutedExpertIndex:
 
     storage_roles: Dict[str, str]  # storage_name -> "static" | "moe_routed"
     tensors_by_layer: Dict[int, Tuple[RoutedTensorDesc, ...]]
+    # True when any MoE layer holds a per-tensor static FP8 input scale reduced
+    # across local experts (fp8.py:2966); cross-EP row migration is refused for
+    # such models unless scales are proven EP-uniform.
+    has_reduced_per_tensor_fp8_scale: bool = False
 
     def layer_alloc_indices(
         self, pinned: PinnedVmmLayout
@@ -90,6 +94,21 @@ class RoutedExpertIndex:
         )
 
 
+def _detect_reduced_per_tensor_fp8_moe_scales(model: nn.Module) -> bool:
+    """Detect static per-tensor FP8 MoE layers whose w13_input_scale or
+    w2_input_scale was reduced to a rank-local scalar across local experts
+    (fp8.py:2966). Moving expert rows across EP ranks with differing rank-local
+    scales would silently change forward math."""
+    for _, module in model.named_modules():
+        for attr in ("w13_input_scale", "w2_input_scale"):
+            scale = getattr(module, attr, None)
+            if isinstance(scale, torch.Tensor) and scale.numel() == 1:
+                w = getattr(module, "w13_weight", None)
+                if isinstance(w, torch.Tensor) and w.dim() >= 2 and w.shape[0] > 1:
+                    return True
+    return False
+
+
 def classify_routed_expert_storages(
     model: nn.Module,
     storages: Mapping[str, torch.Tensor],
@@ -97,10 +116,15 @@ def classify_routed_expert_storages(
     """Identify routed MoE expert storages on ``model`` before ``_release_model()``.
 
     Uses SGLang's native ``model.routed_experts_weights_of_layer`` mapping
-    (which already excludes fused shared experts and router ``correction_bias``).
+    (unwrapping ``LazyValue`` on Qwen3-MoE / DeepSeek; automatically excludes
+    fused shared experts and router ``correction_bias``).
     Returns ``None`` if ``model`` has no routed MoE experts.
     """
-    routed_map = getattr(model, "routed_experts_weights_of_layer", None)
+    raw_routed = getattr(model, "routed_experts_weights_of_layer", None)
+    if raw_routed is not None and not isinstance(raw_routed, Mapping):
+        if hasattr(raw_routed, "value"):
+            raw_routed = raw_routed.value
+    routed_map = raw_routed
     if not isinstance(routed_map, Mapping) or not routed_map:
         return None
 
@@ -163,6 +187,9 @@ def classify_routed_expert_storages(
     return RoutedExpertIndex(
         storage_roles=storage_roles,
         tensors_by_layer=tensors_by_layer,
+        has_reduced_per_tensor_fp8_scale=_detect_reduced_per_tensor_fp8_moe_scales(
+            model
+        ),
     )
 
 
@@ -190,8 +217,15 @@ class EplbRebalancePlan:
     ep_size: int
     ep_rank: int
     num_local_physical_experts: int
+    # All layers where ANY rank's expert placement changed globally.
     changed_layers: Tuple[int, ...]
+    # Layers where THIS ep_rank's own destination physical slots changed.
+    local_dst_changed_layers: Tuple[int, ...]
+    # Allocation indices needing new physical blocks on THIS ep_rank ONLY.
     changed_alloc_indices: Tuple[int, ...]
+    # Allocation indices THIS ep_rank must map read-only as source (for local
+    # copies and outbound P2P sends, even if this rank's own dst slots didn't move).
+    src_read_alloc_indices: Tuple[int, ...]
     local_copies: Tuple[EplbTransferOp, ...]
     send_ops: Tuple[EplbTransferOp, ...]
     recv_ops: Tuple[EplbTransferOp, ...]
@@ -203,6 +237,7 @@ def compute_eplb_rebalance_plan(
     *,
     ep_size: int,
     ep_rank: int,
+    num_logical_experts: Optional[int] = None,
     layer_to_alloc_indices: Optional[Mapping[int, Sequence[int]]] = None,
 ) -> EplbRebalancePlan:
     """Compute a globally consistent expert-row migration plan for ``ep_rank``.
@@ -210,6 +245,8 @@ def compute_eplb_rebalance_plan(
     Every rank calls this with identical ``(old_rows, new_rows, ep_size)`` and
     independently derives the exact same source rank/slot for every destination
     slot, guaranteeing matching P2P send/recv pairs with zero extra handshake.
+    Validates full logical-expert coverage so a map missing a logical expert
+    is rejected before any P2P exchange or publication.
     """
     if ep_size <= 0 or not (0 <= ep_rank < ep_size):
         raise ValueError(f"invalid ep_rank={ep_rank} for ep_size={ep_size}")
@@ -223,8 +260,12 @@ def compute_eplb_rebalance_plan(
             f"num_physical_experts={num_phys} must be a positive multiple of ep_size={ep_size}"
         )
     local_slots = num_phys // ep_size
+    start_slot = ep_rank * local_slots
+    end_slot = start_slot + local_slots
 
     changed_layers: List[int] = []
+    local_dst_changed_layers: List[int] = []
+    local_src_needed_layers: Set[int] = set()
     local_copies: List[EplbTransferOp] = []
     send_ops: List[EplbTransferOp] = []
     recv_ops: List[EplbTransferOp] = []
@@ -235,9 +276,28 @@ def compute_eplb_rebalance_plan(
                 f"layer {layer_id} physical slot count mismatch "
                 f"(old={len(o_row)}, new={len(n_row)}, expected={num_phys})"
             )
+        # Validate every logical expert 0..num_logical_experts-1 is present
+        expected_logical = (
+            set(range(int(num_logical_experts)))
+            if num_logical_experts is not None
+            else {int(v) for v in o_row}
+        )
+        new_logical = {int(v) for v in n_row}
+        if new_logical != expected_logical:
+            missing = sorted(expected_logical - new_logical)[:5]
+            extra = sorted(new_logical - expected_logical)[:5]
+            raise ValueError(
+                f"layer {layer_id} new_rows violates logical expert coverage: "
+                f"missing={missing}, extra={extra}"
+            )
         if list(o_row) == list(n_row):
             continue
         changed_layers.append(layer_id)
+        local_dst_changed = list(o_row[start_slot:end_slot]) != list(
+            n_row[start_slot:end_slot]
+        )
+        if local_dst_changed:
+            local_dst_changed_layers.append(layer_id)
 
         # Index all old physical locations holding each logical expert.
         old_holders: Dict[int, List[Tuple[int, int]]] = {}
@@ -275,26 +335,34 @@ def compute_eplb_rebalance_plan(
                 logical_expert_id=lid,
             )
             if src_r == dst_r:
-                if dst_r == ep_rank:
+                if dst_r == ep_rank and local_dst_changed:
                     local_copies.append(op)
+                    local_src_needed_layers.add(layer_id)
             else:
                 if src_r == ep_rank:
                     send_ops.append(op)
+                    local_src_needed_layers.add(layer_id)
                 if dst_r == ep_rank:
                     recv_ops.append(op)
 
     changed_allocs: Set[int] = set()
+    src_read_allocs: Set[int] = set()
     if layer_to_alloc_indices is not None:
-        for lid in changed_layers:
+        for lid in local_dst_changed_layers:
             for aidx in layer_to_alloc_indices.get(lid, ()):
                 changed_allocs.add(int(aidx))
+        for lid in local_src_needed_layers | set(local_dst_changed_layers):
+            for aidx in layer_to_alloc_indices.get(lid, ()):
+                src_read_allocs.add(int(aidx))
 
     return EplbRebalancePlan(
         ep_size=ep_size,
         ep_rank=ep_rank,
         num_local_physical_experts=local_slots,
         changed_layers=tuple(changed_layers),
+        local_dst_changed_layers=tuple(local_dst_changed_layers),
         changed_alloc_indices=tuple(sorted(changed_allocs)),
+        src_read_alloc_indices=tuple(sorted(src_read_allocs)),
         local_copies=tuple(local_copies),
         send_ops=tuple(send_ops),
         recv_ops=tuple(recv_ops),
@@ -363,14 +431,20 @@ def execute_eplb_row_exchange(
 ) -> None:
     """Apply ``plan`` by copying local expert rows and exchanging cross-EP rows
     into writable ``dst_storages`` (leaving ``src_storages`` read-only)."""
-    # Build views per layer
+    # Build views only for layers where this rank reads src or writes dst
     src_views: Dict[int, List[torch.Tensor]] = {}
     dst_views: Dict[int, List[torch.Tensor]] = {}
-    for layer_id in plan.changed_layers:
+    src_layers = {op.layer_id for op in plan.local_copies} | {
+        op.layer_id for op in plan.send_ops
+    }
+    dst_layers = set(plan.local_dst_changed_layers)
+    for layer_id in src_layers:
         descs = routed_index.tensors_by_layer.get(layer_id, ())
         src_views[layer_id] = [
             _tensor_view_from_storage(src_storages[d.storage_name], d) for d in descs
         ]
+    for layer_id in dst_layers:
+        descs = routed_index.tensors_by_layer.get(layer_id, ())
         dst_views[layer_id] = [
             _tensor_view_from_storage(dst_storages[d.storage_name], d) for d in descs
         ]
@@ -419,15 +493,19 @@ def build_rebalanced_manifest(
     num_logical_experts: int,
     ep_size: int,
     updated_storages: Mapping[str, torch.Tensor],
+    new_expert_map_metadata: Optional[Any] = None,
 ) -> SnapshotManifest:
     """Build a new ``SnapshotManifest`` after Copy-on-Write EPLB row exchange.
 
     Reuses the exact ``load_diff`` structure/views/ops from ``parent_manifest``,
-    updating ONLY:
-    - ``Manifest.expert_map`` -> ``new_rows``
+    updating:
+    - ``Manifest.expert_map`` -> ``new_rows`` (validated via ``decode_manifest``)
     - ``StorageEntry.digest`` & ``StorageMeta.digest`` for ``updated_storages``
-    - ``source["eplb_rebalance"] = True``
+    - ``attestation`` (updated storage digests & expert_map facts for cold-start readers)
+    - ``source["eplb_rebalance"] = True`` and ``source["rebalance_parent_version"]``
     """
+    from .validator import update_attestation_for_eplb
+
     old_m: Manifest = decode_manifest(parent_manifest.load_diff)
     names = sorted(updated_storages.keys())
     raw_digests = storage_digests([updated_storages[n] for n in names]) if names else []
@@ -470,6 +548,8 @@ def build_rebalanced_manifest(
         expert_map=new_emap,
     )
     new_load_diff = encode_manifest(new_m)
+    # Self-check via decode_manifest (catches any missing logical expert / invalid map)
+    decode_manifest(new_load_diff)
 
     new_metas: Dict[str, StorageMeta] = {}
     for name, meta in parent_manifest.storages.items():
@@ -482,6 +562,13 @@ def build_rebalanced_manifest(
 
     new_source = dict(parent_manifest.source)
     new_source["eplb_rebalance"] = True
+    new_source["rebalance_parent_version"] = parent_manifest.version
+
+    new_attestation = update_attestation_for_eplb(
+        attestation=parent_manifest.attestation,
+        updated_digests=digest_by_name,
+        new_expert_map_metadata=new_expert_map_metadata,
+    )
 
     return SnapshotManifest(
         version=new_version,
@@ -490,5 +577,5 @@ def build_rebalanced_manifest(
         source=new_source,
         storages=new_metas,
         load_diff=new_load_diff,
-        attestation=parent_manifest.attestation,
+        attestation=new_attestation,
     )

@@ -203,16 +203,21 @@ def diff_manifest_hotswap(
     )
 
     # Pure dynamic EPLB rebalance certification: KV cache may be preserved ONLY
-    # when the daemon explicitly produced an expert-permutation manifest, no
-    # plain scalar ops changed, expert_map changed, and EVERY changed storage
-    # resides strictly in a "moe_routed" VMM allocation (zero static changes).
+    # when:
+    # 1. daemon explicitly produced an expert-permutation manifest,
+    # 2. rebalance_parent_version matches old_manifest.version (cannot skip an
+    #    intermediate RL weight update!),
+    # 3. no plain scalar ops changed,
+    # 4. expert_map changed, and
+    # 5. EVERY locally changed storage (possibly empty on a rank whose own slots
+    #    did not move!) resides strictly in a "moe_routed" VMM allocation.
     is_eplb_only = False
     if (
         bool(new_manifest.source.get("eplb_rebalance", False))
+        and new_manifest.source.get("rebalance_parent_version") == old_manifest.version
         and not ops_changed
         and expert_map_changed
         and pinned_layout is not None
-        and changed_storages
     ):
         all_routed = all(
             name in pinned_layout.entries
@@ -563,8 +568,23 @@ def validate_post_hotswap(
     """
     from .load_diff_format import dtype_name, path_str, storage_digests
 
-    # 1. Adopt updated expert map BEFORE any validation that inspects routing.
+    # 1. Reset any buffered expert_distribution physical-slot counts BEFORE
+    #    switching physical->logical routing so old-layout counts are never
+    #    attributed to new logical experts, then adopt the new expert map.
     if include_expert_map and expert_map_tensor is not None:
+        try:
+            from sglang.srt.eplb.expert_distribution import (
+                get_global_expert_distribution_recorder,
+            )
+
+            recorder = get_global_expert_distribution_recorder()
+            if recorder is not None and hasattr(recorder, "reset"):
+                recorder.reset()
+        except Exception:
+            logger.debug(
+                "[hotswap] could not reset expert_distribution recorder before adopt",
+                exc_info=True,
+            )
         from .expert_map import adopt_expert_map
 
         adopt_expert_map(expert_map_tensor)
@@ -965,6 +985,8 @@ def run_three_phase_hotswap(
     post_remap_sync_fn: Callable[[bool], None],
     commit_local_fn: Callable[[], None],
     abort_local_fn: Callable[[], None],
+    preserve_kv_eplb: bool = False,
+    on_v1_consensus: Optional[Callable[[bool], None]] = None,
 ) -> HotswapTransactionResult:
     """Execute the 3-phase world-group hot-swap protocol.
 
@@ -993,10 +1015,17 @@ def run_three_phase_hotswap(
     tic = time.perf_counter()
 
     # -- Vote 1: pre-swap consensus (zero side effects) -----------------------
-    v1_proposal = (op_id, tuple(sorted(target_versions.items())), bool(need_graph_recapture))
+    v1_proposal = (
+        op_id,
+        tuple(sorted(target_versions.items())),
+        bool(need_graph_recapture),
+        bool(preserve_kv_eplb),
+    )
     v1_ok, v1_proposals, v1_err = vote_fn("hotswap_v1", v1_proposal, preflight_error)
     if v1_ok:
-        # Check all ranks agreed on exact (op_id, target_versions); recapture is OR'd.
+        # Check all ranks agreed on exact (op_id, target_versions);
+        # recapture is OR'd; KV preservation is AND'd so every rank makes the
+        # exact same KV flush vs preserve decision!
         keys = {(p[0], p[1]) for p in v1_proposals}
         if len(keys) != 1:
             v1_ok = False
@@ -1016,6 +1045,11 @@ def run_three_phase_hotswap(
         )
 
     any_recapture = any(bool(p[2]) for p in v1_proposals)
+    all_preserve_kv = all(
+        bool(p[3]) if len(p) >= 4 else False for p in v1_proposals
+    )
+    if on_v1_consensus is not None:
+        on_v1_consensus(all_preserve_kv)
 
     # -- Local remap (strictly rank-local; NO cross-rank collective) ----------
     remap_error: Optional[str] = None

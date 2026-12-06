@@ -315,6 +315,56 @@ def attest(
         return bytes([_VERSION]) + zlib.compress(packed, 1)
 
 
+def update_attestation_for_eplb(
+    *,
+    attestation: bytes,
+    updated_digests: dict[str, bytes],
+    new_expert_map_metadata: Optional[Any] = None,
+) -> bytes:
+    """Owner (Phase 2 dynamic EPLB): produce a fresh attestation from ``attestation``
+    with updated BLAKE3 digests for rebalanced routed-expert storages and the new
+    ``ExpertLocationMetadata`` facts so cold-start Warm Standby engines can
+    independently validate and attach to the rebalanced version."""
+    if not attestation:
+        return attestation
+    old = _read(attestation)
+    allocs = dict(old.allocations)
+    for name, digest in updated_digests.items():
+        label = f"published:{name}"
+        if label not in allocs:
+            raise ValidationError(
+                f"cannot update attestation for unknown storage {name!r}"
+            )
+        nbytes, _ = allocs[label]
+        allocs[label] = (nbytes, bytes(digest))
+
+    new_emap_facts = old.expert_map
+    if new_expert_map_metadata is not None:
+        walk = _Walk(published={}, strict=True)
+        walk.visit(new_expert_map_metadata, "")
+        problems = walk.problems + _overlaps(walk.spans)
+        problems += [f"{path} is not described" for path in walk.opaque]
+        if problems:
+            raise ValidationError(
+                f"The updated expert map cannot be described: {_cut('; '.join(problems), 400)}"
+            )
+        digests = _digests(walk.allocations)
+        facts = dict(walk.facts)
+        for label, data in walk.allocations.items():
+            facts[f"<{label}>"] = [_T.numel(data), digests[label]]
+        new_emap_facts = facts
+
+    updated = _Attestation(
+        facts=old.facts,
+        allocations=allocs,
+        leaves=old.leaves,
+        changed=old.changed,
+        expert_map=new_emap_facts,
+    )
+    packed = msgspec.msgpack.encode(updated)
+    return bytes([_VERSION]) + zlib.compress(packed, 1)
+
+
 def preflight(*, attestation: bytes) -> None:
     """Reader, before any fetch: raise unless this validator reads the format that
     ``attestation`` names."""
