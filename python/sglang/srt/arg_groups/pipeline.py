@@ -7,7 +7,10 @@ from typing import Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
 from sglang.srt.arg_groups.kv_shard_hook import handle_kv_cache_sharding
-from sglang.srt.arg_groups.memory_hook import finalize_prefill_token_budget
+from sglang.srt.arg_groups.memory_hook import (
+    default_unset_max_prefill_tokens,
+    finalize_prefill_token_budget,
+)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import (
     _page_size_default,
@@ -49,6 +52,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+
+    # Before any step reads the prefill budget.
+    run_hook(default_unset_max_prefill_tokens, server_args)
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 

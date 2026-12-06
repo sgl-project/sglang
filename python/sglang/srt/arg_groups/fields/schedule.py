@@ -17,6 +17,9 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 from sglang.srt.utils.common import human_readable_int
 
+# --max-prefill-tokens when unset, before the raise to the resolved chunk size.
+DEFAULT_MAX_PREFILL_TOKENS = 16384
+
 
 class Schedule(msgspec.Struct):
     """Namespace ``schedule``."""
@@ -90,17 +93,27 @@ class Schedule(msgspec.Struct):
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
     ] = False
     max_prefill_tokens: A[
-        int,
+        Optional[int],
         Arg(
             help=(
-                "The maximum number of tokens in a prefill batch. Automatically "
-                "raised to at least the resolved chunked prefill size."
-                + f"\n\n{human_readable_int.__doc__}"
+                "The maximum number of tokens in a prefill batch, at least 1. When "
+                "not set, 16384 raised to at least the resolved chunked prefill "
+                "size. A value that is set is kept as given, except with "
+                "--enable-dynamic-chunking under pipeline parallelism or a "
+                "--dllm-algorithm, where it also caps one request's chunk and is "
+                "raised to the chunk size too." + f"\n\n{human_readable_int.__doc__}"
             ),
             type_parser=human_readable_int,
             resolvable=True,
+            fallback=DEFAULT_MAX_PREFILL_TOKENS,
         ),
-    ] = 16384
+    ] = None
+    # Recorded by the memory hook from the raw input; finalize_prefill_token_budget
+    # keeps a budget the caller set.
+    _max_prefill_tokens_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
+    ] = None
     prefill_max_requests: A[
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
