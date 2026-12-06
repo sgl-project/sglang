@@ -3731,11 +3731,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
 class NoOpMHATokenToKVPool(MHATokenToKVPool):
     """KV cache pool that skips physical K/V buffer allocation.
 
-    Used in embedding-mode prefill-only workloads with the FA
-    fa_skip_kv_cache path, where no layer reads or writes KV cache because
-    attention uses raw K/V via flash_attn_varlen_func. Other prefill-only paths
-    such as scoring/MIS may benefit from the same idea later, but some still
-    stage K/V through paged cache today.
+    Used in embedding-mode prefill-only workloads where no layer reads or
+    writes KV cache because attention consumes the current raw K/V tensors.
 
     This class keeps the scheduler's view of pool capacity (self.size is
     honored for admission) but allocates only (page_size, head_num, head_dim)
@@ -3777,14 +3774,19 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
                 for _ in range(self.layer_num)
             ]
 
+        # CANN does not implement cat for uint64 tensors. The no-op pool only
+        # exposes these placeholder pointers to generic pool bookkeeping, so
+        # signed 64-bit values are sufficient on NPU and keep the pointer table
+        # tensors usable by the NPU allocator/runtime.
+        pointer_dtype = torch.int64 if current_platform.is_npu else torch.uint64
         self.k_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.k_buffer],
-            dtype=torch.uint64,
+            dtype=pointer_dtype,
             device=self.device,
         )
         self.v_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.v_buffer],
-            dtype=torch.uint64,
+            dtype=pointer_dtype,
             device=self.device,
         )
         self.data_ptrs = torch.cat([self.k_data_ptrs, self.v_data_ptrs], dim=0)
@@ -3815,11 +3817,10 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
     def set_kv_buffer(self, *args, **kwargs):
         raise RuntimeError(
             "NoOpMHATokenToKVPool.set_kv_buffer was called. This pool is only "
-            "valid in prefill-only modes (e.g. --is-embedding, scoring) with "
-            "the FA backend's fa_skip_kv_cache path active; the attention "
-            "backend must never write to it. Check that the workload truly "
-            "performs no decode and that the FA backend's fa_skip_kv_cache "
-            "preconditions are met."
+            "valid in prefill-only modes where attention consumes raw K/V "
+            "tensors directly; the attention backend must never write to it. "
+            "Check that the workload truly performs no decode and that the "
+            "backend-specific no-KV-cache preconditions are met."
         )
 
     def get_key_buffer(self, layer_id: int):

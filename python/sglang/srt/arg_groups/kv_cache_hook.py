@@ -485,11 +485,11 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
     )
 
     prefill_backend, _ = attention_backends_of(resolved_view(server_args))
-    if prefill_backend not in ("fa3", "fa4"):
+    if prefill_backend not in ("fa3", "fa4", "ascend"):
         raise ValueError(
-            "--prefill-only-disable-kv-cache currently requires the FA prefill backend "
-            f"(fa3/fa4), but got prefill backend {prefill_backend!r}. Other prefill-only "
-            "workloads and backends may be supported in a future change."
+            "--prefill-only-disable-kv-cache currently requires an FA (fa3/fa4) or "
+            "Ascend prefill backend, but got prefill backend "
+            f"{prefill_backend!r}."
         )
 
 
@@ -1119,6 +1119,15 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "--prefill-only-disable-kv-cache does not currently support "
             "--kv-cache-dtype=nvfp4 or --kv-cache-dtype=fp4_mx_block16 because "
             "the FP4 pool uses a separate allocation path."
+        )
+    if get_platform().is_npu and cfg.kv_cache_dtype in (
+        "fp8",
+        "fp8_e4m3",
+        "fp8_e5m2",
+    ):
+        raise ValueError(
+            "--prefill-only-disable-kv-cache does not support FP8 KV cache on "
+            "Ascend. Use a non-FP8 --kv-cache-dtype."
         )
     if cfg.kv_cache_dtype == "mxfp8":
         raise ValueError(
