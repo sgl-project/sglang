@@ -442,7 +442,9 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         get_context().override("test", disaggregation_mode="prefill")
         scheduler._poll_timeout_aborts = Mock(return_value=[])
         scheduler.scheduler_stage_metrics = None
-        scheduler.metrics_reporter = SimpleNamespace(record_scheduler_active=Mock())
+        scheduler.metrics_reporter = SimpleNamespace(
+            record_scheduler_active=Mock(), scheduler_host_sync_logger=None
+        )
         scheduler.invariant_checker = Mock()
         scheduler.scripted_scheduler_hook = SimpleNamespace(
             on_run_batch=Mock(side_effect=_BeforeModelForward)
