@@ -650,6 +650,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        if hasattr(self.draft_model, "prepare_refinement"):
+            from sglang.srt.arg_groups.overrides import resolved_view
+            from sglang.srt.configs.dspine import validate_dspine_runtime
+
+            if not is_cuda():
+                raise ValueError("DSPINE currently requires NVIDIA CUDA")
+            validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
+            # Keep the prefill anchor and sampled commit identical across TP.
+            # They draw independently of the proposal walk's shared uniforms.
+            self._tp_sync.require(
+                SpecTpSyncSite.DFLASH_TARGET, SpecTpSyncSite.DFLASH_SELECTOR
+            )
+            target_model = self.target_worker.model_runner.model
+            with draft_tp_context(self.draft_parallel_layout), draft_model_scope():
+                self.draft_model.prepare_refinement(
+                    unwrap_lora_layer(getattr(target_model, "lm_head", None)),
+                    tp_group=get_parallel().tp_group,
+                )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -1171,7 +1189,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                         if self.corrector is not None
                         else make_draft_sampler_capture_hook(self._draft_sampler)
                     )
-                if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
+                elif getattr(
+                    self.draft_model, "requires_draft_sampler_for_graph", False
+                ):
+                    # DSpine publishes refinement tensors during forward. A replay
+                    # cannot refresh that Python state for an out-of-graph sampler.
+                    capture_decode_cuda_graph = False
+                if (
+                    capture_decode_cuda_graph
+                    and is_cuda()
+                    and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get()
+                ):
                     self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
@@ -1338,7 +1366,16 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
             if self._target_tp_rank == 0:
-                logger.info("DFLASH draft greedy head kept eager (reason=%s).", reason)
+                if getattr(self.draft_model, "requires_draft_sampler_for_graph", False):
+                    logger.warning(
+                        "DSpine draft CUDA graph disabled because its sampler must "
+                        "be captured (eager sampler reason: %s).",
+                        reason,
+                    )
+                else:
+                    logger.info(
+                        "DFLASH draft greedy head kept eager (reason=%s).", reason
+                    )
             return None
 
         if envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER.get():
@@ -3008,7 +3045,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+            if cutoff_verify_lens is not None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
         elif target_predict is None and (
             not sampling_info.facts.all_greedy and is_dflash_sampling_verify_available()
         ):
