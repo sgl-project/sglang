@@ -59,6 +59,8 @@ class CacheConfig(msgspec.Struct):
     # a peer that predates the field decodes to a clean mismatch, not a crash.
     platform_env: str = ""
 
+    moe_runner_backend: str = ""
+
     def matches(self, other: "CacheConfig") -> bool:
         """Check if two configs are compatible for weight sharing."""
         return self == other

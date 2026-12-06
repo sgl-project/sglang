@@ -161,8 +161,8 @@ python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1
 export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 
 # profile one batch with bench_one_batch.py
-# batch size can be controlled with --batch argument
-python3 -m sglang.benchmark.one_batch --model-path meta-llama/Llama-3.1-8B-Instruct --batch 32 --input-len 1024 --output-len 10 --profile
+# batch size can be controlled with --batch-size argument
+python3 -m sglang.benchmark.one_batch --model-path meta-llama/Llama-3.1-8B-Instruct --batch-size 32 --input-len 1024 --output-len 10 --profile
 
 # profile multiple batches with bench_offline_throughput.py
 python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-8B-Instruct --dataset-name random --num-prompts 10 --profile --mem-frac=0.8
@@ -172,7 +172,7 @@ python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-
 
 When the server is running (e.g., processing a decoding request), you can start live profiling immediately by sending a profile request to the server.
 
-You can do this by running `python3 -m sglang.profiler`. For example:
+You can do this by running `python3 -m sglang.profiler`. It calls the `/start_profile` admin endpoint, so the server must be launched with `SGLANG_ADMIN_API_KEY` set (or `--admin-api-key`), and `sglang.profiler` and `sglang.test.send_one --profile` read the same key from `SGLANG_ADMIN_API_KEY` (or `--admin-api-key`). For example:
 
 ```text Output
 # Terminal 1: Send a generation request
@@ -601,7 +601,7 @@ In the Nsight Systems GUI, you'll see:
 2. You can benchmark a model with modified configs (e.g., less layers) by using `--json-model-override-args`. For example, you can benchmark a model with only 2 layers and 2 kv heads using:
 
    ```bash Command
-   python -m sglang.benchmark.one_batch --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch 32 --input-len 256 --output-len 32 --load-format dummy --json-model-override-args '{"num_hidden_layers": 1, "num_key_value_heads": 1}'
+   python -m sglang.benchmark.one_batch --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32 --load-format dummy --json-model-override-args '{"num_hidden_layers": 1, "num_key_value_heads": 1}'
    ```
 
 3. You can use `--python-backtrace=cuda` to see python call stack for all CUDA kernels, as in PyTorch Profiler. (Caveat: this can cause inaccurately long kernel runtimes for CUDA event based timing)
