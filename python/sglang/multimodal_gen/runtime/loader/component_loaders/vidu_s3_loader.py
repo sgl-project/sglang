@@ -23,7 +23,34 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 class ViduS3TransformerLoader(ComponentLoader):
     expected_library = "diffusers"
 
+    def component_load_precision(self, server_args, component_name):
+        precision = server_args.component_precisions.get(component_name)
+        if precision is None:
+            return None
+        variant = server_args.model_variant.split("-")[1]
+        if precision != "bf16" or (
+            component_name == "transformer" and variant == "pro"
+        ):
+            raise ValueError(
+                "Vidu S3 accepts --component-precisions bf16 only for the INT8 Mini "
+                "backbone and the refiners"
+            )
+        return precision
+
     def load_customized(self, component_model_path, server_args, component_name):
+        model = self._build(component_model_path, server_args, component_name)
+        if self.component_load_precision(server_args, component_name) == "bf16":
+            # Approximate: dense BF16 weights and unquantized activations
+            # instead of the checkpoint's groupwise W8A8 projections.
+            from sglang.multimodal_gen.runtime.models.dits.vidu_s3.quantized import (
+                dequantize_int8_linears,
+            )
+
+            dequantize_int8_linears(model, torch.bfloat16)
+            torch.cuda.empty_cache()
+        return model
+
+    def _build(self, component_model_path, server_args, component_name):
         from sglang.multimodal_gen.runtime.models.dits.vidu_s3.dense_backbone import (
             ViduS3DenseBackbone,
         )

@@ -67,6 +67,39 @@ class Int8Linear(nn.Module):
         return out if self.bias is None else out + self.bias
 
 
+class DequantizedLinear(nn.Module):
+    """Dense copy of an Int8Linear: weight * group scale, rounded once to dtype.
+
+    Selected by ``--component-precisions <component>=bf16``. Activations are no
+    longer quantized, so outputs differ from the native W8A8 checkpoint path.
+    """
+
+    def __init__(self, source: Int8Linear, dtype: torch.dtype):
+        super().__init__()
+        n, k = source.weight.shape
+        groups = source.weight_scale.shape[1]
+        weight = (
+            source.weight.float().view(n, groups, k // groups)
+            * source.weight_scale[..., None]
+        ).view(n, k)
+        self.weight = nn.Parameter(weight.to(dtype), requires_grad=False)
+        self.bias = source.bias
+
+    def forward(self, x: Tensor) -> Tensor:
+        return torch.nn.functional.linear(x, self.weight, self.bias)
+
+
+def dequantize_int8_linears(model: nn.Module, dtype: torch.dtype) -> int:
+    """Replace every Int8Linear in model with a DequantizedLinear; return the count."""
+    replaced = 0
+    for module in list(model.modules()):
+        for name, child in list(module.named_children()):
+            if isinstance(child, Int8Linear):
+                setattr(module, name, DequantizedLinear(child, dtype))
+                replaced += 1
+    return replaced
+
+
 class W4A8Linear(nn.Module):
     """Sign-magnitude W4, G16 integer scales, per-channel scale and input smoothing.
 
