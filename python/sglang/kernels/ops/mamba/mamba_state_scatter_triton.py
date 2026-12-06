@@ -967,3 +967,53 @@ def track_mamba_states_all_layers(
         ssm_states_pool[0, 0].numel(),
         check_freed_slots,
     )
+
+
+def track_mamba_scale_all_layers(
+    scale_pool: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    check_freed_slots: bool = False,
+):
+    """Track per-row quantization scales for ALL mamba layers without recopying conv_states."""
+    _launch_track_mamba_states(
+        scale_pool,
+        scale_pool,
+        cache_indices,
+        mamba_track_mask,
+        mamba_track_indices,
+        batch_size,
+        scale_pool.shape[0],
+        (scale_pool.stride(0), scale_pool.stride(1)),
+        (scale_pool.stride(0), scale_pool.stride(1)),
+        0,
+        scale_pool[0, 0].numel(),
+        check_freed_slots,
+    )
+
+
+def track_mamba_scale_if_needed(
+    scale_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    check_freed_slots: bool = False,
+):
+    """Track per-row quantization scales for a single layer without recopying conv_states."""
+    _launch_track_mamba_states(
+        scale_states,
+        scale_states,
+        cache_indices,
+        mamba_track_mask,
+        mamba_track_indices,
+        batch_size,
+        1,
+        (0, scale_states.stride(0)),
+        (0, scale_states.stride(0)),
+        0,
+        scale_states[0].numel(),
+        check_freed_slots,
+    )
