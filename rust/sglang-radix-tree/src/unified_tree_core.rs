@@ -478,6 +478,20 @@ impl EvictLayer {
     }
 }
 
+/// Window rows and states released for their readers are device frees; only a
+/// device walk counts them toward its goal.
+fn device_release_tracker<'a>(
+    tracker: &'a mut HashMap<ComponentType, usize>,
+    uncounted: &'a mut HashMap<ComponentType, usize>,
+    walk_layer: EvictLayer,
+) -> &'a mut HashMap<ComponentType, usize> {
+    if walk_layer.contains(EvictLayer::Device) {
+        tracker
+    } else {
+        uncounted
+    }
+}
+
 /// The request fields load-back planning reads.
 #[derive(Default)]
 pub struct Req {
@@ -706,6 +720,9 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
+    /// Tokens of window a state reads behind it, page-aligned; 0 unless a
+    /// match resumes only at a state through a window the tree gates.
+    pub(crate) state_window_span: usize,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1086,9 +1103,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ongoing_insert_walk_state: None,
             joint_lru: params.joint_lru.then(JointLRU::default),
             joint_walk: None,
+            state_window_span: 0,
         };
         for component in components {
             tree_core.register_component_(component);
+        }
+        if tree_core.slot_of_family(Family::Window).is_some()
+            && tree_core.slot_of_family(Family::State).is_some()
+            && !params.swa_req_ring
+        {
+            let window = params
+                .swa_sliding_window_size
+                .expect("the window slot requires swa_sliding_window_size");
+            tree_core.state_window_span = window.div_ceil(params.page_size) * params.page_size;
         }
         tree_core
     }
@@ -3320,6 +3347,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             device_frees,
             host_frees,
             cache_actions,
+            EvictLayer::Device,
         );
     }
 
@@ -3459,6 +3487,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             device_frees,
             host_frees,
             cache_actions,
+            EvictLayer::Host,
         );
     }
 
@@ -3556,6 +3585,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) {
+        // The trigger has already left the node, on the layer being evicted.
+        let had_state = self.state_window_span > 0 && {
+            let state = self.family_slot_(Family::State);
+            trigger_component_type == state || self.holds_(node_id, state)
+        };
         let is_leaf = match target {
             EvictLayer::Device => {
                 self.evictable_device_leaves.contains(node_id)
@@ -3608,6 +3642,213 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
 
         self.update_evictable_leaf_sets_(node_id);
+        if self.state_window_span == 0 {
+            return;
+        }
+        let state = self.family_slot_(Family::State);
+        let window = self.family_slot_(Family::Window);
+        let mut uncounted = HashMap::new();
+        let tracker = device_release_tracker(tracker, &mut uncounted, target);
+        if had_state && !self.holds_(node_id, state) {
+            self.release_stateless_windows_(
+                node_id,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+        }
+        if trigger_component_type == window && !is_leaf && !self.holds_(node_id, window) {
+            self.release_stranded_states_(
+                node_id,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+        }
+    }
+
+    fn release_stranded_states_(
+        &mut self,
+        node_id: NodeIdx_,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        // A state whose window reached into the rows `node_id` lost can no longer
+        // serve a match. Device leaves, including those above host-only children,
+        // and write-back victims go whole through leaf eviction.
+        let state = self.family_slot_(Family::State);
+        let span = self.state_window_span;
+        let end = self.path_len_(node_id);
+        let mut stack = self.children_with_ends_(node_id, end);
+        while let Some((n, n_end)) = stack.pop() {
+            if n_end.saturating_sub(span) >= end {
+                continue;
+            }
+            let node = self.arena.node(n);
+            let mut layers = Vec::with_capacity(2);
+            if node.has_device_value(state) {
+                layers.push(EvictLayer::Device);
+            }
+            // The host copy reads the same broken window; it stays only while a
+            // holder or a transfer still uses it.
+            if node.has_host_value(state)
+                && node.host_lock_ref(state) == 0
+                && node.write_through_pending_id.is_none()
+                && node.load_back_pending_id.is_none()
+            {
+                layers.push(EvictLayer::Host);
+            }
+            if !layers.is_empty()
+                && node.device_lock_ref(state) == 0
+                && !node.children.is_empty()
+                && !self.evictable_device_leaves.contains(n)
+                && !node.write_back_queued
+            {
+                for layer in layers {
+                    let counted = (layer == EvictLayer::Device).then_some(&mut *tracker);
+                    self.evict_component_and_detach_lru_(
+                        n,
+                        state,
+                        device_frees,
+                        host_frees,
+                        cache_actions,
+                        layer,
+                        counted,
+                    );
+                }
+                self.cascade_evict_(
+                    n,
+                    state,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    EvictLayer::Device,
+                );
+            }
+            stack.extend(self.children_with_ends_(n, n_end));
+        }
+    }
+
+    fn release_stateless_windows_(
+        &mut self,
+        node_id: NodeIdx_,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        // A match resumes only at a state, so window rows no stored state reads
+        // behind the one that just left `node_id` can never serve a hit.
+        let window = self.family_slot_(Family::Window);
+        let span = self.state_window_span;
+        let end = self.path_len_(node_id);
+        let (mut x, mut x_end) = (node_id, end);
+        while !self.arena.node(x).is_root() && end - x_end < span {
+            let node = self.arena.node(x);
+            let parent = node.parent();
+            let x_start = x_end - node.key.atom_len();
+            if node.has_device_value(window)
+                && node.device_lock_ref(window) == 0
+                && !self.evictable_device_leaves.contains(x)
+            {
+                let read_from = self.window_read_from_(x, x_start, x_end);
+                let dead_len = (read_from - x_start) / self.page_size * self.page_size;
+                if dead_len > 0 {
+                    self.evict_window_head_(
+                        x,
+                        dead_len,
+                        tracker,
+                        device_frees,
+                        host_frees,
+                        cache_actions,
+                    );
+                }
+            }
+            x = parent;
+            x_end = x_start;
+        }
+    }
+
+    fn evict_window_head_(
+        &mut self,
+        mut node_id: NodeIdx_,
+        dead_len: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        if dead_len < self.arena.node(node_id).key.atom_len() {
+            let (head, action) = self.split_node_(node_id, dead_len);
+            if let Some(action) = action {
+                cache_actions.push(Box::new(action));
+            }
+            node_id = head;
+        }
+        self.evict_component_and_detach_lru_(
+            node_id,
+            self.family_slot_(Family::Window),
+            device_frees,
+            host_frees,
+            cache_actions,
+            EvictLayer::Device,
+            Some(tracker),
+        );
+    }
+
+    // The first position in [start, end) that a stored state at or below
+    // `node_id` reads through its window; `end` when none does.
+    fn window_read_from_(&self, node_id: NodeIdx_, start: usize, end: usize) -> usize {
+        let state = self.family_slot_(Family::State);
+        let span = self.state_window_span;
+        let mut read_from = end;
+        let mut stack = vec![(node_id, end)];
+        while let Some((n, n_end)) = stack.pop() {
+            let node = self.arena.node(n);
+            if node.has_device_value(state) || node.has_host_value(state) {
+                read_from = read_from.min(start.max(n_end.saturating_sub(span)));
+                if read_from == start {
+                    return start;
+                }
+            }
+            stack.extend(
+                self.children_with_ends_(n, n_end)
+                    .into_iter()
+                    .filter(|&(_, child_end)| child_end.saturating_sub(span) < end),
+            );
+        }
+        read_from
+    }
+
+    fn holds_(&self, node_id: NodeIdx_, component_type: ComponentType) -> bool {
+        self.arena.has_device_value(node_id, component_type)
+            || self.arena.has_host_value(node_id, component_type)
+    }
+
+    fn children_with_ends_(&self, node_id: NodeIdx_, end: usize) -> Vec<(NodeIdx_, usize)> {
+        self.arena
+            .node(node_id)
+            .children
+            .values()
+            .map(|&child| (child, end + self.arena.node(child).key.atom_len()))
+            .collect()
+    }
+
+    fn path_len_(&self, mut node_id: NodeIdx_) -> usize {
+        let mut len = 0;
+        loop {
+            let node = self.arena.node(node_id);
+            if node.is_root() {
+                return len;
+            }
+            len += node.key.atom_len();
+            node_id = node.parent();
+        }
     }
 
     /// Decide whether one component participates in a cascade eviction.
@@ -3760,6 +4001,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
+        walk_layer: EvictLayer,
     ) {
         let ct = BASE_COMPONENT_TYPE;
         let mut cur = deleted_node_parent_id;
@@ -3821,6 +4063,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.remove_leaf_from_parent_(cur);
             self.update_evictable_leaf_sets_(parent);
             cur = parent;
+        }
+        // The deleted leaves took their states, which may have been the only
+        // readers of window rows on the surviving path.
+        if self.state_window_span > 0 && !self.arena.node(cur).is_root() {
+            let mut uncounted = HashMap::new();
+            let tracker = device_release_tracker(tracker, &mut uncounted, walk_layer);
+            self.release_stateless_windows_(cur, tracker, device_frees, host_frees, cache_actions);
         }
     }
 
@@ -6494,6 +6743,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             &mut result.device_frees,
             &mut result.host_frees,
             &mut result.cache_actions,
+            EvictLayer::Device,
         );
         Ok(result)
     }
