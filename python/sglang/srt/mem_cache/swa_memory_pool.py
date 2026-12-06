@@ -146,6 +146,11 @@ class SWAKVPool(BaseSWAKVPool):
         ):
             if isinstance(pool, MHATokenToKVPool):
                 pool.model_layer_ids = tuple(layer_ids)
+        # Quantized sub-pools index per-layer global scales by layer.layer_id,
+        # so writes pass them the layer. Both sub-pools share one quant method.
+        self._pass_layer_to_sub_pool = getattr(
+            self.full_kv_pool, "is_quantized_kv_cache", False
+        )
         self.dsa_kv_cache_store_fp8 = False
         self.kv_scale_ue8m0 = False
         self.kv_cache_dim = None
@@ -293,6 +298,10 @@ class SWAKVPool(BaseSWAKVPool):
         else:
             return self.full_kv_pool.get_kv_scale_buffer(layer_id_pool)
 
+    def get_raw_kv_buffer(self, layer_id: int):
+        kv = self.layer_router.read(layer_id)
+        return kv.view.get_raw_kv_buffer(kv.view_layer_id)
+
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
         assert self.full_to_swa_index_mapping is not None
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
@@ -334,7 +343,7 @@ class SWAKVPool(BaseSWAKVPool):
             )
         else:
             pool.set_kv_buffer(
-                None,
+                layer if self._pass_layer_to_sub_pool else None,
                 loc,
                 cache_k,
                 cache_v,

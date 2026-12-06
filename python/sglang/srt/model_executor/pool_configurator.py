@@ -1004,6 +1004,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
 
+        # Per-token bytes that each pool owns once, not once per layer: the
+        # dequant workspace of MXFP8-via-BF16 or of an FP4 recipe.
+        self._full_dequant_per_token = self._swa_dequant_per_token = 0
         if self.kv_cache_dtype_str == "mxfp8":
             scale_block_size = 32
             self._full_per_token += (
@@ -1014,7 +1017,43 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 model_config.get_swa_num_kv_heads(tp_size)
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
             ) // scale_block_size
-        self._full_dequant_per_token = self._swa_dequant_per_token = 0
+        elif (
+            is_float4_e2m1fn_x2(kv_cache_dtype)
+            and model_config.attention_arch != AttentionArch.MLA
+        ):
+            # Price packed FP4 data, block scales and any workspace the recipe
+            # actually allocates, the same way the plain MHA sizer does.
+            from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                get_kv_cache_quant_method,
+                resolve_kv_cache_quant,
+            )
+            from sglang.srt.mem_cache.kv_cache_configurator import (
+                check_fp4_hybrid_swa_supported,
+            )
+
+            quant_method = get_kv_cache_quant_method(
+                resolve_kv_cache_quant(kvc.kv_cache_dtype_str),
+                num_layers=1,
+                device=kvc.device,
+                page_size=kvc.page_size,
+            )
+            quant_method.configure_attention_backends_from_server_args(kvc.server_args)
+            check_fp4_hybrid_swa_supported(model_config, quant_method, tp_size)
+
+            def fp4_costs(head_num: int, head_dim: int) -> tuple[int, int]:
+                fixed = quant_method.compute_cell_size(head_num, head_dim, 0, kv_size)
+                per_layer = (
+                    quant_method.compute_cell_size(head_num, head_dim, 1, kv_size)
+                    - fixed
+                )
+                return per_layer, fixed
+
+            self._full_per_token, self._full_dequant_per_token = fp4_costs(
+                model_config.get_num_kv_heads(tp_size), model_config.head_dim
+            )
+            self._swa_per_token, self._swa_dequant_per_token = fp4_costs(
+                model_config.get_swa_num_kv_heads(tp_size), model_config.swa_head_dim
+            )
         if self.kv_cache_dtype_str == "mxfp8" and mxfp8_kv_via_bf16(
             platform=get_platform()
         ):
