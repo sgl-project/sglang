@@ -588,6 +588,22 @@ class GroupCoordinator:
         elif self.world_size > 1 and is_hip():
             logger.info("[AR] All-reduce call path: NCCL (custom AR disabled)")
 
+        # Two ranks on one node without GPU peer access, where the custom
+        # all-reduce cannot start: one kernel through pinned host memory.
+        from sglang.srt.distributed.device_communicators import pinned_host_ar
+
+        self.pinned_host_comm: Optional[Any] = None
+        if pinned_host_ar.eligible(
+            self.cpu_group,
+            self.device,
+            group_name=group_name,
+            use_custom_allreduce=use_custom_allreduce,
+            custom_ar_up=self.ca_comm is not None and not self.ca_comm.disabled,
+        ):
+            self.pinned_host_comm = pinned_host_ar.PinnedHostAllReduce(
+                group=self.cpu_group, device=self.device
+            )
+
         self.torch_symm_mem_comm: Optional[TorchSymmMemCommunicator] = None
         if self.use_torch_symm_mem_all_reduce and self.world_size > 1:
             self.torch_symm_mem_comm = TorchSymmMemCommunicator(
@@ -1048,6 +1064,10 @@ class GroupCoordinator:
             and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
         ):
             return "pcie_ipc"
+        if self.pinned_host_comm is not None and self.pinned_host_comm.should_use(
+            input_
+        ):
+            return "pinned_host"
         if (
             self.qr_comm is not None
             and not self.qr_comm.disabled
@@ -1134,6 +1154,8 @@ class GroupCoordinator:
             out = pymscclpp_comm.all_reduce(input_)
         elif outplace_all_reduce_method == "pcie_ipc":
             return self.pcie_ipc_comm.pcie_ipc_all_reduce(input_)
+        elif outplace_all_reduce_method == "pinned_host":
+            return self.pinned_host_comm.all_reduce(input_)
         elif outplace_all_reduce_method == "pynccl":
             with pynccl_comm.change_state(enable=True):
                 out = pynccl_comm.outplace_all_reduce(input_)
@@ -2242,6 +2264,9 @@ class GroupCoordinator:
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
+        if self.pinned_host_comm is not None:
+            self.pinned_host_comm.close()
+            self.pinned_host_comm = None
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
