@@ -61,6 +61,11 @@ def fast_topk(
     -------
     CUDA int32 tensor [B, topk]
     """
+    if score.device.type == "musa":
+        from sglang.kernels.ops.attention.fast_topk_triton import fast_topk_triton
+
+        return fast_topk_triton(score, lengths, topk, row_starts)
+
     batch = score.shape[0]
     indices = score.new_empty((batch, topk), dtype=torch.int32)
 
