@@ -361,6 +361,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     def prepare_capture_forward(self, model, enable_compile, **kwargs):
         """Yield the capture forward callable; restore temporary state on exit."""
         if enable_compile:
+            if envs.SGLANG_NPU_USE_INDUCTOR.get():
+                import torch_npu._inductor  # noqa: F401 -- registers the NPU code generator
+
+                backend = "inductor"
+            else:
+                backend = get_compiler_backend("npugraph_ex")
+
             # fullgraph=False: holding it would mean reworking the msgspec
             # state objects on the shared model execution path, which Dynamo
             # cannot construct, for +0.07%..+1.25%.
@@ -368,7 +375,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 torch.no_grad()(model.forward),
                 fullgraph=False,
                 dynamic=False,
-                backend=get_compiler_backend("npugraph_ex"),
+                backend=backend,
             )
         else:
             yield model.forward
