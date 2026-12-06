@@ -66,6 +66,7 @@ from sglang.srt.sampling.watermarking.redaction import (
     redact_watermark_secrets,
 )
 from sglang.srt.speculative.decoupled_spec_io import DecoupledSpecIpcConfig
+from sglang.srt.utils.log_utils import resolve_log_level
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_free_port_below_ephemeral,
@@ -794,7 +795,7 @@ def prepare_server_args(argv: list[str]) -> ServerArgs:
     # Set up basic logging before ServerArgs.__post_init__ so that
     # logger.info / logger.warning calls there are properly formatted.
     logging.basicConfig(
-        level=getattr(logging, raw_args.log_level.upper()),
+        level=resolve_log_level(raw_args.log_level),
         format="[%(asctime)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         force=True,
