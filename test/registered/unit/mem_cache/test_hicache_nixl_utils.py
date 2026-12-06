@@ -19,6 +19,7 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.nixl import nixl_utils
 from sglang.srt.mem_cache.storage.nixl.nixl_utils import (
     NixlBackendConfig,
+    NixlBackendSelection,
     NixlFileManager,
     host_page_align,
 )
@@ -581,6 +582,76 @@ class TestNixlBufferedIOProbe(CustomTestCase):
         # capability-raised processes.
         if os.access in os.supports_effective_ids:
             self.assertTrue(checked.call_args.kwargs["effective_ids"])
+
+
+class _FakeNixlAgent:
+    """Stands in for a real NIXL agent so backend selection can be tested without
+    the NIXL library, MinIO, or an Infinia cluster installed."""
+
+    def __init__(self, plugin_list):
+        self.plugin_list = plugin_list
+        self.created = None
+
+    def get_plugin_list(self):
+        return self.plugin_list
+
+    def create_backend(self, backend_name, initparams):
+        self.created = (backend_name, initparams)
+
+
+class TestNixlBackendSelection(CustomTestCase):
+    """OBJ and INFINIA are both object-based plugins, but only OBJ falls back to
+    the AWS_DEFAULT_BUCKET env var; INFINIA is configured entirely through its
+    own RED_* env vars / TOML section, so it must not require a bucket."""
+
+    def setUp(self):
+        os.environ.pop("AWS_DEFAULT_BUCKET", None)
+        self.addCleanup(os.environ.pop, "AWS_DEFAULT_BUCKET", None)
+
+    def test_auto_selects_infinia_when_no_file_or_obj_plugin_present(self):
+        agent = _FakeNixlAgent(["INFINIA"])
+        selection = NixlBackendSelection(plugin="auto")
+
+        self.assertTrue(selection.create_backend(agent))
+
+        self.assertEqual(selection.backend_name, "INFINIA")
+        self.assertEqual(selection.mem_type, "OBJ")
+        self.assertEqual(agent.created, ("INFINIA", {}))
+
+    def test_auto_prefers_obj_over_infinia(self):
+        agent = _FakeNixlAgent(["INFINIA", "OBJ"])
+        os.environ["AWS_DEFAULT_BUCKET"] = "auto-bucket"
+        selection = NixlBackendSelection(plugin="auto")
+
+        self.assertTrue(selection.create_backend(agent))
+
+        self.assertEqual(selection.backend_name, "OBJ")
+
+    def test_infinia_does_not_require_bucket(self):
+        """Unlike OBJ, selecting INFINIA must succeed with no bucket configured
+        and must not inject a 'bucket' initparam."""
+        agent = _FakeNixlAgent(["INFINIA"])
+        selection = NixlBackendSelection(plugin="INFINIA")
+
+        self.assertTrue(selection.create_backend(agent))
+
+        self.assertNotIn("bucket", agent.created[1])
+
+    def test_obj_without_bucket_env_fails(self):
+        agent = _FakeNixlAgent(["OBJ"])
+        selection = NixlBackendSelection(plugin="OBJ")
+
+        self.assertFalse(selection.create_backend(agent))
+        self.assertIsNone(agent.created)
+
+    def test_obj_uses_bucket_env_fallback(self):
+        os.environ["AWS_DEFAULT_BUCKET"] = "my-bucket"
+        agent = _FakeNixlAgent(["OBJ"])
+        selection = NixlBackendSelection(plugin="OBJ")
+
+        self.assertTrue(selection.create_backend(agent))
+
+        self.assertEqual(agent.created, ("OBJ", {"bucket": "my-bucket"}))
 
 
 if __name__ == "__main__":
