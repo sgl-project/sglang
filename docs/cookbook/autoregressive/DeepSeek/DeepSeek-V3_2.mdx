@@ -76,7 +76,7 @@ import { DeepSeekV32Deployment } from "/src/snippets/autoregressive/deepseek-v32
 
 ### 3.3 Ascend NPU Deployment
 
-This section describes a four-server A3 **2P2D** deployment: two independent prefill instances and two independent decode instances. Each instance occupies one server with 8 physical cards (16 dies), using a 16-rank process group (`--tp 16`). The complete deployment uses 32 physical cards (64 dies). Prefill uses **CP 16 EP 16**; decode uses ** DP 16 EP 16**. These are fixed per-instance settings, not parallelism across the four instances. Accuracy and performance results for this recipe are not included; validate both on the target cluster.
+This section describes a four-server A3 **2P2D** deployment: two independent prefill instances and two independent decode instances. Each instance occupies one server with 8 physical cards (16 dies), using a 16-rank process group (`--tp 16`). The complete deployment uses 32 physical cards (64 dies). Prefill uses **CP 16 / EP 16**; decode uses **attention DP 16 / EP 16**. These are fixed per-instance settings, not parallelism across the four instances. Accuracy and performance results for this recipe are not included; validate both on the target cluster.
 
 The checkpoint source reports a download size of 695 GB. One available checkpoint copy occupied 647 GB on disk; that measurement applies to that copy. Disk size alone does not establish device-memory fit. Each instance loads its own model, with MoE expert weights distributed over its 16 EP ranks; attention, dense layers, KV cache, and runtime buffers also consume device memory.
 
@@ -92,8 +92,8 @@ The following is the target configuration for the four-node 2P2D recipe.
 | --- | --- |
 | Hardware | Atlas 800T A3 ×4; 8 cards (16 dies) per node |
 | Deployment | 2 independent prefill instances + 2 independent decode instances; one server per instance |
-| Prefill parallelism | 16 ranks per instance; CP 16, EP 16 |
-| Decode parallelism | 16 ranks per instance; DP 16, EP 16 |
+| Prefill parallelism | 16 ranks per instance; CP 16 / EP 16 |
+| Decode parallelism | 16 ranks per instance; attention DP 16 / EP 16 |
 | Image | `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3` |
 | Checkpoint | DeepSeek-V3.2-W8A8; revision `8c4f13004d0742b650b9f2c51b751dbef7d0c1ee` |
 
@@ -101,8 +101,8 @@ The following is the target configuration for the four-node 2P2D recipe.
 
 | Role | Instances / servers | Cards / dies per instance | Parallelism per instance | Key features |
 | --- | --- | --- | --- | --- |
-| Prefill | 2 instances / 2 servers | 8 cards / 16 dies | CP 16 , EP 16 | DeepEP normal mode, INT8 dispatch, MTP (1 step) |
-| Decode | 2 instances / 2 servers | 8 cards / 16 dies | DP 16, EP 16 | DeepEP low-latency mode, NPU graph, MTP (3 steps) |
+| Prefill | 2 instances / 2 servers | 8 cards / 16 dies | CP 16 / EP 16 | DeepEP normal mode, INT8 dispatch, MTP (1 step) |
+| Decode | 2 instances / 2 servers | 8 cards / 16 dies | attention DP 16 / EP 16 | DeepEP low-latency mode, NPU graph, MTP (3 steps) |
 | Router | any host | — | — | `sglang_router` in PD mode, `cache_aware` policy |
 
 On A3, each physical card has two dies. DeepSeek-V3.2 is an MoE model: EP 16 partitions its expert weights, while CP 16 distributes prefill context and DP 16 distributes decode attention work (attention TP is 1). Both roles use `--moe-dense-tp-size 1`. See the [Ascend NPU glossary](../../../docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.

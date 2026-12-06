@@ -35,6 +35,12 @@ const exportsOf = (script) => Object.fromEntries([...script.matchAll(/^\s*export
 const unsets = (script) => [...script.matchAll(/^\s*unset (.+)$/gm)].flatMap((m) => m[1].trim().split(/\s+/)).sort();
 const hostSetup = (script) => lines(script).filter((line) => /^(echo performance|sysctl|source) /.test(line));
 
+// `bash` is not always runnable: on Windows it can be the WSL launcher with no
+// distro installed, which exits non-zero. Skip the execution tests in that case
+// instead of failing on a missing shell.
+const bashWorks = spawnSync('bash', ['-c', 'echo ok'], { encoding: 'utf8' }).status === 0;
+const shellTests = bashWorks ? {} : { skip: 'no runnable bash on PATH' };
+
 // Explicitly adapt the baseline to independent single-node instances with 16 dies each.
 const localize = (script, rank, role) => script
   .replaceAll('${MODEL_PATH}', '/path/to/DeepSeek-V3.2-W8A8')
@@ -141,7 +147,7 @@ const fill = (command) => command
   .replace(/<prefill-node(\d)-ip>/g, (_, n) => `10.0.0.${1 + Number(n)}`)
   .replace(/<decode-node(\d)-ip>/g, (_, n) => `10.0.1.${1 + Number(n)}`);
 
-test('every generated role shows placeholders and is valid Bash once they are replaced', () => {
+test('every generated role shows placeholders and is valid Bash once they are replaced', shellTests, () => {
   for (const command of allCommands()) {
     assert.match(command, /<prefill-node0-ip>/);
     const filled = fill(command);
@@ -151,7 +157,7 @@ test('every generated role shows placeholders and is valid Bash once they are re
   }
 });
 
-test('the real generated server scripts export the store URL and pass the expected argv', () => {
+test('the real generated server scripts export the store URL and pass the expected argv', shellTests, () => {
   const stubs = 'tee() { cat >/dev/null; }; sysctl() { :; }; source() { :; };\n'
     + 'python3() { printf "MF=%s\\n" "$ASCEND_MF_STORE_URL"; printf "%s\\n" "$@"; };\n';
   for (const [role, rank] of servers) {
@@ -180,7 +186,7 @@ test('A3 commands keep every line short enough to read in the command panel', ()
   }
 });
 
-test('the Router shell passes all four independent workers and both bootstrap ports', () => {
+test('the Router shell passes all four independent workers and both bootstrap ports', shellTests, () => {
   const stub = 'python() { printf "%s\\n" "$@"; };\n';
   const result = spawnSync('bash', ['-c', stub + fill(node('router'))], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
