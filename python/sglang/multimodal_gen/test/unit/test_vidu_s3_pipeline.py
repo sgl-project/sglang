@@ -24,6 +24,32 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.v
 )
 
 
+def test_swiglu_preserves_layout_and_output_precision(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import layers
+
+    gate = layers.BitExactFusionGate("test Vidu S3 SwiGLU", per_signature=True)
+    monkeypatch.setattr(layers, "_SWIGLU", gate)
+    use_cuda = torch.version.cuda is not None and torch.cuda.is_available()
+    device = "cuda" if use_cuda else "cpu"
+    for width, offset, dtype in (
+        (8, 0, torch.bfloat16),
+        (16, 1, torch.bfloat16),
+        (16, 0, torch.float32),
+        (16, 0, torch.bfloat16),
+    ):
+        storage = torch.linspace(-4, 4, 4 * width + offset, device=device)
+        packed = storage.to(torch.bfloat16)[offset:].reshape(2, 2 * width)
+        lhs, rhs = packed.chunk(2, dim=-1)
+        expected = (torch.nn.functional.silu(lhs.float()) * rhs.float()).to(dtype)
+        actual = layers._swiglu(packed, dtype)
+        assert actual.dtype == dtype
+        assert torch.equal(actual, expected)
+        assert not gate.disabled
+        assert gate.verified == (
+            use_cuda and width == 16 and offset == 0 and dtype == torch.bfloat16
+        )
+
+
 def test_native_root_without_diffusers_metadata(tmp_path):
     (tmp_path / "refiner").mkdir()
     (tmp_path / "model_index.json").write_text(

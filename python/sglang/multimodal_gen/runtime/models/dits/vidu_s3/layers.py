@@ -10,7 +10,40 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
 from .quantized import Int8Linear
+
+logger = init_logger(__name__)
+_SWIGLU = BitExactFusionGate("Vidu S3 FP32 SwiGLU", per_signature=True)
+
+
+def _swiglu(packed: Tensor, dtype: torch.dtype) -> Tensor:
+    def eager() -> Tensor:
+        gate, up = packed.chunk(2, dim=-1)
+        return (F.silu(gate.float()) * up.float()).to(dtype)
+
+    if (
+        packed.is_cuda
+        and torch.version.hip is None
+        and packed.dtype == dtype == torch.bfloat16
+        and not packed.requires_grad
+        and not torch.compiler.is_compiling()
+        and packed.is_contiguous()
+        and packed.shape[-1] % 32 == 0
+        and packed.storage_offset() % 16 == 0
+        and 0 < packed.numel() < (1 << 31)
+    ):
+        from sglang.kernels.ops.activation.activation import silu_and_mul_with_fp32_gate
+
+        return _SWIGLU.run(
+            lambda: silu_and_mul_with_fp32_gate(packed),
+            eager,
+            sig=(packed.device, packed.shape[-1]),
+            logger=logger,
+        )
+    return eager()
 
 
 class ViduS3BackboneBlock(nn.Module):
@@ -125,8 +158,7 @@ class GatedMLP(nn.Module):
                 )
 
     def forward(self, x: Tensor) -> Tensor:
-        gate, up = self.linear_fc1(x).chunk(2, dim=-1)
-        hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
+        hidden = _swiglu(self.linear_fc1(x), x.dtype)
         if self.tp_group is None:
             return self.linear_fc2(hidden)
         # Round only after combining the partial products of the INT8 K groups.
