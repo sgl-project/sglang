@@ -3,7 +3,7 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
@@ -191,6 +191,169 @@ class TestSharedExpertTransport(CustomTestCase):
             expected.append(("join", auxiliary))
         self.assertEqual(events, expected)
         torch.testing.assert_close(result, torch.tensor([[27.0]]))
+
+
+class TestSharedExpertReduction(CustomTestCase):
+    def _transport(self, shared, mode, reduce_scatter):
+        stage = moe_transport.MoeRowTransport.__new__(moe_transport.MoeRowTransport)
+        stage.batch = SimpleNamespace(forward_mode=mode)
+        stage.dp_return = reduce_scatter
+        stage._use_cp = stage._use_tp_attn_a2a_scatter = False
+        stage._use_tp_moe_gather = True
+        stage._a2a_scatter_chunks = None
+        stage._shared_local = shared
+        stage._shared_local_stream = object()
+        stage._shared_local_input = object()
+        return stage
+
+    def test_reference_add_order_for_padded_decode_and_idle_ranks(self):
+        counts = [0, 0, 3, 0, 0, 2, 0, 1]
+        width = 4
+        rows = len(counts) * width
+        dtype = torch.bfloat16
+        # Distinct values identify each row. Column 0 exposes BF16 rounding:
+        # (1 + 2^-9) - 1 == 0, but (1 - 1) + 2^-9 == 2^-9.
+        shared = torch.stack(
+            (torch.full((rows,), 2**-9), torch.arange(rows, dtype=torch.float32)),
+            dim=1,
+        ).to(dtype)
+        partials = torch.zeros(len(counts), rows, 2, dtype=dtype)
+        partials[0, :, 0] = 1
+        partials[1, :, 0] = -1
+        reference = (partials[0] + shared) + partials[1]
+        self.assertFalse(torch.equal(reference, (partials[0] + partials[1]) + shared))
+
+        before_reduction = []
+        for rank, count in enumerate(counts):
+            with self.subTest(rank=rank, live_rows=count):
+                local = shared.narrow(0, rank * width, width)
+                mode = ForwardMode.DECODE if count else ForwardMode.IDLE
+                stage = self._transport(local, mode, object())
+                events = []
+                stream = stage._shared_local_stream
+                main = Mock()
+                main.wait_stream.side_effect = lambda other: events.append(
+                    ("wait", other)
+                )
+
+                def gather(destination, source, batch):
+                    self.assertIs(source, local)
+                    self.assertIs(batch, stage.batch)
+                    events.append(("gather", rank))
+                    destination.copy_(shared)
+
+                def reduce_scatter(value, batch, op):
+                    self.assertIs(op, stage.dp_return)
+                    self.assertIs(batch, stage.batch)
+                    events.append(("return", rank))
+                    before_reduction.append(value.clone())
+                    # Sentinel detects any second addition following the return.
+                    return torch.zeros_like(local)
+
+                with (
+                    patch.object(moe_transport, "_is_cuda", True),
+                    patch.object(
+                        moe_transport, "get_is_capture_mode", return_value=True
+                    ),
+                    patch.object(
+                        moe_transport, "is_in_breakable_cuda_graph", return_value=False
+                    ),
+                    patch.object(
+                        moe_transport,
+                        "is_in_tc_piecewise_cuda_graph",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        torch.Tensor,
+                        "is_cuda",
+                        new_callable=PropertyMock,
+                        return_value=True,
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=True
+                    ),
+                    patch.object(torch.cuda, "current_stream", return_value=main),
+                    patch.object(
+                        moe_transport,
+                        "get_parallel",
+                        return_value=SimpleNamespace(tp_rank=rank),
+                    ),
+                    patch.object(
+                        moe_transport, "dp_gather_replicate", side_effect=gather
+                    ),
+                    patch.object(
+                        moe_transport, "return_to_dp_local", side_effect=reduce_scatter
+                    ),
+                ):
+                    returned = stage.return_output(partials[rank])
+                self.assertEqual(
+                    events, [("wait", stream), ("gather", rank), ("return", rank)]
+                )
+                self.assertTrue(torch.equal(returned, torch.zeros_like(local)))
+                expected = partials[rank] + shared if rank == 0 else partials[rank]
+                self.assertTrue(torch.equal(before_reduction[-1], expected))
+
+        total = before_reduction[0]
+        for partial in before_reduction[1:]:
+            total = total + partial
+        self.assertTrue(torch.equal(total, reference))
+
+    def test_other_modes_and_scatter_only_keep_the_local_add(self):
+        # Only ordinary, full-graph decode with a pending sum gets a gather.
+        for mode, capture, breakable, piecewise, needs_sum in (
+            (ForwardMode.TARGET_VERIFY, True, False, False, True),
+            (ForwardMode.DECODE, False, False, False, True),
+            (ForwardMode.DECODE, True, True, False, True),
+            (ForwardMode.DECODE, True, False, True, True),
+            (ForwardMode.DECODE, True, False, False, False),
+        ):
+            with self.subTest(
+                mode=mode,
+                capture=capture,
+                breakable=breakable,
+                piecewise=piecewise,
+                needs_sum=needs_sum,
+            ):
+                shared = torch.tensor([[3.0]])
+                routed = torch.tensor([[2.0]])
+                stage = self._transport(shared, mode, object() if needs_sum else None)
+                stream = stage._shared_local_stream
+                main = Mock()
+                with (
+                    patch.object(moe_transport, "_is_cuda", True),
+                    patch.object(
+                        torch.Tensor,
+                        "is_cuda",
+                        new_callable=PropertyMock,
+                        return_value=True,
+                    ),
+                    patch.object(
+                        moe_transport, "get_is_capture_mode", return_value=capture
+                    ),
+                    patch.object(
+                        moe_transport,
+                        "is_in_breakable_cuda_graph",
+                        return_value=breakable,
+                    ),
+                    patch.object(
+                        moe_transport,
+                        "is_in_tc_piecewise_cuda_graph",
+                        return_value=piecewise,
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=capture
+                    ),
+                    patch.object(torch.cuda, "current_stream", return_value=main),
+                    patch.object(moe_transport, "dp_gather_replicate") as gather,
+                    patch.object(
+                        moe_transport, "return_to_dp_local", return_value=routed
+                    ) as scatter,
+                ):
+                    result = stage.return_output(routed)
+                gather.assert_not_called()
+                scatter.assert_called_once_with(routed, stage.batch, stage.dp_return)
+                main.wait_stream.assert_called_once_with(stream)
+                self.assertTrue(torch.equal(result, routed + shared))
 
 
 if __name__ == "__main__":

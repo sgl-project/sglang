@@ -168,7 +168,7 @@ class MoeRowTransport(ComputeTransport):
         )
         mlp_reduce_scatter = _use_cp or dp_return is not None
         # A replicated shared expert can run on local rows before the gather;
-        # its output is added after returning the routed experts' local slice.
+        # its output follows the reduction chosen at the stage boundary.
         _shared_local = None
         self._shared_local_input = None
         self._shared_local_stream = None
@@ -312,6 +312,29 @@ class MoeRowTransport(ComputeTransport):
             else:
                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:
+            # With a boundary reduce-scatter the reference sums R0 + S first.
+            # Preserve that BF16 addition order with the shared rows already
+            # computed on their owners. Each rank enters the captured collective.
+            if (
+                _shared_local is not None
+                and self.dp_return is not None
+                and forward_batch.forward_mode.is_decode_or_idle()
+                and _is_cuda
+                and _shared_local.is_cuda
+                and get_is_capture_mode()
+                and not is_in_breakable_cuda_graph()
+                and not is_in_tc_piecewise_cuda_graph()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                if self._shared_local_stream is not None:
+                    torch.cuda.current_stream().wait_stream(self._shared_local_stream)
+                    self._shared_local_input = None
+                    self._shared_local_stream = None
+                gathered_shared = torch.empty_like(hidden_states)
+                dp_gather_replicate(gathered_shared, _shared_local, forward_batch)
+                if get_parallel().tp_rank == 0:
+                    hidden_states = hidden_states + gathered_shared
+                _shared_local = None
             hidden_states = return_to_dp_local(
                 hidden_states, forward_batch, self.dp_return
             )
