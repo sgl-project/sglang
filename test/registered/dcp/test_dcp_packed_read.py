@@ -4,9 +4,8 @@
    must be element-identical to ``packed_row_of`` (the per-position reference)
    for every prefix length / dcp size / chunk count combination probed,
    including the -1 pad sentinels and the extend tail.
-2. Admission: ``dcp_packed_read_plan`` is the packed read's only switch, so
-   every refusal must fall back to the permuting path, and the decision is
-   cached per forward so all layers agree on one path.
+2. Admission: the per-forward planner selects packed, position-ordered,
+   or query gathering before any layer reads the plan.
 3. Chunked gather protocol: ``dcp_issue_gather_chunks`` must order every
    sub-collective's completion before the caller consumes the prefix or
    records its ready event, and chunks == 1 must stay synchronous.
@@ -27,9 +26,11 @@ import torch
 from sglang.srt.hardware_backend.npu import dcp_extend_gather
 from sglang.srt.hardware_backend.npu.attention import dcp_memory
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+    DcpExtendGatherPlan,
+    NPUDecodeContextParallelMetadata,
+    build_dcp_extend_gather_plan,
     dcp_issue_gather_chunks,
     dcp_packed_kv_lens,
-    dcp_packed_read_plan,
 )
 from sglang.srt.layers.dcp import layout
 from sglang.srt.layers.dcp.layout import (
@@ -44,60 +45,51 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestPackedRowOf(unittest.TestCase):
-    def test_scalar_matches_layout_per_position(self):
-        for prefix_len, extend_len, dcp_size in [
-            (64, 16, 1),
-            (65, 16, 2),
-            (64, 16, 4),
-            (67, 5, 8),
-            (128, 1, 8),
-            (1, 1, 4),
-        ]:
-            plan = plan_dcp_packed_read(prefix_len, extend_len, dcp_size)
-            for chunks in {1, plan.chunks, 3}:
-                if chunks != 1 and chunks > plan.send_rows:
-                    chunks = max(1, plan.send_rows)
-                mine = DcpPackedReadPlan(
-                    prefix_len=plan.prefix_len,
-                    extend_len=plan.extend_len,
-                    dcp_size=plan.dcp_size,
-                    send_rows=plan.send_rows,
-                    gathered_rows=plan.gathered_rows,
-                    rows=plan.rows,
-                    chunks=chunks,
+    def test_remap_reads_page_interleaved_collective_output(self):
+        for prefix_len, dcp_size, interleave in (
+            (65, 2, 1),
+            (300, 4, 4),
+            (2048, 16, 128),
+            (2049, 16, 128),
+            (2175, 16, 128),
+            (6007, 16, 128),
+        ):
+            extend_len = 11
+            plan = plan_dcp_packed_read(prefix_len, extend_len, dcp_size, interleave)
+            # Build each rank's actual send rows by streaming each page run
+            # to its owner. Distinct position tags catch wrong reads or padding.
+            sends = [[] for _ in range(dcp_size)]
+            for page, start in enumerate(range(0, prefix_len, interleave)):
+                sends[page % dcp_size].extend(
+                    range(start, min(start + interleave, prefix_len))
                 )
-                for pos in list(range(-2, prefix_len + extend_len + 2)) + [-1]:
+            self.assertEqual(plan.local_lens, tuple(map(len, sends)))
+            self.assertEqual(plan.send_rows, max(map(len, sends)))
+            for send in sends:
+                send.extend([-99] * (plan.send_rows - len(send)))
+            for chunks in {1, plan.chunks}:
+                with self.subTest(
+                    prefix_len=prefix_len, chunks=chunks, interleave=interleave
+                ):
+                    plan = plan._replace(chunks=chunks)
+                    chunk_size, remainder = divmod(plan.send_rows, chunks)
+                    packed = []
+                    for chunk in range(chunks):
+                        start = chunk * chunk_size
+                        end = start + chunk_size
+                        if chunk == chunks - 1:
+                            end += remainder
+                        for send in sends:
+                            packed.extend(send[start:end])
+                    expected = torch.arange(prefix_len + extend_len, dtype=torch.int32)
+                    packed.extend(range(prefix_len, prefix_len + extend_len))
+                    packed = torch.tensor(packed, dtype=expected.dtype)
+                    rows = remap_topk_to_packed(expected.unsqueeze(0), plan).flatten()
+                    self.assertTrue(torch.equal(packed[rows.long()], expected))
                     self.assertEqual(
-                        packed_row_of(pos, mine),
-                        self._reference_row_of(pos, mine),
-                        f"prefix={prefix_len} ext={extend_len} dcp={dcp_size} "
-                        f"chunks={chunks} pos={pos}",
+                        rows.tolist(),
+                        [packed_row_of(p, plan) for p in expected.tolist()],
                     )
-
-    @staticmethod
-    def _reference_row_of(pos, plan):
-        """Independent brute-force reference: replay the gather layout.
-
-        Rank r sends local rows [0, local_r) where local_r = prefix//C + (r <
-        prefix%C), zero-padded to send_rows; the rank-major gather lands rank
-        r's local row i at r*send_rows + i. Chunked layouts fill chunk-major
-        blocks instead. Extend rows follow the gathered prefix.
-        """
-        if pos < 0:
-            return pos
-        if pos >= plan.prefix_len:
-            return plan.gathered_rows + (pos - plan.prefix_len)
-        c = plan.dcp_size
-        r = pos % c
-        i = pos // c
-        if plan.chunks == 1:
-            return r * plan.send_rows + i
-        q, rem = divmod(plan.send_rows, plan.chunks)
-        n = plan.chunks
-        k = min(i // q, n - 1) if q > 0 else n - 1
-        j = i - k * q
-        sk = q + rem if k == n - 1 else q
-        return c * (k * q) + r * sk + j
 
 
 class TestRemapTopkToPacked(unittest.TestCase):
@@ -155,76 +147,75 @@ class TestPlanSizes(unittest.TestCase):
         self.assertEqual(plan.chunks, 1)
 
 
-_DCP4 = SimpleNamespace(dcp_size=4)
-
-
-def _packed_forward_batch(prefix_lens, extend_lens, *, crop_free=True):
-    md = SimpleNamespace(
-        packed_read_plan=None,
-        packed_read_plan_done=False,
-        extend_crop_free=crop_free,
-        packed_kv_lens=None,
-    )
-    return SimpleNamespace(
-        attn_dcp_metadata=md,
-        extend_prefix_lens_cpu=prefix_lens,
-        extend_seq_lens_cpu=extend_lens,
-    )
-
-
 class TestPackedReadAdmission(unittest.TestCase):
-    def test_single_request_crop_free_accepts_and_caches(self):
-        fb = _packed_forward_batch([100], [10])
-        with patch.object(dcp_extend_gather, "get_parallel", return_value=_DCP4):
-            plan = dcp_packed_read_plan(fb, index_topk=2048)
-        self.assertIsNotNone(plan)
-        self.assertEqual(
-            (plan.prefix_len, plan.extend_len, plan.dcp_size), (100, 10, 4)
+    def _plan(
+        self,
+        prefix_lens,
+        extend_lens,
+        *,
+        crop_free=True,
+        prefill_cp=False,
+        mode_extend=True,
+    ):
+        metadata = NPUDecodeContextParallelMetadata(extend_crop_free=crop_free)
+        batch = SimpleNamespace(
+            attn_dcp_metadata=metadata,
+            extend_prefix_lens_cpu=prefix_lens,
+            extend_seq_lens_cpu=extend_lens,
+            forward_mode=SimpleNamespace(
+                is_extend=lambda: mode_extend, is_target_verify=lambda: False
+            ),
         )
-        # Resolve-once: a later call this forward returns the cached plan even
-        # though the batch metadata moved -- every layer takes the same path.
-        fb.extend_prefix_lens_cpu = [200]
-        self.assertIs(dcp_packed_read_plan(fb, index_topk=2048), plan)
+        with (
+            patch.object(
+                dcp_extend_gather,
+                "get_parallel",
+                return_value=SimpleNamespace(dcp_size=4, dcp_rank=0),
+            ),
+            patch.object(
+                dcp_extend_gather, "dsa_use_prefill_cp", return_value=prefill_cp
+            ),
+        ):
+            metadata.extend_gather_plan = build_dcp_extend_gather_plan(
+                batch, interleave_size=128, device=torch.device("cpu")
+            )
+        return batch
 
-    def test_refusals_fall_back(self):
-        cases = [
-            ("multi_request", _packed_forward_batch([100, 50], [10, 5]), 2048),
-            ("no_topk", _packed_forward_batch([100], [10]), None),
-            ("no_cpu_lens", _packed_forward_batch(None, [10]), 2048),
-            ("crop_needed", _packed_forward_batch([100], [10], crop_free=False), 2048),
-        ]
-        for name, fb, topk in cases:
-            with self.subTest(name=name):
-                with patch.object(
-                    dcp_extend_gather, "get_parallel", return_value=_DCP4
-                ):
-                    self.assertIsNone(dcp_packed_read_plan(fb, topk))
-
-    def test_fp8_store_refuses(self):
-        # Patching the detection helper, not the pool: what needs pinning is
-        # the wiring (FP8 store -> permuting fallback), the detection itself
-        # is a getattr on a live pool.
-        fb = _packed_forward_batch([100], [10])
-        with patch.object(dcp_extend_gather, "_dsa_kv_store_is_fp8", return_value=True):
-            with patch.object(dcp_extend_gather, "get_parallel", return_value=_DCP4):
-                self.assertIsNone(dcp_packed_read_plan(fb, index_topk=2048))
-
-    def test_refusal_is_cached_for_the_forward(self):
-        # A forward that refused (here: no top-k yet) must stay refused when a
-        # later layer holds one -- resolving late would leave earlier layers'
-        # top-k unremapped while later layers read a packed buffer.
-        fb = _packed_forward_batch([100], [10])
-        with patch.object(dcp_extend_gather, "get_parallel", return_value=_DCP4):
-            self.assertIsNone(dcp_packed_read_plan(fb, index_topk=None))
-            self.assertIsNone(dcp_packed_read_plan(fb, index_topk=2048))
-
-    def test_kv_lens_built_once(self):
-        fb = _packed_forward_batch([100], [10])
-        with patch.object(dcp_extend_gather, "get_parallel", return_value=_DCP4):
-            plan = dcp_packed_read_plan(fb, index_topk=2048)
-        lens = dcp_packed_kv_lens(fb, plan, torch.device("cpu"))
+    def test_single_request_uses_page_interleave_without_permutation_plan(self):
+        with patch.object(
+            dcp_extend_gather, "plan_dcp_extend_gather"
+        ) as build_permutation:
+            batch = self._plan([2049], [10])
+        build_permutation.assert_not_called()
+        plan = batch.attn_dcp_metadata.extend_gather_plan
+        self.assertIsInstance(plan, DcpPackedReadPlan)
+        self.assertEqual(
+            (plan.interleave_size, plan.local_lens), (128, (513, 512, 512, 512))
+        )
+        lens = dcp_packed_kv_lens(batch, plan, torch.device("cpu"))
         self.assertEqual(lens.tolist(), [plan.rows])
-        self.assertIs(dcp_packed_kv_lens(fb, plan, torch.device("cpu")), lens)
+        self.assertIs(dcp_packed_kv_lens(batch, plan, torch.device("cpu")), lens)
+
+    def test_multi_request_short_prefix_and_no_prefix_use_position_order(self):
+        for prefixes, extends, crop_free in (
+            ([4096, 4096], [10, 5], True),
+            ([1024], [10], False),
+            ([0], [10], True),
+        ):
+            with self.subTest(prefixes=prefixes, extends=extends, crop_free=crop_free):
+                batch = self._plan(prefixes, extends, crop_free=crop_free)
+                self.assertIsInstance(
+                    batch.attn_dcp_metadata.extend_gather_plan, DcpExtendGatherPlan
+                )
+
+    def test_prefill_cp_non_extend_and_missing_lengths_skip_kv_gather(self):
+        for batch in (
+            self._plan([4096], [10], prefill_cp=True),
+            self._plan([4096], [10], mode_extend=False),
+            self._plan(None, [10]),
+            self._plan([4096], None),
+        ):
+            self.assertIsNone(batch.attn_dcp_metadata.extend_gather_plan)
 
 
 class _DelayedGroup:
@@ -274,7 +265,9 @@ class TestPackedGatherCompletion(unittest.TestCase):
 
 
 class TestRuntimeReserve(unittest.TestCase):
-    def reserve(self, *, ep=1, streamed=False, prefill_requests=1, dcp=16):
+    def reserve(
+        self, *, ep=1, streamed=False, kv_element_size=2, dcp=16, context_tokens=1048576
+    ):
         projection = torch.empty(1, dtype=torch.bfloat16)
         layer = SimpleNamespace(
             use_dsa=True,
@@ -288,8 +281,8 @@ class TestRuntimeReserve(unittest.TestCase):
             return dcp_memory.runtime_gather_reserve_bytes(
                 SimpleNamespace(modules=lambda: [layer]),
                 8192,
-                context_tokens=1048576,
-                prefill_requests=prefill_requests,
+                context_tokens=context_tokens,
+                kv_element_size=kv_element_size,
             )
 
     def test_streamed_projection_still_reserves_runtime_storage(self):
@@ -304,11 +297,17 @@ class TestRuntimeReserve(unittest.TestCase):
         # TP-sixteenth: using attn_tp_size here under-reserves the gather.
         self.assertGreater(self.reserve(dcp=2), self.reserve(dcp=16))
 
-    def test_multi_request_extends_hold_two_prefix_copies(self):
-        # Single-request extends admit the packed read (one prefix copy); with
-        # more requests the generic layout needs the contiguous output plus the
-        # rank-major scratch, so the reserve more than doubles.
-        self.assertGreater(self.reserve(prefill_requests=2), 2 * self.reserve())
+    def test_reserve_covers_two_padded_slots_and_local_sends(self):
+        context = 2048
+        kv_row_bytes = (512 + 64) * 2
+        staging = 2 * 8192 * 7168 * 2
+        packed = 2 * (context + 15 * 128) * kv_row_bytes
+        sends = 4 * 128 * kv_row_bytes
+        self.assertEqual(self.reserve(context_tokens=context), staging + packed + sends)
+        self.assertEqual(
+            self.reserve(context_tokens=context, kv_element_size=4),
+            staging + 2 * (packed + sends),
+        )
 
 
 if __name__ == "__main__":

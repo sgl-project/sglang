@@ -73,7 +73,7 @@ class DcpExtendGatherPlan(NamedTuple):
 class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
     # Set once per forward by build_dcp_extend_gather_plan and only read by the
     # layers. None means this forward takes the query gather instead.
-    extend_gather_plan: Optional[DcpExtendGatherPlan] = None
+    extend_gather_plan: Optional[DcpExtendGatherPlan | DcpPackedReadPlan] = None
     # The current layer's gathered (latent, rope) KV. NPU keeps the two apart
     # in the pool and in npu_sparse_flash_attention, so not dcp_kv_buffer.
     extend_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -81,14 +81,11 @@ class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
     # 0), computed once at prepare: only when every prefix reaches index_topk.
     # The token shard, the packed read and the sparse operator read it.
     extend_crop_free: bool = False
-    # The packed-read path runs its once-per-forward write plan on the first
-    # layer; this records that it has.
-    packed_write_planned: bool = False
-    # DcpPackedReadPlan for this forward, owned by dcp_packed_read_plan below.
-    # None = packed read not applicable.
-    packed_read_plan: Optional[DcpPackedReadPlan] = None
-    # True once packed_read_plan has been computed for this forward.
-    packed_read_plan_done: bool = False
+    # The next packed prefix and the event that makes it readable.
+    packed_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor, torch.Event]] = None
+    packed_started: bool = False
+    # Keep logical positions for index sharing and reuse their packed mapping.
+    packed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
     # Cached rank-major kv lens for the packed read; see dcp_packed_kv_lens.
     packed_kv_lens: Optional[torch.Tensor] = None
 
@@ -187,7 +184,7 @@ def build_dcp_extend_gather_plan(
     forward_batch: "ForwardBatch",
     interleave_size: int,
     device: torch.device,
-) -> Optional[DcpExtendGatherPlan]:
+) -> Optional[DcpExtendGatherPlan | DcpPackedReadPlan]:
     """This rank's plan if this forward gathers the prefix KV, else None.
 
     The one place that decides per forward; the layers only test the result,
@@ -199,12 +196,26 @@ def build_dcp_extend_gather_plan(
         not mode.is_extend()
         or mode.is_target_verify()
         or dsa_use_prefill_cp(forward_batch)
+        or not forward_batch.extend_seq_lens_cpu
+        or forward_batch.extend_prefix_lens_cpu is None
     ):
         return None
     parallel = get_parallel()
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    metadata = forward_batch.attn_dcp_metadata
+    if (
+        isinstance(metadata, NPUDecodeContextParallelMetadata)
+        and metadata.extend_crop_free
+        and len(extend_lens) == len(prefix_lens) == 1
+        and prefix_lens[0] > 0
+    ):
+        return plan_dcp_packed_read(
+            prefix_lens[0], extend_lens[0], parallel.dcp_size, interleave_size
+        )
     plan = plan_dcp_extend_gather(
-        forward_batch.extend_prefix_lens_cpu,
-        forward_batch.extend_seq_lens_cpu,
+        prefix_lens,
+        extend_lens,
         parallel.dcp_size,
         parallel.dcp_rank,
         DCP_EXTEND_GATHER_PIECE_ROWS,
@@ -351,96 +362,6 @@ def _dcp_extend_gather_piece(
     )
 
 
-def _dsa_kv_store_is_fp8() -> bool:
-    """Whether the active DSA KV pool stores FP8 (``dsa_kv_cache_store_fp8`` /
-    MXFP8). The packed single-record read does not support it: under the FP8
-    store ``get_mla_kv_buffer`` returns the packed uint8 view with ``rope=None``,
-    which the packed path's ``_pad_dcp_packed_send`` cannot consume. A plan probe
-    can run outside a forward; that means "not FP8" and the other refusals apply.
-    """
-    from sglang.srt.model_executor.forward_context import (
-        get_token_to_kv_pool,
-        has_forward_context,
-    )
-
-    return has_forward_context() and get_token_to_kv_pool().dsa_kv_cache_store_fp8
-
-
-def dcp_packed_read_plan(
-    forward_batch: "ForwardBatch", index_topk: Optional[int]
-) -> Optional[DcpPackedReadPlan]:
-    """This forward's packed-buffer plan, or None to keep the permuting path.
-
-    Resolved once per forward and cached on the NPU DCP metadata. It lives here,
-    beside the metadata it caches on, rather than in the NPU model module,
-    because BOTH the model (to fill the buffer and remap the top-k) and the
-    attention backend (to set the operator's KV length and drop its causal
-    crop) have to agree on it, and a backend importing a model module inverts
-    the layering.
-
-    Every refusal is logged once. A silent refusal here would look exactly like
-    a feature that is on and doing nothing.
-    """
-    md = forward_batch.attn_dcp_metadata
-    if md.packed_read_plan_done:
-        return md.packed_read_plan
-
-    plan = None
-    extend_lens = forward_batch.extend_seq_lens_cpu
-    prefix_lens = forward_batch.extend_prefix_lens_cpu
-    if _dsa_kv_store_is_fp8():
-        # FP8 DSA KV store (dsa_kv_cache_store_fp8 / MXFP8): the packed
-        # single-record read is not supported for it (get_mla_kv_buffer returns
-        # rope=None). The permuting path handles FP8 (it packs uint8 and the
-        # backend's quant branch dequants), so decline to that fallback -- the
-        # v1 packed-read refusal, re-expressed as a plan admission.
-        print_info_once(
-            "DCP packed read is off: the DSA KV is stored in FP8 "
-            "(dsa_kv_cache_store_fp8); the packed single-record read is not "
-            "supported for it, so the permuting path is used"
-        )
-    elif index_topk is None:
-        # No top-k to measure, so the causal bound below cannot be checked.
-        # Refuse, and CACHE the refusal: a forward has to take one path the
-        # whole way down. Resolving later would leave earlier layers' top-k
-        # unremapped while later layers read a packed buffer.
-        print_info_once(
-            "DCP packed read is off: this forward reached the extend gather "
-            "with no top-k, so the causal bound cannot be checked"
-        )
-    elif not extend_lens or prefix_lens is None:
-        print_info_once("DCP packed read is off: no CPU length metadata on this extend")
-    elif len(extend_lens) != 1:
-        # ONE REQUEST, for the layout reason in DcpPackedReadPlan: the
-        # all-gather is rank-major over the WHOLE send, so with two requests a
-        # request's rows land in dcp_size separate blocks and the operator's
-        # cumulative actual_seq_lengths_kv cannot describe them. The permuting
-        # path handles those.
-        print_info_once(
-            f"DCP packed read is off for multi-request extends "
-            f"({len(extend_lens)} requests here); the all-gather is rank-major "
-            "over the whole send, so no request is contiguous in it"
-        )
-    elif not md.extend_crop_free:
-        # Computed once at prepare (dcp_extend_crop_free); it has already
-        # logged which request fell short.
-        print_info_once(
-            "DCP packed read is off: this chunk needs the operator's causal "
-            "crop, and the packed layout cannot use one"
-        )
-    else:
-        plan = plan_dcp_packed_read(
-            prefix_lens[0], extend_lens[0], get_parallel().dcp_size
-        )
-        print_info_once(
-            "DCP packed read is ON: the sparse operator reads the all-gather's "
-            "own rank-major output and the top-k is remapped instead"
-        )
-    md.packed_read_plan = plan
-    md.packed_read_plan_done = True
-    return plan
-
-
 def dcp_packed_kv_lens(forward_batch, plan: DcpPackedReadPlan, device) -> torch.Tensor:
     """The operator's ``actual_seq_lengths_kv`` for a packed read, built once.
 
@@ -474,7 +395,7 @@ def _dcp_all_gather_async(group, out: torch.Tensor, send: torch.Tensor):
 
 def dcp_issue_gather_chunks(
     group, out: torch.Tensor, send: torch.Tensor, plan: DcpPackedReadPlan
-):
+) -> None:
     """Fill ``out``'s prefix region with the all-gather of ``send``.
 
     D2v2: ``plan.chunks > 1`` issues one sub-all-gather per chunk instead of
@@ -491,13 +412,13 @@ def dcp_issue_gather_chunks(
     roughly 1-2 ms leave the inter-collective windows in which that work runs.
     See _DCP_GATHER_CHUNKS in layers/dcp/layout.py for the measurement.
 
-    Order every chunk's completion before the caller consumes the prefix or
-    records its ready event; communication may use a separate backend stream.
+    Wait for each chunk on the calling stream before it records the ready
+    event. HCCL's default wait enqueues a completion dependency on that stream.
     """
     c = plan.dcp_size
     if plan.chunks <= 1:
         group.all_gather_into_tensor(out[: plan.gathered_rows], send)
-        return ()
+        return
     q, rem = divmod(plan.send_rows, plan.chunks)
     n = plan.chunks
     works = []
@@ -513,4 +434,3 @@ def dcp_issue_gather_chunks(
     for work in works:
         if work is not None:
             work.wait()
-    return tuple(works)
