@@ -16,7 +16,7 @@ class _FakeVideos:
 
     def list(self):
         return SimpleNamespace(
-            data=[SimpleNamespace(id="request-id", status="completed")]
+            data=[SimpleNamespace(id="request-id", status="completed", progress=100)]
         )
 
     def download_content(self, *, video_id):
