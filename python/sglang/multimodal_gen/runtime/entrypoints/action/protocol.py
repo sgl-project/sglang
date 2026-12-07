@@ -514,7 +514,7 @@ def action_generation_response(
     data = []
     for input_index, action_values in enumerate(action_array):
         action_shape = list(action_values.shape)
-        if not preserve_numpy:
+        if not preserve_numpy or isinstance(actions, list):
             action_values = action_values.tolist()
         action = {
             "type": "continuous",

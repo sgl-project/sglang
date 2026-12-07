@@ -288,8 +288,10 @@ def action_client(monkeypatch):
 
     async def forward(req):
         # Echo the observation as one action so the wire test checks both directions.
-        state = np.asarray(req.sampling_params.state, dtype=np.float32)
-        output = {"request_id": req.request_id, "actions": state[None, :]}
+        actions = np.asarray(req.sampling_params.state, dtype=np.float32)[None, :]
+        if req.sampling_params.output_format == "list":
+            actions = actions.tolist()
+        output = {"request_id": req.request_id, "actions": actions}
         return SimpleNamespace(output=[output])
 
     monkeypatch.setattr(protocol.async_scheduler_client, "forward", forward)
@@ -335,6 +337,22 @@ def test_action_http_client_formats(action_client):
     assert reply.status_code == 200
     assert reply.headers["content-type"] == "application/msgpack"
     _assert_binary_action(msgpack.unpackb(reply.content)["actions"], state)
+
+
+def test_action_msgpack_envelope_preserves_list_output(action_client):
+    state = [1.25, -2.5]
+    payload = _observation("msgpack-list", state)
+    payload["runtime"] = {"output_format": "list"}
+    reply = action_client.post(
+        "/v1/actions/generations",
+        content=msgpack.packb(payload),
+        headers={
+            "Content-Type": "application/msgpack",
+            "Accept": "application/msgpack",
+        },
+    )
+    assert reply.status_code == 200
+    assert msgpack.unpackb(reply.content)["data"][0]["action"]["values"] == [state]
 
 
 def test_action_realtime_client_session(action_client):
