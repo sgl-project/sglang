@@ -215,16 +215,20 @@ def _start_weight_prefetch(server_args: ServerArgs) -> None:
     overrides = {**server_args.component_paths, **server_args.component_weights_paths}
     if server_args.transformer_weights_path is not None:
         overrides["transformer"] = server_args.transformer_weights_path
-    files = weight_prefetch.pipeline_weight_files(
-        server_args.model_path,
-        revision=server_args.revision,
-        model_subfolder=server_args.model_subfolder,
-        model_variant=server_args.model_variant,
-        component_overrides=overrides,
-    )
-    planned_bytes = weight_prefetch.start_weight_prefetch(
-        files, on_done=_log_weight_prefetch_done
-    )
+    try:
+        files = weight_prefetch.pipeline_weight_files(
+            server_args.model_path,
+            revision=server_args.revision,
+            model_subfolder=server_args.model_subfolder,
+            model_variant=server_args.model_variant,
+            component_overrides=overrides,
+        )
+        planned_bytes = weight_prefetch.start_weight_prefetch(
+            files, on_done=_log_weight_prefetch_done
+        )
+    except (OSError, ValueError) as exc:
+        logger.warning("Skipping optional weight prefetch: %s", exc)
+        return
     if planned_bytes:
         logger.info(
             "[server-load] weight prefetch: %d files, %.1f GB",

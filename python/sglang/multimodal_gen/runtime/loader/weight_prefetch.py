@@ -102,7 +102,12 @@ def pipeline_weight_files(
         model_index = json.load(f)
     files: list[str] = []
     for name, spec in model_index.items():
-        if name.startswith("_") or not isinstance(spec, list) or spec[0] is None:
+        if (
+            name.startswith("_")
+            or not isinstance(spec, list)
+            or not spec
+            or spec[0] is None
+        ):
             continue
         component = component_overrides.get(name) or os.path.join(root, name)
         files.extend(
@@ -113,24 +118,13 @@ def pipeline_weight_files(
     return files
 
 
-def _host_memory_headroom_bytes() -> int | None:
-    """Memory the page cache can grow into: MemAvailable, capped by the cgroup."""
-    available = None
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    available = int(line.split()[1]) * 1024
-                    break
-        with open("/sys/fs/cgroup/memory.max") as f:
-            limit = f.read().strip()
-        with open("/sys/fs/cgroup/memory.current") as f:
-            current = int(f.read().strip())
-    except (OSError, ValueError):
-        return available
-    if available is not None and limit != "max":
-        available = min(available, int(limit) - current)
-    return available
+def _host_memory_headroom_bytes() -> int:
+    # Import in the launcher only: helpers run with python -S.
+    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+        host_memory_available_bytes,
+    )
+
+    return host_memory_available_bytes()
 
 
 def _chunks(files: list[tuple[str, int]]) -> list[tuple[str, int, int]]:
@@ -159,35 +153,43 @@ def start_weight_prefetch(
         for path in sorted(set(map(os.path.realpath, paths)))
     ]
     total = sum(size for _, size in files)
-    headroom = _host_memory_headroom_bytes()
-    if (
-        total == 0
-        or headroom is None
-        or total > _MAX_PAGE_CACHE_FRACTION * headroom
-        or not hasattr(os, "preadv")
-    ):
+    if not total or not hasattr(os, "preadv"):
         return 0
-    fd, plan_path = tempfile.mkstemp(prefix="sglang-weight-prefetch-", suffix=".json")
-    with os.fdopen(fd, "w") as plan:
-        json.dump(files, plan)
-    helpers = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-S",
-                os.path.abspath(__file__),
-                str(index),
-                str(_PROCESSES),
-                str(_THREADS_PER_PROCESS),
-                plan_path,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        for index in range(_PROCESSES)
-    ]
+    chunks = _chunks(files)
+    processes = min(_PROCESSES, len(chunks))
+    readers = min(processes * _THREADS_PER_PROCESS, len(chunks))
+    scratch_bytes = readers * max(length for _, _, length in chunks)
+    if total + scratch_bytes > _MAX_PAGE_CACHE_FRACTION * _host_memory_headroom_bytes():
+        return 0
+
+    helpers = []
+    with tempfile.TemporaryFile() as plan:
+        plan.write(json.dumps(files).encode())
+        plan.flush()
+        try:
+            for index in range(processes):
+                helpers.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-S",
+                            os.path.abspath(__file__),
+                            str(index),
+                            str(processes),
+                            str(_THREADS_PER_PROCESS),
+                            str(os.getpid()),
+                        ],
+                        stdin=plan,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                )
+        except OSError:
+            for helper in helpers:
+                helper.kill()
+                helper.communicate()
+            raise
     start = time.monotonic()
 
     def reap() -> None:
@@ -195,7 +197,6 @@ def start_weight_prefetch(
         for helper in helpers:
             output, _ = helper.communicate()
             bytes_read += int(output.strip() or 0)
-        os.unlink(plan_path)
         if on_done is not None:
             on_done(bytes_read, time.monotonic() - start)
 
@@ -207,14 +208,18 @@ def _read_share(
     chunks: list[tuple[str, int, int]], index: int, stride: int, threads: int
 ) -> int:
     """Read every ``stride``-th chunk from ``index`` and return the bytes read."""
-    cursor = iter(chunks[index::stride])
+    share = chunks[index::stride]
+    if not share:
+        return 0
+    buffer_size = max(length for _, _, length in share)
+    cursor = iter(share)
     lock = threading.Lock()
     fds: dict[str, int] = {}
     bytes_read = 0
 
     def worker() -> None:
         nonlocal bytes_read
-        view = memoryview(bytearray(_CHUNK_BYTES))
+        view = memoryview(bytearray(buffer_size))
         while True:
             with lock:
                 job = next(cursor, None)
@@ -233,7 +238,7 @@ def _read_share(
             with lock:
                 bytes_read += done
 
-    workers = [threading.Thread(target=worker) for _ in range(threads)]
+    workers = [threading.Thread(target=worker) for _ in range(min(threads, len(share)))]
     for thread in workers:
         thread.start()
     for thread in workers:
@@ -243,7 +248,7 @@ def _read_share(
     return bytes_read
 
 
-def _exit_with_parent() -> None:
+def _exit_with_parent(launcher_pid: int) -> None:
     """Ask Linux to kill this helper when the launcher that started it dies.
 
     A copy of ``runtime.utils.process.kill_itself_when_parent_died``, which the
@@ -255,16 +260,17 @@ def _exit_with_parent() -> None:
 
         PR_SET_PDEATHSIG = 1
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != launcher_pid:
+            sys.exit(0)
     except OSError:
         pass
 
 
 def _main(argv: list[str]) -> None:
-    index, stride, threads = map(int, argv[:3])
-    plan_path = argv[3]
-    _exit_with_parent()
-    with open(plan_path) as plan:
-        files = [(path, size) for path, size in json.load(plan)]
+    index, stride, threads, launcher_pid = map(int, argv)
+    _exit_with_parent(launcher_pid)
+    # All children inherit the same open file description; pread leaves its offset alone.
+    files = json.loads(os.pread(0, os.fstat(0).st_size, 0))
     print(_read_share(_chunks(files), index, stride, threads), flush=True)
 
 

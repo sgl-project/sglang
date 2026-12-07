@@ -56,11 +56,27 @@ def test_files_beyond_the_host_headroom_start_nothing(tmp_path, monkeypatch):
     """Reading more than memory can hold would evict the pages it just read."""
     monkeypatch.setattr(weight_prefetch, "_host_memory_headroom_bytes", lambda: 100)
     path = tmp_path / "model.safetensors"
-    path.write_bytes(b"x" * 90)
+    # The file fits the 80-byte budget, but not together with its read buffer.
+    path.write_bytes(b"x" * 50)
 
     with patch.object(subprocess, "Popen") as popen:
         assert weight_prefetch.start_weight_prefetch([str(path)]) == 0
     popen.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="requires os.preadv")
+def test_partial_spawn_failure_reaps_started_helpers(tmp_path, monkeypatch):
+    monkeypatch.setattr(weight_prefetch, "_host_memory_headroom_bytes", lambda: 1024)
+    monkeypatch.setattr(weight_prefetch, "_CHUNK_BYTES", 2)
+    path = tmp_path / "weights"
+    path.write_bytes(b"abcd")
+    with patch.object(subprocess, "Popen") as popen:
+        first = popen.return_value
+        popen.side_effect = [first, OSError("no process slots")]
+        with pytest.raises(OSError, match="no process slots"):
+            weight_prefetch.start_weight_prefetch([str(path)])
+        first.kill.assert_called_once()
+        first.communicate.assert_called_once()
 
 
 def test_plan_follows_the_pipeline_index_and_local_overrides(tmp_path):
