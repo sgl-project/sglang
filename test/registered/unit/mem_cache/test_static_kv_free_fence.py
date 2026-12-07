@@ -18,11 +18,14 @@ _PAGE_SIZE = 16
 def _static_storage(events):
     """A static window pool whose segment frees and stream waits land in ``events``."""
     req_to_token_pool = SimpleNamespace(req_to_token=torch.arange(1024).reshape(1, -1))
-    allocator = Mock(spec=["free_swa_segment", "page_size", "storage"])
+    allocator = Mock(spec=["free_swa_segment", "free_segment", "page_size", "storage"])
     allocator.page_size = _PAGE_SIZE
     allocator.storage = None
     allocator.free_swa_segment.side_effect = lambda ids, start_pos: events.append(
         ("free", ids.clone(), start_pos)
+    )
+    allocator.free_segment.side_effect = lambda ids, start_pos: events.append(
+        ("free_rows", ids.clone(), start_pos)
     )
     return kv_storage_of(req_to_token_pool, allocator)
 
@@ -44,14 +47,14 @@ def _running_req():
     return SimpleNamespace(kv=ReqKvInfo(req_pool_idx=0, cache_protected_len=0))
 
 
-class TestSWAWindowFreeFence(unittest.TestCase):
+class TestStaticKVFreeFence(unittest.TestCase):
     def test_bound_fence_orders_the_free_after_the_forward_stream(self):
         """A retirement that frees rows first makes the current stream wait for
         the bound forward stream, then frees exactly the rows behind the window."""
         events = []
         storage = _static_storage(events)
         forward_stream = object()
-        storage.bind_window_free_fence(forward_stream)
+        storage.bind_free_fence(forward_stream)
         with _current_stream_recording(events):
             _retire(storage, _running_req(), 400)
 
@@ -69,18 +72,38 @@ class TestSWAWindowFreeFence(unittest.TestCase):
         self.assertEqual([event[0] for event in events], ["free"])
 
         events.clear()
-        storage.bind_window_free_fence(object())
+        storage.bind_free_fence(object())
         with _current_stream_recording(events):
             # The whole sequence is still inside the window.
             _retire(storage, _running_req(), _WINDOW)
         self.assertEqual(events, [])
+
+    def test_bound_fence_orders_the_tree_duplicate_free_after_the_forward(self):
+        """Rows the prefix tree replaced by its own copy are freed after the wait
+        when bound, and freed directly when not."""
+        events = []
+        storage = _static_storage(events)
+        rows = torch.arange(32, 48)
+        with _current_stream_recording(events):
+            storage.free_token_rows(rows)
+        self.assertEqual([event[0] for event in events], ["free_rows"])
+
+        events.clear()
+        forward_stream = object()
+        storage.bind_free_fence(forward_stream)
+        with _current_stream_recording(events):
+            storage.free_token_rows(rows)
+        self.assertEqual([event[0] for event in events], ["wait", "free_rows"])
+        self.assertIs(events[0][1], forward_stream)
+        self.assertTrue(torch.equal(events[1][1], rows))
+        self.assertEqual(events[1][2], 0)
 
     def test_storage_over_a_new_request_table_keeps_the_fence(self):
         """The storage rebuilt for another request table still waits before frees."""
         events = []
         storage = _static_storage(events)
         forward_stream = object()
-        storage.bind_window_free_fence(forward_stream)
+        storage.bind_free_fence(forward_stream)
         new_pool = SimpleNamespace(req_to_token=torch.arange(1024).reshape(1, -1))
         rebuilt = kv_storage_of(new_pool, storage._allocator)
         self.assertIsNot(rebuilt, storage)
@@ -90,7 +113,7 @@ class TestSWAWindowFreeFence(unittest.TestCase):
         self.assertIs(events[0][1], forward_stream)
 
 
-class TestWindowFreesRaceForwards(unittest.TestCase):
+class TestRowFreesRaceForwards(unittest.TestCase):
     def test_only_a_rocm_scheduler_running_ahead_without_the_barrier(self):
         """The fence is bound only on ROCm, with a separate schedule stream and
         the WAR barrier off; CUDA (barrier on) and other devices keep main's path."""
@@ -113,7 +136,7 @@ class TestWindowFreesRaceForwards(unittest.TestCase):
                 patch("sglang.srt.managers.scheduler._is_hip", is_hip),
             ):
                 self.assertEqual(
-                    Scheduler._window_frees_race_forwards(scheduler), expected
+                    Scheduler._row_frees_race_forwards(scheduler), expected
                 )
 
 

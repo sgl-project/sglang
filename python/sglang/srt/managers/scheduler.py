@@ -2390,10 +2390,10 @@ class Scheduler(
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
-        if self._window_frees_race_forwards():
+        if self._row_frees_race_forwards():
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).bind_window_free_fence(self.forward_stream)
+            ).bind_free_fence(self.forward_stream)
         freeze_env_reads()
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
@@ -2412,9 +2412,10 @@ class Scheduler(
         else:
             self.schedule_stream.wait_stream(self.forward_stream)
 
-    def _window_frees_race_forwards(self) -> bool:
-        """Whether retiring a window's rows for the next step can free them while
-        the forward launched before still reads them: the schedule stream runs
+    def _row_frees_race_forwards(self) -> bool:
+        """Whether the scheduler can free rows for the next step (a window's
+        retired rows, a request's rows the prefix tree replaced) while the
+        forward launched before still reads them: the schedule stream runs
         ahead of the forward stream and no WAR barrier orders the two. Limited
         to ROCm, where it was measured."""
         return (
