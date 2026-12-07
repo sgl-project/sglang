@@ -35,7 +35,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _draft_build():
@@ -59,9 +59,11 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             side_effect=lambda num_sms: setattr(self.deep_gemm, "num_sms", num_sms)
         )
         self.deep_gemm.destroy_localizer = MagicMock()
-        max_num_sms = patch.object(mega_moe, "_mega_moe_max_num_sms", return_value=130)
-        self.max_num_sms = max_num_sms.start()
-        self.addCleanup(max_num_sms.stop)
+        self._max_num_sms_patcher = patch.object(
+            mega_moe, "_mega_moe_max_num_sms", return_value=130
+        )
+        self.max_num_sms = self._max_num_sms_patcher.start()
+        self.addCleanup(self._max_num_sms_patcher.stop)
 
     def tearDown(self):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
@@ -79,6 +81,80 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self.assertEqual(deep_gemm.get_num_sms(), 132)
         self.assertEqual(deep_gemm.set_num_sms.call_args_list, [call(130), call(132)])
         self.assertEqual(mega_moe._MEGA_MOE_SYMM_BUFFER, {})
+
+    def test_minimax_m3_reserves_shared_sms_on_idle_ranks_in_decode_graphs(self):
+        """Every EP rank must pass the same SM budget to the collective MegaMoE
+        kernel, an idle rank included; breakable prefill graphs reserve none."""
+        from sglang.srt.models import minimax_m3
+
+        moe = SimpleNamespace(
+            alt_stream=object(),
+            shared_experts=object(),
+            experts=SimpleNamespace(_minimax_activation="silu"),
+            config=SimpleNamespace(
+                hidden_size=4,
+                intermediate_size=8,
+                num_experts_per_tok=2,
+                swiglu_limit=None,
+            ),
+            trtllm_decode_with_mega_moe=False,
+            _add_shared=lambda output, shared, fork_shared: output,
+        )
+        for capture, breakable, reserved in (
+            (True, False, minimax_m3._SHARED_OVERLAP_RESERVED_SMS),
+            (True, True, 0),
+            (False, False, 0),
+        ):
+            run_experts = MagicMock(return_value=torch.empty((0, 4)))
+            with (
+                patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+                patch.object(mega_moe, "run_mega_routed_experts", run_experts),
+                patch.object(minimax_m3, "get_is_capture_mode", return_value=capture),
+                patch.object(
+                    minimax_m3, "is_in_breakable_cuda_graph", return_value=breakable
+                ),
+            ):
+                minimax_m3.MiniMaxM3MoE.forward_mega_moe(
+                    moe, torch.empty((0, 4)), SimpleNamespace()
+                )
+            self.assertEqual(
+                run_experts.call_args.kwargs["min_reserved_num_sms"], reserved
+            )
+
+    def test_configure_num_sms_honors_min_reserved_num_sms(self):
+        deep_gemm = self.deep_gemm
+        deep_gemm.set_num_sms(148)
+        self._max_num_sms_patcher.stop()
+        mega_moe._mega_moe_max_num_sms.cache_clear()
+        try:
+            with (
+                patch.object(mega_moe, "_device_sm", 103),
+                patch.object(
+                    mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS,
+                    "get",
+                    return_value=2,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=148),
+                ),
+            ):
+                with mega_moe._configure_mega_moe_deep_gemm_num_sms(
+                    deep_gemm, min_reserved_num_sms=16
+                ):
+                    self.assertEqual(deep_gemm.get_num_sms(), 132)
+                self.assertEqual(deep_gemm.get_num_sms(), 148)
+                # Caller-lowered cap is never raised above current_num_sms.
+                deep_gemm.set_num_sms(120)
+                with mega_moe._configure_mega_moe_deep_gemm_num_sms(
+                    deep_gemm, min_reserved_num_sms=16
+                ):
+                    self.assertEqual(deep_gemm.get_num_sms(), 120)
+                self.assertEqual(deep_gemm.get_num_sms(), 120)
+        finally:
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            self._max_num_sms_patcher.start()
 
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):
         """Image rows must retain their router bias after attention-TP sharding.
