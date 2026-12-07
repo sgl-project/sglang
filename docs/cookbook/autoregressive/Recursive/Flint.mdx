@@ -2,6 +2,7 @@
 title: Flint
 description: "Deploy Recursive's Flint with SGLang — a 40B Mixture-of-Experts model for fast, local agentic coding with a 262K context window — on NVIDIA H200, B200, B300, GB300, and DGX Spark."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
