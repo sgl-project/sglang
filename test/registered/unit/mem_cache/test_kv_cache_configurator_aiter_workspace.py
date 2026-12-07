@@ -86,6 +86,11 @@ def _exec(two_batch_overlap=False):
     )
 
 
+def _use_aiter(is_hip):
+    """kcc.use_aiter() for a faked platform: HIP and SGLANG_USE_AITER."""
+    return is_hip and envs.SGLANG_USE_AITER.get()
+
+
 class TestAiterDecodeWorkspaceReserve(CustomTestCase):
     def _configurator(
         self,
@@ -107,6 +112,8 @@ class TestAiterDecodeWorkspaceReserve(CustomTestCase):
         kvc.attn_dp_size = 1
         kvc.device = "cuda"
         kvc.post_capture_kv_active = False
+        # __new__ skips the dataclass defaults the sizing path reads.
+        kvc.sparse_kv_budget_plan = None
         kvc.spec_algorithm = spec_algorithm
         kvc.spec_aux_config = SimpleNamespace(draft_model_config=draft_model)
         kvc.draft_parallel_layout = SimpleNamespace(attn_tp_size=1)
@@ -181,6 +188,9 @@ class TestAiterDecodeWorkspaceReserve(CustomTestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(kcc, "_is_hip", is_hip))
+            stack.enter_context(
+                patch.object(kcc, "use_aiter", lambda: _use_aiter(is_hip))
+            )
             stack.enter_context(
                 patch.object(kcc, "get_schedule", return_value=schedule)
             )
@@ -279,6 +289,7 @@ class TestAiterDecodeWorkspaceReserve(CustomTestCase):
         """kvc._aiter_decode_workspace_bytes_per_row() under the given flags."""
         with (
             patch.object(kcc, "_is_hip", True),
+            patch.object(kcc, "use_aiter", lambda: _use_aiter(True)),
             patch.object(kcc, "attention_backends", return_value=backends),
             patch.object(kcc, "get_spec", return_value=spec or _spec()),
             patch.object(kcc, "get_exec", return_value=_exec(two_batch_overlap)),

@@ -1241,6 +1241,14 @@ class TestEagleConfigurator(CustomTestCase):
         mr._req_pool_pre_alloc_size.side_effect = lambda: (
             KVCacheConfigurator._req_pool_pre_alloc_size(mr)
         )
+        # Off ROCm the aiter decode workspace is 0, so the reserve returns the
+        # config unchanged.
+        mr._aiter_decode_workspace_bytes_per_row.side_effect = lambda: (
+            KVCacheConfigurator._aiter_decode_workspace_bytes_per_row(mr)
+        )
+        mr._reserve_aiter_decode_workspace.side_effect = lambda config, **kwargs: (
+            KVCacheConfigurator._reserve_aiter_decode_workspace(mr, config, **kwargs)
+        )
 
         server_args = dict(
             attention_backend="ascend",

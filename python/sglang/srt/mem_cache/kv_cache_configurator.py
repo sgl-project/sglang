@@ -138,6 +138,7 @@ from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
     cpu_has_amx_support,
@@ -286,10 +287,9 @@ def aiter_decode_workspace_bytes_per_row(
 
 def _aiter_kv_cache_is_vectorized_5d() -> bool:
     """Whether MHATokenToKVPool picks the SHUFFLE 5D layout (memory_pool.py:
-    SGLANG_USE_AITER on HIP, no HND override, SGLANG_AITER_KV_CACHE_LAYOUT)."""
+    use_aiter(), no HND override, SGLANG_AITER_KV_CACHE_LAYOUT)."""
     return (
-        _is_hip
-        and envs.SGLANG_USE_AITER.get()
+        use_aiter()
         and not envs.SGLANG_USE_HND_KVCACHE.get()
         and envs.SGLANG_AITER_KV_CACHE_LAYOUT.get().lower() == "vectorized_5d"
     )
