@@ -12,7 +12,7 @@ use sglang_api_types::api::v1::sglang_service_server::SglangService;
 use tonic::{Request, Response, Status};
 
 use super::retained_generate::{Limits, RetainedGenerations};
-use super::{info, native_api};
+use super::{info, loads, native_api};
 use crate::api_server::anthropic::Anthropic;
 use crate::api_server::core::{HealthStatus, ReceivedAs};
 use crate::api_server::handlers::{
@@ -406,6 +406,20 @@ impl SglangService for GrpcService {
         let server_info = self.core.server_info().await.map_err(native_api::status)?;
         let mut response = info::server_info(server_info).map_err(Status::internal)?;
         response.decode_resume = self.retained.is_some().then_some(true);
+        Ok(Response::new(response))
+    }
+
+    async fn get_load(
+        &self,
+        request: Request<api::GetLoadRequest>,
+    ) -> Result<Response<api::GetLoadResponse>, Status> {
+        let response = loads::get_load(
+            &self.server_args,
+            self.core.listener_dp_rank(),
+            self.core.instance_id(),
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(response))
     }
 

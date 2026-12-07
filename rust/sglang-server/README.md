@@ -76,3 +76,16 @@ while leaving a bounded record for retrying the ACK.
 Run the loopback Tonic tests with `cargo test --locked -p sglang-server --lib
 grpc_resume_`. `cargo run --locked -p sglang-server --example
 verify_decode_resume` prints the arguments for testing a native P/D pair.
+
+## api.v1 per-rank load
+
+`GetLoad` reads the scheduler snapshot used by the Rust `/v1/loads` endpoint.
+It reports the listener's actual DP rank, the same owning-runtime identity as
+`GetServerInfo`, and the scheduler's original sample time in UTC Unix seconds.
+Clients discover other listeners with `GetServerInfo` and may send the expected
+DP rank as an assertion. A rank mismatch returns `INVALID_ARGUMENT`.
+
+The RPC does not enqueue scheduler work. It returns `UNAVAILABLE` until a
+snapshot is usable, including when shared-memory publication is disabled or a
+publisher holds the snapshot lock. Clients can use the sample time to reject
+stale load data according to their own routing policy.
