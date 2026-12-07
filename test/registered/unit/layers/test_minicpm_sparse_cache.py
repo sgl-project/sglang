@@ -8,7 +8,7 @@ import torch
 from sglang.srt.layers.attention.minicpm.cache import (
     attach_compressed_cache,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
@@ -24,7 +24,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class RecordingAllocator(BaseTokenToKVPoolAllocator):
@@ -156,7 +156,6 @@ def test_reserved_slots_are_excluded_from_full_pool_invariant():
     )
     observer = _state_model_observer(pool, allocator, tree_cache)
     checker = SchedulerInvariantChecker(
-        disaggregation_mode=None,
         page_size=1,
         tree_cache=tree_cache,
         token_to_kv_pool_allocator=allocator,
