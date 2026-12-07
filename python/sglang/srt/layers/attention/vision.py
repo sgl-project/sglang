@@ -1316,6 +1316,8 @@ class VisionAttention(nn.Module):
         self.workspace_buffer = workspace_buffer
         self.aux_stream = aux_stream
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()] if aux_stream else []
+        # read once: forward runs per layer, and this setting is fixed for the server
+        self._rl_on_policy_target = self._uses_rl_on_policy_target()
 
         self.window_size = window_size
         if use_sink:
@@ -1489,7 +1491,7 @@ class VisionAttention(nn.Module):
         if x.dim() == 2:
             x = x.unsqueeze(0)
         assert x.dim() == 3, x.shape
-        if position_embeddings is not None and self._uses_rl_on_policy_target():
+        if position_embeddings is not None and self._rl_on_policy_target:
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"
                 f"but got {type(position_embeddings)}, change if needed"
@@ -1557,10 +1559,11 @@ class VisionAttention(nn.Module):
         if cos is not None and sin is not None:
             original_q_shape = q.shape
             original_k_shape = k.shape
-
-            # [total_tokens, head, head_size] for q / [total_tokens, kv_head, head_size] for k
-            q = q.view(-1, head, self.head_size)
-            k = k.view(-1, kv_head, self.head_size)
+            # 3-D q/k are already [total_tokens, head, head_size]; views would only add host time
+            needs_view = q.dim() != 3
+            if needs_view:
+                q = q.view(-1, head, self.head_size)
+                k = k.view(-1, kv_head, self.head_size)
 
             if cos.size(-1) * 2 == self.head_size:
                 cos = torch.cat([cos, cos], dim=-1)
@@ -1579,8 +1582,9 @@ class VisionAttention(nn.Module):
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)
-            q = q.view(original_q_shape)
-            k = k.view(original_k_shape)
+            if needs_view:
+                q = q.view(original_q_shape)
+                k = k.view(original_k_shape)
 
         if q.dim() == 4:
             # [b, s, head, head_size] --> [b * s, head, head_size]
