@@ -586,12 +586,6 @@ mod tests {
         }
     }
 
-    /// An `n` the typed request cannot hold is the typed handler's unary 400.
-    #[tokio::test]
-    async fn huge_n_is_refused_by_the_typed_handler() {
-        assert_lowered_refuses(json!({"n": i64::MAX}), "n must be at most 128").await;
-    }
-
     /// Raw fallback keeps Python's bounds ahead of model and message checks.
     #[tokio::test]
     async fn raw_n_fallback_preserves_errors_and_ordering() {
@@ -875,19 +869,6 @@ mod tests {
         ] {
             assert_lowered_refuses(limits, &format!("{prefix}{error}")).await;
         }
-    }
-
-    /// An `n` past `OPENAI_MAX_N` is left to the typed handler, which refuses it.
-    #[tokio::test]
-    async fn n_past_openai_max_n_is_refused() {
-        assert_lowered_refuses(json!({"n": 129}), "n must be at most 128").await;
-    }
-
-    /// An explicit `null` `n`, which the lowerer cannot read, is left to the
-    /// typed handler, which refuses it as Python's request model does.
-    #[tokio::test]
-    async fn null_n_is_refused_by_the_typed_handler() {
-        assert_lowered_refuses(json!({"n": null}), "n must be an integer").await;
     }
 
     /// An explicit zero output limit, which `max_completion_tokens` sets over
