@@ -14,6 +14,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.fp8_capability import (
+    fp8_linear_gemm_supported,
+)
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 
@@ -31,7 +34,8 @@ def _can_apply_fused_w8a8_fp8_linear(
     compute_dtype: torch.dtype,
 ) -> bool:
     return (
-        x.device.type == "cuda"
+        fp8_linear_gemm_supported()
+        and x.device.type == "cuda"
         and weight.device.type == "cuda"
         and weight_scale.device.type == "cuda"
         and not x.is_meta
@@ -101,6 +105,15 @@ def _apply_weight_only_fp8_linear(
             return output
         except (ImportError, NotImplementedError):
             pass
+        except RuntimeError as error:
+            # A device without an FP8 matrix core (RDNA, e.g. gfx1151) raises
+            # RuntimeError from torch._scaled_mm rather than
+            # NotImplementedError; the weight-only path below is correct there.
+            # Real failures -- an OOM in particular -- must still surface.
+            if "out of memory" in str(error).lower() or isinstance(
+                error, getattr(torch, "OutOfMemoryError", ())
+            ):
+                raise
 
     dequant_weight = dequantize_rowwise_fp8_weight(weight, weight_scale, compute_dtype)
     return F.linear(x, dequant_weight, bias)
