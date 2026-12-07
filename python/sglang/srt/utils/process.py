@@ -213,10 +213,11 @@ def _cgroup_cpu_quota(
     proc_cgroup: str = "/proc/self/cgroup",
     mountinfo: str = "/proc/self/mountinfo",
 ) -> Optional[float]:
-    """The tightest CPU quota, in CPUs, on this process's visible cgroup path.
+    """The CPU quota, in CPUs, set on this process's own cgroup.
 
-    None if unlimited. A cgroup mount can expose a subtree of the hierarchy, so
-    the process's path is taken relative to each mounted root that contains it.
+    None if unlimited or unknown. A cgroup mount can expose a subtree of the
+    hierarchy, so the process's path is taken relative to the mounted root that
+    contains it. Quotas on parent cgroups are deliberately not read.
     """
     try:
         with open(proc_cgroup) as f:
@@ -237,13 +238,13 @@ def _cgroup_cpu_quota(
         directories = _cgroup_directories(
             mounts, path=path, fstype=fstype, controller=controller
         )
-        # Every ancestor visible through any mount may also limit the process;
-        # a mount of a subtree hides the ancestors above its root.
-        for mount_point, parts in directories:
-            for depth in range(len(parts), -1, -1):
-                quota = read(os.path.join(mount_point, *parts[:depth]))
-                if quota is not None:
-                    quotas.append(quota)
+        # Several mounts showing the path may cover one another, so none is trusted.
+        if len(directories) != 1:
+            continue
+        mount_point, parts = directories[0]
+        quota = read(os.path.join(mount_point, *parts))
+        if quota is not None:
+            quotas.append(quota)
     return min(quotas, default=None)
 
 

@@ -46,13 +46,6 @@ class TestAvailableCpuCount(CustomTestCase):
             mountinfo=os.path.join(self.root, "proc_self_mountinfo"),
         )
 
-    def test_cgroup2_takes_the_tightest_quota_on_the_path(self):
-        """A limit on a parent cgroup binds a child that sets a looser one."""
-        self._write("fs/cpu.max", "max 100000\n")
-        self._write("fs/pod/cpu.max", "400000 100000\n")
-        self._write("fs/pod/container/cpu.max", "800000 100000\n")
-        self.assertEqual(self._quota("0::/pod/container\n"), 4.0)
-
     def test_container_view_reads_its_own_root(self):
         """Inside a cgroup namespace the process sits at "/" and its limit is at the root."""
         self._write("fs/cpu.max", "250000 100000\n")
@@ -68,19 +61,17 @@ class TestAvailableCpuCount(CustomTestCase):
         self._write("fs/worker/cpu.max", "100000 100000\n")
         self.assertEqual(self._quota("0::/host/pod/worker\n", v2_root="/host/pod"), 1.0)
 
-    def test_a_subtree_mount_does_not_hide_a_limit_on_a_parent(self):
-        """With the whole hierarchy and the process's own subtree both mounted,
-        the limit on a parent, visible only through the whole one, still binds."""
-        self._write("fs/cpu.max", "max 100000\n")
-        self._write("fs/pod/cpu.max", "100000 100000\n")
-        self._write("fs/pod/worker/cpu.max", "max 100000\n")
-        self._write("worker/cpu.max", "max 100000\n")
-        worker = os.path.join(self.root, "worker")
-        own_subtree = (
-            f"33 25 0:26 /pod/worker {worker} rw,nosuid shared:4 - cgroup2 cgroup2 rw\n"
+    def test_stacked_mounts_read_no_quota(self):
+        """With a subtree mounted over the whole hierarchy at the same point, a path
+        below the covered mount resolves into the subtree, so a sibling's limit
+        must not cap an unlimited process."""
+        self._write("fs/server/cpu.max", "max 100000\n")
+        self._write("fs/jobs/cpu.max", "100000 100000\n")
+        fs = os.path.join(self.root, "fs")
+        tenant = (
+            f"33 30 0:26 /jobs/tenant {fs} rw,nosuid shared:4 - cgroup2 cgroup2 rw\n"
         )
-        quota = self._quota("0::/pod/worker\n", extra_mounts=own_subtree)
-        self.assertEqual(quota, 1.0)
+        self.assertIsNone(self._quota("0::/jobs/tenant/server\n", extra_mounts=tenant))
 
     def test_unlimited_cgroups_have_no_quota(self):
         self._write("fs/cpu.max", "max 100000\n")
