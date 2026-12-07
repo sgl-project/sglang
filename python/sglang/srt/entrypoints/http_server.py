@@ -3019,9 +3019,11 @@ def _run_granian_server(
         server.serve()
 
 
-# Measured on H200: 4 threads cut an 88 MB feature copy from ~870 ms of CPU to ~60 ms
-# on 94 CPUs; 1 thread slowed CPU image preprocessing enough to raise TTFT by half.
-_TOKENIZER_INTRA_OP_THREADS = 4
+def _tokenizer_intra_op_threads(cpus: int) -> int:
+    # Measured on H200 with Qwen3-VL-4B image preprocessing: on 94 CPUs, 8 threads
+    # keep TTFT at the default's level while 4 add ~5 ms per 1080p image; on 8 CPUs,
+    # 4 threads beat the default of 8. Fewer than 4 slow preprocessing sharply.
+    return min(cpus, 8, max(4, cpus // 2))
 
 
 def _limit_tokenizer_intra_op_threads() -> None:
@@ -3030,13 +3032,14 @@ def _limit_tokenizer_intra_op_threads() -> None:
     torch defaults to one OpenMP thread per CPU, and after every parallel op
     each of them spins before it sleeps, so the tokenizer's feature copies burn
     several cores. Every thread that runs a parallel op gets its own pool of
-    this size, including processor and I/O worker threads. Multi-tokenizer
-    workers already run one thread each. OMP_NUM_THREADS or MKL_NUM_THREADS,
-    when set, still decide.
+    this size, including processor and I/O worker threads. Both HTTP launchers
+    call this before starting the engine; Engine leaves the caller's setting.
+    Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or
+    MKL_NUM_THREADS, when set, still decide.
     """
     if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
         return
-    threads = min(_TOKENIZER_INTRA_OP_THREADS, available_cpu_count())
+    threads = _tokenizer_intra_op_threads(available_cpu_count())
     torch.set_num_threads(threads)
     logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
