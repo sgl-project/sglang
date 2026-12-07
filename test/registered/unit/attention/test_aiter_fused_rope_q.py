@@ -8,8 +8,8 @@ import pytest
 import torch
 
 import sglang.srt.layers.attention.aiter_backend as aiter_backend
+import sglang.srt.layers.attention.fused_set_kv_buffer as model_utils
 import sglang.srt.layers.rotary_embedding.base as rotary_base
-import sglang.srt.models.utils as model_utils
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
