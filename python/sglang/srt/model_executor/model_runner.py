@@ -1221,6 +1221,7 @@ class ModelRunner:
                 if self.spec_algorithm.is_none()
                 else get_spec().speculative_num_draft_tokens or 0
             ),
+            prefill_warmup_tokens=hisparse_cfg.prefill_warmup_tokens,
         )
 
     def post_capture_resize_kv_pool(self, *, draft_runners=()):

@@ -3133,6 +3133,19 @@ class DeepseekSparseAttnBackend(
                     layer.layer_id,
                 ).view(num_reqs * num_steps, -1)
             else:
+                if (
+                    self.hisparse_coordinator.prefill_warmup_enabled
+                    and shared_topk_indices is not None
+                    and metadata.dsa_extend_seq_lens_list is not None
+                    and forward_batch.seq_lens_cpu is not None
+                ):
+                    self.hisparse_coordinator.record_prefill_tail_topk(
+                        req_pool_indices=forward_batch.req_pool_indices,
+                        extend_seq_lens=metadata.dsa_extend_seq_lens_list,
+                        seq_lens=forward_batch.seq_lens_cpu.tolist(),
+                        layer_id=layer.layer_id,
+                        topk_indices=shared_topk_indices,
+                    )
                 # flash_mla_sparse_fwd / tilelang require int32 page indices.
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1

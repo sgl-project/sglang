@@ -8,10 +8,12 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
 
+import numpy as np
 import torch
 
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
@@ -52,6 +54,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.hisparse_prefill_warmup import HiSparsePrefillWarmup
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -311,6 +314,60 @@ class HiSparseSpecSwapManager:
     def invalidate_cache(self, req_pool_idx: int) -> None:
         if self.enabled:
             self._cache_index[:, req_pool_idx].fill_(-1)
+
+    def seed_layer_cache(
+        self, req_pool_idx: int, layer_id: int, warm_tokens: torch.Tensor
+    ) -> torch.Tensor:
+        """Seed one layer's 2-bank SpecSwap hash index for arbitrary warmed tokens.
+
+        Mirrors ``ring_hash_slot`` and ``ring_hash_slot_secondary`` in
+        ``hisparse_spec.cuh``. Returns the subset of ``warm_tokens`` (in order,
+        placed at slots ``0..n-1``) that inserted cleanly without a 2-bank
+        collision so the lookup table stays non-degraded.
+        """
+        if not self.enabled or warm_tokens.numel() == 0:
+            return warm_tokens
+        hash_size = self._cache_index.shape[-1]
+        mask = np.uint32(hash_size - 1)
+        toks_u32 = warm_tokens.detach().cpu().numpy().astype(np.uint32, copy=False)
+
+        # Primary: Knuth multiplicative hash. Secondary: Murmur3 32-bit finalizer.
+        h0 = (toks_u32 * np.uint32(2654435761)) & mask
+        h1 = toks_u32.copy()
+        h1 ^= h1 >> np.uint32(16)
+        h1 *= np.uint32(0x7FEB352D)
+        h1 ^= h1 >> np.uint32(15)
+        h1 *= np.uint32(0x846CA68B)
+        h1 ^= h1 >> np.uint32(16)
+        h1 &= mask
+
+        bank0 = np.full(hash_size, -1, dtype=np.int64)
+        bank1 = np.full(hash_size, -1, dtype=np.int64)
+        placed_tokens: list[int] = []
+        for idx in range(len(toks_u32)):
+            tok = int(toks_u32[idx])
+            slot = len(placed_tokens)
+            entry = (slot << 32) | tok
+            b0 = int(h0[idx])
+            if bank0[b0] == -1:
+                bank0[b0] = entry
+                placed_tokens.append(tok)
+                continue
+            b1 = int(h1[idx])
+            if bank1[b1] == -1:
+                bank1[b1] = entry
+                placed_tokens.append(tok)
+
+        dev = self._cache_index.device
+        self._cache_index[layer_id, req_pool_idx, 0].copy_(
+            torch.from_numpy(bank0).to(dev, non_blocking=True)
+        )
+        self._cache_index[layer_id, req_pool_idx, 1].copy_(
+            torch.from_numpy(bank1).to(dev, non_blocking=True)
+        )
+        self._cache_policy[layer_id, 0, req_pool_idx] = 0
+        self._cache_policy[layer_id, req_pool_idx + 1].zero_()
+        return torch.tensor(placed_tokens, dtype=torch.int32, device=warm_tokens.device)
 
     def reset(self, req_pool_idx: int) -> None:
         if not self.enabled:
@@ -602,6 +659,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        prefill_warmup_tokens: int = 0,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -801,6 +859,40 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        shared_index_anchor = {
+            skip_layer: anchor_layer
+            for anchor_layer, skips in self._prefetch_groups.items()
+            for skip_layer in skips
+        }
+        self.prefill_warmup = HiSparsePrefillWarmup(
+            warmup_tokens=prefill_warmup_tokens,
+            device_buffer_size=self.device_buffer_size,
+            layer_num=layer_num,
+            compress_ratio=self.compress_ratio,
+            pool_layer_index=self._pool_layer_index,
+            shared_index_anchor=shared_index_anchor,
+        )
+
+    @property
+    def prefill_warmup_enabled(self) -> bool:
+        return self.prefill_warmup.enabled
+
+    def record_prefill_tail_topk(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        extend_seq_lens: Sequence[int],
+        seq_lens: Sequence[int],
+        layer_id: int,
+        topk_indices: torch.Tensor,
+    ) -> None:
+        self.prefill_warmup.record_extend_topk(
+            req_pool_indices=req_pool_indices,
+            extend_seq_lens=extend_seq_lens,
+            seq_lens=seq_lens,
+            layer_id=layer_id,
+            topk_indices=topk_indices,
+        )
 
     def _init_shared_index_prefetch(
         self,
@@ -881,6 +973,7 @@ class HiSparseCoordinator:
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
             self.prefetch_stream.synchronize()
+        self.prefill_warmup.clear_all()
         self.mem_pool_host.destroy()
 
     def get_token_stats(self) -> HiSparseTokenStats:
@@ -963,9 +1056,12 @@ class HiSparseCoordinator:
             # must preload all tokens from host pool into the device buffer
             # TODO(hzh0425): Optimize this.
             self._preload_to_device_buffer(req)
-        else:
-            # Long sequence: reset device_buffer_tokens to -1 so the kernel
-            # sees all slots as empty -> every top-k lookup is a miss -> host load.
+        elif not self.prefill_warmup.apply_to_device_buffer(
+            self, req.kv.req_pool_idx, host_len
+        ):
+            # Long sequence without prefill warm-up: reset device_buffer_tokens
+            # to -1 so the kernel sees all slots as empty -> every top-k lookup
+            # is a miss -> host load.
             self.req_device_buffer_tokens[
                 :, req.kv.req_pool_idx, : self.device_buffer_size
             ] = -1
@@ -1152,6 +1248,9 @@ class HiSparseCoordinator:
         for _, _, req in staged[:finish_count]:
             # prepare device buffer and update req
             self.alloc_device_buffer(req)
+            self.prefill_warmup.apply_to_device_buffer(
+                self, req.kv.req_pool_idx, self.host_token_len(req.extend_end)
+            )
             self._skip_first_backup[req.kv.req_pool_idx] = True
             req.hisparse_staging = False
             ready_reqs.append(req)
@@ -1374,6 +1473,7 @@ class HiSparseCoordinator:
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
+        self.prefill_warmup.clear(req.kv.req_pool_idx)
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
@@ -1444,6 +1544,7 @@ class HiSparseCoordinator:
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
+        self.prefill_warmup.clear(req_pool_idx)
         self.spec_swap.clear_scratch(req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
 
