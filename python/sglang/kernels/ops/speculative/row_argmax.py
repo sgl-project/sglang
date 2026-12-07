@@ -39,13 +39,15 @@ def _medium_argmax_partial_kernel(
     SD: tl.constexpr = 0,
     DIVISOR_MIN: tl.constexpr = None,
     IGNORE_NAN: tl.constexpr = False,
+    LARGE_OFFSETS: tl.constexpr = False,
 ):
     row, part = tl.program_id(0), tl.program_id(1)
+    input_row = row.to(tl.int64) if LARGE_OFFSETS else row
     ix = part * BLOCK + tl.arange(0, BLOCK)
     valid = ix < N
-    v = tl.load(X + row * SX + ix, valid, float("-inf"))
+    v = tl.load(X + input_row * SX + ix, valid, float("-inf"))
     if DIVISOR is not None:
-        divisor = tl.load(DIVISOR + row * SD + ix, valid, 1.0)
+        divisor = tl.load(DIVISOR + input_row * SD + ix, valid, 1.0)
         if DIVISOR_MIN is not None:
             # clamp_min keeps a NaN divisor; tl.maximum would replace it.
             divisor = tl.where(
@@ -105,6 +107,13 @@ def _medium_row_argmax(x, divisor=None, divisor_min=None, ignore_nan=False):
     rows, n = x.shape
     block = 4096 if rows <= 256 else 8192
     splits = triton.cdiv(n, block)
+    stride_x = x.stride(0)
+    stride_divisor = divisor.stride(0) if divisor is not None else 0
+    # Address through the last lane of the final tile for either input. Small
+    # launches retain their existing 32-bit index arithmetic.
+    large_offsets = (
+        max(rows - 1, 0) * max(stride_x, stride_divisor) + splits * block > 2**31
+    )
     values = torch.empty((rows, splits), dtype=torch.float32, device=x.device)
     indices = torch.empty((rows, splits), dtype=torch.int32, device=x.device)
     out = torch.empty(rows, dtype=torch.int64, device=x.device)
@@ -113,13 +122,14 @@ def _medium_row_argmax(x, divisor=None, divisor_min=None, ignore_nan=False):
         values,
         indices,
         n,
-        x.stride(0),
+        stride_x,
         splits,
         block,
         DIVISOR=divisor,
-        SD=divisor.stride(0) if divisor is not None else 0,
+        SD=stride_divisor,
         DIVISOR_MIN=divisor_min,
         IGNORE_NAN=ignore_nan,
+        LARGE_OFFSETS=large_offsets,
         num_warps=4,
     )
     _medium_argmax_final_kernel[(rows,)](
