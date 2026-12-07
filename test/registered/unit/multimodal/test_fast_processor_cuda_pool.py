@@ -31,6 +31,7 @@ class TestFastProcessorCudaPool(CustomTestCase):
         self.timers = []
         self.created = []
         self.inside = set()
+        self.freed_with_calls_inside = []
         test = self
 
         class Timer:
@@ -43,6 +44,9 @@ class TestFastProcessorCudaPool(CustomTestCase):
         def mem_pool():
             pool = _Pool()
             self.created.append(weakref.ref(pool))
+            weakref.finalize(
+                pool, lambda: self.freed_with_calls_inside.append(len(self.inside))
+            )
             return pool
 
         @contextmanager
@@ -174,18 +178,32 @@ class TestFastProcessorCudaPool(CustomTestCase):
         self._call()
         self.assertEqual(len(self.created), 3)
 
-    def test_idle_pools_a_failed_call_left_go_when_the_last_call_leaves(self):
-        """With another worker inside a pool, a failed call cannot free the idle
-        pools; they must go when that worker leaves, not an idle window later."""
+    def test_a_failed_call_frees_no_pool_until_the_last_call_leaves(self):
+        """With another worker inside a pool, a failed call must destroy no pool,
+        its own included; all of the device's pools go when that worker leaves."""
         with self._holding(3):
             pass
         with self._holding(1):
             with self.assertRaises(torch.OutOfMemoryError):
                 with self.processor._temporary_fast_processor_cuda_pool("cuda:0"):
                     raise torch.OutOfMemoryError("CUDA out of memory")
-            self.assertEqual(len(self._live_pools()), 2)
+            self.assertEqual(len(self._live_pools()), 3)
 
         self.assertEqual(self._live_pools(), [])
+        self.assertEqual(self.freed_with_calls_inside, [0, 0, 0])
+
+    def test_an_unused_sibling_pool_expires_while_calls_continue(self):
+        """After two concurrent calls, serial calls every half second keep reusing
+        one pool; the other must be freed once it has been idle for 1 s."""
+        with self._holding(2):
+            pass
+        for _ in range(4):
+            self.now += 0.5
+            self._call()
+            self._fire_timer()
+
+        self.assertEqual(len(self.created), 2)
+        self.assertEqual(len(self._live_pools()), 1)
 
     def test_a_failed_call_frees_the_idle_pools_on_their_device(self):
         """A failed call on cuda:1 must free cuda:1's idle pools on cuda:1, not on

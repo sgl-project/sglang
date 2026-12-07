@@ -36,21 +36,18 @@ def _tokenizer_of(processor):
 class _FastProcessorCudaPools:
     """CUDA pools for fast-processor temporaries, reused across calls.
 
-    A pool serves one thread at a time. A device's pools are freed once no call
-    has used that device for `idle_release_s`, and only while no thread is
-    inside a pool.
+    A pool serves one thread at a time. Pools are destroyed only while no thread
+    is inside one: each pool once idle for `idle_release_s`, and every pool of a
+    device after a call on it fails.
     """
 
     def __init__(self, *, idle_release_s: float):
         self._idle_release_s = idle_release_s
         self._lock = threading.Lock()
+        # (pool, monotonic time it went idle), most recently returned last.
         self._idle_pools: dict[torch.device, list] = {}
-        self._last_use_end: dict[torch.device, float] = {}
-        # Devices whose idle pools a failed call could not free because another
-        # call was inside a pool; freed when the last one leaves.
-        self._purge_pending: set[torch.device] = set()
+        self._failed_devices: set[torch.device] = set()
         self._num_in_use = 0
-        self._check_idle_on_exit = False
         self._release_timer: Optional[threading.Timer] = None
 
     @contextmanager
@@ -60,10 +57,12 @@ class _FastProcessorCudaPools:
             device = torch.device(device.type, torch.cuda.current_device())
         with self._lock:
             self._num_in_use += 1
-            # No local may keep the idle list: a purge frees it inside a device
-            # guard, and a reference left here would free its pools outside one.
+            # No local may keep an idle entry: a release drops the last reference
+            # inside the pool's device guard.
             pool = (
-                self._idle_pools[device].pop() if self._idle_pools.get(device) else None
+                self._idle_pools[device].pop()[0]
+                if self._idle_pools.get(device)
+                else None
             )
         failed = True
         try:
@@ -76,63 +75,54 @@ class _FastProcessorCudaPools:
         finally:
             with self._lock:
                 self._num_in_use -= 1
-                self._last_use_end[device] = time.monotonic()
-                stale = {}
+                if pool is not None:
+                    self._idle_pools.setdefault(device, []).append(
+                        (pool, time.monotonic())
+                    )
+                    # The traceback keeps this frame.
+                    pool = None
                 if failed:
                     # A failed call, often a GPU OOM retried on CPU, must not
                     # leave memory cached here while the retry and the
-                    # scheduler run. Free it as a per-call pool would.
-                    stale[device] = [pool]
-                    self._purge_pending.add(device)
-                else:
-                    self._idle_pools.setdefault(device, []).append(pool)
-                pool = None
+                    # scheduler run.
+                    self._failed_devices.add(device)
                 if not self._num_in_use:
-                    if self._check_idle_on_exit:
-                        cutoff = self._last_use_end[device] - self._idle_release_s
-                        self._purge_pending.update(
-                            idle
-                            for idle in self._idle_pools
-                            if self._last_use_end[idle] <= cutoff
-                        )
-                        self._check_idle_on_exit = False
-                    for pending in self._purge_pending:
-                        stale.setdefault(pending, []).extend(
-                            self._idle_pools.pop(pending, [])
-                        )
-                    self._purge_pending.clear()
-                # The traceback keeps this frame; emptying the lists drops the
-                # pools it would otherwise keep alive.
-                _free_pools(stale)
-                if self._release_timer is None and self._idle_pools:
-                    self._start_release_timer(self._idle_release_s)
+                    self._release_due_pools()
+                    if self._release_timer is None and self._idle_pools:
+                        self._start_release_timer()
 
-    def _start_release_timer(self, delay_s: float) -> None:
-        self._release_timer = threading.Timer(delay_s, self._release_if_idle)
+    def _release_due_pools(self) -> None:
+        """Only while no thread is inside a pool: #36706 aborted on ROCm when a
+        pool was destroyed while another thread was inside one."""
+        cutoff = time.monotonic() - self._idle_release_s
+        due = {}
+        for device, idle in self._idle_pools.items():
+            keep = device not in self._failed_devices
+            pools = [pool for pool, since in idle if not (keep and since > cutoff)]
+            if pools:
+                due[device] = pools
+            idle[:] = [entry for entry in idle if keep and entry[1] > cutoff]
+        self._idle_pools = {
+            device: idle for device, idle in self._idle_pools.items() if idle
+        }
+        self._failed_devices.clear()
+        _free_pools(due)
+
+    def _start_release_timer(self) -> None:
+        oldest = min(since for idle in self._idle_pools.values() for _, since in idle)
+        delay_s = oldest + self._idle_release_s - time.monotonic()
+        self._release_timer = threading.Timer(max(delay_s, 0.0), self._release_if_idle)
         self._release_timer.daemon = True
         self._release_timer.start()
 
     def _release_if_idle(self) -> None:
         with self._lock:
-            now = time.monotonic()
-            expires = {
-                device: self._last_use_end[device] + self._idle_release_s
-                for device in self._idle_pools
-            }
-            if self._num_in_use:
-                self._check_idle_on_exit = any(at <= now for at in expires.values())
-            else:
-                expired = [device for device, at in expires.items() if at <= now]
-                _free_pools(
-                    {device: self._idle_pools.pop(device) for device in expired}
-                )
-                for device in expired:
-                    del expires[device]
-            if not expires:
-                self._release_timer = None
-                return
-            wait_s = min(expires.values()) - now
-            self._start_release_timer(wait_s if wait_s > 0 else self._idle_release_s)
+            self._release_timer = None
+            # Otherwise the last call to leave its pool releases what is due.
+            if not self._num_in_use:
+                self._release_due_pools()
+                if self._idle_pools:
+                    self._start_release_timer()
 
 
 def _free_pools(pools_by_device: dict) -> None:
