@@ -63,9 +63,8 @@ _hip_per_token_norm_quant = not _is_gfx1250_supported or envs.SGLANG_GFX1250_GPT
 
 
 if _use_aiter:
-    if _hip_per_token_norm_quant:
-        from aiter.ops.rmsnorm import add_rmsnorm_quant as _aiter_add_rmsnorm_quant
-        from aiter.ops.rmsnorm import rmsnorm_quant as _aiter_rmsnorm_quant
+    from aiter.ops.rmsnorm import add_rmsnorm_quant as _aiter_add_rmsnorm_quant
+    from aiter.ops.rmsnorm import rmsnorm_quant as _aiter_rmsnorm_quant
 
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype as _aiter_fp8_dtype
     from sglang.srt.layers.layer_boundary.residual import add_norm_hip as _hip
