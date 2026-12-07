@@ -166,6 +166,7 @@ class TestStepKernels(unittest.TestCase):
                 "traceEvents": [
                     step(0),
                     launch(2, 1),
+                    {"ph": "X", "name": "op", "cat": []},
                     bad_step,
                     bad_launch,
                     bad_kernel,

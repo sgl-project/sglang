@@ -107,7 +107,8 @@ def summarize_profile(payload: dict) -> dict:
         if (
             isinstance(event, dict)
             and event.get("ph") == "X"
-            and str(event.get("name", "")).startswith("PyTorch Profiler")
+            and isinstance(event.get("name"), str)
+            and event["name"].startswith("PyTorch Profiler")
         ):
             try:
                 start = _ns(event["ts"])
@@ -206,7 +207,7 @@ def export_kernel_summary(trace_path):
                 max_bytes=envs.SGLANG_PROFILE_STEP_TRACE_MAX_BYTES.get(),
             )
             logger.info("Forward kernel trace saved to %s", steps_path)
-    except (OSError, EOFError, zlib.error, ValueError, ArithmeticError):
+    except (OSError, EOFError, zlib.error, TypeError, ValueError, ArithmeticError):
         logger.warning("Could not summarize profiler trace %s", path, exc_info=True)
     else:
         logger.info("Kernel window summary saved to %s", output)

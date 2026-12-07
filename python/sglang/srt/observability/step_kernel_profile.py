@@ -28,12 +28,11 @@ def attribute_step_kernels(payload: dict) -> dict:
         if not isinstance(event, dict) or event.get("ph") != "X":
             continue
         name = event.get("name", "")
-        if not isinstance(name, str):
+        cat = event.get("cat")
+        if not isinstance(name, str) or not isinstance(cat, str):
             continue
-        is_step = event.get("cat") == "user_annotation" and name.startswith("step[")
-        is_launch = (
-            event.get("cat") in {"cuda_runtime", "cuda_driver"} and "Launch" in name
-        )
+        is_step = cat == "user_annotation" and name.startswith("step[")
+        is_launch = cat in {"cuda_runtime", "cuda_driver"} and "Launch" in name
         if not (is_step or is_launch):
             continue
         try:
@@ -42,8 +41,8 @@ def attribute_step_kernels(payload: dict) -> dict:
             pid, tid = event["pid"], event["tid"]
             if (
                 end <= start
-                or not isinstance(pid, (int, str))
-                or not isinstance(tid, (int, str))
+                or type(pid) not in (int, str)
+                or type(tid) not in (int, str)
             ):
                 continue
         except (KeyError, TypeError, ValueError, ArithmeticError):

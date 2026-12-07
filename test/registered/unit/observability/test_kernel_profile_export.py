@@ -19,8 +19,9 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class CapturedProfiler:
-    def __init__(self, truncate=False):
+    def __init__(self, truncate=False, extra_events=()):
         self.truncate = truncate
+        self.extra_events = list(extra_events)
 
     def stop(self):
         pass
@@ -37,7 +38,8 @@ class CapturedProfiler:
                             "ts": 2,
                             "dur": 3,
                             "args": {"device": 0, "stream": 1},
-                        }
+                        },
+                        *self.extra_events,
                     ]
                 },
                 stream,
@@ -129,6 +131,38 @@ class TestExportHooks(unittest.TestCase):
             ):
                 manager.stop()
             barrier.assert_called_once_with(None)
+
+    def test_stop_reaches_barrier_with_non_string_event_category(self):
+        ranks = SimpleNamespace(tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1)
+        with TemporaryDirectory() as tmp:
+            manager = profile_utils._ProfilerTorch(
+                with_stack=False,
+                record_shapes=False,
+                activities=["GPU"],
+                output_dir=tmp,
+                output_prefix="",
+                output_suffix="",
+                profile_id="non-str-cat",
+                cpu_group=None,
+                first_rank_in_node=True,
+            )
+            manager.torch_profiler = CapturedProfiler(
+                extra_events=[{"ph": "X", "name": "op", "cat": []}]
+            )
+            with (
+                envs.SGLANG_PROFILE_KERNEL_SUMMARY.override(True),
+                envs.SGLANG_PROFILE_STEP_KERNELS.override(True),
+                patch(
+                    "sglang.srt.observability.profile_utils.get_parallel",
+                    return_value=ranks,
+                ),
+                patch(
+                    "sglang.srt.observability.profile_utils.torch.distributed.barrier"
+                ) as barrier,
+            ):
+                manager.stop()
+            barrier.assert_called_once_with(None)
+            self.assertEqual(len(list(Path(tmp).glob("*.steps.json"))), 1)
 
 
 if __name__ == "__main__":
