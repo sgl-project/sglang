@@ -2,6 +2,7 @@
 title: "DeepSeek-V3"
 metatags:
     description: "Deploy DeepSeek-V3 MoE model with SGLang - efficient architecture with strong reasoning, coding, and tool-augmented capabilities."
+modalities: [text]
 ---
 
 

@@ -138,7 +138,7 @@ class EPLBManager:
         elastic_state = ElasticEPStateManager.instance()
         # dump_record's WORLD collectives would miss ranks arriving or leaving.
         if ElasticEPStateManager.is_scale_pending():
-            return
+            return False
         is_post_scale_rebalance = elastic_state is not None and elastic_state.has_scaled
         # A failed later scale leaves the previously committed world serving.
         if is_post_scale_rebalance and (

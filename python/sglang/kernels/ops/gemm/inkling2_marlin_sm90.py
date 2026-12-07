@@ -495,7 +495,9 @@ def swiglu_fake_quantize(
         return y, amax
     x_amax, w_amax, w_denominator = scales
     common = (start, num_local)
-    if rows >= ROW_LOOP_MIN_ROWS:
+    # ROCm: launch-bound at decode sizes, so one row-loop kernel beats the two
+    # chunked ones there too; both round through BF16 the same way (bitwise)
+    if rows >= ROW_LOOP_MIN_ROWS or torch.version.hip:
         _swiglu_fake_quantize[(rows,)](
             acc,
             ids,
