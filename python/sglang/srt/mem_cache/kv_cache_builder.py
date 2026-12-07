@@ -408,6 +408,9 @@ def _peek_lpm_tree_core_backend() -> Optional[str]:
         and get_disagg().disaggregation_mode != "decode"
     ):
         return None
+    if get_disagg().disaggregation_mode == "decode":
+        # A decode server never ranks a prefill queue.
+        return None
     return "python"
 
 

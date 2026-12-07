@@ -351,10 +351,29 @@ class SchedulePolicy:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
+        # peek-lpm syncs its tree every pass, but the co-walk runs only when
+        # this pass will use its order: the cutoff is checked first, so an
+        # oversized queue falls back to FCFS without paying for the walk.
+        # A pass the walk cannot rank is lpm's, bounded window included.
+        walked = False
+        if self.pending_tree is not None:
+            self.pending_tree.sync(waiting_queue)
+            walked = self.pending_tree.walkable()
+            if walked and self._bounded_active:
+                # The walk ranks the whole queue; drop lpm's committed window.
+                self._bounded_members = []
+                self._bounded_next_members = []
+                self._bounded_next_selected = False
+                self._bounded_active = False
+                if self._on_bounded_state_change is not None:
+                    self._on_bounded_state_change(False)
+        lpm_ranks = self.policy == CacheAwarePolicy.LPM or (
+            self.pending_tree is not None and not walked
+        )
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
-            and self.policy == CacheAwarePolicy.LPM
+            and lpm_ranks
         ):
             was_active = self._bounded_active
             if was_active:
@@ -413,14 +432,6 @@ class SchedulePolicy:
                 + [r for r in tail if id(r) not in next_ids]
             )
 
-        # peek-lpm / peek sync their tree every pass, but the co-walk runs only
-        # when this pass will use its order: the cutoff is checked first, so an
-        # oversized queue falls back to FCFS without paying for the walk. None
-        # means this pass matches per request, as lpm.
-        walked = False
-        if self.pending_tree is not None:
-            self.pending_tree.sync(waiting_queue)
-            walked = self.pending_tree.walkable()
         policy = self._determine_active_policy(waiting_queue, walked)
         resident_hits = (
             self.pending_tree.walk(waiting_queue)
