@@ -2032,8 +2032,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # padding
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
-        self.use_pin_memory = not _is_cpu
         device = self.global_num_tokens_gpu.device
+        self.use_pin_memory = is_pin_memory_available(device)
         if (
             dp_padding_mode.is_max_len()
             and not self.is_extend_in_batch
