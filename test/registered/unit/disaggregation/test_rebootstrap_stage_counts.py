@@ -17,7 +17,10 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 class TestRebootstrapStageCounts(CustomTestCase):
     def test_each_stage_is_counted_once_until_completion(self):
-        owner = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        class QueueState:
+            num_rebootstrap_in_flight = DecodePreallocQueue.num_rebootstrap_in_flight
+
+        owner = QueueState()
         owner.held_rebootstrap_reqs = IndexedReqList(ListKind.PD_HELD)
         finished = IndexedReqList(ListKind.DECODING)
         owner.queue = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda dr: dr.req)
@@ -42,14 +45,13 @@ class TestRebootstrapStageCounts(CustomTestCase):
     def test_failed_rebootstrap_logs_the_request_identity(self):
         from unittest.mock import Mock, patch
 
-        owner = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        owner._is_host_destination = Mock(return_value=False)
+        owner = SimpleNamespace(_is_host_destination=Mock(return_value=False))
         request = SimpleNamespace(
             rid="retry", bootstrap_room=17, disagg_prefill_dp_rank=2
         )
         with patch("sglang.srt.disaggregation.decode.logger.info") as log:
-            owner._abort_failed_transfer(
-                SimpleNamespace(req=request, is_rebootstrap=True)
+            DecodeTransferQueue._abort_failed_transfer(
+                owner, SimpleNamespace(req=request, is_rebootstrap=True)
             )
         self.assertEqual(log.call_args.args[1:], ("retry", 17, 2))
 
