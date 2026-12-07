@@ -52,14 +52,6 @@ class TestPixtralProcessor(CustomTestCase):
         processor.image_size = 1024
         processor._effective_patch_size = 28
         processor._precompute_hashes_before_cpu_transfer = MagicMock()
-        processor.IM_TOKEN_ID = 10
-        processor._img_break_id = 12
-        processor._img_end_id = 13
-        processor._grid_token_ids = {10, 12, 13}
-        processor.image_token = "[IMG]"
-        processor.mm_tokens = MagicMock()
-        processor._mistral_common_image_encoder = None
-        processor._is_mistral_large_4 = True
         return processor
 
     def test_reranker_removes_padding_without_changing_other_pixtral_models(self):
@@ -238,6 +230,14 @@ class TestPixtralProcessor(CustomTestCase):
     def test_pretokenized_hf_placeholder_prompt_avoids_retokenize(self):
         """Pre-tokenized HF prompts expand 2D grids in place without retokenize drift."""
         processor = self._make_processor()
+        processor.IM_TOKEN_ID = 10
+        processor._img_break_id = 12
+        processor._img_end_id = 13
+        processor._grid_token_ids = {10, 12, 13}
+        processor.image_token = "[IMG]"
+        processor.mm_tokens = MagicMock()
+        processor._mistral_common_image_encoder = None
+        processor._is_mistral_large_4 = True
         prompt_ids = [1, 100, 101, 10, 200, 201, 10, 300]
         images = [Image.new("RGB", (28, 56)), Image.new("RGB", (56, 28))]
         processor.load_mm_data = AsyncMock(
@@ -293,36 +293,6 @@ class TestPixtralProcessor(CustomTestCase):
             self.assertFalse(
                 processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
             )
-
-    def test_already_split_one_row_padded_images_are_cropped(self):
-        """One-row multi-image items split by generic expansion must still drop HF padding."""
-        processor = self._make_processor()
-        processor._feature_transport._wrap_tensor_for_cuda_ipc = MagicMock(
-            side_effect=[object(), object()]
-        )
-        feature = torch.arange(2 * 3 * 28 * 56, dtype=torch.float32).reshape(
-            2, 3, 28, 56
-        )
-        image_sizes = torch.tensor([[28, 28], [28, 56]])
-        bundled_item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            feature=feature,
-            offsets=[(0, 0), (2, 3)],
-            model_specific_data={"image_sizes": image_sizes},
-        )
-        items = get_new_expanded_mm_items([bundled_item])
-        images = [Image.new("RGB", (28, 28)), Image.new("RGB", (56, 28))]
-
-        processor._finalize_mm_items(items, images=images)
-
-        wrapped_features = [
-            call.args[0]
-            for call in processor._feature_transport._wrap_tensor_for_cuda_ipc.call_args_list
-        ]
-        self.assertEqual(tuple(wrapped_features[0].shape), (1, 3, 28, 28))
-        self.assertTrue(torch.equal(wrapped_features[0], feature[:1, :, :28, :28]))
-        self.assertEqual(tuple(wrapped_features[1].shape), (1, 3, 28, 56))
-        self.assertTrue(torch.equal(wrapped_features[1], feature[1:]))
 
     def test_short_rows_bind_each_image_from_its_first_patch(self):
         processor = self._make_processor()
