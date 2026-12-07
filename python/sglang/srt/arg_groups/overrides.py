@@ -1360,14 +1360,24 @@ def _deterministic_attention_backend(view: Any) -> dict:
         and get_platform().is_cuda
         and 80 <= get_platform().device_sm < 90
     )
-    if sm8x_fp8 and "fa3" in (
-        prefill_backend or view.attention_backend,
-        decode_backend or view.attention_backend,
-    ):
-        raise ValueError(
-            "FA3 does not support an fp8_e4m3 KV cache on Ampere or Ada. "
-            "Use triton for both prefill and decode or a BF16 KV cache."
+    if sm8x_fp8:
+        # Unset phases inherit the global backend or the automatic choice below.
+        default_backend = view.attention_backend or "triton"
+        effective_backends = (
+            prefill_backend or default_backend,
+            decode_backend or default_backend,
         )
+        if "fa3" in effective_backends:
+            raise ValueError(
+                "FA3 does not support an fp8_e4m3 KV cache on Ampere or Ada. "
+                "Use a BF16 KV cache or, on Ada, use triton for both phases."
+            )
+        # Triton only accepts the CUDA fp8e4nv type starting at SM89.
+        if get_platform().device_sm < 89 and "triton" in effective_backends:
+            raise ValueError(
+                "Triton requires SM89 or newer for an fp8_e4m3 KV cache. "
+                "Use --kv-cache-dtype bf16 on Ampere."
+            )
 
     if view.attention_backend is None:
         # User didn't specify attention backend, fallback based on GPU architecture
