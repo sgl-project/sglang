@@ -15,6 +15,7 @@
 """CUDA-graph replay regressions for chunked-SGMV LoRA."""
 
 import math
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -336,6 +337,28 @@ def test_absorbed_kv_b_replay_uses_all_current_segments():
 
     torch.testing.assert_close(captured_q, expected_q, rtol=RTOL, atol=ATOL)
     torch.testing.assert_close(captured_v, expected_v, rtol=RTOL, atol=ATOL)
+
+
+def test_lm_head_batch_info_does_not_wait_for_queued_work():
+    """Building the eager lm_head batch info must not synchronize the stream."""
+    busy = torch.randn(4096, 4096, device="cuda")
+    for _ in range(8):
+        busy = busy @ busy
+    backend = SimpleNamespace(device=torch.device("cuda"))
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        info = ChunkedSgmvLoRABackend._build_lm_head_batch_info(
+            backend,
+            lm_head_segments=([0, 1, 1, 0], [16, 16, 5, 3]),
+            batch_info=_make_batch_info(),
+            chunk_size=16,
+            expected_tokens=40,
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert info.num_segments == 4
+    assert info.weight_indices.tolist() == [0, 1, 1, 0]
+    assert info.seg_indptr.tolist() == [0, 16, 32, 37, 40]
 
 
 def _set_mixed_segment_state(batch_info, *, active):

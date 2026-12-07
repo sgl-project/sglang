@@ -18,7 +18,7 @@ import logging
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from typing import TYPE_CHECKING, Callable, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
@@ -2243,6 +2243,7 @@ class FlashInferIndicesUpdaterPrefill:
             multi_item_params=multi_item_params,
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
             plan=plan,
         )
 
@@ -2478,6 +2479,7 @@ class FlashInferIndicesUpdaterPrefill:
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         window: Optional[WindowRead] = None,
+        extend_prefix_lens_cpu: Optional[List[int]] = None,
         *,
         plan: IterationIds,
     ):
@@ -2542,6 +2544,28 @@ class FlashInferIndicesUpdaterPrefill:
                 )
             )
 
+        qo_indptr_cpu = None
+        paged_qo_indptr, paged_kv_indptr = qo_indptr, kv_indptr
+        kv_last_page_len = self.kv_last_page_len[:bs]
+        # plan() reads its indptrs on the host; reading device ones waits for the
+        # in-flight forward, while the normal extend layout is already host-known.
+        if (
+            spec_info is None
+            and custom_kv_indices is None
+            and window is None
+            and not use_sliding_window_kv_pool
+            and seq_lens_cpu is not None
+            and extend_prefix_lens_cpu is not None
+            and not (multi_item_params is not None and multi_item_params.is_enabled())
+        ):
+            qo_indptr_cpu, paged_kv_indptr, kv_last_page_len = _extend_plan_host_layout(
+                seq_lens_cpu=seq_lens_cpu[:bs],
+                extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+                use_ragged=use_ragged,
+            )
+            # The paged plan() takes no host mirrors, so it gets host tensors.
+            paged_qo_indptr = qo_indptr_cpu
+
         # extend part
         if use_ragged:
             wrapper_ragged.begin_forward(
@@ -2554,6 +2578,8 @@ class FlashInferIndicesUpdaterPrefill:
                 # window.window_left is the paged pass's: -1 on this prefix read,
                 # which its custom mask keeps to the window.
                 window_left=window.window if window is not None else -1,
+                qo_indptr_cpu=qo_indptr_cpu,
+                kv_indptr_cpu=qo_indptr_cpu,
             )
 
         if use_sliding_window_kv_pool and not use_swa_source:
@@ -2658,10 +2684,10 @@ class FlashInferIndicesUpdaterPrefill:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
         wrapper_paged.begin_forward(
-            qo_indptr,
-            kv_indptr,
+            paged_qo_indptr,
+            paged_kv_indptr,
             kv_indices,
-            self.kv_last_page_len[:bs],
+            kv_last_page_len,
             self.num_qo_heads,
             self.num_kv_heads,
             self.head_dim,
@@ -3095,3 +3121,22 @@ def should_use_tensor_core(
         return gqa_group_size >= 4
     else:
         return False
+
+
+def _extend_plan_host_layout(
+    *,
+    seq_lens_cpu: torch.Tensor,
+    extend_prefix_lens_cpu: List[int],
+    use_ragged: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    seq_lens = seq_lens_cpu.to(torch.int32)
+    prefix_lens = torch.tensor(extend_prefix_lens_cpu, dtype=torch.int32)
+    bs = len(seq_lens)
+    qo_indptr = torch.zeros(bs + 1, dtype=torch.int32)
+    torch.cumsum(seq_lens - prefix_lens, dim=0, out=qo_indptr[1:])
+    # The ragged pass covers the extend tokens; the paged pass reads only the prefix.
+    kv_indptr = torch.zeros(bs + 1, dtype=torch.int32)
+    torch.cumsum(prefix_lens if use_ragged else seq_lens, dim=0, out=kv_indptr[1:])
+    # One-token pages, as in the device kv_last_page_len buffer.
+    kv_last_page_len = torch.ones(bs, dtype=torch.int32)
+    return qo_indptr, kv_indptr, kv_last_page_len
