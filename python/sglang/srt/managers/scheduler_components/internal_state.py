@@ -56,13 +56,16 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_hicache_discovery,
         ):
             contribute(state)
-        state.update(self.scheduler.hicache_discovery_metadata())
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _add_hicache_discovery(self, state: Dict[str, Any]) -> None:
+        state.update(self.scheduler.hicache_discovery_metadata())
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler

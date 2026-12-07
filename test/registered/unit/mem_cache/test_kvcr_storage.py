@@ -1564,6 +1564,13 @@ class TestKVCRInventoryPublication(CustomTestCase):
         self.assertIs(wrapped.requires_rank_local_backup, True)
         self.assertIs(wrapped.rank_keyed_mha_drafts, True)
 
+    def test_cached_owner_id_does_not_take_the_store_lock(self):
+        backend = self._backend()
+        owner_id = backend._owner_id()
+        with patch.object(backend, "_lock") as lock:
+            self.assertEqual(backend._owner_id(), owner_id)
+            lock.__enter__.assert_not_called()
+
     def test_init_info_and_wire_events_report_owned_residency(self):
         """The startup metadata and raw events an external state agent reads."""
         from sglang.srt.managers.scheduler_components import kv_events_publisher

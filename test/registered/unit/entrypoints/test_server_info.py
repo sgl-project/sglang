@@ -275,6 +275,69 @@ class TestServerInfoInternalStatesRedaction(CustomTestCase):
         self._assert_redacted(engine.get_server_info())
 
 
+class TestServerInfoHiCacheDiscovery(CustomTestCase):
+    def test_readback_reports_startup_discovery_metadata(self):
+        from sglang.srt.managers.io_struct import GetInternalStateReq
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.internal_state import (
+            SchedulerInternalStateController,
+        )
+
+        hints = [
+            {
+                "dp_rank": 0,
+                "capabilities": ["router_hint", "kvcr_inventory"],
+                "source_control_endpoint": "tcp://worker.example:5555",
+                "cache_owner_id": "owner",
+            }
+        ]
+        events = [
+            {
+                "dp_rank": 0,
+                "endpoint": "tcp://worker.example:5556",
+                "topic": "kv",
+                "block_size": 16,
+                "format": "dynamo",
+            }
+        ]
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.max_total_num_tokens = 1024
+        scheduler.max_req_len = 512
+        scheduler.max_req_input_len = 511
+        scheduler.startup_time = 0
+        scheduler.rust_server = None
+        scheduler.enable_hierarchical_cache = True
+        scheduler.page_size = 16
+        scheduler.tree_cache = SimpleNamespace(
+            storage_kv_events_enabled=True,
+            storage_kv_hint_sources=lambda: hints,
+        )
+        scheduler.kv_events_publisher = SimpleNamespace(
+            local_kv_event_sources=lambda block_size: events,
+        )
+        scheduler.internal_state = SchedulerInternalStateController(
+            scheduler, record_step_time=False
+        )
+        contributors = {
+            name: MagicMock()
+            for name in vars(SchedulerInternalStateController)
+            if name.startswith("_add_") and name != "_add_hicache_discovery"
+        }
+        publish(ServerArgs(model_path="dummy"), role="scheduler")
+        self.addCleanup(reset_context)
+        with (
+            patch.multiple(SchedulerInternalStateController, **contributors),
+            patch.object(Scheduler, "_hicache_l3_layout", return_value={}),
+        ):
+            startup = scheduler.get_init_info()
+            readback = scheduler.get_internal_state(
+                GetInternalStateReq()
+            ).internal_state
+        self.assertEqual(readback["kv_hint_sources"], startup["kv_hint_sources"])
+        self.assertEqual(readback["kv_event_sources"], startup["kv_event_sources"])
+        self.assertEqual(readback["kv_event_sources"][0]["format"], "dynamo")
+
+
 class TestModelInfoTransportParity(CustomTestCase):
     def test_rust_launch_config_reproduces_python_model_info(self):
         server_args = ServerArgs(

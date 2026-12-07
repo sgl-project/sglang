@@ -213,9 +213,9 @@ What SGLang reports at startup (`scheduler_infos` of the engine):
   (the configured topic plus `/owner/<sha256 of the owner>`), `block_size`
   and `format`.
 
-Only the Python engine's `scheduler_infos` carries these: the Rust frontend's
-gRPC `GetServerInfo` reports `kv_event_sources` without `format` and has no
-`kv_hint_sources`, so attach owners from `scheduler_infos`.
+The Python engine's `scheduler_infos` and each gRPC `GetServerInfo`
+`internal_states` entry carry both lists, including `kv_event_sources.format`.
+The typed gRPC `deployment_info.kv_event_sources` still omits `format`.
 
 Events are `BlockStored`/`BlockRemoved` with `ownership: "kvcr"` and medium
 `CPU_PINNED`, published from KVCR's native residency (not from an acknowledged
