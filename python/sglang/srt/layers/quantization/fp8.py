@@ -6,13 +6,18 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.gemm.sm120_fp8_block_gemv import MAX_M as SM120_FP8_GEMV_MAX_M
+from sglang.kernels.ops.gemm.sm120_fp8_block_gemv import (
+    sm120_fp8_block_gemv,
+    use_sm120_fp8_block_gemv,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -537,6 +542,31 @@ def _loading_presharded() -> bool:
     )
 
 
+def _sm120_fp8_gemv_linear(
+    layer: torch.nn.Module,
+    x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    bias: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """The SM120 small-M GEMV for a bf16 input or a (data, 128x4 swizzled scale) MXFP8
+    input; None when the row count is past its range."""
+    data = x[0] if isinstance(x, tuple) else x
+    rows = data.numel() // data.shape[-1]
+    if not 1 <= rows <= SM120_FP8_GEMV_MAX_M:
+        return None
+    if not isinstance(x, tuple) and data.dtype != torch.bfloat16:
+        return None
+    x_2d = data.reshape(rows, data.shape[-1])
+    out = sm120_fp8_block_gemv(
+        x=x_2d,
+        w=layer.weight,
+        ws=layer.weight_scale_gemv,
+        x_sf=x[1] if isinstance(x, tuple) else None,
+    )
+    if bias is not None:
+        out = out + bias
+    return out.view(*data.shape[:-1], out.shape[-1])
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -793,6 +823,8 @@ class Fp8LinearMethod(LinearMethodBase):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        # Set by _prepare_block_fp8_as_mxfp8 once the layer can take the SM120 small-M GEMV.
+        layer.sm120_fp8_gemv_ready = False
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
@@ -1130,6 +1162,21 @@ class Fp8LinearMethod(LinearMethodBase):
         # the swizzled copy is stored separately.
         self._process_mxfp8_linear_weight_scale(layer, scale_u8=scale_u8)
         layer.block_fp8_mxfp8_ready = True
+        self._prepare_sm120_fp8_gemv(layer)
+
+    def _prepare_sm120_fp8_gemv(self, layer: Module) -> None:
+        if not (
+            envs.SGLANG_ENABLE_SM120_FP8_BLOCK_GEMV.get()
+            and get_platform().is_sm120
+            and tuple(self.weight_block_size) == (32, 32)
+        ):
+            return
+        n, k = layer.weight.shape
+        if not use_sm120_fp8_block_gemv(1, n, k):
+            return
+        # fp32 power-of-two scale per 32x32 block, [ceil(N / 32), K / 32].
+        layer.weight_scale_gemv = layer.weight_scale_inv.data.float().contiguous()
+        layer.sm120_fp8_gemv_ready = True
 
     def prepare_deepgemm_mxfp8_input(self, layer: Module) -> bool:
         """Pack the weight scale a FlashInfer layer needs for a DeepGEMM-packed input pair."""
@@ -1561,6 +1608,16 @@ class Fp8LinearMethod(LinearMethodBase):
                 extra_kwargs["weight_scale_fallback"] = layer.weight_scale_inv
             else:
                 weight_scale = layer.weight_scale_inv
+            # Native MXFP8 layers (use_mxfp8) never run create_weights here, so check the
+            # block-FP8 view first; deterministic modes keep the pinned MXFP8 GEMM.
+            if (
+                not self.use_mxfp8
+                and layer.sm120_fp8_gemv_ready
+                and not batch_invariant_or_deterministic()
+            ):
+                out = _sm120_fp8_gemv_linear(layer=layer, x=x, bias=bias)
+                if out is not None:
+                    return out
             if isinstance(x, tuple):
                 return self.w8a8_mxfp8_linear(
                     input=x[0],
