@@ -980,17 +980,14 @@ class TestPrepareServerArgs(CustomTestCase):
                             args, "KimiK31ForConditionalGeneration"
                         )
 
-    def test_megamoe_sp_moe_budget_edge_cases(self):
+    def test_megamoe_qwen3_eager_decode_and_automatic_pool(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
-        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
         from sglang.srt.environ import envs
 
         cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
         with override_platform(
             is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
         ):
-            # 1. Qwen3 MoE TP4/DP2: eager decode from max_running_requests must be
-            # bounded when admitting the smaller SP-MoE prefill cap.
             args = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",
@@ -1023,7 +1020,6 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(128):
                 validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
-            # Unset max_running_requests bounds eager decode by the automatic pool.
             auto_pool = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",
@@ -1049,25 +1045,186 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(2048):
                 validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
 
-            # --max-total-tokens 2048 caps the automatic pool to 1024 reqs/worker
-            # (512 rows/rank on TP4/DP2).
+    def test_megamoe_kimi_automatic_request_pool_bound(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
+                ep_size=4,
+            )
             declare_resolution(
-                auto_pool,
-                "test_qwen3_kv_limited_pool",
+                args,
+                "test_kimi_auto_pool",
+                chunked_prefill_size=256,
+                max_prefill_tokens=512,
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=64)
+                ),
+            )
+            with (
+                cap.override(128),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"largest decode / verify rows on one rank = 2048.*automatic",
+                ),
+            ):
+                validate_mega_moe_token_budget(args, "KimiK31ForConditionalGeneration")
+            with cap.override(2048):
+                validate_mega_moe_token_budget(args, "KimiK31ForConditionalGeneration")
+            declare_resolution(
+                args,
+                "test_kimi_explicit_requests",
+                max_running_requests=256,
+            )
+            with cap.override(128):
+                validate_mega_moe_token_budget(args, "KimiK31ForConditionalGeneration")
+
+    def test_megamoe_adaptive_speculative_max_draft_width(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with (
+            override_platform(is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False),
+            tempfile.NamedTemporaryFile("w", suffix=".json") as f,
+        ):
+            json.dump({"1": {"candidate_steps": [1, 3, 7]}}, f)
+            f.flush()
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=1,
+                ep_size=4,
+                max_running_requests=128,
+                disaggregation_mode="decode",
+                speculative_algorithm="EAGLE",
+                speculative_adaptive=True,
+                speculative_adaptive_config=f.name,
+                speculative_eagle_topk=1,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+            )
+            declare_resolution(
+                args,
+                "test_adaptive_spec_decode",
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=128)
+                ),
+            )
+            # Adaptive candidate_steps=[1, 3, 7] reaches 8 tokens/req:
+            # 128 * 8 / 4 = 256 rows per rank.
+            with (
+                cap.override(128),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 256"
+                ),
+            ):
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+            with cap.override(256):
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+
+    def test_megamoe_explicit_mamba_state_cache_caps_auto_pool(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            # Hybrid Qwen3Next with --disable-radix-cache (ratio=1) and
+            # --max-mamba-cache-size 128 holds at most 128 reqs (32 rows/rank).
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=1,
+                ep_size=4,
+                disable_radix_cache=True,
+                max_mamba_cache_size=128,
+            )
+            declare_resolution(
+                args,
+                "test_qwen3_next_mamba_cap",
+                chunked_prefill_size=128,
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=64)
+                ),
+            )
+            with cap.override(128):
+                validate_mega_moe_token_budget(args, "Qwen3NextForCausalLM")
+
+            # With DP2 and radix cache enabled (ratio=3), 300 slots partition to
+            # 150/worker -> 50 reqs/worker -> ceil_align(50, 4) / 4 = 13 rows/rank.
+            dp_mamba = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=8,
+                attn_dp_size=2,
+                ep_size=8,
+                disable_radix_cache=False,
+                max_mamba_cache_size=300,
+                disaggregation_mode="decode",
+            )
+            with cap.override(13):
+                validate_mega_moe_token_budget(dp_mamba, "Qwen3NextForCausalLM")
+            with (
+                cap.override(12),
+                self.assertRaisesRegex(
+                    ValueError, "largest decode / verify rows on one rank = 13"
+                ),
+            ):
+                validate_mega_moe_token_budget(dp_mamba, "Qwen3NextForCausalLM")
+
+    def test_megamoe_kv_total_tokens_caps_auto_pool(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                tp_size=4,
+                attn_dp_size=2,
                 max_total_tokens=2048,
             )
+            declare_resolution(
+                args,
+                "test_qwen3_kv_limited_pool",
+                chunked_prefill_size=256,
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=64)
+                ),
+            )
             with cap.override(512):
-                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
             with (
                 cap.override(511),
                 self.assertRaisesRegex(
                     ValueError, "largest decode / verify rows on one rank = 512"
                 ),
             ):
-                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
-            # MiniMax-M3.1 NVFP4 + flashinfer_trtllm_routed bypasses MegaMoE on
-            # ordinary decode, but still calls it for speculative verify.
+    def test_megamoe_minimax_trtllm_decode_and_prefill_graph_buckets(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
             minimax_decode = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",
@@ -1122,8 +1279,14 @@ class TestPrepareServerArgs(CustomTestCase):
                     minimax_decode, "MiniMaxM3SparseForCausalLM"
                 )
 
-            # TP4/EP4 decode with attn_dp_size=1 also slices sparse FFN over TP
-            # unless --disable-attn-tp-gather leaves batches unpadded.
+    def test_megamoe_tp4_dp1_decode_sharding_and_unpadded_opt_out(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
             tp4_decode = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",
@@ -1157,9 +1320,15 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(1024):
                 validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
 
-            # 2. DP + disable_attn_tp_gather + DP LM head + dense TP1:
-            # ERNIE uses its unsharded layout, while layer_boundary sparse FFN
-            # (e.g. Qwen3 MoE) still slices over attn_tp under DP.
+    def test_megamoe_dp_disable_attn_tp_gather_ernie_vs_sparse_ffn(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
             unsharded = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",
@@ -1205,7 +1374,14 @@ class TestPrepareServerArgs(CustomTestCase):
             with cap.override(1024):
                 validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
 
-            # 3. Materialized prefill bs=[1024] takes precedence over stale max_bs=8192.
+    def test_megamoe_materialized_prefill_bs_precedence(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+        from sglang.srt.environ import envs
+
+        cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+        with override_platform(
+            is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+        ):
             materialized = ServerArgs(
                 model_path="dummy",
                 moe_a2a_backend="megamoe",

@@ -1852,6 +1852,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
+    def _prefill_graph_dp_bucket(
+        self, aligned_counts: List[int], prefill_cg
+    ) -> Optional[int]:
+        """Return the shared prefill CUDA-graph bucket when all DP ranks fit."""
+        if (
+            not self.can_run_dp_prefill_cuda_graph
+            or not self.is_extend_in_batch
+            or not prefill_cg.bs
+            or prefill_graph_tolerates_sum_len()
+        ):
+            return None
+        max_tokens = max(aligned_counts)
+        if max_tokens > max(prefill_cg.bs):
+            return None
+        if (
+            envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+            and min(aligned_counts) <= 0
+        ):
+            return None
+        return min(size for size in prefill_cg.bs if size >= max_tokens)
+
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 
@@ -1902,26 +1923,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
         # ascend_ops).
         prefill_cg = get_exec().graph.cuda_graph_config.prefill
-        max_len_with_idle_allowed = (
-            min(global_num_tokens) > 0
-            if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
-            else True
-        )
-        if (
-            self.can_run_dp_prefill_cuda_graph
-            and self.is_extend_in_batch
-            and prefill_cg.bs
-            and max(global_num_tokens) <= max(prefill_cg.bs)
-            and max_len_with_idle_allowed
-            and not prefill_graph_tolerates_sum_len()
-        ):
+        bucket = self._prefill_graph_dp_bucket(global_num_tokens, prefill_cg)
+        if bucket is not None:
             dp_padding_mode = DpPaddingMode.MAX_LEN
             # Keep every DP rank on the same captured token bucket. The raw
             # global maximum can sit between buckets, while the BCG replay
             # requires a common padded shape for MoE collectives and attention.
-            bucket = min(
-                size for size in prefill_cg.bs if size >= max(global_num_tokens)
-            )
             global_num_tokens = [bucket] * sync_group_size
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
@@ -1960,22 +1967,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             all_dp_aligned = [
                 ceil_align(n, attn_tp_size) for n in self.all_dp_global_num_tokens_cpu
             ]
-            all_dp_max = max(all_dp_aligned)
-            all_dp_idle_allowed = (
-                min(all_dp_aligned) > 0
-                if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
-                else True
+            bucket = self._prefill_graph_dp_bucket(all_dp_aligned, prefill_cg)
+            self.dp_max_num_tokens_cpu = (
+                bucket if bucket is not None else max(all_dp_aligned)
             )
-            if (
-                self.can_run_dp_prefill_cuda_graph
-                and self.is_extend_in_batch
-                and prefill_cg.bs
-                and all_dp_max <= max(prefill_cg.bs)
-                and all_dp_idle_allowed
-                and not prefill_graph_tolerates_sum_len()
-            ):
-                all_dp_max = min(size for size in prefill_cg.bs if size >= all_dp_max)
-            self.dp_max_num_tokens_cpu = all_dp_max
         else:
             self.dp_max_num_tokens_cpu = None
         set_dp_buffer_len_from_batch(self)
