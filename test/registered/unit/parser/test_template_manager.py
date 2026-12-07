@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -8,6 +9,8 @@ import jinja2
 import msgspec
 import pytest
 
+from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.template_detection import (
     REASONING_PARSER_RULES,
     TOOL_CALL_PARSER_RULES,
@@ -144,6 +147,132 @@ def test_guarded_thinking_default_requires_unambiguous_assignment(template):
 
 
 @pytest.mark.parametrize(
+    "local_scope",
+    [
+        "{% macro history() %}SET{% endmacro %}{{ history() }}",
+        "{% macro history() %}{{ caller() }}{% endmacro %}{% call history() %}SET{% endcall %}",
+        "{% autoescape true %}SET{% endautoescape %}",
+        "{% for message in [1] %}SET{% endfor %}",
+        "{% with value=1 %}SET{% endwith %}",
+        "{% block history %}SET{% endblock %}",
+        "{% set history %}SET{% endset %}",
+    ],
+)
+def test_guarded_default_ignores_local_writes(local_scope):
+    """History-formatting scopes cannot change the generation prompt's toggle."""
+    template = (
+        "{% if not enable_thinking is defined %}"
+        "{% set enable_thinking = false %}{% endif %}"
+        + local_scope.replace("SET", "{% set enable_thinking = true %}")
+        + "{{ enable_thinking }}"
+    )
+    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
+    rendered = jinja2.Template(template)
+    assert rendered.render() == "False"
+    assert rendered.render(enable_thinking=False) == "False"
+    assert rendered.render(enable_thinking=True) == "True"
+
+
+def test_guarded_default_with_validation_elif():
+    """Validation of supplied values does not erase the missing-value default."""
+    template = (
+        "{% if not enable_thinking is defined %}"
+        "{% set enable_thinking = false %}"
+        "{% elif enable_thinking is not boolean %}{{ raise_exception('invalid toggle') }}"
+        "{% endif %}{{ enable_thinking }}"
+    )
+    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
+    rendered = jinja2.Template(template)
+    assert rendered.render() == "False"
+    for override in (False, True):
+        assert rendered.render(enable_thinking=override) == str(override)
+
+
+@pytest.mark.parametrize(
+    "competing_write",
+    [
+        "{% if tools %}{% set enable_thinking, keep_history = false, false %}{% endif %}",
+        "{% if tools %}{% set enable_thinking %}false{% endset %}{% endif %}",
+        "{% if tools %}{% set enable_thinking, keep_history = enable_thinking, false %}{% endif %}",
+    ],
+)
+def test_guarded_default_rejects_tuple_and_block_writes(competing_write):
+    """A later same-scope binding can invalidate a template-wide default."""
+    template = (
+        "{% if enable_thinking is not defined %}"
+        "{% set enable_thinking = true %}{% endif %}" + competing_write
+    )
+    assert detect_reasoning_pattern(template) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}"
+        "{% elif tools %}{% set enable_thinking = true %}{% endif %}",
+        "{% if enable_thinking is defined %}{{ enable_thinking }}"
+        "{% elif tools %}tools{% else %}{% set enable_thinking = false %}{% endif %}",
+    ],
+)
+def test_guarded_default_rejects_ambiguous_elif(template):
+    assert detect_reasoning_pattern(template) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "call,reasoning_parser,tool_parser",
+    [
+        (
+            '<tool_call>\n{"name":"lookup","arguments":{}}\n</tool_call>',
+            "qwen3",
+            "qwen",
+        ),
+        ("<tool_call><function=lookup></function></tool_call>", "mimo", "mimo"),
+    ],
+)
+def test_default_off_tool_format_parses_complete_call(
+    call, reasoning_parser, tool_parser
+):
+    """Turning thinking off must not change JSON calls into XML function calls."""
+    template = (
+        "{%- if enable_thinking is not defined %}"
+        "{%- set enable_thinking = false %}{%- endif %}"
+        + "{{ "
+        + json.dumps(call)
+        + " }}"
+        + "{% if enable_thinking is defined and enable_thinking is false %}"
+        "<think></think>{% endif %}"
+    )
+    force, config = detect_reasoning_pattern(template)
+    assert config == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
+    tokenizer = _DummyTokenizer([])
+    assert (
+        detect_reasoning_parser(template, tokenizer, config, force) == reasoning_parser
+    )
+    selected = detect_tool_call_parser(template, tokenizer, config, force)
+    assert selected == tool_parser
+    tools = [
+        Tool(
+            type="function",
+            function={
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        )
+    ]
+    normal, calls = FunctionCallParser(tools, selected).parse_non_stream(call)
+    assert not normal
+    assert len(calls) == 1
+    assert calls[0].name == "lookup"
+    assert json.loads(calls[0].parameters) == {}
+
+
+@pytest.mark.parametrize(
     "markers,expected_parser",
     [
         (
@@ -152,7 +281,7 @@ def test_guarded_thinking_default_requires_unambiguous_assignment(template):
             "ling3",
         ),
         ("<arg_key>name</arg_key><arg_value>value</arg_value>", "poolside_v1"),
-        ("<tool_call>", "mimo"),
+        ("<tool_call><function=lookup></function></tool_call>", "mimo"),
     ],
 )
 def test_guarded_default_off_parser_selection(markers, expected_parser):

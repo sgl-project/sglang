@@ -148,14 +148,39 @@ def _has_toggle_default_assignment(
 def _get_guarded_toggle_default(
     tree: jinja2.nodes.Template, param: str
 ) -> Optional[bool]:
-    assignments = [
-        node
-        for node in tree.find_all(jinja2.nodes.Assign)
-        if isinstance(node.target, jinja2.nodes.Name) and node.target.name == param
-    ]
+    assignments = []
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(
+            node,
+            (
+                jinja2.nodes.Macro,
+                jinja2.nodes.CallBlock,
+                jinja2.nodes.ScopedEvalContextModifier,
+                jinja2.nodes.For,
+                jinja2.nodes.With,
+                jinja2.nodes.Block,
+                jinja2.nodes.Scope,
+            ),
+        ):
+            # These bodies cannot rebind the outer toggle.
+            continue
+        if isinstance(node, (jinja2.nodes.Assign, jinja2.nodes.AssignBlock)):
+            names = (
+                [node.target]
+                if isinstance(node.target, jinja2.nodes.Name)
+                else node.target.find_all(jinja2.nodes.Name)
+            )
+            if any(name.name == param for name in names):
+                assignments.append(node)
+            if isinstance(node, jinja2.nodes.AssignBlock):
+                # The captured value binds here; the capture body has its own scope.
+                continue
+        pending.extend(node.iter_child_nodes())
     # Only unconditional, top-level guards establish a template-wide default.
     for node in tree.body:
-        if not isinstance(node, jinja2.nodes.If) or node.elif_:
+        if not isinstance(node, jinja2.nodes.If):
             continue
         test = node.test
         negated = isinstance(test, jinja2.nodes.Not)
@@ -171,6 +196,9 @@ def _get_guarded_toggle_default(
         missing_branch = (
             node.body if (test.name == "undefined") != negated else node.else_
         )
+        if missing_branch is node.else_ and node.elif_:
+            # An intervening condition may intercept an undefined value.
+            continue
         defaults = [
             assignment
             for assignment in assignments
@@ -179,15 +207,23 @@ def _get_guarded_toggle_default(
         if len(defaults) != 1:
             continue
         assignment = defaults[0]
-        if not isinstance(assignment.node, jinja2.nodes.Const) or not isinstance(
-            assignment.node.value, bool
+        if not (
+            isinstance(assignment, jinja2.nodes.Assign)
+            and isinstance(assignment.target, jinja2.nodes.Name)
+            and isinstance(assignment.node, jinja2.nodes.Const)
+            and isinstance(assignment.node.value, bool)
         ):
             continue
         # Reject conditional or competing writes, but allow an else branch to
         # preserve the caller's value with `set param = param`.
         if all(
             other is assignment
-            or (isinstance(other.node, jinja2.nodes.Name) and other.node.name == param)
+            or (
+                isinstance(other, jinja2.nodes.Assign)
+                and isinstance(other.target, jinja2.nodes.Name)
+                and isinstance(other.node, jinja2.nodes.Name)
+                and other.node.name == param
+            )
             for other in assignments
         ):
             return assignment.node.value
@@ -487,7 +523,7 @@ def _is_poolside_v1(ctx):
 def _is_mimo(ctx):
     return ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=False
-    )
+    ) and not _is_qwen_json_tool_call(ctx)
 
 
 def _is_minimax(ctx):
@@ -537,6 +573,13 @@ def _is_qwen3_coder(ctx):
 def _is_qwen3(ctx):
     return ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=True
+    ) or _is_qwen_json_tool_call(ctx)
+
+
+def _is_qwen_json_tool_call(ctx):
+    # Match the JSON call prefix even inside an escaped Jinja string literal.
+    return ctx.has_pattern(
+        r"""<tool_call>(?:\s|\\n)*\{\s*\\?["'](?:name|arguments)\\?["']\s*:"""
     )
 
 
