@@ -5,7 +5,7 @@ import functools
 import os
 from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import Type
+from typing import Literal, Type
 
 import torch
 import torch.nn as nn
@@ -879,7 +879,7 @@ class USPAttention(nn.Module):
         skip_sequence_parallel: bool = False,
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
-        capture_dense_attention: bool = False,
+        capture_dense_attention: bool | Literal["cudnn"] = False,
         global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
@@ -1832,7 +1832,7 @@ class USPAttention(nn.Module):
         """
         if (
             not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
-            or self.capture_dense_attention
+            or self.capture_dense_attention is True
             or get_request_skip_softmax_params() is not None
         ):
             return False
@@ -2591,6 +2591,31 @@ def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
+def _captures_cudnn_attention(
+    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+):
+    # FLUX.2 passes the text prefix length even on one rank. Additional USP
+    # layouts (including positional mask metadata) retain their eager break.
+    if (
+        attn_mask is not None
+        or other_args
+        or any(value is not None for value in options.values())
+        or q.dtype != torch.bfloat16
+        or get_request_skip_softmax_params() is not None
+    ):
+        return False
+    context = get_forward_context()
+    if context.quality != "lossless" or context.attn_metadata is not None:
+        return False
+    if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
+        return True
+    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup.
+    return (
+        layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+        and layer.attn_impl._use_cudnn_sdpa(q, k, v)
+    )
+
+
 def _make_breakable_attention_forward(forward_method):
     """Wrap a DiT attention module's ``forward`` so it becomes a breakable
     CUDA graph (BCG) break point.
@@ -2616,8 +2641,9 @@ def _make_breakable_attention_forward(forward_method):
         if is_in_breakable_cuda_graph():
             # Opt-in for model paths with fixed-shape dense attention. SP,
             # varlen and other backends retain the normal eager break points.
+            mode = getattr(self, "capture_dense_attention", False)
             capture_dense = (
-                getattr(self, "capture_dense_attention", False)
+                mode
                 and get_sequence_parallel_world_size() == 1
                 and kwargs.get("seq_lens") is None
                 and kwargs.get("attn_mask_meta") is None
@@ -2627,6 +2653,7 @@ def _make_breakable_attention_forward(forward_method):
                     AttentionBackendEnum.TORCH_CUDNN_SDPA,
                     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
                 )
+                and (mode is True or _captures_cudnn_attention(self, *args, **kwargs))
             )
             if not capture_dense:
                 return bcg_forward(self, *args, **kwargs)
