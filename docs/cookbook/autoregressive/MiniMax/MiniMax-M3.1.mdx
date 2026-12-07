@@ -460,7 +460,6 @@ sgl-router \
   --model-id MiniMaxAI/MiniMax-M3.1-Flash \
   --no-tokenizer \
   --worker-urls http://<node-A>:30000 http://<node-B>:30100 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 
