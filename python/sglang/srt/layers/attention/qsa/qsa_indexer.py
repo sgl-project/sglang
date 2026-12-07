@@ -320,6 +320,11 @@ class QSAIndexer(MultiPlatformOp):
 
         pool = metadata.token_to_kv_pool
         is_extend = metadata.compress_member_rows is not None
+        if metadata.straddle_plan is not None:
+            # Before the ring store: the chunk's tail may reuse the open group's slots.
+            self._compress_straddling_groups(
+                pool=pool, token_k=token_k, plan=metadata.straddle_plan
+            )
         if not state_stored:
             if state_slots is None:
                 state_slots = self._pending_ring_slots(
@@ -346,8 +351,8 @@ class QSAIndexer(MultiPlatformOp):
         group_end_positions = metadata.compress_group_positions.long()
         compressed_locs = metadata.write_locs
         if is_extend:
-            # Extend chunks are group-aligned; each planned group lies in this forward,
-            # so read its members from the packed chunk tensors.
+            # Each planned group lies wholly in this chunk, so read its members
+            # from the packed chunk tensors.
             member_rows = metadata.compress_member_rows.long()
             group_locs = member_rows[:, None] + torch.arange(
                 self.compress_ratio, device=member_rows.device, dtype=torch.long
@@ -371,6 +376,35 @@ class QSAIndexer(MultiPlatformOp):
                 )
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
             source_rope = pool.qsa_rope_position_buffer
+        self._compress_and_store(
+            pool=pool,
+            group_locs=group_locs,
+            compressed_locs=compressed_locs,
+            source_keys=source_keys,
+            source_rope=source_rope,
+        )
+
+    def _compress_straddling_groups(self, *, pool, token_k, plan) -> None:
+        ring_keys = pool.get_qsa_key_state_buffer(self.layer_id)[plan.ring_slots]
+        chunk_keys = token_k[plan.chunk_rows]
+        source_keys = torch.where(
+            plan.from_ring[:, None, None],
+            ring_keys.to(chunk_keys.dtype),
+            chunk_keys,
+        )
+        self._compress_and_store(
+            pool=pool,
+            group_locs=torch.arange(
+                source_keys.shape[0], device=source_keys.device
+            ).view(-1, self.compress_ratio),
+            compressed_locs=plan.write_locs,
+            source_keys=source_keys,
+            source_rope=plan.rope_positions,
+        )
+
+    def _compress_and_store(
+        self, *, pool, group_locs, compressed_locs, source_keys, source_rope
+    ) -> None:
         if self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
@@ -814,11 +848,15 @@ class QSAIndexer(MultiPlatformOp):
             # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
             q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
         layout = indexer_metadata.prefill_tp_layout
+        straddle_plan = indexer_metadata.straddle_plan
+        fused_store = layout is None and (
+            straddle_plan is None or not straddle_plan.defer_ring_store
+        )
         q, token_k, state_stored = self.project_qk(
             hidden_states,
             positions,
             pool=indexer_metadata.token_to_kv_pool,
-            cache_loc=state_slots if layout is None else None,
+            cache_loc=state_slots if fused_store else None,
             q_heads_padded=(
                 q_heads_padded
                 if (forward_mode.is_decode() or is_target_verify or is_draft_extend)

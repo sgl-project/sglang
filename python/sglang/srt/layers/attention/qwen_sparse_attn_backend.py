@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
+    QSAStraddlePlan,
     build_group_ring_slots,
     build_pending_ring_slots,
     build_rope_position_matrix,
@@ -668,7 +669,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         member_rows = None
         if row_token_starts is not None:
             # member_rows index this forward's packed token rows;
-            # the chunk is group-aligned, so a group starts at block * ratio - prefix.
+            # planned groups lie in the chunk, so one starts at block * ratio - prefix.
             member_rows = torch.where(
                 valid,
                 row_token_starts[rows] + blocks * compress_ratio - prefix_lens[rows],
@@ -703,24 +704,91 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise ValueError("QSA extend write plan requires extend_seq_lens")
         extend_lens = extend_lens.long()[: lengths.numel()]
         prefix_lens = (lengths - extend_lens).clamp_min(0)
-        # Prefix sharing is page-granular and the page is a ratio
-        # multiple, so a matched prefix always covers whole groups. A
-        # misaligned prefix would leave a shared group half-written.
-        # As in _qsa_write_plan, skip the CPU-fallback assertion on NPU.
-        if not _is_npu:
-            torch._assert_async((prefix_lens % ratio == 0).all())
+        # Radix matches are page-aligned; a mid-group prefix is a retained row (decode
+        # row, prefill continuation, session turn) whose ring holds the open group.
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
         capacity = int(forward_batch.input_ids.numel()) // ratio + int(lengths.numel())
         row_token_starts = torch.cumsum(extend_lens, 0) - extend_lens
         return self._qsa_write_plan(
             token_slot_table=token_slot_table,
-            start_blocks=prefix_lens // ratio,
+            start_blocks=(prefix_lens + ratio - 1) // ratio,
             end_blocks=end_blocks,
             capacity=capacity,
             compress_ratio=ratio,
             row_token_starts=row_token_starts,
             prefix_lens=prefix_lens,
+        )
+
+    def _straddle_on_host(self, *, seq_lens_cpu, extend_lens_cpu) -> tuple[bool, bool]:
+        """Whether a row completes the group its prefix started, and whether such a
+        row's tail reuses that group's ring slots; both True without host lengths."""
+        if seq_lens_cpu is None or extend_lens_cpu is None:
+            return True, True
+        ratio = self.compress_ratio
+        completing = [
+            seq
+            for seq, ext in zip(seq_lens_cpu, extend_lens_cpu)
+            if (seq - ext) % ratio and (seq - ext) // ratio < seq // ratio
+        ]
+        return bool(completing), any(seq % ratio for seq in completing)
+
+    @staticmethod
+    def _extend_rope_matrix(*, forward_batch, num_tokens: int) -> torch.Tensor:
+        rope_source = (
+            forward_batch.mrope_positions
+            if forward_batch.mrope_positions is not None
+            else forward_batch.positions
+        )
+        return build_rope_position_matrix(rope_source, num_tokens)
+
+    def _qsa_straddle_plan(
+        self,
+        *,
+        token_slot_table,
+        sequence_lengths,
+        extend_lens,
+        req_pool_indices,
+        rope_matrix,
+        defer_ring_store: bool,
+    ) -> QSAStraddlePlan:
+        """Rows that complete no straddling group write the inert slot 0."""
+        pool = self.token_to_kv_pool
+        ratio = self.compress_ratio
+        lengths = sequence_lengths.long()
+        rows = lengths.numel()
+        extend_lens = extend_lens.long()[:rows]
+        prefix_lens = (lengths - extend_lens).clamp_min(0)
+        row_token_starts = torch.cumsum(extend_lens, 0) - extend_lens
+        group_starts = prefix_lens // ratio * ratio
+        completes = (prefix_lens % ratio != 0) & (lengths >= group_starts + ratio)
+        row_ids = torch.arange(rows, device=lengths.device)
+        first_slots = token_slot_table[
+            row_ids, group_starts.clamp_max(token_slot_table.shape[1] - 1)
+        ].long()
+        members = torch.arange(ratio, device=lengths.device)
+        offsets = group_starts[:, None] + members - prefix_lens[:, None]
+        from_ring = (offsets < 0).flatten()
+        chunk_rows = (row_token_starts[:, None] + offsets).flatten()
+        chunk_rows = chunk_rows.clamp(min=0, max=rope_matrix.shape[0] - 1)
+        ring_slots = build_group_ring_slots(
+            req_pool_indices=req_pool_indices,
+            group_end_positions=group_starts + ratio - 1,
+            sequence_ids=row_ids,
+            compress_ratio=ratio,
+        ).flatten()
+        chunk_rope = rope_matrix[chunk_rows]
+        # One RoPE ring serves all layers: read it before layer 0 stores into it.
+        ring_rope = pool.get_qsa_rope_position_buffer(ring_slots)
+        return QSAStraddlePlan(
+            ring_slots=ring_slots,
+            chunk_rows=chunk_rows,
+            from_ring=from_ring,
+            rope_positions=torch.where(from_ring[:, None], ring_rope, chunk_rope),
+            write_locs=torch.where(
+                completes, first_slots // ratio, torch.zeros_like(first_slots)
+            ).to(torch.int32),
+            defer_ring_store=defer_ring_store,
         )
 
     def _metadata_from_forward_batch(self, forward_batch) -> QwenSparseAttnMetadata:
@@ -822,6 +890,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         pending_ring_slots = None
         compress_group_ring_locs = None
         extend_rope_matrix = None
+        decode_like = speculative_paged or forward_batch.forward_mode.is_decode()
         write_locs, group_positions, group_sequence_ids, group_member_rows = (
             self._qsa_build_write_plan(
                 forward_batch=forward_batch,
@@ -830,7 +899,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=sequence_lengths,
             )
         )
-        decode_like = speculative_paged or forward_batch.forward_mode.is_decode()
+        straddle_plan = None
+        if not decode_like:
+            completes, aliases = self._straddle_on_host(
+                seq_lens_cpu=prefill_sequence_lengths_cpu,
+                extend_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            )
+            if completes:
+                extend_rope_matrix = self._extend_rope_matrix(
+                    forward_batch=forward_batch, num_tokens=token_to_batch_idx.numel()
+                )
+                straddle_plan = self._qsa_straddle_plan(
+                    token_slot_table=token_slot_table,
+                    sequence_lengths=sequence_lengths,
+                    extend_lens=forward_batch.extend_seq_lens,
+                    req_pool_indices=row_req_pool_indices,
+                    rope_matrix=extend_rope_matrix,
+                    defer_ring_store=aliases,
+                )
         if decode_like:
             decode_logical_positions = (
                 logical_positions.to(torch.int32)
@@ -864,14 +950,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             if write_locs.numel():
                 if group_member_rows is not None:
-                    rope_source = (
-                        forward_batch.mrope_positions
-                        if forward_batch.mrope_positions is not None
-                        else forward_batch.positions
-                    )
-                    extend_rope_matrix = build_rope_position_matrix(
-                        rope_source, token_to_batch_idx.numel()
-                    )
+                    if extend_rope_matrix is None:
+                        extend_rope_matrix = self._extend_rope_matrix(
+                            forward_batch=forward_batch,
+                            num_tokens=token_to_batch_idx.numel(),
+                        )
                 else:
                     compress_group_ring_locs = build_group_ring_slots(
                         req_pool_indices=row_req_pool_indices,
@@ -918,6 +1001,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             pending_ring_slots=pending_ring_slots,
             compress_group_ring_locs=compress_group_ring_locs,
             extend_rope_matrix=extend_rope_matrix,
+            straddle_plan=straddle_plan,
             defer_block_expansion=(
                 self._can_defer_block_expansion(forward_batch.forward_mode)
                 and decode_logical_positions is not None
