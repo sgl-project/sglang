@@ -39,8 +39,11 @@ class PrefillChunkSharer:
         page_size: int,
         prefix_matched: bool,
         join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
     ) -> Optional[int]:
-        """Cap for the continuing chunk this pass, or None to leave it uncapped."""
+        """Cap for the continuing chunk this pass, or None to leave it uncapped.
+        `kv_admits(reqs)` is whether those requests still fit the KV once the
+        capped chunk commits its unfinished rest."""
         if join_slots <= 0:
             return None
         candidates = list(waiting_queue)[: self._scan_limit]
@@ -52,19 +55,23 @@ class PrefillChunkSharer:
         keep = ceil_div(self._min_tokens, page_size) * page_size
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         reserved = 0
-        joined = 0
+        joiners: List[Req] = []
         # Queue order, passing over a request that is not shorter than the
         # chunked prompt's rest or does not fit; it waits for a later pass.
         for req in candidates:
             charge = self._chunk_charge(req, page_size)
             if (
-                self._prefill_work(req) < remaining
-                and reserved + charge <= budget - keep
+                self._prefill_work(req) >= remaining
+                or reserved + charge > budget - keep
             ):
-                reserved += charge
-                joined += 1
-                if joined == join_slots:
-                    break
+                continue
+            if not kv_admits([*joiners, req]):
+                # Admission ends at the first request the KV refuses, too.
+                break
+            reserved += charge
+            joiners.append(req)
+            if len(joiners) == join_slots:
+                break
         if not reserved:
             return None
         return (budget - reserved) // page_size * page_size

@@ -58,6 +58,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Set,
     Union,
 )
@@ -909,9 +910,12 @@ class SchedulePolicy:
         *,
         processed_tokens: int,
         join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
     ) -> Optional[int]:
         """Cap the continuing chunk to leave room for waiting requests, or None.
-        `join_slots` is how many requests admission could still add beside it."""
+        `join_slots` is how many requests admission could still add beside it,
+        and `kv_admits(reqs)` whether those requests fit the KV once a capped
+        chunk commits its unfinished rest."""
         if self._chunk_sharer is not None:
             return self._chunk_sharer.chunk_limit(
                 chunked_req=chunked_req,
@@ -920,6 +924,7 @@ class SchedulePolicy:
                 page_size=page_size,
                 prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
                 join_slots=join_slots,
+                kv_admits=kv_admits,
             )
         return self.shortest_prefill_chunk_limit(
             chunked_req,
@@ -2484,6 +2489,48 @@ class PrefillAdder:
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
+
+    @capacity_decision
+    def admits_beside_committed_chunk(
+        self, chunked_req: Req, joiners: Sequence[Req]
+    ) -> bool:
+        """Whether `joiners` would still pass the memory check once
+        `chunked_req`'s whole rest and decode are committed, as a capped
+        continuing chunk commits them. Each is priced as `_prefill_charge`
+        prices it, but in one check, so it estimates admission's one-by-one checks."""
+        rest = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunk_total, state_slots = self._prefill_charge(chunked_req)
+        # The commit pages the rest.
+        extend = self.ceil_paged_tokens(rest)
+        total = chunk_total - rest + extend
+        new_tokens = self._swa_new_tokens(chunked_req)
+        input_tokens = len(chunked_req.full_untruncated_fill_ids)
+        for req in joiners:
+            # A waiting request's fill ids are built only when admission reaches it.
+            prompt = len(req.origin_input_ids) + len(req.output_ids)
+            uncached = prompt - req.prefix_len
+            req_new_tokens = self._swa_new_tokens(req)
+            total += (
+                uncached
+                + req_new_tokens
+                + self.per_req_token_overhead
+                + self._request_slot_reserve_for_req(req, extend_input_len=uncached)
+            )
+            extend += uncached
+            new_tokens += req_new_tokens
+            input_tokens += prompt
+        # A refusal records its verdict on the budget; a probe must not.
+        unschedulable = self.memory_budget.unschedulable
+        admitted, _ = self.memory_budget.check_prefill(
+            extend_input_len=extend,
+            total_tokens=total,
+            max_new_tokens=new_tokens,
+            input_tokens=input_tokens,
+            chunk_limit=None,
+            state_slots=state_slots,
+        )
+        self.memory_budget.unschedulable = unschedulable
+        return admitted
 
     def _select_prefill_admission(
         self,

@@ -296,6 +296,38 @@ class TestPrefillAdder(CustomTestCase):
                 if cap is not None and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_committed_chunk_probe_agrees_with_admission_beside_a_capped_chunk(self):
+        """Chunk sharing asks, before it caps a chunk, whether a joiner still fits
+        once the capped chunk holds its rest; the answer must match what admission
+        then decides, and asking must change no budget."""
+        self.create_shortest_prefill_adder()
+        # As above: the capped chunk holds 5185 and the 256-token request needs 321.
+        for available, fits in ((5400, False), (5505, False), (5507, True)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                # Waiting: its fill ids are built only when admission reaches it.
+                short.origin_input_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.current_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.current_offset), before)
+                adder.chunked_req_limit = 512
+                adder.add_chunked_req(long_req)
+                short.full_untruncated_fill_ids = list(range(256))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
     def test_shortest_prefill_reserves_space_for_complete_waiting_requests(self):
         adder = self.create_shortest_prefill_adder()
         policy = SchedulePolicy(

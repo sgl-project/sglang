@@ -5339,6 +5339,7 @@ class Scheduler(
                 join_slots=self._continuing_chunk_join_slots(
                     running_batch=running_batch, adder=adder, chunked_req=resumed_req
                 ),
+                kv_admits=partial(adder.admits_beside_committed_chunk, resumed_req),
             )
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.

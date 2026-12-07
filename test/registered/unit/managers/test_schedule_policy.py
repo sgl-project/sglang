@@ -71,7 +71,7 @@ class TestPrefillChunkShare(CustomTestCase):
         )
         return _make_req("turn", "", list(history) + list(range(-new, 0)))
 
-    def limit(self, policy, waiting, budget, *, join_slots=8):
+    def limit(self, policy, waiting, budget, *, join_slots=8, kv_admits=None):
         return policy.continuing_chunk_limit(
             self.make_req("continuation", 300000),
             waiting,
@@ -79,6 +79,7 @@ class TestPrefillChunkShare(CustomTestCase):
             256,
             processed_tokens=0,
             join_slots=join_slots,
+            kv_admits=kv_admits or (lambda reqs: True),
         )
 
     def test_long_waiter_is_passed_over_not_a_stop(self):
@@ -109,6 +110,24 @@ class TestPrefillChunkShare(CustomTestCase):
             with self.subTest(join_slots=join_slots):
                 self.assertEqual(
                     self.limit(policy, waiting, 4096, join_slots=join_slots),
+                    expected,
+                )
+
+    def test_reservation_stops_where_the_kv_would_refuse_a_joiner(self):
+        """A capped chunk commits its unfinished rest to the KV budget; a request
+        the KV then refuses cannot join, so it reserves nothing, and admission
+        ends there, so neither does any request behind it."""
+        policy = self.make_policy(1024)
+        waiting = [self.make_req(rid, 500) for rid in "abc"]
+        for kv_room, expected in [(0, None), (1, 3584), (2, 3072)]:
+            with self.subTest(kv_room=kv_room):
+                self.assertEqual(
+                    self.limit(
+                        policy,
+                        waiting,
+                        4096,
+                        kv_admits=lambda reqs: len(reqs) <= kv_room,
+                    ),
                     expected,
                 )
 
