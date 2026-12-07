@@ -56,6 +56,18 @@ def _flex_kernel_options(backend: str, device: torch.device) -> dict[str, str] |
     return None
 
 
+def flex_block_size(backend: str, device: torch.device) -> tuple[int, int]:
+    """The (query, key) tile of a flex block mask that the kernel of ``backend`` accepts on ``device``."""
+    if (
+        _flex_kernel_options(backend, device) is not None
+        and torch.cuda.get_device_capability(device)[0] == 10
+    ):
+        # FA4 (4.0.0b37) on sm_100 runs two 128-row query tiles per CTA and rejects query blocks
+        # that are not a multiple of 256; key blocks stay at its 128-wide tile.
+        return (256, 128)
+    return (128, 128)
+
+
 def modulate(x: Tensor, shift: Tensor, scale: Tensor) -> Tensor:
     """``x * scale + shift`` in float32, rounded to the dtype of ``x``."""
     out = x.float() * scale.float() + shift.float()
