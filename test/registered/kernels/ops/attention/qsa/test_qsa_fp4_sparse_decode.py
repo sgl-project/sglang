@@ -14,8 +14,11 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
-if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
-    pytest.skip("SM120 required", allow_module_level=True)
+# A marker, not pytest.skip(): the suite runs this file as a script.
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
+    reason="SM120 required",
+)
 
 HQ, HKV, D, TOPK, CTX = 16, 2, 256, 2051, 4096
 
@@ -40,14 +43,12 @@ def _setup(rows, seed):
         .view(torch.uint8)
         for _ in range(2)
     ]
-    req_to_token = (
-        torch.randperm(slots, device="cuda", generator=gen)[:CTX]
-        .to(torch.int32)
-        .view(1, CTX)
-        .repeat(2, 1)
-        .contiguous()
-    )
-    row_req = torch.ones(rows, dtype=torch.int32, device="cuda")
+    # Two requests with different slot mappings, alternating across the rows, so a
+    # row that read another request's KV would miss the reference.
+    req_to_token = torch.stack(
+        [torch.randperm(slots, device="cuda", generator=gen)[:CTX] for _ in range(2)]
+    ).to(torch.int32)
+    row_req = (torch.arange(rows, device="cuda") + 1).remainder(2).to(torch.int32)
     seq = torch.full(
         (rows,), CTX - rows, dtype=torch.int32, device="cuda"
     ) + torch.arange(rows, dtype=torch.int32, device="cuda")
@@ -69,12 +70,12 @@ def _to_hnd(pool, page=64):
     return pool.view(slots // page, page, heads, dim).transpose(1, 2).contiguous()
 
 
-def _reference(q, k, v, req_to_token, seq, idx):
+def _reference(q, k, v, req_to_token, row_req, seq, idx):
     rows = q.shape[0]
     out = torch.empty(rows, HQ, D, device="cuda")
     for r in range(rows):
         pos = idx[r][(idx[r] >= 0) & (idx[r] < seq[r])].long()
-        sl = req_to_token[1, pos].long()
+        sl = req_to_token[int(row_req[r]), pos].long()
         kr, vr = k[sl].float(), v[sl].float()
         for h in range(HQ):
             s = (q[r, h].float() @ kr[:, h // (HQ // HKV)].T) * D**-0.5
@@ -96,7 +97,7 @@ def test_qsa_sparse_decode_matches_reference(pool, rows):
         kp, vp = (_to_hnd(kb), _to_hnd(vb)) if pool == "bf16_hnd" else (kb, vb)
         args = (q, kp, vp, None, None, req_to_token, row_req, idx, seq, D**-0.5)
     out = qsa_fp4_sparse_decode(*args)
-    ref = _reference(q, kb, vb, req_to_token, seq, idx)
+    ref = _reference(q, kb, vb, req_to_token, row_req, seq, idx)
     assert (out.float() - ref).abs().max() <= 6e-3 * ref.abs().max()
     assert torch.equal(qsa_fp4_sparse_decode(*args), out)
 
