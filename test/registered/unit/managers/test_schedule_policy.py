@@ -7,6 +7,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
     CacheAwarePolicy,
+    PrefillAdder,
     SchedulePolicy,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
@@ -34,6 +35,12 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
 
 
 class TestPrefillChunkShare(CustomTestCase):
+    def setUp(self):
+        # Charging encoder replay rows reads the published server config.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
     def make_policy(self, share_min_tokens, *, schedule_policy="fcfs"):
         return SchedulePolicy(
             policy=schedule_policy,
@@ -51,24 +58,38 @@ class TestPrefillChunkShare(CustomTestCase):
         req.prefix_len = cached
         return req
 
+    def make_cached_turn(self, policy, *, cached, new):
+        """A turn whose first `cached` tokens are in the prefix cache."""
+        import torch
+
+        history = array("q", range(cached))
+        policy.tree_cache.insert(
+            InsertParams(
+                key=RadixKey(token_ids=history, extra_key=None),
+                value=torch.empty(len(history), dtype=torch.bool),
+            )
+        )
+        return _make_req("turn", "", list(history) + list(range(-new, 0)))
+
+    def limit(self, policy, waiting, budget, *, join_slots=8):
+        return policy.continuing_chunk_limit(
+            self.make_req("continuation", 300000),
+            waiting,
+            budget,
+            256,
+            processed_tokens=0,
+            join_slots=join_slots,
+        )
+
     def test_long_waiter_is_passed_over_not_a_stop(self):
         """In queue order, a cold prompt ahead of a short turn does not keep the
         turn out of the continuing chunk's batch."""
         policy = self.make_policy(1024)
-        self.assertEqual(
-            policy.continuing_chunk_limit(
-                self.make_req("continuation", 300000),
-                [self.make_req("cold", 200000), self.make_req("turn", 1500)],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            2560,
-        )
+        waiting = [self.make_req("cold", 200000), self.make_req("turn", 1500)]
+        self.assertEqual(self.limit(policy, waiting, 4096), 2560)
 
     def test_continuation_keeps_the_page_rounded_minimum(self):
         policy = self.make_policy(1000)
-        continuation = self.make_req("continuation", 300000)
         for budget, waiting, expected in [
             # The second request would leave the continuation under 1024 tokens.
             (4096, [self.make_req("a", 2000), self.make_req("b", 2000)], 2048),
@@ -77,54 +98,53 @@ class TestPrefillChunkShare(CustomTestCase):
             (4090, [self.make_req("a", 2500)], 1280),
         ]:
             with self.subTest(budget=budget, waiting=[r.rid for r in waiting]):
+                self.assertEqual(self.limit(policy, waiting, budget), expected)
+
+    def test_reservation_is_bounded_by_the_requests_that_can_join(self):
+        """With no request slot or KV left to admit anyone, the chunk keeps the
+        whole pass; otherwise it reserves for at most that many requests."""
+        policy = self.make_policy(1024)
+        waiting = [self.make_req("a", 500), self.make_req("b", 500)]
+        for join_slots, expected in [(0, None), (1, 3584), (2, 3072)]:
+            with self.subTest(join_slots=join_slots):
                 self.assertEqual(
-                    policy.continuing_chunk_limit(
-                        continuation, waiting, budget, 256, processed_tokens=0
-                    ),
+                    self.limit(policy, waiting, 4096, join_slots=join_slots),
                     expected,
                 )
 
     def test_cached_turn_is_sized_by_its_uncached_tail(self):
         """FCFS never matches the waiting queue itself, so the reservation does:
         a turn behind a long cached prefix fits by its new tokens alone."""
-        import torch
-
         policy = self.make_policy(1024)
-        history = array("q", range(100000))
-        policy.tree_cache.insert(
-            InsertParams(
-                key=RadixKey(token_ids=history, extra_key=None),
-                value=torch.empty(len(history), dtype=torch.bool),
-            )
-        )
-        turn = _make_req("turn", "", list(history) + list(range(-500, 0)))
+        turn = self.make_cached_turn(policy, cached=100000, new=500)
         self.assertEqual(turn.num_matched_prefix_tokens, 0)
-        self.assertEqual(
-            policy.continuing_chunk_limit(
-                self.make_req("continuation", 300000),
-                [turn],
-                4096,
-                256,
-                processed_tokens=0,
-            ),
-            3584,
-        )
-        self.assertTrue(policy.fits_shared_chunk(turn, 512))
+        self.assertEqual(self.limit(policy, [turn], 4096), 3584)
+        self.assertTrue(policy.fits_shared_chunk(turn, 512, 256))
+
+    def test_cached_turn_is_charged_its_encoder_replay_rows(self):
+        """Admission charges a hit up to 128 encoder replay rows beside the chunk;
+        the reservation and the join check must too, or the turn is admitted
+        into a pass with no room for its replay and ends admission."""
+        policy = self.make_policy(1024)
+        turn = self.make_cached_turn(policy, cached=100000, new=450)
+        with patch.object(
+            PrefillAdder,
+            "_replay_len",
+            staticmethod(lambda req, prefix_len: 128 if prefix_len else 0),
+        ):
+            # 512 page-ceiled new tokens plus 128 replay rows.
+            self.assertEqual(self.limit(policy, [turn], 8192), 7424)
+            self.assertFalse(policy.fits_shared_chunk(turn, 512, 256))
+            self.assertTrue(policy.fits_shared_chunk(turn, 640, 256))
 
     def test_off_by_default_and_rejected_where_it_does_not_apply(self):
         policy = self.make_policy(0)
-        self.assertIsNone(
-            policy.continuing_chunk_limit(
-                self.make_req("continuation", 300000),
-                [self.make_req("turn", 512)],
-                4096,
-                256,
-                processed_tokens=0,
-            )
-        )
-        self.assertTrue(policy.fits_shared_chunk(self.make_req("cold", 200000), 0))
+        self.assertIsNone(self.limit(policy, [self.make_req("turn", 512)], 4096))
+        self.assertTrue(policy.fits_shared_chunk(self.make_req("cold", 200000), 0, 256))
         for schedule_policy, share_min_tokens in [
+            # Both reserve room for shorter prefills themselves.
             ("shortest-prefill-first", 1024),
+            ("uniboost", 1024),
             ("fcfs", -1),
         ]:
             with self.subTest(policy=schedule_policy, share=share_min_tokens):

@@ -272,6 +272,44 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertEqual(built.exception.args[0], [chunk, turn])
         self.assertEqual(list(s.waiting_queue), [cold])
 
+    def test_chunk_cap_counts_only_requests_that_can_join(self):
+        """The continuing chunk is capped for at most as many waiting requests
+        as admission can still add: none once the rows are full or the KV budget
+        admits no one, so such a pass is not capped for nothing."""
+
+        class _NoTokenAdder(_Adder):
+            def budget_state(self):
+                return AddReqResult.NO_TOKEN
+
+        for num_running, adder_class, expected in [
+            (2, _Adder, 1),
+            (3, _Adder, 0),
+            (2, _NoTokenAdder, 0),
+        ]:
+            with self.subTest(running=num_running, adder=adder_class.__name__):
+                running = [_Req(holds_row=True) for _ in range(num_running)]
+                s = self._scheduler(
+                    running, _Req(holds_row=True), [_Req(False)], adder_class
+                )
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    try:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=running),
+                        )
+                    except _BatchBuilt:
+                        pass
+                self.assertEqual(
+                    s.policy.continuing_chunk_limit.call_args.kwargs["join_slots"],
+                    expected,
+                )
+
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]
         parked = _Req(holds_row=True)

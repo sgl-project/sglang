@@ -268,19 +268,20 @@ class SchedulePolicy:
             raise ValueError(
                 f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
             )
-        if (
-            prefill_chunk_share_min_tokens
-            and self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        if prefill_chunk_share_min_tokens and self.policy in (
+            CacheAwarePolicy.SHORTEST_PREFILL_FIRST,
+            CacheAwarePolicy.UNIBOOST,
         ):
             raise ValueError(
-                "prefill_chunk_share_min_tokens does not apply to schedule_policy=shortest-prefill-first, "
-                "which reserves room for shorter prefills itself"
+                "prefill_chunk_share_min_tokens does not apply to schedule_policy="
+                f"{self.policy.value}, which reserves room for shorter prefills itself"
             )
         self._chunk_sharer = (
             PrefillChunkSharer(
                 min_tokens=prefill_chunk_share_min_tokens,
-                tree_cache=tree_cache,
+                match_prefix=self._match_for_ranking,
                 prefill_work=self._shortest_prefill_work,
+                chunk_charge=self._continuing_chunk_charge,
                 scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
             if prefill_chunk_share_min_tokens
@@ -875,12 +876,7 @@ class SchedulePolicy:
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
-            charge = _ceil_div(work, page_size) * page_size
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
+            charge = self._continuing_chunk_charge(req, page_size)
             if (
                 self._prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size
@@ -893,6 +889,17 @@ class SchedulePolicy:
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
 
+    def _continuing_chunk_charge(self, req: Req, page_size: int) -> int:
+        """Pass tokens admission charges req beside a continuing chunk."""
+        work = self._shortest_prefill_work(req)
+        # Admission also charges the chunk a hit's encoder replay rows. It
+        # re-matches the prefix, but a longer page-aligned match adds at most
+        # as many replay rows as it drops extend tokens, so this still fits.
+        cached = len(req.origin_input_ids) + len(req.output_ids) - work
+        return _ceil_div(work, page_size) * page_size + PrefillAdder._replay_len(
+            req, cached
+        )
+
     def continuing_chunk_limit(
         self,
         chunked_req: Req,
@@ -901,8 +908,10 @@ class SchedulePolicy:
         page_size: int,
         *,
         processed_tokens: int,
+        join_slots: int,
     ) -> Optional[int]:
-        """Cap the continuing chunk to leave room for waiting requests, or None."""
+        """Cap the continuing chunk to leave room for waiting requests, or None.
+        `join_slots` is how many requests admission could still add beside it."""
         if self._chunk_sharer is not None:
             return self._chunk_sharer.chunk_limit(
                 chunked_req=chunked_req,
@@ -910,6 +919,7 @@ class SchedulePolicy:
                 budget=budget,
                 page_size=page_size,
                 prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
+                join_slots=join_slots,
             )
         return self.shortest_prefill_chunk_limit(
             chunked_req,
@@ -919,11 +929,13 @@ class SchedulePolicy:
             processed_tokens=processed_tokens,
         )
 
-    def fits_shared_chunk(self, req: Req, rem_chunk_tokens: Optional[int]) -> bool:
+    def fits_shared_chunk(
+        self, req: Req, rem_chunk_tokens: Optional[int], page_size: int
+    ) -> bool:
         """Whether req may try to join a pass beside a continuing chunk; always
         true without chunk sharing."""
         return self._chunk_sharer is None or self._chunk_sharer.can_join(
-            req=req, rem_chunk_tokens=rem_chunk_tokens
+            req=req, rem_chunk_tokens=rem_chunk_tokens, page_size=page_size
         )
 
     @staticmethod

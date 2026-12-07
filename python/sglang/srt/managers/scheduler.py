@@ -5045,6 +5045,28 @@ class Scheduler(
 
         return res
 
+    def _continuing_chunk_join_slots(
+        self, *, running_batch: ScheduleBatch, adder: PrefillAdder, chunked_req: Req
+    ) -> int:
+        """How many waiting requests admission could add beside the continuing
+        chunk this pass, before any is priced: 0 when no request slot is free or
+        the KV budget admits none, so a pass no one can share is not capped."""
+        if self.enable_priority_preemption:
+            # Preemption can free slots and KV, so any waiting request may join.
+            return len(self.waiting_queue)
+        if running_batch.batch_is_full or adder.budget_state() == AddReqResult.NO_TOKEN:
+            return 0
+        admitted = [*adder.can_run_list, chunked_req]
+        slots = self.get_num_allocatable_reqs(
+            len(running_batch.reqs),
+            running_batch=running_batch,
+            num_held_rows=sum(r.kv.holds_kv for r in admitted),
+            admitted_reqs=admitted,
+        ) - len(admitted)
+        if (cap := get_schedule().prefill_max_requests) is not None:
+            slots = min(slots, cap - len(admitted))
+        return max(slots, 0)
+
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -5314,6 +5336,9 @@ class Scheduler(
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
+                join_slots=self._continuing_chunk_join_slots(
+                    running_batch=running_batch, adder=adder, chunked_req=resumed_req
+                ),
             )
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
@@ -5406,7 +5431,7 @@ class Scheduler(
             # Chunk sharing passes over a request too long for what the continuing
             # chunk left this pass, instead of ending admission at it.
             if self.chunked_req is not None and not self.policy.fits_shared_chunk(
-                req, adder.rem_chunk_tokens
+                req, adder.rem_chunk_tokens, self.page_size
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
