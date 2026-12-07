@@ -389,18 +389,42 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
         )
         self.assertIsInstance(fp8_linear, modelopt_quant.ModelOptFp8LinearMethod)
 
-    def test_weight_checker_refuses_routed_layers_like_modelopt(self):
-        # Main's weight checker refuses ModelOpt's NVFP4 methods instead of
-        # comparing them raw, and must refuse the same layers on Humming.
+    def test_weight_checker_treats_routed_layers_like_modelopt(self):
+        # Each routed layer gets the weight checker's answer for the ModelOpt
+        # method it replaces: NVFP4 MoE and W4A4 linear methods raise, the
+        # W4A16_NVFP4 linear method compares raw.
+        def answer(method):
+            try:
+                return select_comparable_weight(method)
+            except NotImplementedError:
+                return NotImplementedError
+
+        def bare(cls):
+            return cls.__new__(cls)
+
+        modelopt = {
+            (False, "linear"): bare(modelopt_quant.ModelOptFp4LinearMethod),
+            (True, "linear"): bare(modelopt_quant.ModelOptNvFp4A16LinearMethod),
+            (False, "moe"): bare(modelopt_quant.ModelOptNvFp4FusedMoEMethod),
+            (True, "moe"): bare(modelopt_quant.ModelOptNvFp4FusedMoEMethod),
+        }
         for is_w4a16 in (False, True):
-            with self.subTest(w4a16=is_w4a16), _gpu():
+            with _gpu():
                 config = _fp4_config(is_w4a16)
-                linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
-                moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
-            for method in (linear, moe):
-                with self.subTest(w4a16=is_w4a16, method=type(method).__name__):
-                    with self.assertRaises(NotImplementedError):
-                        select_comparable_weight(method)
+                routed = {
+                    "linear": config.get_quant_method(_linear(), "model.layers.0.mlp"),
+                    "moe": config.get_quant_method(
+                        _moe(), "model.layers.0.mlp.experts"
+                    ),
+                }
+            for kind, method in routed.items():
+                with self.subTest(w4a16=is_w4a16, layer=kind):
+                    self.assertIsInstance(
+                        method, (HummingLinearMethod, HummingMoEMethod)
+                    )
+                    self.assertIs(answer(method), answer(modelopt[is_w4a16, kind]))
+        # Main compares the W4A16_NVFP4 linear method raw, so that case is real.
+        self.assertIsNone(answer(modelopt[True, "linear"]))
         # Humming layers from any other config keep main's raw compare.
         for cls in (HummingLinearMethod, HummingMoEMethod):
             other = mock.MagicMock(spec=cls)

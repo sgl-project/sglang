@@ -791,10 +791,10 @@ class HummingConfig(QuantizationConfig):
 
 
 class HummingLayerQuantizationConfig(HummingConfig):
-    # Set for ModelOpt NVFP4 layers routed here. Their parameters stay dense,
-    # as ModelOpt's are, and the weight checker refuses them as it refuses
-    # ModelOpt's NVFP4 methods.
-    is_modelopt_nvfp4 = False
+    # The checkpoint's quant_algo ("NVFP4" or "W4A16_NVFP4") for ModelOpt
+    # layers routed here. Their parameters stay dense, as ModelOpt's are, and
+    # the weight checker treats them as it treats the ModelOpt methods.
+    modelopt_nvfp4_algo: str | None = None
 
     def __init__(
         self,
@@ -836,7 +836,7 @@ class HummingLayerQuantizationConfig(HummingConfig):
             ),
             force_input_schema=HummingInputSchema() if has_input_scale else None,
         )
-        layer_config.is_modelopt_nvfp4 = True
+        layer_config.modelopt_nvfp4_algo = "NVFP4" if has_input_scale else "W4A16_NVFP4"
         return layer_config
 
     def get_quant_method(
@@ -1026,7 +1026,7 @@ class HummingLinearMethod(LinearMethodBase):
             force_weight_schema=self.force_weight_schema,
             force_input_schema=self.force_input_schema,
         )
-        if self.quant_config.is_modelopt_nvfp4:
+        if self.quant_config.modelopt_nvfp4_algo is not None:
             tensors = _dense_tensors(tensors)
 
         # prepare layer config from humming kernel

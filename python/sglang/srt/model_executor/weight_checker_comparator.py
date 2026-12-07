@@ -213,9 +213,18 @@ def select_comparable_weight(quant_method) -> Optional[type]:
         raise NotImplementedError(
             f"weight checker has no ComparableWeight for {type(quant_method).__name__}"
         )
-    if isinstance(quant_method, ModelOptFp4LinearMethod) or (
-        isinstance(quant_method, (HummingLinearMethod, HummingMoEMethod))
-        and quant_method.quant_config.is_modelopt_nvfp4
+    # On SM90 the same ModelOpt NVFP4 layers can run on Humming. They get what
+    # their ModelOpt methods get: the MoE and the NVFP4 (W4A4) linear method
+    # raise, the W4A16_NVFP4 linear method compares raw.
+    algo = (
+        quant_method.quant_config.modelopt_nvfp4_algo
+        if isinstance(quant_method, (HummingLinearMethod, HummingMoEMethod))
+        else None
+    )
+    if (
+        isinstance(quant_method, ModelOptFp4LinearMethod)
+        or (algo is not None and isinstance(quant_method, HummingMoEMethod))
+        or algo == "NVFP4"
     ):
         raise NotImplementedError(
             f"weight checker has no ComparableWeight for {type(quant_method).__name__}"
