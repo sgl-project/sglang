@@ -14,7 +14,7 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_xpu_ci
 
-register_xpu_ci(est_time=30, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 pytestmark = pytest.mark.skipif(
     not hasattr(torch, "xpu") or not torch.xpu.is_available(), reason="XPU required"
@@ -84,6 +84,20 @@ class Pool:
 
     def get_qsa_compressed_k_buffer(self, layer_id):
         return self.compressed
+
+
+def test_xpu_query_slice_keeps_global_keys():
+    torch.manual_seed(42)
+    indexer = make_indexer(interleaved=True)
+    hidden = torch.randn(8, 64, device="xpu", dtype=torch.bfloat16)
+    positions = torch.randint(0, 128, (3, 8), device="xpu", dtype=torch.int64)
+    expected_q, expected_k, _ = indexer.project_qk(hidden, positions)
+    q, keys, stored = indexer.project_qk(
+        hidden, positions, pool=Pool(), query_slice=slice(2, 6)
+    )
+    assert not stored
+    torch.testing.assert_close(q, expected_q[2:6], rtol=0.015, atol=0.02)
+    torch.testing.assert_close(keys, expected_k, rtol=0.015, atol=0.02)
 
 
 @pytest.mark.parametrize("interleaved", [False, True])

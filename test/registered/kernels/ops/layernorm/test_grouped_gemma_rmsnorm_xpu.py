@@ -10,7 +10,7 @@ from sglang.srt.layers.hyperconnection import GroupedGemmaRMSNorm
 from sglang.srt.models.qwen4_exp import Qwen4ExpPLEGroupedNorm
 from sglang.test.ci.ci_register import register_xpu_ci
 
-register_xpu_ci(est_time=30, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 pytestmark = pytest.mark.skipif(
     not hasattr(torch, "xpu") or not torch.xpu.is_available(), reason="XPU required"
