@@ -16,6 +16,11 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import (
+    DestroyWeightsUpdateGroupReqInput,
+    InitWeightsUpdateGroupReqInput,
+    UpdateWeightsFromDistributedReqInput,
+)
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -128,11 +133,19 @@ class PPBatchMetadata:
     forward_done: Optional[torch.cuda.Event] = None
 
 
+_PP_COLLECTIVE_CONTROLS = (
+    InitWeightsUpdateGroupReqInput,
+    DestroyWeightsUpdateGroupReqInput,
+    UpdateWeightsFromDistributedReqInput,
+)
+
+
 class SchedulerPPMixin:
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_reqs_relayed: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -179,13 +192,10 @@ class SchedulerPPMixin:
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
                 self._pp_mark_capacity_digest()
                 with torch.profiler.record_function("recv_requests"):
-                    recv_reqs = self._pp_ingest_requests()
+                    recv_reqs = self._pp_ingest_requests(relay_collectives_first=True)
                 self._pp_check_capacity_digest()
-                if not self.pp_group.is_last_rank:
-                    self._pp_commit_comm_work(self.send_req_work)
-                    with torch.profiler.record_function("send_reqs_to_next_stage"):
-                        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
+                if not self.pp_group.is_last_rank and not self._pp_reqs_relayed:
+                    self._pp_relay_reqs_to_next_stage(recv_reqs)
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     batch = None
                     if self.pause_state.may_launch():
@@ -640,11 +650,39 @@ class SchedulerPPMixin:
                 if queue_size == 0:
                     self.on_idle()
 
-    def _pp_ingest_requests(self: Scheduler) -> List:
+    def _pp_ingest_requests(
+        self: Scheduler, relay_collectives_first: bool = False
+    ) -> List:
         """Hold a pause, and the inputs after it, until no micro-batch is
-        unprocessed."""
+        unprocessed. With relay_collectives_first, relay the inputs before
+        handling a cross-stage weight-update control among them."""
         has_unprocessed_mb = any(mb is not None for mb in self.mbs)
-        return self.ingest_requests(stop_at_pause=has_unprocessed_mb)
+        self._pp_reqs_relayed = False
+        return self.ingest_requests(
+            stop_at_pause=has_unprocessed_mb,
+            before_dispatch=(
+                self._pp_relay_before_collectives if relay_collectives_first else None
+            ),
+        )
+
+    def _pp_relay_before_collectives(
+        self: Scheduler, received: List, to_dispatch: List
+    ) -> None:
+        """The handlers of these controls wait for every stage (the NCCL group init
+        and destroy, the broadcast, and the result agreement). Handling one before
+        relaying it leaves the next stage waiting for a relay that never comes."""
+        if self.pp_group.is_last_rank or not any(
+            isinstance(req, _PP_COLLECTIVE_CONTROLS) for req in to_dispatch
+        ):
+            return
+        self._pp_relay_reqs_to_next_stage(received)
+        self._pp_reqs_relayed = True
+
+    def _pp_relay_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> None:
+        self._pp_commit_comm_work(self.send_req_work)
+        with torch.profiler.record_function("send_reqs_to_next_stage"):
+            self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+        self._pp_send_capacity_digest()
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.

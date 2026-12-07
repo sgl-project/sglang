@@ -28,6 +28,7 @@ from sglang.srt.constants import (
     GPU_MEMORY_TYPE_WEIGHTS,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.distributed.parallel_state import get_world_group
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -278,9 +279,28 @@ class SchedulerWeightUpdaterManager:
             message = "; ".join(msg for ok, msg in results if not ok) or message
         return PullWeightsReqOutput(success=success, message=message)
 
+    def _pp_weight_update_result(self, success, message):
+        """Agree on a weight-update result across PP stages.
+
+        Only the first stage replies to the tokenizer manager, so a failure on
+        another stage would otherwise be acknowledged as a success.
+        """
+        if get_parallel().pp_size == 1:
+            return success, message
+        group = get_world_group().cpu_group
+        results = [None] * torch.distributed.get_world_size(group=group)
+        torch.distributed.all_gather_object(results, (success, message), group=group)
+        failures = [
+            f"rank {rank}: {detail}"
+            for rank, (ok, detail) in enumerate(results)
+            if not ok
+        ]
+        return not failures, "; ".join(failures) or message
+
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
         """Initialize the online model parameter update group."""
         success, message = self.tp_worker.init_weights_update_group(recv_req)
+        success, message = self._pp_weight_update_result(success, message)
         return InitWeightsUpdateGroupReqOutput(success=success, message=message)
 
     def destroy_weights_update_group(
@@ -289,6 +309,7 @@ class SchedulerWeightUpdaterManager:
     ):
         """Destroy the online model parameter update group."""
         success, message = self.tp_worker.destroy_weights_update_group(recv_req)
+        success, message = self._pp_weight_update_result(success, message)
         return DestroyWeightsUpdateGroupReqOutput(success=success, message=message)
 
     def _select_runners(self, selector: str = "all") -> List[Tuple[str, Any]]:
@@ -304,13 +325,18 @@ class SchedulerWeightUpdaterManager:
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
-        """Update the online model parameter, fanning out to the selected runners."""
-        if self._session is None:
-            return UpdateWeightsFromDistributedReqOutput(
-                success=False,
-                message="update_weights_from_distributed must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        """Update the online model parameter, fanning out to the selected runners.
+
+        On a PP engine each stage receives its own layers, and every stage
+        reports the same result, so one stage's failure fails the update.
+        """
+        ready, message = self._pp_weight_update_result(
+            self._session is not None,
+            "update_weights_from_distributed must run between "
+            "begin_weight_update() and end_weight_update()",
+        )
+        if not ready:
+            return UpdateWeightsFromDistributedReqOutput(success=False, message=message)
         with self._observe_weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
             # only the target runner joined the update group; drafts load its receive
@@ -329,15 +355,15 @@ class SchedulerWeightUpdaterManager:
                         "base tensors arrived in a sync_base=False weight-update session"
                     )
                 self._stash_lora_tensors(lora_tensors)
-            except Exception as e:
-                success, message = False, f"Failed to receive weights: {e}"
-                logger.error(message)
-            else:
                 success, message = True, "Succeeded to update parameter online."
                 if base_tensors:
                     success, message = self._load_into_selected_runners(
                         base_tensors, recv_req.selector
                     )
+            except Exception as e:
+                success, message = False, f"Failed to receive or load weights: {e}"
+                logger.error(message)
+            success, message = self._pp_weight_update_result(success, message)
             if success:
                 if base_tensors:
                     self._session = msgspec.structs.replace(

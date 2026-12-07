@@ -28,6 +28,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Deque,
     Dict,
     List,
@@ -2339,7 +2340,12 @@ class Scheduler(
         for prev_batch, prev_result in self.result_queue:
             self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
 
-    def ingest_requests(self, stop_at_pause: bool = False) -> List:
+    def ingest_requests(
+        self,
+        stop_at_pause: bool = False,
+        *,
+        before_dispatch: Optional[Callable[[List, List], None]] = None,
+    ) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
         With stop_at_pause, retain the first pause and all following inputs
@@ -2348,7 +2354,8 @@ class Scheduler(
 
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
-        relay requests onward.
+        relay requests onward. before_dispatch receives the received and the
+        to-be-dispatched requests, so a stage can relay before handling them.
         """
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
@@ -2373,6 +2380,8 @@ class Scheduler(
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
+        if before_dispatch is not None:
+            before_dispatch(received_reqs, recv_reqs)
         self.process_input_requests(recv_reqs)
         return received_reqs
 
@@ -6223,6 +6232,20 @@ class Scheduler(
     def _pp_microbatches_drained(self) -> bool:
         if get_parallel().pp_size == 1:
             return True
+        if (
+            self.pause_state.holds_inputs()
+            or self.pp_outputs is not None
+            or self.last_rank_comm_queue
+        ):
+            return False
+        # Completed prefill results can still own KV until the next scheduling pass.
+        if any(
+            req.kv.req_pool_idx is not None
+            for mb in self.last_mbs
+            if mb is not None
+            for req in mb.reqs
+        ):
+            return False
         return all(x.is_empty() for x in self.running_mbs) and all(
             mb is None or mb.is_empty() for mb in self.mbs
         )
