@@ -196,7 +196,8 @@ entirely, but keep `benchmarkCommands` so ⚡Reproduce still guides users.
 ### 5. Rewrite the MDX
 From `page.mdx.tmpl`: keep the original `title` (nav identity), write a fresh
 SEO `description` (top-level — delete any legacy `metatags.description`), **no
-`tag: NEW`** (a migration is not a launch), **no `mode:`**. Install accordion
+`tag: NEW`** (a migration is not a launch), **no `mode:`**; keep the page's
+`modalities` / `use_cases` tags. Install accordion
 carries the legacy install content + pinned images. Keep the template's
 DSv4-style strategy bullets — serving semantics first (single-user chat /
 typical multi-user / batch throughput), trimmed to the strategies the page

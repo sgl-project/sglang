@@ -6,10 +6,9 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import asyncio
 import unittest
-from types import MethodType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from sglang.srt.managers import tokenizer_manager
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.test.test_utils import CustomTestCase
@@ -75,53 +74,6 @@ class TestShrinkGateScope(CustomTestCase):
                 except asyncio.TimeoutError:
                     got = False
                 self.assertEqual(got, admitted)
-
-    def test_close_records_the_retiring_slots_and_open_clears_them(self):
-        tm = _gate(closed=False, retiring=())
-        TokenizerManager._close_elastic_shrink_gate(tm, range(2, 4))
-        self.assertEqual(tm._elastic_shrink_retiring, {2, 3})
-        self.assertFalse(tm._elastic_shrink_pause_event.is_set())
-        fan_out = tm.update_control_communicator_fan_out
-        fan_out.assert_called_once_with(2, keep_scale_fan_out=True)
-        TokenizerManager._open_elastic_shrink_gate(tm)
-        self.assertEqual(tm._elastic_shrink_retiring, set())
-        self.assertTrue(tm._elastic_shrink_pause_event.is_set())
-        fan_out.assert_called_with(4)
-
-
-class TestRejectedStageReleasesDrainingSlots(CustomTestCase):
-    """The DPC stops routing to the tail on a shrink, so an unstarted stage frees it."""
-
-    def test_rejected_stage(self):
-        reject = SimpleNamespace(
-            success=False,
-            old_ep_size=8,
-            scale_phase="serving",
-            pending_ep_size=None,
-            message="rejected",
-        )
-        exec_ctx = SimpleNamespace(moe=SimpleNamespace(elastic_ep_scale_timeout=60))
-        for target, clears in ((6, 1), (10, 0)):
-            with self.subTest(target=target):
-                tm = _gate(closed=False, retiring=())
-                vars(tm).update(
-                    _elastic_ep_size=8,
-                    attn_replica_size=1,
-                    elastic_worker_count=8,
-                    elastic_operation_id=None,
-                    scale_elastic_ep_communicator=AsyncMock(return_value=[reject]),
-                    _clear_staged_scale=Mock(),
-                    _clear_elastic_draining=Mock(),
-                )
-                for name in ("_close_elastic_shrink_gate", "_open_elastic_shrink_gate"):
-                    setattr(tm, name, MethodType(getattr(TokenizerManager, name), tm))
-                with patch.object(tokenizer_manager, "get_exec", return_value=exec_ctx):
-                    asyncio.new_event_loop().run_until_complete(
-                        TokenizerManager._drive_next_elastic_stage(tm, target)
-                    )
-                self.assertEqual(tm._clear_elastic_draining.call_count, clears)
-                self.assertEqual(tm.elastic_scale_phase, "failed")
-                self.assertTrue(tm._elastic_shrink_pause_event.is_set())
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use sglang_mm::common::fetch::{ByteBudget, MediaPolicy, fetch_with_policy};
-use sglang_mm::driver::MAX_REQUEST_BYTES;
+use sglang_mm::driver::max_request_bytes;
 use tokio::sync::Semaphore;
 
 use crate::api_server::core::metrics::observe_fetch_slot_wait;
@@ -46,7 +46,7 @@ static PERMITS: LazyLock<Arc<Semaphore>> =
 /// (`TokenizerManager._validate_mm_limits`). Unset means no per-modality limit,
 /// as in Python. Python has no fixed item cap, and neither does this.
 ///
-/// [`MAX_REQUEST_BYTES`] is enforced while fetching, here rather than in
+/// [`max_request_bytes`] is enforced while fetching, here rather than in
 /// `sglang_mm::driver::process`, where every source would already be resident.
 /// It bounds buffered media bytes regardless of the item count. The driver
 /// keeps its own byte check as the backstop for callers without a prefetch
@@ -100,16 +100,11 @@ pub async fn prefetch_all(
         .iter()
         .map(|r| plan(&r.mm))
         .collect::<Result<Vec<_>, MediaError>>()?;
+    let total_bytes = max_request_bytes().map_err(MediaError::Server)?;
     let fetches = plans.into_iter().map(|sources| async {
         let started = Instant::now();
-        let fetched = fetch_ordered(
-            sources,
-            MAX_REQUEST_BYTES,
-            processor.cloned(),
-            &PERMITS,
-            policy,
-        )
-        .await?;
+        let fetched =
+            fetch_ordered(sources, total_bytes, processor.cloned(), &PERMITS, policy).await?;
         Ok::<_, MediaError>((fetched, started.elapsed()))
     });
     let fetched = futures::future::try_join_all(fetches).await?;
@@ -628,7 +623,7 @@ mod tests {
                 let sources = vec![(source, MmModality::Image)];
                 let fetched = fetch_ordered(
                     sources,
-                    MAX_REQUEST_BYTES,
+                    u64::MAX,
                     Some(processor),
                     &permits,
                     &fixture_policy(),
@@ -778,7 +773,7 @@ mod tests {
             format!("http://{addr}/a.png"),
             format!("http://{addr}/b.png"),
         ];
-        let fetched = fetch_for_test(sources, MAX_REQUEST_BYTES).await.unwrap();
+        let fetched = fetch_for_test(sources, u64::MAX).await.unwrap();
         assert_eq!(fetched.iter().map(|b| b.len()).sum::<usize>(), 8192);
     }
 

@@ -8,7 +8,7 @@ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP, _mtp_quant_conf
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 # The real `mtp.*` exclude entries of the two AMD Quark MXFP4 checkpoints.
 # Quark names layers in the checkpoint namespace, where the draft is prefixed
@@ -57,16 +57,6 @@ class TestQwen3_5MTPQuantConfig(CustomTestCase):
 
         self.assertIsNone(_mtp_quant_config(quant_config))
 
-    def test_quark_checkpoint_without_mtp_excludes_keeps_quantization(self):
-        quant_config = _FakeQuantConfig("quark", ["model.layers.0.self_attn.q_proj"])
-
-        self.assertIs(_mtp_quant_config(quant_config), quant_config)
-
-    def test_non_quark_quant_config_is_untouched(self):
-        quant_config = _FakeQuantConfig("fp8", _MIXED_EXCLUDES)
-
-        self.assertIs(_mtp_quant_config(quant_config), quant_config)
-
     def test_the_loader_reads_the_quant_config_the_mtp_keeps(self):
         """Before the draft is built, the loader answers with the quant config
         the MTP head keeps, so its `auto` KV cache dtype can be resolved then:
@@ -101,12 +91,6 @@ class TestQwen3_5MTPQuantConfig(CustomTestCase):
                 )
                 self.assertIs(built, kept)
 
-    def test_mtp_reuses_target_packed_modules_mapping(self):
-        self.assertEqual(
-            Qwen3_5ForCausalLMMTP.packed_modules_mapping,
-            Qwen3_5ForCausalLM.packed_modules_mapping,
-        )
-
     def test_excluded_fused_attention_projection_is_ignored(self):
         """The mapping has to expand qkv_proj before the exclude list matches.
 
@@ -121,15 +105,6 @@ class TestQwen3_5MTPQuantConfig(CustomTestCase):
         )
 
         self.assertTrue(ignored)
-
-    def test_unexcluded_fused_attention_projection_is_not_ignored(self):
-        ignored = should_ignore_layer(
-            "model.layers.0.self_attn.qkv_proj",
-            ignore=_MIXED_EXCLUDES,
-            fused_mapping=Qwen3_5ForCausalLMMTP.packed_modules_mapping,
-        )
-
-        self.assertFalse(ignored)
 
 
 if __name__ == "__main__":

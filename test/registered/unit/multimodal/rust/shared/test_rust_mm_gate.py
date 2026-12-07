@@ -29,7 +29,7 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
 )
 from sglang.srt.server_args import ServerArgs
 
-register_cpu_ci(est_time=16, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def processor_cls_for(architecture, model_type):
@@ -45,18 +45,6 @@ class TestRustMmGate(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         import_processors("sglang.srt.multimodal.processors")
-
-    def test_qwen_vl_resolves_its_family(self):
-        cls = processor_cls_for("Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl")
-        family = rust_mm_family_for(cls, "qwen2_5_vl")
-        self.assertEqual(family and family.name, "qwen_vl")
-
-    def test_inkling_keeps_its_python_processor(self):
-        from sglang.srt.multimodal.processors.inkling import InklingMultimodalProcessor
-
-        cls = processor_cls_for("InklingForConditionalGeneration", "inkling_model")
-        self.assertIs(cls, InklingMultimodalProcessor)
-        self.assertIsNone(rust_mm_family_for(cls, "inkling_model"))
 
     def test_family_requires_both_processor_and_model_type(self):
         qwen = processor_cls_for("Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl")

@@ -80,7 +80,6 @@ class BailingMoEModelNextN(nn.Module):
         self.end_layer = 1
         self.total_num_layers = 1
         self.vocab_size = config.vocab_size
-        config.for_nextn_model = True
 
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             logger.debug(
@@ -219,6 +218,13 @@ class BailingMoeForCausalLMNextN(nn.Module):
             return 0
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config)
 
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        # The MTP layer's limits sit after the target decoder layers' entries.
+        if not _is_bailing_moe_v3_config(hf_config):
+            return ()
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(hf_config)
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -267,6 +273,11 @@ class BailingMoeForCausalLMNextN(nn.Module):
         # is_linear_layer(0, 1) is False), but keep this forward so a future change
         # that enables KDA-style layers on NextN doesn't hit AttributeError.
         BailingMoeV3ForCausalLM.weight_direct_load(param, loaded_weight)
+
+    def _resolve_shared_expert_weight_name(self, weight_name: str) -> str:
+        return BailingMoeV3ForCausalLM._resolve_shared_expert_weight_name(
+            self, weight_name
+        )
 
     @torch.no_grad()
     def forward(
