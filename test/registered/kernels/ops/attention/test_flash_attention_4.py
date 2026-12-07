@@ -1640,6 +1640,169 @@ def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
     return torch.cat(outs)
 
 
+def _paged_inputs(q_lens, k_lens, num_kv_heads, dim, page_size, seed):
+    """Paged KV as SGLang's FA backend passes it: a randomly permuted page table
+    wider than any request, sliced from a wider buffer (not contiguous)."""
+    torch.manual_seed(seed)
+    batch, width = len(k_lens), 96
+    num_pages = batch * width + 1
+    cache_shape = (num_pages, page_size, num_kv_heads, dim)
+    table = torch.zeros(batch, width + 32, dtype=torch.int32, device="cuda")
+    table[:, :width] = (
+        torch.randperm(num_pages - 1, device="cuda").int()[: batch * width] + 1
+    ).view(batch, width)
+    return dict(
+        q=torch.randn(sum(q_lens), 16, dim, device="cuda", dtype=torch.bfloat16),
+        k_cache=torch.randn(cache_shape, device="cuda", dtype=torch.bfloat16),
+        v_cache=torch.randn(cache_shape, device="cuda", dtype=torch.bfloat16),
+        page_table=table[:, :width],
+        cache_seqlens=torch.tensor(k_lens, dtype=torch.int32, device="cuda"),
+        cu_seqlens_q=torch.tensor(
+            [0, *itertools.accumulate(q_lens)], dtype=torch.int32, device="cuda"
+        ),
+        max_seqlen_q=max(q_lens),
+    )
+
+
+def _paged_reference(inputs, window=-1, images=(), dtype=torch.float32):
+    """Causal (optionally sliding-window) attention over the gathered pages in
+    dtype; images lists (batch, begin, end) key ranges seen bidirectionally."""
+    q, table = inputs["q"], inputs["page_table"]
+    num_kv_heads, dim = inputs["k_cache"].shape[-2:]
+    cu = inputs["cu_seqlens_q"].tolist()
+    outs = []
+    for b, length in enumerate(inputs["cache_seqlens"].tolist()):
+        k, v = [
+            x[table[b].long()]
+            .reshape(-1, num_kv_heads, dim)[:length]
+            .repeat_interleave(q.shape[1] // num_kv_heads, dim=1)
+            .to(dtype)
+            for x in (inputs["k_cache"], inputs["v_cache"])
+        ]
+        qb = q[cu[b] : cu[b + 1]].to(dtype)
+        pos = torch.arange(len(qb), device="cuda")[:, None] + length - len(qb)
+        keys = torch.arange(length, device="cuda")[None, :]
+        mask = keys <= pos
+        for batch, begin, end in images:
+            if batch == b:
+                mask |= (pos >= begin) & (pos <= end) & (keys >= begin) & (keys <= end)
+        if window >= 0:
+            mask &= keys >= pos - window
+        scores = torch.einsum("qhd,khd->hqk", qb, k) * dim**-0.5
+        scores = scores.float().masked_fill(~mask[None], -torch.inf)
+        outs.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1).to(dtype), v))
+    return torch.cat(outs).float()
+
+
+def _assert_matches_paged_reference(out, inputs, **kwargs):
+    ref = _paged_reference(inputs, **kwargs)
+    ref_bf16 = _paged_reference(inputs, dtype=torch.bfloat16, **kwargs)
+    err = (out.float() - ref).abs().max().item()
+    assert err <= 2 * (ref_bf16 - ref).abs().max().item() + 1e-5, err
+
+
+# (q_lens, k_lens): decode, prefill on a cached prefix, and chunked prefill.
+_PAGED_SHAPES = {
+    "decode": ([1, 1, 1, 1], [1000, 77, 2049, 4500]),
+    "prefill": ([300, 1, 700, 64], [300, 900, 1700, 2048]),
+    "chunk": ([128, 1000], [5000, 1000]),
+}
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(), reason="SM100/SM110 head_dim 256 route"
+)
+@pytest.mark.parametrize("shape", list(_PAGED_SHAPES))
+@pytest.mark.parametrize("window", [-1, 1023])
+@pytest.mark.parametrize("page_size", [64, 128])
+def test_flash_attn_hd256_paged_kvcache(shape, window, page_size):
+    """Head_dim 256 paged KV with per-request lengths (Gemma, Qwen3.5 full
+    attention), global and sliding window, matches fp32 attention."""
+    inputs = _paged_inputs(*_PAGED_SHAPES[shape], 8, 256, page_size, seed=0)
+    out = flash_attn_with_kvcache_v4(
+        **inputs,
+        causal=True,
+        window_size=(window, 0) if window >= 0 else (-1, -1),
+        softmax_scale=256**-0.5,
+    )
+    _assert_matches_paged_reference(out, inputs, window=window)
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(), reason="SM100/SM110 head_dim 512 route"
+)
+@pytest.mark.parametrize("shape", list(_PAGED_SHAPES))
+@pytest.mark.parametrize("page_size", [64, 128])
+def test_flash_attn_hd512_paged_kvcache(shape, page_size):
+    """Head_dim 512 paged KV with separate K and V (Gemma-4 global attention)
+    matches fp32 attention, with and without the LSE."""
+    inputs = _paged_inputs(*_PAGED_SHAPES[shape], 1, 512, page_size, seed=0)
+    out, lse = flash_attn_with_kvcache_v4(
+        **inputs, causal=True, softmax_scale=512**-0.5, return_softmax_lse=True
+    )
+    _assert_matches_paged_reference(out, inputs)
+    assert lse.shape == (16, inputs["q"].shape[0]) and lse.is_contiguous()
+    assert torch.equal(
+        flash_attn_with_kvcache_v4(**inputs, causal=True, softmax_scale=512**-0.5),
+        out,
+    )
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(), reason="SM100/SM110 head_dim 256 route"
+)
+@pytest.mark.parametrize("window", [-1, 255])
+def test_flash_attn_hd256_paged_image_mask(window):
+    """Gemma-4 image mask_mod at head_dim 256 on paged KV: image tokens see
+    their whole image, everything else stays causal within the window."""
+    q_lens, prefixes = [300, 700], [0, 500]
+    inputs = _paged_inputs(
+        q_lens, [q + p for q, p in zip(q_lens, prefixes)], 8, 256, 64, seed=1
+    )
+    images = [(0, 50, 149), (1, 600, 899)]
+    ranges = torch.full((sum(q_lens), 2), -1, dtype=torch.int32)
+    for b, begin, end in images:
+        row = sum(q_lens[:b]) - prefixes[b]
+        ranges[row + begin : row + end + 1] = torch.tensor([begin, end])
+    out = flash_attn_with_kvcache_v4(
+        **inputs,
+        causal=False,
+        softmax_scale=256**-0.5,
+        mask_mod=make_image_mask_mod(window),
+        aux_tensors=[ranges.cuda(), inputs["cu_seqlens_q"]],
+    )
+    _assert_matches_paged_reference(out, inputs, window=window, images=images)
+
+
+@pytest.mark.skipif(
+    not is_sm100_or_sm110_supported(), reason="SM100/SM110 head_dim 256 route"
+)
+@pytest.mark.parametrize("window", [-1, 1023])
+def test_flash_attn_hd256_paged_decode_cuda_graph(window):
+    """A captured head_dim 256 decode replays correctly for new lengths."""
+    inputs = _paged_inputs(*_PAGED_SHAPES["decode"], 8, 256, 64, seed=2)
+    out = torch.empty_like(inputs["q"])
+    kwargs = dict(
+        causal=True,
+        window_size=(window, 0) if window >= 0 else (-1, -1),
+        softmax_scale=256**-0.5,
+        out=out,
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        flash_attn_with_kvcache_v4(**inputs, **kwargs)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flash_attn_with_kvcache_v4(**inputs, **kwargs)
+    for lengths in ([5, 4000, 129, 64], [1, 1, 1, 1], [3000, 2999, 17, 1025]):
+        inputs["cache_seqlens"].copy_(torch.tensor(lengths))
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_matches_paged_reference(out, inputs, window=window)
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
     "Requires Hopper",
