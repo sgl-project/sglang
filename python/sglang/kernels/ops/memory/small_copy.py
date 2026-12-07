@@ -3,10 +3,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(
-    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
-    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides"],
-)
+@triton.jit
 def _small_copy_kernel(
     sources,
     destinations,
@@ -14,37 +11,59 @@ def _small_copy_kernel(
     cols,
     source_strides,
     dest_strides,
-    BIT_WIDTHS: tl.constexpr,
+    SRC_BITS: tl.constexpr,
+    DST_BITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    # Every int, addresses included, arrives as 16 * v + 3 (try_small_copy).
     field = tl.program_id(0)
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
-    for i in tl.static_range(len(BIT_WIDTHS)):
+    for i in tl.static_range(len(SRC_BITS)):
         if field == i:
-            src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
+            c = cols[i] >> 4
+            src_offset = offsets // c * (source_strides[i][0] >> 4) + offsets % c * (
+                source_strides[i][1] >> 4
             )
-            dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
+            dst_offset = offsets // c * (dest_strides[i][0] >> 4) + offsets % c * (
+                dest_strides[i][1] >> 4
             )
-            src = sources[i]
-            dst = destinations[i]
-            if BIT_WIDTHS[i] == 8:
-                src = src.to(tl.pointer_type(tl.uint8))
-                dst = dst.to(tl.pointer_type(tl.uint8))
-            elif BIT_WIDTHS[i] == 16:
-                src = src.to(tl.pointer_type(tl.uint16))
-                dst = dst.to(tl.pointer_type(tl.uint16))
-            elif BIT_WIDTHS[i] == 32:
-                src = src.to(tl.pointer_type(tl.uint32))
-                dst = dst.to(tl.pointer_type(tl.uint32))
-            elif BIT_WIDTHS[i] == 64:
-                src = src.to(tl.pointer_type(tl.uint64))
-                dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            mask = offsets < (sizes[i] >> 4)
+            src = sources[i] >> 4
+            dst = destinations[i] >> 4
+            if SRC_BITS[i] == DST_BITS[i]:  # same dtype: the raw bits
+                if SRC_BITS[i] == 8:
+                    src = src.to(tl.pointer_type(tl.uint8))
+                    dst = dst.to(tl.pointer_type(tl.uint8))
+                elif SRC_BITS[i] == 16:
+                    src = src.to(tl.pointer_type(tl.uint16))
+                    dst = dst.to(tl.pointer_type(tl.uint16))
+                elif SRC_BITS[i] == 32:
+                    src = src.to(tl.pointer_type(tl.uint32))
+                    dst = dst.to(tl.pointer_type(tl.uint32))
+                else:
+                    src = src.to(tl.pointer_type(tl.uint64))
+                    dst = dst.to(tl.pointer_type(tl.uint64))
+                values = tl.load(src + src_offset, mask, other=0)
+                tl.store(dst + dst_offset, values, mask)
+            else:  # int32 <-> int64, as a cast converts
+                if SRC_BITS[i] == 32:
+                    src = src.to(tl.pointer_type(tl.int32))
+                    dst = dst.to(tl.pointer_type(tl.int64))
+                    values = tl.load(src + src_offset, mask, other=0)
+                    tl.store(dst + dst_offset, values.to(tl.int64), mask)
+                else:
+                    src = src.to(tl.pointer_type(tl.int64))
+                    dst = dst.to(tl.pointer_type(tl.int32))
+                    values = tl.load(src + src_offset, mask, other=0)
+                    tl.store(dst + dst_offset, values.to(tl.int32), mask)
+
+
+def _encode(v: int) -> int:
+    """16 * v + 3: odd and never 1, so Triton, which keys a build on every int in a
+    tuple argument (equal to 1, divisible by 16) even under do_not_specialize, keys
+    none of these values. Addresses go the same way, so a view's alignment never
+    selects another build either."""
+    return 16 * int(v) + 3
 
 
 def try_small_copy(dsts, srcs):
@@ -65,7 +84,7 @@ def try_small_copy(dsts, srcs):
     device = dsts[0].device
     if device.type != "cuda":
         return False
-    sizes, cols, src_strides, dst_strides, bit_widths = [], [], [], [], []
+    sizes, cols, src_strides, dst_strides, src_bits, dst_bits = [], [], [], [], [], []
     src_ranges, dst_ranges = [], []
     for dst, src in zip(dsts, srcs):
         if (
@@ -98,7 +117,8 @@ def try_small_copy(dsts, srcs):
         cols.append(c)
         src_strides.append(ss)
         dst_strides.append(ds)
-        bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
+        src_bits.append(src.element_size() * 8)
+        dst_bits.append(dst.element_size() * 8)
         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
             first = tensor.data_ptr()
             extent = (
@@ -124,13 +144,14 @@ def try_small_copy(dsts, srcs):
     largest = max(sizes)
     if largest:
         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
-            tuple(srcs),
-            tuple(dsts),
-            tuple(sizes),
-            tuple(cols),
-            tuple(src_strides),
-            tuple(dst_strides),
-            tuple(bit_widths),
+            tuple(_encode(t.data_ptr()) for t in srcs),
+            tuple(_encode(t.data_ptr()) for t in dsts),
+            tuple(_encode(v) for v in sizes),
+            tuple(_encode(v) for v in cols),
+            tuple(tuple(_encode(v) for v in st) for st in src_strides),
+            tuple(tuple(_encode(v) for v in st) for st in dst_strides),
+            tuple(src_bits),
+            tuple(dst_bits),
             BLOCK=256,
         )
     return True

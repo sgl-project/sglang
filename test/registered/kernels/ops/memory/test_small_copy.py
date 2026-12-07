@@ -150,13 +150,17 @@ class TestSmallCopy(CustomTestCase):
         self.assertTrue(bool((backing[13:16] == -1).all()))
         self.assertTrue(bool((mrope[:, 4:] == -1).all()))
 
-    def test_dynamic_metadata_has_bounded_specializations(self):
+    def test_dynamic_metadata_has_one_specialization(self):
+        """Sizes, strides and view offsets (any alignment) never select another
+        build: one per field layout."""
         kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
         initial_count = len(kernel_cache)
-        specialization_count = None
         for n in [*range(1, 130), 255, 256, 511, 512, 1023, 1024, 2048, 2730]:
             step = 1 + n % 3
-            source = torch.arange(n * step, device="cuda", dtype=torch.int64)[::step]
+            start = n % 5  # a view 0..4 elements into its buffer
+            source = torch.arange(start + n * step, device="cuda", dtype=torch.int64)[
+                start::step
+            ]
             backing = torch.full((n * step,), -7, device="cuda", dtype=torch.int32)
             destination = backing[::step]
             matrix = torch.arange(
@@ -174,11 +178,7 @@ class TestSmallCopy(CustomTestCase):
             self.assertTrue(bool((matrix_backing[:, n:] == -7).all()))
             for offset in range(1, step):
                 self.assertTrue(bool((backing[offset::step] == -7).all()))
-            if n == 48:
-                specialization_count = len(kernel_cache)
-                self.assertLessEqual(specialization_count - initial_count, 16)
-            elif n > 48:
-                self.assertEqual(len(kernel_cache), specialization_count)
+            self.assertLessEqual(len(kernel_cache) - initial_count, 1)
 
 
 def _raw_bits(tensor):
