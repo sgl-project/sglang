@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -67,13 +68,19 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.layers.utils.common import PPMissingLayer, add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import (
+    PPMissingLayer,
+    add_prefix,
+    bind_or_assign,
+    set_weight_attrs,
+)
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.lora.utils import get_default_hidden_dim
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -97,13 +104,13 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     apply_mhc_post_pre_boundary,
     is_cross_layer_mhc_fusion_enabled,
 )
+from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
+    CpMoeFp8Bind,
+    cp_moe_fp8_row_transport,
+    cp_moe_fp8_transport_supported,
+)
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
-)
-from sglang.srt.models.deepseek_common.utils import (
-    _device_sm,
-    _is_cuda,
-    _use_aiter_gfx95,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
@@ -117,7 +124,7 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchEmbed,
     GlmOcrVisionPatchMerger,
 )
-from sglang.srt.models.utils import WeightsMapper, bind_or_assign
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
@@ -132,9 +139,18 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import (
+    get_device_sm,
+    is_cuda,
+    is_npu,
+)
+from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.log_utils import log_info_on_rank0
+
+_is_cuda = is_cuda()
+_device_sm = get_device_sm()
+_use_aiter_gfx95 = use_aiter_gfx95()
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
@@ -770,6 +786,7 @@ class Glm5NextDecoderLayer(nn.Module):
         is_nextn: bool = False,
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
+        cp_moe_fp8_transport: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -888,7 +905,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 ),
                 is_last_layer=terminal,
             ).residual_ops()
-        attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
+        attn, ffn = self.stage_facts(
+            config,
+            layer_id,
+            is_nextn=is_nextn,
+            mhc=mhc,
+            cp_moe_fp8_transport=cp_moe_fp8_transport,
+            moe=self.mlp,
+        )
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
                 attn,
@@ -903,17 +927,33 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
     @classmethod
-    def stage_facts(cls, config, layer_id, *, is_nextn=False, mhc=None):
+    def stage_facts(
+        cls,
+        config,
+        layer_id,
+        *,
+        is_nextn=False,
+        mhc=None,
+        cp_moe_fp8_transport=False,
+        moe=None,
+    ):
         """The attention and FFN stages the layer at ``layer_id`` declares:
         the model's shared declaration function (see make_layers), which the
         layer declares itself with. The config selects the residual: a plain
         one, or hyper-connection streams, read and updated by ``mhc``, the
         layer's own reads and updates of them; without it, the stages
-        declare what those do."""
+        declare what those do. ``moe`` is the layer's MoE, which binds the
+        CP MoE FP8 transport when ``cp_moe_fp8_transport`` applies."""
         if config.mhc:
             residual = MHCState.facts() if mhc is None else mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
+        sparse = cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn)
+        row_transport = None
+        if cp_moe_fp8_transport and sparse:
+            row_transport = cp_moe_fp8_row_transport(
+                CpMoeFp8Bind(moe) if moe is not None else None
+            )
         return (
             declare_attn(
                 read=residual.attn_readout,
@@ -924,12 +964,13 @@ class Glm5NextDecoderLayer(nn.Module):
                 else SumGroup.ATTN_TP,
             ),
             declare_ffn(
-                sparse=cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn),
+                sparse=sparse,
                 next_layer_sparse=cls._is_layer_sparse(
                     config, layer_id + 1, is_nextn=False
                 ),
                 read=residual.ffn_readout,
                 update=residual.ffn_update,
+                row_transport=row_transport,
             ),
         )
 
@@ -978,7 +1019,12 @@ class Glm5NextDecoderLayer(nn.Module):
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
-        if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
+        # The fused boundary is used only up to a token count, so in batch-invariant
+        # mode a token's kernels would follow its batch size.
+        if (
+            num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
+            or is_batch_invariant_mode_enabled()
+        ):
             return None
         hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
@@ -1083,6 +1129,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 total_rows=positions.shape[-1],
             )
             return self.ffn_boundary.finish(hidden_states, forward_batch), topk_indices
+
+        if self.ffn_boundary.uses_row_transport(forward_batch):
+            transport = self.ffn_boundary.transport_context(forward_batch)
+            with self.ffn_boundary.exit(forward_batch) as output:
+                hidden_states = output.finish(
+                    transport.forward(gemm_output_zero_allocator)
+                )
+            return (hidden_states, topk_indices)
 
         if (
             isinstance(self.mlp, Glm5NextMoE)
@@ -1190,6 +1244,7 @@ class Glm5NextModel(nn.Module):
             else None
         )
 
+        cp_moe_fp8_transport = cp_moe_fp8_transport_supported()
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm5NextDecoderLayer(
@@ -1198,9 +1253,12 @@ class Glm5NextModel(nn.Module):
                 quant_config=quant_config,
                 prefix=prefix,
                 alt_stream=self.alt_stream,
+                cp_moe_fp8_transport=cp_moe_fp8_transport,
             ),
             prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
+            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
+                config, idx, cp_moe_fp8_transport=cp_moe_fp8_transport
+            ),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1412,18 +1470,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
     }
     fall_back_to_pt_during_load = False
 
-    @classmethod
-    def register_modelslim_projection_aliases(
-        cls, quant_config: Optional[QuantizationConfig]
-    ) -> None:
-        if quant_config is None or quant_config.get_name() != "modelslim":
-            return
-        quant_config.update_packed_modules_mapping(
-            {
-                "f_a_proj": ["forget_gate.f_a_proj"],
-                "f_b_proj": ["forget_gate.f_b_proj"],
-            }
-        )
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        if self.config.is_kda_layer(layer_idx):
+            linear = self.config.linear_attn_config
+            width = linear["num_heads"] * linear["head_dim"]
+            if module_name == "qkv_proj":
+                return self.config.hidden_size, 3 * width
+            if module_name == "o_proj":
+                return width, self.config.hidden_size
+        return get_default_hidden_dim(module_name, self.config, layer_idx)
 
     def __init__(
         self,
@@ -1432,6 +1487,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
@@ -1446,7 +1502,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.config = text_config
         self.quant_config = quant_config
-        self.register_modelslim_projection_aliases(quant_config)
         self.use_dsa = is_deepseek_dsa(text_config)
         self.num_fused_shared_experts = 0
         self.model = None
@@ -1683,7 +1738,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         backend = get_moe_runner_backend()
         return (
             (backend.is_flashinfer_trtllm() or backend.is_flashinfer_trtllm_routed())
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and not is_dp_attention_enabled()
         )
 

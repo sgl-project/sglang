@@ -2,6 +2,7 @@
 title: Llama-3.3-70B
 metatags:
     description: "Deploy Llama-3.3-70B-Instruct with SGLang on AMD GPUs - 128K context, enhanced reasoning, tool calling, and multilingual support."
+modalities: [text]
 ---
 ## 1. Model Introduction
 

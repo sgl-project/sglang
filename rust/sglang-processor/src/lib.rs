@@ -36,19 +36,23 @@ pub use deepseek_output::{
 };
 pub use error::ProcessorError;
 #[cfg(feature = "mm")]
-pub use mm::{MmOutput, MmOutputItem, MmProcessor};
+pub use mm::{
+    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,
+    VideoSampling, frame_indices,
+};
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
-    dynamo_tool_parser_name, parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
+    dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
+    split_reasoning, tool_call_stream, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{
     ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,
-    TemplateError, ThinkingTemplates, continues_final_message, extract_images, load_chat_formatter,
-    requested_effort, requested_thinking, select_chat_formatter,
+    TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
+    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::ReasoningOptions;
