@@ -226,17 +226,25 @@ class TestPrefillAdder(CustomTestCase):
 
     @unittest.skipIf(trace is None, "OpenTelemetry API not installed")
     def test_max_requests_trace_does_not_change_admission(self):
-        for level, sampled in ((3, True), (4, False), (4, True)):
-            with self.subTest(level=level, sampled=sampled):
+        cases = (
+            (False, 4, True),
+            (True, 3, True),
+            (True, 4, False),
+            (True, 4, True),
+        )
+        for tracing_enable, level, sampled in cases:
+            with self.subTest(
+                tracing_enable=tracing_enable, level=level, sampled=sampled
+            ):
                 adder = self.create_adder(
                     self.create_running_batch(), prefill_max_requests=1
                 )
                 chosen = object()
                 adder.can_run_list.append(chosen)
                 ctx = SimpleNamespace(
-                    tracing_enable=sampled,
+                    tracing_enable=tracing_enable,
                     trace_level=level,
-                    root_span_context=_parent(),
+                    root_span_context=_parent(sampled),
                     trace_event=MagicMock(),
                 )
                 req = SimpleNamespace(time_stats=SimpleNamespace(trace_ctx=ctx))
@@ -245,7 +253,7 @@ class TestPrefillAdder(CustomTestCase):
                         adder.add_one_req(req, False, None), AddReqResult.OTHER
                     )
                 self.assertEqual(adder.can_run_list, [chosen])
-                expected = int(level >= 4 and sampled)
+                expected = int(tracing_enable and level >= 4 and sampled)
                 self.assertEqual(ctx.trace_event.call_count, expected)
                 if expected:
                     args = ctx.trace_event.call_args.args

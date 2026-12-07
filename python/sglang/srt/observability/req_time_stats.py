@@ -76,8 +76,11 @@ def convert_time_to_realtime(time_value: float) -> float:
     return time_value + global_diff_realtime_monotonic
 
 
-def convert_time_to_realtime_ns(time_value: float) -> int:
-    return int((time_value + global_diff_realtime_monotonic) * 1e9)
+def convert_time_to_realtime_ns(
+    time_value: float, offset: Optional[float] = None
+) -> int:
+    diff = global_diff_realtime_monotonic if offset is None else offset
+    return int((time_value + diff) * 1e9)
 
 
 def convert_realtime_to_time(realtime_value: float) -> float:
@@ -352,12 +355,13 @@ class ReqTimeStatsBase:
         start_time: float,
         end_time: float,
         attrs: Optional[Dict] = None,
+        offset: Optional[float] = None,
     ):
         if self.trace_ctx.tracing_enable:
             _slice = TraceSliceContext(
                 slice_name=stage.stage_name,
-                start_time_ns=convert_time_to_realtime_ns(start_time),
-                end_time_ns=convert_time_to_realtime_ns(end_time),
+                start_time_ns=convert_time_to_realtime_ns(start_time, offset=offset),
+                end_time_ns=convert_time_to_realtime_ns(end_time, offset=offset),
                 level=stage.level,
                 attrs=attrs,
             )
@@ -735,6 +739,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     storage_staging_wait_s: Optional[float] = None
     _storage_prefetch_wait: Optional[PollTimer] = None
     _storage_staging_wait: Optional[PollTimer] = None
+    _wait_realtime_offset: Optional[float] = None
 
     def to_output_time_stats(self) -> Optional[SchedulerOutputTimeStats]:
         if not self.enable_metrics:
@@ -806,6 +811,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         self.storage_staging_wait_s = None
         self._storage_prefetch_wait = None
         self._storage_staging_wait = None
+        self._wait_realtime_offset = None
 
     def observe_storage_prefetch_ready(self, ready: bool):
         """Accumulate first blocked poll to the subsequent ready poll, per episode."""
@@ -819,6 +825,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     def set_wait_queue_entry_time(self, ts=None):
         ts = ts or time.perf_counter()
         if self.wait_queue_entry_time == 0.0:
+            self._wait_realtime_offset = global_diff_realtime_monotonic
             if self.enable_metrics and self.disagg_mode != DisaggregationMode.DECODE:
                 self.storage_prefetch_wait_s = 0.0
                 self.storage_staging_wait_s = 0.0
@@ -863,7 +870,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                 slice_start_time = self.wait_queue_entry_time
 
                 self.observe_per_stage_req_latency(stage, ts - slice_start_time)
-                self.trace_slice(stage, slice_start_time, ts)
+                self.trace_slice(
+                    stage, slice_start_time, ts, offset=self._wait_realtime_offset
+                )
 
                 if self.disagg_mode == DisaggregationMode.DECODE:
                     self.trace_ctx.trace_slice_start(

@@ -80,7 +80,9 @@ class TestAdmissionTrace(unittest.TestCase):
         ctx.trace_event.assert_not_called()
         self.assertFalse(hasattr(ctx, "_prefill_admission_reasons"))
 
-    def test_try_schedule_event_attaches_to_prefill_waiting_span(self):
+    def test_try_schedule_attaches_to_prefill_waiting_across_clock_recalibration_and_retract(
+        self,
+    ):
         from unittest.mock import patch
 
         try:
@@ -93,8 +95,8 @@ class TestAdmissionTrace(unittest.TestCase):
         )
 
         from sglang.srt.observability import prefill_admission_trace as adm_mod
+        from sglang.srt.observability import req_time_stats as rts_mod
         from sglang.srt.observability import trace as implementation
-        from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
@@ -108,22 +110,34 @@ class TestAdmissionTrace(unittest.TestCase):
         ctx.thread_context = SimpleNamespace(thread_span=parent, cur_slice_stack=[])
         ctx.last_span_context = None
         ctx.events_cache = []
-        stats = SchedulerReqTimeStats(enable_metrics=False, trace_ctx=ctx)
+        stats = rts_mod.SchedulerReqTimeStats(enable_metrics=False, trace_ctx=ctx)
         stats.scheduler_recv_time = 9.0
         req = SimpleNamespace(time_stats=stats)
         try:
             with (
                 patch.object(implementation, "tracer", tracer),
-                patch.object(adm_mod.time, "perf_counter", return_value=11.0),
+                patch.object(rts_mod, "global_diff_realtime_monotonic", 1000.0),
             ):
                 stats.set_wait_queue_entry_time(10.0)
-                record_admission_wait(
-                    req,
-                    "prefill_input_budget",
-                    input_tokens=12,
-                    remaining_input_tokens=10,
-                )
+                with patch.object(adm_mod.time, "perf_counter", return_value=11.0):
+                    record_admission_wait(
+                        req,
+                        "prefill_input_budget",
+                        input_tokens=12,
+                        remaining_input_tokens=10,
+                    )
+                # Another arriving request recalibrates global clock diff backward by 5s.
+                rts_mod.global_diff_realtime_monotonic = 995.0
                 stats.set_forward_entry_time(12.0)
+                stats.set_prefill_finished_time(13.0)
+                # Retract and re-queue: a new rejection reason must not emit a
+                # floating try_schedule event without a second prefill_waiting span.
+                stats.set_wait_queue_entry_time(15.0)
+                with patch.object(adm_mod.time, "perf_counter", return_value=16.0):
+                    record_admission_wait(req, "prefill_max_requests", max_requests=1)
+                stats.set_forward_entry_time(17.0)
+                stats.set_completion_time(18.0)
+
             spans = {s.name: s for s in exporter.get_finished_spans()}
             self.assertIn("prefill_waiting", spans)
             waiting_span = spans["prefill_waiting"]
@@ -132,10 +146,16 @@ class TestAdmissionTrace(unittest.TestCase):
             self.assertEqual(event.name, "try_schedule")
             self.assertEqual(event.attributes["reason"], "prefill_input_budget")
             self.assertEqual(event.attributes["remaining_input_tokens"], 10)
+            self.assertGreaterEqual(event.timestamp, waiting_span.start_time)
+            self.assertLess(event.timestamp, waiting_span.end_time)
+            if "prefill_forward" in spans:
+                self.assertEqual([e.name for e in spans["prefill_forward"].events], [])
+            self.assertEqual([e.name for e in parent.events], ["retract"])
             self.assertEqual(ctx.events_cache, [])
         finally:
             ctx.tracing_enable = False
-            parent.end()
+            if parent.is_recording():
+                parent.end()
             provider.shutdown()
 
     def test_async_scheduler_copy_flushes_only_sampled_level4_event(self):

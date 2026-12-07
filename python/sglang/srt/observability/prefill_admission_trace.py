@@ -15,6 +15,8 @@ PREFILL_ADMISSION_TRACE_LEVEL = 4
 
 def admission_trace_enabled(req: Req) -> bool:
     time_stats = getattr(req, "time_stats", None)
+    if getattr(time_stats, "forward_entry_time", 0.0) != 0.0:
+        return False
     ctx = getattr(time_stats, "trace_ctx", None)
     return (
         getattr(ctx, "tracing_enable", False) is True
@@ -24,15 +26,17 @@ def admission_trace_enabled(req: Req) -> bool:
 
 
 def record_admission_wait(req: Req, reason: str, **counts: int) -> None:
-    """Emit a try_schedule event once per reason at trace level 4.
+    """Emit a try_schedule event once per reason before the first forward pass.
 
-    Recorded timestamps fall between wait_queue_entry_time and
-    forward_entry_time, so TraceReqContext attaches the cached event to the
-    PREFILL_WAITING span when the request enters its first forward pass.
+    Recorded timestamps share the initial wait queue entry's realtime offset
+    and fall between wait_queue_entry_time and forward_entry_time, so
+    TraceReqContext attaches the cached event to PREFILL_WAITING even if a
+    concurrent request arrival recalibrates the global clock diff.
     """
     if not admission_trace_enabled(req):
         return
-    ctx = req.time_stats.trace_ctx
+    time_stats = req.time_stats
+    ctx = time_stats.trace_ctx
     if getattr(ctx, "root_span_context", None) is None:
         return
     from opentelemetry import trace
@@ -48,7 +52,12 @@ def record_admission_wait(req: Req, reason: str, **counts: int) -> None:
     if reason in emitted:
         return
     emitted.add(reason)
-    now = convert_time_to_realtime_ns(time.perf_counter())
+    mono_ts = time.perf_counter()
+    wait_entry = getattr(time_stats, "wait_queue_entry_time", 0.0)
+    if isinstance(wait_entry, (int, float)) and wait_entry > mono_ts:
+        mono_ts = wait_entry
+    offset = getattr(time_stats, "_wait_realtime_offset", None)
+    now = convert_time_to_realtime_ns(mono_ts, offset=offset)
     ctx.trace_event(
         "try_schedule",
         PREFILL_ADMISSION_TRACE_LEVEL,
