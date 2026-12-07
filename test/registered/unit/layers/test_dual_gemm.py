@@ -732,6 +732,7 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                 with (
                     torch.inference_mode(),
                     get_parallel().override(tp_group=object()),
+                    _forward_mode(ForwardMode.EXTEND),
                 ):
                     self.assertFalse(mlp.dual_gemm.can_run(x[:1], mlp.gate_up_proj))
                     self.assertFalse(mlp.dual_gemm.can_run(x[:63], mlp.gate_up_proj))
@@ -742,6 +743,85 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                         torch.testing.assert_close(
                             mlp(x[:m]), expected, rtol=2e-2, atol=2.5e-1
                         )
+
+    def test_forward_selects_once_and_honors_act_fn_hooks(self):
+        """Each forward selects once, and a hook on act_fn keeps the unfused path at
+        the gate (the fused kernel never calls act_fn) and still fires."""
+        for mlp_fn in (_make_qwen2_moe_mlp, _make_gemma3_mlp):
+            with self.subTest(mlp=mlp_fn.__name__):
+                mlp, generator = self._make(mlp_fn)
+                x = torch.randn(
+                    (256, _HIDDEN_SIZE),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=generator,
+                )
+                with (
+                    torch.inference_mode(),
+                    get_parallel().override(tp_group=object()),
+                    _forward_mode(ForwardMode.EXTEND),
+                ):
+                    real_select = mlp.dual_gemm._select
+                    with patch.object(
+                        mlp.dual_gemm, "_select", wraps=real_select
+                    ) as counted:
+                        for m in (16, 256):
+                            counted.reset_mock()
+                            mlp(x[:m])
+                            self.assertEqual(counted.call_count, 1, m)
+                    calls = []
+                    handle = mlp.act_fn.register_forward_hook(
+                        lambda *args: calls.append(1)
+                    )
+                    try:
+                        self.assertIsNone(
+                            mlp.dual_gemm.select(x, mlp.gate_up_proj, mlp.act_fn)
+                        )
+                        mlp(x)
+                        self.assertEqual(len(calls), 1)
+                    finally:
+                        handle.remove()
+                    self.assertEqual(
+                        mlp.dual_gemm.select(x, mlp.gate_up_proj, mlp.act_fn),
+                        "prefill",
+                    )
+
+    def test_decode_above_token_gate_skips_quack(self):
+        """prefill_only: a decode batch above the token gate keeps the unfused path."""
+        for mlp_fn in (_make_qwen2_moe_mlp, _make_gemma3_mlp):
+            with self.subTest(mlp=mlp_fn.__name__):
+                mlp, generator = self._make(mlp_fn)
+                x = torch.randn(
+                    (256, _HIDDEN_SIZE),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=generator,
+                )
+                with (
+                    torch.inference_mode(),
+                    get_parallel().override(tp_group=object()),
+                ):
+                    # No published batch, as in decode CUDA-graph capture.
+                    self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+                    for mode in (
+                        ForwardMode.DECODE,
+                        ForwardMode.TARGET_VERIFY,
+                        ForwardMode.IDLE,
+                        ForwardMode.DLLM_EXTEND,
+                    ):
+                        with _forward_mode(mode):
+                            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+                    with _forward_mode(ForwardMode.DECODE):
+                        gate_up, _ = mlp.gate_up_proj(x)
+                        expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
+                        with patch(
+                            "sglang.kernels.ops.gemm.dual_gemm_swiglu_quack_prefill",
+                            side_effect=AssertionError(
+                                "QuACK prefill GEMM used in decode"
+                            ),
+                        ):
+                            actual = mlp(x)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_on_by_default(self):
         from sglang.srt.layers.dual_gemm import QUACK_PREFILL_MIN_TOKENS
