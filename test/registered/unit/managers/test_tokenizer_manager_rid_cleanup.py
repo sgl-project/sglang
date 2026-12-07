@@ -2241,6 +2241,10 @@ class TestAbortForwardMarking(CustomTestCase):
         self.assertEqual([m.forward for m in sent], [False, False])
 
 
+class _StopRouting(Exception):
+    pass
+
+
 def _tokenized(rid):
     return TokenizedGenerateReqInput(
         rid=rid,
@@ -2270,6 +2274,7 @@ class TestPendingAbortReplay(CustomTestCase):
     @staticmethod
     def _make_router():
         router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
+        router.receive_from_worker = object()
         router.send_to_scheduler = object()
         router.all_worker_ipcs = {"ipc_a", "ipc_b"}
         router.socket_mapping = Mock()
@@ -2304,9 +2309,20 @@ class TestPendingAbortReplay(CustomTestCase):
         return [(type(obj).__name__, getattr(obj, "rid", None)) for obj in sent]
 
     def _route_all(self, router, *objs):
+        # Feed objs to the router's forward loop, then stop it.
+        pending = list(objs)
+
+        async def recv(_sock):
+            if not pending:
+                raise _StopRouting
+            return pending.pop(0)
+
         async def drive():
-            for obj in objs:
-                await router._route_worker_obj(obj)
+            with patch(
+                "sglang.srt.managers.multi_tokenizer_mixin.async_sock_recv", new=recv
+            ):
+                with contextlib.suppress(_StopRouting):
+                    await router.router_worker_obj()
 
         asyncio.run(drive())
 
@@ -2362,15 +2378,9 @@ class TestPendingAbortReplay(CustomTestCase):
             with self.subTest(output=name):
                 router = self._make_router()
                 with self._sched_patch() as send:
-
-                    async def drive():
-                        await router._route_worker_obj(
-                            AbortReq(rid="racing", forward=True)
-                        )
-                        await router._distribute_result_to_workers(out)
-                        await router._route_worker_obj(_tokenized("racing"))
-
-                    asyncio.run(drive())
+                    self._route_all(router, AbortReq(rid="racing", forward=True))
+                    asyncio.run(router._distribute_result_to_workers(out))
+                    self._route_all(router, _tokenized("racing"))
                 kinds = [kind for kind, _ in self._sched_kinds(send)]
                 self.assertEqual(kinds, ["AbortReq", "TokenizedGenerateReqInput"])
 
