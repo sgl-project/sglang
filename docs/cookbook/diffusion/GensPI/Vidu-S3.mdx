@@ -184,12 +184,12 @@ asyncio.run(stream(Path(os.environ["ASSETS"])))
 
 ## 5. ComfyUI
 
-Install the `ComfyUI_SGLDiffusion` custom nodes from the same SGLang checkout as the server. Start the server with the variant you want to run. In ComfyUI, open the JSON file from the plugin’s `workflows/` directory, then set **SGLDiffusion Server Model → base_url** to the server address reachable from ComfyUI (for example, `http://127.0.0.1:30000/v1`). Copy the example files from section 1 into `ComfyUI/input/`, or select your own files in the load nodes.
+Install the [ComfyUI custom nodes](/docs/sglang-diffusion/comfyui) from the same SGLang checkout as the server. Start the server with the variant you want to run. Download a workflow below and open the JSON file in ComfyUI, then set **SGLDiffusion Server Model → base_url** to the server address reachable from ComfyUI (for example, `http://127.0.0.1:30000/v1`). Copy the example files from section 1 into `ComfyUI/input/`, or select your own files in the load nodes.
 
 | Workflow | Inputs | Example output |
 | --- | --- | --- |
-| `vidu_s3_avatar.json` | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
-| `vidu_s3_editing.json` | **Load Video** for the source and two **Load Image** nodes for the ordered references | 832×1248, 48 frames at 24 fps |
+| [Avatar workflow (.json)](https://raw.githubusercontent.com/mickqian/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_avatar.json) | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
+| [Editing workflow (.json)](https://raw.githubusercontent.com/mickqian/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_editing.json) | **Load Video** for the source and two **Load Image** nodes for the ordered references | 832×1248, 48 frames at 24 fps |
 
 Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. Connect the subject to `image` and the background to `reference_image_2`. Disconnect the second image for single-reference Editing, or both images to use the source video alone. A direct HTTP client can post both images, in order, as repeated `reference_image_files` multipart parts alongside `video_reference`.
 
