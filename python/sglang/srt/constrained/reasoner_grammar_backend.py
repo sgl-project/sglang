@@ -14,6 +14,7 @@
 """The baseclass of a backend for reasoner grammar-guided constrained decoding."""
 
 import logging
+import unicodedata
 from collections import OrderedDict
 from concurrent.futures import Future
 from typing import Callable, List, Optional, Sequence, Tuple, Union
@@ -38,6 +39,8 @@ _OPEN_ANSWER_VARIANT = "open_answer"
 _THINK_BUDGET_VARIANT = "think_budget="
 # Arbitrary bound; budgets are a per-request knob, so only recent variants stay cached.
 _BUDGET_VARIANT_CACHE_SIZE = 32
+# Keep enough context to decode a UTF-8 character split across byte tokens.
+_TEXT_DECODE_WINDOW = 8
 
 
 class ReasonerGrammarObject(BaseGrammarObject):
@@ -57,6 +60,9 @@ class ReasonerGrammarObject(BaseGrammarObject):
         think_starts: Sequence[str] = (),
         decode: Optional[Callable[[List[int]], str]] = None,
         tool_start_ids: Optional[List[int]] = None,
+        prefer_reasoning_text: bool = False,
+        eos_token_ids: Sequence[int] = (),
+        special_token_ids: Sequence[int] = (),
     ):
         super().__init__()
         self.grammar = grammar
@@ -94,8 +100,46 @@ class ReasonerGrammarObject(BaseGrammarObject):
         # Track the replay separately from tokens emitted after the boundary.
         self._tool_start_prefix_len = 0
         self._tool_start_rejected: Optional[bool] = None
+        self.prefer_reasoning_text = prefer_reasoning_text
+        self.eos_token_ids = tuple(eos_token_ids)
+        self.special_token_ids = frozenset(special_token_ids)
+        self._thinking_text_tail: Tuple[int, ...] = ()
+        self._thinking_text_history: List[Tuple[int, ...]] = []
+        self._has_thinking_text = False
+
+    def _prefers_reasoning_text(self) -> bool:
+        return (
+            self.prefer_reasoning_text
+            and not self.reasoning_in_grammar
+            and len(self.think_end_ids) == 1
+        )
+
+    def _track_thinking_text(self, token: int) -> None:
+        if self._has_thinking_text:
+            return
+        self._thinking_text_history.append(self._thinking_text_tail)
+        if token in self.special_token_ids or token in self.think_end_ids:
+            self._thinking_text_tail = ()
+            return
+        self._thinking_text_tail = (*self._thinking_text_tail, token)[
+            -_TEXT_DECODE_WINDOW:
+        ]
+        text = self.decode(list(self._thinking_text_tail)).lstrip()
+        for opener in self.think_starts:
+            if opener.startswith(text):
+                return
+            if text.startswith(opener):
+                text = text[len(opener) :]
+                break
+        self._has_thinking_text = any(
+            char != "\ufffd" and unicodedata.category(char)[0] not in ("C", "M", "Z")
+            for char in text
+        )
 
     def maybe_init_reasoning(self, reasoning: bool):
+        self._thinking_text_tail = ()
+        self._thinking_text_history.clear()
+        self._has_thinking_text = False
         self._matched_think_end_tokens = 0
         self._thinking_match_history.clear()
         self._matched_tool_start_tokens = 0
@@ -273,6 +317,8 @@ class ReasonerGrammarObject(BaseGrammarObject):
                 self._opening.append(token)
                 self._opening_text = self.decode(self._opening)
             self._generated += 1
+        if self._prefers_reasoning_text() and self._is_thinking():
+            self._track_thinking_text(token)
         self.transfer_state(token)
 
     def is_terminated(self):
@@ -299,6 +345,9 @@ class ReasonerGrammarObject(BaseGrammarObject):
                 self._opening_text = self.decode(self._opening)
         for _ in range(k):
             self.rollback_state()
+            if len(self._thinking_match_history) < len(self._thinking_text_history):
+                self._thinking_text_tail = self._thinking_text_history.pop()
+                self._has_thinking_text = False
 
     def _can_think_more(self):
         return (
@@ -348,10 +397,19 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self._is_thinking():
             if self.enable_token_filter:
                 if self._can_think_more():
-                    if self.think_excluded_token_ids is not None:
+                    blocked = self.think_excluded_token_ids
+                    if self._prefers_reasoning_text() and not self._has_thinking_text:
+                        blocked = [
+                            *(blocked or ()),
+                            self.think_end_ids[0],
+                            *self.eos_token_ids,
+                        ]
+                        if len(self.tool_start_ids) == 1:
+                            blocked.append(self.tool_start_ids[0])
+                    if blocked is not None or self.prefer_reasoning_text:
                         self._do_token_filter(
                             vocab_mask,
-                            self.think_excluded_token_ids,
+                            blocked or [],
                             idx,
                             is_allowed=False,
                         )
@@ -410,7 +468,13 @@ class ReasonerGrammarObject(BaseGrammarObject):
             think_starts=self.think_starts,
             decode=self.decode,
             tool_start_ids=self.tool_start_ids,
+            prefer_reasoning_text=self.prefer_reasoning_text,
+            eos_token_ids=self.eos_token_ids,
+            special_token_ids=self.special_token_ids,
         )
+        new_obj._thinking_text_tail = self._thinking_text_tail
+        new_obj._thinking_text_history = list(self._thinking_text_history)
+        new_obj._has_thinking_text = self._has_thinking_text
         new_obj.tokens_in_think = self.tokens_in_think
         new_obj.tokens_after_end = self.tokens_after_end
         new_obj._matched_think_end_tokens = self._matched_think_end_tokens
@@ -454,6 +518,9 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
         enable_strict_thinking: bool = False,
         cache_limit_bytes: Optional[int] = None,
+        *,
+        prefer_reasoning_text: bool = False,
+        eos_token_ids: Sequence[int] = (),
     ):
         # This wrapper owns the cache the scheduler fills, so it takes the
         # wrapped backend's budget unless given one explicitly.
@@ -492,6 +559,24 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
+        self.prefer_reasoning_text = prefer_reasoning_text
+        tokenizer_eos = (
+            getattr(tokenizer, "eos_token_id", None) if prefer_reasoning_text else None
+        )
+        self.eos_token_ids = (
+            (*eos_token_ids, tokenizer_eos)
+            if (tokenizer_eos is not None and tokenizer_eos not in eos_token_ids)
+            else tuple(eos_token_ids)
+        )
+        self.special_token_ids = ()
+        if prefer_reasoning_text:
+            start_ids = tokenizer.encode(
+                detector.think_start_token, add_special_tokens=False
+            )
+            self.special_token_ids = (
+                *tokenizer.all_special_ids,
+                *(start_ids if len(start_ids) == 1 else ()),
+            )
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
             self.grammar_backend.reserve_framing_tokens(
@@ -502,7 +587,9 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         )
         self.max_think_tokens = envs.SGLANG_MAX_THINK_TOKENS.get()
         self.enable_token_filter = self.enable_strict_thinking and (
-            self.think_excluded_token_ids is not None or self.max_think_tokens >= 0
+            self.think_excluded_token_ids is not None
+            or self.max_think_tokens >= 0
+            or self.prefer_reasoning_text
         )
         if (
             self.enable_token_filter
@@ -558,6 +645,9 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             think_starts=self.think_starts,
             decode=self._decode,
             tool_start_ids=self.tool_start_ids,
+            prefer_reasoning_text=self.prefer_reasoning_text,
+            eos_token_ids=self.eos_token_ids,
+            special_token_ids=self.special_token_ids,
             **mask_fns,
         )
         obj.maybe_init_reasoning(reasoning)

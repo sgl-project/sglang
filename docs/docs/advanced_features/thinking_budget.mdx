@@ -57,6 +57,26 @@ Enable `--reasoning-parser` so responses separate `reasoning_content` from the f
 - With strict thinking enabled and no budget set, behavior is unchanged except that model-specific excluded tokens (for Qwen3, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) are blocked during the thinking phase.
 - To apply a server-wide cap to every request, set the environment variable `SGLANG_MAX_THINK_TOKENS` (default `-1`, no cap).
 
+### Prefer visible reasoning text
+
+Add `--prefer-reasoning-text` to a server launched with
+`--enable-strict-thinking` and a reasoning parser. The option is off by default
+and requires tokenizer initialization.
+It applies to requests that enter the thinking phase of the two-phase grammar
+wrapper and have a single-token reasoning end marker.
+
+Until the model emits visible reasoning text, the wrapper masks the end marker,
+the model and tokenizer EOS IDs, and a single-token tool marker if the parser
+recognizes it as an implicit reasoning exit. Whitespace, control characters
+and standalone combining marks do not count as visible text. Grammars that
+describe the reasoning themselves or own the entire assistant turn keep their
+existing rules.
+
+The hard thinking budget takes precedence and can end reasoning before visible
+text is generated. Other request stop conditions, such as the total output
+limit, still apply. The option changes sampling and can increase the time to
+the first answer or tool call.
+
 ### Native `/generate` API
 
 Set `max_thinking_tokens` per request, and always pair it with `require_reasoning: true`:

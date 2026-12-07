@@ -220,6 +220,10 @@ class Serving(msgspec.Struct):
         bool,
         "Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
     ] = False
+    prefer_reasoning_text: A[
+        bool,
+        "Delay early reasoning exits until reasoning text is generated. Applies to two-phase decoding with a single-token reasoning end marker. Requires --enable-strict-thinking.",
+    ] = False
     tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     tool_server: A[
         Optional[str],

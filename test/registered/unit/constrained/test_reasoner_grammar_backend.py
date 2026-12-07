@@ -139,6 +139,129 @@ class TestReasonerGrammarObject(CustomTestCase):
         allowed = _allowed_token_ids(mask, [0, 1, 3, 5, 7, 8, 10, 11])
         self.assertEqual(allowed, [7])
 
+    def test_prefer_reasoning_text_rolls_back_across_speculative_branches(self):
+        pieces = {10: " ", 11: "\ufe0f", 12: "text", 13: "\u200b"}
+        obj = ReasonerGrammarObject(
+            grammar=None,
+            think_end_ids=[7],
+            tool_start_ids=[8],
+            eos_token_ids=[9],
+            enable_token_filter=True,
+            token_filter_fn=set_token_filter_torch,
+            decode=lambda ids: "".join(pieces[token] for token in ids),
+            prefer_reasoning_text=True,
+        )
+        obj.maybe_init_reasoning(True)
+        mask = torch.zeros((1, 2), dtype=torch.int32)
+        exits = [7, 8, 9]
+        for token in (10, 11, 13):
+            obj.accept_token(token)
+            obj.fill_vocab_mask(mask, 0)
+            self.assertEqual(_allowed_token_ids(mask, exits), [])
+
+        sibling = obj.copy()
+        obj.accept_token(12)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, exits), exits)
+        obj.accept_token(12)
+        obj.accept_token(7)
+        obj.accept_token(12)
+        obj.rollback(2)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, exits), exits)
+        obj.rollback(2)
+        for candidate in (obj, sibling):
+            candidate.fill_vocab_mask(mask, 0)
+            self.assertEqual(_allowed_token_ids(mask, exits), [])
+
+        sibling.accept_token(12)
+        sibling.accept_token(8)
+        sibling.rollback(2)
+        sibling.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, exits), [])
+
+    def test_prefer_reasoning_text_preserves_a_hard_budget(self):
+        obj = ReasonerGrammarObject(
+            grammar=None,
+            think_end_ids=[7],
+            max_think_tokens=1,
+            enable_token_filter=True,
+            token_filter_fn=set_token_filter_torch,
+            decode=lambda ids: " ",
+            prefer_reasoning_text=True,
+        )
+        obj.maybe_init_reasoning(True)
+        mask = torch.zeros((1, 2), dtype=torch.int32)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7, 8, 10]), [8, 10])
+        obj.accept_token(10)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7, 8, 10]), [7])
+
+    def test_prefer_reasoning_text_preserves_a_whole_reasoning_grammar(self):
+        """A grammar at a mandatory boundary must retain its only legal token."""
+        grammar = MagicMock(spec=BaseGrammarObject)
+        grammar.fill_vocab_mask.side_effect = lambda mask, idx: set_token_filter_torch(
+            mask, [7], idx
+        )
+        obj = ReasonerGrammarObject(
+            grammar=grammar,
+            think_end_ids=[7],
+            enable_token_filter=True,
+            token_filter_fn=set_token_filter_torch,
+            prefer_reasoning_text=True,
+        )
+        obj.maybe_init_reasoning(True)
+        obj.set_reasoning_in_grammar()
+        mask = torch.zeros((1, 1), dtype=torch.int32)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, range(32)), [7])
+
+    def test_prefer_reasoning_text_decodes_split_utf8_with_bounded_context(self):
+        """Incomplete bytes must keep the exit masked even after a long blank run."""
+        decode_lengths = []
+
+        def decode(ids):
+            decode_lengths.append(len(ids))
+            return bytes(ids).decode("utf-8", errors="replace")
+
+        obj = ReasonerGrammarObject(
+            grammar=None,
+            think_end_ids=[7],
+            enable_token_filter=True,
+            token_filter_fn=set_token_filter_torch,
+            decode=decode,
+            prefer_reasoning_text=True,
+        )
+        obj.maybe_init_reasoning(True)
+        mask = torch.zeros((1, 8), dtype=torch.int32)
+        for _ in range(32):
+            obj.accept_token(32)
+        for token in "中".encode("utf-8")[:-1]:
+            obj.accept_token(token)
+            obj.fill_vocab_mask(mask, 0)
+            self.assertEqual(_allowed_token_ids(mask, [7]), [])
+        obj.accept_token("中".encode("utf-8")[-1])
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7]), [7])
+        self.assertLessEqual(max(decode_lengths), 8)
+        obj.rollback(1)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7]), [])
+
+    def test_prefer_reasoning_text_keeps_a_shared_multitoken_end_prefix_available(self):
+        obj = ReasonerGrammarObject(
+            grammar=None,
+            think_end_ids=[7, 8],
+            enable_token_filter=True,
+            token_filter_fn=set_token_filter_torch,
+            prefer_reasoning_text=True,
+        )
+        obj.maybe_init_reasoning(True)
+        mask = torch.zeros((1, 1), dtype=torch.int32)
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7, 8]), [7, 8])
+
     def test_strict_only_wrapper_exposes_backend_mask_hooks(self):
         obj = self._make_strict_object()
         mask = obj.allocate_vocab_mask(64, 2, "cpu")

@@ -2202,7 +2202,22 @@ class TestPdDecodeExtraSlots(CustomTestCase):
         self.assertEqual(self._extra_slots(max_running_requests=100, dp_size=8), 24)
 
 
-class TestSkipTokenizerInit(unittest.TestCase):
+class TestSkipTokenizerInit(CustomTestCase):
+    def test_prefer_reasoning_text_requires_tokenizer(self):
+        """Skipping tokenizer initialization would silently bypass the grammar."""
+        server_args = ServerArgs(
+            model_path="dummy",
+            skip_tokenizer_init=True,
+            prefer_reasoning_text=True,
+            enable_strict_thinking=True,
+            reasoning_parser="qwen3",
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "--prefer-reasoning-text.*--skip-tokenizer-init"
+        ):
+            handle_tokenizer_batching(server_args)
+
     def test_skip_tokenizer_worker_counts(self):
         # Tokenizer fanout is preserved in both modes. The Python server's
         # detokenizer workers only decode, so with no decode work they are
