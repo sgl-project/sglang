@@ -160,7 +160,7 @@ The config file is optional. When provided, each integer BS-slot key must specif
     <tr>
       <td><code>candidate_steps</code></td>
       <td><em>required</em></td>
-      <td>Candidate <code>speculative_num_steps</code> tiers for this BS range. Must be a non-empty list of positive ints; a slot that omits it raises a config error</td>
+      <td>Candidate <code>speculative_num_steps</code> tiers for this BS range. Must be a non-empty list of non-negative ints; a slot that omits it raises a config error</td>
     </tr>
     <tr>
       <td><code>down_hysteresis</code></td>
@@ -241,13 +241,14 @@ The built-in default is conservative — safe for all draft models but may under
 
 ### Conservative (default) — for weak draft models
 
-This is the built-in default: BS 8–31 allows `[1, 3]`, and BS≥32 locks to `step=1` to avoid wasted compute. Best for models like MiniMax-M2.5, DSV4.
+This is the built-in default: BS 8–31 allows `[0, 1, 3]`, BS 32–63 allows `[0, 1]`, and BS≥64 locks to `step=0` (no drafting) to avoid wasted compute. Best for models like MiniMax-M2.5, DSV4.
 
 ```json
 {
-  "1":  {"candidate_steps": [1, 3, 7], "up_hysteresis": 0.0, "down_hysteresis": -0.25, "ceiling_coeff": 0},
-  "8":  {"candidate_steps": [1, 3],    "up_hysteresis": 0.0, "down_hysteresis": 0.0,   "ceiling_coeff": 0},
-  "32": {"candidate_steps": [1],       "up_hysteresis": 0.0, "down_hysteresis": 0.0,   "ceiling_coeff": 0}
+  "1":  {"candidate_steps": [1, 3, 5, 7], "up_hysteresis": 0.0, "down_hysteresis": -0.25, "ceiling_coeff": 0},
+  "8":  {"candidate_steps": [0, 1, 3],    "up_hysteresis": 0.0, "down_hysteresis": 0.0,   "ceiling_coeff": 0},
+  "32": {"candidate_steps": [0, 1],       "up_hysteresis": 0.0, "down_hysteresis": 0.0,   "ceiling_coeff": 0},
+  "64": {"candidate_steps": [0],          "up_hysteresis": 0.0, "down_hysteresis": 0.0,   "ceiling_coeff": 0}
 }
 ```
 
