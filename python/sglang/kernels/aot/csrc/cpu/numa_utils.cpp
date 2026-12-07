@@ -7,6 +7,7 @@
 #include <string>
 
 #include "common.h"
+#include "workspace.h"
 
 std::string init_cpu_threads_env(const std::string& cpu_ids) {
   bitmask* omp_cpu_mask = numa_parse_cpustring(cpu_ids.c_str());
@@ -84,6 +85,9 @@ std::string init_cpu_threads_env(const std::string& cpu_ids) {
   omp_destroy_lock(&writelock);
 
   numa_free_nodemask(omp_cpu_mask);
+
+  // Drop any pre-binding workspace so first allocation and first-touch happen under this rank's NUMA policy.
+  cpu::reset_workspace();
 
   std::stringstream ss;
   ss << "OMP threads binding of Process " << getpid() << ":\n";

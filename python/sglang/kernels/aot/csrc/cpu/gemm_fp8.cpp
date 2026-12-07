@@ -1,6 +1,7 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
@@ -711,7 +712,7 @@ void fp8_scaled_mm_kernel_impl(
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const param_t* scale_ptr = scales2 + scale_offset_per_block(nb);
@@ -777,7 +778,7 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         int64_t mb_start = mb * BLOCK_M;
@@ -949,10 +950,8 @@ at::Tensor fp8_scaled_mm_cpu(
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_mm_cpu: expect scales to be float32.");
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
 
-  constexpr int64_t BLOCK_M = block_size_m();
   int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K;
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);
@@ -960,6 +959,8 @@ at::Tensor fp8_scaled_mm_cpu(
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
+    cpu::Workspace ws;
+    scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
     // used for lambda computing scale offset for each block
     //   fp8 block gemm sale shape: [N/128, K/128]
     //   for each block: [1, K/128]
@@ -972,7 +973,7 @@ at::Tensor fp8_scaled_mm_cpu(
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scales2.data_ptr<float>(),
         bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        buffer,
         M,
         N,
         K,
@@ -980,7 +981,7 @@ at::Tensor fp8_scaled_mm_cpu(
         out.stride(0),
         block_size_N,
         block_size_K,
-        buffer.size(-1),
+        size_per_thread,
         [&](int64_t nb) { return (nb / blocks_n_per_group) * scale_size_K; });
   });
 
@@ -1017,11 +1018,9 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
 
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
-  constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K;
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);
@@ -1030,19 +1029,21 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
 
   const float scale_val = scales2.item<float>();
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
+    cpu::Workspace ws;
+    scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
     fp8_per_tensor_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scale_val,
         bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        buffer,
         M,
         N,
         K,
         mat1.stride(0),
         out.stride(0),
-        buffer.size(-1));
+        size_per_thread);
   });
 
   return out;

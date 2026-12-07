@@ -2,6 +2,7 @@
 
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
@@ -224,7 +225,6 @@ void _da8w4_linear_impl(
     const int8_t* __restrict__ weight_qzeros,
     const float* __restrict__ bias,
     out_dtype* __restrict__ output,
-    float* __restrict__ output_temp,
     int8_t* __restrict__ dequant_weight_temp,
     int64_t M,
     int64_t N,
@@ -246,7 +246,7 @@ void _da8w4_linear_impl(
 
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
-    float* C_tmp = output_temp + tid * BLOCK_M * BLOCK_N;
+    alignas(64) float C_tmp[BLOCK_M * BLOCK_N];
     int8_t* dqB_thread = dequant_weight_temp + tid * dqB_size_per_thread;
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
@@ -483,11 +483,6 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   TORCH_CHECK(
       st == at::kBFloat16 || st == at::kHalf, "int4_scaled_mm_cpu_with_quant: expect A to be bfloat16 or half.");
 
-  int64_t act_buffer_size = /* act quant */ M_a * K_a + /* act scale */ M_a * sizeof(float);
-  auto act_buffer = at::empty({act_buffer_size}, input.options().dtype(at::kByte));
-  auto Aq_data = act_buffer.data_ptr<uint8_t>();
-  auto As_data = reinterpret_cast<float*>(Aq_data + M_a * K_a);
-
   auto out_sizes = input.sizes().vec();
   int64_t N = weight_scales.size(0) * weight_scales.size(-1);
   out_sizes.back() = N;
@@ -509,11 +504,15 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
       cache_dqB ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K_a)) * BLOCK_N * K_a : _block_k * BLOCK_N;
-  int64_t temp_buffer_size = /* output temp */ num_threads * BLOCK_M * BLOCK_N * sizeof(float) +
-                             /* weight dequant temp */ num_threads * dqB_size_per_thread;
-  auto c_temp_buffer = at::empty({temp_buffer_size}, input.options().dtype(at::kChar));
-  float* c_temp_ptr = reinterpret_cast<float*>(c_temp_buffer.data_ptr<int8_t>());
-  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(c_temp_ptr + num_threads * BLOCK_M * BLOCK_N);
+
+  cpu::Workspace ws;
+  const size_t off_dqB = ws.reserve<int8_t>(num_threads * dqB_size_per_thread);
+  const size_t off_aq = ws.reserve<uint8_t>(M_a * K_a);
+  const size_t off_as = ws.reserve<float>(M_a);
+  ws.allocate();
+  int8_t* dqB_temp_ptr = ws.ptr<int8_t>(off_dqB);
+  uint8_t* Aq_data = ws.ptr<uint8_t>(off_aq);
+  float* As_data = ws.ptr<float>(off_as);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(output_dtype, "int4_scaled_mm_cpu_with_quant", [&] {
     const scalar_t* __restrict__ A_data = input.data_ptr<scalar_t>();
@@ -524,19 +523,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
       }
     });
     _da8w4_linear_impl<scalar_t>(
-        Aq_data,
-        As_data,
-        b_ptr,
-        b_scales_ptr,
-        b_qzeros_ptr,
-        bias_ptr,
-        c_ptr,
-        c_temp_ptr,
-        dqB_temp_ptr,
-        M_a,
-        N,
-        K_a,
-        num_groups);
+        Aq_data, As_data, b_ptr, b_scales_ptr, b_qzeros_ptr, bias_ptr, c_ptr, dqB_temp_ptr, M_a, N, K_a, num_groups);
   });
 
   return output;

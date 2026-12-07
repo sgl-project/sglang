@@ -1,6 +1,7 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
@@ -332,7 +333,7 @@ void mxfp4_scaled_mm_kernel_impl(
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
       loop_2d<uint8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const uint8_t* scale_ptr = scales2 + nb * s_strideN;
@@ -450,11 +451,9 @@ at::Tensor mxfp4_scaled_mm_cpu(
   TORCH_CHECK(scales2.scalar_type() == at::kByte, "mxfp4_scaled_mm_cpu: expect scales to be uint8.");
   auto out = at::empty({M, N}, mat1.options());
 
-  constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K;
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);
@@ -462,20 +461,22 @@ at::Tensor mxfp4_scaled_mm_cpu(
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "mxfp4_scaled_mm_kernel_impl", [&] {
+    cpu::Workspace ws;
+    scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
     mxfp4_scaled_mm_kernel_impl<scalar_t>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<uint8_t>(),
         scales2.data_ptr<uint8_t>(),
         bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        buffer,
         M,
         N,
         K,
         mat1.stride(0),
         out.stride(0),
         /* block_size_K */ group_size,
-        buffer.size(-1));
+        size_per_thread);
   });
 
   return out;
@@ -1033,8 +1034,6 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
   TORCH_CHECK(shifts2.scalar_type() == at::kByte, "mxfp4_w4a8_scaled_mm_cpu: expect shifts2 to be uint8.");
 
   auto out = at::empty({M, N}, mat1.options());
-  auto aq = at::empty({M, K}, mat1.options().dtype(at::kByte));
-  auto as = at::empty({M}, mat1.options().dtype(at::kFloat));
 
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
@@ -1046,15 +1045,21 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
   const int64_t cache_blocks_nb = get_cache_blocks<int8_t>(BLOCK_N * K);
   const int64_t btmp_per_thread = cache_blocks_nb * BLOCK_N * K;
   const int64_t ctmp_per_thread = BLOCK_M * BLOCK_N;
-  auto btmp_buf = at::empty({num_threads, btmp_per_thread}, mat1.options().dtype(at::kChar));
-  auto ctmp_buf = at::empty({num_threads, ctmp_per_thread}, mat1.options().dtype(at::kInt));
+
+  cpu::Workspace ws;
+  const size_t off_btmp = ws.reserve<int8_t>(num_threads * btmp_per_thread);
+  const size_t off_aq = ws.reserve<uint8_t>(M * K);
+  const size_t off_as = ws.reserve<float>(M);
+  ws.allocate();
+  int8_t* btmp_base = ws.ptr<int8_t>(off_btmp);
+  uint8_t* aq_ptr = ws.ptr<uint8_t>(off_aq);
+  float* as_ptr = ws.ptr<float>(off_as);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "mxfp4_w4a8_scaled_mm_cpu", [&] {
     AT_DISPATCH_BOOL(bias_ptr != nullptr, has_bias, [&] {
       at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
         for (int64_t m = begin; m < end; ++m) {
-          quantize_row_int8<scalar_t>(
-              aq.data_ptr<uint8_t>() + m * K, as.data_ptr<float>()[m], mat1.data_ptr<scalar_t>() + m * K, K);
+          quantize_row_int8<scalar_t>(aq_ptr + m * K, as_ptr[m], mat1.data_ptr<scalar_t>() + m * K, K);
         }
       });
 
@@ -1065,8 +1070,8 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
 
       parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
         int tid = get_thread_num();
-        int8_t* Btmp = btmp_buf.data_ptr<int8_t>() + tid * btmp_per_thread;
-        int32_t* Ctmp = ctmp_buf.data_ptr<int32_t>() + tid * ctmp_per_thread;
+        int8_t* Btmp = btmp_base + tid * btmp_per_thread;
+        alignas(64) int32_t Ctmp[BLOCK_M * BLOCK_N];
 
         loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
           int64_t mb_start = mb * BLOCK_M;
@@ -1075,12 +1080,12 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
           bool do_unpack = (mb == mb0);
 
           tinygemm_kernel_mxfp4_w4a8<scalar_t, has_bias>(
-              aq.data_ptr<uint8_t>() + mb_start * K,
+              aq_ptr + mb_start * K,
               mat2.data_ptr<uint8_t>() + nb * BLOCK_N * packed_K,
               out.data_ptr<scalar_t>() + mb_start * out.stride(0) + nb_start,
               Btmp + nb_offset * BLOCK_N * K,
               Ctmp,
-              as.data_ptr<float>() + mb_start,
+              as_ptr + mb_start,
               scales2.data_ptr<float>() + nb_start,
               shifts2.data_ptr<uint8_t>() + nb * G * BLOCK_N,
               has_bias ? bias_ptr + nb_start : nullptr,
