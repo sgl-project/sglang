@@ -4419,7 +4419,9 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 if generation_prompt:
                     template = (
-                        "{% if add_generation_prompt %}" + template + "{% endif %}"
+                        "{% if add_generation_prompt %}"
+                        + template
+                        + "{% else %}{% set enable_thinking = true %}{% endif %}"
                     )
                 force, config = detect_reasoning_pattern(template)
                 self.template_manager.force_reasoning = force

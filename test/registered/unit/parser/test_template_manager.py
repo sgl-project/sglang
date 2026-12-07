@@ -58,6 +58,7 @@ _XML_TOOL_CALL_BLOCK = (
 _GRANITE_42_TEMPLATE = (
     _GRANITE_THINKING_TOGGLES + _GRANITE_DEFERRED_TOOL_LOADING + _XML_TOOL_CALL_BLOCK
 )
+_MIMO_TOOL_TEMPLATE = "You are MiMo, a helpful assistant.\n" + _XML_TOOL_CALL_BLOCK
 
 
 @pytest.mark.parametrize(
@@ -163,7 +164,7 @@ def test_generation_prompt_guarded_default(suffix, expected):
         "{% if add_generation_prompt %}"
         "{% if not enable_thinking is defined %}"
         "{% set enable_thinking = false %}{% endif %}"
-        "{% endif %}" + suffix
+        "{% else %}{% set enable_thinking = true %}{% endif %}" + suffix
     )
     _, config = detect_reasoning_pattern(template)
     if expected is None:
@@ -202,6 +203,7 @@ def test_json_tool_example_does_not_imply_reasoning():
         "{% with value=1 %}SET{% endwith %}",
         "{% block history %}SET{% endblock %}",
         "{% set history %}SET{% endset %}",
+        "{% filter trim %}SET{% endfilter %}",
     ],
 )
 def test_guarded_default_ignores_local_writes(local_scope):
@@ -269,26 +271,47 @@ def test_guarded_default_rejects_ambiguous_elif(template):
 
 
 @pytest.mark.parametrize(
-    "call,reasoning_parser,tool_parser",
+    "call_template,identity,reasoning_parser,tool_parser,expected_text",
     [
         (
-            '<tool_call>\n{"name":"lookup","arguments":{}}\n</tool_call>',
+            '<tool_call>\n{"name":"lookup","arguments":{"text":"&lt;div&gt;"}}\n</tool_call>',
+            "",
             "qwen3",
             "qwen",
+            "&lt;div&gt;",
         ),
-        ("<tool_call><function=lookup></function></tool_call>", "mimo", "mimo"),
+        (
+            "<tool_call>\n{{ tool_call.function | tojson }}\n</tool_call>",
+            "",
+            "qwen3",
+            "qwen",
+            "&lt;div&gt;",
+        ),
+        (
+            "<tool_call><function=lookup><parameter=text>&lt;div&gt;</parameter></function></tool_call>",
+            "",
+            "qwen3",
+            "qwen3_coder",
+            "&lt;div&gt;",
+        ),
+        (
+            "<tool_call><function=lookup><parameter=text>&lt;div&gt;</parameter></function></tool_call>",
+            "You are MiMo, a helpful assistant.",
+            "mimo",
+            "mimo",
+            "<div>",
+        ),
     ],
 )
 def test_default_off_tool_format_parses_complete_call(
-    call, reasoning_parser, tool_parser
+    call_template, identity, reasoning_parser, tool_parser, expected_text
 ):
-    """Turning thinking off must not change JSON calls into XML function calls."""
+    """Thinking defaults must not change call formats or XML string decoding."""
     template = (
         "{%- if enable_thinking is not defined %}"
         "{%- set enable_thinking = false %}{%- endif %}"
-        + "{{ "
-        + json.dumps(call)
-        + " }}"
+        + identity
+        + call_template
         + "{% if enable_thinking is defined and enable_thinking is false %}"
         "<think></think>{% endif %}"
     )
@@ -307,15 +330,21 @@ def test_default_off_tool_format_parses_complete_call(
             type="function",
             function={
                 "name": "lookup",
-                "parameters": {"type": "object", "properties": {}},
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                },
             },
         )
     ]
+    call = jinja2.Template(call_template).render(
+        tool_call={"function": {"name": "lookup", "arguments": {"text": "&lt;div&gt;"}}}
+    )
     normal, calls = FunctionCallParser(tools, selected).parse_non_stream(call)
     assert not normal
     assert len(calls) == 1
     assert calls[0].name == "lookup"
-    assert json.loads(calls[0].parameters) == {}
+    assert json.loads(calls[0].parameters) == {"text": expected_text}
 
 
 @pytest.mark.parametrize(
@@ -327,7 +356,7 @@ def test_default_off_tool_format_parses_complete_call(
             "ling3",
         ),
         ("<arg_key>name</arg_key><arg_value>value</arg_value>", "poolside_v1"),
-        ("<tool_call><function=lookup></function></tool_call>", "mimo"),
+        (_MIMO_TOOL_TEMPLATE, "mimo"),
     ],
 )
 def test_guarded_default_off_parser_selection(markers, expected_parser):
@@ -651,7 +680,7 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
         (
             "mimo_enable_thinking_false",
             "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}\n"
-            "enable_thinking",
+            + _MIMO_TOOL_TEMPLATE,
             [],
             "mimo",
             "enable_thinking",

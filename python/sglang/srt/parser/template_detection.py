@@ -149,14 +149,16 @@ def _get_guarded_toggle_default(
     tree: jinja2.nodes.Template, param: str
 ) -> Optional[bool]:
     assignments = []
-    pending = list(tree.body)
+    guards = []
+    pending = [(node, True) for node in tree.body]
     while pending:
-        node = pending.pop()
+        node, unconditional = pending.pop()
         if isinstance(
             node,
             (
                 jinja2.nodes.Macro,
                 jinja2.nodes.CallBlock,
+                jinja2.nodes.FilterBlock,
                 jinja2.nodes.ScopedEvalContextModifier,
                 jinja2.nodes.For,
                 jinja2.nodes.With,
@@ -166,6 +168,16 @@ def _get_guarded_toggle_default(
         ):
             # These bodies cannot rebind the outer toggle.
             continue
+        if isinstance(node, jinja2.nodes.If):
+            if (
+                isinstance(node.test, jinja2.nodes.Name)
+                and node.test.name == "add_generation_prompt"
+            ):
+                # Both defaults and competing writes follow the generation path.
+                pending.extend((child, unconditional) for child in node.body)
+                continue
+            if unconditional:
+                guards.append(node)
         if isinstance(node, (jinja2.nodes.Assign, jinja2.nodes.AssignBlock)):
             names = (
                 [node.target]
@@ -177,17 +189,10 @@ def _get_guarded_toggle_default(
             if isinstance(node, jinja2.nodes.AssignBlock):
                 # The captured value binds here; the capture body has its own scope.
                 continue
-        pending.extend(node.iter_child_nodes())
-    # Chat generation takes add_generation_prompt, but unrelated conditions
-    # cannot establish a default for every request.
-    guards = list(tree.body)
+        pending.extend((child, False) for child in node.iter_child_nodes())
+    # Unrelated conditional branches cannot establish a default for every request.
     for node in guards:
-        if not isinstance(node, jinja2.nodes.If):
-            continue
         test = node.test
-        if isinstance(test, jinja2.nodes.Name) and test.name == "add_generation_prompt":
-            guards.extend(node.body)
-            continue
         negated = isinstance(test, jinja2.nodes.Not)
         if negated:
             test = test.node
@@ -526,9 +531,8 @@ def _is_poolside_v1(ctx):
 
 
 def _is_mimo(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    ) and not _is_qwen_json_tool_call(ctx)
+    # MiMo and Qwen Coder share XML tags but decode string parameters differently.
+    return ctx.has_text("You are MiMo") and _is_qwen3_coder(ctx)
 
 
 def _is_minimax(ctx):
@@ -580,13 +584,6 @@ def _is_qwen3(ctx):
         ctx.reasoning_config is not None
         and ctx.reasoning_config.toggle_param == "enable_thinking"
         and ctx.reasoning_config.default_enabled is not None
-    )
-
-
-def _is_qwen_json_tool_call(ctx):
-    # Match the JSON call prefix even inside an escaped Jinja string literal.
-    return ctx.has_pattern(
-        r"""<tool_call>(?:\s|\\n)*\{\s*\\?["'](?:name|arguments)\\?["']\s*:"""
     )
 
 
@@ -712,7 +709,12 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(
         name="qwen",
         value="qwen",
-        predicate=lambda ctx: _is_qwen3(ctx) or _is_qwen_json_tool_call(ctx),
+        # More specific XML formats match above; this also covers JSON emitted
+        # by a tojson expression rather than written literally in the template.
+        predicate=lambda ctx: (
+            _is_qwen3(ctx)
+            or (ctx.has_text("<tool_call>") and ctx.has_text("</tool_call>"))
+        ),
     ),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
     DetectionRule(name="deepseek_r1", value="deepseekv3", predicate=_is_deepseek_r1),
