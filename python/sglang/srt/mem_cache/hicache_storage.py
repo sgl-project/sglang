@@ -54,6 +54,10 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # The controller filters storage I/O to pages owned by this rank.
+    kv_sharded_store: bool = False
+    # Page-interleaved storage elects writers according to page placement.
+    storage_writer_override: Optional[bool] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -90,6 +94,8 @@ class HiCacheStorageConfig:
         MLA uses one writer per DCP shard in the first DCP group; with DCP
         disabled, MLA uses TP rank 0 and non-MLA uses every TP rank.
         """
+        if self.storage_writer_override is not None:
+            return self.storage_writer_override
         if self.unified_suffixes is not None and self.attn_cp_rank != 0:
             return False
         return not self.is_rank_replicated or self.tp_rank == self.dcp_rank
@@ -117,6 +123,19 @@ class HiCacheStorageExtraInfo:
     # PP0's entries, kept only where the local backend also opts in. Lookups
     # and other prefetches decide on each rank.
     # Decode-side lookups carry request_id "__storage_hit_query__".
+    # If the backend's publishes_kv_events is True and this rank's
+    # kv_event_shard is in range, the writes of a tree backup and the reads
+    # (not the lookups) of a prefetch also carry, independent of kv_hints:
+    #   "kv_event_metadata": maps each storage page key to the single-page
+    #       BlockStored the framework would publish for that page (hash,
+    #       parent, token ids, cache salt, LoRA name and, in the Dynamo format,
+    #       the caller's request_cache_salt when it differs from the cache
+    #       salt), without session or multimodal routing labels. A missing
+    #       page, or an empty map, means "do not advertise that page". A
+    #       prefetch read's map covers the hit pages all ranks agreed on.
+    #       Decode-offload backups and PP > 1 carry none. In buffer mode, the
+    #       KV pool's write (with its sidecars) or an all-pages pool's write
+    #       beside a logical KV carries it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
 
 
@@ -209,6 +228,8 @@ class PoolTransfer:
     # BLOCK_GROUPS geometry: FULL pages per block and keys (pages) per group.
     block_pages: int = 0
     group_pages: int = 0
+    # Logical-page KV sharding: owner class of the first page; owners cycle.
+    start_owner: Optional[int] = None
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)
@@ -410,6 +431,57 @@ class HiCacheStorage(ABC):
         hint metadata, so a later stage that opts in alone gets none there.
         """
         return False
+
+    # A backend that keys objects by its own rank (not by the shared object)
+    # must back up on every rank, even where is_storage_writer elects one
+    # writer for rank-replicated KV such as MLA.
+    requires_rank_local_backup = False
+    # Where HiCache does elect one writer, the backend keys MHA draft and
+    # draft-SWA pools by rank, so every rank backs them up (see
+    # HybridCacheController.should_backup).
+    rank_keyed_mha_drafts = False
+
+    # Opt-in: the backend reports its own residency as KV events, published
+    # by the scheduler's KV event publisher. The value must be identical on
+    # every rank and fixed for the backend's lifetime: it adds a column to the
+    # HiCache cross-rank sync and, when any rank has events, an object gather
+    # over the attention groups. Such a backend must be configured at launch
+    # (no runtime attach or detach) and requires PP=1 and no DCP.
+    publishes_kv_events = False
+    # Which attention shard this rank's events describe, in
+    # [0, kv_event_shard_count), and how many shards must all hold a page
+    # before it is published. Ranks whose shard is out of range (e.g.
+    # replicas of a shard) are ignored, but the publishing rank (attention
+    # TP and CP rank 0) must be in range: its events carry the identities.
+    kv_event_shard = 0
+    kv_event_shard_count = 1
+
+    def pending_kv_events(self) -> int:
+        """Count events queued for take_kv_events(); called each sync step."""
+        return 0
+
+    def take_kv_events(self) -> list:
+        """Hand over queued residency events, from the scheduler thread.
+
+        Only single-page BlockStored/BlockRemoved built from the
+        "kv_event_metadata" this backend received, with ownership set to the
+        backend's name (see BlockStored.ownership) and medium to its tier. A
+        page is published once every attention shard has stored it, and
+        removed once any shard has removed it.
+        """
+        return []
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        """Describe this rank's backend-owned router source, without starting IO.
+
+        Describes configured addresses, not socket readiness or residency.
+        Return None without one; only the owner rank of a shared source
+        reports it. Keys: "dp_rank" (int), "capabilities" (list of str, e.g.
+        "router_hint"), "source_control_endpoint" ("tcp://host:port"), and,
+        for a backend that publishes KV events, "cache_owner_id" (str, the
+        identity its events belong to; the event topic is derived from it).
+        """
+        return None
 
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
@@ -697,6 +769,35 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     def consumes_kv_hints(self) -> bool:
         return self._backend.consumes_kv_hints()
 
+    @property
+    def requires_rank_local_backup(self) -> bool:
+        return self._backend.requires_rank_local_backup
+
+    @property
+    def rank_keyed_mha_drafts(self) -> bool:
+        return self._backend.rank_keyed_mha_drafts
+
+    @property
+    def publishes_kv_events(self) -> bool:
+        return self._backend.publishes_kv_events
+
+    @property
+    def kv_event_shard(self) -> int:
+        return self._backend.kv_event_shard
+
+    @property
+    def kv_event_shard_count(self) -> int:
+        return self._backend.kv_event_shard_count
+
+    def pending_kv_events(self) -> int:
+        return self._backend.pending_kv_events()
+
+    def take_kv_events(self) -> list:
+        return self._backend.take_kv_events()
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        return self._backend.get_kv_hint_source()
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self._backend.register_mem_pool_host(mem_pool_host)
 
@@ -944,7 +1045,7 @@ class HiCacheFile(HiCacheStorage):
         attn_cp_rank = storage_config.attn_cp_rank
 
         if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
-            os.makedirs(self.file_path)
+            os.makedirs(self.file_path, exist_ok=True)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
 
         # Metadata cache positive lookup toggle & TTL
@@ -991,6 +1092,7 @@ class HiCacheFile(HiCacheStorage):
             self.file_path,
             owned_suffixes=owned_suffixes,
             tp_rank=tp_rank,
+            allow_eviction=not storage_config.kv_sharded_store,
             extra_config=storage_config.extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None

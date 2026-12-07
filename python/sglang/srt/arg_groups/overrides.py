@@ -53,6 +53,7 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
@@ -559,9 +560,8 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         # take fp8 KV and the gfx950-tuned sparse-MLA path requires it. The raw
         # fp8 MLA layout is only read back on the aiter path (forward_mha.py).
         hip_gfx95_fp8 = (
-            get_platform().is_hip
+            use_aiter()
             and is_gfx95_supported()
-            and envs.SGLANG_USE_AITER.get()
             and view.dsa_prefill_backend in (None, "triton", "tilelang")
             and view.dsa_decode_backend in (None, "triton", "tilelang")
         )
@@ -649,28 +649,6 @@ def _check_dsa_backend_constraints(
         raise ValueError("Native raw FP8 NoPE sparse prefill requires SM90.")
     if (major, minor) < (8, 9):
         raise ValueError("CUDA TileLang FP8 KV requires SM89 or newer.")
-
-
-def _check_tilelang_dsa_fp8_kv(
-    kv_cache_dtype: str,
-    prefill_backend: Optional[str],
-    decode_backend: Optional[str],
-    *,
-    hip: bool,
-    kv_lora_rank: int,
-    qk_rope_head_dim: int,
-    dcp_size: int = 1,
-) -> None:
-    """Entry point for TileLang DSA validation with explicit KV geometry."""
-    _check_dsa_backend_constraints(
-        kv_cache_dtype,
-        prefill_backend,
-        decode_backend,
-        hip=hip,
-        dcp_size=dcp_size,
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-    )
 
 
 @register_post_process
@@ -843,10 +821,12 @@ _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
 def _kimi_k31_default_dsa_backend(view: Any) -> str:
-    # HiSparse admits only flashmla_kv among the K3.1 backends.
+    # HiSparse and the unified memory pool admit only flashmla_kv among the
+    # K3.1 backends (the unified pages hold block-scaled FP8 rows).
     platform = get_platform()
     if (
         not view.enable_hisparse
+        and not view.enable_unified_memory
         and platform.is_sm100
         and platform.device_sm in (100, 103, 107)
     ):
@@ -1851,17 +1831,21 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
                 "flashinfer_megamoe requires --moe-a2a-backend flashinfer_megamoe "
                 "and SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
             )
-    # Ascend runs MXFP8 MoE on the Ascend runner; every backend selected below is
-    # CUDA/ROCm-only. Forcing one here would not merely pick the wrong runner:
-    # FusedMoE keys its w1/w3 shard swap ("flashinfer assumes w31") and its
-    # 128-alignment round-up off flashinfer_trtllm, so the experts would silently
-    # load with gate and up exchanged. Leave the backend at "auto" and let
-    # create_moe_runner resolve it to ASCEND.
-    if view.quantization == "mxfp8" and not get_platform().is_npu:
+    # Ascend and Intel XPU run MXFP8 MoE on their own native paths; every backend
+    # selected below is CUDA/ROCm-only. Forcing one here would not merely pick the
+    # wrong runner: FusedMoE keys its w1/w3 shard swap ("flashinfer assumes w31")
+    # and its 128-alignment round-up off flashinfer_trtllm, so the experts would
+    # silently load with gate and up exchanged.
+    if view.quantization == "mxfp8" and not (
+        get_platform().is_npu or get_platform().is_xpu
+    ):
         from sglang.srt.arg_groups.choices import MXFP8_MOE_RUNNER_BACKEND_CHOICES
 
         is_gfx95_mxfp8 = get_platform().is_hip and is_gfx95_supported()
         allowed = list(MXFP8_MOE_RUNNER_BACKEND_CHOICES)
+        # A lora_* runner serves the MXFP8 experts through its own providers.
+        if moe_runner_backend.startswith("lora_"):
+            allowed.append(moe_runner_backend)
         # Every other entry is CUDA-only. Honor an explicit triton request on ROCm
         # instead of sending it back to flashinfer_trtllm, whose MoE apply path
         # imports flashinfer.
@@ -1869,7 +1853,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
             allowed.append("triton")
         if is_gfx95_mxfp8:
             # the aiter MXFP8 MoE quant info is built only when aiter is enabled
-            if envs.SGLANG_USE_AITER.get():
+            if use_aiter():
                 allowed.append("aiter")
 
         if view.moe_a2a_backend == "flashinfer_megamoe":
