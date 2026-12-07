@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 class GptOssDetector(BaseFormatDetector):
     """
-    Detector for T4-style function calls using HarmonyParser.
+    Detector for Harmony function calls using HarmonyParser.
 
     Handles tool calls in the format:
     <|channel|>commentary to={namespace.function}<|constrain|>json<|message|>{args}<|call|>
@@ -30,18 +30,28 @@ class GptOssDetector(BaseFormatDetector):
         self.bot_token = "<|start|>assistant<|channel|>commentary"
         self.eot_token = "<|call|>"
 
-        # Pattern to extract function name and JSON from tool_call event content
+        # Harmony allows the recipient before or after the channel, and the
+        # JSON format label can be plain text or follow <|constrain|>.
         self.tool_extract_pattern = re.compile(
-            r"to=([a-zA-Z_][a-zA-Z0-9_.-]*)\s*<\|constrain\|>json<\|message\|>(.*?)(?:<\|call\|>|$)",
+            r"to=([a-zA-Z_][a-zA-Z0-9_.-]*)"
+            r"(?:\s*<\|channel\|>commentary)?\s*"
+            r"(?:<\|constrain\|>)?json<\|message\|>(.*?)(?:<\|call\|>|$)",
             re.DOTALL,
         )
 
     def has_tool_call(self, text: str) -> bool:
-        """Check if text contains TypeScript-style function call markers."""
-        return self.bot_token in text
+        """Recognize either header order and abbreviated channel-first headers."""
+        return self.bot_token in text or bool(
+            re.search(
+                r"<\|channel\|>commentary\s+to="
+                r"|<\|start\|>assistant\s+to=[a-zA-Z_][a-zA-Z0-9_.-]*"
+                r"\s*<\|channel\|>commentary",
+                text,
+            )
+        )
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        """Parse TypeScript-style function calls from complete text."""
+        """Parse Harmony function calls from complete text."""
         if not self.has_tool_call(text):
             return StreamingParseResult(normal_text=text, calls=[])
 
@@ -76,7 +86,7 @@ class GptOssDetector(BaseFormatDetector):
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
-        """Parse incremental streaming text for TypeScript-style function calls."""
+        """Parse incremental streaming text for Harmony function calls."""
         self._buffer += new_text
 
         # Always use HarmonyParser for parsing to ensure proper filtering
@@ -104,35 +114,6 @@ class GptOssDetector(BaseFormatDetector):
                 out = self._buffer
                 self._buffer = ""
                 return StreamingParseResult(normal_text=out, calls=[])
-
-        # Quick check if we might have tool calls
-        if (
-            "<|channel|>commentary to=" not in self._buffer
-            and not self.current_tool_name_sent
-        ):
-            # No tool calls detected, check for final content
-            if (
-                "<|channel|>final" in self._buffer
-                or "assistantfinal" in self._buffer.lower()
-            ):
-                # Extract normal text from events
-                normal_text = "".join(
-                    [e.content for e in events if e.event_type == "normal"]
-                )
-                if normal_text:
-                    self._buffer = ""
-                    return StreamingParseResult(normal_text=normal_text, calls=[])
-
-            # For other content, extract normal text from events (with filtering applied)
-            normal_text = "".join(
-                [e.content for e in events if e.event_type == "normal"]
-            )
-            if normal_text or events:
-                self._buffer = ""
-                return StreamingParseResult(normal_text=normal_text, calls=[])
-            else:
-                # No events processed, continue buffering
-                return StreamingParseResult(normal_text="", calls=[])
 
         if not events:
             # No complete events yet
@@ -173,8 +154,6 @@ class GptOssDetector(BaseFormatDetector):
                         "arguments": json.loads(tool_call_info.parameters),
                     }
 
-                    # Emit the complete tool call at once
-                    # (Could be modified to emit name first, then args, if needed)
                     calls.append(tool_call_info)
 
                     # Mark as streamed

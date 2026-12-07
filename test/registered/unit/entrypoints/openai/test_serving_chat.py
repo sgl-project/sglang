@@ -14,6 +14,7 @@ import asyncio
 import copy
 import gc
 import json
+import re
 import unittest
 import uuid
 from http import HTTPStatus
@@ -1413,7 +1414,7 @@ class ServingChatTestCase(CustomTestCase):
                 adapted, _ = self._convert_rendered_as(prompt, request)
                 self.assertIn("structural_tag", adapted.sampling_params)
 
-    def _chat_outcome(self, adapted, request, output):
+    def _chat_outcome(self, adapted, request, output, chunks=None):
         """(calls, reasoning, content, finish reasons) as a client reconstructs them."""
         if not request.stream:
             choice = self.chat._build_chat_response(request, [output], 0).choices[0]
@@ -1429,6 +1430,14 @@ class ServingChatTestCase(CustomTestCase):
             )
 
         async def generate():
+            text = ""
+            for chunk in chunks or []:
+                text += chunk
+                yield {
+                    **output,
+                    "text": text,
+                    "meta_info": {**output["meta_info"], "finish_reason": None},
+                }
             yield output
 
         self.tm.generate_request = Mock(return_value=generate())
@@ -1770,11 +1779,17 @@ class ServingChatTestCase(CustomTestCase):
             '<|message|>{"city": "Paris"}<|call|>'
         )
         named = {"type": "function", "function": {"name": "get_weather"}}
-        for tool_choice in ("required", named):
+        strict_tool = copy.deepcopy(_WEATHER_TOOL)
+        strict_tool["function"]["strict"] = True
+        for tool_choice, tool in (
+            ("required", _WEATHER_TOOL),
+            (named, _WEATHER_TOOL),
+            ("auto", strict_tool),
+        ):
             with self.subTest(tool_choice=tool_choice):
                 adapted, _ = self._convert_rendered_as(
                     "<|start|>assistant",
-                    tools=[_WEATHER_TOOL],
+                    tools=[tool],
                     tool_choice=tool_choice,
                 )
                 params = adapted.sampling_params
@@ -1790,7 +1805,7 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 self.assertTrue(_is_grammar_accept_string(grammar, call))
 
-        # tool_choice=auto installs no forced-call grammar to start early.
+        # Default, non-strict auto installs no tool grammar to start early.
         adapted, _ = self._convert_rendered_as(
             "<|start|>assistant", tools=[_WEATHER_TOOL]
         )
@@ -1799,6 +1814,87 @@ class ServingChatTestCase(CustomTestCase):
                 adapted.sampling_params.get("custom_params")
             )
         )
+
+    def test_gpt_oss_harmony_headers_return_tool_calls(self):
+        """Grammar-valid abbreviated and recipient-first calls must reach clients,
+        with the same arguments, reasoning and finish reason in either mode."""
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        self.chat.is_gpt_oss = True
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "gpt-oss"
+        analysis = "<|channel|>analysis<|message|>Plan<|end|>"
+        canonical = "<|channel|>commentary to=functions.get_weather<|constrain|>json"
+        recipient_first = (
+            "<|start|>assistant to=functions.get_weather<|channel|>commentary"
+        )
+        arguments = {"city": 'Paris "中央" 🌦\\north\n'}
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        for header, reasoning in (
+            (canonical, ""),
+            (analysis + "<|start|>assistant" + canonical, "Plan"),
+            (analysis + recipient_first + " json", "Plan"),
+            (analysis + recipient_first + " <|constrain|>json", "Plan"),
+        ):
+            text = header + "<|message|>" + json.dumps(arguments) + "<|call|>"
+            # Special tokens remain whole; ordinary tokens can split names,
+            # JSON escapes and values. The last call token arrives separately.
+            pieces = re.findall(r"<\|[^|]+\|>|.", text, re.DOTALL)
+            for tool_choice in ("required", named):
+                for stream, chunks in ((False, None), (True, None), (True, pieces)):
+                    with self.subTest(
+                        header=header,
+                        tool_choice=tool_choice,
+                        stream=stream,
+                        chunks=len(chunks or []),
+                    ):
+                        adapted, request = self._convert_rendered_as(
+                            "<|start|>assistant",
+                            stream=stream,
+                            tools=[_WEATHER_TOOL],
+                            tool_choice=tool_choice,
+                        )
+                        grammar = Grammar.from_structural_tag(
+                            adapted.sampling_params["structural_tag"]
+                        )
+                        self.assertTrue(_is_grammar_accept_string(grammar, text))
+                        output = _spec_result(0)
+                        output["text"] = text
+                        calls, thought, content, finishes = self._chat_outcome(
+                            adapted, request, output, chunks=chunks
+                        )
+                        self.assertEqual(
+                            [(name, json.loads(args)) for name, args in calls],
+                            [("get_weather", arguments)],
+                        )
+                        self.assertEqual((thought, content), (reasoning, ""))
+                        self.assertEqual(finishes, ["tool_calls"])
+
+    def test_gpt_oss_plain_text_does_not_become_a_tool_call(self):
+        """A recipient mentioned in ordinary text must stay content with auto tools."""
+        self.chat.tool_call_parser = "gpt-oss"
+        text = "Use to=functions.get_weather to address the weather tool."
+        output = _spec_result(0)
+        output["text"] = text
+        for raw in (
+            text,
+            "<|start|>assistant<|channel|>commentary<|message|>" + text + "<|end|>",
+        ):
+            output["text"] = raw
+            for stream in (False, True):
+                with self.subTest(raw=raw, stream=stream):
+                    adapted, request = self._convert_rendered_as(
+                        "<|start|>assistant", stream=stream, tools=[_WEATHER_TOOL]
+                    )
+                    self.assertEqual(
+                        self._chat_outcome(
+                            adapted,
+                            request,
+                            output,
+                            chunks=re.findall(r"<\|[^|]+\|>|.", raw, re.DOTALL),
+                        ),
+                        ([], "", text, ["stop"]),
+                    )
 
     def test_default_chat_template_kwargs_overridden_per_request(self):
         self.template_manager.chat_template_name = None

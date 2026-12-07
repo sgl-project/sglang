@@ -2909,14 +2909,42 @@ class TestGptOssDetector(unittest.TestCase):
         self.detector = GptOssDetector()
 
     def test_has_tool_call_detects_marker(self):
-        # Guards the bot_token substring predicate, which detect_and_parse
-        # does not exercise in isolation.
         self.assertTrue(
             self.detector.has_tool_call(
                 "<|start|>assistant<|channel|>commentary to=get_weather<|return|>"
             )
         )
         self.assertFalse(self.detector.has_tool_call("no tool call here"))
+
+    def test_recipient_first_stream_without_reasoning_parser(self):
+        """A split recipient-first header must produce a call without relying on
+        the reasoning parser to buffer and forward a complete Harmony event."""
+        parser = FunctionCallParser(self.tools, "gpt-oss")
+        arguments = {"query": 'weather "today"', "topn": 3}
+        chunks = [
+            "<|start|>",
+            "assistant to=functions.",
+            "search",
+            "<|channel|>",
+            "commentary json",
+            "<|message|>",
+            json.dumps(arguments)[:12],
+            json.dumps(arguments)[12:],
+            "<|call|>",
+        ]
+        normal, calls = "", []
+        for chunk in chunks:
+            text, parsed = parser.parse_stream_chunk(chunk)
+            normal += text
+            calls.extend(parsed)
+        text, parsed = parser.parse_stream_end()
+        normal += text
+        calls.extend(parsed)
+        self.assertEqual(normal, "")
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in calls],
+            [("search", arguments)],
+        )
 
     def test_get_model_structural_tag(self):
         import xgrammar as xgr
