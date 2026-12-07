@@ -4910,7 +4910,10 @@ class Scheduler(
 
         if self.dllm_config is not None:
             # dLLM prefills its context over several steps without chunked_req.
-            if not self.dllm_manager.any_context_in_progress():
+            if (
+                mm_schedule.has_prefill_rows()
+                and not self.dllm_manager.any_context_in_progress()
+            ):
                 mm_schedule.release_prefill_rows()
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):

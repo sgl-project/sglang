@@ -599,6 +599,35 @@ def test_rows_in_a_buffer_the_encoder_reuses_are_copied():
     assert torch.equal(torch.cat(chunks), _video_embedding(item))
 
 
+class _Prefetch(mm_schedule.PrefetchedEmbeddingFunc):
+    def __init__(self, items):
+        self.held = {item.cache_key: _video_embedding(item) for item in items}
+
+    def __call__(self, items):
+        raise AssertionError("encoded an item the prefetch holds")
+
+    def has_prefetched(self):
+        return True
+
+    def prefetched(self, item_key, token_count):
+        return self.held.get(item_key)
+
+
+@pytest.mark.parametrize("path", ["batched", "per_request"])
+def test_rows_the_prefetch_holds_are_not_copied(monkeypatch, path):
+    # The prefetch holds the item for every chunk, so no rows are kept or copied.
+    mm_schedule.init_mm_embedding_cache(0)
+    item = _path_item(monkeypatch, path)
+    prefetch = _Prefetch([item])
+
+    chunks = []
+    for prefix_len, extend_len in VIDEO_CHUNKS:
+        chunks.append(_prefill_chunk(prefetch, item, prefix_len, extend_len))
+        assert not mm_schedule._prefill_rows
+
+    assert torch.equal(torch.cat(chunks), _video_embedding(item))
+
+
 def test_request_that_starts_over_is_encoded_again():
     # A prefill restarted at token 0 needs rows the kept ones no longer hold.
     mm_schedule.init_mm_embedding_cache(0)

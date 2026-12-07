@@ -351,6 +351,10 @@ def release_prefill_rows(rids: Optional[Iterable[str]] = None) -> None:
         del _prefill_rows[key]
 
 
+def has_prefill_rows() -> bool:
+    return bool(_prefill_rows)
+
+
 def _rows_key(
     owner: Optional[str],
     kind: str,
@@ -412,13 +416,18 @@ def _keep_prefill_rows(
     )
 
 
-def _item_rows_key(owner: Optional[str], item: MultimodalDataItem) -> Optional[tuple]:
+def _item_rows_key(
+    owner: Optional[str], item: MultimodalDataItem, chunk_start: int, chunk_end: int
+) -> Optional[tuple]:
+    # Only an item that a chunk boundary cuts has rows to find or keep.
+    if item.offsets[0][0] >= chunk_start and item.offsets[-1][1] < chunk_end:
+        return None
     return _rows_key(owner=owner, kind="item", items=[item], offsets=item.offsets)
 
 
 def _item_prefill_chunk(
     item: MultimodalDataItem,
-    owner: Optional[str],
+    key: Optional[tuple],
     kept: Optional[_PrefillRows],
     emb: Optional[torch.Tensor],
     chunk_start: int,
@@ -426,7 +435,6 @@ def _item_prefill_chunk(
 ) -> torch.Tensor:
     chunk_end = chunk_start + chunk_len
     last_token = item.offsets[-1][1]
-    key = _item_rows_key(owner=owner, item=item)
     if kept is not None:
         rows = kept
     elif last_token < chunk_end or key is None:
@@ -562,6 +570,7 @@ class PerImageRequestInfo:
     owner: Optional[str]
     overlapping: List[Tuple[int, MultimodalDataItem, int]] = field(default_factory=list)
     kept_rows: Dict[int, _PrefillRows] = field(default_factory=dict)
+    row_keys: Dict[int, Optional[tuple]] = field(default_factory=dict)
 
 
 def _batch_encode_per_image_misses(
@@ -596,10 +605,14 @@ def _batch_encode_per_image_misses(
         req_info.overlapping = overlapping
 
         for idx, item, expected_token_count in overlapping:
-            kept = _find_prefill_rows(
-                key=_item_rows_key(owner=req_info.owner, item=item),
+            key = _item_rows_key(
+                owner=req_info.owner,
+                item=item,
                 chunk_start=chunk_start,
+                chunk_end=chunk_end,
             )
+            req_info.row_keys[idx] = key
+            kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
             if kept is not None:
                 req_info.kept_rows[idx] = kept
                 continue
@@ -610,6 +623,8 @@ def _batch_encode_per_image_misses(
                 early = prefetched.prefetched(item.cache_key, expected_token_count)
                 if early is not None:
                     hash_to_embedding[cache_key] = early
+                    # The prefetch holds it until the request finishes; keep nothing.
+                    req_info.row_keys[idx] = None
                     continue
             cached = embedding_cache.get_single(item.cache_key)
             if cached is not None:
@@ -698,12 +713,15 @@ def _get_chunked_embedding_by_item(
 
     cached_embeddings = {}
     kept_rows = {}
+    row_keys = {}
     miss_items = []
     prefetched = _prefetched_source(data_embedding_func)
     for idx, item, expected_token_count in overlapping:
-        kept = _find_prefill_rows(
-            key=_item_rows_key(owner=owner, item=item), chunk_start=chunk_start
+        key = _item_rows_key(
+            owner=owner, item=item, chunk_start=chunk_start, chunk_end=chunk_end
         )
+        row_keys[idx] = key
+        kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
         if kept is not None:
             kept_rows[idx] = kept
             continue
@@ -711,6 +729,8 @@ def _get_chunked_embedding_by_item(
             early = prefetched.prefetched(item.cache_key, expected_token_count)
             if early is not None:
                 cached_embeddings[idx] = early
+                # The prefetch holds it until the request finishes; keep nothing.
+                row_keys[idx] = None
                 continue
         cached = embedding_cache.get_single(item.cache_key)
         if cached is not None:
@@ -760,7 +780,7 @@ def _get_chunked_embedding_by_item(
     return [
         _item_prefill_chunk(
             item=item,
-            owner=owner,
+            key=row_keys[idx],
             kept=kept_rows.get(idx),
             emb=cached_embeddings.get(idx),
             chunk_start=chunk_start,
@@ -781,7 +801,7 @@ def _assemble_per_image_chunk(
     return [
         _item_prefill_chunk(
             item=item,
-            owner=req_info.owner,
+            key=req_info.row_keys[idx],
             kept=req_info.kept_rows.get(idx),
             emb=hash_to_embedding.get((item.cache_key, token_count)),
             chunk_start=req_info.extend_prefix_len,
