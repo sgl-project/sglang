@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -326,29 +327,30 @@ def _blob_has_ppu_registration(content: bytes, registry, blob: Path) -> bool:
     return False
 
 
-def _imported_kernel_paths(content: bytes) -> set[str]:
+def _imported_kernel_paths(content: bytes, current_rel: str | None = None) -> set[str]:
     try:
         tree = ast.parse(content)
     except SyntaxError:
         return set()
+    pkg_parts = list(Path(current_rel).parts[1:-1]) if current_rel else []
     modules = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "sglang.kernels" or alias.name.startswith(
-                    "sglang.kernels."
-                ):
-                    modules.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if node.module == "sglang.kernels" or node.module.startswith(
-                "sglang.kernels."
-            ):
-                modules.add(node.module)
-                for alias in node.names:
-                    if alias.name != "*":
-                        modules.add(f"{node.module}.{alias.name}")
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                if node.level > len(pkg_parts):
+                    continue
+                module = importlib.util.resolve_name(
+                    "." * node.level + module, ".".join(pkg_parts)
+                )
+            modules.add(module)
+            modules.update(f"{module}.{a.name}" for a in node.names if a.name != "*")
     paths = set()
     for module in modules:
+        if module != "sglang.kernels" and not module.startswith("sglang.kernels."):
+            continue
         rel = Path("python", *module.split(".")).as_posix()
         paths.add(rel + ".py")
         paths.add(rel + "/__init__.py")
@@ -358,6 +360,8 @@ def _imported_kernel_paths(content: bytes) -> set[str]:
 def _read_rev_file(repo: Path, git: list[str], rev: str, rel: str) -> bytes | None:
     if rev == "WORKTREE":
         path = repo / rel
+        if path.is_symlink():
+            return os.fsencode(path.readlink())  # Match the Git blob, not its target.
         return path.read_bytes() if path.is_file() else None
     if not subprocess.check_output(
         [*git, "ls-tree", rev, "--", rel], stderr=subprocess.DEVNULL
@@ -382,7 +386,8 @@ def _iter_ppu_candidate_test_files(repo: Path, git: list[str], rev: str):
         return
     proc = subprocess.run(
         [*git, "grep", "-I", "-l", "-z", "-i", "ppu", rev, "--", "test/registered/"],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         check=False,
     )
     if proc.returncode not in (0, 1):
@@ -399,12 +404,86 @@ def _iter_ppu_candidate_test_files(repo: Path, git: list[str], rev: str):
             yield content
 
 
+KERNEL_ROOT = "python/sglang/kernels"
+JIT_ROOT = f"{KERNEL_ROOT}/jit"
+CSRC, INCLUDE = f"{JIT_ROOT}/csrc", f"{JIT_ROOT}/include"
+CPP_SUFFIXES = {".cu", ".cuh", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".inl"}
+JIT_LITERAL = re.compile(
+    rb"""["']([A-Za-z0-9_./-]+\.(?:cuh?|cpp|cc|cxx|hpp|h|inl))["']"""
+)
+JIT_INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\r\n]+)[>"]', re.M)
+
+
+def _kernel_dependency_changed(repo, git, rev, imports, changed_kernels, changed_cpp):
+    # Resolve speculative import/include candidates against this revision, not HEAD.
+    if rev == "WORKTREE":
+        files = {
+            p.relative_to(repo).as_posix()
+            for p in (repo / KERNEL_ROOT).rglob("*")
+            if p.is_symlink() or p.is_file()
+        }
+    else:
+        names = subprocess.check_output(
+            [*git, "ls-tree", "-rz", "--name-only", rev, "--", KERNEL_ROOT],
+            stderr=subprocess.DEVNULL,
+        )
+        files = set(filter(None, os.fsdecode(names).split("\0")))
+
+    def walk(roots, dependencies):
+        visited = roots & files
+        queue = deque(visited)
+        while queue:
+            rel = queue.popleft()
+            content = _read_rev_file(repo, git, rev, rel)
+            new = (dependencies(rel, content) & files) - visited
+            visited.update(new)
+            queue.extend(new)
+        return visited
+
+    def jit_paths(names, roots):
+        paths = {
+            os.path.normpath(os.path.join(root, os.fsdecode(name)))
+            for name in names
+            for root in roots
+        }
+        return {p for p in paths if p.startswith(JIT_ROOT + "/")}
+
+    cpp_roots = set()
+
+    def python_imports(rel, content):
+        if changed_cpp:
+            cpp_roots.update(
+                jit_paths(JIT_LITERAL.findall(content), (CSRC, INCLUDE, JIT_ROOT))
+            )
+        return _imported_kernel_paths(content, rel)
+
+    visited_py = walk(imports, python_imports)
+    if changed_kernels & visited_py:
+        return True
+    if not changed_cpp:
+        return False
+
+    cpp_roots.update(
+        p
+        for p in files
+        if p.startswith(CSRC + "/sail/") and Path(p).suffix in CPP_SUFFIXES
+    )
+
+    def includes(rel, content):
+        return jit_paths(
+            JIT_INCLUDE.findall(content), (os.path.dirname(rel), CSRC, INCLUDE)
+        )
+
+    visited_cpp = walk(cpp_roots, includes)
+    return bool(changed_cpp & visited_cpp)
+
+
 def detect_ppu_test_changes(repo: Path, base_sha: str, head_rev: str = "HEAD") -> bool:
     registry = load_ci_register()
     git = ["git", "-C", str(repo)]
     worktree = head_rev == "WORKTREE"
     revision = base_sha if worktree else f"{base_sha}...{head_rev}"
-    scope = ["--", "test/registered/", "python/sglang/kernels/"]
+    scope = ["--", "test/registered/", KERNEL_ROOT + "/"]
     names = subprocess.check_output(
         [*git, "diff", "--no-renames", "--name-only", "-z", revision, *scope],
         stderr=subprocess.DEVNULL,
@@ -425,10 +504,12 @@ def detect_ppu_test_changes(repo: Path, base_sha: str, head_rev: str = "HEAD") -
     changed_kernels = {
         name
         for name in changed
-        if name.startswith("python/sglang/kernels/") and Path(name).suffix == ".py"
+        if name.startswith(KERNEL_ROOT + "/")
+        and Path(name).suffix in CPP_SUFFIXES | {".py"}
     }
+    changed_cpp = {p for p in changed_kernels if Path(p).suffix in CPP_SUFFIXES}
     sail_dispatch = re.compile(
-        rb"\bis_sail\b|csrc/sail|hardware_backend[./]sail|platforms[./]sail|HWBackend\.PPU"
+        rb"\bis_sail(?:_runtime)?\b|csrc/sail|hardware_backend[./]sail|platforms[./]sail|HWBackend\.PPU"
     )
     with tempfile.TemporaryDirectory() as tmp:
         blob = Path(tmp) / "test.py"
@@ -441,17 +522,21 @@ def detect_ppu_test_changes(repo: Path, base_sha: str, head_rev: str = "HEAD") -
                     return True
         if changed_kernels:
             for name in sorted(changed_kernels):
+                if name.startswith(CSRC + "/sail/"):
+                    return True
                 for rev in (base_sha, head_rev):
                     content = _read_rev_file(repo, git, rev, name)
                     if content is not None and sail_dispatch.search(content):
                         return True
-            imported_by_ppu_tests = set()
             for rev in (base_sha, head_rev):
+                imports = set()
                 for content in _iter_ppu_candidate_test_files(repo, git, rev):
                     if _blob_has_ppu_registration(content, registry, blob):
-                        imported_by_ppu_tests.update(_imported_kernel_paths(content))
-            if changed_kernels & imported_by_ppu_tests:
-                return True
+                        imports.update(_imported_kernel_paths(content))
+                if _kernel_dependency_changed(
+                    repo, git, rev, imports, changed_kernels, changed_cpp
+                ):
+                    return True
     return False
 
 

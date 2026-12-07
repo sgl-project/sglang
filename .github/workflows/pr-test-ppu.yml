@@ -98,6 +98,7 @@ jobs:
               - "python/sglang/kernels/aot/csrc/common_extension_sail.cc"
               - "python/sglang/kernels/jit/utils/**"
               - "python/sglang/kernels/jit/include/**"
+              - "python/sglang/kernels/jit/csrc/kimi_k3/situ_and_mul.cuh"
               - "python/sglang/kernels/jit/csrc/sail/**"
               - "test/registered/ppu/**"
 

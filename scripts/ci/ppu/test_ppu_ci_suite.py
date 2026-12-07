@@ -424,6 +424,11 @@ class TestPPUCIWorkflow(unittest.TestCase):
             ("test/registered/core/test_basic_sanity_eagle3.py", False),
             ("python/sglang/kernels/ops/quantization/per_token_quant_fp8.py", True),
             ("python/sglang/kernels/ops/activation/silu_mul_quant.py", True),
+            ("python/sglang/kernels/jit/csrc/kimi_k3/situ_and_mul.cuh", True),
+            (
+                "python/sglang/kernels/jit/csrc/attention/sparse_mla_q8kv8_prefill_sm90.cuh",
+                False,
+            ),
             *(
                 (str(p.relative_to(RUNNER.parents[1])), True)
                 for p in (RUNNER.parents[1] / "python/sglang").rglob("*sail*")
@@ -477,53 +482,75 @@ class TestPPUCIWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             git = GitFixture(repo)
-            ppu_test = repo / "test/registered/kernels/ops/test_silu_op.py"
+            ppu_test = repo / "test/registered/kernels/ops/test_situ_and_mul.py"
             cuda_test = repo / "test/registered/kernels/ops/test_cuda_only.py"
-            ppu_op = repo / "python/sglang/kernels/ops/custom/op.py"
-            fp8_op = (
-                repo / "python/sglang/kernels/ops/quantization/per_token_quant_fp8.py"
-            )
-            cuda_op = repo / "python/sglang/kernels/ops/custom/cuda_op.py"
+            kernels = repo / "python/sglang/kernels"
+            activation = kernels / "ops/activation/__init__.py"
+            ppu_op = activation.with_name("kimi_k3_situ_and_mul.py")
+            fp8_op = kernels / "ops/quantization/per_token_quant_fp8.py"
+            cuda_op = kernels / "ops/custom/cuda_op.py"
+            csrc = kernels / "jit/csrc"
+            situ = csrc / "kimi_k3/situ_and_mul.cuh"
+            helper = kernels / "jit/include/sgl_kernel/situ_helper.cuh"
+            sail = csrc / "sail/entry.cu"
+            sail_helper = csrc / "shared/sail_helper.h"
+            cuda_header = csrc / "attention/sparse_mla_q8kv8_prefill_sm90.cuh"
             shared_ci = repo / "python/sglang/test/ci/ci_register.py"
-            for p in (ppu_test, cuda_test, ppu_op, fp8_op, cuda_op, shared_ci):
+            files = {
+                ppu_test: "from sglang.kernels.ops.activation import situ_and_mul\n"
+                f'register_ppu_ci(est_time=1, suite="{SUITE}")\n',
+                cuda_test: "from sglang.kernels.ops.custom.cuda_op import run\n"
+                'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n',
+                activation: "from .kimi_k3_situ_and_mul import situ_and_mul\n",
+                ppu_op: 'def situ_and_mul():\n    return load_jit("situ", cuda_files=["kimi_k3/situ_and_mul.cuh"])\n',
+                situ: "#include <sgl_kernel/situ_helper.cuh>\n",
+                helper: "#pragma once\n",
+                sail: '#include "../shared/sail_helper.h"\n',
+                sail_helper: "#pragma once\n",
+                fp8_op: "def quant():\n    if is_sail_runtime():\n        return 1\n",
+                cuda_op: f'def run():\n    return load_jit("cuda", cuda_files=["attention/{cuda_header.name}"])\n',
+                cuda_header: "#pragma once\n",
+                shared_ci: "# ci\n",
+            }
+            for p, content in files.items():
                 p.parent.mkdir(parents=True, exist_ok=True)
-            ppu_test.write_text(
-                "from sglang.kernels.ops.custom import op\n"
-                f'register_ppu_ci(est_time=1, suite="{SUITE}")\n'
-            )
-            cuda_test.write_text(
-                "from sglang.kernels.ops.custom.cuda_op import run\n"
-                'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n'
-            )
-            ppu_op.write_text("def op(): return 1\n")
-            fp8_op.write_text("def quant():\n    if is_sail():\n        return 1\n")
-            cuda_op.write_text("def run(): return 1\n")
-            shared_ci.write_text("# ci\n")
+                p.write_text(content)
             base = git.snapshot()
 
-            # Counterexample 1: PPU-dispatched kernel entrypoint modified -> True
-            fp8_op.write_text("def quant():\n    if is_sail():\n        return 2\n")
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
-            head = git.snapshot()
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, head))
-            base = head
-
-            # Counterexample 2: Operator module imported by registered PPU test -> True
-            ppu_op.write_text("def op(): return 2\n")
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
-            head = git.snapshot()
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, head))
-            base = head
-
-            # Positive controls: CUDA-only operator and shared CI helper -> False
-            for target_file in (cuda_op, shared_ci):
-                target_file.write_text("# updated\n")
-                self.assertFalse(
-                    prepare.detect_ppu_test_changes(repo, base, "WORKTREE")
-                )
+            for path, expected in (
+                (activation, True),
+                (ppu_op, True),
+                (situ, True),
+                (helper, True),
+                (sail, True),
+                (sail_helper, True),
+                (fp8_op, True),
+                (cuda_op, False),
+                (cuda_header, False),
+                (shared_ci, False),
+            ):
+                path.write_text(files[path] + "\n")
+                with self.subTest(path=path.name, rev="WORKTREE"):
+                    self.assertEqual(
+                        prepare.detect_ppu_test_changes(repo, base, "WORKTREE"),
+                        expected,
+                    )
                 head = git.snapshot()
-                self.assertFalse(prepare.detect_ppu_test_changes(repo, base, head))
+                with self.subTest(path=path.name, rev="commit"):
+                    self.assertEqual(
+                        prepare.detect_ppu_test_changes(repo, base, head), expected
+                    )
                 base = head
+
+            # Exercise each revision independently: only one contains the header.
+            helper.unlink()
+            missing = git.snapshot()
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, missing))
+            helper.write_text(files[helper])
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, missing, "WORKTREE"))
+            restored = git.snapshot()
+            helper.unlink()  # The committed comparison must not read the checkout.
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, missing, restored))
 
     def test_detect_ppu_tests_cli_sanitizes_errors(self):
         script = RUNNER.parent.parent / "scripts/ci/ppu/prepare_runtime.py"

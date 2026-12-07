@@ -158,6 +158,8 @@ elif args[0] == "rm":
     if state.exists():
         data = json.loads(state.read_text())
         assert args[-1] == data["name"]
+        if os.environ.get("DELAY_RM_SHARD0") and data.get("shard") == 0:
+            time.sleep(float(os.environ["DELAY_RM_SHARD0"]))
         if "pid" in data:
             try:
                 os.kill(data["pid"], signal.SIGKILL)
@@ -809,6 +811,38 @@ class TestPPUCIDocker(unittest.TestCase):
             self.assertFalse(list((self.root / "containers").iterdir()))
             self.assertTrue(all(e["lock_held"] for e in self.events()))
             self.assertEqual(self.events()[-1]["args"][0], "run")
+
+    def test_two_shard_cancellation_removes_every_shard_under_slow_rm(self):
+        _, other_lock = self.configure_pool()
+        states = self.root / "containers"
+        for delay, times_out in (("5.3", False), ("10", True)):
+            with self.subTest(delay=delay):
+                before = len(self.events())
+                process = self.start_blocked(count=2, DELAY_RM_SHARD0=delay)
+                started = time.monotonic()
+                process.send_signal(signal.SIGTERM)
+                output, errors = process.communicate(timeout=CANCELLATION_BUDGET)
+                self.assertLess(time.monotonic() - started, CANCELLATION_BUDGET)
+                self.assertEqual(process.returncode, 143, output + errors)
+
+                events = self.events()[before:]
+                self.assertTrue(all(e["lock_held"] for e in events))
+                removed = [
+                    e["args"][-1] for e in events if e["args"][:2] == ["rm", "--force"]
+                ]
+                for shard in (0, 1):
+                    self.assertTrue(
+                        any(n.endswith(f"-shard{shard}-test") for n in removed), removed
+                    )
+                if times_out:
+                    self.assertIn("ownership recovery failed", errors)
+                    self.assertFalse(list(states.glob("*-shard1-test.json")))
+                else:
+                    self.assertNotIn("ownership recovery failed", errors)
+                    self.assertFalse(list(states.iterdir()))
+                for lock in (self.lock, other_lock):
+                    with lock.open("a") as handle:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_bounded_queue_releases_partial_sweep(self):
         _, other = self.configure_pool()

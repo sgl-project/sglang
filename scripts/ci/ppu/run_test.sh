@@ -90,8 +90,9 @@ docker_exec() { release_devices; exec docker "$@" 3>&- 8>&- 9>&-; }
 timed_docker() { local limit=$1; shift; (release_devices; exec timeout -k 0.2 "$limit" docker "$@" 3>&- 8>&- 9>&-); }
 now_ms() { date +%s%3N; }
 remaining_sec() {
-    local reserve_ms=${1:-0} rem_ms
+    local reserve_ms=${1:-0} floor_ms=${2:-0} rem_ms
     rem_ms=$(( deadline_ms - $(now_ms) - reserve_ms ))
+    (( rem_ms >= floor_ms )) || rem_ms=$floor_ms
     (( rem_ms > 200 )) || return 1
     printf '%d.%03d' "$((rem_ms / 1000))" "$((rem_ms % 1000))"
 }
@@ -102,10 +103,10 @@ prefix="sglang-ppu-ci-$uid-$$-${private##*.}"
 containers=() pids=() dirs=() jit_mount=() jit_paths=()
 image_id='' pull_pid=''
 cleanup() {
-    local code=$? failed=0 pid container limit
-    local budget_ms=${PPU_CI_CLEANUP_BUDGET_MS:-6000}
+    local code=$? failed=0 pid container limit rm_limit
+    local budget_ms=${PPU_CI_CLEANUP_BUDGET_MS:-6400}
     local deadline_ms=$(( $(now_ms) + budget_ms ))
-    local stops=()
+    local stops=() rms=()
     trap - EXIT
     trap '' INT TERM
     set +e
@@ -113,19 +114,18 @@ cleanup() {
         timed_docker 2.5 stop --time=2 "$container" >/dev/null & stops+=("$!")
     done
     for pid in "${stops[@]}"; do wait "$pid"; done
+    # Give every shard the same removal window; a stuck rm must not starve its peers.
+    rm_limit=$(remaining_sec 700 500)
     for container in "${containers[@]}"; do
-        if limit=$(remaining_sec 800); then
-            timed_docker "$limit" rm --force "$container" >/dev/null || failed=1
-        else
-            failed=1
-        fi
+        timed_docker "$rm_limit" rm --force "$container" >/dev/null & rms+=("$!")
     done
+    for pid in "${rms[@]}"; do wait "$pid" || failed=1; done
     for pid in ${pull_pid:+"$pull_pid"} "${pids[@]}"; do
         kill "$pid" 2>/dev/null
         wait "$pid"
     done
     if [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-        if limit=$(remaining_sec 600) && timed_docker "$limit" run --rm --name "$prefix-ownership" --runtime=runc --network=none \
+        if limit=$(remaining_sec 500) && timed_docker "$limit" run --rm --name "$prefix-ownership" --runtime=runc --network=none \
             --env NVIDIA_VISIBLE_DEVICES=void --user 0:0 \
             --mount "type=bind,source=$private,target=/artifacts" "${jit_mount[@]}" \
             --entrypoint chown "$image_id" -hR -- "$uid:$gid" /artifacts "${jit_paths[@]}" \
