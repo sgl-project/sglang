@@ -64,6 +64,7 @@ def _make_sender(kv_mgr):
     sender = _ConcreteKVSender.__new__(_ConcreteKVSender)
     sender._transfer_metric = KVTransferMetric()
     sender._transfer_num_kv_indices = 0
+    sender._unfiltered_shard_indices = []
     sender._transfer_num_state_indices = 0
     sender.kv_mgr = kv_mgr
     return sender

@@ -96,6 +96,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    filter_kv_indices_for_shard_rank,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
@@ -3243,6 +3244,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     kv_chunk.indices_event = None
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
+                if kv_chunk.shard_filter:
+                    kv_chunk.prefill_kv_indices, kv_chunk.index_slice = (
+                        filter_kv_indices_for_shard_rank(
+                            kv_indices=kv_chunk.prefill_kv_indices,
+                            index_slice=kv_chunk.index_slice,
+                            shard_rank=self.kv_shard_rank,
+                            shard_size=self.kv_shard_size,
+                        )
+                    )
+                    kv_chunk.shard_filter = False
 
                 if (
                     kv_chunk.room not in self.request_status
@@ -3893,6 +3904,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         *,
+        shard_filter: bool = False,
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
@@ -3921,6 +3933,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             state_indices=state_indices,
             num_kv_tokens=num_kv_tokens,
             trace_ctx=trace_ctx,
+            shard_filter=shard_filter,
             wait_event=wait_event,
             indices_event=indices_event,
         )
@@ -4105,6 +4118,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+    filters_shard_indices_after_copy = True
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

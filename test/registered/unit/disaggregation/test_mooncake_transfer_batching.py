@@ -687,7 +687,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         for last in (False, True):
             with self.subTest(last=last):
                 ready = MagicMock()
-                manager = MagicMock()
+                manager = MagicMock(kv_shard_size=1)
                 sender = object.__new__(MooncakeKVSender)
                 vars(sender).update(
                     kv_mgr=manager,
@@ -697,7 +697,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                     conclude_state=None,
                     _transfer_start_time=None,
                     _next_send_wait_event=ready,
-                    _prepare_send_indices=lambda ids, state: (
+                    _prepare_send_indices=lambda ids, state, filter_after_copy: (
                         ids,
                         slice(0, 1),
                         last,
