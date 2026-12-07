@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -29,8 +29,11 @@ from sglang.srt.managers.io_struct import (
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    num_input_tokens,
     sock_recv,
+    tokenized_requests,
 )
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.mm_utils import (
     discard_shm_features,
     has_shm_features,
@@ -101,6 +104,9 @@ class SchedulerRequestReceiver:
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
     mm_input_validator: Optional[MultimodalInputValidator] = None
+    # The generation requests taken in from a TokenizerManager, for the load
+    # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
+    received: IntakeCounter = field(default_factory=IntakeCounter)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -141,6 +147,8 @@ class SchedulerRequestReceiver:
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs = self._pull_raw_reqs()
+        if recv_reqs and not self.rust_server_mode:
+            self._count_received(recv_reqs)
         # Drawn on the first stage's leader, before any other rank sees the requests.
         if recv_reqs is not None and get_parallel().pp_rank == 0:
             _draw_filler_seeds(recv_reqs)
@@ -201,6 +209,17 @@ class SchedulerRequestReceiver:
             else:
                 recv_reqs = None
         return recv_reqs
+
+    def _count_received(self, recv_reqs: List) -> None:
+        """Count the generation requests from a TokenizerManager that it
+        counted as sent to this rank (``PushedToRanks``): the ones naming a
+        rank, or all with one rank. On the rank that publishes the load
+        snapshot, before anything can hold or drop them."""
+        count_all = get_parallel().num_dp_ranks == 1
+        for recv_req in recv_reqs:
+            for req in tokenized_requests(recv_req):
+                if count_all or req.routed_dp_rank is not None:
+                    self.received.add(num_input_tokens(req))
 
     def _broadcast_reqs_across_ranks(
         self, recv_reqs: Optional[List], local_reqs: Optional[List] = None
