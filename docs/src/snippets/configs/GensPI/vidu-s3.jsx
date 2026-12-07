@@ -56,7 +56,8 @@ export const config = {
         nodes: { min: 1, max: 1 },
         gpus_per_node: {
           min: 1, max: 4,
-          disabledWhen: (s) => s.hw === "rtxpro6000" || (s.hw === "rtx5090" && s.weights?.endsWith("-pro")),
+          disabledWhen: (s) => s.hw === "rtxpro6000",
+          disabledValue: 1,
           allowedValues: (s) => {
             if (s.hw === "rtxpro6000") return [1];
             if (s.hw === "rtx5090") return s.weights?.endsWith("-pro") ? [4] : [1, 4];

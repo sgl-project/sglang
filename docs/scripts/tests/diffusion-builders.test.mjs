@@ -631,7 +631,10 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
     for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
       const variant = weights.split("-")[1];
       const gpuLimits = config.commandBuilder.resource.limits.gpus_per_node;
-      assert.equal(gpuLimits.disabledWhen({ hw, weights }), gpuLimits.allowedValues({ hw, weights }).length === 1);
+      assert.equal(gpuLimits.disabledWhen({ hw, weights }), hw === "rtxpro6000");
+      if (gpuLimits.disabledWhen({ hw, weights })) {
+        assert.deepEqual(gpuLimits.allowedValues({ hw, weights }), [gpuLimits.disabledValue]);
+      }
       for (const gpus of [1, 2, 4]) {
         const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
         const valid = (hw !== "rtxpro6000" || gpus === 1) &&
