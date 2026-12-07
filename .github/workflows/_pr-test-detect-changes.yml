@@ -123,6 +123,11 @@ jobs:
               # Shared media not yet moved into media_input; drop each entry with its move.
               - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
+            # srt models and attention layers multimodal_gen imports, with the ones they import;
+            # test_srt_model_imports.py keeps this list in step with those imports.
+            diffusion_srt_models: &diffusion_srt_models
+              - "python/sglang/srt/models/{clip,hunyuan,qwen2,qwen2_5_vl,qwen3,qwen3_vl,siglip,siglip2,utils}.py"
+              - "python/sglang/srt/layers/attention/{merge_state,vision}.py"
             main_package:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-*.yml"
@@ -197,6 +202,7 @@ jobs:
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
               - *shared_media
+              - *diffusion_srt_models
               - *diffusion_kernel_paths
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
@@ -224,6 +230,7 @@ jobs:
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
               - *shared_media
+              - *diffusion_srt_models
               - *diffusion_kernel_paths
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
