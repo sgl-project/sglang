@@ -59,6 +59,7 @@ on:
           - base-c-test-large-8-gpu-amd
           - base-c-test-large-8-gpu-amd-mi35x
           - base-b-disaggregation-test-large-8-gpu-amd-mi35x
+          - vlm-test-1-gpu-small-amd
       target_stage:
         description: "Or type comma-separated stage names (overrides dropdown if non-empty)"
         required: false
@@ -172,6 +173,7 @@ jobs:
       sgl_kernel: ${{ steps.filter.outputs.sgl_kernel || steps.run-mode.outputs.run_all_tests }}
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
+      vlm: ${{ steps.filter.outputs.vlm }}
       continue_on_error: ${{ steps.set-continue-on-error.outputs.continue_on_error }}
       # Keep rocm10 on the twice-daily cadence. The 04:00 UTC schedules run
       # rocm724 on Saturday and rocm720 on Sunday. Dispatch/call inputs select one version
@@ -229,14 +231,31 @@ jobs:
         with:
           filters: |
             main_package:
-              - "python/sglang/!(multimodal_gen|kernels)/**/!(*.md)"
+              # python/sglang/cli/_commands/ is generated from the Cookbook; only a CPU test reads it.
+              - "python/sglang/!(multimodal_gen|kernels|cli|srt)/**/!(*.md)"
+              - "python/sglang/srt/!(multimodal)/**/!(*.md)"
+              # text_path_multimodal of _pr-test-detect-changes.yml; the rest of
+              # srt/multimodal is VLM-only and gates vlm-test-1-gpu-small-amd.
+              - "python/sglang/srt/multimodal/!(*.md)"
+              - "python/sglang/srt/multimodal/{cache,dsv41,evs,inkling2,token_space_mm_process,transport}/**/!(*.md)"
+              - "python/sglang/srt/multimodal/media_artifacts/{__init__,base}.py"
+              - "python/sglang/srt/multimodal/processors/{base_processor,executor,gemma4_validation,glm4v,hash_executor,kimi_common,kimi_k25,mimo_audio,mimo_v2,minimax_m31_media,minimax_m3_vl,muse_spark_omni,processor_config,qwen3_asr,qwen_vl,transformers_auto}.py"
+              - "python/sglang/srt/multimodal/processors/{deepseek_v41,gemma4,gemma4_unified,kimi_vl}.py"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/kernels/!(*.md)"
               - "python/sglang/kernels/!(aot)/**/!(*.md)"
               - "python/pyproject_rocm.toml"
               - "python/pyproject_other.toml"
               - "scripts/ci/amd/*"
               - "scripts/ci/utils/*"
-              - "test/**/!(*.md)"
+              # `*.md` in each negation: `/**/` also matches the end, which leaves the
+              # trailing !(*.md) unchecked for a direct child.
+              - "test/!(registered|*.md)/**/!(*.md)"
+              - "test/registered/!(unit|e2e|vlm|*.md)/**/!(*.md)"
+              - "test/registered/{unit,e2e}/!(multimodal|*.md)/**/!(*.md)"
+              # An extglob negation also rejects names it prefixes, such as multimodal_gen.
+              - "test/registered/{unit,e2e}/multimodal?*/**/!(*.md)"
               - ".github/workflows/pr-test-amd.yml"
               - "docker/rocm.Dockerfile"
             sgl_kernel:
@@ -249,10 +268,22 @@ jobs:
               - "test/registered/kernels/**"
               - ".github/workflows/pr-test-amd.yml"
               - "docker/rocm.Dockerfile"
+            vlm:
+              - ".github/workflows/pr-test-amd.yml"
+              - "scripts/ci/rerun_groups.py"
+              - "scripts/ci/rerun_test_groups.json"
+              - "python/sglang/srt/multimodal/**/!(*.md)"
+              - "test/registered/{vlm,unit/multimodal,e2e/multimodal}/**/!(*.md)"
             multimodal_gen:
               - "python/sglang/multimodal_gen/**/!(*.md|*.ipynb)"
-              - "python/sglang/cli/**"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/srt/observability/**"
+              # shared_media of _pr-test-detect-changes.yml
+              - "python/sglang/media_input/**/!(*.md)"
+              - "python/sglang/kernels/ops/mm/**/!(*.md)"
+              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
+              - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
               - "python/sglang/kernels/ops/diffusion/**"
               - "test/registered/kernels/ops/diffusion/**"
               - "test/registered/kernels/benchmark/diffusion/**"
@@ -552,6 +583,45 @@ jobs:
         timeout-minutes: ${{ (inputs.runner_arch || 'mi300') == 'mi300' && 90 || 75 }}
         run: |
           bash scripts/ci/amd/amd_ci_exec.sh -w "/sglang-checkout/test" python3 run_suite.py --hw amd --suite base-b-test-1-gpu-small-amd --auto-partition-id ${{ matrix.part }} --auto-partition-size 8 --timeout-per-file 2400 ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
+
+  # The VLM tests of base-b-test-1-gpu-small-amd, for a PR whose GPU-relevant change is
+  # VLM-only code (the vlm filter); with main_package, base-b-test-1-gpu-small-amd runs them.
+  vlm-test-1-gpu-small-amd:
+    name: ${{ format('vlm-test-1-gpu-small-amd ({0}, linux-{1}-1gpu-sglang)', matrix.rocm_version, inputs.runner_arch || 'mi300') }}
+    needs: [check-changes, call-gate]
+    if: |
+      (always() && !cancelled() &&
+      (
+        (contains(format(',{0},', inputs.target_stage || inputs.target_stage_select), ',vlm-test-1-gpu-small-amd,')) ||
+        (
+          !(inputs.target_stage || inputs.target_stage_select) &&
+          (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') &&
+          needs.check-changes.outputs.vlm == 'true' &&
+          needs.check-changes.outputs.main_package != 'true' &&
+          needs.check-changes.outputs.sgl_kernel != 'true'
+        )
+      ))
+      && needs.call-gate.outputs.opted-in != 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
+    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/setup-amd-ci
+        with:
+          rocm_version: ${{ matrix.rocm_version }}
+
+      - name: Run test
+        timeout-minutes: 45
+        run: |
+          bash scripts/ci/amd/amd_ci_exec.sh -w "/sglang-checkout" python3 scripts/ci/rerun_groups.py vlm --output test/vlm-test-files.txt
+          bash scripts/ci/amd/amd_ci_exec.sh -w "/sglang-checkout/test" python3 run_suite.py --hw amd --suite base-b-test-1-gpu-small-amd --only-file-list vlm-test-files.txt --timeout-per-file 2400 ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
 
   # Waits for the MI300 base-b jobs, like base-c: the MI35x 1-GPU pool is the
   # scarcest AMD runner pool, so a PR run only asks it for a runner once its
@@ -950,8 +1020,8 @@ jobs:
       - name: Run diffusion server tests (2-GPU)
         timeout-minutes: ${{ (inputs.runner_arch || 'mi300') == 'mi300' && 180 || 150 }}
         env:
-          HF_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
-          HUGGING_FACE_HUB_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           # AMD CI: All 2-GPU tests including LoRA
           # Tests: T2V, T2I, I2V, LoRA
@@ -1373,6 +1443,7 @@ jobs:
         base-c-test-4-gpu-amd,
         base-c-test-large-8-gpu-amd,
         base-c-test-large-8-gpu-amd-mi35x,
+        vlm-test-1-gpu-small-amd,
 
       ]
     if: always() && needs.call-gate.outputs.opted-in != 'false'

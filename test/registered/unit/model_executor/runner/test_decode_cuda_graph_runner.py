@@ -39,7 +39,7 @@ from sglang.srt.model_executor.runner_backend import capture_profile as profile_
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CAPTURE_TRACE = "SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE"
 _BATCH_CAPTURE = "SGLANG_GRAPH_BATCH_CAPTURE"
@@ -278,7 +278,9 @@ class TestPrePlannedReplayRestage(CustomTestCase):
             pp_proxy_tensors=None,
         )
         runner.model_runner = SimpleNamespace(
-            spec_algorithm=SimpleNamespace(is_dflash_family=lambda: False),
+            spec_algorithm=SimpleNamespace(
+                is_dflash_family=lambda: False, uses_block_verify=lambda: False
+            ),
             is_draft_worker=False,
         )
         runner.device_module = SimpleNamespace(current_stream=lambda: stream[0])
