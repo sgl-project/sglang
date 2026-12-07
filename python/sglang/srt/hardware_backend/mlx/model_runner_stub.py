@@ -345,6 +345,12 @@ class MlxModelRunnerStub(ModelRunner):
         """No-op: MLX manages its own KV cache."""
         pass
 
+    def init_weight_updater(self):
+        """Attach disk-only MLX weight updater instead of the PyTorch updater."""
+        from sglang.srt.hardware_backend.mlx.weight_updater import MlxWeightUpdater
+
+        self.weight_updater = MlxWeightUpdater()
+
     def init_attention_backends(self):
         """No-op: attention runs inside the MLX runner.
 
