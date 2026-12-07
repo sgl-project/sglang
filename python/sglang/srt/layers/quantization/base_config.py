@@ -176,6 +176,10 @@ class QuantizationConfig(ABC):
     def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
         self.packed_modules_mapping = mapping
 
+    def can_fuse_shared_expert(self) -> bool:
+        """Whether shared experts can fuse into the routed-expert FusedMoE."""
+        return True
+
     @abstractmethod
     def get_name(self) -> str:
         """Name of the quantization method."""

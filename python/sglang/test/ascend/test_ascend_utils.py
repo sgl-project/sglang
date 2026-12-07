@@ -415,6 +415,79 @@ QWQ_32B_W8A8_WEIGHTS_FOR_TEST = ModelTestConfig(
 DEFAULT_WEIGHTS_FOR_TEST = LLAMA_3_2_1B_INSTRUCT_WEIGHTS_FOR_TEST
 
 
+def maybe_stub_modules(*package_names: str, modules=None):
+    """Stub packages that cannot be imported (e.g. accelerator-only libraries).
+
+    Must be called before any import that transitively depends on them. Each
+    positional argument is a top-level package; its submodules are stubbed too.
+    Packages that import successfully are left untouched, so runs on real
+    hardware use the real libraries.
+
+    ``modules`` maps a dotted module name to a prebuilt module object, for
+    dependencies whose fake needs behavior (real functions or classes) rather
+    than auto-created mocks.
+
+    A meta path finder is used instead of writing to ``sys.modules``, so the
+    stubbing is confined to the import system.
+    """
+    import importlib.abc
+    import importlib.machinery
+    import importlib.util
+    from unittest.mock import MagicMock
+
+    modules = dict(modules or {})
+    missing = []
+    for name in package_names:
+        try:
+            if importlib.util.find_spec(name) is None:
+                missing.append(name)
+        except (ImportError, ValueError):
+            missing.append(name)
+    if not missing and not modules:
+        return
+
+    class _StubLoader(importlib.abc.Loader):
+        def __init__(self, module=None):
+            self._module = module
+
+        def create_module(self, spec):
+            return self._module
+
+        def exec_module(self, module):
+            if self._module is not None:
+                return
+
+            # Cache per attribute so repeated reads return the same mock.
+            module.__getattr__ = lambda name: module.__dict__.setdefault(
+                name, MagicMock()
+            )
+
+    class _StubFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname in modules:
+                return importlib.machinery.ModuleSpec(
+                    fullname,
+                    _StubLoader(modules[fullname]),
+                    is_package=True,
+                )
+            if any(
+                fullname == pkg or fullname.startswith(pkg + ".") for pkg in missing
+            ):
+                return importlib.machinery.ModuleSpec(
+                    fullname,
+                    _StubLoader(),
+                    is_package=True,
+                )
+            return None
+
+    sys.meta_path.insert(0, _StubFinder())
+
+
+def maybe_stub_npu():
+    """Stub the NPU-only packages when they are not installed (CPU runners)."""
+    maybe_stub_modules("torch_npu", "sgl_kernel_npu")
+
+
 def run_command(cmd, shell=True):
     """Run ``cmd`` and return its stdout."""
     try:

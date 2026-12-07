@@ -18,7 +18,7 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -48,7 +48,7 @@ def _greedy_inputs():
 
 
 class TestAcceptTailParity(CustomTestCase):
-    def _run(self, simulated_correct_len, verify_lens):
+    def _run(self, simulated_num_correct_drafts, verify_lens):
         candidates, logits, prefix_lens = _greedy_inputs()
         draft_tokens = candidates[:, 1:].contiguous()
 
@@ -58,7 +58,7 @@ class TestAcceptTailParity(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device="cpu",
             tp_sync=graph_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         epilogue._accept(
             candidates=candidates,
@@ -85,7 +85,7 @@ class TestAcceptTailParity(CustomTestCase):
             model_runner=None,
             kv_injector=None,
             tp_sync=eager_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         eager = executor.accept_and_finalize(
             folded_accept=False,
@@ -132,10 +132,10 @@ class TestAcceptTailParity(CustomTestCase):
         for simulated in (None, 1):
             for verify_lens in (None, ragged):
                 with self.subTest(simulated=simulated, ragged=verify_lens is not None):
-                    simulated_correct_len = (
+                    simulated_num_correct_drafts = (
                         None if simulated is None else torch.tensor([simulated])
                     )
-                    self._run(simulated_correct_len, verify_lens)
+                    self._run(simulated_num_correct_drafts, verify_lens)
 
 
 class _NoSiteTpSync(_RecordingTpSync):
@@ -174,7 +174,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device=device,
             tp_sync=tp_sync,
-            simulated_correct_len=simulated,
+            simulated_num_correct_drafts=simulated,
             fused_accept_tail=fused,
         )
         epilogue._static_epilogue(
