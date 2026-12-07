@@ -766,7 +766,7 @@ _MUSE_SPARK_GFX950_KERNELS = [
     (
         "dflash_block_splitkv",
         "dflash_block_splitkv",
-        "DFlash 8-row block extend over an FP8 prefix cache, split-KV, head_dim 128",
+        "DFlash 8-row block extend over an FP8 or BF16 prefix cache, causal or not, split-KV, head_dim 128",
     ),
     (
         "muse_extend_gluon",

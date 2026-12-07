@@ -1,10 +1,11 @@
 """Split-KV attention for a DFlash draft block: 8 query rows x 8 heads per KV head (1 KV head per rank at TP8,
-2 at TP4), head_dim 128, non-causal.
+2 at TP4), head_dim 128.
 
-Each request's block attends to its FP8 prefix cache (paged through ``kv_indptr`` / ``kv_indices``, left window
-``window_left``) and to the block's own BF16 K/V. The prefix is split across workgroups; FP32 partials are merged
-by a second kernel. Prefix Q.K stays on FP8 arithmetic; with ``pv_bf16`` the prefix P.V runs on BF16
-probabilities (more precise than the FP8 P.V of the generic Triton extend kernel).
+Each request's block attends to its FP8 or BF16 prefix cache (paged through ``kv_indptr`` / ``kv_indices``, left
+window ``window_left``) and to the block's own BF16 K/V, all of it or, with ``causal``, the rows up to its own. The
+prefix is split across workgroups; FP32 partials are merged by a second kernel. An FP8 prefix keeps Q.K on FP8
+arithmetic; with ``pv_bf16`` the prefix P.V runs on BF16 probabilities (more precise than the FP8 P.V of the
+generic Triton extend kernel).
 """
 
 import torch
@@ -42,6 +43,7 @@ def _partials(
     SPLITS: tl.constexpr,
     PV_BF16: tl.constexpr,
     WINDOW: tl.constexpr,
+    CAUSAL: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
 ):
@@ -113,7 +115,10 @@ def _partials(
             other=0.0,
         )
         score = tl.dot(q, k) * (SCALE * 1.4426950408889634)
-        score = tl.where(valid_q[:, None] & (c[None, :] < qlen), score, float("-inf"))
+        allowed = valid_q[:, None] & (c[None, :] < qlen)
+        if CAUSAL:
+            allowed &= c[None, :] <= qr[:, None]
+        score = tl.where(allowed, score, float("-inf"))
         new_max = tl.maximum(maximum, tl.max(score, 1))
         new_max = tl.where(new_max > float("-inf"), new_max, 0.0)
         probability = tl.exp2(score - new_max[:, None])
@@ -163,6 +168,7 @@ def dflash_block_splitkv(
     window_left=2048,
     block_m=16,
     block_n=128,
+    causal=False,
 ):
     kvh = ke.shape[1]
     if not (
@@ -170,7 +176,8 @@ def dflash_block_splitkv(
         and kvh in (1, 2)
         and q.shape[1:] == (8 * kvh, 128)
         and ke.shape == ve.shape == (q.shape[0], kvh, 128)
-        and kb.dtype == vb.dtype == torch.float8_e4m3fn
+        and kb.dtype == vb.dtype
+        and kb.dtype in (torch.float8_e4m3fn, torch.bfloat16)
         and kb.ndim == vb.ndim == 3
         and kb.shape[1:] == vb.shape[1:] == (kvh, 128)
         and q.shape[0] == (cuq.numel() - 1) * 8
@@ -181,7 +188,7 @@ def dflash_block_splitkv(
         and all(t.stride(-1) == 1 for t in (q, ke, ve, kb, vb))
     ):
         raise ValueError(
-            "DFlash split-KV requires flat 8Q/8 heads per KV head/1-2 KV/HD128 mixed BF16/FP8 tensors"
+            "DFlash split-KV requires flat 8Q/8 heads per KV head/1-2 KV/HD128 BF16 tensors with an FP8 or BF16 cache"
         )
     rows = q.shape[0] * q.shape[1]
     part = torch.empty((rows, splits, 128), device=q.device, dtype=torch.float32)
@@ -220,6 +227,7 @@ def dflash_block_splitkv(
         splits,
         pv_bf16,
         window_left,
+        causal,
         block_m,
         block_n,
         num_warps=4,

@@ -1025,7 +1025,7 @@ def extend_attention_fwd(
     batch_size, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
 
     # DFlash draft block: up to 64 requests x 8 query rows, 8 heads per KV head
-    # (1 or 2 KV heads), head_dim 128, non-causal, against an FP8 prefix cache. The generic
+    # (1 or 2 KV heads), head_dim 128, against an FP8 or BF16 prefix cache. The generic
     # kernel walks the whole window prefix in one program per (block, head);
     # split-KV spreads it across workgroups, with BF16 probabilities for P.V.
     # 2048-token window at 2 KV heads (TP4): 15.5 / 24.3 / 27.1 / 49.2 us at 8 / 12 / 16 / 32
@@ -1038,10 +1038,10 @@ def extend_attention_fwd(
         and head_num == 8 * k_extend.shape[1]
         and max_len_extend == 8
         and q_extend.shape[0] == batch_size * 8
-        and not is_causal
         and (sliding_window_size < 0 or sliding_window_size >= 8)
         and q_extend.dtype == k_extend.dtype == v_extend.dtype == torch.bfloat16
-        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+        and k_buffer.dtype == v_buffer.dtype
+        and k_buffer.dtype in (torch.float8_e4m3fn, torch.bfloat16)
         and k_buffer.ndim == v_buffer.ndim == 3
         and o_extend.is_contiguous()
         and custom_mask is None
@@ -1064,9 +1064,11 @@ def extend_attention_fwd(
                 sliding_window_size,
                 k_buffer.data_ptr(),
             )
-        # gfx1250, 1 KV head (TP8), 2048-token window, from 16 requests: one 64-row tile per request (8 tokens x
-        # 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at these batches.
-        wide = _is_gfx1250 and k_extend.shape[1] == 1 and batch_size >= 16
+        # From 16 requests on gfx1250 at 1 KV head (TP8) and gfx950 at 2 KV heads: one 64-row tile per request
+        # (8 tokens x 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at
+        # these batches. gfx950, 2048-token window, cold cache, 16 / 32 / 64 requests: 22.4 / 32.2 / 58.2 us vs
+        # 37.9 / 67.0 / 126.8 us with a BF16 cache, 25.1 / 33.0 / 58.3 us vs 29.3 / 54.7 / 104.6 us with FP8.
+        wide = batch_size >= 16 and k_extend.shape[1] == (1 if _is_gfx1250 else 2)
         dflash_block_splitkv(
             q_extend,
             k_extend,
@@ -1085,6 +1087,7 @@ def extend_attention_fwd(
             window_left=sliding_window_size,
             block_m=64 if wide else 16,
             block_n=64 if wide else 128,
+            causal=is_causal,
         )
         return
 
