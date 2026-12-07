@@ -158,8 +158,9 @@ def sdpa_packed_segments(
             return _attend_plan(
                 query, key, value, plan, functools.partial(_sdpa_into, scale=scale)
             )
+    # split_with_sizes, not split: the latter's Python wrapper costs host time
     q, k, v = (
-        t.transpose(0, 1).unsqueeze(0).split(lengths, dim=2)
+        t.transpose(0, 1).unsqueeze(0).split_with_sizes(lengths, dim=2)
         for t in (query, key, value)
     )
     # Both loops make the same calls on the same views. Kimi-K3's joins the
