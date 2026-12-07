@@ -242,6 +242,8 @@ pub struct ServerArgs {
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
     pub allow_auto_truncate: bool,
+    /// An external router picks the encoder; this worker runs no media pipeline.
+    pub external_encoder_handoff: bool,
     /// The resolved `--enable-return-hidden-states`;
     /// decides the mode only when `return_hidden_states_mode` is unset.
     pub enable_return_hidden_states: bool,
@@ -345,6 +347,7 @@ impl ServerArgs {
         limit_mm_data_per_request,
         allowed_media_domains, allow_private_media_hosts, allow_local_media_files, media_max_file_bytes, media_url_timeout,
         allow_auto_truncate,
+        external_encoder_handoff,
         enable_return_hidden_states,
         return_hidden_states_mode,
         num_reserved_tokens,
@@ -421,6 +424,7 @@ impl ServerArgs {
         media_max_file_bytes: u64,
         media_url_timeout: Option<std::time::Duration>,
         allow_auto_truncate: bool,
+        external_encoder_handoff: bool,
         enable_return_hidden_states: bool,
         return_hidden_states_mode: Option<String>,
         num_reserved_tokens: u64,
@@ -497,6 +501,7 @@ impl ServerArgs {
                 timeout: media_url_timeout,
             },
             allow_auto_truncate,
+            external_encoder_handoff,
             enable_return_hidden_states,
             return_hidden_states_mode,
             num_reserved_tokens,
@@ -577,6 +582,7 @@ impl Default for ServerArgs {
             limit_mm_data_per_request: Vec::new(),
             media_policy: Default::default(),
             allow_auto_truncate: false,
+            external_encoder_handoff: false,
             enable_return_hidden_states: false,
             return_hidden_states_mode: None,
             num_reserved_tokens: 0,
@@ -1384,6 +1390,8 @@ impl ServerArgs {
             )
             .map_err(|e| format!("invalid preferred_sampling_params: {e}"))?;
         }
+        // A malformed media byte budget stops startup, not the first media request.
+        sglang_mm::driver::max_request_bytes()?;
         Ok(())
     }
 
