@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
@@ -29,9 +30,10 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
     require_static_dspark_ragged_verify(cfg, "DSA DCP with DSPARK")
-    # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
+    # These defaults are CUDA and ROCm DCP kernels; NPU has its own DCP path,
+    # and an out-of-tree platform chooses its own backend.
     overrides = {}
-    if not platform.is_npu:
+    if not platform.is_npu and not current_platform.is_out_of_tree():
         backend = "triton" if platform.is_hip else "trtllm"
         overrides.update(
             {

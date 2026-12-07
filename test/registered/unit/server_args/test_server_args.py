@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -2525,6 +2526,109 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
     def test_hisparse_rejects_unvalidated_speculation(self):
         with self.assertRaisesRegex(ValueError, "has not validated"):
             self._validate_hisparse_with_spec("NGRAM")
+
+
+class TestOutOfTreeDsaResolution(CustomTestCase):
+    """Resolving DSA on an out-of-tree platform must not probe CUDA capability,
+    which fails off CUDA, or apply rules for in-tree CUDA and ROCm kernels."""
+
+    @staticmethod
+    @contextmanager
+    def _out_of_tree():
+        from sglang.srt.arg_groups import hisparse_hook, overrides
+        from sglang.srt.arg_groups.model_overrides import deepseek_v2
+
+        platform = SimpleNamespace(is_out_of_tree=lambda: True)
+        with ExitStack() as stack:
+            for module in (overrides, deepseek_v2, hisparse_hook):
+                stack.enter_context(patch.object(module, "current_platform", platform))
+            stack.enter_context(
+                override_platform(is_npu=False, is_xpu=False, is_hip=False)
+            )
+            stack.enter_context(
+                patch(
+                    "torch.cuda.get_device_capability",
+                    side_effect=RuntimeError("no CUDA device"),
+                )
+            )
+            yield
+
+    def _run(self, pass_fn, *, kv_cache_dtype="auto", learnable_sink=False):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        hf = SimpleNamespace(
+            architectures=["DeepseekV32ForCausalLM"],
+            index_topk=2048,
+            learnable_sink=learnable_sink,
+        )
+        view = ResolvedView(
+            SimpleNamespace(
+                _model_config=SimpleNamespace(
+                    hf_config=hf, kv_lora_rank=512, qk_rope_head_dim=64
+                ),
+                kv_cache_dtype=kv_cache_dtype,
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+                enable_hisparse=False,
+            )
+        )
+        with self._out_of_tree():
+            return pass_fn(view)
+
+    def test_the_cuda_and_rocm_defaults_are_skipped(self):
+        from sglang.srt.arg_groups.overrides import (
+            _dsa_kv_cache_dtype_default,
+            _dsa_split_backend_resolution,
+        )
+
+        for pass_fn in (_dsa_kv_cache_dtype_default, _dsa_split_backend_resolution):
+            with self.subTest(pass_fn.__name__):
+                self.assertEqual(self._run(pass_fn), {})
+
+    def test_the_in_tree_sink_kernel_rules_are_skipped(self):
+        """Sink models get flashmla_sparse and a bfloat16 KV cache because that
+        in-tree kernel needs them; an out-of-tree platform's own kernel may not."""
+        from sglang.srt.arg_groups.overrides import (
+            _dsa_kv_cache_dtype_default,
+            _dsa_split_backend_resolution,
+        )
+
+        for pass_fn in (_dsa_kv_cache_dtype_default, _dsa_split_backend_resolution):
+            with self.subTest(pass_fn.__name__):
+                self.assertEqual(
+                    self._run(pass_fn, kv_cache_dtype="fp8_e4m3", learnable_sink=True),
+                    {},
+                )
+
+    def test_decode_context_parallel_declares_no_in_tree_backend(self):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _dsa_dcp_overrides,
+        )
+
+        cfg = SimpleNamespace(
+            dcp_size=2,
+            enable_hisparse=False,
+            enable_hierarchical_cache=False,
+            disaggregation_mode="null",
+            speculative_eagle_topk=None,
+            speculative_algorithm=None,
+            dsa_prefill_backend=None,
+            dsa_decode_backend=None,
+            dcp_replicate_q_proj=False,
+            dcp_comm_backend="ag_rs",
+        )
+        with self._out_of_tree():
+            self.assertEqual(_dsa_dcp_overrides(cfg), {})
+
+    def test_hisparse_skips_the_in_tree_allow_lists(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_hisparse=True,
+            kv_cache_dtype="bfloat16",
+            dsa_decode_backend="tilelang",
+        )
+        with self._out_of_tree():
+            validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
 
 
 class TestFa4PageSizeAutoForce(CustomTestCase):

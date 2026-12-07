@@ -9,6 +9,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
@@ -52,6 +53,10 @@ def _hisparse_allowed_backends(kv_cache_dtype: str) -> set[str]:
 def validate_hisparse_dsa_backend(
     server_args: ServerArgs, attr: str, label: str
 ) -> None:
+
+    # These allow-lists are in-tree CUDA, ROCm and XPU kernels.
+    if current_platform.is_out_of_tree():
+        return
 
     # Invoked after the DSA kv-cache-dtype / split-backend declarations:
     # read the resolving state through the view.
