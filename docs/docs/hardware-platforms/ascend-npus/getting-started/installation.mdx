@@ -6,7 +6,7 @@ You can install SGLang using any of the methods below. Please go through [`Syste
 
 ## Component Version Mapping For SGLang
 
-The table describes the published B051 images. Each CANN version requires its own matched set of component versions — do not mix versions across sets.
+The table describes the published B060 images. Each CANN version requires its own matched set of component versions — do not mix versions across sets.
 
 <Tabs>
   <Tab title="A3 Series">
@@ -42,8 +42,8 @@ The table describes the published B051 images. Each CANN version requires its ow
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261119</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261119 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -52,8 +52,8 @@ The table describes the published B051 images. Each CANN version requires its ow
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>SGLang NPU Kernel</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2026.11.0.post12</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post12">sgl-kernel-npu releases</a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2026.11.0.post17</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post17">sgl-kernel-npu releases</a></td>
     </tr>
   </tbody>
 </table>
@@ -92,8 +92,8 @@ The table describes the published B051 images. Each CANN version requires its ow
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261119</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261119 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -102,8 +102,8 @@ The table describes the published B051 images. Each CANN version requires its ow
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>SGLang NPU Kernel</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2026.11.0.post12</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post12">sgl-kernel-npu releases</a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2026.11.0.post17</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post17">sgl-kernel-npu releases</a></td>
     </tr>
   </tbody>
 </table>
@@ -199,7 +199,7 @@ the version mapping table and do not mix versions across CANN sets.
 
 ### Method 1: Installing from source with prerequisites
 
-These commands follow the source-build versions in the [NPU Dockerfile](https://github.com/sgl-project/sglang/blob/main/docker/npu.Dockerfile). The source build uses MemFabric-Hybrid `1.5.0.dev20261124` with Mooncake Transfer Engine for MemFabric `0.3.14`. Follow the Dockerfile for the torch_npu Dynamo patch, runtime libraries, and libmmpa loader setup.
+These commands follow the component versions of the published B060 images in the [version mapping table](#component-version-mapping-for-sglang). The source build uses MemFabric-Hybrid `1.5.0.dev20261127` with Mooncake Transfer Engine for MemFabric `0.3.14`. Follow the [NPU Dockerfile](https://github.com/sgl-project/sglang/blob/main/docker/npu.Dockerfile) for the torch_npu Dynamo patch, runtime libraries, and libmmpa loader setup.
 
 #### Python Version
 
@@ -242,7 +242,7 @@ Prior to starting work with SGLang on Ascend, you need to install CANN Toolkit, 
 If you want to use PD disaggregation mode, you need to install MemFabric-Hybrid. MemFabric-Hybrid is a drop-in replacement of Mooncake Transfer Engine that enables KV cache transfer on Ascend NPU clusters.
 
 ```bash Command
-pip install memfabric-hybrid==1.5.0.dev20261124 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
+pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
 pip install --no-deps "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(uname -m).whl"
 
 # Install the device-specific MemFabric kernels:
@@ -282,7 +282,7 @@ For installation of Triton on Ascend nightly builds or from sources, follow [ins
 
 #### SGLang Kernels NPU
 
-Download the [2026.11.0.post14 release](https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post14) for PyTorch 2.13.0, Python 3.12, CANN 9.2.0, your host architecture, and your device. Follow the [installation guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/sgl_kernel_npu/README.md).
+Download the [2026.11.0.post17 release](https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post17) for PyTorch 2.13.0, Python 3.12, CANN 9.2.0, your host architecture, and your device. Follow the [installation guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/sgl_kernel_npu/README.md).
 
 <Note>
 Gemma-family models (including Qwen3.5) call `sgl_kernel_npu.norm.gemma_rmsnorm`,
@@ -362,6 +362,13 @@ The output must be `default=ascend`. If it prints `default=runc`:
 or set `"default-runtime": "ascend"` in `/etc/docker/daemon.json` and restart Docker.
 2. If `ascend` is missing from `Runtimes:`, rerun the installation above and restart Docker.
 
+<Note>
+Use a **release** package from the releases page, not a pre-release or beta build. If `docker run` fails with
+`ascend-docker-cli: /usr/lib64/libc.so.6: version 'GLIBC_2.38' not found`, the installed package was built against a
+newer glibc than the host provides. See
+[Container fails to start with a GLIBC version error](#container-fails-to-start-with-a-glibc-version-error).
+</Note>
+
 **What the runtime handles and what stays in the command:**
 
 | Handled automatically by the runtime | Still set by the `docker run` command |
@@ -388,9 +395,9 @@ Ensure sufficient disk space before pulling images. Each Docker image requires a
 1. Download SGLang image
 
 <Tip>
-We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version, or a daily build tag if you need the latest development changes. CANN 9.2.0 has no daily builds published yet, so daily-build tags are currently available only for CANN 9.1.0 (e.g., `main-cann9.1.0-a3`, `main-cann9.1.0-950`).
+We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version, or a daily build tag if you need the latest development changes. Daily builds can be found at [quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g., `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series) and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series).
 
-CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B051`, `cann9.2.0-950-B051`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B051` entry for the 950PR/DT Series.
+CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B060`, `cann9.2.0-950-B060`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B060` entry for the 950PR/DT Series.
 
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and switch the tags below to the stable release once it is published. */}
 </Tip>
@@ -399,14 +406,14 @@ CANN 9.2.0 has no stable release yet, so use a validated build for now. The `can
   <Tab title="A3 Series">
 
 ```bash Command
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 ```
 
   </Tab>
   <Tab title="950PR/DT Series">
 
 ```bash Command
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B051
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
 ```
 
   </Tab>
@@ -429,7 +436,7 @@ cd sglang/docker
 # Optional arguments:
 #   SGLANG_TAG: SGLang branch or tag to clone, e.g., main (default)
 #   CANN_VERSION: CANN version, e.g., 9.2.0 (default)
-#   SGLANG_KERNEL_NPU_TAG: sgl-kernel-npu release tag (default 2026.11.0.post14)
+#   SGLANG_KERNEL_NPU_TAG: sgl-kernel-npu release tag (default 2026.11.0.post17)
 # If there are network errors, please modify the Dockerfile to add ARG HTTP_PROXY/HTTPS_PROXY and set them as ENV.
 docker build \
     --build-arg TARGETARCH=<arch_tag> \
@@ -906,6 +913,28 @@ The launch commands in this guide pass a Hugging Face model ID (e.g., `meta-llam
 
 When running in Docker, the `drun` alias mounts `~/.cache/` from the host, so weights already in the host's Hugging
 Face cache are visible inside the container.
+
+### Container fails to start with a GLIBC version error
+
+After installing Ascend Docker Runtime, `docker run` fails in the prestart hook:
+
+```text
+docker: Error response from daemon: OCI runtime create failed: runc create failed: unable to start container process:
+error during container init: error running hook 0:/usr/local/Ascend/Ascend-Docker-Runtime/ascend-docker-hook, ...:
+/usr/local/Ascend/Ascend-Docker-Runtime/ascend-docker-cli: /usr/lib64/libc.so.6: version `GLIBC_2.38' not found
+(required by /usr/local/Ascend/Ascend-Docker-Runtime/ascend-docker-cli)
+```
+
+The `ascend-docker-cli` binary in the installed package was built against a newer glibc than the host provides, so the
+hook cannot run. Replace the package with a compatible one:
+
+1. Check which package you downloaded from the [MindCluster releases page](https://gitcode.com/Ascend/mind-cluster/releases):
+   - If it is a pre-release or beta build (tagged pre-release, or with `beta` in the package name), install the latest
+     release instead. It is marked with a green **Latest version** tag.
+   - If it is already the latest release, it may target a newer OS than the host. Install a slightly older release
+     instead.
+2. Rerun the [installation commands](#install-ascend-docker-runtime) with the replacement package, restart Docker, and
+   start the container again.
 
 ## Next Steps
 

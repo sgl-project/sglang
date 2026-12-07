@@ -21,6 +21,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
+- [MoE backends for the draft model](#moe-backends-for-the-draft-model)
 - [Full Parameter Reference](#full-parameter-reference)
 - [OOM Troubleshooting](#oom-troubleshooting)
 - [References](#references)
@@ -115,7 +116,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ngram cache from previous tokens</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--speculative-algorithm NGRAM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, XPU, Ascend NPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); NPU uses synchronous scheduling and supports MHA/GQA target-verification graphs</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, XPU, Ascend NPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables mixed chunked prefill; NPU uses synchronous scheduling</td>
     </tr>
 </tbody>
 </table>
@@ -627,14 +628,60 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+### Domino transformer correctors
+
+For a checkpoint with `architectures: ["DFlash2DominoDraftModel"]` and
+`dflash_config.conditional_head: "transformer"`, use the same DFLASH launch
+flags shown above. The corrector uses the preceding picks and a window of
+target hidden states to adjust the draft logits. A greedy request takes the
+top pick of each position. A sampled request draws each pick from the adjusted
+scores at its temperature, and the target verifies the block against the
+probabilities the picks were drawn from, so
+`--speculative-use-block-verification` applies.
+
+This head requires CUDA with BF16 target embeddings and LM head weights. Its
+rollout is captured in the draft CUDA graph. Under tensor parallelism it scores
+one candidate pool shared by the block, sized by
+`--speculative-domino-candidate-pool-size`. Sampled picks are drawn from that
+pool; `0` scores the full vocabulary and proposes the top pick for every
+request.
+
+The context window holds only target states that a prefill computed. After a
+prefix-cache hit it starts with the first newly computed token. Under PD
+disaggregation the prefill server sends each request's window to the decode
+server; this needs the `mooncake` or `nixl` transfer backend and DFLASH with
+the same draft on both servers. Use
+`--disable-radix-cache` when comparing draft acceptance against a run that
+processes the whole prompt.
+
+### Sliding-window draft KV rings with FA3 and NIXL
+
+On NVIDIA CUDA, a DFlash draft whose layers all use sliding-window attention
+can reuse a per-request KV ring instead of retaining its full history. The
+target KV cache still retains full history. To use the ring with FA3 and NIXL
+PD, set this variable on **both prefill and decode servers**:
+
+```bash
+export SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1
+```
+
+Use `--speculative-draft-attention-backend fa3` and
+`--disaggregation-transfer-backend nixl` on both servers. The ring transfers
+draft KV rows and their window floor independently of target prefix-cache hits.
+MHA drafts require matching prefill/decode attention TP sizes and do not support
+attention DP, CP, or DCP. Do not combine the ring with
+`--speculative-draft-window-size`, unified memory, or host KV receive. The ring
+remains opt-in and uses the existing draft-ring allocation and
+request-generation lifecycle.
+
 ### DFlash and DFlash2 with DP attention
 
 On NVIDIA CUDA, you can use attention DP with plain DFlash drafts and DFlash2
 candidate-selector checkpoints. Both use `--speculative-algorithm DFLASH`.
 Set `--enable-dp-lm-head` so the target head has the same vocabulary shards as
 its local draft replica. Pipeline parallelism and DP combined with context
-parallelism are not supported. Domino and LiLiCorr heads are not supported
-with CUDA DP attention.
+parallelism are not supported. Domino transformer correctors are supported;
+Domino GRU and LiLiCorr heads are not supported with CUDA DP attention.
 
 For example, on four NVIDIA GPUs, use TP4 with attention DP2 / TP2:
 
@@ -783,9 +830,7 @@ print(response.choices[0].message.content)
 Speculative decoding runs the V2 speculative workers (e.g. `StandaloneWorkerV2`, `EAGLEWorkerV2`) with the overlap scheduler enabled by default. Pass `--disable-overlap-schedule` to fall back to the synchronous (non-overlap) path.
 
 Notes:
-- The overlap scheduler currently only supports `--speculative-eagle-topk 1`; **set `--speculative-eagle-topk 1` explicitly**.
-- If you explicitly set `--speculative-eagle-topk > 1`, the server will error.
-- If you omit `--speculative-eagle-topk`, auto-tuning may pick `topk > 1` for some models (e.g. Llama). This is incompatible with the overlap scheduler and may not always trigger an immediate config error, so set `--speculative-eagle-topk 1` explicitly.
+- `--speculative-eagle-topk` above 1 works with the overlap scheduler. The server still rejects it in some configurations, for example MTP, the `trtllm_mha` attention backend, DSA drafts that attend to their own chain, and `page_size > 1` on an attention backend other than `flashinfer`, `fa3`, or `triton` (`flashinfer` only for NGRAM).
 
 ```bash Command
 python3 -m sglang.launch_server \
@@ -893,7 +938,7 @@ Notes:
 - BFS breadth bounds must satisfy `1 <= min <= max`. `PROB` uses the maximum as per-node top-k and ignores the minimum. A breadth of one can still produce branches when several suffix matches are merged.
 - Optional: set `SGLANG_NGRAM_FORCE_GREEDY_VERIFY=True` to force greedy verification.
 
-Ascend NPU verifies irregular trees with paged full-mask attention, follows child/sibling pointers during greedy verification, and compacts the accepted KV rows before the next iteration. It requires an updated `sgl-kernel-npu` providing the public NGRAM attention-mask, tree reconstruction, greedy verification, and KV relocation operators. NPU execution uses synchronous scheduling. Full-attention MHA/GQA and dense MLA models with FP16/BF16 KV caches are supported. MHA/GQA uses BSH attention. NPU graphs can run target verification for both attention families. MLA graph replay has known numerical differences from eager execution. Pass `--disable-cuda-graph` for eager execution. Prefill always runs eagerly. The graph path updates a fixed-address mask buffer and KV lengths before replay. CPU corpus lookup and acceptance processing stay outside the graph. MLA uses latent+RoPE TND attention and supports both ND and NZ KV layouts. Sliding-window/linear attention, sparse indexed MLA, attention sinks, ALiBi, logit capping, pipeline/context parallelism, and chain rejection sampling are unsupported.
+Ascend NPU verifies irregular trees with paged full-mask attention, follows child/sibling pointers during greedy verification, and compacts the accepted KV rows before the next iteration. It requires an updated `sgl-kernel-npu` providing the public NGRAM attention-mask, tree reconstruction, greedy verification, and KV relocation operators. NPU execution uses synchronous scheduling. Full-attention MHA/GQA and dense MLA models with FP16/BF16 KV caches are supported. MHA/GQA uses BSH attention. NPU graphs can run target verification for both attention families. MLA graph replay has known numerical differences from eager execution. Pass `--disable-decode-cuda-graph` for eager execution. Prefill always runs eagerly. The graph path updates a fixed-address mask buffer and KV lengths before replay. CPU corpus lookup and acceptance processing stay outside the graph. MLA uses latent+RoPE TND attention and supports both ND and NZ KV layouts. Sliding-window/linear attention, sparse indexed MLA, attention sinks, ALiBi, logit capping, pipeline/context parallelism, and chain rejection sampling are unsupported.
 
 For MLA accuracy comparisons, set `ASCEND_USE_FIA=true` for both ordinary decoding and NGRAM so they use the same attention family. The legacy paged MLA decoder can produce different BF16 rounding. Weight quantization and KV quantization are separate: W8A8 target weights can use a BF16 KV cache. MLA validation uses DeepSeek-V2-Lite-W8A8 on Linux with Ascend910_9362 and CANN 9.1.
 
@@ -952,6 +997,23 @@ print(response.choices[0].message.content)
 ```
 
 ---
+
+## MoE backends for the draft model
+
+When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--speculative-moe-a2a-backend` choose its MoE runner and all-to-all backend. Whether a draft uses them depends on the algorithm:
+
+| Algorithm | Draft MoE runner | Draft MoE all-to-all |
+|---|---|---|
+| EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
+| Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
+| DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
+| NGRAM, UNO, DFLY | no draft model | no draft model |
+
+For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
+
+The choice is fixed when the draft is built: its MoE layers are prepared for, captured with and run with the same backends.
+
+A speculative algorithm registered as a plugin declares the same two facts through `CustomSpecAlgo.has_draft_model()` and `CustomSpecAlgo.draft_builds_with_own_moe_backends()`; see [Per-model execution choices](/docs/developer_guide/per_model_execution).
 
 ## Full Parameter Reference
 
@@ -1075,13 +1137,13 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-moe-runner-backend</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE runner backend for the draft model</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE runner backend for the draft model; see <a href="#moe-backends-for-the-draft-model">MoE backends for the draft model</a> for which algorithms use it and its default</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-moe-a2a-backend</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE all-to-all backend for the draft model</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE all-to-all backend for the draft model; see <a href="#moe-backends-for-the-draft-model">MoE backends for the draft model</a> for which algorithms use it and its default</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-draft-model-quantization</code></td>

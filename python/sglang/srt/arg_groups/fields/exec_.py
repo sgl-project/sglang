@@ -560,6 +560,17 @@ class ExecMamba(msgspec.Struct):
         doc="Whether the hybrid-mamba radix cache keeps its extra state "
         "buffer: the radix cache is on and the strategy asks for one.",
     )
+    enable_mamba_decode_tracking = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.mamba_decode_tracking_of",
+        doc="Whether decode records reusable Mamba checkpoints.",
+    )
+    disable_mamba_decode_tracking: A[
+        bool,
+        Arg(
+            help="Skip decode checkpoint tracking. The caller owns prompt checkpoint publication.",
+            no_cli=True,
+        ),
+    ] = False
     decode_state_free_radix = Derived(
         fn="sglang.srt.arg_groups.model_override_base.decode_state_free_radix_of",
         doc="Whether a PD decode server's radix cache holds FULL KV only and "
@@ -885,9 +896,11 @@ class ExecComm(msgspec.Struct):
             "redistribution; rs and rsv permit fixed-size and variable-size "
             "reduce-scatter respectively; rs+rsv permits both (RSv first). "
             "Unsupported paths fall back to ar. The option applies to the FFN "
-            "stages of decoders built with stage boundaries, where auto resolves "
-            "the model default; other models ignore it. Required attention and "
-            "MoE collectives and all-reduce fusion are unaffected.",
+            "stages of decoders built with stage boundaries and DeepSeek-V4 "
+            "synchronous MoE DP returns. Auto resolves the model default; V4 "
+            "preserves SGLANG_DP_USE_REDUCE_SCATTER defaults. Other models ignore "
+            "it. Required attention, MoE and TBO collectives and all-reduce "
+            "fusion are unaffected.",
             resolvable=True,
         ),
     ] = "auto"
@@ -905,8 +918,8 @@ class ExecComm(msgspec.Struct):
             help=(
                 "Enable FlashInfer allreduce fusion and choose backend. "
                 "Requires SM90 or SM10X NVIDIA GPUs. "
-                "When unspecified, supported MiMo configurations use cutedsl; "
-                "other supported models use auto. "
+                "When unspecified, it can be enabled automatically only on "
+                "SM10X for supported models; on SM90, fusion is opt-in. "
                 "'auto': choose mnnvl on Blackwell (SM100/SM103) systems "
                 "(single- and multi-node) and trtllm on SM90 single-node systems. "
                 "'trtllm': available on single-node systems only. "
@@ -960,6 +973,10 @@ class ExecMoe(msgspec.Struct):
     is_ep_scale_joiner = Derived(
         fn="sglang.srt.arg_groups.model_override_base.ep_scale_joiner_of",
         doc="Whether it is a scale-up joiner specifically.",
+    )
+    is_ep_offset_joiner = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.ep_offset_joiner_of",
+        doc="Whether it takes a specific global rank (scale, or recover at offset > 0).",
     )
     enable_fused_moe_sum_all_reduce: A[
         bool,
@@ -1023,6 +1040,12 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    # Recorded from the raw input: a backend resolved from auto, the
+    # quantization or a model default leaves it False.
+    _moe_runner_backend_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
+    ] = None
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "
@@ -1122,6 +1145,19 @@ class ExecMoe(msgspec.Struct):
     elastic_ep_scale_timeout: A[
         float, "Timeout in seconds for a pending elastic EP scale operation."
     ] = 600
+    elastic_ep_retiree_lifecycle: A[
+        Literal["self_exit", "external"],
+        "Who ends a retired rank's process. 'self_exit' exits it once local cleanup "
+        "finishes. 'external' parks it instead, so an orchestrator can terminate it "
+        "after /is_scaling_elastic_ep reports the survivors committed.",
+    ] = "self_exit"
+    elastic_ep_reuse_cuda_graph: A[
+        bool,
+        "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
+        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
+        "captured at, and the transport masks the retired ranks. A scale-up "
+        "still recaptures.",
+    ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
     ] = False
@@ -1287,10 +1323,16 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu, 'replication' none|per_node|group_shards, 'lookup' "
+            "'placement' gpu|cpu (device memory or host memory; on NPU, "
+            "cpu uses the MemFabric host pool), 'replication' "
+            "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
-            "'group_store'. "
+            "'group_store'. NPU host offload also accepts 'pool' with "
+            "'store_url', 'world_size', 'contribute' (boolean), and optional "
+            "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
+            "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
+            "discovers contributors. Omit 'pool' to use a node-local pool. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

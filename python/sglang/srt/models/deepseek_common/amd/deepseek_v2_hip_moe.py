@@ -7,7 +7,9 @@ from typing import Optional, Tuple
 
 import torch
 
-from sglang.srt.models.deepseek_common.utils import _use_aiter
+from sglang.srt.utils.aiter import use_aiter
+
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from sglang.kernels.ops.moe.rocm_router_gate import rocm_router_max_tokens
@@ -52,3 +54,11 @@ def forward_gate(
         if logits_and_partials is not None:
             return logits_and_partials
     return moe.gate(hidden_states, gemm_output_zero_allocator), None
+
+
+def smallm_router_topk_output(moe, hidden_states: torch.Tensor):
+    """The one-launch gate + top-k of moe (a DeepseekV2MoE) on gfx950 small batches, or None
+    when the shape or config is not covered (GLM-5.x only)."""
+    from sglang.kernels.ops.moe.smallm_router_gfx950 import glm_moe_topk_output
+
+    return glm_moe_topk_output(moe, hidden_states)
