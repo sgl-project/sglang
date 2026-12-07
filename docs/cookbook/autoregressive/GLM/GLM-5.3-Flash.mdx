@@ -257,6 +257,19 @@ TP4·EP1 AgentX recipes for the Quark MXFP4 checkpoint [`amd/GLM-5.3-Flash-Quark
 - **HiCache.** At concurrency 64 only: `--hicache-size 216`, `--hicache-write-policy write_back`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first` (about 864 GB host for the TP4 server). Keep HiCache off at lower concurrency.
 - **Batch limits.** Set `--max-running-requests` and `--cuda-graph-max-bs-decode` to `2 × concurrency`, except concurrency 64 uses `80`.
 
+Representative AgentX P90 interactivity from the MI355X MXFP4 development curve on `rocm/sgl-dev:v0.5.23-rocm10-mi35x-20261118` (best P90 per concurrency across the PR-stack lines in `glm53flash-tp4-agentx-inferencexcurve-1123.csv`, ~3600 s windows, simulated golden AL 3.56 / 2.99). The launch blocks below are the production-facing subset of that curve (TP4·EP1; monokernel + BF16 KV at concurrency 1–8; ReplaySSM at 16–64; HiCache at 64) and target a later MI35x image that already includes those PRs.
+
+| Concurrency | Best P90 Int (tok/s/user) | Throughput/GPU (tok/s/GPU) | Config that set the best P90 |
+| --- | ---: | ---: | --- |
+| 1 | 593.8 | 7,634 | Narrow mono MTP5, BF16 KV |
+| 4 | 532.5 | 10,200 | Narrow mono MTP3, BF16 KV |
+| 8 | 393.5 | 15,868 | Wide mono MTP5, FP8 KV, ReplaySSM |
+| 16 | 309.9 | 29,098 | Wide mono MTP5, FP8 KV, ReplaySSM |
+| 32 | 197.3 | 61,966 | Wide mono MTP5, FP8 KV, ReplaySSM |
+| 64 | 84.1 | 102,788 | MTP5, no mono, FP8 KV, ReplaySSM, HiCache 216 |
+
+GSM8K strict-match on the MXFP4 monokernel / PR-stack serving path is **96.97%** (1,319 questions, thinking mode, temperature 1.0, top-p 0.95, real acceptance). Adjacent mono DSA/KDA accuracy gates on the same stack measured 96.66–97.27%.
+
 ```bash MXFP4 TP4·EP1, monokernel, concurrency 1–8 (MTP 3/1/4)
 ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
