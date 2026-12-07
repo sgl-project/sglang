@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -335,6 +336,58 @@ class TestMediaArtifactProcessor(CustomTestCase):
                 self.assertEqual(submitted, ["_snapshot_and_decode"] * 2)
                 self.assertEqual(sorted(decoded), expected_decodes)
         finally:
+            processor.close()
+
+    def test_repeated_cold_input_is_decoded_once(self):
+        """Repeats of one uncached input in a request share a single decode."""
+        processor = _Processor()
+        decoded = []
+        decode = processor.decode_media_snapshot
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = record_decode
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"a", b"a", b"b", b"a"])
+            )
+        finally:
+            processor.close()
+
+        self.assertEqual(sorted(decoded), [b"a", b"b"])
+        self.assertEqual(
+            [artifact.feature for artifact in artifacts], [b"a", b"a", b"b", b"a"]
+        )
+
+    def test_hash_mismatch_is_reported_without_waiting_for_slow_inputs(self):
+        processor = _Processor()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+
+        def slow_decode(snapshot, modality):
+            if snapshot.data == b"slow":
+                release.wait(30)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = slow_decode
+
+        async def prepare():
+            return await asyncio.wait_for(
+                processor.prepare_media_artifacts(
+                    [b"a", b"slow"], content_hashes=["sha256:" + "0" * 64, None]
+                ),
+                timeout=5,
+            )
+
+        try:
+            with self.assertRaisesRegex(
+                ValueError, "content hash mismatch for media_data\\[0\\]"
+            ):
+                asyncio.run(prepare())
+        finally:
+            release.set()
             processor.close()
 
     def test_miss_decodes_late_when_the_worker_saw_an_entry_now_gone(self):

@@ -6,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from threading import Lock
+from typing import Any
 
 # same encoded ingress allowance as sglang-mm's MAX_REQUEST_BYTES
 MAX_REQUEST_BYTES = 1280 << 20
@@ -85,32 +86,41 @@ class MediaThreadPool(ThreadPoolExecutor):
         return super().submit(copy_context().run, fn, *args, **kwargs)
 
 
+def _failed(future: Future) -> bool:
+    return future.done() and not future.cancelled() and future.exception() is not None
+
+
 async def wait_for_all(futures: Sequence[Future]) -> None:
     """Wait for worker futures, resuming the caller once.
 
-    On Python 3.12, awaiting each ``asyncio.wrap_future`` in turn costs two
-    event-loop turns per future even when it has already finished. Callers read
-    ``future.result()`` afterwards. Cancelling the wait cancels futures that
-    have not started.
+    Returns when every future is done, or as soon as one fails, so a failed
+    input is reported without waiting for slower ones. On Python 3.12, awaiting
+    each ``asyncio.wrap_future`` in turn costs two event-loop turns per future
+    even when it has already finished. Read results with ``worker_result``.
+    Cancelling the wait cancels futures that have not started.
     """
+    if any(_failed(future) for future in futures):
+        return
     pending = [future for future in futures if not future.done()]
     if not pending:
         return
     loop = asyncio.get_running_loop()
     all_done = loop.create_future()
     remaining = len(pending)
+    woken = False
     lock = Lock()
 
     def resolve():
         if not all_done.done():
             all_done.set_result(None)
 
-    def on_done(_):
-        nonlocal remaining
+    def on_done(future):
+        nonlocal remaining, woken
         with lock:
             remaining -= 1
-            if remaining:
+            if woken or (remaining and not _failed(future)):
                 return
+            woken = True
         loop.call_soon_threadsafe(resolve)
 
     for future in pending:
@@ -121,6 +131,16 @@ async def wait_for_all(futures: Sequence[Future]) -> None:
         for future in pending:
             future.cancel()
         raise
+
+
+async def worker_result(future: Future) -> Any:
+    """A worker future's result, suspending only while it still runs.
+
+    After ``wait_for_all`` that happens only when another input failed first.
+    """
+    if future.done():
+        return future.result()
+    return await asyncio.wrap_future(future)
 
 
 def clear_inherited_media_budget():

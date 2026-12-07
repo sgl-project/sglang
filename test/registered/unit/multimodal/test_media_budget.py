@@ -102,6 +102,24 @@ def test_wait_for_all_resumes_the_caller_once_for_many_inputs():
     assert asyncio.run(turns_until_resumed()) <= 2
 
 
+def test_wait_for_all_resumes_once_an_input_fails():
+    """A failed input is reported without waiting for a slow one still loading."""
+
+    async def resumed_before_the_slow_input(fail_first):
+        failed, slow = Future(), Future()
+        if fail_first:
+            failed.set_exception(ValueError("bad image"))
+        waiter = asyncio.create_task(wait_for_all([slow, failed]))
+        await asyncio.sleep(0)
+        if not fail_first:
+            failed.set_exception(ValueError("bad image"))
+        await asyncio.wait_for(waiter, timeout=5)
+        return not slow.done()
+
+    for fail_first in (True, False):
+        assert asyncio.run(resumed_before_the_slow_input(fail_first))
+
+
 def test_cancelled_wait_cancels_media_work_that_has_not_started():
     async def cancel_while_queued(pool, release):
         running = pool.submit(release.wait)
