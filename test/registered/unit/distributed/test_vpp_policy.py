@@ -7,6 +7,7 @@ from dataclasses import replace
 from sglang.srt.distributed.vpp_policy import (
     PipelineControlEnvelope,
     PipelineControlKind,
+    PipelineFirstPassRegistry,
     PipelinePrefixRegistry,
     PipelineRankSchedule,
 )
@@ -17,6 +18,50 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestVPPPolicy(CustomTestCase):
+    def test_first_pass_snapshot_cancellation_capacity_and_reset(self):
+        registry = PipelineFirstPassRegistry(2, 2)
+        registry.admit(0, ("request", 1, 8))
+        registry.admit(1, ("request", 2, 16))
+        self.assertFalse(registry.can_admit())
+        with self.assertRaises(RuntimeError):
+            registry.admit(2, None)
+        with self.assertRaises(RuntimeError):
+            registry.reset_idle()
+        registry.acknowledge(0, 0)
+        self.assertEqual(registry.cancel("request", 1), (0,))
+        self.assertEqual(registry.snapshots, {1: ("request", 2, 16)})
+        registry.acknowledge(0, 1)
+        self.assertFalse(registry.acknowledgements)
+        registry.admit(2, None)
+        for seq in (1, 2):
+            registry.acknowledge(seq, 1)
+            registry.acknowledge(seq, 1)
+            self.assertFalse(registry.ready())
+            registry.acknowledge(seq, 0)
+            self.assertEqual(registry.ready(), (seq,))
+            registry.consume(seq)
+        registry.reset_idle()
+        registry.acknowledge(0, 1)
+        self.assertFalse(registry.snapshots)
+        self.assertFalse(registry.acknowledgements)
+        with self.assertRaises(RuntimeError):
+            registry.acknowledge(3, 1)
+        with self.assertRaises(RuntimeError):
+            registry.consume(1)
+        with self.assertRaises(RuntimeError):
+            registry.acknowledge(1, 2)
+        # No tombstone set grows with total batch count.
+        for seq in range(3, 10003):
+            registry.admit(seq, ("request", 2, seq))
+            registry.acknowledge(seq, 0)
+            registry.acknowledge(seq, 1)
+            registry.consume(seq)
+            self.assertFalse(registry.snapshots)
+            self.assertFalse(registry.acknowledgements)
+        fresh_epoch = PipelineFirstPassRegistry(2, 2)
+        with self.assertRaises(RuntimeError):
+            fresh_epoch.acknowledge(0, 1)
+
     def test_control_forwarding_preserves_batch_and_runtime_identity(self):
         """Forwarded controls must still refer to the originating batch."""
         for kind in PipelineControlKind:

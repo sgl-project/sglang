@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import pickle
 import time
-from collections import defaultdict, deque
+from collections import deque
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
@@ -16,6 +16,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.distributed.vpp_policy import (
     PipelineControlEnvelope,
     PipelineControlKind,
+    PipelineFirstPassRegistry,
     PipelinePrefixRegistry,
     PipelineRankSchedule,
     PipelineWavefrontAction,
@@ -828,7 +829,10 @@ class SchedulingVPPCore:
         bootstrap_round_active = False
         transfer_round_active = False
         flush_round_active = False
-        pending_first_pass: Dict[int, set[int]] = defaultdict(set)
+        first_passes = PipelineFirstPassRegistry(
+            self.pp_group.world_size, 2 * max_inflight
+        )
+        pending_first_pass = first_passes.acknowledgements
         pending_chunk_batches = set()
         tick = 0
         stall_last_progress_at = time.monotonic()
@@ -956,6 +960,8 @@ class SchedulingVPPCore:
                             forward_control(envelope, wire)
                     elif flush_phase == "apply":
                         success = self.flush_cache(pp_all_idle=True)
+                        if success:
+                            first_passes.reset_idle()
                         payload["success"] = bool(payload["success"] and success)
                         if returned_to_source:
                             self.flush_wrapper.finish_pp_probe(payload["success"])
@@ -1099,7 +1105,7 @@ class SchedulingVPPCore:
 
             if envelope.kind == PipelineControlKind.FIRST_PASS_DONE:
                 if self.pp_group.rank_in_group == 0:
-                    pending_first_pass[envelope.batch_seq].add(envelope.source_rank)
+                    first_passes.acknowledge(envelope.batch_seq, envelope.source_rank)
                 else:
                     forward_control(envelope, wire)
                 return
@@ -1128,6 +1134,11 @@ class SchedulingVPPCore:
 
             if envelope.kind == PipelineControlKind.CANCEL:
                 if returned_to_source:
+                    for cancelled_seq in first_passes.cancel(
+                        str(payload["rid"]),
+                        int(payload.get("request_generation") or 0),
+                    ):
+                        pending_chunk_batches.discard(cancelled_seq)
                     return
                 _, req = self._pp_vpp_cancel_target(envelope)
                 if req is not None:
@@ -1289,6 +1300,11 @@ class SchedulingVPPCore:
                 pending_abort = self._pending_chunked_abort_req
                 self.process_pending_chunked_abort()
                 if pending_abort is not None:
+                    for cancelled_seq in first_passes.cancel(
+                        str(pending_abort.rid),
+                        int(getattr(pending_abort, "session_generation", None) or 0),
+                    ):
+                        pending_chunk_batches.discard(cancelled_seq)
                     cancelled_batches = [
                         slot_batch_seqs[slot_id]
                         for slot_id, batch in enumerate(self.mbs)
@@ -1335,6 +1351,7 @@ class SchedulingVPPCore:
                         or bool(self.waiting_queue)
                     )
                     and self.pause_state.may_launch()
+                    and first_passes.can_admit()
                     and self._pp_vpp_can_queue_admit(
                         next_batch_seq,
                         slot_batch_seqs,
@@ -1359,6 +1376,17 @@ class SchedulingVPPCore:
                         )
                         batch._vpp_fixed_manifest = manifest
                         rank_schedule.admit(next_batch_seq)
+                        req = batch.chunked_req
+                        first_passes.admit(
+                            next_batch_seq,
+                            None
+                            if req is None
+                            else (
+                                str(req.rid),
+                                int(getattr(req, "session_generation", None) or 0),
+                                int(batch.disagg_prefill_chunk_end_by_rid[req.rid]),
+                            ),
+                        )
                         self._pp_vpp_highest_admitted_batch_seq = max(
                             self._pp_vpp_highest_admitted_batch_seq, next_batch_seq
                         )
@@ -1371,18 +1399,12 @@ class SchedulingVPPCore:
                 self.process_pending_chunked_abort()
 
         def commit_first_passes() -> None:
-            for batch_seq, ranks in tuple(pending_first_pass.items()):
-                if len(ranks) != self.pp_group.world_size:
-                    continue
-                batch = self.mbs[batch_seq % max_inflight]
-                req = None if batch is None else batch.chunked_req
-                if req is not None:
-                    request_generation = int(
-                        getattr(req, "session_generation", None) or 0
-                    )
-                    end = batch.disagg_prefill_chunk_end_by_rid[req.rid]
+            for batch_seq in first_passes.ready():
+                snapshot = first_passes.snapshots[batch_seq]
+                if snapshot is not None:
+                    rid, request_generation, end = snapshot
                     self._pp_vpp_advance_prefix_mapping(
-                        req.rid,
+                        rid,
                         request_generation,
                         end,
                     )
@@ -1391,7 +1413,7 @@ class SchedulingVPPCore:
                             PipelineControlKind.PREFIX_COMMIT,
                             batch_seq=batch_seq,
                             payload={
-                                "rid": req.rid,
+                                "rid": rid,
                                 "request_generation": request_generation,
                                 "end": end,
                             },
@@ -1399,7 +1421,7 @@ class SchedulingVPPCore:
                     )
                 else:
                     pending_chunk_batches.discard(batch_seq)
-                pending_first_pass.pop(batch_seq, None)
+                first_passes.consume(batch_seq)
 
         def dispatch_stage() -> None:
             nonlocal server_is_idle
@@ -1464,7 +1486,7 @@ class SchedulingVPPCore:
                             )
                     if transition.first_pass_done:
                         if self.pp_group.rank_in_group == 0:
-                            pending_first_pass[action.batch_seq].add(0)
+                            first_passes.acknowledge(action.batch_seq, 0)
                         else:
                             self._pp_vpp_queue_control(
                                 self._pp_vpp_new_control(
@@ -1504,6 +1526,7 @@ class SchedulingVPPCore:
                 and not activation_send_work
                 and not pending_chunk_batches
                 and not pending_first_pass
+                and not first_passes.snapshots
                 and not pending_bootstrap_applies
                 and not self._pp_vpp_pending_materialized
                 and not self._pp_vpp_pending_batch_controls
