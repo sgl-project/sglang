@@ -45,7 +45,7 @@ from sglang.test.unified_allocator_fixtures import (
     plan_stand_in,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 _DTYPE = torch.bfloat16
