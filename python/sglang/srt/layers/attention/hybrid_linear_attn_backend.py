@@ -1497,6 +1497,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         # Window layers attend through the full-attention child only.
         return [self.full_attn_backend]
 
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        return self.full_attn_backend.resolve(forward_mode)
+
     def __init__(
         self,
         full_attn_backend: AttentionBackend,

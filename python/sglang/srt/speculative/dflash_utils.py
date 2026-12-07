@@ -212,24 +212,9 @@ def scale_kv_cell_size_per_token_for_dflash(
 
 
 def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
-    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    backend = attn_backend
-    for _ in range(4):
-        if isinstance(backend, HybridAttnBackend):
-            # Resolve wrappers down to the backend that runs TARGET_VERIFY
-            backend = backend._select_backend(ForwardMode.TARGET_VERIFY)
-            continue
-        if isinstance(backend, TboAttnBackend):
-            # primary and children come from the same creator.
-            backend = backend.primary
-            continue
-        full_backend = getattr(backend, "full_attn_backend", None)
-        if full_backend is None:
-            break
-        backend = full_backend
+    backend = attn_backend.resolve(ForwardMode.TARGET_VERIFY)
     backend_name = type(backend).__name__
     return backend_name, (backend_name not in _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS)
 

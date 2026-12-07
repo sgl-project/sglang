@@ -5,7 +5,10 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.layers.attention import backend_resolution
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mha,
     forward_mha_rocm,
@@ -87,12 +90,10 @@ if __name__ == "__main__":
 def test_fp8_dsa_prefix_read_uses_the_hybrid_full_attn_child():
     """A hybrid KDA/DSA wrapper holds no metadata; the FP8 prefix read crashed on it."""
     page_table = torch.tensor([3, 5, 8])
-    child = SimpleNamespace(
-        forward_metadata=SimpleNamespace(page_table_1_flattened=page_table)
-    )
-    outer = SimpleNamespace(
-        full_attn_backend=child, forward_metadata=None, runner_ids=None
-    )
+    child = AttentionBackend()
+    child.forward_metadata = SimpleNamespace(page_table_1_flattened=page_table)
+    outer = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+    outer.full_attn_backend = child
     read_indices = []
 
     def get_mla_kv_buffer(layer, indices, dtype):
@@ -106,7 +107,6 @@ def test_fp8_dsa_prefix_read_uses_the_hybrid_full_attn_child():
     with (
         mock.patch.object(forward_mha, "_use_aiter_gfx95", True),
         mock.patch.object(forward_mha, "get_attn_backend", return_value=outer),
-        mock.patch.object(backend_resolution, "get_attn_backend", return_value=outer),
         mock.patch.object(forward_mha, "get_kv_layers", return_value=fake_layers),
         mock.patch.object(
             forward_mha,

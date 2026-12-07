@@ -9,7 +9,6 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 )
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.backend_resolution import resolve_attn_backend
 from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 from sglang.srt.layers.attention.index_topk_share import write_mtp_seed
 from sglang.srt.layers.dcp import (
@@ -245,7 +244,7 @@ class DeepseekMHAForwardMixin:
         # (fused RoPE + quantize for Q/K, direct FP8 KV-cache write) and
         # returns FP8 tensors ready for its kernel. Backends without the
         # hook fall through to the BF16 path below.
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if hasattr(backend, "prepare_prefill_qkv"):
             q_out, k_out, v_out = backend.prepare_prefill_qkv(
                 q=q,
@@ -364,7 +363,7 @@ class DeepseekMHAForwardMixin:
         has_extend_prefix = forward_batch.extend_prefix_lens_cpu is not None and any(
             forward_batch.extend_prefix_lens_cpu
         )
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         prepare_qkv_fn = getattr(backend, "prepare_chunked_prefill_qkv", None)
         if has_extend_prefix and prepare_qkv_fn is not None:
             q, k, v = prepare_qkv_fn(q, k, v, forward_batch)
@@ -460,7 +459,7 @@ class DeepseekMHAForwardMixin:
             "fused prefix+extend needs the single-chunk layout, got "
             f"{forward_batch.num_prefix_chunks} chunks"
         )
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         get_mla_kv_buffer = (
             self._get_mla_kv_buffer_rocm if _is_hip else self._get_mla_kv_buffer
         )
@@ -500,7 +499,7 @@ class DeepseekMHAForwardMixin:
         # kv_b_proj needs BF16 input, but legacy q.dtype was BF16 by accident.
         from sglang.srt.layers.attention.merge_state import merge_state
 
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         pack_fn = getattr(backend, "pack_prefix_chunk_kv", None)
         kv_a_dtype = torch.bfloat16 if pack_fn is not None else q.dtype
         get_mla_kv_buffer = (
@@ -669,7 +668,7 @@ class DeepseekMHAForwardMixin:
 
         Returns: (kv_a, k_pe) both in BF16
         """
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         kv_indices = backend.forward_metadata.page_table_1_flattened
         assert kv_indices is not None, (
             "page_table_1_flattened should have been generated for FP8 MHA path"
