@@ -52,15 +52,18 @@ def create_npu_hadamard_128(head_dim: int, device) -> torch.Tensor:
     return (_create_hadamard_128_cpu().to(device=device) / (128**0.5)).contiguous()
 
 
-def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
+def _quantize_npu_indexer_activation(
+    x, hadamard, dst_type, scale_type, *, kpool_query=False
+):
     assert x.dtype == torch.bfloat16 and x.shape[-1] == 128
     if x.numel() == 0:
         return (
             torch.empty_like(x, dtype=dst_type),
             torch.empty(x.shape[:-1], dtype=scale_type, device=x.device),
         )
-    rotated = x @ hadamard
-    quantized, scale = dynamic_quant(rotated.reshape(-1, 128), dst_type=dst_type)
+    if not (kpool_query and dst_type == torch.int8):
+        x = x @ hadamard
+    quantized, scale = dynamic_quant(x.reshape(-1, 128), dst_type=dst_type)
     return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
 
 
@@ -322,7 +325,8 @@ class DSANPUIndexerMixin:
         # DSA prefill CP metadata is Ascend-local and is first consumed by this
         # indexer (before the attention backend's forward_extend), so prepare it
         # here rather than in the shared eager runner.
-        attn_backend = get_attn_backend()
+        backend = get_attn_backend()
+        attn_backend = backend
         # Hybrid models (Kimi K2/K3) wrap a full-attn and a linear backend;
         # unwrap before preparing CP metadata as well as reading it.
         if hasattr(attn_backend, "full_attn_backend"):
@@ -337,6 +341,11 @@ class DSANPUIndexerMixin:
             forward_batch.forward_mode.is_extend()
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
+        )
+        use_fused_lim = (
+            not is_prefill
+            and not (self.num_init_tokens or self.num_local_tokens)
+            and getattr(backend, "use_fused_sparse_kv", False)
         )
 
         bs = q_lora.shape[0]
@@ -377,7 +386,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -425,7 +433,6 @@ class DSANPUIndexerMixin:
                         bs_q, self.n_heads, self.rope_head_dim
                     )  # [rows, n, d]
                     q = torch.cat([q_pe, q_nope], dim=-1)
-                    q.record_stream(self.alt_stream)
                     q_rope_event = self.alt_stream.record_event()
             else:
                 q_lora = (
@@ -452,7 +459,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -481,7 +487,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -635,9 +640,16 @@ class DSANPUIndexerMixin:
             and self.rotary_emb.is_neox_style
             and self.alt_stream is not None
         ):
-            torch.npu.current_stream().wait_event(q_rope_event)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_event(q_rope_event)
+            # LIM relies on the caller to keep auxiliary-stream inputs alive.
+            q.record_stream(forward_stream if use_fused_lim else self.alt_stream)
         if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-            torch.npu.current_stream().wait_event(weights_event)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_event(weights_event)
+            weights.record_stream(
+                forward_stream if use_fused_lim else indexer_weight_stream
+            )
         if _use_ag_after_qlora and input_on_attn_tp_slices:
             weights = scattered_to_tp_attn_full(weights, forward_batch)
         # Take block tables from the (hybrid-unwrapped) full-attn backend:
@@ -717,6 +729,23 @@ class DSANPUIndexerMixin:
                 weights = shard.take(weights)
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
+
+            if use_fused_lim:
+                manager = backend.sparse_kv_manager
+                metadata = backend.forward_metadata
+                layer_index = layer_id - manager.start_layer
+                plan = manager.lim_adapter.select(
+                    query=q.view(-1, self.n_heads, self.head_dim),
+                    weights=weights,
+                    key=past_key_states,
+                    block_table=block_table,
+                    forward_batch=forward_batch,
+                    slot_pool=manager.resident_pool.device_slot_map[layer_index],
+                    reuse_metadata=metadata.sparse_kv_lim_plan is not None,
+                )
+                manager.prepare_copy_sfa_plan(plan)
+                metadata.sparse_kv_lim_plan = plan
+                return plan.source_ids
 
             if use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(

@@ -346,7 +346,6 @@ class LLaDAImageTextEncoderRunner:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             model_config=self.worker.model_config,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             dllm_config=None,
         )
