@@ -146,6 +146,20 @@ def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> No
     sampling_params["custom_params"] = custom_params
 
 
+def validate_custom_params(custom_params: Any) -> None:
+    if custom_params is None:
+        return
+    # The scheduler decodes this field against its declared type under
+    # msgpack IPC, and custom logit processors read it as a dict.
+    try:
+        msgspec.convert(custom_params, Dict[str, CustomParamValue])
+    except msgspec.ValidationError as e:
+        raise ValueError(
+            "custom_params must be an object whose values are scalars, "
+            f"lists of scalars, or objects of scalars: {e}"
+        ) from None
+
+
 def validate_n(n: Any) -> int:
     # A negative limit disables the cap, matching the Rust server.
     max_n = envs.SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ.get()
@@ -341,6 +355,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     "sampling_seed must be in [-2**63, 2**63 - 1], got "
                     f"{self.sampling_seed}."
                 )
+        validate_custom_params(self.custom_params)
 
         get_request_reasoning_end_token_ids(
             self.custom_params,

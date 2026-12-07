@@ -5,9 +5,13 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
+    IntakeCounter,
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
@@ -32,9 +36,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# What an inquirer wired to no receiver reports: nothing.
+_NOTHING_RECEIVED = IntakeCounter()
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerLoadInquirer:
-    disaggregation_mode: DisaggregationMode
     max_total_num_tokens: int
     max_running_requests: int
     pool_stats_observer: SchedulerPoolStatsObserver
@@ -57,6 +64,8 @@ class SchedulerLoadInquirer:
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
+    # The requests taken in from the frontend (``SchedulerRequestReceiver``).
+    get_received: Callable[[], IntakeCounter] | None = None
     get_storage_metrics_collector: (
         Callable[[], StorageMetricsCollector | None] | None
     ) = None
@@ -83,7 +92,7 @@ class SchedulerLoadInquirer:
 
     def get_num_waiting_uncached_tokens(self) -> int:
         """Estimate input tokens waiting for prefill compute."""
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
+        if current_disaggregation_mode() == DisaggregationMode.DECODE:
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
         cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
@@ -114,11 +123,12 @@ class SchedulerLoadInquirer:
         waiting_queues = [self.get_waiting_queue()]
         pending_token_queues = [self.get_waiting_queue()]
         awaiting_kv_tokens = 0
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+        mode = current_disaggregation_mode()
+        if mode == DisaggregationMode.PREFILL:
             prefill_bootstrap_queue = lists[ListKind.PD_BOOTSTRAP]
             waiting_queues.append(prefill_bootstrap_queue)
             pending_token_queues.append(prefill_bootstrap_queue)
-        elif self.disaggregation_mode == DisaggregationMode.DECODE:
+        elif mode == DisaggregationMode.DECODE:
             decode_prealloc_queue = lists[ListKind.PD_PREALLOC]
             decode_transfer_queue = lists[ListKind.PD_RECEIVING]
             decode_retracted_queue = lists[ListKind.PD_RETRACTED]
@@ -191,13 +201,14 @@ class SchedulerLoadInquirer:
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
         decode_host_pool_blocked = decode_host_staged_landed = 0
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+        mode = current_disaggregation_mode()
+        if mode == DisaggregationMode.PREFILL:
             mode_str = "prefill"
             prefill_bootstrap = len(lists[ListKind.PD_BOOTSTRAP]) + len(
                 lists[ListKind.PD_ROOM_WAITERS]
             )
             prefill_inflight = len(lists[ListKind.PD_SENDING])
-        elif self.disaggregation_mode == DisaggregationMode.DECODE:
+        elif mode == DisaggregationMode.DECODE:
             mode_str = "decode"
             decode_prealloc = len(lists[ListKind.PD_PREALLOC])
             decode_transfer = len(lists[ListKind.PD_RECEIVING])
@@ -239,6 +250,9 @@ class SchedulerLoadInquirer:
 
         totals = self.get_decode_moment_totals()
         decode_moments = list(totals) if totals[0] > 0 else None
+        received = (
+            self.get_received() if self.get_received is not None else _NOTHING_RECEIVED
+        )
 
         storage_hit_tokens = storage_unfulfilled_tokens = None
         backuped_tokens = backup_dropped_tokens = None
@@ -272,6 +286,9 @@ class SchedulerLoadInquirer:
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),
             cache_hit_rate=round(stats.cache_hit_rate, 4),
+            # Unrounded: the frontend scales unreceived tokens by it, as
+            # get_num_waiting_uncached_tokens scales waiting ones.
+            recent_cache_hit_rate=self.get_recent_cache_hit_rate(),
             utilization=round(stats.utilization, 4),
             memory=memory,
             speculative=speculative,
@@ -280,6 +297,8 @@ class SchedulerLoadInquirer:
             queues=queues,
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
+            total_received_reqs=received.reqs,
+            total_received_tokens=received.tokens,
             total_storage_prefetch_hit_tokens=storage_hit_tokens,
             total_storage_prefetch_unfulfilled_tokens=storage_unfulfilled_tokens,
             total_backuped_tokens=backuped_tokens,
