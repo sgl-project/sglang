@@ -54,3 +54,7 @@ def test_http_launchers_size_the_tokenizer_threads_before_the_engine(
     finally:
         torch.set_num_threads(original)
     assert seen == [4, 8]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
