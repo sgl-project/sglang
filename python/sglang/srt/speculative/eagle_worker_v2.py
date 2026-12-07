@@ -191,7 +191,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
-    _replay_draft_megakernel: Optional[Callable] = None
 
     def __init__(
         self,
@@ -358,9 +357,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # the pools and both attention backends exist, no graph is captured yet
         self.draft_runtime = eagle_megakernel.init_eagle_draft_runtime(
             draft_worker=self
-        )
-        self._replay_draft_megakernel = getattr(
-            self.draft_runtime, "replay_draft_graph", None
         )
 
     def init_cuda_graphs(self):
@@ -804,13 +800,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with canary_outside_ctx:
             runner = self.cuda_graph_runner
             chain = None
-            if (
-                _is_npu
-                and self._replay_draft_megakernel is not None
-                and isinstance(runner, EAGLEDraftCudaGraphRunner)
-            ):
+            if _is_npu and isinstance(runner, EAGLEDraftCudaGraphRunner):
                 # Participate in TP admission even if this rank cannot use a graph.
-                chain = self._replay_draft_megakernel(
+                chain = self.draft_runtime.replay_draft_graph(
                     runner=runner,
                     batch=batch,
                     forward_batch=forward_batch,

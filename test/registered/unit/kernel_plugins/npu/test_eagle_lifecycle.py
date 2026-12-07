@@ -29,6 +29,14 @@ class TestEagleLifecycle(unittest.TestCase):
             self.assertIs(
                 runtime, specialized or eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
             )
+            self.assertIsNone(
+                runtime.replay_draft_graph(
+                    runner=Mock(),
+                    batch=Mock(),
+                    forward_batch=Mock(),
+                    can_run_graph=True,
+                )
+            )
 
 
 if __name__ == "__main__":

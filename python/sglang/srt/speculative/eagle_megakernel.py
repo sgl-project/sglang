@@ -31,6 +31,9 @@ from sglang.srt.runtime_context import get_parallel, get_spec
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+        EAGLEDraftCudaGraphRunner,
+    )
 
 # the draft model's entries
 DRAFT_ENTRIES = ("draft_loop", "draft_extend", "begin_draft_round")
@@ -63,6 +66,17 @@ class EagleDraftRuntime:
         stock: Callable[[], tuple],
     ) -> tuple:
         return stock()
+
+    def replay_draft_graph(
+        self,
+        *,
+        runner: EAGLEDraftCudaGraphRunner,
+        batch: ScheduleBatch,
+        forward_batch: ForwardBatch,
+        can_run_graph: bool,
+    ) -> Optional[torch.Tensor]:
+        """Return the fused draft token chain, or None to use native draft."""
+        return None
 
     def run_draft_extend(
         self,
