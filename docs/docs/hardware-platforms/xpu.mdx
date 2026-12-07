@@ -182,7 +182,6 @@ configurations, so you can omit `--attention-backend` for them. These
 configurations default to `triton` instead, because the XPU kernels do not serve
 them:
 
-- MLA models and speculative decoding.
 - A quantized KV cache, including one the checkpoint asks for under
   `--kv-cache-dtype auto`.
 - Head dimensions outside `{64, 80, 96, 128, 192, 256, 512}`, asymmetric K/V
@@ -195,6 +194,10 @@ them:
 - `--page-size 1` together with CUDA graph capture.
 - `--enable-unified-memory` or `--enable-page-major-kv-layout`.
 - Grok's attention temperature scaling.
+
+MLA models and speculative decoding also default to `triton`, but the XPU kernels
+do serve them: `--attention-backend intel_xpu` runs DeepSeek-V2-Lite and the
+Qwen3.5 NEXTN draft on them.
 
 Naming `intel_xpu` explicitly still forces it. `--enable-deterministic-inference`
 picks a backend earlier, but applies the same list.
