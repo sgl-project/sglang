@@ -98,6 +98,11 @@ on:
         required: false
         type: boolean
         default: false
+      build_pr_image:
+        description: 'Build rocm10 images from docker/rocm.Dockerfile at this ref and run the tests on them (automatic on a PR that changes the Dockerfile)'
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       rocm_version:
@@ -174,6 +179,8 @@ jobs:
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
       vlm: ${{ steps.filter.outputs.vlm }}
+      # The image under test is built from this change (build-pr-image), rocm10 only.
+      rocm_dockerfile: ${{ (steps.filter.outputs.rocm_dockerfile == 'true' || inputs.build_pr_image == true) && 'true' || 'false' }}
       continue_on_error: ${{ steps.set-continue-on-error.outputs.continue_on_error }}
       # Keep rocm10 on the twice-daily cadence. The 04:00 UTC schedules run
       # rocm724 on Saturday and rocm720 on Sunday. Dispatch/call inputs select one version
@@ -268,6 +275,8 @@ jobs:
               - "test/registered/kernels/**"
               - ".github/workflows/pr-test-amd.yml"
               - "docker/rocm.Dockerfile"
+            rocm_dockerfile:
+              - "docker/rocm.Dockerfile"
             vlm:
               - ".github/workflows/pr-test-amd.yml"
               - "scripts/ci/rerun_groups.py"
@@ -324,6 +333,87 @@ jobs:
       continue_on_error: true
     secrets: inherit
 
+  # =============================================== PR image ====================================================
+  # A change to docker/rocm.Dockerfile only reaches CI through the next nightly
+  # image, so without this job the PR is tested on an image that does not have
+  # it. Build both rocm10 images from the change, push them under a pr-ci- tag,
+  # and point every GPU job at them (AMD_CI_PR_IMAGE_PREFIX). If the build
+  # fails, the GPU jobs do not run and pr-test-amd-finish fails.
+  build-pr-image:
+    name: ${{ format('build-pr-image ({0})', matrix.image_arch) }}
+    needs: [check-changes, call-gate]
+    if: |
+      always() && !cancelled() &&
+      needs.check-changes.result == 'success' &&
+      (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') &&
+      needs.call-gate.outputs.opted-in != 'false' &&
+      needs.check-changes.outputs.rocm_dockerfile == 'true' &&
+      needs.check-changes.outputs.rocm_versions == '["rocm10"]' &&
+      !inputs.amd_ci_image
+    runs-on: amd-docker-scale
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # BUILD_UTLX=1 fails on gfx942-rocm1000; same settings as release-docker-amd-rocm10.yml.
+          - gpu_arch: gfx942-rocm1000
+            image_arch: mi30x
+            build_utlx: 0
+          - gpu_arch: gfx950-rocm1000
+            image_arch: mi35x
+            build_utlx: 1
+    outputs:
+      image_prefix: ${{ steps.tag.outputs.image_prefix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_head_sha || inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          # Full history so setuptools_scm can version the copied source.
+          fetch-depth: 0
+
+      - name: Check Docker Hub credentials
+        run: |
+          if [[ -z "${DOCKERHUB_AMD_TOKEN}" ]]; then
+            echo "::error::This change edits docker/rocm.Dockerfile, so its tests must run on an image built from it, but this run has no Docker Hub credentials to push one (a pull request from a fork gets no secrets). A maintainer can run PR Test (AMD) from the Actions tab with pr_head_sha=$(git rev-parse HEAD) and build_pr_image checked."
+            exit 1
+          fi
+
+      - name: Set image tag
+        id: tag
+        run: |
+          prefix="rocm/sgl-dev:pr-ci-$(git rev-parse --short=12 HEAD)-rocm10"
+          echo "image_prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=${prefix}-${{ matrix.image_arch }}" >> "$GITHUB_ENV"
+
+      - name: Login to Docker Hub (AMD)
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_AMD_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_AMD_TOKEN }}
+
+      - name: Build image from this change
+        run: |
+          # BRANCH_TYPE=local installs this checkout, not a clone of main.
+          docker build . \
+            -f docker/rocm.Dockerfile \
+            --build-arg BRANCH_TYPE=local \
+            --build-arg BUILD_TYPE=all \
+            --build-arg "GPU_ARCH=${{ matrix.gpu_arch }}" \
+            --build-arg "BUILD_UTLX=${{ matrix.build_utlx }}" \
+            --build-arg ENABLE_MORI=1 \
+            --build-arg ENABLE_NIXL=1 \
+            --build-arg UBUNTU_MIRROR=https://archive.ubuntu.com \
+            -t "${IMAGE}"
+
+      - name: Push image
+        run: docker push "${IMAGE}"
+
+      - name: Remove local image
+        if: always()
+        run: docker image rm "${IMAGE}" || true
+
   # =============================================== sgl-kernel ====================================================
   base-a-sgl-kernel-unit-test-amd:
     name: ${{ format('base-a-sgl-kernel-unit-test-amd ({0}, linux-{1}-1gpu-sglang)', matrix.rocm_version, inputs.runner_arch || 'mi300') }}
@@ -331,7 +421,9 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -343,6 +435,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -386,7 +479,9 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -398,6 +493,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -424,7 +520,9 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -436,6 +534,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -459,7 +558,9 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3]
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -471,6 +572,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -493,7 +595,9 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -505,6 +609,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -551,7 +656,9 @@ jobs:
 
   base-b-test-1-gpu-small-amd:
     name: ${{ format('base-b-test-1-gpu-small-amd ({0}, linux-{1}-1gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       always() &&
       (
@@ -562,6 +669,7 @@ jobs:
           ((needs.check-changes.outputs.main_package == 'true') || (needs.check-changes.outputs.sgl_kernel == 'true'))
         )
       )
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -588,7 +696,9 @@ jobs:
   # VLM-only code (the vlm filter); with main_package, base-b-test-1-gpu-small-amd runs them.
   vlm-test-1-gpu-small-amd:
     name: ${{ format('vlm-test-1-gpu-small-amd ({0}, linux-{1}-1gpu-sglang)', matrix.rocm_version, inputs.runner_arch || 'mi300') }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -602,6 +712,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       matrix:
@@ -635,7 +746,9 @@ jobs:
   # another workflow, and pr_head_sha dispatches stay on linux-mi35x-gpu-1.
   base-b-test-1-gpu-small-amd-mi35x:
     name: ${{ format('base-b-test-1-gpu-small-amd-mi35x ({0}, {1})', matrix.rocm_version, matrix.runner) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() &&
       (
@@ -647,6 +760,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       matrix:
@@ -702,7 +816,9 @@ jobs:
 
   base-b-test-1-gpu-large-amd:
     name: ${{ format('base-b-test-1-gpu-large-amd ({0}, linux-{1}-1gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       always() &&
       (
@@ -713,6 +829,7 @@ jobs:
           ((needs.check-changes.outputs.main_package == 'true') || (needs.check-changes.outputs.sgl_kernel == 'true'))
         )
       )
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -737,7 +854,9 @@ jobs:
 
   base-b-test-2-gpu-large-amd:
     name: ${{ format('base-b-test-2-gpu-large-amd ({0}, linux-{1}-2gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       always() &&
       (
@@ -748,6 +867,7 @@ jobs:
           ((needs.check-changes.outputs.main_package == 'true') || (needs.check-changes.outputs.sgl_kernel == 'true'))
         )
       )
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -772,7 +892,9 @@ jobs:
 
   multimodal-gen-test-1-gpu-amd:
     name: ${{ format('multimodal-gen-test-1-gpu-amd ({0}, linux-{1}-1gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -784,6 +906,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -923,7 +1046,9 @@ jobs:
 
   multimodal-gen-test-2-gpu-amd:
     name: ${{ format('multimodal-gen-test-2-gpu-amd ({0}, linux-{1}-2gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() && !cancelled() &&
       (
@@ -935,6 +1060,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -1100,7 +1226,9 @@ jobs:
 
   base-c-test-4-gpu-amd:
     name: ${{ format('base-c-test-4-gpu-amd ({0}, linux-{1}-4gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() &&
       (
@@ -1112,6 +1240,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       matrix:
@@ -1151,7 +1280,7 @@ jobs:
 
   base-c-test-large-8-gpu-amd:
     name: ${{ format('base-c-test-large-8-gpu-amd ({0}, linux-{1}-8gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, build-pr-image]
     if: |
       (always() &&
       (
@@ -1163,7 +1292,9 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
       RUNNER_LABELS: ${{ format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
     strategy:
       fail-fast: false
@@ -1201,7 +1332,9 @@ jobs:
   # workflow, and pr_head_sha dispatches stay on linux-mi35x-gpu-8.
   base-c-test-large-8-gpu-amd-mi35x:
     name: ${{ format('base-c-test-large-8-gpu-amd-mi35x ({0}, {1}, {2})', matrix.rocm_version, matrix.runner, matrix.part) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       (always() &&
       (
@@ -1213,6 +1346,7 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       matrix:
@@ -1272,7 +1406,9 @@ jobs:
   # =============================================== Disaggregation ====================================================
   base-b-disaggregation-test-large-8-gpu-amd-mi35x:
     name: ${{ format('base-b-disaggregation-test-large-8-gpu-amd-mi35x ({0}, {1})', matrix.rocm_version, matrix.runner) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, build-pr-image]
+    env:
+      AMD_CI_PR_IMAGE_PREFIX: ${{ needs.build-pr-image.outputs.image_prefix }}
     if: |
       always() &&
       (
@@ -1283,6 +1419,7 @@ jobs:
           ((needs.check-changes.outputs.main_package == 'true') || (needs.check-changes.outputs.sgl_kernel == 'true'))
         )
       )
+      && needs.build-pr-image.result != 'failure' && needs.build-pr-image.result != 'cancelled'
     strategy:
       fail-fast: false
       matrix:
@@ -1424,6 +1561,7 @@ jobs:
       [
         call-gate,
         check-changes,
+        build-pr-image,
 
         base-a-sgl-kernel-unit-test-amd,
         base-a-sgl-kernel-unit-test-2-gpu-amd,
