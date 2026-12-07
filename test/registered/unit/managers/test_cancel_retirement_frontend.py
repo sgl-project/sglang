@@ -550,6 +550,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 "abort_message",
                 "weight_versions",
                 "prefill_weight_versions",
+                "from_non_owner",
             ),
         )
 
