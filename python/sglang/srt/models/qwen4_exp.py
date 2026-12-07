@@ -16,6 +16,7 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -108,7 +109,14 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+    logger,
+)
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1674,6 +1682,29 @@ class _HCNorms:
     output: Optional[torch.Tensor] = None
 
 
+def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
+    if not x.is_cuda or head_dim & (head_dim - 1) or head_dim % 16:
+        return False
+    if _is_cuda:
+        return torch.cuda.get_device_capability(x.device) >= (8, 9)
+    return is_gfx95_supported()
+
+
+def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    if not _fused_kv_fp4_supported(x, head_dim):
+        return fake_quant_compressed_kv(x)
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+
+    return rope_tail_fake_quant_fp4(
+        x.view(x.shape[0], x.shape[1] // head_dim, head_dim),
+        None,
+        0,
+        compressed_kv=True,
+    ).view(x.shape)
+
+
 def _has_ple(layer_id, config) -> bool:
     return (layer_id + 1) in config.ple_layer_ids
 
@@ -2069,6 +2100,7 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.kv_fp4_quant = config.kv_fp4_quant
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2188,6 +2220,9 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if self.kv_fp4_quant:
+            k = _kv_fp4_round_trip(k, self.head_dim)
+            v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
