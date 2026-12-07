@@ -143,6 +143,13 @@ def test_rounding_error_is_one_e4m3_step():
     rms = (y.float() - x.float()).pow(2).mean().sqrt() / x.float().pow(2).mean().sqrt()
     assert rms < 0.03, rms
     assert torch.equal(_round_trip((torch.zeros_like(x),))[0], torch.zeros_like(x))
+    # Rows whose amax / 448 flushes to 0 under FTZ must stay finite.
+    tiny = torch.zeros(1, 2, 2, 128, device="cuda", dtype=torch.bfloat16)
+    tiny[0, 0, 0, 0] = 1e-37
+    tiny[0, 1, 0, 0] = -torch.finfo(torch.bfloat16).smallest_normal
+    (tiny_out,) = _round_trip((tiny,))
+    assert torch.isfinite(tiny_out).all()
+    assert (tiny_out.float() - tiny.float()).abs().max() < 1e-30
 
 
 if __name__ == "__main__":
