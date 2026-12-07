@@ -111,6 +111,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
         head_group_num: int = 1,
         page_unified_layout=None,
         host_token_capacity: int | None = None,
+        io_backend: str = "kernel",
     ):
         if layout not in _SUPPORTED_FP4_LAYOUTS:
             raise NotImplementedError(
@@ -148,6 +149,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             head_group_num=head_group_num,
             page_unified_layout=page_unified_layout,
             host_token_capacity=host_token_capacity,
+            io_backend=io_backend,
         )
         self._init_scale_buffers(k_scales, v_scales)
         recipes = tuple(
@@ -283,12 +285,18 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             self._transfer_device,
             host_memory_registered=self.pin_memory,
         )
-        self.can_use_scale_jit = (_is_cuda or _is_hip) and all(
-            size <= TMA_STAGE_BYTES and can_use_hicache_jit_kernel(element_size=size)
-            for size in (self.k_sf_page_bytes, self.v_sf_page_bytes)
+        self.can_use_scale_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and all(
+                size <= TMA_STAGE_BYTES
+                and can_use_hicache_jit_kernel(element_size=size)
+                for size in (self.k_sf_page_bytes, self.v_sf_page_bytes)
+            )
         )
         if (
-            self.layout == "page_first"
+            self.io_backend == "kernel"
+            and self.layout == "page_first"
             and self.can_use_write_back_jit
             and all(
                 can_use_write_back_jit_kernel(element_size=size)

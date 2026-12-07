@@ -727,6 +727,60 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             host_a.destroy()
             host_b.destroy()
 
+    def test_direct_io_backend_forwarded_and_skips_scale_jit_probes(self):
+        from sglang.srt.mem_cache.pool_host import mha_fp4
+
+        info = _make_fp4_buffer_info()
+        with (
+            mock.patch.object(mha_fp4, "_is_cuda", True),
+            mock.patch.object(
+                mha_fp4, "can_use_hicache_jit_kernel", return_value=True
+            ) as jit_probe,
+            mock.patch.object(
+                mha_fp4, "can_use_write_back_jit_kernel", return_value=True
+            ) as wb_probe,
+        ):
+            direct_host = MHATokenToKVPoolFP4Host(
+                info,
+                1.0,
+                0,
+                PAGE_SIZE,
+                "page_first",
+                pin_memory=False,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=LAYER_NUM,
+                io_backend="direct",
+            )
+            try:
+                self.assertEqual(direct_host.io_backend, "direct")
+                self.assertFalse(direct_host.can_use_scale_jit)
+                self.assertFalse(direct_host.scale_can_use_write_back_jit)
+                self.assertIsNone(direct_host.k_scale_staging)
+                jit_probe.assert_not_called()
+                wb_probe.assert_not_called()
+            finally:
+                direct_host.destroy()
+
+            kernel_host = MHATokenToKVPoolFP4Host(
+                info,
+                1.0,
+                0,
+                PAGE_SIZE,
+                "page_first",
+                pin_memory=False,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=LAYER_NUM,
+                io_backend="kernel",
+            )
+            try:
+                self.assertEqual(kernel_host.io_backend, "kernel")
+                self.assertTrue(kernel_host.can_use_scale_jit)
+                self.assertEqual(jit_probe.call_count, 2)
+            finally:
+                kernel_host.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
