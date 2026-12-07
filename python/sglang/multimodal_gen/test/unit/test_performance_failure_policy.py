@@ -92,6 +92,8 @@ def test_e2e_only_does_not_require_stage_metrics(monkeypatch, generate_baseline)
         "multimodal_gen/test/server/test_server_utils.py: AssertionError",
         "Consistency check failed for example\nTimeoutError",
         "[performance] Validation failed\nConsistency check failed for example",
+        "[performance] Validation failed\nAudio consistency check failed for example",
+        "[consistency] Frame shape mismatch\n[performance] Validation failed",
     ],
 )
 def test_validation_failures_are_not_retryable(output):

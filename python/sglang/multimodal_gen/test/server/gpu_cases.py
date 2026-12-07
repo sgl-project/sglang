@@ -667,6 +667,8 @@ if not current_platform.is_hip():
                 model_path=DEFAULT_WAN_2_1_T2V_1_3B_MODEL_NAME_FOR_TEST,
                 lora_path="Cseti/Wan-LoRA-Arcane-Jinx-v1",
                 extras=[
+                    "--lora-weight-name",
+                    "664463-csetiarcane-Nfj1nx-e15-e7-s5070-ipv.safetensors",
                     "--lora-merge-mode",
                     "dynamic",
                     # layerwise offload leaves placeholder weights, which keep

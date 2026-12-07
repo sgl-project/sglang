@@ -207,9 +207,7 @@ def test_each_request_failure_fails_case(harness, monkeypatch, bad_request, fail
     expected_requests = bad_request + 1 if terminal else 2
     assert generate.call_count == expected_requests
     assert all(call.args[0] is ctx for call in generate.call_args_list)
-    expected_consistency = (
-        bad_request if terminal else (1 if failure == "generation" else 2)
-    )
+    expected_consistency = expected_requests - (failure == "generation")
     assert runner._validate_consistency.call_count == expected_consistency
     # Even failed performance measurements must survive in the report.
     expected = [
@@ -218,6 +216,17 @@ def test_each_request_failure_fails_case(harness, monkeypatch, bad_request, fail
         if failure != "generation" or i != bad_request
     ]
     assert [r["request_index"] for r in runner._perf_results] == expected
+
+
+def test_failed_quality_is_not_hidden_by_slow_request(harness, monkeypatch):
+    runner, case = harness
+    record = _perf_record()
+    record.total_duration_ms = 10000
+    monkeypatch.setattr(runner, "run_and_collect", Mock(return_value=(record, b"bad")))
+    runner._validate_consistency.side_effect = AssertionError("wrong pixels")
+    with pytest.raises(pytest.fail.Exception) as exc:
+        runner.test_diffusion_generation(case, SimpleNamespace(load_time_ms=100))
+    assert "wrong pixels" in str(exc.value) and "[performance]" in str(exc.value)
 
 
 def test_both_requests_pass(harness, monkeypatch):
