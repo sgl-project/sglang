@@ -1857,6 +1857,7 @@ class USPAttention(nn.Module):
             or get_ring_parallel_world_size() > 1
             or self.enable_packed_qkv_input_a2a
             or get_request_skip_softmax_params() is not None
+            or ulysses_fp8_exchange.request_wants_fp8_exchange()
         ):
             return None
         ctx_attn_metadata = get_forward_context().attn_metadata
