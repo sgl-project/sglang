@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use tch::{Kind, Tensor};
 
 use crate::cache_action::{
-    FreeComponentHostSlot, FreeDeviceKVFullOnly, RebuildFullToSwaMapping, RecoverSwaWithLockedFull,
-    SwaRebuild,
+    DeviceFrees, FreeComponentHostSlot, FreeDeviceKVFullOnly, RebuildFullToSwaMapping,
+    RecoverSwaWithLockedFull, SwaRebuild,
 };
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family, SWA};
@@ -686,7 +686,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -704,7 +704,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             device_frees
                 .entry(ct)
                 .or_default()
-                .push(node.device_value(FULL).shallow_clone());
+                .push(node.device_value(FULL).shallow_clone().into());
             freed = tree_core.component_reclaimable_value_len_(node_id, SWA);
             let _ = tree_core.arena.node_mut(node_id).take_device_value(SWA);
             tree_core.dec_evictable_size(SWA, freed);
@@ -756,7 +756,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -865,7 +865,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -1306,7 +1306,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
         params: &DecLockRefParams,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {

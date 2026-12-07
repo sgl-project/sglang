@@ -873,11 +873,18 @@ class TestRotationBaseFreeNoHostSync(CustomTestCase):
                 self.assertEqual(alloc.class_free_page_counts(), [32] * N)
                 alloc.debug_check_classes()
 
-    def test_loc_derived_free_syncs(self):
-        # Control: the check above catches the sync of the untyped path.
+    def test_untyped_device_free_raises(self):
+        # Splitting device pages by their owners would read the class counts
+        # back; a device free without a rotation base fails instead.
         alloc, row = self._row(need_sort=False)
-        with self.assertRaises(RuntimeError), self._sync_debug_error():
-            alloc.free_segment(row, start_pos=0)
+        before = alloc.class_free_page_counts()
+        for free in (
+            lambda: alloc.free_segment(row, start_pos=0),
+            lambda: alloc.free(row),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "rotation base"):
+                free()
+        self.assertEqual(alloc.class_free_page_counts(), before)
 
 
 class TestEvictUntilAllocatable(CustomTestCase):
@@ -2435,6 +2442,111 @@ class TestRotationPhase(_TreeCoreBackendCase):
         self.assertEqual(self._phase(tree, list(range(8))), 2)
         self.assertEqual(self._phase(tree, list(range(12))), 2 + 2)
         self.assertEqual(self._phase(tree, probe), 2 + 2)
+
+
+def _sharded_unified_tree(device="cpu", pages_per_rank=8):
+    """A UnifiedRadixCache over the sharded allocator; the tree core comes
+    from the backend override."""
+    allocator = _make_allocator(pages_per_rank=pages_per_rank, device=device)
+    tree = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=ReqToTokenPool(
+                size=8, row_width=256, device=device, enable_memory_saver=False
+            ),
+            token_to_kv_pool_allocator=allocator,
+            page_size=PS,
+            eviction_policy="lru",
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+        )
+    )
+    return tree, allocator
+
+
+@contextmanager
+def _spy_free_pages(allocator):
+    """Record (pages, start class) for every page run the allocator frees."""
+    freed = []
+    real_free_pages = allocator._free_pages
+
+    def spy(pages, start_class=None):
+        freed.append((len(pages), start_class))
+        return real_free_pages(pages, start_class)
+
+    with unittest.mock.patch.object(allocator, "_free_pages", side_effect=spy):
+        yield freed
+
+
+@contextmanager
+def _sync_debug_error(device):
+    if device != "cuda":
+        yield
+        return
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
+    """The tree's own frees (an insert's duplicate pages, evicted values) carry
+    their first page's rotation phase, so the sharded allocator returns every
+    page to its owner class without reading anything back."""
+
+    def _insert_and_evict(self, device):
+        tree, allocator = _sharded_unified_tree(device)
+        base = 1
+        first = list(range(3 * PS))
+        _insert(
+            tree,
+            first,
+            rotation_base=base,
+            value=_alloc_extend(allocator, 0, 3 * PS, rotation_base=base),
+        )
+        # A second request computed the first two pages again under the same
+        # base and adds one of its own: its insert splits the cached node and
+        # frees the request's two duplicate pages.
+        second = first[: 2 * PS] + [7] * PS
+        row = _alloc_extend(allocator, 0, 3 * PS, rotation_base=base)
+        with _spy_free_pages(allocator) as freed, _sync_debug_error(device):
+            _insert(tree, second, rotation_base=base, value=row)
+            dup_frees = list(freed)
+            tree.evict_for_alloc(KVDemand(full_tokens=allocator.size))
+        # Duplicates start at position-page 0 of a base-1 chain: class 1.
+        self.assertEqual(dup_frees, [(2, 1)])
+        # The two 1-page leaves sit at position-page 2 (class 3); their
+        # shared 2-page parent at position-page 0 (class 1).
+        self.assertEqual(sorted(freed), [(1, 3), (1, 3), (2, 1), (2, 1)])
+        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
+        allocator.debug_check_classes()
+
+    def test_tree_frees_type_pages_by_rotation_phase(self):
+        self._insert_and_evict("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_tree_frees_issue_no_host_sync(self):
+        self._insert_and_evict("cuda")
+
+
+class TestShardedLinkerLoadAbort(CustomTestCase):
+    def test_abort_frees_the_load_slots_by_their_start_owner(self):
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            ExternalLinkerLoadPhase,
+        )
+
+        tree, allocator = _sharded_unified_tree()
+        slots = allocator.alloc_cyclic(start_class=3, need_size=2 * PS)
+        transfer = PoolTransfer(name=PoolName.KV, device_indices=slots, start_owner=3)
+        full = tree.components[ComponentType.FULL]
+        with _spy_free_pages(allocator) as freed:
+            full.update_external_linker_load(
+                ExternalLinkerLoadPhase.ABORT, None, transfer, transfer, 2 * PS
+            )
+        self.assertEqual(freed, [(2, 3)])
+        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
 
 
 class TestGatherWaitsForLayerLoad(CustomTestCase):

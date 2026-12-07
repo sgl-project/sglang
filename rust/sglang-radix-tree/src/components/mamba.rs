@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use tch::Tensor;
 
-use crate::cache_action::{FreeComponentHostSlot, MambaEvictExcessPathStates};
+use crate::cache_action::{DeviceFrees, FreeComponentHostSlot, MambaEvictExcessPathStates};
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family, MAMBA};
 use crate::node::ChildKeyType;
@@ -193,7 +193,7 @@ impl MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         cost: (f64, f64),
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -230,7 +230,7 @@ impl MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         x: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -482,7 +482,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tail_node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -567,7 +567,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -580,10 +580,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         // Device layer
         if target.contains(EvictLayer::Device) && node.has_device_value(MAMBA) {
             freed = tree_core.component_reclaimable_value_len_(node_id, MAMBA);
-            device_frees
-                .entry(ct)
-                .or_default()
-                .push(tree_core.arena.node_mut(node_id).take_device_value(MAMBA));
+            device_frees.entry(ct).or_default().push(
+                tree_core
+                    .arena
+                    .node_mut(node_id)
+                    .take_device_value(MAMBA)
+                    .into(),
+            );
             tree_core.dec_evictable_size(MAMBA, freed);
         }
 
@@ -638,7 +641,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -1021,7 +1024,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {

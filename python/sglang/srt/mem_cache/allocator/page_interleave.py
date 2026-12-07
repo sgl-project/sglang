@@ -88,6 +88,11 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         # PageShardSpec (None only in unit tests): carries the assembly
         # scratch capacities the PrefillAdder gates batch admission on.
         self.shard_spec = shard_spec
+        # A device free must carry its chain's rotation base: splitting the
+        # pages by their loc-derived owners reads the per-class counts back, a
+        # host sync behind the queued GPU work. The CPU host-slot pool (HiCache)
+        # still splits by owner; there the read is no device sync.
+        self.typed_frees_only = torch.device(device).type != "cpu"
         super().__init__(
             size * shard_size,
             page_size=physical_page_size,
@@ -386,6 +391,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
+        self._check_untyped_free()
 
         if self.free_group is not None:
             # Match the base allocator's ownership contract: callers may
@@ -413,9 +419,12 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         ``torch.unique``. Contract (base): a page is freed by only one call
         per group. ``rotation_base`` is the row's host chain rotation base;
         with it the owners are known without a host sync (see _free_pages).
+        Device pools require it.
         """
         if free_index.numel() == 0:
             return
+        if rotation_base is None:
+            self._check_untyped_free()
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
         # Integer division copies, so a group holds no req_to_token view.
@@ -436,6 +445,15 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             self.free_page_ids_group.append(page_ids)
             return
         self._free_pages(page_ids)
+
+    def _check_untyped_free(self) -> None:
+        if self.typed_frees_only:
+            raise NotImplementedError(
+                "PageInterleavePoolAllocator frees device pages by their chain's "
+                "rotation base (free_segment(..., rotation_base=...)); splitting "
+                "them by their owners would read the class counts back from the "
+                "device, a host sync"
+            )
 
     def free_segments(self, segments, *, rotation_base: Optional[int] = None):
         for free_index, start_pos in self._page_disjoint(segments):

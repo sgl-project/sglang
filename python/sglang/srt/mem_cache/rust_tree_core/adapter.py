@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     RecoverSWAWithLockedFull,
     SWARebuild,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import (
     BASE_COMPONENT_TYPE,
@@ -213,11 +214,19 @@ class _CoreIds:
         return ComponentType(core_id) if tree_id is None else tree_id
 
 
+def _device_free_item(item):
+    """A device value the binding frees: a bare tensor, or a (slots, rotation
+    phase) pair under logical-page KV sharding."""
+    if isinstance(item, tuple):
+        return device_kv_slots(*item)
+    return item
+
+
 def _cache_action_from_tagged(action: tuple, ids: _CoreIds) -> CacheAction:
     """Build the Python CacheAction for one of the binding's tagged tuples."""
     tag = action[0]
     if tag == "free_device_kv":
-        return FreeDeviceKV(indices=list(action[1]))
+        return FreeDeviceKV(indices=[_device_free_item(item) for item in action[1]])
     if tag == "free_device_kv_full_only":
         return FreeDeviceKVFullOnly(indices=list(action[1]), tree_owned=action[2])
     if tag == "backup_kv":
@@ -487,7 +496,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         for component, delta in binding_result.tracker.items():
             result.tracker[self._ids.tree(component)] = delta
         for component, tensors in binding_result.new_device_frees.items():
-            result.device_frees[self._ids.tree(component)].extend(tensors)
+            result.device_frees[self._ids.tree(component)].extend(
+                map(_device_free_item, tensors)
+            )
         for component, tensors in binding_result.new_host_frees.items():
             result.host_frees[self._ids.tree(component)].extend(tensors)
         result.cache_actions.extend(
@@ -791,7 +802,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             _dec_lock_ref_params_to_binding(self._bindings, params, self._ids),
         )
         for component, tensors in new_device_frees.items():
-            result.device_frees[self._ids.tree(component)].extend(tensors)
+            result.device_frees[self._ids.tree(component)].extend(
+                map(_device_free_item, tensors)
+            )
         for component, tensors in new_host_frees.items():
             result.host_frees[self._ids.tree(component)].extend(tensors)
         result.cache_actions.extend(self._cache_actions_from_tagged(actions))
@@ -807,7 +820,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             node_id, _dec_lock_ref_params_to_binding(self._bindings, params, self._ids)
         )
         for component, tensors in new_device_frees.items():
-            result.device_frees[self._ids.tree(component)].extend(tensors)
+            result.device_frees[self._ids.tree(component)].extend(
+                map(_device_free_item, tensors)
+            )
         for component, tensors in new_host_frees.items():
             result.host_frees[self._ids.tree(component)].extend(tensors)
         result.cache_actions.extend(self._cache_actions_from_tagged(actions))
@@ -1084,7 +1099,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> None:
         binding_result = self._binding.evict_excess_path_states(tail_node_id)
         for component, tensors in binding_result.new_device_frees.items():
-            device_frees[self._ids.tree(component)].extend(tensors)
+            device_frees[self._ids.tree(component)].extend(
+                map(_device_free_item, tensors)
+            )
         for component, tensors in binding_result.new_host_frees.items():
             host_frees[self._ids.tree(component)].extend(tensors)
         cache_actions.extend(

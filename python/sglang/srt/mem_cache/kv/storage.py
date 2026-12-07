@@ -498,16 +498,21 @@ class KVStorage:
         """Give back rows `take_units` handed out."""
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         """Give back a sub-pool's rows the tree held, as page-exact segments of
         owner token ids: the owner's rows alone, or a window's rows of those
-        token ids."""
+        token ids. A unified pool has no owner classes and ignores
+        ``rotation_base``."""
         if sub_pool in self._allocator.window_allocators:
             self._allocator.free_window_segment(sub_pool, ids, start_pos=0)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         """Give back every sub-pool's rows of these owner token ids."""
         self._allocator.free_segment(ids, start_pos=0)
 

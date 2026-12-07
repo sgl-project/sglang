@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -680,9 +681,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self.node_by_id(node_id).rotation_base
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
+        return self.node_rotation_phase(self.node_by_id(node_id))
+
+    def node_rotation_phase(self, node: UnifiedTreeNode) -> Optional[int]:
         """Logical-page KV sharding: rotation_base plus the node's first
-        position-page (host backups draw slots of the same owners)."""
-        node = self.node_by_id(node_id)
+        position-page (host backups draw slots of the same owners, and a free
+        of its device value types its pages by it)."""
         if node.rotation_base is None:
             return None
         prefix_len = 0
@@ -1556,7 +1560,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     FreeDeviceKVFullOnly([dup[:swa_already_freed]])
                 )
             if swa_already_freed < dup.numel():
-                state.pending_actions.append(FreeDeviceKV([dup[swa_already_freed:]]))
+                # The duplicates are the request's own pages, allocated under
+                # the insert's rotation base.
+                rotation_phase = None
+                if state.params.rotation_base is not None:
+                    rotation_phase = (
+                        state.params.rotation_base
+                        + (abs_start + swa_already_freed) // self.page_size
+                    )
+                state.pending_actions.append(
+                    FreeDeviceKV(
+                        [device_kv_slots(dup[swa_already_freed:], rotation_phase)]
+                    )
+                )
         self._finish_insert_walk_node(state, node, prefix_len)
 
     def _finish_insert_walk_node(

@@ -1,6 +1,8 @@
 //! Cache actions returned to the cache for execution.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::{Deref, DerefMut};
 
 use tch::Tensor;
 
@@ -56,10 +58,47 @@ macro_rules! impl_cache_action {
 }
 pub(crate) use impl_cache_action;
 
+/// A device value a tree step frees. Under logical-page KV sharding
+/// `rotation_phase` is the chain's rotation base plus the value's first
+/// position-page: page k of the value is owned by class
+/// `(rotation_phase + k) % shard_size`, so the cache frees it without reading
+/// the slots back. None without sharding.
+#[derive(Debug)]
+pub struct DeviceFree {
+    pub value: Tensor,
+    pub rotation_phase: Option<i64>,
+}
+
+impl From<Tensor> for DeviceFree {
+    fn from(value: Tensor) -> Self {
+        Self {
+            value,
+            rotation_phase: None,
+        }
+    }
+}
+
+impl Deref for DeviceFree {
+    type Target = Tensor;
+
+    fn deref(&self) -> &Tensor {
+        &self.value
+    }
+}
+
+impl DerefMut for DeviceFree {
+    fn deref_mut(&mut self) -> &mut Tensor {
+        &mut self.value
+    }
+}
+
+/// Device values a tree step frees, per component.
+pub type DeviceFrees = HashMap<ComponentType, Vec<DeviceFree>>;
+
 /// Duplicate device KV slices the cache frees after the insert.
 #[derive(Debug)]
 pub struct FreeDeviceKV {
-    pub indices: Vec<Tensor>,
+    pub indices: Vec<DeviceFree>,
 }
 
 /// Free the full side only, for a tombstoned node whose SWA peers are gone;

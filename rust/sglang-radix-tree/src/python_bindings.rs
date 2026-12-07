@@ -12,6 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use tch::{Kind, Tensor};
 
+use crate::cache_action::{DeviceFree, DeviceFrees};
 use crate::components::{ComponentSet, ComponentType, FULL, Family, MAMBA, SWA};
 use crate::node::{ChildKeyType, KeyQuery, MediaToken};
 use crate::node::{KeyNamespaceRef, NodeAccessError, NodeId, TreeCoreRuntimeError};
@@ -386,6 +387,29 @@ fn comp_xfers_from_args(
             ))
         })
         .collect()
+}
+
+/// A freed device value for Python: the tensor, or `(tensor, rotation_phase)`
+/// under logical-page KV sharding.
+fn device_free_to_py(py: Python<'_>, free: DeviceFree) -> PyResult<Py<PyAny>> {
+    match free.rotation_phase {
+        None => PyTensor(free.value).into_py_any(py),
+        Some(phase) => (PyTensor(free.value), phase).into_py_any(py),
+    }
+}
+
+/// Convert per-component freed device values into a Python dict keyed by
+/// component value.
+fn device_frees_to_py(py: Python<'_>, frees: DeviceFrees) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    for (ct, values) in frees {
+        let values = values
+            .into_iter()
+            .map(|free| device_free_to_py(py, free))
+            .collect::<PyResult<Vec<_>>>()?;
+        dict.set_item(component_type_to_u8(ct), values)?;
+    }
+    Ok(dict.unbind())
 }
 
 /// Convert per-component freed tensors into a Python dict keyed by component value.
@@ -1030,7 +1054,7 @@ impl HostEvictionResultBinding {
     fn from_eviction_step(py: Python<'_>, result: EvictionStepResult) -> PyResult<Self> {
         Ok(Self {
             tracker: tracker_to_py(result.tracker),
-            new_device_frees: frees_to_py(py, result.device_frees)?,
+            new_device_frees: device_frees_to_py(py, result.device_frees)?,
             new_host_frees: frees_to_py(py, result.host_frees)?,
             cache_actions: cache_actions_to_py(py, result.cache_actions)?,
         })
@@ -1382,7 +1406,7 @@ macro_rules! tree_core_methods {
                     })
                     .map_err(node_access_error)?;
                 Ok((
-                    frees_to_py(py, device_frees)?,
+                    device_frees_to_py(py, device_frees)?,
                     frees_to_py(py, host_frees)?,
                     cache_actions_to_py(py, cache_actions)?,
                 ))
@@ -1413,7 +1437,7 @@ macro_rules! tree_core_methods {
                     })
                     .map_err(node_access_error)?;
                 Ok((
-                    frees_to_py(py, device_frees)?,
+                    device_frees_to_py(py, device_frees)?,
                     frees_to_py(py, host_frees)?,
                     cache_actions_to_py(py, cache_actions)?,
                 ))
@@ -1554,7 +1578,7 @@ macro_rules! tree_core_methods {
                     made_progress,
                     unbacked_tokens: result.unbacked_tokens,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -1595,7 +1619,7 @@ macro_rules! tree_core_methods {
                     made_progress: true,
                     unbacked_tokens: result.unbacked_tokens,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -1621,7 +1645,7 @@ macro_rules! tree_core_methods {
                         .map(|backup| backup.into_py_tagged(py))
                         .transpose()?,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -2151,7 +2175,7 @@ macro_rules! tree_core_methods {
                     .map_err(tree_core_assertion_error)?;
                 Ok(DemoteResultBinding {
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -2175,7 +2199,7 @@ macro_rules! tree_core_methods {
                 });
                 Ok(HostEvictionResultBinding {
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -2193,7 +2217,7 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)?;
                 Ok(HostEvictionResultBinding {
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -2314,7 +2338,7 @@ macro_rules! tree_core_methods {
                 Ok(DropSubtreeResultBinding {
                     dropped,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
