@@ -347,6 +347,7 @@ class DSANPUIndexerMixin:
             and not (self.num_init_tokens or self.num_local_tokens)
             and getattr(backend, "use_fused_sparse_kv", False)
         )
+        use_packed_lim = use_fused_lim and backend.sparse_kv_manager.budget.packed_c8
 
         bs = q_lora.shape[0]
 
@@ -667,8 +668,10 @@ class DSANPUIndexerMixin:
                 if is_prefill
                 else block_table,
             )
+        # Each TP rank needs a LIM plan for every request in its resident KV pool.
         if (
-            attn_backend.use_decode_indexer_request_shard
+            not use_fused_lim
+            and attn_backend.use_decode_indexer_request_shard
             and not input_on_attn_tp_slices
         ):
             request_width = None
@@ -734,14 +737,27 @@ class DSANPUIndexerMixin:
                 manager = backend.sparse_kv_manager
                 metadata = backend.forward_metadata
                 layer_index = layer_id - manager.start_layer
+                scales = {}
+                if use_packed_lim:
+                    query, query_scale = _quantize_npu_indexer_activation(
+                        query,
+                        pool.indexer_hadamard_128,
+                        pool.index_k_store_dtype,
+                        pool.index_k_scale_dtype,
+                    )
+                    scales = {
+                        "query_scale": query_scale,
+                        "key_scale": pool.get_index_k_scale_buffer(layer_id),
+                    }
                 plan = manager.lim_adapter.select(
-                    query=q.view(-1, self.n_heads, self.head_dim),
+                    query=query,
                     weights=weights,
                     key=past_key_states,
                     block_table=block_table,
                     forward_batch=forward_batch,
                     slot_pool=manager.resident_pool.device_slot_map[layer_index],
                     reuse_metadata=metadata.sparse_kv_lim_plan is not None,
+                    **scales,
                 )
                 manager.prepare_copy_sfa_plan(plan)
                 metadata.sparse_kv_lim_plan = plan

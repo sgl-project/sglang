@@ -146,10 +146,14 @@ logger = logging.getLogger(__name__)
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Ascend PD slices the KV list positionally (index-K rides in it, not in
-    # StateType.DSA), so a compact layout would mis-slice PP>1 against PP=1.
+    # Ascend PP slicing assumes one index-K entry per model layer. PP=1,
+    # DCP=1 peers can transfer the same compact owner list without slicing.
     if _is_npu and get_disagg().disaggregation_mode != "null":
-        return False
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        parallel = get_parallel()
+        if not is_npu_arch35() or parallel.pp_size != 1 or parallel.attn_dcp_size != 1:
+            return False
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
@@ -2515,14 +2519,34 @@ class KVCacheConfigurator:
             )
         main_kv_packed = kv_capability is not None and kv_capability.main_kv_packed
         if main_kv_packed and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
-            # The sparse KV offload reads the main KV as separate unquantized
-            # latent and rope buffers; it has no packed-record path.
-            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
-            raise ValueError(
-                f"--kv-cache-dtype {requested} stores the DSA MLA KV as a packed "
-                "quantized record, which SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
-                "cannot read. Disable it or use --kv-cache-dtype bf16."
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+                get_sparse_kv_offload_mode,
             )
+
+            sparse_kv_offload_mode = get_sparse_kv_offload_mode(
+                model_config=self.model_config,
+                use_mla_backend=self.use_mla_backend,
+                is_draft_worker=self.is_draft_worker,
+            )
+            # Fused LIM/Copy-SFA supports only the arch35 FP8 C8 record. Its
+            # PD-prefill and draft workers intentionally keep a full KV pool,
+            # so their resolved offload mode is None rather than "fused".
+            keeps_full_kv = (
+                self.is_draft_worker or get_disagg().disaggregation_mode == "prefill"
+            )
+            packed_c8_supported = self.kv_cache_dtype == torch.float8_e4m3fn and (
+                sparse_kv_offload_mode == "fused"
+                or (sparse_kv_offload_mode is None and keeps_full_kv)
+            )
+            if not packed_c8_supported:
+                requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+                raise ValueError(
+                    f"--kv-cache-dtype {requested} stores the DSA MLA KV as a "
+                    "packed quantized record. SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
+                    "supports only the arch35 fp8_e4m3 C8 record with fused "
+                    "LIM/Copy-SFA; disable sparse KV offload or use "
+                    "--kv-cache-dtype bf16."
+                )
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8

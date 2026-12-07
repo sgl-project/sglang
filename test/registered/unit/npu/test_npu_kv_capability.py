@@ -43,6 +43,9 @@ try:
     )
     from sglang.srt.hardware_backend.npu.kv_capability import resolve_kv_capability
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
+        config as sparse_kv_config,
+    )
     from sglang.srt.layers.attention.dsa import dsa_npu_indexer
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
     from sglang.srt.mem_cache import kv_cache_configurator
@@ -433,11 +436,13 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         is_draft_worker=False,
         dcp_size=1,
         indexer_kv_cache_dtype=None,
+        disaggregation_mode="null",
+        pp_size=1,
     ):
         kvc = SimpleNamespace(
             modelslim_cache_layout=None,
             model_config=SimpleNamespace(
-                hf_config=None,
+                hf_config=_model_config("GlmMoeDsaForCausalLM").hf_config,
                 kv_lora_rank=KV_LORA_RANK,
                 qk_rope_head_dim=QK_ROPE_HEAD_DIM,
                 index_head_dim=INDEX_HEAD_DIM,
@@ -453,9 +458,22 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
                 kv_cache_dtype=requested, indexer_kv_cache_dtype=indexer_kv_cache_dtype
             ),
             device="cpu",
+            use_mla_backend=True,
         )
         kernel = SimpleNamespace(
             dsa_prefill_backend="ascend", dsa_decode_backend="ascend"
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode=disaggregation_mode,
+            enable_pd_role_switch=False,
+            disaggregation_transfer_backend="ascend",
+            disaggregation_decode_host_receive_threshold=1,
+        )
+        parallel = SimpleNamespace(
+            attn_dcp_size=dcp_size,
+            pp_size=pp_size,
+            attn_cp_size=1,
+            dcp_enabled=False,
         )
         with (
             get_context().override_server_args(page_size=4),
@@ -477,12 +495,30 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             patch.object(
                 kv_cache_configurator,
                 "get_disagg",
-                return_value=SimpleNamespace(disaggregation_mode="null"),
+                return_value=disagg,
             ),
             patch.object(
                 kv_cache_configurator,
                 "get_parallel",
-                return_value=SimpleNamespace(attn_dcp_size=dcp_size),
+                return_value=parallel,
+            ),
+            patch.object(sparse_kv_config, "is_npu", return_value=True),
+            patch.object(
+                sparse_kv_config,
+                "attention_backends",
+                return_value=("ascend", "ascend"),
+            ),
+            patch.object(sparse_kv_config, "get_disagg", return_value=disagg),
+            patch.object(sparse_kv_config, "get_parallel", return_value=parallel),
+            patch.object(
+                sparse_kv_config,
+                "get_schedule",
+                return_value=SimpleNamespace(max_running_requests=4),
+            ),
+            patch.object(
+                sparse_kv_config,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_algorithm="NONE"),
             ),
             patch.object(memory_pool_npu, "NPUMLATokenToKVPool") as pool_cls,
         ):
@@ -500,9 +536,9 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
         self.assertTrue(kwargs["kv_capability"].main_kv_packed)
 
-    def test_packed_record_rejects_the_sparse_kv_offload(self):
-        """The sparse KV offload reads separate unquantized latent and rope
-        buffers, whatever the one-byte dtype of the record."""
+    def test_legacy_sparse_kv_offload_rejects_packed_records(self):
+        """Legacy offload reads separate unquantized latent and rope buffers,
+        whatever the one-byte dtype of the packed record."""
         for dtype, requested, arch35 in (
             (FP8, "fp8_e4m3", True),
             (INT8, "int8", False),
@@ -511,6 +547,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             with (
                 self.subTest(dtype=dtype),
                 envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+                envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(False),
             ):
                 with self.assertRaisesRegex(
                     ValueError, "SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD"
@@ -518,6 +555,69 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
                     self._build_kwargs(dtype, is_dsa_model=True, requested=requested)
                 # An unpacked pool keeps the offload.
                 self._build_kwargs(torch.bfloat16, is_dsa_model=True)
+
+    def test_fused_offload_builds_the_arch35_packed_c8_pool(self):
+        """The real pool builder admits packed C8 only after the fused-mode
+        predicate validates the model, backend, role and parallel topology."""
+        self._use_npu(arch35=True)
+        with (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+        ):
+            kwargs = self._build_kwargs(FP8, is_dsa_model=True, requested="fp8_e4m3")
+
+        self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
+        self.assertTrue(kwargs["kv_capability"].main_kv_packed)
+
+    def test_fused_prefill_and_draft_roles_keep_the_full_packed_c8_pool(self):
+        """Fused offload is target-only: PD-prefill and draft roles resolve no
+        offload mode and retain their full packed C8 token pool."""
+        self._use_npu(arch35=True)
+        with (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+        ):
+            for disaggregation_mode, is_draft_worker in (
+                ("prefill", False),
+                ("null", True),
+            ):
+                with self.subTest(
+                    disaggregation_mode=disaggregation_mode,
+                    is_draft_worker=is_draft_worker,
+                ):
+                    kwargs = self._build_kwargs(
+                        FP8,
+                        is_dsa_model=True,
+                        requested="fp8_e4m3",
+                        disaggregation_mode=disaggregation_mode,
+                        is_draft_worker=is_draft_worker,
+                    )
+                    self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
+
+    def test_fused_env_does_not_bypass_pool_eligibility_validation(self):
+        self._use_npu(arch35=True)
+        with (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            self.assertRaisesRegex(ValueError, "PP=1"),
+        ):
+            self._build_kwargs(
+                FP8,
+                is_dsa_model=True,
+                requested="fp8_e4m3",
+                pp_size=2,
+            )
+
+    def test_fused_offload_still_rejects_the_arch22_int8_record(self):
+        """The new fused packed path is C8/FP8-only; arch22 INT8 remains a
+        valid full pool but is not a supported sparse-offload payload."""
+        self._use_npu(arch35=False)
+        with (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            self.assertRaisesRegex(ValueError, "arch35 fp8_e4m3 C8"),
+        ):
+            self._build_kwargs(INT8, is_dsa_model=True, requested="int8")
 
     def test_dcp_reads_the_fp8_record_but_not_the_int8_one(self):
         """DCP sparse attention reads the packed record through
@@ -764,6 +864,7 @@ class TestConfigureInt8KvCacheDtype(CustomTestCase):
 
 def _decode_forward_batch(out_cache_loc):
     mode = SimpleNamespace(
+        is_decode=lambda: True,
         is_extend=lambda: False,
         is_draft_extend_v2=lambda: False,
         is_target_verify=lambda: False,
@@ -985,7 +1086,7 @@ class _FakeWeightsProj:
 
 
 class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
-    def _run_indexer(self, pool):
+    def _run_indexer(self, pool, *, fused_manager=None):
         tokens, heads = 2, 4
         bf16 = torch.bfloat16
         indexer = SimpleNamespace(
@@ -1010,9 +1111,12 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
                 seq_lens=torch.tensor([5, 6], dtype=torch.int32),
                 actual_seq_lengths_q=None,
                 block_tables=torch.zeros(2, 4, dtype=torch.int32),
+                sparse_kv_lim_plan=None,
             ),
             is_draft_worker=False,
-            use_decode_indexer_request_shard=False,
+            use_decode_indexer_request_shard=fused_manager is not None,
+            use_fused_sparse_kv=fused_manager is not None,
+            sparse_kv_manager=fused_manager,
         )
         with (
             patch.object(
@@ -1022,10 +1126,12 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
             patch.object(
                 dsa_npu_indexer,
                 "get_parallel",
-                return_value=SimpleNamespace(dcp_enabled=False, attn_dcp_size=1),
+                return_value=SimpleNamespace(
+                    dcp_enabled=False, attn_dcp_size=1, attn_tp_size=4, attn_tp_rank=3
+                ),
             ),
         ):
-            DSANPUIndexerMixin.forward_npu(
+            return DSANPUIndexerMixin.forward_npu(
                 indexer,
                 x=torch.zeros(tokens, 8, dtype=bf16),
                 q_lora=torch.zeros(tokens, 16, dtype=bf16),
@@ -1033,6 +1139,23 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
                 forward_batch=_decode_forward_batch(self.out_cache_loc),
                 layer_id=0,
             )
+
+    def test_fused_lim_keeps_all_requests_on_each_tp_rank(self):
+        for dtype, packed in ((torch.bfloat16, False), (torch.float8_e4m3fn, True)):
+            with self.subTest(dtype=dtype):
+                manager = MagicMock()
+                manager.budget.packed_c8 = packed
+                manager.start_layer = 0
+                pool = _build_pool(dtype, arch35=packed)
+                result = self._run_indexer(pool, fused_manager=manager)
+                plan = manager.lim_adapter.select.return_value
+                manager.prepare_copy_sfa_plan.assert_called_once_with(plan)
+                self.assertIs(result, plan.source_ids)
+                args = manager.lim_adapter.select.call_args.kwargs
+                self.assertEqual(args["query"].shape[0], 2)
+                self.assertEqual(args["block_table"].shape[0], 2)
+                self.assertEqual("query_scale" in args, packed)
+                self.assertEqual("key_scale" in args, packed)
 
     def test_indexer_writes_and_reads_bf16_without_quantization(self):
         """A BF16 main KV without an indexer recipe uses the BF16 indexer."""
