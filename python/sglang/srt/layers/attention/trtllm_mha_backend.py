@@ -2050,12 +2050,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend_v2()
         )
-        # Verify runs the decode kernels, which take no causal flag.
-        if bidirectional and not uses_decode_kernel:
-            causal, window_left = self._bidirectional_mask(layer, forward_batch)
-        else:
-            causal = layer.attn_type != AttentionType.ENCODER_ONLY
-            window_left = layer.sliding_window_size
+        # Only the prefill kernels read the mask; the decode kernels take none.
+        if not uses_decode_kernel:
+            if bidirectional:
+                causal, window_left = self._bidirectional_mask(layer, forward_batch)
+            else:
+                causal = layer.attn_type != AttentionType.ENCODER_ONLY
+                window_left = layer.sliding_window_size
 
         q_scale = 1.0
         if uses_native_fp4:
