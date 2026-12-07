@@ -235,6 +235,10 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_error(self, selector: str = "all") -> Optional[str]:
+        if "draft" in _parse_runner_selector(selector):
+            error = getattr(self.draft_worker, "_draft_weight_update_error", None)
+            if error is not None:
+                return error
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):

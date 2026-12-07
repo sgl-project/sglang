@@ -182,6 +182,7 @@ def test_nextn_projection_and_fp8_gate_load(checkpoint):
 def test_unquantized_nextn_config_initializes(checkpoint, quantization):
     path = Path(checkpoint) / "config.json"
     data = json.loads(path.read_text())
+    del data["text_config"]["num_nextn_predict_layers"]
     if quantization == "absent":
         del data["quantization_config"]
     else:
@@ -191,6 +192,7 @@ def test_unquantized_nextn_config_initializes(checkpoint, quantization):
         _, draft = _load_target_and_nextn(checkpoint)
     assert draft.hf_config.architectures == ["BailingMoeForCausalLMNextN"]
     assert draft.hf_config.for_nextn_model and draft.hf_config.is_vl_nextn
+    assert draft.hf_config.num_nextn_predict_layers == 1
     assert draft.hf_config.full_attention_layer_ids == [0]
     assert draft.hf_quant_config == {}
     assert getattr(draft.hf_config, "quantization_config", None) is None

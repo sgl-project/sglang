@@ -1930,7 +1930,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             bucket = min(
                 size for size in prefill_cg.bs if size >= max(global_num_tokens)
             )
-            if model_runner.prefill_cuda_graph_runner.can_replay_dp_padding(
+            prefill_runner = model_runner.prefill_cuda_graph_runner
+            if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
                 dp_real_rows, bucket
             ):
                 dp_padding_mode = DpPaddingMode.MAX_LEN

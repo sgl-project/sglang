@@ -117,7 +117,7 @@ class TestDcpReplayMetadata(unittest.TestCase):
 class TestKdaReplayReductionRoute(unittest.TestCase):
     def test_dp_shared_bucket_rechecks_every_ranks_logical_tokens(self):
         from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
-        from sglang.srt.layers.dp_attention import DpPaddingMode
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
         from sglang.srt.model_executor import forward_batch_info as fbi
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -137,9 +137,18 @@ class TestKdaReplayReductionRoute(unittest.TestCase):
                 cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=[2, 8]))
             )
         )
-        for counts, admitted in (([2, 8], False), ([8, 2], False), ([5, 8], True)):
+        for counts, admitted, missing_runner in (
+            ([2, 8], False, False),
+            ([8, 2], False, False),
+            ([5, 8], True, False),
+            ([5, 8], False, True),
+        ):
+            runner.prefill_cuda_graph_runner = None if missing_runner else graph_runner
+            runner.is_draft_worker = missing_runner
             for rank, tokens in enumerate(counts):
-                with self.subTest(counts=counts, rank=rank):
+                with self.subTest(
+                    counts=counts, rank=rank, missing_runner=missing_runner
+                ):
                     # Both local votes pass before the all-gather resolves bucket 8.
                     self.assertTrue(
                         graph_runner.can_replay_locally(
@@ -179,10 +188,13 @@ class TestKdaReplayReductionRoute(unittest.TestCase):
                             prefill_graph_tolerates_sum_len=lambda: False,
                             _is_cpu=True,
                         ),
-                        patch.object(
-                            DpPaddingMode,
-                            "get_dp_padding_mode",
-                            return_value=DpPaddingMode.MAX_LEN,
+                        patch(
+                            "sglang.srt.layers.dp_attention.dp_gather_width",
+                            return_value=2,
+                        ),
+                        patch(
+                            "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                            return_value=MoeA2ABackend.NONE,
                         ),
                         patch.object(fbi.ForwardBatch, "_pad_inputs_to_size"),
                         patch(
@@ -190,7 +202,9 @@ class TestKdaReplayReductionRoute(unittest.TestCase):
                         ),
                     ):
                         batch.prepare_mlp_sync_batch(runner)
-                    self.assertEqual(batch.global_num_tokens_cpu, [8, 8])
+                    self.assertEqual(
+                        batch.global_num_tokens_cpu, [8, 8] if admitted else counts
+                    )
                     self.assertEqual(batch.can_run_dp_prefill_cuda_graph, admitted)
                     if not admitted:
                         self.assertFalse(graph_runner.can_run_graph(batch))

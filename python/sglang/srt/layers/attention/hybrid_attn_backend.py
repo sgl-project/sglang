@@ -57,11 +57,9 @@ class HybridAttnBackend(AttentionBackend):
     def window_capacity_children(self) -> list:
         return [self.prefill_backend, self.decode_backend]
 
-    @property
-    def requires_eager_metadata(self) -> bool:
-        return (
-            self.prefill_backend.requires_eager_metadata
-            or self.decode_backend.requires_eager_metadata
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self._select_backend(forward_mode).requires_eager_metadata_for(
+            forward_mode
         )
 
     @property

@@ -390,6 +390,14 @@ class TestPipelineDraftWeightRestriction(_WeightUpdaterManagerTestBase):
         self.assertEqual(first.weight_update_runners(), [])
         manager = self._manager(target, session=False)
         manager.draft_worker = first
+        for selector in ("draft", "all"):
+            result = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector=selector)
+            )
+            self.assertFalse(result.success)
+            self.assertEqual(result.message, reason)
+            self.assertIsNone(manager._session)
+        target.weight_updater.begin_weight_update.assert_not_called()
         result = manager.update_weights_from_disk(_request())
         self.assertFalse(result.success)
         self.assertEqual(result.message, reason)

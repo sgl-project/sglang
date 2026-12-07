@@ -313,6 +313,9 @@ class BailingMoeV3VLConfig(PretrainedConfig):
     def get_nextn_config(self):
         config = copy.deepcopy(self.text_config)
         config.architectures = ["BailingMoeForCausalLMNextN"]
+        config.num_nextn_predict_layers = max(
+            1, int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        )
         config.for_nextn_model = True
         config.is_vl_nextn = True
         quantization_config = getattr(self, "quantization_config", None)

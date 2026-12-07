@@ -201,6 +201,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _draft_weight_update_error = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -664,6 +665,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         error = pp.broadcast_object(error, src=pp.world_size - 1)
+        self._draft_weight_update_error = error
         if error is not None:
             self.model_runner.model._derived_weight_cache_error = error
 
@@ -900,7 +902,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     draft_width=self._proposer.query_token_num,
                     verify_width=self.verify_num_draft_tokens,
                 )
-                if plan.heterogeneous:
+                if plan.dspark_prefill_mask is not None:
                     return self._forward_dp_spec_prefill_coordination(
                         batch, plan, on_publish, pp_proxy_tensors
                     )

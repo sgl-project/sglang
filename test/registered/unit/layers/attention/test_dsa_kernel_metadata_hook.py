@@ -29,6 +29,7 @@ def test_custom_metadata_is_never_frozen_in_glue_graph(multistep):
     backend = (
         SimpleNamespace(
             requires_eager_metadata=False,
+            requires_eager_metadata_for=lambda mode: False,
             attn_backend_list=[child],
             init_forward_metadata_out_graph=child.init_forward_metadata_out_graph,
         )
@@ -37,7 +38,7 @@ def test_custom_metadata_is_never_frozen_in_glue_graph(multistep):
     )
     glue = MetadataGlueGraph("cpu")
     for requests in ([2, 0], [1, 3], [3, 2], [0, 1]):
-        glue.run(backend, SimpleNamespace(requests=requests), (2,))
+        glue.run(backend, SimpleNamespace(requests=requests, forward_mode=None), (2,))
     assert child.observed == [[2, 0], [1, 3], [3, 2], [0, 1]]
     assert glue.disabled
     assert not glue.is_captured((2,))

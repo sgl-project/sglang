@@ -8,6 +8,7 @@ token, and the grouped recurrent kernel otherwise. The grouped kernel binds
 """
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -113,6 +114,40 @@ class TestFlashInferKDAPrefillDtBias(CustomTestCase):
         self.assertEqual(fake.dt_bias.shape, (H * K,))
         # Same values in the same order as the layer's parameter.
         self.assertTrue(torch.equal(fake.dt_bias, dt_bias.reshape(-1)))
+
+
+@pytest.mark.parametrize("route_seqs", [4, 6])
+def test_graph_tail_uses_cached_terminal_offset_only_when_needed(route_seqs):
+    from sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph import (
+        FlashInferKDAPrefillGraph,
+    )
+
+    graph = FlashInferKDAPrefillGraph.__new__(FlashInferKDAPrefillGraph)
+    graph.route_seqs, graph.track, graph.wrappers = route_seqs, False, {}
+    graph.cu_seqlens = torch.full((route_seqs + 1,), -1, dtype=torch.int64)
+    graph.cache_indices = torch.full((route_seqs,), -1, dtype=torch.int32)
+    meta = SimpleNamespace(
+        max_seqs=4,
+        cu_seqlens=torch.tensor([0, 2, 4, 4, 4]),
+        cache_indices=torch.tensor([2, 3, -1, -1]),
+    )
+    copies = []
+    copy = torch.Tensor.copy_
+
+    def record_copy(dst, src, *args, **kwargs):
+        if (
+            dst.untyped_storage().data_ptr()
+            == graph.cu_seqlens.untyped_storage().data_ptr()
+        ):
+            copies.append(dst.numel())
+        return copy(dst, src, *args, **kwargs)
+
+    # No length iteration is needed: meta already owns the terminal offset.
+    with patch.object(torch.Tensor, "copy_", record_copy):
+        graph.fill(meta, extend_seq_lens=None, track_rows=None)
+    assert copies == ([5] if route_seqs == 4 else [5, 2])
+    assert graph.cu_seqlens.tolist() == [0, 2] + [4] * (route_seqs - 1)
+    assert graph.cache_indices.tolist() == [2, 3] + [0] * (route_seqs - 2)
 
 
 class TestFlashInferKDAPrefillDispatch(CustomTestCase):

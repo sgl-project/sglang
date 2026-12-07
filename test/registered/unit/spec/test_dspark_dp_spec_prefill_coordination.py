@@ -574,6 +574,41 @@ def test_dspark_deepep_launcher_and_worker(sm90, architecture):
 
 
 class TestCoordinationMasks(CustomTestCase):
+    def test_worker_scans_heterogeneity_once_per_step(self):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        for prefills, heterogeneous in (([1, 1], False), ([1, 0], True)):
+            with self.subTest(prefills=prefills):
+                worker = MagicMock(
+                    _hosts_draft=True, enable_dp_spec_prefill_coordination=True
+                )
+                worker._proposer.query_token_num = 3
+                worker.verify_num_draft_tokens = 4
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    is_extend_in_batch=True,
+                    dp_spec_prefill_coordination_metadata=(
+                        [11, 2],
+                        [1, 2],
+                        torch.tensor(prefills),
+                    ),
+                )
+                scan = MagicMock(wraps=DPSpecPrefillCoordinationPlan.heterogeneous.fget)
+                with patch.object(
+                    DPSpecPrefillCoordinationPlan, "heterogeneous", property(scan)
+                ):
+                    DSparkWorkerV2.forward_batch_generation(worker, batch)
+                scan.assert_called_once()
+                self.assertEqual(
+                    worker._forward_dp_spec_prefill_coordination.call_count,
+                    int(heterogeneous),
+                )
+                self.assertEqual(
+                    worker._forward_prefill.call_count, int(not heterogeneous)
+                )
+
     def test_eagle_does_not_materialize_dspark_masks(self):
         plan = DPSpecPrefillCoordinationPlan(
             [11, 2, 0], [1, 2, 0], torch.tensor([1, 0, 0]), 3, 4

@@ -34,11 +34,13 @@ class FlashInferKDAPrefillGraph:
 
     def fill(self, meta, extend_seq_lens, track_rows):
         self.cu_seqlens[: meta.max_seqs + 1].copy_(meta.cu_seqlens)
-        self.cu_seqlens[meta.max_seqs + 1 :].fill_(sum(extend_seq_lens))
+        if self.route_seqs > meta.max_seqs:
+            self.cu_seqlens[meta.max_seqs + 1 :].copy_(meta.cu_seqlens[-1:])
         # Empty rows may read and write slot 0, SGLang's reserved dummy write
         # sink. FlashInfer does not accept Triton's negative state-slot sentinel.
         self.cache_indices[: meta.max_seqs].copy_(meta.cache_indices.clamp_min(0))
-        self.cache_indices[meta.max_seqs :].zero_()
+        if self.route_seqs > meta.max_seqs:
+            self.cache_indices[meta.max_seqs :].zero_()
         if self.track:
             counts = np.asarray(extend_seq_lens, dtype=np.int64) // 64
             starts = np.empty(self.cu_seqlens.numel(), dtype=np.int64)

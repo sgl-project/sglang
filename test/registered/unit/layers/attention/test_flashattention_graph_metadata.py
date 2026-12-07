@@ -1,7 +1,8 @@
 import sys
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -418,13 +419,47 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
                 backend.decode_cuda_graph_metadata["page_table"].fill_(-1)
                 for length in (128, 128, 128, 258):
                     glue.run(wrapped, self._decode_batch([length]), key)
-                self.assertTrue(glue.disabled)
+                self.assertEqual(glue.disabled, wrapped is backend)
                 self.assertEqual(glue._states, {})
                 self.assertFalse(glue.is_captured(key))
                 self.assertEqual(launches, [(1, 1)] * 3 + [(1, 2)])
                 self.assertEqual(
                     backend.forward_metadata.page_table[0, 128].item(), 129
                 )
+
+    def test_hybrid_glue_checks_only_the_selected_replay_backend(self):
+        from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.model_executor.runner.metadata_glue_graph import (
+            MetadataGlueGraph,
+        )
+
+        prefill = self._backend()
+        decode = FlashMLABackend.__new__(FlashMLABackend)
+        prefill.init_forward_metadata_out_graph = Mock()
+        decode.init_forward_metadata_out_graph = Mock()
+        hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+        hybrid.prefill_backend, hybrid.decode_backend = prefill, decode
+        hybrid.forward_metadata = None
+        glue = MetadataGlueGraph("cpu")
+        with (
+            get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0),
+            patch("torch.cuda.Stream"),
+            patch("torch.cuda.CUDAGraph") as graph,
+            patch("torch.cuda.graph", return_value=nullcontext()),
+        ):
+            for _ in range(glue.NUM_WARMUP + 1):
+                glue.run(
+                    hybrid, SimpleNamespace(forward_mode=ForwardMode.DECODE), "decode"
+                )
+            self.assertTrue(glue.is_captured("decode"))
+            prefill.init_forward_metadata_out_graph.assert_not_called()
+            glue.run(hybrid, SimpleNamespace(forward_mode=ForwardMode.EXTEND), "extend")
+            prefill.init_forward_metadata_out_graph.assert_called_once()
+            self.assertNotIn("extend", glue._states)
+            self.assertFalse(glue.disabled)
+            glue.run(hybrid, SimpleNamespace(forward_mode=ForwardMode.DECODE), "decode")
+            self.assertEqual(graph.return_value.replay.call_count, 2)
 
     def test_graph_decode_metadata_views_the_max_bs_buffers(self):
         """Each captured batch size must not allocate its own DCP page table."""
