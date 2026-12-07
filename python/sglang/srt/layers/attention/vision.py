@@ -16,7 +16,7 @@ from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
-from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,

@@ -105,7 +105,7 @@ from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -137,7 +137,7 @@ from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
 )
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.models.utils import WeightsMapper, bind_or_assign
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
@@ -616,6 +616,7 @@ class KimiK3MoE(nn.Module):
         kda_dwdp: Optional[KdaDwdp] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         # K3 allocates one weight slot per logical expert, so EPLB relocates
         # experts but cannot add replicas.
         if get_exec().moe.ep_num_redundant_experts:
@@ -918,7 +919,7 @@ class KimiK3MoE(nn.Module):
         # control of weight layout.
         if not (get_platform().is_cuda or get_platform().is_hip):
             return
-        if self.shared_experts is not None and get_moe_a2a_backend().is_none():
+        if self.shared_experts is not None and self.moe_a2a_backend.is_none():
             mods = [
                 self.shared_experts.gate_up_proj,
                 self.gate,
@@ -966,7 +967,7 @@ class KimiK3MoE(nn.Module):
 
     @cached_property
     def _routed_needs_reduce(self):
-        return self.tp_size > 1 and get_moe_a2a_backend().is_none()
+        return self.tp_size > 1 and self.moe_a2a_backend.is_none()
 
     @cached_property
     def _eligible_for_fused_front(self) -> bool:
@@ -980,7 +981,7 @@ class KimiK3MoE(nn.Module):
             and self.shared_experts is not None
             and self._front_w is not None
             and not self._front_is_ep_pair
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and self.shared_experts.down_proj.weight.dtype
             in (torch.bfloat16, torch.float16)
         )
@@ -1360,7 +1361,7 @@ class KimiK3MoE(nn.Module):
             and self._shared_experts_tp_comm
             and self.use_latent_moe
             and hidden_states.shape[0] > 0
-            and get_moe_a2a_backend().is_deepep()
+            and self.moe_a2a_backend.is_deepep()
         ):
             return False
 
@@ -3102,6 +3103,18 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
+def _fuses_attn_res_all_reduce(config: KimiLinearConfig) -> bool:
+    """Whether the attention-residual bank's FFN read takes o_proj's
+    all-reduce into its fused Lamport kernel."""
+    attn_tp_size = get_parallel().attn_tp_size
+    return (
+        attn_tp_size > 1
+        and attn_tp_size == get_parallel().tp_size
+        and config.hidden_size == 7168
+        and k3_ar_fusion.attn_res_lamport_enabled()
+    )
+
+
 def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
@@ -3354,6 +3367,9 @@ class KimiK3DecoderLayer(nn.Module):
                 fuses_slice_collectives=self._sp_moe
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
+                fuses_all_reduce=not self._sp_moe
+                and not sp_collective
+                and _fuses_attn_res_all_reduce(config),
                 reads_slices=_carries_bank_slices(config),
                 **row,
             ).residual_ops()

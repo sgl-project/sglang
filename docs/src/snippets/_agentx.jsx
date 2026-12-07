@@ -163,8 +163,8 @@ export const AgentX = ({ data: input }) => {
   // replaces --prefill/--decode.
   // Flags whose behavior is sgl-router's default, or that it has no counterpart for.
   const ROUTER_FLAGS_DROPPED = new Set(["--pd-disaggregation", "--request-id-headers",
-    "--connect-timeout-secs", "--disable-health-check", "--disable-retries",
-    "--balance-abs-threshold", "--retry-backoff-multiplier"]);
+    "--connect-timeout-secs", "--disable-health-check", "--balance-abs-threshold",
+    "--retry-backoff-multiplier"]);
   // cache_aware learns prefixes only from the cache-owning workers' KV events. sgl-router finds
   // them through each worker's /server_info: one port per DP rank from the advertised base, and
   // with --load-publish-endpoint auto as many again for load reports. Workers sharing a node
@@ -192,6 +192,8 @@ export const AgentX = ({ data: input }) => {
     const served = flag(worker, "--served-model-name") || model;
     const urls = [];
     const rest = [];
+    // --disable-retries wins over --retry-max-retries, as it does in the gateway.
+    const retriesOff = (b.args || []).some((a) => a[0] === "--disable-retries");
     for (const a of b.args || []) {
       if (a[0] === "--prefill" || a[0] === "--decode") urls.push(a[1]);
       else if (a[0] === "--worker-urls") urls.push(...a.slice(1));
@@ -202,7 +204,8 @@ export const AgentX = ({ data: input }) => {
       // The recipe bounds the whole request; sgl-router bounds the time to response headers,
       // the silence between chunks and the request lifetime separately.
       else if (a[0] === "--request-timeout-secs") rest.push(a, ["--stream-idle-timeout-secs", a[1]], ["--stale-request-timeout-secs", a[1]]);
-      else if (a[0] === "--retry-max-retries") rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]);
+      else if (a[0] === "--retry-max-retries") { if (!retriesOff) rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]); }
+      else if (a[0] === "--disable-retries") rest.push(["--retry-max-attempts", "1"]);
       else if (!ROUTER_FLAGS_DROPPED.has(a[0])) rest.push(a);
     }
     const cacheAware = rest.some((a) => a[0] === "--policy" && a[1] === "cache_aware");
@@ -351,6 +354,7 @@ export const AgentX = ({ data: input }) => {
     IB_DEVICES: "the node's RDMA NICs",
     EFA_DEVICES: "EFA device filter (AWS EFA fabrics only)",
     DRAFT_MODEL_DIR: "local snapshot directory of the draft checkpoint (see the setup note)",
+    SRT_SLURM_RUNTIME: "src/srtctl/runtime_scripts/ of a srt-slurm checkout (see the setup note)",
   };
   const placeholderText = (name) =>
     PLACEHOLDERS[name] ||
@@ -744,7 +748,7 @@ export const AgentX = ({ data: input }) => {
           ))}
           {router === "dynamo" && !routerData.install.length && <li>Dynamo: the <code style={S.code}>ai-dynamo</code> release bundled in the image.</li>}
           {cell.setup.map((s, i) => (
-            <li key={i}>{s.command ? <>Before launch, on every worker node: <code style={S.code}>{s.command}</code> — {s.reason}</> : <><code style={S.code}>{s.script}</code>: {s.reason}</>}</li>
+            <li key={i}>{s.command ? <>Before launch, on every worker node: <code style={S.code}>{s.command}</code> — {s.reason}</> : <>{s.url ? <a href={s.url}><code style={S.code}>{s.script}</code></a> : <code style={S.code}>{s.script}</code>}: {s.reason}</>}</li>
           ))}
         </ul>
       </div>

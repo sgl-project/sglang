@@ -12,7 +12,7 @@ maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 
 from sglang.srt.layers.moe.utils import route_dropped_experts_to_local  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE, NUM_TOKENS = 8, 16, 12, 4
 
