@@ -19,7 +19,7 @@ On Linux with NVIDIA CUDA, install the diffusion dependencies from the root of t
 uv pip install -e "python[diffusion]" --prerelease=allow
 ```
 
-Sign in to Hugging Face with access to [Vidu S3](https://huggingface.co/GensPI/Vidu-S3) and [T5Gemma](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it), or set `MODEL_PATH` to a complete local snapshot. Choose **Editing** to edit a video or **Avatar** to animate a portrait from speech. Select your GPU, run **Serve**, then prepare the sample inputs and run **Request** in a second shell on the same host.
+Sign in to Hugging Face with access to [Vidu S3](https://huggingface.co/GensPI/Vidu-S3) and [T5Gemma](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it), or set `MODEL_PATH` to a complete local snapshot. Choose **Editing** to edit a video or **Avatar** to animate a portrait from speech. Select your GPU and run **Serve**. In a second shell, prepare the sample inputs below and run **Request**. If your files are on the client machine, select **Request → Input files → Upload files**.
 
 <Deployment config={config} />
 
@@ -109,7 +109,7 @@ sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
   </Tab>
 </Tabs>
 
-For a 30-second Avatar clip, supply 30 seconds of audio and request 721 frames. For two ordered Editing references over HTTP, pass both paths in `reference_images` in the same order you refer to them in the prompt. JSON paths must be readable by the server. For a remote server, upload files as multipart form data. [Video API](/docs/sglang-diffusion/api/openai_api)
+For a 30-second Avatar clip, supply 30 seconds of audio and request 721 frames. For two ordered Editing references over HTTP, pass both paths in `reference_images` in the same order you refer to them in the prompt. JSON paths must be readable by the server. For direct remote access, set **Bind host** in Serve and **Server host** in Request under **Variables** to the reachable private address. With an SSH tunnel, keep the loopback addresses and set **Server port** in Request to the local forwarded port. [Video API](/docs/sglang-diffusion/api/openai_api)
 
 <Accordion title="Match the author’s Editing preprocessing">
 
@@ -123,7 +123,7 @@ echo '{"reference_preprocessing": true}' > vidu-reference.json
 
 ## 4. Stream Avatar
 
-Start an Avatar server with the generated Serve command and add `--async-output-save`. Connect to `/v1/realtime_video/generate` over WebSocket. The client sends 24 kHz mono PCM and receives batches of RGB24 frames. The first half-second returns 13 frames including the initial portrait. Each subsequent half-second returns 12. Play the original audio on the client.
+Select an Avatar variant and **Server → MP4 saving → Background**, then start the server with the generated command. This is the recipe for running video jobs alongside a live session. For a remote server or an SSH tunnel, set `SGLANG_WS_URL` to its full WebSocket endpoint. The client sends 24 kHz mono PCM and receives batches of RGB24 frames. The first half-second returns 13 frames including the initial portrait. Each subsequent half-second returns 12. Play the original audio on the client. To reproduce a stream across machines, use identical resampled PCM bytes.
 
 <Accordion title="Run the Python streaming client">
 
@@ -143,9 +143,8 @@ async def stream(assets):
         "-t", "0.75", "-ac", "1", "-ar", "24000", "-f", "s16le", "-",
     ])
     pack = msgspec.msgpack.encode
-    async with websockets.connect(
-        "ws://127.0.0.1:30000/v1/realtime_video/generate", max_size=1 << 29
-    ) as ws:
+    url = os.environ.get("SGLANG_WS_URL", "ws://127.0.0.1:30000/v1/realtime_video/generate")
+    async with websockets.connect(url, max_size=1 << 29) as ws:
         await ws.send(pack({
             "type": "init", "prompt": "The subject speaks.",
             "first_frame": (assets / "avatar_example_image.png").read_bytes(),

@@ -1,3 +1,6 @@
+const single5090Mini = (s) =>
+  s.hw === "rtx5090" && Number(s.gpus_per_node) === 1 && s.weights.endsWith("-mini");
+
 export const config = {
   github: { cookbookModel: "GensPI/Vidu-S3" },
   modelName: "Vidu S3",
@@ -27,6 +30,22 @@ export const config = {
       { id: "editing-pro", label: "Editing Pro" },
       { id: "avatar-mini", label: "Avatar Mini" },
       { id: "avatar-pro", label: "Avatar Pro" },
+    ],
+  }, {
+    id: "saving", title: "MP4 saving", scope: "serve", default: "inline",
+    description: "Background saving lets the scheduler start another request while it encodes and writes a completed video. Restart the server after changing this setting.",
+    options: [
+      { id: "inline", label: "Synchronous" },
+      { id: "background", label: "Background", flags: ["--async-output-save"],
+        verifiedWhen: (s) => single5090Mini(s) ||
+          (s.hw === "b300" && Number(s.gpus_per_node) === 4 && s.weights.startsWith("avatar-")) },
+    ],
+  }, {
+    id: "media", title: "Input files", scope: "request", default: "paths",
+    description: "Use server paths when the GPU host can read your files. Upload files to send them from the client machine.",
+    options: [
+      { id: "paths", label: "Server paths" },
+      { id: "upload", label: "Upload files", verifiedWhen: single5090Mini },
     ],
   }],
   commandBuilder: {
@@ -85,10 +104,27 @@ export const config = {
   curl: (s) => {
     const avatar = s.weights.startsWith("avatar-");
     const file = avatar ? "avatar_example_prompt.json" : "editing_example_prompt.txt";
+    const endpoint = "http://{{CURL_HOST}}:{{CURL_PORT}}/v1/videos";
+    const frames = avatar ? 49 : 48;
+    if (s.media === "upload") {
+      const files = avatar ? [
+        '-F "input_reference=@$ASSETS/avatar_example_image.png"',
+        '-F "audio_reference=@$ASSETS/avatar_example_audio.wav"',
+      ] : [
+        '-F "video_reference=@$ASSETS/editing_example_source.mp4"',
+        '-F "reference_image_files=@$ASSETS/editing_example_ref_img.png"',
+      ];
+      return [
+        "curl -fsS " + endpoint,
+        `-F "prompt=<$ASSETS/${file}"`,
+        ...files,
+        `-F num_frames=${frames} -F seed=42`,
+      ].join(" \\\n  ");
+    }
     const media = avatar
       ? '{input_reference: ($assets + "/avatar_example_image.png"), audio_path: ($assets + "/avatar_example_audio.wav")}'
       : '{video_path: ($assets + "/editing_example_source.mp4"), reference_images: [($assets + "/editing_example_ref_img.png")]}';
-    return `jq -n --rawfile prompt "$ASSETS/${file}" --arg assets "$ASSETS" '${media} + {prompt: $prompt, num_frames: ${avatar ? 49 : 48}, seed: 42}' | curl -sS http://{{CURL_HOST}}:{{CURL_PORT}}/v1/videos -H 'Content-Type: application/json' --data-binary @-`;
+    return `jq -n --rawfile prompt "$ASSETS/${file}" --arg assets "$ASSETS" '${media} + {prompt: $prompt, num_frames: ${frames}, seed: 42}' | curl -fsS ${endpoint} -H 'Content-Type: application/json' --data-binary @-`;
   },
   cells: [],
 };

@@ -640,3 +640,29 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
     }
   }
 });
+
+test("Vidu S3 request transport preserves prompt files and switches media form fields", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  const saving = config.overlayDims.find((dim) => dim.id === "saving");
+  const uploadDim = config.overlayDims.find((dim) => dim.id === "media");
+  const background = saving.options.find((opt) => opt.id === "background");
+  const upload = uploadDim.options.find((opt) => opt.id === "upload");
+  assert.equal(saving.scope, "serve");
+  assert.deepEqual(background.flags, ["--async-output-save"]);
+  assert.ok(background.verifiedWhen({ hw: "b300", gpus_per_node: 4, weights: "avatar-pro" }));
+  assert.equal(background.verifiedWhen({ hw: "b300", gpus_per_node: 2, weights: "avatar-pro" }), false);
+  assert.equal(uploadDim.scope, "request");
+  for (const weights of ["editing-mini", "editing-pro", "avatar-mini", "avatar-pro"]) {
+    const avatar = weights.startsWith("avatar-");
+    const options = { weights, hw: "rtx5090", gpus_per_node: 1 };
+    const request = curl(config, { ...options, media: "upload" });
+    assert.match(request, /-F "prompt=<\$ASSETS\//);
+    assert.ok(request.includes(avatar ? "audio_reference=@" : "video_reference=@"));
+    assert.ok(request.includes(avatar ? "input_reference=@" : "reference_image_files=@"));
+    assert.ok(request.includes("num_frames=" + (avatar ? 49 : 48)));
+    assert.equal(spawnSync("bash", ["-n"], { input: request }).status, 0);
+    assert.equal(upload.verifiedWhen(options), weights.endsWith("-mini"));
+    assert.match(curl(config, { ...options, media: "paths" }), /--rawfile prompt/);
+    assert.equal(curl(config, options), curl(config, { ...options, saving: "background" }));
+  }
+});
