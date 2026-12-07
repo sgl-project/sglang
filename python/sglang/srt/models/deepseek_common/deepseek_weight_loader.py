@@ -48,6 +48,7 @@ from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
 from sglang.srt.layers.utils import get_layer_id
+from sglang.srt.layers.utils.common import bind_or_assign
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -72,7 +73,6 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.utils import log_info_on_rank0
 
 if _use_aiter_gfx95:
