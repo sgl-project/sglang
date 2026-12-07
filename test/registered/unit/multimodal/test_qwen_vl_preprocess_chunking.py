@@ -145,7 +145,7 @@ class TestChunkedRun(CustomTestCase):
 class TestPixelValuesTransportDtype(CustomTestCase):
     def _make(self, model_dtype):
         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
-        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype, 0)
+        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
         proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
         proc.precompute_hash_before_cpu_transfer = False
         proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos", "input_features"]
@@ -220,23 +220,10 @@ class TestPixelValuesTransportDtype(CustomTestCase):
             )
             self.assertIs(item.feature, pixels)
 
-    def test_pre_sm80_gpu_keeps_fp32_pixels(self):
-        """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
-        rounded to bf16 first would reach the vision tower with other bits."""
-        with patch.object(base_processor, "is_cuda", return_value=True):
-            with patch.object(
-                base_processor, "get_device_sm", side_effect={0: 80, 1: 75}.__getitem__
-            ):
-                for dtype in (torch.bfloat16, torch.float16):
-                    self.assertIsNone(_pixel_values_transport_dtype(dtype, 1))
-            with patch.object(base_processor, "get_device_sm", return_value=80):
-                self.assertIs(
-                    _pixel_values_transport_dtype(torch.bfloat16, 0), torch.bfloat16
-                )
-
-    def test_get_mm_processor_binds_model_dtype_after_construction(self):
-        """A processor whose constructor takes no extra keyword arguments still
-        builds, and without the model dtype it silently keeps sending fp32."""
+    @staticmethod
+    def _bind(base_gpu_id, device_sms):
+        """Build a processor through get_mm_processor on visible GPUs with these
+        compute capabilities; an ordinal past the last one is not a device."""
 
         class ExplicitConstructor(QwenVLImageProcessor):
             def __init__(self, hf_config, server_args, _processor, transport_mode):
@@ -249,17 +236,38 @@ class TestPixelValuesTransportDtype(CustomTestCase):
                 return_value=ExplicitConstructor,
             ),
             patch.object(base_processor, "is_cuda", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=len(device_sms)),
             patch.object(
-                base_processor, "get_device_sm", side_effect={0: 75, 1: 80}.__getitem__
+                base_processor, "get_device_sm", side_effect=device_sms.__getitem__
             ),
         ):
-            proc = multimodal_processor.get_mm_processor(
+            return multimodal_processor.get_mm_processor(
                 hf_config=None,
-                server_args=SimpleNamespace(base_gpu_id=1),
+                server_args=SimpleNamespace(base_gpu_id=base_gpu_id),
                 processor=None,
                 transport_mode=None,
                 model_config=SimpleNamespace(dtype=torch.bfloat16),
             )
+
+    def test_get_mm_processor_binds_model_dtype_after_construction(self):
+        """A processor whose constructor takes no extra keyword arguments still
+        builds, and without the model dtype it silently keeps sending fp32."""
+        proc = self._bind(base_gpu_id=1, device_sms=[90, 80])
+        self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+    def test_any_pre_sm80_gpu_keeps_fp32_pixels(self):
+        """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
+        rounded to bf16 first would reach its vision tower with other bits. A
+        request may reach any visible GPU, e.g. a T4 behind a second DP replica."""
+        for base_gpu_id in (0, 1):
+            with self.subTest(base_gpu_id=base_gpu_id):
+                proc = self._bind(base_gpu_id, device_sms=[80, 75])
+                self.assertIsNone(proc._pixel_values_dtype)
+
+    def test_receiver_with_one_visible_gpu_ignores_base_gpu_id(self):
+        """A scheduler-side receiver started with one visible device per process
+        sees only cuda:0, whatever --base-gpu-id says."""
+        proc = self._bind(base_gpu_id=1, device_sms=[90])
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
 
 

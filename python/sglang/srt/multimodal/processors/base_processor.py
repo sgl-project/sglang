@@ -231,14 +231,17 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
     configure_media_url_security(*media_url_policy)
 
 
-def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype], base_gpu_id: int):
+def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
     # Every served vision tower casts pixel values to its patch-embed dtype,
     # the model dtype, before any arithmetic, so casting earlier is bit-identical.
     if model_dtype not in (torch.bfloat16, torch.float16):
         return None
     # Below sm80 the runner builds the model in fp16 whatever the config says
-    # (legacy_gpu_dtype), so the configured dtype is not what the tower sees.
-    if is_cuda() and get_device_sm(base_gpu_id) < 80:
+    # (legacy_gpu_dtype). Any visible GPU may run the tower (another DP replica,
+    # or the only device a scheduler-side receiver sees), so check them all.
+    if is_cuda() and any(
+        get_device_sm(i) < 80 for i in range(torch.cuda.device_count())
+    ):
         return None
     return model_dtype
 
@@ -380,14 +383,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             # "precomputed_embeddings" - handled specially as it can be any modality
         }
 
-    def bind_model_dtype(
-        self, model_dtype: Optional[torch.dtype], base_gpu_id: int
-    ) -> None:
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
         """Send pixel values in the model dtype where this processor opts in."""
         if self.pixel_values_in_model_dtype:
-            self._pixel_values_dtype = _pixel_values_transport_dtype(
-                model_dtype, base_gpu_id
-            )
+            self._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
 
     @property
     def keep_mm_features_on_device(self) -> bool:
