@@ -7,7 +7,7 @@ import multiprocessing as mp
 import os
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Callable, Iterator, List, Union
@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
 globally_suppress_loggers()
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     get_sp_group,
@@ -39,11 +40,13 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IPC_A2A_MULTI,
+    IpcPeerTimeoutError,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
+    get_pp_group,
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
     get_tp_group,
@@ -87,7 +90,6 @@ from sglang.multimodal_gen.runtime.pipelines_core import (
     build_pipeline,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
     initialize_current_platform,
@@ -106,6 +108,10 @@ from sglang.multimodal_gen.runtime.realtime.video import (
 )
 from sglang.multimodal_gen.runtime.server_args import PortArgs, ServerArgs
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_out_of_memory_error,
+    is_unrecoverable_device_error,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     configure_logger,
     init_logger,
@@ -322,6 +328,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
         self.cfg_group = get_cfg_group()
         self.cfg_cpu_group = self.cfg_group.cpu_group
+        self.pp_group = get_pp_group()
+        self.pp_cpu_group = self.pp_group.cpu_group
         self._realtime_sessions = RealtimeSessionCache(max_sessions=1)
         self.memory_occupation: MemoryOccupationController | None = None
         self._async_output_save = (
@@ -465,8 +473,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ring_degree=self.server_args.ring_degree,
             sp_size=self.server_args.sp_degree,
             dp_size=self.server_args.dp_size,
-            distributed_init_method=rendezvous_addr.to_tcp(),
+            distributed_init_method=(
+                None if self.server_args.num_gpus == 1 else rendezvous_addr.to_tcp()
+            ),
             dist_timeout=self.server_args.dist_timeout,
+            pp_size=self.server_args.pp_size,
         )
 
         from sglang.srt.runtime_context import get_context, publish
@@ -596,9 +607,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         assert self.pipeline is not None
         # request boundary: the IPC watchdog flag is a device read, illegal
-        # inside a graph capture and too costly per exchange
+        # inside a graph capture and too costly per exchange (the multi-rank
+        # transport is checked after each denoising stage and after the forward)
         IPC_A2A.check_timeout()
-        IPC_A2A_MULTI.check_timeout()
         if not any(
             req.is_warmup or req.extra.get("server_internal_prewarm") for req in batch
         ):
@@ -621,7 +632,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._fit_auto_residency_probe(req)
         result = self._execute_forward_common(
             req,
-            forward_fn=lambda: self.pipeline.forward(req, self.server_args),
+            forward_fn=lambda: self.forward_request(req),
             log_reqs=[req],
             return_req=return_req,
             save_output_paths=lambda output_batch: self._save_output_paths(
@@ -648,6 +659,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # Each rank checks the same requests, so the check stays a collective.
         cancel_errors = [self._cancel_error(req) for req in batch]
         live_reqs = [req for req, e in zip(batch, cancel_errors) if e is None]
+        if live_reqs:
+            self._mount_request_lora(live_reqs)
         results = (
             self.pipeline.forward_batch_sequentially(live_reqs, self.server_args)
             if live_reqs
@@ -707,6 +720,33 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 close()
             if failed:
                 request_gc.collect_after_warmup()
+
+    def forward_request(self, req: Req) -> OutputBatch | Req:
+        """Run the pipeline on ``req`` with its request LoRA adapters mounted."""
+        self._mount_request_lora([req])
+        return self.pipeline.forward(req, self.server_args)
+
+    def _mount_request_lora(self, reqs: list[Req]) -> None:
+        """Give the layers the batch's request LoRA adapters (or the server's)."""
+
+        def request_adapters(req: Req):
+            params = req.sampling_params
+            return params.lora if isinstance(params, SamplingParams) else None
+
+        adapters = request_adapters(reqs[0])
+        if any(request_adapters(req) != adapters for req in reqs[1:]):
+            raise ValueError("Requests with different LoRA adapters share a batch")
+        if isinstance(self.pipeline, LoRAPipeline):
+            self.pipeline.apply_request_lora(adapters)
+        elif adapters is not None:
+            raise ValueError(
+                f"{type(self.pipeline).__name__} does not support LoRA adapters"
+            )
+
+    def _restore_server_lora(self) -> None:
+        """Admin and weight updates act on the server's LoRA state."""
+        if isinstance(self.pipeline, LoRAPipeline):
+            self.pipeline.apply_request_lora(None)
 
     @staticmethod
     def _cancel_error(req: Req) -> RequestCancelledError | None:
@@ -838,6 +878,19 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     forward_failed = True
                     raise
 
+            # every rank is here: an expired Ulysses peer wait that no denoising
+            # stage reported (a stage outside the denoiser role) still fails
+            # this request, before its output is saved or returned
+            try:
+                IPC_A2A_MULTI.check_timeout()
+            except IpcPeerTimeoutError:
+                # a decode that encodes while it decodes (Cosmos 3) has already
+                # written the request's file
+                if isinstance(result, OutputBatch):
+                    for path in result.output_file_paths or ():
+                        with suppress(FileNotFoundError):
+                            os.remove(path)
+                raise
             # still on the scheduler thread, before saving or handing off to a thread
             raise_if_cancelled(log_reqs)
 
@@ -889,7 +942,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         except Exception as e:
             if (
                 forward_failed
-                and isinstance(e, _oom_exceptions())
+                and is_out_of_memory_error(e)
                 and get_replica_group().world_size > 1
             ):
                 # Other ranks may still be inside this forward's collectives.
@@ -899,7 +952,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 raise _FatalDistributedForward(
                     "Multi-rank forward ran out of memory; restart the server."
                 ) from e
-            if _is_unrecoverable_device_error(e):
+            if is_unrecoverable_device_error(e):
                 # The device can no longer be trusted and even empty_cache() may
                 # fail; exit so the HTTP backend monitor fails pending requests.
                 measure_server_warmup = False
@@ -924,6 +977,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if output_batch is None:
                 output_batch = OutputBatch()
             output_batch.error = f"Error executing {error_context}: {e}"
+            if isinstance(e, IpcPeerTimeoutError):
+                output_batch.fatal_error = str(e)
             self._record_output_peak_memory(output_batch, is_warmup=req.is_warmup)
             # clean cache if OOM
             if not current_platform.is_cpu():
@@ -1282,9 +1337,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._release_warmup_pool_before_serving = False
         if current_platform.is_cpu() or current_platform.is_mps():
             return
-        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
-            IPC_A2A,
-        )
         from sglang.multimodal_gen.runtime.layers.usp import drop_a2a_staging_buffers
 
         IPC_A2A.drop_staging()
@@ -1334,24 +1386,23 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not current_platform.is_cuda():
             return
 
-        peaks = torch.tensor(
-            [
-                self._load_peak_reserved_mb,
-                self._runtime_peak_reserved_mb,
-                self._warmup_peak_reserved_mb,
-                self._load_peak_allocated_mb,
-                self._runtime_peak_allocated_mb,
-            ],
-            dtype=torch.float64,
-        )
+        peaks = [
+            self._load_peak_reserved_mb,
+            self._runtime_peak_reserved_mb,
+            self._warmup_peak_reserved_mb,
+            self._load_peak_allocated_mb,
+            self._runtime_peak_allocated_mb,
+        ]
         replica = get_replica_group()
         if replica.world_size > 1:
             # Host counters over gloo: the device group's first collective
             # sets up NCCL connections, which cost the first dumped request
             # 0.15 s of latency.
+            counters = torch.tensor(peaks, dtype=torch.float64, device="cpu")
             torch.distributed.all_reduce(
-                peaks, op=torch.distributed.ReduceOp.MAX, group=replica.cpu_group
+                counters, op=torch.distributed.ReduceOp.MAX, group=replica.cpu_group
             )
+            peaks = counters.tolist()
         if not self.is_output_rank:
             return
 
@@ -1362,7 +1413,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             warmup_peak_mb,
             load_peak_allocated_mb,
             runtime_peak_allocated_mb,
-        ) = peaks.tolist()
+        ) = peaks
         for metrics in output_metrics:
             metrics.record_memory_snapshot(
                 "load_peak",
@@ -1386,6 +1437,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     def _forward_group(self, batch: list[Req]) -> OutputBatch:
         assert self.pipeline is not None
+        self._mount_request_lora(batch)
         results = self.pipeline.forward_batch(batch, self.server_args)
         output_batches = [self._to_output_batch(result) for result in results]
         return self._merge_expanded_output_batches(output_batches)
@@ -1721,6 +1773,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.set_lora(
                 lora_nickname,
                 lora_path,
@@ -1728,6 +1781,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 strength,
                 merge_mode=merge_mode,
                 lora_alpha=lora_alpha,
+            )
+            self.pipeline.claim_server_adapters(
+                [lora_nickname] if isinstance(lora_nickname, str) else lora_nickname
             )
         finally:
             self._update_lora_metrics()
@@ -1747,6 +1803,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.merge_lora_weights(target, strength)
         finally:
             self._update_lora_metrics()
@@ -1763,6 +1820,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.unmerge_lora_weights(target)
         finally:
             self._update_lora_metrics()
@@ -1772,8 +1830,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def _drop_breakable_cuda_graphs(self, reason: str) -> None:
         # captured graphs replay the weights and LoRA branches of capture time
         for stage in self.pipeline.stages:
-            if isinstance(stage, DenoisingStage):
-                stage.drop_breakable_cuda_graphs(reason)
+            stage.drop_breakable_cuda_graphs(reason)
 
     def _update_lora_metrics(self) -> None:
         if self.metrics is not None and isinstance(self.pipeline, LoRAPipeline):
@@ -1783,14 +1840,68 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         List loaded LoRA adapters and current application status per module.
         """
-        from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
-            LoRAPipeline,
-        )
-
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
+        self._restore_server_lora()
         status = self.pipeline.get_lora_status()
+        status.update(self.pipeline.request_lora_status())
         return OutputBatch(output=status)
+
+    def start_profile(
+        self,
+        output_dir: str | None = None,
+        profile_id: str | None = None,
+        activities: list[str] | None = None,
+        with_stack: bool | None = None,
+        record_shapes: bool | None = None,
+    ) -> OutputBatch:
+        """
+        Start profiling in GPU Worker process.
+        """
+        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+
+        # Check if already profiling
+        existing_profiler = SGLDiffusionProfiler.get_instance()
+        if existing_profiler is not None:
+            return OutputBatch(error="Profiler is already running")
+
+        try:
+            SGLDiffusionProfiler(
+                request_id=profile_id,
+                rank=self.rank,
+                full_profile=True,  # Always profile all stages
+                activities=activities,
+                log_dir=output_dir,
+                with_stack=with_stack,
+                record_shapes=record_shapes,
+            )
+            logger.info(
+                f"GPU Worker {self.rank}: Profiler started "
+                f"(profile_id={profile_id}, output_dir={output_dir})"
+            )
+            return OutputBatch()
+        except Exception as e:
+            logger.error(f"Failed to start profiler: {e}")
+            return OutputBatch(error=str(e))
+
+    def stop_profile(self, export_trace: bool = True) -> OutputBatch:
+        """
+        Stop profiling and save traces.
+        """
+        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+
+        profiler = SGLDiffusionProfiler.get_instance()
+        if profiler is None:
+            return OutputBatch(error="Profiler is not running")
+
+        try:
+            # dump_rank=None means all ranks save their own trace
+            profiler.stop(export_trace=export_trace, dump_rank=None)
+            logger.info(f"GPU Worker {self.rank}: Profiler stopped and trace saved")
+            return OutputBatch()
+        except Exception as e:
+            logger.error(f"Failed to stop profiler: {e}")
+            return OutputBatch(error=str(e))
 
     def release_memory_occupation(self) -> dict:
         return self._get_memory_occupation().release_memory_occupation()
@@ -1846,34 +1957,6 @@ exits and the server stops accepting requests. Restart it.
     WSL2/Windows near the memory limit; lower the resolution or memory use, or
     run without expandable_segments.
 """
-
-# Non-OOM device errors after which the CUDA context or the caching allocator
-# cannot be trusted, matched in the message because C10_CUDA_DRIVER_CHECK and
-# allocator asserts surface as plain RuntimeErrors.
-_UNRECOVERABLE_DEVICE_ERROR_MARKERS = (
-    "CUDA driver error:",
-    "CUDA error:",
-    "HIP error:",
-    "CUDACachingAllocator.cpp",
-)
-
-
-# An OOM stays recoverable: the allocator releases what it mapped, and the
-# cache is emptied after the request.
-def _is_unrecoverable_device_error(error: BaseException) -> bool:
-    seen = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if isinstance(error, _oom_exceptions()):
-            return False
-        message = str(error)
-        if "out of memory" not in message and (
-            isinstance(error, torch.AcceleratorError)
-            or any(marker in message for marker in _UNRECOVERABLE_DEVICE_ERROR_MARKERS)
-        ):
-            return True
-        error = error.__cause__ or error.__context__
-    return False
 
 
 def run_scheduler_process(

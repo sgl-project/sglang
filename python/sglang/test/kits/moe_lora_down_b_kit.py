@@ -29,6 +29,7 @@ from sglang.srt.lora.moe.plan import (
     _tile_table,
 )
 from sglang.srt.lora.utils import Phase
+from sglang.test.kernels.moe_lora import cutedsl_ready
 
 _GB300 = "sm100"
 
@@ -69,19 +70,8 @@ def _make_plan(
     )
 
 
-def _cutedsl_ready() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
-        return False
-    try:
-        import cuda.bindings.driver  # noqa: F401
-        import cutlass  # noqa: F401
-    except Exception:
-        return False
-    return True
-
-
 cutedsl_cuda_only = pytest.mark.skipif(
-    not _cutedsl_ready(),
+    not cutedsl_ready(),
     reason="the runner-level oracle runs the CuTeDSL providers",
 )
 
@@ -156,10 +146,6 @@ def _token_lora_mapping(traffic: str, num_tokens: int) -> torch.Tensor:
     return pattern.repeat(-(-num_tokens // pattern.numel()))[:num_tokens].contiguous()
 
 
-def _standalone_output_allocation(runner, *, num_tokens, dtype, device):
-    return torch.empty((num_tokens, runner.hidden_size), dtype=dtype, device=device)
-
-
 def _into_base_pair():
     """Build plans differing only in the down-B fold, with shared fallback tiles."""
     reference_plan = _make_plan()
@@ -171,7 +157,7 @@ def _build_runner(plan, launch_config, base_gemm_rows: str, gpu, num_experts: in
     from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo
     from sglang.srt.lora.moe.runner import MoeLoraRunner
 
-    provider = select_provider_cls(base_gemm_rows, "bf16")(
+    provider = select_provider_cls(base_gemm_rows, "bf16", "cutedsl")(
         MoeLoraBf16QuantInfo(
             w13_weight=gpu["w13_weight"],
             w2_weight=gpu["w2_weight"],

@@ -38,6 +38,7 @@ from sglang.srt.distributed import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -62,21 +63,37 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import get_moe_a2a_backend, reduce_moe_output
+from sglang.srt.layers.moe import (
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+    reduce_moe_output,
+)
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKOutputChecker
+from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
+    TopK,
+    TopKOutputChecker,
+    capture_routed_experts_if_allowed,
+    is_expert_remapping_enabled,
+)
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
+    current_shared_experts,
     filter_moe_weight_param_global_expert,
-    is_deepep_class_backend,
     sum_post_experts_output,
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    can_run_silu_fp4_quant_fusion,
+    silu_and_mul_fp4_quant,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -91,24 +108,25 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_stream,
 )
 from sglang.srt.utils import (
-    add_prefix,
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_hip,
     is_npu,
-    make_pp_layers,
     use_intel_amx_backend,
 )
-from sglang.srt.utils.hf_transformers import get_rope_config
+from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -119,7 +137,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 
 def get_num_shared_experts(config: PretrainedConfig) -> int:
@@ -153,10 +171,6 @@ def can_fuse_shared_expert(
         return False
 
     if quant_config is not None:
-        exclude_layers = getattr(quant_config, "exclude_layers", None)
-        if exclude_layers is None:
-            exclude_layers = getattr(quant_config, "ignored_layers", [])
-
         # Other backends than quark do not exclude the shared expert here, so they
         # intentionally fall through and remain fusable
         can_fuse_fn = getattr(quant_config, "can_fuse_shared_expert", None)
@@ -165,6 +179,51 @@ def can_fuse_shared_expert(
                 return False
 
     return True
+
+
+# Fusion hooks for the entry classes whose layers build Qwen2MoeSparseMoeBlock;
+# the block only reads the layout they resolve.
+
+
+def _qwen_fuses_on_this_platform(fuses_on_cuda: bool) -> bool:
+    return _use_aiter or (_is_cuda and fuses_on_cuda)
+
+
+def qwen_shared_experts_fusion_disable_reason(
+    config: PretrainedConfig,
+    quant_config: Optional[QuantizationConfig],
+    *,
+    fuses_on_cuda: bool,
+) -> Optional[str]:
+    """Why a Qwen checkpoint cannot fuse on this platform, or None."""
+    if not _qwen_fuses_on_this_platform(fuses_on_cuda):
+        return None
+    if can_fuse_shared_expert(config, quant_config):
+        return None
+    return "Qwen MoE: shared-expert fusion not supported for this checkpoint."
+
+
+def num_fusable_qwen_shared_experts(
+    config: PretrainedConfig, *, fuses_on_cuda: bool
+) -> int:
+    """The number of shared experts a Qwen MoE block fuses."""
+    if not _qwen_fuses_on_this_platform(fuses_on_cuda):
+        return 0
+    num_shared_experts = get_num_shared_experts(config)
+    if (
+        num_shared_experts > 0
+        and uses_per_rank_fused_shared_slots()
+        and get_parallel().moe_ep_size > 1
+    ):
+        logger.warning_once(
+            "Disabling Qwen shared-expert fusion: it uses a single global "
+            "shared slot with a per-token gate, which is incompatible with "
+            "per-rank EP shared-slot backends (e.g. DeepEP/MoRI) at "
+            "moe_ep_size=%d. Using the separate shared-expert MLP instead.",
+            get_parallel().moe_ep_size,
+        )
+        return 0
+    return num_shared_experts
 
 
 class Qwen2MoeMLP(nn.Module):
@@ -212,43 +271,59 @@ class Qwen2MoeMLP(nn.Module):
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
 
-    def _silu_fp4_quant_fused(self, gate_up: torch.Tensor) -> tuple:
-        from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
-
-        if self._down_input_scale_inv_1d is None:
-            self._down_input_scale_inv_1d = self.down_proj.input_scale_inv.reshape(1)
-        num_tokens = gate_up.shape[0]
-        masked_m = self._masked_m_cache.get(num_tokens)
-        if masked_m is None:
-            masked_m = torch.tensor(
-                [num_tokens], dtype=torch.int32, device=gate_up.device
-            )
-            self._masked_m_cache[num_tokens] = masked_m
-        y_fp4, y_sf = silu_and_mul_scaled_nvfp4_experts_quantize(
-            gate_up.unsqueeze(0),
-            masked_m,
-            self._down_input_scale_inv_1d,
-        )
-        # [M, K/2, 1] -> [M, K/2]; scale: expert-grouped 6-D swizzle
-        # (32, 4, m_blocks, 4, K/64, 1) -> the dense swizzled layout
-        # fp4_gemm expects (verified bit-exact vs fp4_quantize up to FP4
-        # rounding ties for M in 64..8192).
-        y_fp4 = y_fp4.squeeze(-1).view(torch.uint8)
-        m_padded = y_sf.shape[2] * y_sf.shape[0] * y_sf.shape[3]  # m_blocks*32*4
-        y_sf = y_sf.view(torch.uint8).permute(2, 4, 0, 1, 3, 5).reshape(m_padded, -1)
-        return y_fp4, y_sf
-
     def forward(
         self,
         x,
     ):
         gate_up, _ = self.gate_up_proj(x)
-        if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
-            x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
+        if can_run_silu_fp4_quant_fusion(self, gate_up):
+            x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
             return x
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+
+def _smallm_router_topk_output(block, hidden_states):
+    """gfx950 one-launch router output with the fused shared expert, or None (unfused path)."""
+    from sglang.kernels.ops.moe.smallm_router_gfx950 import (
+        smallm_router,
+        smallm_router_supported,
+    )
+
+    gw, sw = block.gate.weight, block.shared_expert_gate.weight
+    ok = getattr(block, "_smallm_router_ok", None)
+    if ok is None:
+        cfg, backend = block.topk.topk_config, block.moe_runner_backend
+        ok = block._smallm_router_ok = (
+            block.num_fused_shared_experts == 1
+            and get_parallel().moe_ep_size == 1
+            and (backend.is_auto() or backend.is_aiter())
+            and cfg.top_k == 10
+            and cfg.renormalize
+            and type(gw.data) is torch.Tensor
+            and gw.dtype == sw.dtype == torch.bfloat16
+            and gw.shape == (512, 4096)
+            and sw.shape == (1, 4096)
+            and gw.is_contiguous()
+            and sw.is_contiguous()
+            and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+            and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+            and not is_expert_remapping_enabled()
+        )
+    if (
+        not ok
+        or not smallm_router_supported(hidden_states)
+        or is_in_tc_piecewise_cuda_graph()
+    ):
+        return None
+    out = smallm_router(hidden_states, gw, sw, block._shared_expert_scale())
+    if out is None:
+        return None
+    routed = out[1][:, :10]
+    capture_routed_experts_if_allowed(block.topk.topk_config, block.layer_id, routed)
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=routed)
+    return StandardTopKOutput(out[0], out[1], None)
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
@@ -260,11 +335,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
         prefix: str = "",
         is_nextn: bool = False,
-        support_shared_expert_fusion: bool = False,
-        enable_cuda_shared_expert_fusion: bool = False,
         reduce_results: bool = True,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
+        self.moe_runner_backend = get_moe_runner_backend()
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
@@ -277,32 +352,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         self.num_experts = config.num_experts
         self.num_shared_experts = get_num_shared_experts(config)
-        self.num_fused_shared_experts = 0
-
-        self.enable_shared_expert_fusion = False  # default to False
-        if support_shared_expert_fusion and (
-            _use_aiter or (_is_cuda and enable_cuda_shared_expert_fusion)
-        ):
-            self.enable_shared_expert_fusion = (
-                self.num_shared_experts > 0
-                and can_fuse_shared_expert(config, quant_config)
+        # Decided once for the model (``num_fusable_qwen_shared_experts``).
+        shared_experts = current_shared_experts()
+        self.num_fused_shared_experts = shared_experts.num_fused_shared_experts
+        if self.num_fused_shared_experts > 0 and not shared_experts.appended_by_layer:
+            raise ValueError(
+                "Qwen2MoeSparseMoeBlock appends its fused shared expert after "
+                "routing; the model class must declare "
+                "shared_experts_appended_by_layer."
             )
-        if (
-            self.enable_shared_expert_fusion
-            and uses_per_rank_fused_shared_slots()
-            and get_parallel().moe_ep_size > 1
-        ):
-            logger.warning_once(
-                "Disabling Qwen shared-expert fusion: it uses a single global "
-                "shared slot with a per-token gate, which is incompatible with "
-                "per-rank EP shared-slot backends (e.g. DeepEP/MoRI) at "
-                "moe_ep_size=%d. Using the separate shared-expert MLP instead.",
-                get_parallel().moe_ep_size,
-            )
-            self.enable_shared_expert_fusion = False
-
-        if self.enable_shared_expert_fusion:
-            self.num_fused_shared_experts = self.num_shared_experts
+        self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
 
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
@@ -370,6 +429,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     dict(parallel_group="replicated")
                     if (
                         get_moe_a2a_backend().is_deepep()
+                        or get_moe_a2a_backend().is_ascend_ops()
                         or get_moe_a2a_backend().is_mori()
                         or get_moe_a2a_backend().is_deepep_v2()
                         or get_moe_a2a_backend().is_flashinfer()
@@ -435,14 +495,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         shared_logits = shared_out[0] if isinstance(shared_out, tuple) else shared_out
         # Allreduce-EP path: the fused shared expert occupies a single global
         # slot loaded onto every EP rank (see FusedMoE.__init__: num_shared_slots
-        # == num_fused_shared_experts when not is_deepep_class_backend()). Every
+        # == num_fused_shared_experts for a non-DeepEP-class backend). Every
         # rank therefore computes the same full shared output, and the
         # post-experts all_reduce sums it ep_size times. Pre-scale the per-token
         # routing weight by 1/ep_size to cancel this, mirroring DeepSeek-V2's
         # fused_shared_experts_scaling_factor pattern.
         scale = 1.0
         moe_ep_size = get_parallel().moe_ep_size
-        if moe_ep_size > 1 and not is_deepep_class_backend():
+        if moe_ep_size > 1 and not self.moe_a2a_backend.is_deepep_class():
             scale = 1.0 / float(moe_ep_size)
         # Only AITER fuses sigmoid + cast in-kernel; on CUDA keep the legacy
         # eager activation so the NVIDIA path behavior is unchanged.
@@ -457,7 +517,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         method for the allreduce-EP rationale.
         """
         moe_ep_size = get_parallel().moe_ep_size
-        if moe_ep_size > 1 and not is_deepep_class_backend():
+        if moe_ep_size > 1 and not self.moe_a2a_backend.is_deepep_class():
             return 1.0 / float(moe_ep_size)
         return 1.0
 
@@ -537,7 +597,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     gate = self.shared_expert_gate(hidden_states)
                     shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
                 elif _is_npu:
-                    from sgl_kernel_npu.activation.fused_sigmoid_mul import (
+                    from sgl_kernel_npu.operators.activation import (
                         fused_sigmoid_mul_broadcast,
                     )
 
@@ -697,9 +757,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         defer_finalize: bool = False,
     ):
         if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
-            from sglang.kernels.ops.moe.smallm_router_gfx950 import qwen_moe_topk_output
-
-            if (topk_output := qwen_moe_topk_output(self, hidden_states)) is not None:
+            topk_output = _smallm_router_topk_output(self, hidden_states)
+            if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
@@ -811,10 +870,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return self._forward_mega_moe(hidden_states, forward_batch)
 
         if (
-            get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_deepep_v2()
-            or get_moe_a2a_backend().is_mori()
-            or get_moe_a2a_backend().is_ascend_fuseep()
+            self.moe_a2a_backend.is_deepep()
+            or self.moe_a2a_backend.is_ascend_ops()
+            or self.moe_a2a_backend.is_deepep_v2()
+            or self.moe_a2a_backend.is_mori()
+            or self.moe_a2a_backend.is_ascend_fuseep()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 
@@ -885,8 +945,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if self.reduce_results:
             final_hidden_states = reduce_moe_output(final_hidden_states)
 
-        # Debug removed - was causing issues during CUDA graph capture
-
         return final_hidden_states.view(num_tokens, hidden_dim)
 
 
@@ -902,7 +960,6 @@ class Qwen2MoeAttention(nn.Module):
         max_position_embeddings: int = 8192,
         qkv_bias: int = True,
         quant_config: Optional[QuantizationConfig] = None,
-        dual_chunk_attention_config: Optional[dict[str, Any]] = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -957,7 +1014,6 @@ class Qwen2MoeAttention(nn.Module):
             max_position=max_position_embeddings,
             base=rope_theta,
             rope_scaling=rope_scaling,
-            dual_chunk_attention_config=dual_chunk_attention_config,
         )
         self.attn = RadixAttention(
             self.num_heads,
@@ -1000,9 +1056,6 @@ class Qwen2MoeDecoderLayer(nn.Module):
         rope_theta, rope_scaling = get_rope_config(config)
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
         qkv_bias = getattr(config, "qkv_bias", True)
-        dual_chunk_attention_config = getattr(
-            config, "dual_chunk_attention_config", None
-        )
         self.self_attn = Qwen2MoeAttention(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -1012,7 +1065,6 @@ class Qwen2MoeDecoderLayer(nn.Module):
             rope_scaling=rope_scaling,
             max_position_embeddings=max_position_embeddings,
             quant_config=quant_config,
-            dual_chunk_attention_config=dual_chunk_attention_config,
             qkv_bias=qkv_bias,
             prefix=add_prefix("self_attn", prefix),
         )
@@ -1357,14 +1409,11 @@ class Qwen2MoeForCausalLM(nn.Module):
                     if name not in params_dict:
                         continue
 
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-                    else:
-                        logger.warning(f"Parameter {name} not found in params_dict")
+                    param = params_dict[name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
@@ -1390,6 +1439,17 @@ class Qwen2MoeForCausalLM(nn.Module):
             )  # Specific layers for EAGLE3 support
         else:
             self.model.set_eagle3_layers_to_capture([val + 1 for val in layer_ids])
+
+    def get_embed_and_head(self):
+        return self.model.embed_tokens.weight, self.lm_head.weight
+
+    def set_embed_and_head(self, embed, head):
+        del self.model.embed_tokens.weight
+        del self.lm_head.weight
+        self.model.embed_tokens.weight = embed
+        self.lm_head.weight = head
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
 
 EntryClass = Qwen2MoeForCausalLM

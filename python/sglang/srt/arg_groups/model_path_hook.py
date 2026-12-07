@@ -15,8 +15,8 @@ from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     run_post_process_pass,
 )
+from sglang.srt.hf_transformers import check_gguf_file
 from sglang.srt.utils.common import find_local_repo_dir, is_remote_url
-from sglang.srt.utils.hf_transformers import check_gguf_file
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ def handle_model_source_paths(server_args: Any):
 def resolve_hf_gguf_model_path(server_args: Any):
     """Turn a Hub reference to a .gguf into a local file path."""
     cfg = resolving_view(server_args)
-    from sglang.srt.utils.hf_transformers import resolve_hf_gguf_reference
+    from sglang.srt.hf_transformers import resolve_hf_gguf_reference
 
     resolved = resolve_hf_gguf_reference(cfg.model_path, revision=cfg.revision)
     if resolved is not None:
@@ -160,6 +160,17 @@ def handle_modelscope_paths(server_args: Any):
         )
 
 
+def load_format_forced_by_path(model_path: Any) -> Optional[str]:
+    """The load format forced by ``model_path``, if any."""
+    if model_path is None:
+        return None
+    if is_runai_obj_uri(model_path):
+        return "runai_streamer"
+    if is_remote_url(model_path):
+        return "remote"
+    return None
+
+
 def handle_load_format(server_args: Any):
     # The quantization side of the gguf coupling moved to the pipeline
     # (arg_groups/overrides.py: _gguf_quantization); load_format itself is
@@ -186,17 +197,12 @@ def handle_load_format(server_args: Any):
             "Detected Mistral native format checkpoint, setting load_format='mistral'"
         )
 
-    if is_runai_obj_uri(cfg.model_path):
+    forced = load_format_forced_by_path(cfg.model_path)
+    if forced is not None:
         declare_resolution(
             server_args,
             "_handle_load_format",
-            load_format="runai_streamer",
-        )
-    elif is_remote_url(cfg.model_path):
-        declare_resolution(
-            server_args,
-            "_handle_load_format",
-            load_format="remote",
+            load_format=forced,
         )
 
     if (

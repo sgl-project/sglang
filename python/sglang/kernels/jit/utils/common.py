@@ -19,11 +19,11 @@ def should_run_full_tests() -> bool:
 
 
 def get_ci_test_range(full_range: List[Any], ci_range: List[Any]) -> List[Any]:
-    from sglang.utils import is_in_ci
+    from sglang.srt.environ import envs
 
     if should_run_full_tests():
         return full_range
-    return ci_range if is_in_ci() else full_range
+    return ci_range if envs.SGLANG_IS_IN_CI.get() else full_range
 
 
 _NO_GUARD = contextlib.nullcontext()
@@ -78,7 +78,11 @@ def is_musa_runtime() -> bool:
 def is_sail_runtime() -> bool:
     # T-HEAD SAIL device names carry the "ZW" tag; keep the check aligned with
     # sglang.srt.utils.is_sail so all layers agree on what "running on SAIL" means.
-    return bool(torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name())
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and "ZW" in torch.cuda.get_device_name()
+    )
 
 
 _REGISTERED_CLASSES: Dict[type, type] = {}

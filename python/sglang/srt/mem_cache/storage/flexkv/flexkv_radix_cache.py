@@ -41,13 +41,14 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import evict_to_free_tokens, shares_memory
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.storage.flexkv.flexkv_connector import FlexKVConnector
 from sglang.srt.runtime_context import get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.server_args import ServerArgs
 
@@ -72,6 +73,8 @@ class _LoadBackMarker:
 
 class FlexKVRadixCache(RadixCache):
     """RadixCache extended with FlexKV host-tier IO."""
+
+    supports_media_prefix = False
 
     def __init__(
         self,
@@ -218,6 +221,7 @@ class FlexKVRadixCache(RadixCache):
                 key.extra_key,
                 key.is_bigram,
                 cache_salt=key.cache_salt,
+                request_cache_salt=key.request_cache_salt,
             ),
             value_numel=device_len,
         )
@@ -329,10 +333,13 @@ class FlexKVRadixCache(RadixCache):
         if uncached_len <= 0:
             return None
 
-        # Evict to make room when needed.
-        if self.token_to_kv_pool_allocator.available_size() < uncached_len:
+        allocator = self.token_to_kv_pool_allocator
+        if shares_memory(allocator):
+            # The allocation takes these tokens in every sub-pool, as a decode does.
+            evict_to_free_tokens(self, allocator, uncached_len)
+        elif allocator.available_size() < uncached_len:
             self.evict(EvictParams(num_tokens=uncached_len))
-        token_slots = self.token_to_kv_pool_allocator.alloc(uncached_len)
+        token_slots = allocator.alloc(uncached_len)
         if token_slots is None:
             return None
 
@@ -408,10 +415,9 @@ class FlexKVRadixCache(RadixCache):
         # the node we'll later unlock when the store completes.
         match_result = super().match_prefix(
             MatchPrefixParams(
-                key=RadixKey(
+                key=RadixKey.from_req(
+                    req,
                     token_ids,
-                    req.extra_key,
-                    cache_salt=req.cache_salt,
                 )
             )
         )
@@ -478,7 +484,7 @@ class FlexKVRadixCache(RadixCache):
     # Optional pass-throughs used by the scheduler
     # ------------------------------------------------------------------
 
-    def release_aborted_request(self, handle: CacheRequestHandle) -> None:
+    def _abandon_attempt(self, handle: CacheRequestHandle) -> None:
         """Clean up tracking for an aborted request without invoking FlexKV."""
         self._load_markers.pop(handle, None)
         with self._node_lock:
