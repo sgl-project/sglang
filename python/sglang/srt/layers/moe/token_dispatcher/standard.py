@@ -115,7 +115,12 @@ def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
 
 
 class StandardDispatcher(BaseDispatcher):
-    def __init__(self, moe_runner_config: MoeRunnerConfig):
+    def __init__(
+        self,
+        moe_runner_config: MoeRunnerConfig,
+        *,
+        keep_global_expert_ids: bool = False,
+    ):
         super().__init__()
         self.moe_ep_size = get_parallel().moe_ep_size
         backend = moe_runner_config.runner_backend
@@ -126,7 +131,9 @@ class StandardDispatcher(BaseDispatcher):
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
         # Decided once for the layer this dispatcher is built for.
         self.fp4_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
-        self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
+        self.skip_local_expert_mapping = (
+            keep_global_expert_ids or _keeps_global_expert_ids(backend)
+        )
         if (
             self.moe_ep_size > 1
             and (

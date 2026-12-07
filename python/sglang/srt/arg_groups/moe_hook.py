@@ -7,6 +7,8 @@ import logging
 import os
 from typing import Any
 
+import torch
+
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -32,9 +34,9 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, attn_tp_size_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
+from sglang.srt.utils.common import ceil_align, get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
 
 logger = logging.getLogger(__name__)
@@ -382,9 +384,13 @@ def handle_a2a_moe(server_args: Any):
     # Check the requested backend before Waterfill's backend override. Waterfill
     # currently supports DeepEP/MegaMOE only; otherwise the override below would
     # hide an explicitly incompatible ascend_ops selection.
-    if cfg.enable_waterfill and cfg.moe_a2a_backend == "ascend_ops":
+    if cfg.enable_waterfill and cfg.moe_a2a_backend in (
+        "ascend_ops",
+        "ascend_deepgemm",
+    ):
         raise ValueError(
-            "--enable-waterfill is incompatible with --moe-a2a-backend ascend_ops."
+            "--enable-waterfill is incompatible with "
+            f"--moe-a2a-backend {cfg.moe_a2a_backend}."
         )
 
     run_post_process_pass(server_args, _a2a_backend_overrides)
@@ -745,6 +751,67 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
         f"MoE backend is {view.moe_a2a_backend!r}."
     )
     return {}
+
+
+def validate_ascend_deepgemm(server_args: Any) -> None:
+    cfg = resolved_view(server_args)
+    if cfg.moe_a2a_backend != "ascend_deepgemm":
+        return
+
+    backend = "--moe-a2a-backend ascend_deepgemm"
+    if not get_platform().is_npu or cfg.ep_size < 2:
+        raise ValueError(f"{backend} requires Ascend 950 with at least two EP ranks.")
+    model = model_config_of(server_args)
+    if "GlmMoeDsaForCausalLM" not in (model.hf_config.architectures or ()):
+        raise ValueError(f"{backend} currently supports only GLM-5.2.")
+    if model.dtype != torch.bfloat16:
+        raise ValueError(f"{backend} requires --dtype bfloat16.")
+    if cfg.moe_runner_backend not in ("auto", "ascend"):
+        raise ValueError(f"{backend} requires the ascend MoE runner.")
+    if (
+        cfg.speculative_algorithm
+        or cfg.enable_two_batch_overlap
+        or cfg.enable_single_batch_overlap
+        or cfg.enable_eplb
+        or cfg.ep_num_redundant_experts
+        or cfg.init_expert_location != "trivial"
+        or cfg.enable_lora
+        or cfg.lora_paths
+        or cfg.enable_prefill_cp
+    ):
+        raise ValueError(
+            f"{backend} does not support speculative decoding, batch overlap, "
+            "EPLB, nontrivial expert placement, LoRA, or prefill context parallelism."
+        )
+    graph = cfg.cuda_graph_config
+    if graph is None or any(
+        getattr(graph, phase).backend != Backend.DISABLED for phase in Phase.ALL
+    ):
+        raise ValueError(
+            f"{backend} requires --disable-prefill-cuda-graph "
+            "and --disable-decode-cuda-graph."
+        )
+    if not cfg.chunked_prefill_size or cfg.chunked_prefill_size < 0:
+        raise ValueError(f"{backend} requires a positive --chunked-prefill-size.")
+
+    capacity = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    # Mixed prefill may include the running decode batch.
+    prefill_rows = max(max_prefill_buffer_tokens(server_args), cfg.max_prefill_tokens)
+    decode_rows = cfg.max_running_requests
+    if decode_rows is None:
+        raise ValueError(f"{backend} requires --max-running-requests to bound decode.")
+    rows = (
+        prefill_rows + decode_rows
+        if cfg.enable_mixed_chunk
+        else max(prefill_rows, decode_rows)
+    )
+    required = ceil_align(rows, attn_tp_size_of(cfg))
+    if capacity < required:
+        raise ValueError(
+            f"{backend} requires at least {required} padded rows per EP rank, "
+            f"but SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={capacity}. "
+            "Raise the workspace capacity or lower the prefill and decode caps."
+        )
 
 
 def required_deepep_v2_prefill_tokens_per_rank(server_args: Any) -> int:

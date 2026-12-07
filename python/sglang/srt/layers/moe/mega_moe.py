@@ -364,6 +364,13 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
     a2a_backend = get_moe_a2a_backend()
+    if a2a_backend.is_ascend_deepgemm():
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_mega_moe import (
+            allocate_buffers,
+        )
+
+        allocate_buffers(model)
+        return
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE

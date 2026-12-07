@@ -13,7 +13,11 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     _NPULinearMethodBase,
 )
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
-from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     QuantizationConfig,
@@ -1109,6 +1113,13 @@ class ModelSlimFusedMoEMethod(FusedMoEMethodBase):
         self.quantization_config = quantization_config
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "use_ascend_deepgemm", False):
+            from sglang.srt.hardware_backend.npu.moe.deepgemm_mega_moe import (
+                prepare_weights,
+            )
+
+            prepare_weights(layer)
+            return
         layer.w13_scheme.process_weights_after_loading(layer)
         layer.w2_scheme.process_weights_after_loading(layer)
 
@@ -1151,7 +1162,34 @@ class ModelSlimFusedMoEMethod(FusedMoEMethodBase):
         backend = get_moe_runner_backend()
         if backend.is_auto():
             backend = MoeRunnerBackend.ASCEND
+        if get_moe_a2a_backend().is_ascend_deepgemm():
+            from sglang.srt.hardware_backend.npu.moe.deepgemm_mega_moe import (
+                validate_layer,
+            )
+
+            if not backend.is_ascend() or not all(
+                isinstance(scheme, ModelSlimW4A8MXFP4MoE)
+                for scheme in (layer.w13_scheme, layer.w2_scheme)
+            ):
+                raise ValueError(
+                    "ascend_deepgemm requires the ascend runner and ModelSlim "
+                    "W4A8 MXFP4 on both expert projections."
+                )
+            validate_layer(layer, moe_runner_config)
+            layer.use_ascend_deepgemm = True
+            layer._derived_weight_cache_error = (
+                "ascend_deepgemm expert weights use a transformed layout. "
+                "Restart the worker with the replacement checkpoint."
+            )
+            layer._direct_weight_update_error = layer._derived_weight_cache_error
         self.runner = MoeRunner(backend, moe_runner_config)
+        if (
+            getattr(layer, "use_ascend_deepgemm", False)
+            and self.runner.fused_func is None
+        ):
+            raise ValueError(
+                "ascend_deepgemm requires its registered fused MoE function."
+            )
 
     # ------------------------------------------------------------------
     # Main apply()
