@@ -219,10 +219,7 @@ class TestNPUIndexerPool(CustomTestCase):
         self.assertEqual(pool.index_scale_buffer[0].dtype, torch.float16)
 
     def test_v41_fp4_rows(self):
-        # The V4.1 packed-fp4 index row is selected by arch35, not by the
-        # ``use_fp4_indexer`` argument (A3 keeps the unquantized BF16 row).
-        with patch.object(pool_mod, "is_npu_arch35", return_value=True):
-            pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=True)
+        pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=True)
         # Packed fp4: 128 // 2 data bytes and 128 // 32 e8m0 scales.
         self.assertEqual(pool.index_k_buffer[0].shape[-1], 64)
         self.assertEqual(pool.index_scale_buffer[0].shape[-1], 4)
@@ -455,20 +452,17 @@ class TestPoolFactories(CustomTestCase):
 
     def test_make_indexer_pool_force_fp4_selects_v41_pool(self):
         self.pool._npu_window_generation = "v41"
-        fake_pool = SimpleNamespace(index_k_rne=False)
-        with (
-            patch.object(
-                pool_mod,
-                "DSV41NPUIndexerPool",
-                MagicMock(return_value=fake_pool),
-            ) as ctor,
-            # force_fp4 sets the arch35-gated reference-rounding marker.
-            patch.object(pool_mod, "is_npu_arch35", return_value=True),
-        ):
-            out = self.pool._make_indexer_pool(**self._indexer_kwargs(force_fp4=True))
-        self.assertIs(out, fake_pool)
-        self.assertTrue(out.index_k_rne)
-        self.assertTrue(ctor.call_args.kwargs["use_fp4_indexer"])
+        for arch35 in (False, True):
+            with (
+                self.subTest(arch35=arch35),
+                patch.object(pool_mod, "is_npu_arch35", return_value=arch35),
+            ):
+                out = self.pool._make_indexer_pool(
+                    **self._indexer_kwargs(force_fp4=True)
+                )
+                self.assertIsInstance(out, DSV41NPUIndexerPool)
+                self.assertEqual(out.use_fp4_indexer, arch35)
+                self.assertEqual(out.index_k_rne, arch35)
 
     def _make_kv(self, cls, kv_layout, page_size, global_page_size):
         kwargs = dict(
@@ -711,16 +705,13 @@ class TestSwaWrites(CustomTestCase):
 
     def test_v41_write_arch35_and_a3(self):
         self.pool.swa_kv_pool = _v41_single_pool(self.buf, NPUDSV4KVLayout.V41_SWA_FP8)
-        with (
-            patch.object(pool_mod, "is_npu_arch35", return_value=True),
-            patch.object(pool_mod, "kv_compress_epilog_v2") as epilog,
-        ):
+        with patch.object(pool_mod, "kv_compress_epilog_v2") as epilog:
             self.pool.set_swa_buffer(0, torch.tensor([0]), torch.zeros(1, 576))
         epilog.assert_called_once()
         self.assertEqual(epilog.call_args.kwargs["quant_mode"], "mxfp8_bf16")
         self.assertEqual(epilog.call_args.kwargs["quant_group_size"], 32)
-        with patch.object(pool_mod, "is_npu_arch35", return_value=False):
-            self.pool.set_swa_buffer(0, torch.tensor([0, 2]), torch.ones(2, 576))
+        self.pool.swa_kv_pool = _v41_single_pool(self.buf, NPUDSV4KVLayout.V41_BF16)
+        self.pool.set_swa_buffer(0, torch.tensor([0, 2]), torch.ones(2, 576))
         flat = self.buf.flatten(0, 1)
         self.assertTrue(torch.all(flat[0] == 0.0))
         self.assertTrue(torch.all(flat[2] == 1.0))
@@ -943,22 +934,20 @@ class TestDSV4PoolHelpers(CustomTestCase):
         buf = torch.zeros((4, 2, 8), dtype=torch.bfloat16)
         pool.index_k_buffer = [buf]
 
-        with patch.object(pool_mod, "is_npu_arch35", return_value=False):
-            rows = pool.contiguous_page_row_buffers()
+        pool.use_fp4_indexer = False
+        rows = pool.contiguous_page_row_buffers()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].dtype, torch.uint8)
         self.assertEqual(tuple(rows[0].shape), (4, 32))
         self.assertEqual(rows[0].data_ptr(), buf.data_ptr())
 
         sentinel = [torch.empty((4, 16), dtype=torch.uint8)]
-        with (
-            patch.object(pool_mod, "is_npu_arch35", return_value=True),
-            patch.object(
-                NPUDeepSeekV4IndexerPool,
-                "contiguous_page_row_buffers",
-                return_value=sentinel,
-            ) as super_fn,
-        ):
+        pool.use_fp4_indexer = True
+        with patch.object(
+            NPUDeepSeekV4IndexerPool,
+            "contiguous_page_row_buffers",
+            return_value=sentinel,
+        ) as super_fn:
             arch35_rows = pool.contiguous_page_row_buffers()
         self.assertIs(arch35_rows, sentinel)
         super_fn.assert_called_once()
