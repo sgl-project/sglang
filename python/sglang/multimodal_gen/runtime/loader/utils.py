@@ -531,9 +531,9 @@ def checkpoint_component_sizes(
     """(parameter count, stored bytes) of each model_index.json component of a
     locally cached Diffusers checkpoint, from safetensors headers.
 
-    Weightless components (tokenizers, schedulers) are left out. None when any
-    component cannot be sized from local float safetensors (not cached, missing
-    shards, other formats, quantized weights).
+    Weightless components (tokenizers, schedulers) are left out. Return None if
+    no weights are identified or a component cannot be sized from local float
+    safetensors (not cached, missing shards, other formats, quantized weights).
     """
     try:
         model_path = os.path.expanduser(model_path)
@@ -577,7 +577,7 @@ def checkpoint_component_sizes(
                 sum(counts.values()),
                 sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
             )
-        return sizes
+        return sizes or None
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
         return None

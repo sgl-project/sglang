@@ -354,6 +354,15 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 self.SIZES,
             )
 
+    def test_native_index_without_diffusers_components_has_unknown_size(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # A native pipeline resolves its own model and component directories.
+            index = {"models": {"mini": "mini/backbone"}, "components": {"vae": "vae"}}
+            (Path(tmpdir) / "model_index.json").write_text(json.dumps(index))
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
     def test_sizes_every_weighted_component(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             _write_pipeline(Path(tmpdir) / "sub")
