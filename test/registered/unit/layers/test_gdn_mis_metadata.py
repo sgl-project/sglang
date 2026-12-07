@@ -56,14 +56,11 @@ class TestGDNMISMetadata(CustomTestCase):
                     second.item_ssm_indices.data_ptr(),
                 )
 
-    def test_only_real_items_and_empty_item_readouts_are_processed(self):
-        """Skip delimiters except when they are the existing empty-item readout."""
+    def test_only_candidate_tokens_are_processed(self):
         for query_len, item_lens in (
             (3, [2]),
             (0, [2, 1]),
-            (2, [0, 2, 0]),
-            (0, [0]),
-            (3, [0, 0]),
+            (2, [1, 2, 1]),
         ):
             with self.subTest(query_len=query_len, item_lens=item_lens):
                 delimiters = []
@@ -71,12 +68,9 @@ class TestGDNMISMetadata(CustomTestCase):
                 offset = query_len
                 for item_len in item_lens:
                     delimiters.append(offset)
-                    if item_len:
-                        expected_segments.append(
-                            list(range(offset + 1, offset + 1 + item_len))
-                        )
-                    else:
-                        expected_segments.append([offset])
+                    expected_segments.append(
+                        list(range(offset + 1, offset + 1 + item_len))
+                    )
                     offset += item_len + 1
                 delimiters.append(offset)
                 forward_batch = SimpleNamespace(

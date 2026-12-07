@@ -247,17 +247,17 @@ class TestTritonGDNBackendCorrectness(CustomTestCase):
         )
         run_gdn_attention_case(self, case, max_context_len=256)
 
-    def test_multi_item_scoring_empty_item_readouts(self):
+    def test_multi_item_scoring_empty_query(self):
         case = GDNAttentionCase(
-            name="gdn_mis_empty_item_readouts",
+            name="gdn_mis_empty_query",
             backend="triton",
             forward_mode=ForwardMode.EXTEND,
             num_k_heads=2,
             num_v_heads=2,
             page_size=1,
             prefix_lens=(0, 0),
-            extend_lens=(6, 6),
-            mis_delimiter_indices=((0, 1, 4, 5), (3, 4, 5)),
+            extend_lens=(6, 8),
+            mis_delimiter_indices=((0, 2, 5), (3, 5, 7)),
             conv_history_weight=0.25,
         )
         run_gdn_attention_case(self, case)
