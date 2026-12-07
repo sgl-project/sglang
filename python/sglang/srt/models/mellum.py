@@ -25,6 +25,10 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.layers.attention.fused_set_kv_buffer import (
+    create_fused_set_kv_buffer_arg,
+    enable_fused_set_kv_buffer,
+)
 from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
@@ -32,6 +36,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -49,11 +54,6 @@ from sglang.srt.models.qwen3_moe import (
     Qwen3MoeForCausalLM,
     Qwen3MoeModel,
     Qwen3MoeSparseMoeBlock,
-)
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_cuda

@@ -274,6 +274,21 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
     return cfg.startup_weight_load_mode == "overlap"
 
 
+def launches_before_result_of(cfg: Any) -> bool:
+    """`launches_before_result`: the overlap loop only (the scheduler picks the
+    PP loop first). MLX's overlap loop also launches before the result, but no
+    reader handles it, so the fact stays False there."""
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
+
+
+def runs_ahead_of_forwards_of(cfg: Any) -> bool:
+    """`runs_ahead_of_forwards`: the torch overlap and PP loops. MLX's overlap
+    loop is not covered, as for `launches_before_result`."""
+    return cfg.pp_size > 1 or launches_before_result_of(cfg)
+
+
 def decode_state_free_radix_of(cfg: Any) -> bool:
     """Whether a PD decode radix tree keeps FULL KV only; hybrid-SSM models only."""
     from sglang.srt.environ import envs
@@ -297,6 +312,16 @@ def mamba_extra_buffer_of(cfg: Any) -> bool:
         "extra_buffer",
         "extra_buffer_lazy",
     )
+
+
+def mamba_decode_tracking_of(cfg: Any) -> bool:
+    if cfg.disable_mamba_decode_tracking:
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "Disabling Mamba decode tracking does not support speculative decoding"
+            )
+        return False
+    return mamba_extra_buffer_of(cfg)
 
 
 def _forces_eagle_topk_one(speculative_algorithm: str) -> bool:

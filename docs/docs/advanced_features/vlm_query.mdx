@@ -49,12 +49,38 @@ that collisions are impossible.
 - `mm_content_hashes` describes source content. Keep
   `--trust-mm-content-hashes` disabled for untrusted clients; enabling it allows
   preprocessing-cache lookup before verifying the supplied media.
-- Embedding caching and batch deduplication retain the full identity. KV caching
-  namespaces each request by its ordered media identities and `cache_salt`, so a
-  short placeholder collision cannot reuse another image's KV state. Requests
-  with identical media can still share prefixes; requests with different media
-  do not share even their common text prefix. This can increase prefill cost for
-  workloads with long shared instructions and changing images.
+- Embedding caching and batch deduplication retain the full identity. In the KV
+  cache key, each media span is padded with a repeating cycle of four 62-bit
+  sentinels derived from the item's identity, so the radix cache shares earlier
+  turns when media are appended, and the text before media that differ. This is
+  on by default for every natively served multimodal model at any
+  `--page-size` and span position, including PD and EPD disaggregation and
+  media passed as processor outputs or precomputed embeddings. The existing
+  Qwen2.5-VL cache-only page proof remains unchanged where enabled.
+- Media that do not hold the cycle (a span shorter than four tokens, missing or
+  truncated offsets, model-specific scalar padding) are named in the KV
+  namespace instead, together with every media before them and `cache_salt`.
+  Such a request shares KV only with requests that start with the same media;
+  media appended after the last such item still share through their spans.
+  On native Qwen2.5-VL, Kimi-K3 and Pixtral causal prefix trees, a media
+  span contributes its full identity to the key from its first token,
+  including a one-token image or a narrow Pixtral patch row. Appending a
+  new image can therefore reuse earlier turns. A native Qwen2.5-VL video
+  fences the suffix starting at its first token.
+- A request names all of its media, and so shares KV only with requests that
+  carry the same media list, when:
+  - the model cross-attends to an encoder state built from the whole request
+    (Llama 3.2 Vision, Moss-VL, Whisper);
+  - the request carries `input_embeds` or positional embedding overrides, which
+    its prompt tokens do not describe;
+  - the request continues a streaming session.
+
+  A processor for a model whose earlier inputs, positions or attention change
+  when media are appended must set `has_causal_image_positions=False` on its
+  output. Deployments using HiCache or PD must use the same model, processor
+  and settings across participating workers. Set
+  `SGLANG_FORCE_MM_KV_NAMESPACE=1` to name every media of every request in the
+  namespace, which removes prefix sharing across different media lists.
 - Pin model revisions when sharing encoder caches. Clear caches or restart when
   replacing weights or processor implementations in place; a configuration
   fingerprint is not a checksum of all model weights.

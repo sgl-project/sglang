@@ -26,6 +26,7 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.attention.rope import (
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -49,7 +50,7 @@ if _is_cuda:
     from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
 
     # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with
     # `sgl_kernel_npu`. Older NPU CANN / sgl_kernel_npu builds may not include
@@ -413,7 +414,7 @@ class RotaryEmbedding(BaseFusedOp):
         query = query.reshape(query.shape[0], -1)
         key = key.reshape(key.shape[0], -1)
 
-        query_out, key_out = torch_npu.npu_mrope(
+        query_out, key_out = npu_rope_ops.mrope(
             positions,
             query,
             key,
