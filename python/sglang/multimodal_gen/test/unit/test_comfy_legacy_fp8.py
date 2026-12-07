@@ -3,12 +3,17 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 from safetensors.torch import save_file
 
 from sglang.multimodal_gen.configs.models.dits.wanvideo import WanVideoArchConfig
-from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
+from sglang.multimodal_gen.runtime.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
+from sglang.multimodal_gen.runtime.layers.quantization import comfy_fp8
 from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
     ComfyLegacyFp8LinearMethod,
     build_comfy_legacy_fp8_config,
@@ -16,6 +21,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
 )
 
 _WAN_MAPPING = WanVideoArchConfig().param_names_mapping
+
+
+def _force_fp8_gemm(supported: bool):
+    return mock.patch.object(
+        comfy_fp8, "_scaled_mm_fp8_supported", return_value=supported
+    )
 
 
 class TestComfyLegacyFp8Detection(unittest.TestCase):
@@ -70,6 +81,11 @@ class TestComfyLegacyFp8Detection(unittest.TestCase):
 
 
 class TestComfyLegacyFp8Loading(unittest.TestCase):
+    def setUp(self):
+        patcher = _force_fp8_gemm(True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _layer(self, has_scale):
         config = build_comfy_legacy_fp8_config(
             {
@@ -101,6 +117,11 @@ class TestComfyLegacyFp8Loading(unittest.TestCase):
 
 
 class TestComfyLegacyFp8Weights(unittest.TestCase):
+    def setUp(self):
+        patcher = _force_fp8_gemm(True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_unquantized_layers_get_decoded_weights(self):
         """Embedders and the final projection load as weight * scale_weight."""
         q = torch.randn(8, 8).to(torch.float8_e4m3fn)
@@ -170,6 +191,79 @@ class TestComfyLegacyFp8Weights(unittest.TestCase):
         self.assertEqual(set(config.layer_markers), {"proj_out"})
         self.assertEqual(set(loaded), {"proj_out.weight", "proj_out.bias"})
         torch.testing.assert_close(loaded["proj_out.weight"], weight.float())
+
+
+class TestComfyLegacyFp8DequantFallback(unittest.TestCase):
+    """Devices without an FP8 GEMM keep the checkpoint but decode its weights."""
+
+    def setUp(self):
+        patcher = _force_fp8_gemm(False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_layers_take_the_unquantized_method(self):
+        config = build_comfy_legacy_fp8_config(
+            {"proj.weight": "F8_E4M3", "proj.scale_weight": "F32"}, {}
+        )
+        layer = ReplicatedLinear(
+            32,
+            16,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=config,
+            prefix="proj",
+        )
+
+        self.assertEqual(config.dequant_dtype, torch.bfloat16)
+        self.assertIsInstance(layer.quant_method, UnquantizedLinearMethod)
+        self.assertEqual(config.selected, [])
+
+    def test_every_fp8_weight_is_decoded(self):
+        q = torch.randn(8, 8).to(torch.float8_e4m3fn)
+        head = torch.randn(4, 8).to(torch.float8_e4m3fn)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "wan_fp8_scaled.safetensors")
+            save_file(
+                {
+                    "blocks.0.self_attn.q.weight": q,
+                    "blocks.0.self_attn.q.scale_weight": torch.tensor(0.5),
+                    "blocks.0.self_attn.q.scale_input": torch.tensor(1.0),
+                    "head.head.weight": head,
+                    "head.head.scale_weight": torch.tensor(0.25),
+                    "head.head.bias": torch.zeros(4, dtype=torch.float16),
+                    "scaled_fp8": torch.empty(0, dtype=torch.float8_e4m3fn),
+                },
+                path,
+            )
+            config = build_comfy_legacy_fp8_config(
+                {
+                    "blocks.0.self_attn.q.weight": "F8_E4M3",
+                    "blocks.0.self_attn.q.scale_weight": "F32",
+                    "head.head.weight": "F8_E4M3",
+                    "head.head.scale_weight": "F32",
+                },
+                {},
+            )
+            loaded = dict(comfy_legacy_fp8_weights([path], config))
+
+        self.assertEqual(
+            set(loaded),
+            {"blocks.0.self_attn.q.weight", "head.head.weight", "head.head.bias"},
+        )
+        for name in ("blocks.0.self_attn.q.weight", "head.head.weight"):
+            self.assertEqual(loaded[name].dtype, torch.bfloat16)
+        torch.testing.assert_close(
+            loaded["blocks.0.self_attn.q.weight"],
+            (q.float() * 0.5).to(torch.bfloat16),
+            rtol=0.01,
+            atol=0.01,
+        )
+        torch.testing.assert_close(
+            loaded["head.head.weight"],
+            (head.float() * 0.25).to(torch.bfloat16),
+            rtol=0.01,
+            atol=0.01,
+        )
 
 
 if __name__ == "__main__":

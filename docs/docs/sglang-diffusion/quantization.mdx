@@ -175,7 +175,7 @@ backend.
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
       <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs; Wan <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files (Comfy-Org and Kijai layouts)</td>
       <td>None</td>
-      <td>CUDA; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul.</td>
+      <td>CUDA for the FP8 GEMM; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul. On devices without an FP8 GEMM, older <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files load with their weights dequantized.</td>
     </tr>
     <tr>
       <td><code>comfy-int8-convrot</code></td>
@@ -1032,6 +1032,13 @@ Linears inside the DiT run the FP8 GEMM with per-tensor weight scales and
 dynamic activation scales. Embedders and the final projection, which SGLang
 builds unquantized, load as `weight * scale_weight`. `float8_e5m2` files are
 rejected; use the e4m3fn release of the same checkpoint.
+
+Devices without an FP8 GEMM, such as ROCm GPUs with no FP8 matrix core, cannot
+run that GEMM. There SGLang probes `torch._scaled_mm` once while resolving the
+checkpoint and, when it is unavailable, decodes every FP8 weight to the compute
+dtype during load. Generation runs on the regular BF16 matmul with the same
+numerics as an FP8 checkpoint permits; only the residency saving is given up.
+The load log reports how many layers were decoded.
 
 ## GGUF
 
