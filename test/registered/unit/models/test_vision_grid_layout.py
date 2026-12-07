@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.models.utils import (
     _merge_block_positions,
+    compute_cu_seqlens_from_grid_numpy,
     vision_position_ids,
     vision_window_index,
 )
@@ -36,7 +37,8 @@ GRIDS = [
 
 class TestVisionGridLayout(CustomTestCase):
     def test_position_ids_follow_merge_blocks(self):
-        position_ids = vision_position_ids(torch.tensor([[1, 4, 6], [2, 2, 4]]), 2)
+        grid_thw = torch.tensor([[1, 4, 6], [2, 2, 4]])
+        position_ids = vision_position_ids(grid_thw, 2)
 
         self.assertEqual(position_ids.shape, (40, 2))
         self.assertEqual(
@@ -45,6 +47,10 @@ class TestVisionGridLayout(CustomTestCase):
         )
         # the second frame of the video repeats the first
         self.assertEqual(position_ids[24:32].tolist(), position_ids[32:].tolist())
+        # and full attention keeps the two frames in separate segments
+        self.assertEqual(
+            compute_cu_seqlens_from_grid_numpy(grid_thw).tolist(), [0, 24, 32, 40]
+        )
 
     def test_window_index_permutes_merge_blocks(self):
         window_index, cu_window_seqlens = vision_window_index(
