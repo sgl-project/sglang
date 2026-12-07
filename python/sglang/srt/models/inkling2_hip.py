@@ -89,7 +89,8 @@ def _sp_sources(state, sp):
 
 
 def sp_attention_input(layer, state, sp):
-    """Prefill SP (inkling2_sp_hip): attention_input of this rank's block rows, all-gathered to the step's rows."""
+    """Prefill SP (inkling2_sp_hip): attention_input of this rank's block rows, all-gathered (in FP8) to the
+    step's rows."""
     blocks, partial = _sp_sources(state, sp)
     norms = (
         [_norm(layer.attn_norm)]
@@ -108,7 +109,7 @@ def sp_attention_input(layer, state, sp):
             (len(norms), partial.shape[-1]), dtype=torch.float32
         )
     _normed_attn_res(state, blocks, partial, queries, scaled, norms, out)
-    full = sp.gather(out)
+    full = sp.gather_attention_input(out)
     return full[0] if layer.is_local else AttentionSources(*full.unbind(0))
 
 

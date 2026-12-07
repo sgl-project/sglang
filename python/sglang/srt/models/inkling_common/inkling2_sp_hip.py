@@ -4,13 +4,14 @@ Rank r owns rows [r * S, (r + 1) * S) of the step's Tpad = W * S rows (T padded 
 the collectives each rank keeps a window of S + HALO rows: HALO rows before its block (rank 0: after it), so the
 causal short convolution of its block sees three rows of history. The attention and MoE outputs are reduced with
 a row-block reduce-scatter (QuickReduce INT4) into the window instead of an all-reduce; the attention input is
-computed on the block and all-gathered exactly, the MoE input is routed and MX-quantized on the block and its
+computed on the block and all-gathered in FP8 (per-128-channel scales), the MoE input is routed and MX-quantized on the block and its
 packed rows are all-gathered exactly. Conv states are updated by the rank owning each sequence's last row and
 synchronized across ranks once at the end of the forward (decode runs replicated).
 
 It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (TP > 1),
 to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). It changes the
-numerics: one INT4 quantization per sum instead of two per all-reduce.
+numerics: one INT4 quantization per sum instead of two per all-reduce, and the attention input passes
+through FP8.
 """
 
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ import torch
 
 from sglang.kernels.ops.communication import quick_rs_ag_hip
 from sglang.kernels.ops.communication.quick_rs_ag_hip import INT4, RAW, QuickRsAg
+from sglang.kernels.ops.quantization import inkling2_fp8_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, is_hip
@@ -144,6 +146,18 @@ class SpStep(msgspec.Struct):
         with self.comms.pynccl.change_state(enable=True):
             self.comms.pynccl.all_gather(full, block.contiguous())
         return full[: self.tokens]
+
+    def gather_attention_input(self, block: torch.Tensor) -> torch.Tensor:
+        """gather() of the attention input through FP8 e4m3 rows with per-128-channel scales where the packed format
+        takes it (bf16, hidden a multiple of 512): quantized here, the packed bytes all-gathered exactly, the step's
+        rows dequantized to bf16 (n, T, H) / (T, H)."""
+        hidden = block.shape[-1]
+        if block.dtype != torch.bfloat16 or not inkling2_fp8_rows.fits(hidden):
+            return self.gather(block)
+        packed = self.comms.layers.all_gather(
+            inkling2_fp8_rows.quantize_rows(block.contiguous()), level=RAW
+        )
+        return inkling2_fp8_rows.dequantize_rows(packed, hidden)[..., : self.tokens, :]
 
     def gather_rows(self, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Exact all-gather of up to 4 per-row tensors of this rank's block (each (S, ...), any dtype, a multiple

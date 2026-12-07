@@ -263,3 +263,16 @@ for _fn in ("quantize_records", "dequantize_records"):
         )
     )
 del _fn
+
+# Inkling2 ROCm sequence-parallel prefill: bf16 rows <-> packed FP8 e4m3 rows (per-128 fp32 scales) for the
+# attention-input all-gather; registered for inventory. Import them from their module.
+for _fn in ("quantize_rows", "dequantize_rows"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.inkling2_fp8_rows_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.inkling2_fp8_rows:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _fn
