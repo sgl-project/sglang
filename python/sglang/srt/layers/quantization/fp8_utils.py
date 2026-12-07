@@ -1592,8 +1592,10 @@ def _trtllm_block_fp8_prefers_cutlass(m: int, n: int, k: int) -> bool:
     - TRT-LLM is the fastest exact-scale kernel at decode sizes, but it scales
       poorly with M: above m * n = 2^20 CUTLASS is never slower on B200, and
       up to 5x faster at prefill sizes (12800 x 5120, M = 4096: 1496 -> 299 us).
+
+    K < 256 is left to the caller's Triton fallback, as before.
     """
-    return k % 256 != 0 or m * n > (1 << 20)
+    return k >= 256 and (k % 256 != 0 or m * n > (1 << 20))
 
 
 def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
