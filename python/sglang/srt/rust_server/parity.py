@@ -63,6 +63,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "SGLANG_CPU_WORKERS": "Sizes Python's multimodal process pool; Rust MM workers follow --mm-processor-worker-num.",
     "SGLANG_IO_WORKERS": "Sizes Python's media-loading pool; the Rust MM workers load media themselves.",
     "mm_io_worker_num": "Sizes Python's media-loading pool; the Rust MM workers load media themselves.",
+    "image_decode_backend": "Picks Python's image decoder, which yields the same pixels either way; the Rust MM workers decode images themselves.",
     "rl_on_policy_target": "Puts Python's fast image processor on CPU and caps its workers; the Rust resize runs on CPU.",
     "SGLANG_USE_IPC_POOL_HANDLE_CACHE": "Python's CUDA IPC feature transport; Rust pipelines pick their own.",
     "mm_feature_transport": "Python's feature transport; Rust pipelines pick their own.",

@@ -15,16 +15,19 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import asyncio
 import concurrent.futures
+import importlib.util
 import io
+import struct
 import sys
 import types
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 import numpy as np
 import requests
 import torch
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageFile, ImageOps
 
 from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.modality import Modality
@@ -290,6 +293,146 @@ class TestExifOrientation(CustomTestCase):
         ):
             image, _ = media_io.load_image(data, gpu_image_decode=False)
         self.assertEqual(image.size, (16, 8))
+
+
+class _TensorStubProcessor(_StubProcessor):
+    gpu_image_decode = True
+
+
+def _encode(img: Image.Image, fmt: str, **kwargs) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def _rgb_16_bit_png(size=(8, 8)) -> bytes:
+    """Pillow cannot write 16-bit RGB PNGs, but opens them as mode "RGB"."""
+    width, height = size
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(kind + payload).to_bytes(4, "big")
+        return len(payload).to_bytes(4, "big") + kind + payload + crc
+
+    # Random samples: Pillow and torchcodec round some 16-bit values to
+    # different 8-bit ones, but not all of them.
+    rng = np.random.RandomState(0)
+    rows = b"".join(b"\0" + rng.bytes(width * 6) for _ in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 16, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _random_rgb(size=(16, 8)) -> Image.Image:
+    arr = (np.random.RandomState(0).rand(size[1], size[0], 3) * 255).astype("uint8")
+    return Image.fromarray(arr, "RGB")
+
+
+@unittest.skipIf(importlib.util.find_spec("torchcodec") is None, "needs torchcodec")
+class TestTorchCodecImageBackend(CustomTestCase):
+    def setUp(self):
+        # Keep JPEGs off the nvJPEG path on GPU hosts.
+        patcher = patch.object(media_io, "is_cuda", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _load(self, data, processor=_TensorStubProcessor, backend="torchcodec"):
+        return processor._load_single_item(
+            data, Modality.IMAGE, image_decode_backend=backend
+        )
+
+    def test_pixels_match_pil(self):
+        """The backend is opt-in on the promise of Pillow's pixels, EXIF
+        orientation included, and must actually decode the images it accepts."""
+        for fmt in ("JPEG", "PNG", "WEBP"):
+            for mode in ("RGB", "L"):
+                for orientation in range(1, 9):
+                    with self.subTest(fmt=fmt, mode=mode, orientation=orientation):
+                        exif = Image.Exif()
+                        exif[ExifTags.Base.Orientation] = orientation
+                        img = _random_rgb().convert(mode)
+                        data = _encode(img, fmt, exif=exif)
+                        actual = self._load(data)
+                        expected = self._load(data, backend="pil")
+                        self.assertIsInstance(actual, torch.Tensor)
+                        self.assertIsInstance(expected, Image.Image)
+                        np.testing.assert_array_equal(
+                            actual.permute(1, 2, 0).numpy(), np.asarray(expected)
+                        )
+
+    def test_pillow_does_not_decode_the_pixels(self):
+        """Pillow only parses headers on the torchcodec path. Its PNG getexif()
+        decodes the whole image, which doubled the decode time of PNGs."""
+        for fmt in ("JPEG", "PNG", "WEBP"):
+            with self.subTest(fmt=fmt):
+                data = _encode(_random_rgb(), fmt)
+                with patch.object(
+                    ImageFile.ImageFile, "load", side_effect=AssertionError
+                ):
+                    self.assertIsInstance(self._load(data), torch.Tensor)
+
+    def test_images_torchcodec_decodes_differently_stay_on_pil(self):
+        rgba = Image.new("RGBA", (8, 8), (10, 20, 30, 0))
+        cases = {
+            "alpha": _encode(rgba, "PNG"),
+            # Pillow opens it as mode "RGB", with the color key in its info.
+            "trns": _encode(_random_rgb(), "PNG", transparency=(10, 20, 30)),
+            "16-bit": _rgb_16_bit_png(),
+            "cmyk": _encode(_random_rgb().convert("CMYK"), "JPEG"),
+            "animated": _encode(
+                _random_rgb(),
+                "WEBP",
+                save_all=True,
+                append_images=[_random_rgb().rotate(90)],
+            ),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assertIsInstance(self._load(data), Image.Image)
+
+    def test_only_tensor_processors_get_torchcodec_tensors(self):
+        """Processors that need Pillow images, and the ones that need stored
+        orientation torchcodec would undo, keep getting Pillow images."""
+
+        class _PilProcessor(_StubProcessor):
+            gpu_image_decode = False
+
+        class _FancyJpegProcessor(_StubProcessor):
+            gpu_image_decode = "nvjpeg_fancy"
+
+        class _NoExifProcessor(_TensorStubProcessor):
+            apply_exif_orientation = False
+
+        png = _encode(_random_rgb(), "PNG")
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6
+        rotated = _encode(_random_rgb(), "JPEG", exif=exif)
+        for processor, data in (
+            (_PilProcessor, png),
+            (_FancyJpegProcessor, png),
+            (_NoExifProcessor, rotated),
+        ):
+            with self.subTest(processor.__name__):
+                self.assertIsInstance(self._load(data, processor), Image.Image)
+        self.assertIsInstance(self._load(png, backend="pil"), Image.Image)
+        self.assertIsInstance(self._load(png, _NoExifProcessor), torch.Tensor)
+
+    def test_processor_backend_reaches_the_loader(self):
+        processor = object.__new__(_TensorStubProcessor)
+        processor.image_decode_backend = "torchcodec"
+        processor.io_executor = concurrent.futures.ThreadPoolExecutor(1)
+        self.addCleanup(processor.io_executor.shutdown)
+
+        [(_, _, future)] = processor._submit_mm_data_loading_tasks_simple(
+            [_encode(_random_rgb(), "PNG")],
+            Modality.IMAGE,
+            audio_sample_rate=None,
+            discard_alpha_channel=True,
+        )
+        self.assertIsInstance(future.result(), torch.Tensor)
 
 
 if __name__ == "__main__":

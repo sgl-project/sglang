@@ -9,6 +9,7 @@ from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
+    ImageDecodeBackend,
     configure_worker_media_policy,
     load_audio,
     load_image,
@@ -62,6 +63,7 @@ class MultimodalProcessorMixin:
 
         self.image_processor_backend = processor_config.image_processor_backend
         self.disable_fast_image_processor = self.image_processor_backend == "pil"
+        self.image_decode_backend = processor_config.image_decode_backend
 
         mm_process_config = processor_config.mm_process_config
         self.mm_process_config = mm_process_config
@@ -202,6 +204,7 @@ class MultimodalProcessorMixin:
         audio_sample_rate: Optional[int] = None,
         discard_alpha_channel=True,
         video_decode_device: Optional[str] = None,
+        image_decode_backend: ImageDecodeBackend = "pil",
     ):
         """
         Load a single multimodal data.
@@ -218,9 +221,10 @@ class MultimodalProcessorMixin:
                     data,
                     cls.gpu_image_decode,
                     apply_exif_orientation=cls.apply_exif_orientation,
+                    decode_backend=image_decode_backend,
                 )
                 if isinstance(img, torch.Tensor):
-                    return img  # JPEG already decoded to a device tensor
+                    return img
                 # PIL decodes lazily; do it here in the io worker so the decode
                 # doesn't run later on the event-loop thread.
                 if discard_alpha_channel:
@@ -246,6 +250,18 @@ class MultimodalProcessorMixin:
         else:
             return None
         raise error from cause
+
+    def _load_single_item_kwargs(
+        self, video_decode_device: Optional[str] = None
+    ) -> dict[str, Any]:
+        # Legacy loader overrides predate these arguments, so only non-default
+        # choices are sent.
+        kwargs: dict[str, Any] = {}
+        if video_decode_device is not None:
+            kwargs["video_decode_device"] = video_decode_device
+        if self.image_decode_backend != "pil":
+            kwargs["image_decode_backend"] = self.image_decode_backend
+        return kwargs
 
     @staticmethod
     def _get_preprocessed_input_format(data):
@@ -296,12 +312,7 @@ class MultimodalProcessorMixin:
             )
             return futures
 
-        # Legacy loader overrides predate the argument, so only a chosen device is sent.
-        load_kwargs = (
-            {}
-            if video_decode_device is None
-            else {"video_decode_device": video_decode_device}
-        )
+        load_kwargs = self._load_single_item_kwargs(video_decode_device)
         for idx, data in enumerate(data_list):
             logger.debug(
                 "[_submit_mm_data_loading_tasks_simple] submit load task: "

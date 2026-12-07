@@ -269,6 +269,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=get_mm().image_processor_backend,
+            image_decode_backend=get_mm().image_decode_backend,
             mm_process_config=get_mm().mm_process_config,
             # A processor built without the feature pool runs its calls synchronously.
             mm_processor_worker_num=(
@@ -842,6 +843,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         frame_count_limit,
                         audio_sample_rate,
                         discard_alpha_channel,
+                        **self._load_single_item_kwargs(),
                     )
                 )
                 task_info.append((modality, data, frame_count_limit))
