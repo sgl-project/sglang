@@ -901,6 +901,9 @@ class Envs:
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
+    # Highest PD control-plane header version to advertise and speak; 0 falls
+    # back to every backend's legacy frames. Unset: all the backend supports.
+    SGLANG_DISAGGREGATION_MAX_HEADER_VER = EnvInt(None)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
     # below fires. Only applies to backends that ack the drain
@@ -2880,6 +2883,8 @@ class Envs:
     # Serve a multimodal model with SGLang's Python processor on the Rust MM
     # workers even when the model has a built-in Rust pipeline.
     SGLANG_FORCE_PYTHON_MM_PROCESSOR = EnvBool(False)
+    # Use the native Rust pipeline for supported single-rank audio models.
+    SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO = EnvBool(False)
     # Build a missing Rust extension from source (auto), require a bundled or
     # cached extension (never), or rebuild the local cache entry (force).
     SGLANG_RUST_BUILD_MODE = EnvStr("auto")
