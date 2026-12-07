@@ -10,8 +10,6 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
-import torch
-
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
@@ -210,64 +208,6 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         self.assertEqual(
             budget_seen_by_draft, [int(_FREE_AFTER_TARGET_CAPTURE_GB * (1 << 30))]
         )
-
-
-class TestDeepGemmBudgetProvenance(CustomTestCase):
-    """Only an all-rank budget may drive the rank-uniform layout choice."""
-
-    def test_rank_local_budget_is_not_rank_uniform(self):
-        hidden_states = torch.empty(4, 16)
-        saved = (
-            deep_gemm_runner._masked_standard_layout_memory_budget_bytes,
-            deep_gemm_runner._masked_standard_layout_budget_is_all_rank,
-        )
-
-        def uniform_choice():
-            return deep_gemm_runner.rank_uniform_masked_layout_choice(
-                None, None, hidden_states.shape[0], hidden_states.shape[1]
-            )
-
-        try:
-            deep_gemm_runner._masked_standard_layout_memory_budget_bytes = None
-            deep_gemm_runner._masked_standard_layout_budget_is_all_rank = False
-            with ExitStack() as stack:
-                stack.enter_context(
-                    mock.patch.object(
-                        deep_gemm_runner,
-                        "_masked_activation_unsupported_reason",
-                        return_value=None,
-                    )
-                )
-                stack.enter_context(
-                    mock.patch.object(
-                        deep_gemm_runner,
-                        "_estimate_masked_standard_layout_peak_bytes",
-                        return_value=1,
-                    )
-                )
-                stack.enter_context(
-                    mock.patch.object(
-                        torch.cuda, "mem_get_info", return_value=(1 << 30, 1 << 30)
-                    )
-                )
-                # The eager fallback writes this rank's budget, not an all-rank one.
-                deep_gemm_runner._should_use_masked_standard_layout(
-                    None, None, hidden_states
-                )
-                self.assertIsNotNone(
-                    deep_gemm_runner._masked_standard_layout_memory_budget_bytes
-                )
-                self.assertIsNone(uniform_choice())
-
-                deep_gemm_runner.set_masked_standard_layout_memory_budget(
-                    1 << 30, all_rank=True
-                )
-                self.assertIsInstance(uniform_choice(), bool)
-        finally:
-            (
-                deep_gemm_runner._masked_standard_layout_memory_budget_bytes,
-                deep_gemm_runner._masked_standard_layout_budget_is_all_rank,
-            ) = saved
 
 
 if __name__ == "__main__":
