@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import itertools
 import math
 from functools import lru_cache, partial
 from typing import Any, Callable, List, Optional, Tuple
@@ -17,7 +16,7 @@ from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
-from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -27,7 +26,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     get_device_capability,
     is_cpu,
     is_cuda,
@@ -37,6 +35,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
@@ -108,7 +107,7 @@ from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
 from sglang.srt.layers.utils.common import add_prefix
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 # === Vision Encoder === #
 FLASHINFER_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
@@ -410,12 +409,7 @@ class VisionSdpaAttention(nn.Module):
     ) -> torch.Tensor:
         q, k, v = (x.reshape(-1, self.num_heads, self.head_size) for x in (q, k, v))
         return sdpa_packed_segments(
-            q,
-            k,
-            v,
-            (0, *itertools.accumulate(seq_lens)),
-            scale=self.scale,
-            dropout_p=self.dropout,
+            q, k, v, seq_lens, scale=self.scale, dropout_p=self.dropout
         )
 
     def forward(

@@ -4,12 +4,14 @@ These run on the B300 lane; the other model wrappers there run on H100.
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import try_flux2_token_cat_nvfp4
+from sglang.multimodal_gen.runtime.layers.attention.backends import sdpa as sdpa_backend
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
     FusedUpsample2xConv,
@@ -17,13 +19,53 @@ from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import 
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # Diffusion-only PRs use one B300. The full GPU suite also covers this path.
-register_cuda_ci(est_time=10, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
+register_cuda_ci(est_time=12, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
 register_cuda_ci(est_time=16, stage="base-c", runner_config="8-gpu-b300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="These fast paths require Blackwell SM103",
 )
+
+
+@torch.no_grad()
+def test_packed_dynamic_cudnn_sdpa_runs_each_segment_alone():
+    # mixed lengths: dynamic cuDNN never batches them, and every segment must
+    # match its own call bitwise
+    lengths = [64, 0, 64, 32, 784, 32, 64]
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
+    attention = sdpa_backend.DynamicCudnnSDPAImpl(
+        16, 80, causal=False, softmax_scale=80**-0.5
+    )
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    try:
+        expected = torch.cat(
+            [
+                attention.forward(q[a:b][None], k[a:b][None], v[a:b][None], None)[0]
+                for a, b in zip(bounds[:-1], bounds[1:])
+                if a != b
+            ]
+        )
+        with (
+            patch.object(sdpa_backend, "torch_varlen_attn", None),
+            patch.object(attention, "forward", wraps=attention.forward) as forward,
+        ):
+            actual = attention.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                cu_seqlens_host=tuple(bounds),
+            )
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
+    assert forward.call_count == sum(n > 0 for n in lengths)
+    assert torch.equal(actual, expected)
 
 
 @torch.no_grad()
