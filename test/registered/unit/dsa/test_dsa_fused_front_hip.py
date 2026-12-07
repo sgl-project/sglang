@@ -264,10 +264,13 @@ class TestFusedFrontGraphReplay(CustomTestCase):
             self.assertTrue(torch.equal(kv.kv_buffer, eager_kv.kv_buffer))
 
 
-def _verify_attn(target_verify=True, fp4=False, rotary=None, dcp_size=1):
+def _verify_attn(
+    target_verify=True, fp4=False, rotary=None, dcp_size=1, save_kv_cache=True
+):
     prologue = prologue_hip.RocmNoPEPrologue()
     attn = SimpleNamespace(
         dcp_size=dcp_size,
+        save_kv_cache=save_kv_cache,
         use_dsa=True,
         current_attention_backend="dsa",
         rotary_emb=rotary,
@@ -315,6 +318,7 @@ class TestArm(CustomTestCase):
             dict(fp4=True),
             dict(rotary=object()),  # RoPE: the core's fused rope-cache branch saves
             dict(dcp_size=2),
+            dict(save_kv_cache=False),  # a layer that reuses another layer's KV
             dict(layer=None),  # the layer's index plan declines for good
         ):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):

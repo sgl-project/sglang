@@ -145,6 +145,7 @@ def arm_front(attn, forward_batch, latent_cache, k_nope) -> Optional[FrontKv]:
         front_enabled()
         and forward_batch.forward_mode.is_target_verify()
         and attn.dcp_size == 1
+        and attn.save_kv_cache
         and attn.use_dsa
         and attn.current_attention_backend == "dsa"
         # NoPE: the core attends through its plain absorbed attn_mqa call

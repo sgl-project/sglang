@@ -73,9 +73,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
     _is_gfx95_supported,
     _is_gfx1250_supported,
-    _use_aiter,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
@@ -88,7 +85,15 @@ from sglang.srt.utils import (
     get_device_core_count,
     print_warning_once,
 )
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -646,6 +651,8 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    save_kv_cache: bool = True
+
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
@@ -662,6 +669,7 @@ class DeepseekMLARocmForwardMixin:
             eligible = (
                 _use_aiter_gfx95
                 and self.dcp_size > 1
+                and self.save_kv_cache
                 and self.rotary_emb is not None
                 and _dcp_fused_kv_write_matches_pool()
                 and self._dcp_q_gather_dtype() == torch.float8_e4m3fn
@@ -1082,7 +1090,7 @@ class DeepseekMLARocmForwardMixin:
         asm_q8: bool = False,
         front_kv_stored: bool = False,
     ):
-        save_kv_cache = True
+        save_kv_cache = self.save_kv_cache and not front_kv_stored
         # arm_front stores the KV only where the plain attn_mqa call below runs
         assert not front_kv_stored or (
             self.current_attention_backend == "dsa"
@@ -1181,7 +1189,7 @@ class DeepseekMLARocmForwardMixin:
                         q_rope=q_pe,
                         k_rope=k_pe,
                         # Prepare wrote the KV with the asm query.
-                        save_kv_cache=not asm_q8,
+                        save_kv_cache=save_kv_cache and not asm_q8,
                         asm_q8=asm_q8,
                         **extra_args,
                         **(
@@ -1196,9 +1204,9 @@ class DeepseekMLARocmForwardMixin:
                         k_nope,
                         k_nope,
                         forward_batch,
-                        save_kv_cache=not front_kv_stored,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        save_kv_cache=save_kv_cache,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
