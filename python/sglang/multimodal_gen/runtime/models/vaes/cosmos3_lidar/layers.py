@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.neighborhood_attention import (
     neighborhood_attention_2d,
@@ -16,6 +17,12 @@ from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.neighborhood_attent
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+_LIDAR_QKV_GATE = BitExactFusionGate(
+    "Cosmos3 LiDAR QK-norm + AxialRoPE + circular pad",
+    per_signature=True,
+)
+_FUSED_LIDAR_HEAD_DIMS = (16, 32, 64)
 
 
 _SDPA_MAX_BATCH = 65535
@@ -82,6 +89,53 @@ class LidarRMSNorm(nn.Module):
         return (normed * self.scale).to(x.dtype)
 
 
+class LidarCoordPyramid:
+    """Memoize multi-level ``avg_pool2d`` coordinate pyramids across streaming chunks."""
+
+    __slots__ = ("_patch", "_num_levels", "_cache")
+
+    def __init__(self, patch: tuple[int, int], num_levels: int) -> None:
+        self._patch = patch
+        self._num_levels = num_levels
+        self._cache: tuple | None = None
+
+    def levels(self, coords: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if self._num_levels <= 0:
+            return ()
+        can_cache = (
+            not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not coords.requires_grad
+            and not coords.is_inference()
+        )
+        if can_cache:
+            key = (coords._version, coords.shape, coords.dtype, coords.device)
+            cached = self._cache
+            if cached is not None and cached[0] is coords and cached[1] == key:
+                return cached[2]
+        if can_cache:
+            # Build normal (non-inference) tensors so downstream LidarAxialRoPE
+            # can safely track ``_version`` even when called inside inference_mode.
+            with torch.inference_mode(False), torch.no_grad():
+                pyramid = [
+                    F.avg_pool2d(coords, kernel_size=self._patch, stride=self._patch)
+                ]
+                for _ in range(self._num_levels - 1):
+                    pyramid.append(F.avg_pool2d(pyramid[-1], kernel_size=2, stride=2))
+        else:
+            pyramid = [
+                F.avg_pool2d(coords, kernel_size=self._patch, stride=self._patch)
+            ]
+            for _ in range(self._num_levels - 1):
+                pyramid.append(F.avg_pool2d(pyramid[-1], kernel_size=2, stride=2))
+        result = tuple(pyramid)
+        if can_cache and not (
+            coords.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
+            self._cache = (coords, key, result)
+        return result
+
+
 class LidarAxialRoPE(nn.Module):
     """Rotary angles from the polar (elevation, azimuth) coordinates of each token."""
 
@@ -94,6 +148,7 @@ class LidarAxialRoPE(nn.Module):
         freqs_w = self._setup(num_heads * quarter, int(max_harmonics[1]))
         self.register_buffer("freqs_h", freqs_h.view(quarter, num_heads).T.contiguous())
         self.register_buffer("freqs_w", freqs_w.view(quarter, num_heads).T.contiguous())
+        self._cos_sin_cache: tuple | None = None
 
     @staticmethod
     def _setup(dim: int, max_harmonics: int) -> torch.Tensor:
@@ -109,6 +164,41 @@ class LidarAxialRoPE(nn.Module):
         radian_h = coords[..., None, 0:1] * self.freqs_h
         radian_w = coords[..., None, 1:2] * self.freqs_w
         return torch.cat((radian_h, radian_w), dim=-1)
+
+    def cos_sin(self, coords: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Contiguous ``(cos, sin)`` tables for ``coords``, memoized for inference."""
+        can_cache = (
+            not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not coords.requires_grad
+            and not self.freqs_h.requires_grad
+            and not self.freqs_w.requires_grad
+            and not coords.is_inference()
+            and not self.freqs_h.is_inference()
+            and not self.freqs_w.is_inference()
+        )
+        if can_cache:
+            key = (
+                coords._version,
+                coords.shape,
+                coords.dtype,
+                coords.device,
+                self.freqs_h.data_ptr(),
+                self.freqs_h._version,
+                self.freqs_w.data_ptr(),
+                self.freqs_w._version,
+            )
+            cached = self._cos_sin_cache
+            if cached is not None and cached[0] is coords and cached[1] == key:
+                return cached[2], cached[3]
+        theta = self(coords)
+        cos = theta.cos().contiguous()
+        sin = theta.sin().contiguous()
+        if can_cache and not (
+            coords.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
+            self._cos_sin_cache = (coords, key, cos, sin)
+        return cos, sin
 
     @staticmethod
     def rotate(x: torch.Tensor, theta: torch.Tensor) -> torch.Tensor:
@@ -154,11 +244,9 @@ class LidarNeighborhoodAttention(nn.Module):
         self.rope = LidarAxialRoPE(self.head_dim, num_heads, max_harmonics)
         self.out_proj = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
-        batch, height, width, _ = x.shape
-        qkv = self.qkv_proj(self.norm(x)).view(
-            batch, height, width, 3, self.num_heads, self.head_dim
-        )
+    def _eager_qkv_prep(
+        self, qkv: torch.Tensor, coords: torch.Tensor, pad: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q, k, v = qkv.unbind(dim=3)
         q, k = _scaled_unit_qk(q, k, self.scale, self.eps)
         theta = self.rope(coords)
@@ -171,11 +259,48 @@ class LidarNeighborhoodAttention(nn.Module):
             [self.rope.rotate(k[..., :rotated], theta).to(k.dtype), k[..., rotated:]],
             dim=-1,
         )
-        pad = self.kernel_size[1] // 2 if self.circular else 0
         if pad:
             q = F.pad(q, (0, 0, 0, 0, pad, pad), mode="circular")
             k = F.pad(k, (0, 0, 0, 0, pad, pad), mode="circular")
             v = F.pad(v, (0, 0, 0, 0, pad, pad), mode="circular")
+        return q, k, v
+
+    def _prepare_qkv(
+        self, x: torch.Tensor, coords: torch.Tensor, pad: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, height, width, _ = x.shape
+        qkv = self.qkv_proj(self.norm(x)).view(
+            batch, height, width, 3, self.num_heads, self.head_dim
+        )
+        sig = (self.num_heads, self.head_dim, pad > 0, qkv.dtype)
+        if (
+            qkv.is_cuda
+            and qkv.dtype is torch.float32
+            and self.head_dim in _FUSED_LIDAR_HEAD_DIMS
+            and _LIDAR_QKV_GATE.can_attempt(sig)
+        ):
+            from sglang.kernels.ops.diffusion import (
+                can_use_cosmos3_lidar_qknorm_rope_pad,
+                cosmos3_lidar_qknorm_rope_pad,
+            )
+
+            cos, sin = self.rope.cos_sin(coords)
+            if can_use_cosmos3_lidar_qknorm_rope_pad(qkv, self.scale, cos, sin, pad):
+                return _LIDAR_QKV_GATE.run(
+                    lambda: cosmos3_lidar_qknorm_rope_pad(
+                        qkv, self.scale, cos, sin, eps=self.eps, pad=pad
+                    ),
+                    lambda: self._eager_qkv_prep(qkv, coords, pad),
+                    sig=sig,
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+        return self._eager_qkv_prep(qkv, coords, pad)
+
+    def forward(self, x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+        batch, height, width, _ = x.shape
+        pad = self.kernel_size[1] // 2 if self.circular else 0
+        q, k, v = self._prepare_qkv(x, coords, pad)
         if envs.SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN:
             out = _natten_na2d()(
                 query=q,

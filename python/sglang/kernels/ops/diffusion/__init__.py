@@ -495,6 +495,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.cosmos3_lidar_qknorm_rope_pad",
+        KernelBackend.TRITON,
+        "rope.cosmos3_lidar_qkv_triton:cosmos3_lidar_qknorm_rope_pad",
+        _CUDA,
+    ),
+    (
         "diffusion.joint_qkv_cat",
         KernelBackend.TRITON,
         "layout.joint_qkv_cat_triton:joint_qkv_cat",
@@ -930,6 +936,8 @@ _EXPORTS: dict[str, str] = {
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
+    "can_use_cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
+    "cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",

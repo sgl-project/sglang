@@ -17,7 +17,6 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3_multiview import (
@@ -28,6 +27,7 @@ from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.layers import (
     LidarBottleneckBlock,
+    LidarCoordPyramid,
     LidarRMSNorm,
     LidarSpatialBlock,
     LidarSpatialPE,
@@ -130,6 +130,7 @@ class LidarTransformerDecoder(nn.Module):
         self.patch = patch
         self.depths = depths
         self.out_channels = out_channels
+        self._coord_pyramid = LidarCoordPyramid(patch, len(depths) - 1)
         token_size = (resolution[0] // patch[0], resolution[1] // patch[1])
         max_harmonics = (token_size[0] // 2, token_size[1] // 2)
         n_down = len(depths) - 1
@@ -200,9 +201,7 @@ class LidarTransformerDecoder(nn.Module):
         old_cache = dict(kv_cache or {})
         new_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         n_down = len(self.depths) - 1
-        coord_levels = [F.avg_pool2d(coords, kernel_size=self.patch, stride=self.patch)]
-        for _ in range(n_down):
-            coord_levels.append(F.avg_pool2d(coord_levels[-1], kernel_size=2, stride=2))
+        coord_levels = self._coord_pyramid.levels(coords)
         h = self.stem(z.permute(0, 2, 1, 3, 4).flatten(0, 1)) + self.spatial_pe()
         h = h.view(batch, frames, *h.shape[1:])
         for index, block in enumerate(self.mid_3d):

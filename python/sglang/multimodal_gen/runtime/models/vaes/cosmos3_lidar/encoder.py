@@ -21,7 +21,6 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3_multiview import (
@@ -32,6 +31,7 @@ from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.cosmos3_lidar.layers import (
     LidarBottleneckBlock,
+    LidarCoordPyramid,
     LidarRMSNorm,
     LidarSpatialBlock,
     LidarSpatialPE,
@@ -133,6 +133,7 @@ class LidarTransformerEncoder(nn.Module):
             )
         self.patch = patch
         self.depths = depths
+        self._coord_pyramid = LidarCoordPyramid(patch, len(depths) - 1)
         token_size = (resolution[0] // patch[0], resolution[1] // patch[1])
         max_harmonics = (token_size[0] // 2, token_size[1] // 2)
         self.tokenizer = nn.Sequential(
@@ -209,11 +210,12 @@ class LidarTransformerEncoder(nn.Module):
         batch, _, frames, _, _ = x.shape
         old_cache = dict(kv_cache or {})
         new_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        coords = F.avg_pool2d(coords, kernel_size=self.patch, stride=self.patch)
+        coord_levels = self._coord_pyramid.levels(coords)
         h = self.tokenizer(x.permute(0, 2, 1, 3, 4).flatten(0, 1)) + self.spatial_pe()
         _, height, width, channels = h.shape
         h = h.view(batch, frames, height, width, channels)
         for level in range(len(self.depths) - 1):
+            level_coords = coord_levels[level]
             temporal_key = f"temporal_{level}"
             temporal = (
                 self.down_levels[temporal_key]
@@ -222,7 +224,7 @@ class LidarTransformerEncoder(nn.Module):
             )
             for index, spatial_block in enumerate(self.down_levels[f"spatial_{level}"]):
                 _, _, height, width, channels = h.shape
-                h = spatial_block(h.flatten(0, 1), coords)
+                h = spatial_block(h.flatten(0, 1), level_coords)
                 if temporal is not None:
                     h = h.view(batch, frames, height, width, channels).permute(
                         0, 2, 3, 1, 4
@@ -239,7 +241,6 @@ class LidarTransformerEncoder(nn.Module):
                     h = h.view(batch, frames, height, width, channels)
             h = self.down_levels[f"merge_{level}"](h.flatten(0, 1))
             h = h.view(batch, frames, *h.shape[1:])
-            coords = F.avg_pool2d(coords, kernel_size=2, stride=2)
         for index, block in enumerate(self.mid_3d):
             key = f"mid_3d.{index}"
             h, new_cache[key] = block.forward_stream(h, old_cache.pop(key, None))
