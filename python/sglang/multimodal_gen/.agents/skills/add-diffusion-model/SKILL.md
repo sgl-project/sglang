@@ -121,8 +121,6 @@ integration, and the registry. Checks the guide does not spell out:
   `configs/pipeline_configs/base.py`, not from another model.
 - **Component configs.** Model the DiT and VAE config classes on a neighbor
   under `configs/models/dits/` and `configs/models/vaes/`.
-- **Generator.** `DenoisingStage` also requires `batch.generator`.
-  `InputValidationStage` sets it; a pipeline that skips that stage has to.
 - **Rotary style.** `is_neox_style=True` is the split-half rotation and
   `False` is the interleaved one. Confirm which one the reference uses.
 - **VAE precision.** `vae_precision` defaults to `fp32`. Lower it only after
@@ -178,18 +176,16 @@ supply, use server mode.
 Do this only after eager output matches the reference. A forward that captures
 once is not enough.
 
-`--enable-breakable-cuda-graph` runs on any model. The lists below record the
-validated checkpoints; a model outside them stays enabled and logs
-`[Diffusion BCG] not validated`. Marking a model validated has three parts:
+`--enable-breakable-cuda-graph` runs on any model. The table below records the
+validated checkpoints; a model outside it stays enabled and logs
+`[Diffusion BCG] not validated`. Marking a model validated has two parts:
 
-1. the resolved pipeline config class in
-   `BREAKABLE_CUDA_GRAPH_SUPPORTED_PIPELINE_CONFIGS`
-   (`runtime/server_args/server_args.py`)
-2. the model IDs and safe basename aliases in
-   `BREAKABLE_CUDA_GRAPH_SUPPORTED_MODEL_IDS` (same file); a config selected
-   only by `--pipeline-class-name` goes in
-   `BREAKABLE_CUDA_GRAPH_MODEL_ID_EXEMPT_PIPELINE_CONFIGS` instead
-3. a prompt padder under `runtime/breakable_cuda_graph/model_padders/`, added
+1. an entry in `BCG_VALIDATED_CHECKPOINTS`
+   (`runtime/server_args/server_args.py`): the resolved pipeline config class
+   mapped to the lowercase repo names of its checkpoints, without the
+   organization; a config selected only by `--pipeline-class-name` maps to
+   `None`
+2. a prompt padder under `runtime/breakable_cuda_graph/model_padders/`, added
    to the imports in `_ensure_model_padders_registered`
    (`runtime/breakable_cuda_graph/prompt_padding.py`); a padder module that is
    not imported there never registers
@@ -228,8 +224,12 @@ A BCG change is validated when:
 - the log has none of `not validated`, `capture failed`,
   `warmup captured no breakable CUDA graphs`, `serving signature MISSED`, or
   `has no captured breakable CUDA graphs`
-- eager and BCG artifacts are byte-identical for the same prompt, seed, shape,
-  steps, guidance, dtype, topology, and `quality`
+- eager and BCG output are compared for the same prompt, seed, shape, steps,
+  guidance, dtype, topology, and `quality`. BCG is not guaranteed to be
+  byte-identical ("Per-model tuning starting points" in
+  `docs/docs/sglang-diffusion/performance-optimization.mdx`). Report whether
+  the hashes match; when they do not, report SSIM and PSNR against eager and
+  name the cause, such as a padder that lengthens the attended sequence
 - short and long prompts exercise every intended bucket, and an over-limit
   prompt falls back deliberately
 - for video, the captured frame count and conditioning shapes match the
@@ -291,7 +291,8 @@ Go through "PR Checklist" in the guide, then confirm:
 - [ ] The model is either marked BCG-validated in full (pipeline config,
       model ID, and registered padder) or not at all.
 - [ ] When BCG is validated, capture and replay are proven at the served
-      `quality` and the artifact matches eager byte for byte.
+      `quality`, and the output is compared against eager: matching hashes, or
+      SSIM and PSNR with the cause of the difference.
 - [ ] Every non-bit-exact fast path is registered at its `quality` level and
       `exact` still runs the reference chain.
 - [ ] For a coupled multimodal model, every output stream is checked and both

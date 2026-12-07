@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Tuple, Type
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageContentTextPart,
     ChatCompletionRequest,
     ResponsesRequest,
 )
@@ -121,6 +122,12 @@ class BaseReasoningFormatDetector:
 
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
+
+    def get_think_end_lookahead_id(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> Optional[int]:
+        """Token that ends the reasoning without belonging to it; None if none."""
+        return None
 
     def get_self_opened_think_start_token_ids(
         self, tokenizer: PreTrainedTokenizerBase
@@ -522,6 +529,50 @@ class IQuestQ1ReasoningDetector(BaseReasoningFormatDetector):
         )
 
 
+class Step5Detector(BaseReasoningFormatDetector):
+    """Step5 always reasons first; ``<tool_call>`` also ends the reasoning."""
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = True,
+        continue_final_message: bool = False,
+        previous_content: str | list | None = "",
+        force_nonempty_content: bool = False,
+    ):
+        if isinstance(previous_content, list):
+            previous_content = " ".join(
+                part.text
+                for part in previous_content
+                if isinstance(part, ChatCompletionMessageContentTextPart)
+            )
+        super().__init__(
+            "<think>",
+            "</think>",
+            force_reasoning=True,
+            stream_reasoning=stream_reasoning,
+            tool_start_token="<tool_call>",
+            continue_final_message=continue_final_message,
+            previous_content=previous_content or "",
+            force_nonempty_content=force_nonempty_content,
+        )
+        if self._find_tool_start(self.previous_content) != -1:
+            self._in_reasoning = False
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # The template opens the think block; text after it ends cannot reopen it,
+        # and only a leading <think> is the model's own opening tag.
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=new_text)
+        pending = self._buffer + new_text
+        if not (
+            pending.startswith(self.think_start_token)
+            or self.think_start_token.startswith(pending)
+        ):
+            self.stripped_think_start = True
+        return super()._parse_streaming_increment_impl(new_text)
+
+
 class Qwen3Detector(BaseReasoningFormatDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
@@ -582,6 +633,7 @@ class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        prompt_closed_reasoning: bool = False,
     ):
         super().__init__(
             "<ernie:think>",
@@ -601,6 +653,9 @@ class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
             reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
         )
+        if continue_final_message and prompt_closed_reasoning:
+            # Other renderers append the prefix as is, left to the base detection.
+            self._in_reasoning = False
 
 
 class KimiDetector(BaseReasoningFormatDetector):
@@ -2461,6 +2516,7 @@ class ReasoningParser:
         "nanbeige": Qwen3Detector,
         "step3": DeepSeekR1Detector,
         "step3p5": DeepSeekR1Detector,
+        "step5": Step5Detector,
         "mistral": MistralDetector,
         "nemotron_3": Nemotron3Detector,
         "granite_thinking_parser": GraniteThinkingDetector,
@@ -2556,6 +2612,14 @@ class ReasoningParser:
             sig = inspect.signature(detector_class)
             if "tokenizer" in sig.parameters:
                 kwargs["tokenizer"] = tokenizer
+
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request._prompt_closed_reasoning
+            and "prompt_closed_reasoning"
+            in inspect.signature(detector_class).parameters
+        ):
+            kwargs["prompt_closed_reasoning"] = True
 
         if tool_call_parser_active:
             sig = inspect.signature(detector_class)

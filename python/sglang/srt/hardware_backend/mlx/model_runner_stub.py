@@ -10,7 +10,6 @@ from typing import Tuple
 import torch
 
 from sglang.srt.configs.hybrid_arch import mambaish_config
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
     MlxAuxiliaryStateReqToTokenPool,
 )
@@ -27,6 +26,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +84,6 @@ class _DummyKVCache(KVCache):
 class _DummyModel:
     """Minimal stand-in so that `inspect.signature(model.forward)` and
     `getattr(model, ...)` calls in ModelRunner.__init__ don't crash."""
-
-    # The model loader sets this on every Torch model, and the graph runners
-    # read it during warmup. No Torch MoE layers exist here, so nothing is fused.
-    shared_experts_config = SharedExpertsConfig()
 
     @staticmethod
     def forward():
@@ -309,6 +305,11 @@ class MlxModelRunnerStub(ModelRunner):
                 device="cpu",
                 enable_memory_saver=False,
             )
+        self.sampling_params_pool = SamplingParamsPool(
+            num_rows=self.req_to_token_pool.req_to_token.shape[0],
+            vocab_size=self.model_config.vocab_size,
+            device=self.req_to_token_pool.device,
+        )
 
         dummy_kv = _DummyKVCache(
             size=self.max_total_num_tokens,

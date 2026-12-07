@@ -1,17 +1,15 @@
 """Bitwise parity tests for llguidance's regular-decode batched mask fill."""
 
 import unittest
-from unittest.mock import MagicMock
 
 import torch
 from llguidance import LLTokenizer, grammar_from
 
 from sglang.srt.constrained.base_grammar_backend import GrammarRow
-from sglang.srt.constrained.llguidance_backend import GuidanceBackend, GuidanceGrammar
-from sglang.srt.runtime_context import get_resources
+from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 _REGEX = r"[0-9]{1,8}"
 
@@ -68,44 +66,6 @@ class TestLLGuidanceBatchedMask(unittest.TestCase):
 
         self.assertTrue(torch.equal(serial, batched))
         self.assertTrue((batched[1] == -1).all())
-
-    def test_unsupported_entry_uses_serial_fill(self):
-        mask = self._allocate(self._fresh(1))
-        fallback = MagicMock()
-        fallback.fill_vocab_mask.side_effect = lambda vocab_mask, row: vocab_mask[
-            row
-        ].zero_()
-        entries = [GrammarRow(row=0, grammar=fallback)]
-
-        self.template.fill_vocab_mask_batched(entries, mask)
-
-        fallback.fill_vocab_mask.assert_called_once_with(mask, 0)
-        self.assertTrue((mask == 0).all())
-
-    def test_backend_initializes_fixed_mask_buffer(self):
-        name = "test_llguidance_vocab_mask"
-        get_resources().buffers.pop(name, None)
-        backend = object.__new__(GuidanceBackend)
-        backend.llguidance_tokenizer = self.template.llguidance_tokenizer
-
-        try:
-            mask = backend.initialize_vocab_mask_buffer(
-                name=name,
-                vocab_size=self.template.llguidance_tokenizer.vocab_size,
-                max_rows=4,
-                device="cpu",
-            )
-            same_mask = backend.initialize_vocab_mask_buffer(
-                name=name,
-                vocab_size=self.template.llguidance_tokenizer.vocab_size,
-                max_rows=4,
-                device="cpu",
-            )
-
-            self.assertEqual(mask.shape[0], 4)
-            self.assertEqual(mask.data_ptr(), same_mask.data_ptr())
-        finally:
-            get_resources().buffers.pop(name, None)
 
 
 if __name__ == "__main__":

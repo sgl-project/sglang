@@ -31,7 +31,7 @@ class TransferKVChunk:
     # Set when the staging worker first counts this chunk toward the per-room
     # outstanding count; stays set across re-enqueue on a watermark defer.
     staging_counted: bool = False
-    # Early-send: GPU event to synchronize before reading KV (optional).
+    # GPU event to synchronize before reading KV a forward may still write (optional).
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.
     indices_event: Optional[object] = None
@@ -227,3 +227,26 @@ def build_dcp_token_transfer_plan(
         )
     draft_src, draft_dst = rows(draft_offsets, virtual_page_size, draft_local)
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
+
+
+def dcp_pack_windows(
+    src_page_offset: int,
+    num_kv_tokens: int,
+    *,
+    page_size: int,
+    max_tokens: Optional[int],
+) -> List[Tuple[slice, int, int]]:
+    """Split a chunk's KV into windows of max_tokens (page aligned) from its
+    first token; None means one window. Each window is its slice of the
+    chunk's pages, its src_page_offset, and its num_kv_tokens."""
+    if max_tokens is None or num_kv_tokens <= max_tokens:
+        return [(slice(None), src_page_offset, num_kv_tokens)]
+    windows = []
+    for start in range(0, num_kv_tokens, max_tokens):
+        first_page = start // page_size
+        num_tokens = min(max_tokens, num_kv_tokens - start)
+        end_page = first_page + -(-num_tokens // page_size)
+        windows.append(
+            (slice(first_page, end_page), src_page_offset + first_page, num_tokens)
+        )
+    return windows

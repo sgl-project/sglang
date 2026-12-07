@@ -5,6 +5,7 @@
 //! chat completions, completions, the native `/generate` endpoint, embeddings,
 //! classify and rerank.
 
+use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
 pub(super) use crate::proxy::grpc::BootstrapFields;
@@ -283,10 +284,7 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
-    /// A non-streaming, single-sample native `/generate` asking for logprobs:
-    /// under PD only prefill computes the prompt, so its input logprobs go into
-    /// decode's response.
-    pub(super) merges_input_logprobs: bool,
+    pub(super) prefill_metadata: PrefillMetadata,
 }
 
 impl Preprocessor {
@@ -302,6 +300,7 @@ impl Preprocessor {
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
+        strict_lowering: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -329,6 +328,9 @@ impl Preprocessor {
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        if let (true, Err(reason)) = (strict_lowering, &lowered) {
+            return Err(ApiError::OpenAiLowering(reason));
+        }
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -363,10 +365,18 @@ impl Preprocessor {
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
+        let streaming = fields.stream.unwrap_or(false);
+        let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
+            || (path == COMPLETIONS_PATH && fields.prompt_batch);
+        // The engine keeps one sample's tensor and sums `usage` over all of them.
+        let merges_routed_experts = fields.return_routed_experts
+            && !fields.routed_experts_start_unusable
+            && !streaming
+            && !fans_out;
         Ok(PreparedRequest {
             path,
             model,
-            streaming: fields.stream.unwrap_or(false),
+            streaming,
             output_tokens,
             input_token_count: input_tokens,
             sequence_token_count: input_tokens,
@@ -379,15 +389,23 @@ impl Preprocessor {
                 .map(|body| cache_namespace(path, body))
                 .unwrap_or_default(),
             caller_set_rid: fields.caller_set_rid,
-            fans_out: requests_multiple_samples(&fields, &sampling_defaults)
-                || (path == COMPLETIONS_PATH && fields.prompt_batch),
+            fans_out,
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             parsed_body,
             sampling_defaults,
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata {
+                routed_experts_start: merges_routed_experts
+                    .then(|| fields.routed_experts_start_len.unwrap_or(0)),
+                layout: if path == CHAT_PATH && fields.return_meta_info {
+                    Layout::OPENAI_META_INFO
+                } else {
+                    Layout::OPENAI
+                },
+                ..PrefillMetadata::default()
+            },
         })
     }
 
@@ -399,9 +417,18 @@ impl Preprocessor {
         body: Bytes,
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        let return_logprob = value["return_logprob"] == true;
+        let input_logprobs = value["return_logprob"] == true;
+        let routed_experts_start = (value["return_routed_experts"] == true)
+            .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
+            .flatten();
         let mut request = self.generate_value(model, value, Some(body))?;
-        request.merges_input_logprobs = return_logprob && !request.streaming && !request.fans_out;
+        if !request.streaming {
+            request.prefill_metadata = PrefillMetadata {
+                input_logprobs: input_logprobs && !request.fans_out,
+                routed_experts_start,
+                layout: Layout::NATIVE,
+            };
+        }
         Ok(request)
     }
 
@@ -485,7 +512,7 @@ impl Preprocessor {
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata::default(),
         })
     }
 
@@ -612,7 +639,7 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             sampling_defaults,
@@ -631,6 +658,23 @@ impl PreparedRequest {
 
     /// A request of `lengths` prompts that generates nothing. No PD serves it,
     /// so it keeps no parsed body for bootstrap fields.
+    /// A single-prompt, single-sample text generation whose whole output is the
+    /// at most one token a PD prefill samples itself.
+    pub(super) fn wants_at_most_one_token(&self) -> bool {
+        matches!(self.path, CHAT_PATH | COMPLETIONS_PATH | GENERATE_PATH)
+            && !self.fans_out
+            && matches!(self.output_tokens, Some(0 | 1))
+    }
+
+    /// A one-prompt `/generate` with this output budget, for dispatch tests.
+    #[cfg(test)]
+    pub(super) fn test_generate(output_tokens: Option<u64>) -> Self {
+        Self {
+            output_tokens,
+            ..Self::no_output(GENERATE_PATH, ModelId("m".into()), Bytes::new(), &[4])
+        }
+    }
+
     fn no_output(path: &'static str, model: ModelId, body: Bytes, lengths: &[usize]) -> Self {
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
         Self {
@@ -652,7 +696,7 @@ impl PreparedRequest {
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata::default(),
         }
     }
 
@@ -664,7 +708,7 @@ impl PreparedRequest {
 
     pub(super) fn engine_rid(&self) -> Option<String> {
         // Caller IDs are unsafe for prefix aborts; fan-out regenerates IDs.
-        // PD shares the minted ID, but only decode arms abort-on-drop.
+        // PD shares the minted ID; prefill and decode both arm abort-on-drop.
         if self.caller_set_rid || self.fans_out {
             return None;
         }
@@ -808,6 +852,12 @@ pub(super) struct RoutingFields {
     prompt_batch: bool,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
+    return_routed_experts: bool,
+    routed_experts_start_len: Option<i64>,
+    /// The engine may still coerce a value serde cannot read as an integer.
+    routed_experts_start_unusable: bool,
+    /// Chat only: the engine moves the tensor into `choices[].meta_info`.
+    return_meta_info: bool,
 }
 
 impl RoutingFields {
@@ -961,6 +1011,9 @@ enum RequestKey {
     Rid,
     Prompt,
     Messages,
+    ReturnRoutedExperts,
+    RoutedExpertsStartLen,
+    ReturnMetaInfo,
     Other,
 }
 
@@ -983,6 +1036,9 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "rid" => RequestKey::Rid,
                     "prompt" => RequestKey::Prompt,
                     "messages" => RequestKey::Messages,
+                    "return_routed_experts" => RequestKey::ReturnRoutedExperts,
+                    "routed_experts_start_len" => RequestKey::RoutedExpertsStartLen,
+                    "return_meta_info" => RequestKey::ReturnMetaInfo,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
                         None => RequestKey::Other,
@@ -1051,6 +1107,17 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 RequestKey::Messages => {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
                 }
+                RequestKey::ReturnRoutedExperts => {
+                    fields.return_routed_experts = map.next_value::<Value>()? == true;
+                }
+                RequestKey::RoutedExpertsStartLen => {
+                    let start = routed_experts_start_len(&map.next_value()?);
+                    fields.routed_experts_start_unusable = start.is_none();
+                    fields.routed_experts_start_len = start;
+                }
+                RequestKey::ReturnMetaInfo => {
+                    fields.return_meta_info = map.next_value::<Value>()? == true;
+                }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
                     map.next_value::<IgnoredAny>()?;
@@ -1095,6 +1162,15 @@ impl RoutingFields {
 /// Tokens support engine offload, cache-aware policies, and bucket size checks.
 fn should_tokenize_request(can_forward_input_ids: bool, needs_request_tokens: bool) -> bool {
     can_forward_input_ids || needs_request_tokens
+}
+
+/// Null is 0, as on the engine. A value serde cannot read as an integer is
+/// None: the engine may still coerce it, so decode's response goes back as is.
+fn routed_experts_start_len(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => Some(0),
+        value => value.as_i64(),
+    }
 }
 
 // Use the effective n, including injected defaults; unreadable values opt out.
@@ -1890,6 +1966,27 @@ mod tests {
             .unwrap();
         let input = serde_json::from_slice::<Value>(&r.body).unwrap()["input"].take();
         (r, input)
+    }
+
+    /// Only a whole output of at most one token may skip decode: a second
+    /// token, a second sample or prompt, an unknown budget, or a route that
+    /// generates nothing must keep the PD path.
+    #[test]
+    fn at_most_one_token_needs_one_prompt_one_sample_and_a_known_budget() {
+        let generate = |params: Value, text: Value| {
+            prepare_generate(json!({"text": text, "sampling_params": params}))
+                .wants_at_most_one_token()
+        };
+        assert!(generate(json!({"max_new_tokens": 1}), json!("hi")));
+        assert!(generate(json!({"max_new_tokens": 0}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 2}), json!("hi")));
+        assert!(!generate(json!({}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 1, "n": 2}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 1}), json!(["a", "b"])));
+
+        let (embeddings, _) = prepare_embeddings(&tokenizer_ctx(), json!("hi"));
+        assert_eq!(embeddings.output_tokens, Some(0));
+        assert!(!embeddings.wants_at_most_one_token());
     }
 
     #[test]
