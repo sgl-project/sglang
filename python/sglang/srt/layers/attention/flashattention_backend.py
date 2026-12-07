@@ -148,6 +148,8 @@ class FlashAttentionMetadata:
     fa_skip_max_seqlen_q: int = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
+    # Full-attention layers keep causal image attention (HF Gemma 4).
+    image_mask_sliding_layers_only: bool = False
     # Window size (typically used by Gemma)
     window_size: tuple = (-1, -1)
     # Page table, the index of KV Cache Tables/Blocks
@@ -1891,7 +1893,9 @@ class FlashAttentionBackend(AttentionBackend):
         if score_mod is not None:
             kwargs["score_mod"] = score_mod
             kwargs["aux_tensors"] = aux_tensors
-        if metadata.image_token_ranges is not None:
+        if metadata.image_token_ranges is not None and (
+            is_swa_layer or not metadata.image_mask_sliding_layers_only
+        ):
             if (
                 ver != 4
                 or cp_active
