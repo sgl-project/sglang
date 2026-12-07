@@ -10,6 +10,30 @@
   },
   "redirects": [
     {
+      "source": "/cookbook/use-cases/robotics-physical-ai",
+      "destination": "/cookbook/browse/by-use-case#robotics"
+    },
+    {
+      "source": "/cookbook/vla/intro",
+      "destination": "/cookbook/browse/by-modality#action"
+    },
+    {
+      "source": "/cookbook/vla/FLUX/FLUX-3-Action",
+      "destination": "/cookbook/diffusion/FLUX/FLUX-3-Action"
+    },
+    {
+      "source": "/cookbook/vla/GensPI/Motubrain-2.0",
+      "destination": "/cookbook/diffusion/GensPI/Motubrain-2.0"
+    },
+    {
+      "source": "/cookbook/vla/OpenPI/Pi0.5",
+      "destination": "/cookbook/diffusion/OpenPI/Pi0.5"
+    },
+    {
+      "source": "/cookbook/vla/Runway/Praxis-1",
+      "destination": "/cookbook/diffusion/Runway/Praxis-1"
+    },
+    {
       "source": "/cookbook/autoregressive/Ernie/:slug*",
       "destination": "/cookbook/autoregressive/Baidu/:slug*"
     },
@@ -1204,6 +1228,250 @@
     {
       "source": "/get-started/install",
       "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/develope_guide/contibution_guide.html",
+      "destination": "/docs/developer_guide/contribution_guide"
+    },
+    {
+      "source": "/references/CONTRIBUTING.html",
+      "destination": "/docs/developer_guide/contribution_guide"
+    },
+    {
+      "source": "/contributing.html",
+      "destination": "/docs/developer_guide/contribution_guide"
+    },
+    {
+      "source": "/get_started/quickstart.html",
+      "destination": "/docs/get-started/quickstart"
+    },
+    {
+      "source": "/getting_started/quick_start.html",
+      "destination": "/docs/get-started/quickstart"
+    },
+    {
+      "source": "/get_started/quick_start.html",
+      "destination": "/docs/get-started/quickstart"
+    },
+    {
+      "source": "/docs/get-started/install.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/start/install",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/get_started/installation",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/getting_started/installation.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/docs/getting_started/installation",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/getting_started/installation",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/install.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/docs/get_started/install.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/backend/supported_models.html",
+      "destination": "/docs/supported-models"
+    },
+    {
+      "source": "/advanced_features/supported_models.html",
+      "destination": "/docs/supported-models"
+    },
+    {
+      "source": "/supported_models/supported_models.html",
+      "destination": "/docs/supported-models"
+    },
+    {
+      "source": "/backend/supported_models",
+      "destination": "/docs/supported-models"
+    },
+    {
+      "source": "/references/server_args.html",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/docs/advanced/server_arguments",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/docs/references/server_args",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/advanced_features/benchmark_and_profiling.html",
+      "destination": "/docs/developer_guide/benchmark_and_profiling"
+    },
+    {
+      "source": "/docs/advanced_features/benchmark_and_profiling",
+      "destination": "/docs/developer_guide/benchmark_and_profiling"
+    },
+    {
+      "source": "/benchmark_and_profiling/bench_serving.html",
+      "destination": "/docs/developer_guide/bench_serving"
+    },
+    {
+      "source": "/docs/benchmark_and_profiling/bench_serving",
+      "destination": "/docs/developer_guide/bench_serving"
+    },
+    {
+      "source": "/backend/openai_api.html",
+      "destination": "/docs/basic_usage/openai_api"
+    },
+    {
+      "source": "/backend/openai_api",
+      "destination": "/docs/basic_usage/openai_api"
+    },
+    {
+      "source": "/backend/hicache.html",
+      "destination": "/docs/advanced_features/hicache"
+    },
+    {
+      "source": "/advanced_features/hicache",
+      "destination": "/docs/advanced_features/hicache"
+    },
+    {
+      "source": "/advanced_features/paged_experts",
+      "destination": "/docs/advanced_features/paged_experts"
+    },
+    {
+      "source": "/docs/advanced_features/paged_experts.html",
+      "destination": "/docs/advanced_features/paged_experts"
+    },
+    {
+      "source": "/advanced_features/speculative_decoding",
+      "destination": "/docs/advanced_features/speculative_decoding"
+    },
+    {
+      "source": "/references/speculative_decoding.html",
+      "destination": "/docs/advanced_features/speculative_decoding"
+    },
+    {
+      "source": "/advanced_features/router",
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
+    },
+    {
+      "source": "/sglang-diffusion/index.html",
+      "destination": "/docs/sglang-diffusion/index"
+    },
+    {
+      "source": "/faq.html",
+      "destination": "/docs/references/faq"
+    },
+    {
+      "source": "/docs/advanced_features/structured_output",
+      "destination": "/docs/advanced_features/structured_outputs"
+    },
+    {
+      "source": "/advanced_features/production_metrics.html",
+      "destination": "/docs/references/production_metrics"
+    },
+    {
+      "source": "/advanced_features/expert_parallel.html",
+      "destination": "/docs/advanced_features/expert_parallelism"
+    },
+    {
+      "source": "/hardware-platforms/overview.html",
+      "destination": "/docs/hardware-platforms/overview"
+    },
+    {
+      "source": "/hardware-platforms/nvidia-gpus.html",
+      "destination": "/docs/hardware-platforms/nvidia-gpus"
+    },
+    {
+      "source": "/docs/hardware-platforms/amd-gpus",
+      "destination": "/docs/hardware-platforms/amd_gpu"
+    },
+    {
+      "source": "/basic_usage/anthropic_api.html",
+      "destination": "/docs/basic_usage/anthropic_api"
+    },
+    {
+      "source": "/supported_models/multimodal_language_models",
+      "destination": "/docs/supported-models/multimodal_language_models"
+    },
+    {
+      "source": "/supported_models/classify_models.html",
+      "destination": "/docs/supported-models/classify_models"
+    },
+    {
+      "source": "/docs/advanced_features/hicache_design.html",
+      "destination": "/docs/advanced_features/hicache_design"
+    },
+    {
+      "source": "/advanced_features/hicache_best_practices",
+      "destination": "/docs/advanced_features/hicache_best_practices"
+    },
+    {
+      "source": "/advanced_features/attention_backend",
+      "destination": "/docs/advanced_features/attention_backend"
+    },
+    {
+      "source": "/docs/advanced_features/pd_disaggregation.html",
+      "destination": "/docs/advanced_features/pd_disaggregation"
+    },
+    {
+      "source": "/docs/basic_usage/qwen3",
+      "destination": "/cookbook/autoregressive/Qwen/Qwen3"
+    },
+    {
+      "source": "/docs/basic_usage/llama4",
+      "destination": "/cookbook/autoregressive/Meta/Llama4"
+    },
+    {
+      "source": "/docs/basic_usage/minimax_m2",
+      "destination": "/cookbook/autoregressive/MiniMax/MiniMax-M2"
+    },
+    {
+      "source": "/docs/basic_usage/deepseek_v3",
+      "destination": "/cookbook/autoregressive/DeepSeek/DeepSeek-V3"
+    },
+    {
+      "source": "/docs/basic_usage/kimi_k2_5",
+      "destination": "/cookbook/autoregressive/Moonshotai/Kimi-K2.5"
+    },
+    {
+      "source": "/docs/basic_usage/qwen3_5",
+      "destination": "/cookbook/autoregressive/Qwen/Qwen3.5"
+    },
+    {
+      "source": "/docs/basic_usage/glm45",
+      "destination": "/cookbook/autoregressive/GLM/GLM-4.5"
+    },
+    {
+      "source": "/docs/basic_usage/deepseek_v32",
+      "destination": "/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2"
+    },
+    {
+      "source": "/docs/basic_usage/glmv",
+      "destination": "/cookbook/autoregressive/GLM/GLM-4.6V"
+    },
+    {
+      "source": "/docs/basic_usage/deepseek_ocr",
+      "destination": "/cookbook/autoregressive/DeepSeek/DeepSeek-OCR"
+    },
+    {
+      "source": "/docs/basic_usage/gpt_oss",
+      "destination": "/cookbook/autoregressive/OpenAI/GPT-OSS"
+    },
+    {
+      "source": "/docs/basic_usage/qwen3_vl",
+      "destination": "/cookbook/autoregressive/Qwen/Qwen3-VL"
     }
   ],
   "colors": {
@@ -1264,6 +1532,7 @@
                   "docs/basic_usage/openai_api_embeddings"
                 ]
               },
+              "docs/basic_usage/cohere_api_embeddings",
               "docs/basic_usage/anthropic_api",
               "docs/basic_usage/ollama_api",
               "docs/basic_usage/offline_engine_api",
@@ -1391,7 +1660,8 @@
                   "docs/developer_guide/development_guide_using_docker",
                   "docs/developer_guide/development_jit_kernel_guide",
                   "docs/developer_guide/quantization_contribution_guide",
-                  "docs/developer_guide/layer_boundary"
+                  "docs/developer_guide/layer_boundary",
+                  "docs/developer_guide/per_model_execution"
                 ]
               },
               {
@@ -1485,22 +1755,28 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_5_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b",
-                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8_max"
                         ]
                       },
@@ -1510,9 +1786,12 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k2_6",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro",
@@ -1520,10 +1799,12 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b",
-                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b",
-                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct"
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b"
                         ]
                       }
                     ]
@@ -1596,6 +1877,12 @@
                     "group": "Amazon",
                     "pages": [
                       "cookbook/autoregressive/Amazon/Ergo"
+                    ]
+                  },
+                  {
+                    "group": "Answer.AI",
+                    "pages": [
+                      "cookbook/autoregressive/AnswerAI/ModernBERT"
                     ]
                   },
                   {
@@ -1795,6 +2082,8 @@
                   {
                     "group": "NVIDIA",
                     "pages": [
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank",
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Super",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning",
                       "cookbook/autoregressive/NVIDIA/Nemotron3-Ultra",
@@ -1836,6 +2125,7 @@
                   {
                     "group": "Qwen",
                     "pages": [
+                      "cookbook/autoregressive/Qwen/Qwen4-35B-A3B",
                       "cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
                       "cookbook/autoregressive/Qwen/Qwen3.8",
                       "cookbook/autoregressive/Qwen/Qwen3.8-27B",
@@ -1925,7 +2215,8 @@
                     "group": "Black Forest Labs",
                     "pages": [
                       "cookbook/diffusion/FLUX/FLUX.3",
-                      "cookbook/diffusion/FLUX/FLUX"
+                      "cookbook/diffusion/FLUX/FLUX",
+                      "cookbook/diffusion/FLUX/FLUX-3-Action"
                     ]
                   },
                   {
@@ -1938,6 +2229,13 @@
                     "group": "FireRedTeam",
                     "pages": [
                       "cookbook/diffusion/FireRed/FireRed-Image-Edit"
+                    ]
+                  },
+                  {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },
                   {
@@ -2024,6 +2322,12 @@
                     ]
                   },
                   {
+                    "group": "OpenPI",
+                    "pages": [
+                      "cookbook/diffusion/OpenPI/Pi0.5"
+                    ]
+                  },
+                  {
                     "group": "Qwen",
                     "pages": [
                       "cookbook/diffusion/Qwen-Image/Qwen-Image-2.1",
@@ -2035,8 +2339,16 @@
                     "group": "Robbyant",
                     "pages": [
                       "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
+                      "cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
                       "cookbook/diffusion/LingBot-World/LingBot-World",
                       "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
+                    ]
+                  },
+                  {
+                    "group": "Runway",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Runway/Praxis-1"
                     ]
                   },
                   {
@@ -2070,41 +2382,10 @@
                 ]
               },
               {
-                "group": "Action Models",
+                "group": "Browse",
                 "pages": [
-                  "cookbook/vla/intro",
-                  {
-                    "group": "Black Forest Labs",
-                    "pages": [
-                      "cookbook/vla/FLUX/FLUX-3-Action"
-                    ]
-                  },
-                  {
-                    "group": "GensPI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/GensPI/Motubrain-2.0"
-                    ]
-                  },
-                  {
-                    "group": "OpenPI",
-                    "pages": [
-                      "cookbook/vla/OpenPI/Pi0.5"
-                    ]
-                  },
-                  {
-                    "group": "Runway",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/Runway/Praxis-1"
-                    ]
-                  }
-                ]
-              },
-              {
-                "group": "Use Cases",
-                "pages": [
-                  "cookbook/use-cases/robotics-physical-ai"
+                  "cookbook/browse/by-modality",
+                  "cookbook/browse/by-use-case"
                 ]
               },
               {
