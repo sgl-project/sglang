@@ -77,12 +77,10 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON, "requires Apple Silicon")
-class TestSchedulerProfilerManagerMPS(unittest.TestCase):
+class TestProfileManagerMPS(unittest.TestCase):
     def setUp(self):
         from sglang.srt import platforms
-        from sglang.srt.managers.scheduler_components.profiler_manager import (
-            SchedulerProfilerManager,
-        )
+        from sglang.srt.observability.profile_utils import ProfileManager
         from sglang.srt.platforms.mps import MpsSRTPlatform
 
         self.enterContext(
@@ -101,15 +99,13 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
         )
         self.enterContext(
             get_parallel().override(
-                tp_group=SimpleNamespace(cpu_group=None),
-                attn_dp_enabled=False,
                 tp_rank=0,
                 num_dp_ranks=1,
                 pp_size=1,
                 moe_ep_size=1,
             )
         )
-        self.manager = SchedulerProfilerManager(get_forward_ct=lambda: 0)
+        self.manager = ProfileManager(cpu_group=None, get_forward_ct=lambda: 0)
         self.output_dir = self.enterContext(tempfile.TemporaryDirectory())
 
     def test_start_profile_failure_does_not_crash(self):
@@ -122,13 +118,13 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
             "metal_capture",
             side_effect=RuntimeError("Capture layer is not inserted"),
         ):
-            result = self.manager._profile(
+            result = self.manager.handle_request(
                 ProfileReq(output_dir=self.output_dir, activities=["GPU"])
             )
 
         self.assertFalse(result.success)
         self.assertIn("Capture layer is not inserted", result.message)
-        self.assertIsNone(self.manager._profile_manager.profiler)
+        self.assertIsNone(self.manager.profiler)
 
     def test_start_profile_success_with_mock_capture(self):
         from unittest.mock import MagicMock
@@ -142,12 +138,12 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
             patch.object(torch.mps.profiler, "metal_capture", return_value=capture_ctx),
             patch("torch.distributed.barrier"),
         ):
-            result = self.manager._profile(
+            result = self.manager.handle_request(
                 ProfileReq(output_dir=self.output_dir, activities=["GPU"])
             )
             self.assertTrue(result.success, result.message)
             capture_ctx.__enter__.assert_called_once()
-            result = self.manager._profile(
+            result = self.manager.handle_request(
                 ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
             )
             self.assertTrue(result.success, result.message)

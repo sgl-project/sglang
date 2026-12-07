@@ -969,7 +969,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self._sched_idled = False
         self.processed_tokens_counter = 0
         self.scripted_scheduler_hook = None
-        self.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
+        self.profiler_manager = SimpleNamespace(step=Mock())
         self.forward_sleep_time = None
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.transfer_backend = TransferBackend.MOONCAKE
@@ -1013,6 +1013,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
             )
             batch = SimpleNamespace(
                 reqs=[req],
+                batch_size=lambda: 1,
                 add_inflight_step=Mock(),
                 hicache_consumer_index=consumer_index,
                 pp_linker_load=False,

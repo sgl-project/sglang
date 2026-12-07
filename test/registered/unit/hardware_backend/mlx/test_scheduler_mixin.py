@@ -2,7 +2,7 @@
 
 Covers:
   - Every MLX launch advances forward_ct and stamps forward_iter/launch_ts.
-  - The profiler predicate runs before the async forward is enqueued, matching
+  - The profiler advances before the async forward is enqueued, matching
     Scheduler.run_batch() so step-bounded profiling stops on the right step.
   - A retract-mode pause processes the in-flight MLX job before retracting.
 
@@ -48,7 +48,7 @@ class TestMlxLaunchBookkeeping(unittest.TestCase):
         scheduler.tp_worker.finalize_mlx_result.return_value = result
         return scheduler
 
-    def test_prepare_launch_advances_forward_ct_and_runs_predicate(self):
+    def test_prepare_launch_advances_forward_ct_and_profiler(self):
         from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
             SchedulerMlxOverlapMixin,
         )
@@ -61,8 +61,8 @@ class TestMlxLaunchBookkeeping(unittest.TestCase):
         self.assertEqual(scheduler.forward_ct, 1)
         self.assertEqual(batch.forward_iter, 1)
         self.assertIsInstance(batch.launch_ts, float)
-        scheduler.profiler_manager._profile_batch_predicate.assert_called_once_with(
-            batch
+        scheduler.profiler_manager.step.assert_called_once_with(
+            batch.forward_mode, batch.batch_size
         )
 
     def test_forward_ct_advances_once_per_launch(self):
@@ -76,9 +76,7 @@ class TestMlxLaunchBookkeeping(unittest.TestCase):
             SchedulerMlxOverlapMixin._prepare_mlx_launch(scheduler, MagicMock())
             self.assertEqual(scheduler.forward_ct, expected)
 
-        self.assertEqual(
-            scheduler.profiler_manager._profile_batch_predicate.call_count, 3
-        )
+        self.assertEqual(scheduler.profiler_manager.step.call_count, 3)
 
     def test_finalize_does_not_double_count_launch(self):
         from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
@@ -147,8 +145,8 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
 
         batch = MagicMock()
         events = []
-        scheduler.profiler_manager._profile_batch_predicate.side_effect = (
-            lambda _batch: events.append("profile")
+        scheduler.profiler_manager.step.side_effect = lambda _mode, _batch_size: (
+            events.append("profile")
         )
         launch_ts_at_copy_time = []
         batch.copy.side_effect = lambda: (

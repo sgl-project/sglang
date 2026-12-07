@@ -333,9 +333,6 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
-from sglang.srt.managers.scheduler_components.profiler_manager import (
-    SchedulerProfilerManager,
-)
 from sglang.srt.managers.scheduler_components.recv_skipper import (
     SchedulerRecvSkipper,
 )
@@ -401,6 +398,7 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
 )
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
     set_schedule_time_batch,
@@ -2270,10 +2268,7 @@ class Scheduler(
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
-                (
-                    ProfileReq,
-                    lambda req: self.profiler_manager._profile(req),
-                ),
+                (ProfileReq, self.profiler_manager.handle_request),
                 (FreezeGCReq, self.handle_freeze_gc),
                 (ShutdownReq, self.handle_shutdown),
                 (GetInternalStateReq, self.get_internal_state),
@@ -2879,7 +2874,8 @@ class Scheduler(
                 )
 
     def init_profiler(self) -> None:
-        self.profiler_manager = SchedulerProfilerManager(
+        self.profiler_manager = ProfileManager(
+            cpu_group=self.dp_tp_cpu_group,
             get_forward_ct=lambda: self.forward_ct,
         )
 
@@ -5761,8 +5757,8 @@ class Scheduler(
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.on_run_batch(batch)
 
-        # Whether to run the profiler; a capture it starts here covers this step.
-        self.profiler_manager._profile_batch_predicate(batch)
+        # A capture started here covers this step.
+        self.profiler_manager.step(batch.forward_mode, batch.batch_size)
         batch.add_inflight_step()
         # A pool that hands freed pages out from the schedule stream keeps the
         # pages freed while this step's forward runs pending until processed.
