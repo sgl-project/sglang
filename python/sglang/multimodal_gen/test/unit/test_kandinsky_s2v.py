@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.k
     plan_num_chunks,
     roll_memory,
     split_audio_embeds,
+    trim_speech_to_frames,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -335,6 +336,16 @@ def test_chunk_plan_and_speech_split():
     assert plan_num_chunks(0.1, 32, 25) == 1
     chunks = split_audio_embeds(torch.arange(377 * 2.0).view(377, 2), 3)
     assert [c.shape[0] for c in chunks] == [125, 125, 125]
+
+
+def test_speech_is_trimmed_to_the_rendered_frames():
+    # 12 s at 24 kHz; one 125-frame chunk at 25 fps covers 5 s of it
+    speech = torch.zeros(1, 1, 12 * 24000)
+    trimmed = trim_speech_to_frames(speech, num_frames=125, fps=25, sample_rate=24000)
+    assert trimmed.shape == (1, 1, 5 * 24000)
+    # frames past the track are already trimmed off, so the track is never padded
+    whole = trim_speech_to_frames(speech, num_frames=400, fps=25, sample_rate=24000)
+    assert whole.shape == speech.shape
 
 
 def test_memory_roll_and_positions():
