@@ -170,6 +170,8 @@ def start_profile(
             activities.append(torch.profiler.ProfilerActivity.CUDA)
         if "XPU" in profile_activities:
             activities.append(torch.profiler.ProfilerActivity.XPU)
+        if "MLU" in profile_activities:
+            activities.append(torch.profiler.ProfilerActivity.MLU)
         if activities:
             profiler = torch.profiler.profile(
                 activities=activities,
@@ -286,8 +288,8 @@ class BenchArgs:
             type=str,
             nargs="+",
             default=["CPU", "GPU"],
-            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU"],
-            help="Profiler activities: CPU, GPU, XPU, CUDA_PROFILER. If CPU/GPU/XPU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
+            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU"],
+            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
         )
         parser.add_argument(
             "--profile-stage",
@@ -699,6 +701,8 @@ def _save_profile_trace_results(profiler, profile_activities, filename):
         sort_by = "self_cuda_time_total"
     elif "XPU" in profile_activities:
         sort_by = "self_xpu_time_total"
+    elif "MLU" in profile_activities:
+        sort_by = "self_mlu_time_total"
     else:
         sort_by = "self_cpu_time_total"
     print(profiler.key_averages(group_by_input_shape=True).table(sort_by=sort_by))

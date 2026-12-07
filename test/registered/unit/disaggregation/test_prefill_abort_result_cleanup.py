@@ -5,8 +5,9 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import MetadataBuffers
+from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -24,7 +25,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _Req(FakeReq):
@@ -109,19 +110,12 @@ def _free_req(req, _tree_cache, *, checkpoint):
     req.kv.mamba_pool_idx = None
 
 
-@pytest.mark.parametrize(
-    "capacity,customized_info,error",
-    [
-        (4096, {1: ["x" * 8192]}, "exceeds"),
-        (4096, {"scores": [lambda: None]}, "Invalid customized_info"),
-        (4096, {1: [0.5]}, "Expected `str`"),
-        (4096, {"scores": 1}, "Expected `array`"),
-        (0, {"scores": [0.5]}, "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES"),
-    ],
-    ids=["overflow", "encoding", "non-string-key", "non-list-value", "disabled"],
-)
-def test_customized_info_failure_is_request_local(capacity, customized_info, error):
+def _send_scheduler(capacity):
+    """A prefill scheduler as far as ``_send_kv`` reads it, with a
+    one-row metadata buffer whose customized_info column holds ``capacity``."""
     scheduler = SchedulerDisaggregationPrefillMixin()
+    scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+    scheduler.transfer_backend = TransferBackend.NIXL
     scheduler.enable_staging = False
     scheduler.token_to_kv_pool_allocator = SimpleNamespace(
         page_size=1,
@@ -141,16 +135,45 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
             hidden_states_dtype=torch.float32,
             max_sampling_mask_tokens=1,
         )
+    return scheduler
+
+
+def _send_req(rid, customized_info, *, bootstrap_host):
+    """A request whose prefill sampled one token; without a bootstrap host the
+    prefill answers it by itself."""
+    req = Req(
+        rid,
+        "",
+        array("q", [1]),
+        SamplingParams(max_new_tokens=1),
+        bootstrap_host=bootstrap_host,
+    )
+    req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
+    req.metadata_buffer_index = 0
+    req.extend_end = 1
+    req.output_ids.append(2)
+    req.customized_info = customized_info
+    req.disagg_kv_sender = Mock()
+    req.disagg_kv_sender.supports_host_tensor_indices = False
+    return req
+
+
+@pytest.mark.parametrize(
+    "capacity,customized_info,error",
+    [
+        (4096, {1: ["x" * 8192]}, "exceeds"),
+        (4096, {"scores": [lambda: None]}, "Invalid customized_info"),
+        (4096, {1: [0.5]}, "Expected `str`"),
+        (4096, {"scores": 1}, "Expected `array`"),
+        (0, {"scores": [0.5]}, "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES"),
+    ],
+    ids=["overflow", "encoding", "non-string-key", "non-list-value", "disabled"],
+)
+def test_customized_info_failure_is_request_local(capacity, customized_info, error):
+    scheduler = _send_scheduler(capacity)
     valid_info = {"scores": [0.5]} if capacity else None
     for index, payload in enumerate((customized_info, valid_info)):
-        req = Req(f"customized-info-{index}", "", array("q", [1]), SamplingParams())
-        req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
-        req.metadata_buffer_index = 0
-        req.extend_end = 1
-        req.output_ids.append(2)
-        req.customized_info = payload
-        req.disagg_kv_sender = Mock()
-        req.disagg_kv_sender.supports_host_tensor_indices = False
+        req = _send_req(f"customized-info-{index}", payload, bootstrap_host="10.0.0.1")
 
         scheduler._send_kv(req, 1)
 
@@ -179,6 +202,27 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         pytest.raises(RuntimeError, match="device failure"),
     ):
         scheduler._send_kv(req, 1)
+
+
+@pytest.mark.parametrize(
+    "capacity,customized_info",
+    [(4096, {"scores": ["x" * 8192]}), (0, {"scores": [0.5]})],
+    ids=["overflow", "disabled"],
+)
+def test_request_answered_by_prefill_writes_no_metadata_row(capacity, customized_info):
+    """No decode reads the metadata row of a request the prefill answers by
+    itself, so customized_info the row cannot hold must not abort the request
+    or be taken from its response."""
+    scheduler = _send_scheduler(capacity)
+    req = _send_req("answered-alone", customized_info, bootstrap_host=None)
+
+    scheduler._send_kv(req, 1)
+
+    assert not req.finished()
+    assert req.customized_info is customized_info
+    req.disagg_kv_sender.abort.assert_not_called()
+    req.disagg_kv_sender.send.assert_called_once()
+    assert scheduler.disagg_metadata_buffers.get_customized_info(0) is None
 
 
 class TestPrefillCompleteResult(CustomTestCase):
