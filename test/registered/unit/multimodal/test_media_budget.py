@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import io
+import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -137,6 +138,23 @@ def test_cancelled_wait_cancels_media_work_that_has_not_started():
         running, queued = asyncio.run(cancel_while_queued(pool, release))
     assert queued.cancelled()
     assert running.result() is True
+
+
+def test_cancelled_wait_does_not_wake_a_closed_loop(caplog):
+    running = Future()
+    assert running.set_running_or_notify_cancel()
+
+    async def cancel_wait():
+        waiter = asyncio.create_task(wait_for_all([running]))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    asyncio.run(cancel_wait())
+    with caplog.at_level(logging.ERROR, logger="concurrent.futures"):
+        running.set_result(None)
+    assert not caplog.records
 
 
 if __name__ == "__main__":

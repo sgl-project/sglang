@@ -121,13 +121,17 @@ async def wait_for_all(futures: Sequence[Future]) -> None:
             if woken or (remaining and not _failed(future)):
                 return
             woken = True
-        loop.call_soon_threadsafe(resolve)
+            loop.call_soon_threadsafe(resolve)
 
     for future in pending:
         future.add_done_callback(on_done)
     try:
         await all_done
     except asyncio.CancelledError:
+        # Disarm the callbacks before the caller's loop can close; a worker
+        # still running finishes later.
+        with lock:
+            woken = True
         for future in pending:
             future.cancel()
         raise

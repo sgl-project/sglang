@@ -6760,18 +6760,26 @@ impl StorageMedium {
 }
 
 // The dynamo format publishes namespaced hashes as block hashes. If you change
-// this tag, all of these hashes change. disaggregation/kv_events.py has a Python copy.
+// these tags, all of these hashes change. disaggregation/kv_events.py has Python
+// copies (and node.rs mirrors the bidir escape-prefix constants).
 const KV_EVENT_NAMESPACE_SEED_TAG: &[u8] = b"sglang-kv-event-namespace-v1";
+const BIDIR_KV_EVENT_NAMESPACE_SEED_TAG: &[u8] = b"sglang-kv-event-namespace-bidir-v1";
 
 /// The seed for `namespaced_block_hash`, or None for no namespace.
 pub(crate) fn kv_event_namespace_seed(namespace: &KeyNamespace) -> Option<HashDigest> {
     if *namespace == KeyNamespace::default() {
         return None;
     }
+    let (is_bidir, raw_extra_key) =
+        crate::node::external_extra_key_namespace(namespace.extra_key());
     let mut hasher = Sha256::new();
-    hasher.update(KV_EVENT_NAMESPACE_SEED_TAG);
+    hasher.update(if is_bidir {
+        BIDIR_KV_EVENT_NAMESPACE_SEED_TAG
+    } else {
+        KV_EVENT_NAMESPACE_SEED_TAG
+    });
     // The presence byte and the length prefix make ("a", "bc") and ("ab", "c") differ.
-    for part in [namespace.extra_key(), namespace.cache_salt()] {
+    for part in [raw_extra_key, namespace.cache_salt()] {
         match part {
             None => hasher.update([0u8]),
             Some(part) => {
