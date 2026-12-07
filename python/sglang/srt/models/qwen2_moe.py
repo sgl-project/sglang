@@ -140,6 +140,10 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
+# Only enable the measured Qwen3.8 shape; other shapes have not been validated.
+_FUSED_FINALIZE_GATE_HIDDEN_DIM = 2560
+_FUSED_FINALIZE_GATE_TOP_K = 10
+
 
 def get_num_shared_experts(config: PretrainedConfig) -> int:
     n_shared_experts = getattr(config, "n_shared_experts", None)
@@ -888,9 +892,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         fused_finalize_gate = (
             use_fused_gate
             and _is_cuda
+            and envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION.get()
             and hidden_states.dtype == torch.bfloat16
-            and hidden_dim == 2560
-            and self.topk.topk_config.top_k == 10
+            and hidden_dim == _FUSED_FINALIZE_GATE_HIDDEN_DIM
+            and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K
             and not defer_finalize
             and num_tokens > 0
             and self.supports_deferred_finalize
@@ -933,21 +938,30 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
 
         if fused_finalize_gate:
-            from sglang.kernels.ops.moe.moe_finalize_gate_add import (
-                moe_finalize_gate_add,
-            )
-
             deferred = final_hidden_states
-            final_hidden_states = moe_finalize_gate_add(
-                deferred.gemm2_out.view(-1, deferred.gemm2_out.shape[-1]),
-                deferred.expanded_idx_to_permuted_idx,
-                deferred.expert_weights,
-                hidden_states,
-                self.shared_expert_gate.weight.squeeze(),
-                shared_output,
-                deferred.top_k,
-            )
-            shared_output = None
+            if deferred.expert_weights.dtype == torch.bfloat16:
+                from sglang.kernels.ops.moe.moe_finalize_gate_add import (
+                    moe_finalize_gate_add,
+                )
+
+                final_hidden_states = moe_finalize_gate_add(
+                    deferred.gemm2_out.view(-1, deferred.gemm2_out.shape[-1]),
+                    deferred.expanded_idx_to_permuted_idx,
+                    deferred.expert_weights,
+                    hidden_states,
+                    self.shared_expert_gate.weight.squeeze(),
+                    shared_output,
+                    deferred.top_k,
+                )
+                shared_output = None
+            else:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    finalize_flashinfer_trtllm_deferred_output,
+                )
+
+                final_hidden_states = finalize_flashinfer_trtllm_deferred_output(
+                    deferred, shared_output=None
+                )
 
         if defer_finalize:
             if shared_output is None:

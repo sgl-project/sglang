@@ -30,9 +30,12 @@ def _moe_finalize_gate_add_kernel(
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < hidden_dim
 
-    # Shared output and gate inputs are ready before the routed GEMM.
-    # Only the routed output gather waits for its PDL dependency.
+    # Match the standalone gate kernel: only the constant weight precedes the wait.
     w = tl.load(gate_weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+
     h = tl.load(hidden_states_ptr + row_offset + offsets, mask=mask, other=0.0).to(
         tl.float32
     )
@@ -40,9 +43,6 @@ def _moe_finalize_gate_add_kernel(
         tl.float32
     )
     gate_val = tl.sigmoid(tl.sum(h * w, axis=0))
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
 
     acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for k in tl.static_range(TOP_K):
