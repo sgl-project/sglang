@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Resharding cached weights between TP layouts.
+"""Resharding cached weights between TP and TP x EP layouts.
 
 What matters is numerical: after a reshard, every target fragment must equal
 the shard that layout is defined to hold, taken independently from the full
@@ -24,8 +24,9 @@ from sglang.srt.weight_cache.reshard import (
     allocate_target_fragments,
     build_placement,
     execute_reshard,
+    fragment_key,
     fragments_by_rank,
-    plan_tp_reshard,
+    plan_reshard,
     require_reshard_planner,
     shard_reference,
 )
@@ -64,7 +65,9 @@ def _full(spec: TensorSpec) -> torch.Tensor:
 
 def _source_fragments(specs, fulls, tp_size):
     return {
-        (spec.name, rank): shard_reference(spec, fulls[spec.name], rank=rank, tp_size=tp_size)
+        (spec.name, rank): shard_reference(
+            spec, fulls[spec.name], rank=rank, tp_size=tp_size
+        )
         for spec in specs
         for rank in range(tp_size)
     }
@@ -77,7 +80,7 @@ class TestDenseTpReshard(CustomTestCase):
     def _reshard(self, specs, source_tp, target_tp):
         fulls = {spec.name: _full(spec) for spec in specs}
         sources = _source_fragments(specs, fulls, source_tp)
-        plan = plan_tp_reshard(
+        plan = plan_reshard(
             specs=specs,
             source_tp=source_tp,
             target_tp=target_tp,
@@ -110,9 +113,7 @@ class TestDenseTpReshard(CustomTestCase):
                     )
 
     def test_tp2_to_tp4_reconstructs_every_target_shard(self):
-        specs = [
-            TensorSpec("mlp.gate_proj.weight", (1024, 512), torch.bfloat16, 0)
-        ]
+        specs = [TensorSpec("mlp.gate_proj.weight", (1024, 512), torch.bfloat16, 0)]
         plan, targets, fulls, summary = self._reshard(specs, 2, 4)
         self._assert_targets_match(specs, targets, fulls, 4)
         # The whole tensor had to move, once.
@@ -130,18 +131,14 @@ class TestDenseTpReshard(CustomTestCase):
         specs = [TensorSpec("w", (512, 128), torch.bfloat16, 0)]
         fulls = {"w": _full(specs[0])}
         wide = allocate_target_fragments(specs, tp_size=8, device=CPU)
-        out = plan_tp_reshard(
-            specs=specs, source_tp=2, target_tp=8, resource_id=RESOURCE
-        )
+        out = plan_reshard(specs=specs, source_tp=2, target_tp=8, resource_id=RESOURCE)
         execute_reshard(
             out,
             source_of=fragments_by_rank(out.source, _source_fragments(specs, fulls, 2)),
             target_of=fragments_by_rank(out.target, wide),
         )
         back = allocate_target_fragments(specs, tp_size=2, device=CPU)
-        home = plan_tp_reshard(
-            specs=specs, source_tp=8, target_tp=2, resource_id=RESOURCE
-        )
+        home = plan_reshard(specs=specs, source_tp=8, target_tp=2, resource_id=RESOURCE)
         execute_reshard(
             home,
             source_of=fragments_by_rank(home.source, wide),
@@ -180,7 +177,8 @@ class TestDenseTpReshard(CustomTestCase):
         for rank in range(4):
             self.assertTrue(
                 torch.equal(
-                    targets[("input_layernorm.weight", rank)], fulls["input_layernorm.weight"]
+                    targets[("input_layernorm.weight", rank)],
+                    fulls["input_layernorm.weight"],
                 )
             )
 
@@ -216,7 +214,7 @@ class TestReshardRefusals(CustomTestCase):
     """What must be refused rather than resharded into wrong weights."""
 
     def _plan(self, specs, source_tp=2, target_tp=4):
-        return plan_tp_reshard(
+        return plan_reshard(
             specs=specs,
             source_tp=source_tp,
             target_tp=target_tp,
@@ -311,7 +309,7 @@ class TestReshardRefusals(CustomTestCase):
 class TestPlanShape(CustomTestCase):
     def test_the_plan_reports_the_bytes_it_will_move(self):
         spec = TensorSpec("w", (512, 128), torch.bfloat16, 0)
-        plan = plan_tp_reshard(
+        plan = plan_reshard(
             specs=[spec], source_tp=2, target_tp=4, resource_id=RESOURCE
         )
         self.assertEqual(plan.total_bytes(), 512 * 128 * 2)
@@ -319,7 +317,7 @@ class TestPlanShape(CustomTestCase):
 
     def test_a_target_placement_differs_from_its_source(self):
         spec = TensorSpec("w", (512, 128), torch.bfloat16, 0)
-        plan = plan_tp_reshard(
+        plan = plan_reshard(
             specs=[spec], source_tp=2, target_tp=4, resource_id=RESOURCE
         )
         self.assertNotEqual(
@@ -327,6 +325,278 @@ class TestPlanShape(CustomTestCase):
         )
         self.assertEqual(plan.source.topology.tp_size, 2)
         self.assertEqual(plan.target.topology.tp_size, 4)
+
+
+@requires_planner
+class TestExpertParallelReshard(CustomTestCase):
+    """Expert-parallel resharding, where a tensor's leading dimension is experts.
+
+    The interesting cases are the ones where both axes move at once: an expert
+    that stays on the same EP rank can still have its rows redistributed across
+    a different TP degree, and an expert that moves EP rank carries whatever TP
+    split it had. Regions then straddle both dimensions, so a plan that treats
+    the expert dimension as ordinary rows produces shards of the right size
+    holding the wrong experts -- which the equality below catches and a byte
+    count does not.
+    """
+
+    def _reshard(self, specs, *, source, target):
+        """Reshard between two ``(tp, ep)`` degrees, returning what it produced."""
+        source_tp, source_ep = source
+        target_tp, target_ep = target
+        fulls = {spec.name: _full(spec) for spec in specs}
+        sources = {
+            fragment_key(
+                spec.name, tp_rank=tp_rank, ep_rank=ep_rank, ep_size=source_ep
+            ): shard_reference(
+                spec,
+                fulls[spec.name],
+                rank=tp_rank,
+                tp_size=source_tp,
+                ep_rank=ep_rank,
+                ep_size=source_ep,
+            )
+            for spec in specs
+            for ep_rank in range(source_ep)
+            for tp_rank in range(source_tp)
+        }
+        plan = plan_reshard(
+            specs=specs,
+            source_tp=source_tp,
+            target_tp=target_tp,
+            source_ep=source_ep,
+            target_ep=target_ep,
+            resource_id=RESOURCE,
+        )
+        targets = allocate_target_fragments(
+            specs, tp_size=target_tp, ep_size=target_ep, device=CPU
+        )
+        for tensor in targets.values():
+            tensor.fill_(-1)
+        summary = execute_reshard(
+            plan,
+            source_of=fragments_by_rank(plan.source, sources),
+            target_of=fragments_by_rank(plan.target, targets),
+        )
+        return plan, targets, fulls, summary
+
+    def _assert_targets_match(self, specs, targets, fulls, *, target):
+        target_tp, target_ep = target
+        for spec in specs:
+            for ep_rank in range(target_ep):
+                for tp_rank in range(target_tp):
+                    expected = shard_reference(
+                        spec,
+                        fulls[spec.name],
+                        rank=tp_rank,
+                        tp_size=target_tp,
+                        ep_rank=ep_rank,
+                        ep_size=target_ep,
+                    )
+                    key = fragment_key(
+                        spec.name,
+                        tp_rank=tp_rank,
+                        ep_rank=ep_rank,
+                        ep_size=target_ep,
+                    )
+                    got = targets[key]
+                    with self.subTest(fragment=key):
+                        self.assertEqual(tuple(got.shape), tuple(expected.shape))
+                        self.assertTrue(
+                            torch.equal(got, expected),
+                            f"{key} is not the shard that layout holds",
+                        )
+
+    def test_ep2_to_ep4_redistributes_the_experts(self):
+        specs = [TensorSpec("experts.w13", (8, 64, 16), torch.bfloat16, 1, 0)]
+        _, targets, fulls, summary = self._reshard(specs, source=(1, 2), target=(1, 4))
+        self._assert_targets_match(specs, targets, fulls, target=(1, 4))
+        self.assertEqual(summary["bytes"], 8 * 64 * 16 * 2)
+        self.assertEqual(tuple(targets[("experts.w13", 0, 0)].shape), (2, 64, 16))
+
+    def test_ep4_to_ep2_with_tp_growing_moves_both_axes(self):
+        """The hard case: experts merge while their rows split."""
+        specs = [TensorSpec("experts.w2", (8, 64, 16), torch.bfloat16, 1, 0)]
+        plan, targets, fulls, summary = self._reshard(
+            specs, source=(1, 4), target=(2, 2)
+        )
+        self._assert_targets_match(specs, targets, fulls, target=(2, 2))
+        self.assertEqual(summary["bytes"], 8 * 64 * 16 * 2)
+        self.assertEqual(tuple(targets[("experts.w2", 0, 0)].shape), (4, 32, 16))
+        self.assertIn("TP1xEP4 -> TP2xEP2", plan.describe())
+
+    def test_ep_collapsing_to_one_group_keys_targets_by_tp_alone(self):
+        """EP=1 is a real target, and its keys lose the rank it no longer has."""
+        specs = [TensorSpec("experts.w13", (8, 64, 16), torch.bfloat16, 1, 0)]
+        _, targets, fulls, _summary = self._reshard(specs, source=(2, 2), target=(4, 1))
+        self._assert_targets_match(specs, targets, fulls, target=(4, 1))
+        self.assertEqual(set(targets), {("experts.w13", rank) for rank in range(4)})
+        self.assertEqual(tuple(targets[("experts.w13", 0)].shape), (8, 16, 16))
+
+    def test_an_uneven_expert_split_places_the_remainder_experts(self):
+        """6 experts over EP=4 is 2/2/1/1, so no target group is a clean
+        multiple of a source group and the expert ranges have to straddle."""
+        specs = [TensorSpec("experts.w2", (6, 32, 8), torch.bfloat16, 1, 0)]
+        _, targets, fulls, summary = self._reshard(specs, source=(1, 4), target=(2, 2))
+        self._assert_targets_match(specs, targets, fulls, target=(2, 2))
+        self.assertEqual(summary["bytes"], 6 * 32 * 8 * 2)
+
+    def test_an_expert_count_that_divides_no_degree_still_reshards(self):
+        """7 experts: 4/3 at EP=2 and 3/2/2 at EP=3, sharing no boundary."""
+        specs = [TensorSpec("experts.w13", (7, 32, 8), torch.bfloat16, 1, 0)]
+        _, targets, fulls, summary = self._reshard(specs, source=(1, 2), target=(1, 3))
+        self._assert_targets_match(specs, targets, fulls, target=(1, 3))
+        self.assertEqual(summary["bytes"], 7 * 32 * 8 * 2)
+        self.assertEqual(tuple(targets[("experts.w13", 0, 0)].shape), (3, 32, 8))
+        self.assertEqual(tuple(targets[("experts.w13", 2, 0)].shape), (2, 32, 8))
+
+    def test_a_dense_tensor_rides_along_replicated_across_ep_groups(self):
+        """An MoE checkpoint is not only experts. A tensor with no expert
+        dimension is replicated across EP groups, so every group gets its own
+        TP shard of it -- and the byte count has to account for the copies."""
+        experts = TensorSpec("experts.w13", (4, 32, 8), torch.bfloat16, 1, 0)
+        dense = TensorSpec("mlp.gate_proj.weight", (64, 16), torch.bfloat16, 0)
+        specs = [experts, dense]
+        _, targets, fulls, summary = self._reshard(specs, source=(2, 2), target=(2, 2))
+        self._assert_targets_match(specs, targets, fulls, target=(2, 2))
+        self.assertEqual(
+            summary["bytes"],
+            4 * 32 * 8 * 2 + 64 * 16 * 2 * 2,
+            "the dense tensor moves once per EP group",
+        )
+
+    def test_an_expert_tensor_not_split_by_tp_reshards_on_the_expert_axis(self):
+        """A per-expert vector -- a bias or a router scale -- is split by EP and
+        replicated across TP, so EP is the only axis that moves it."""
+        specs = [TensorSpec("experts.w13_bias", (8, 32), torch.bfloat16, None, 0)]
+        _, targets, fulls, summary = self._reshard(specs, source=(1, 2), target=(2, 4))
+        self._assert_targets_match(specs, targets, fulls, target=(2, 4))
+        # Replicated across TP, so each expert group's slice moves per TP rank.
+        self.assertEqual(summary["bytes"], 8 * 32 * 2 * 2)
+        self.assertEqual(tuple(targets[("experts.w13_bias", 0, 0)].shape), (2, 32))
+
+    def test_experts_and_dense_tensors_reshard_together_across_a_grid_change(self):
+        """The realistic plan: both kinds of tensor, both degrees changing."""
+        specs = [
+            TensorSpec("experts.w13", (8, 32, 8), torch.bfloat16, 1, 0),
+            TensorSpec("experts.w2", (8, 8, 32), torch.bfloat16, 2, 0),
+            TensorSpec("mlp.gate_proj.weight", (64, 16), torch.bfloat16, 0),
+            TensorSpec("input_layernorm.weight", (16,), torch.bfloat16, None),
+        ]
+        _, targets, fulls, summary = self._reshard(specs, source=(2, 2), target=(4, 4))
+        self._assert_targets_match(specs, targets, fulls, target=(4, 4))
+        # Each expert tensor moves once; each tensor without an expert
+        # dimension moves once per target EP group, and a TP-replicated one
+        # also once per target TP rank.
+        self.assertEqual(
+            summary["bytes"],
+            8 * 32 * 8 * 2 + 8 * 8 * 32 * 2 + 64 * 16 * 2 * 4 + 16 * 2 * 4 * 4,
+        )
+
+    def test_a_round_trip_through_a_different_grid_returns_the_original(self):
+        specs = [TensorSpec("experts.w2", (8, 64, 16), torch.bfloat16, 1, 0)]
+        fulls = {specs[0].name: _full(specs[0])}
+        wide = allocate_target_fragments(specs, tp_size=1, ep_size=8, device=CPU)
+        out = plan_reshard(
+            specs=specs,
+            source_tp=2,
+            target_tp=1,
+            source_ep=2,
+            target_ep=8,
+            resource_id=RESOURCE,
+        )
+        sources = {
+            fragment_key("experts.w2", tp_rank=tp, ep_rank=ep, ep_size=2): (
+                shard_reference(
+                    specs[0],
+                    fulls["experts.w2"],
+                    rank=tp,
+                    tp_size=2,
+                    ep_rank=ep,
+                    ep_size=2,
+                )
+            )
+            for ep in range(2)
+            for tp in range(2)
+        }
+        execute_reshard(
+            out,
+            source_of=fragments_by_rank(out.source, sources),
+            target_of=fragments_by_rank(out.target, wide),
+        )
+        back = allocate_target_fragments(specs, tp_size=2, ep_size=2, device=CPU)
+        home = plan_reshard(
+            specs=specs,
+            source_tp=1,
+            target_tp=2,
+            source_ep=8,
+            target_ep=2,
+            resource_id=RESOURCE,
+        )
+        execute_reshard(
+            home,
+            source_of=fragments_by_rank(home.source, wide),
+            target_of=fragments_by_rank(home.target, back),
+        )
+        for key, expected in sources.items():
+            with self.subTest(fragment=key):
+                self.assertTrue(torch.equal(back[key], expected))
+
+
+@requires_planner
+class TestExpertParallelRefusals(CustomTestCase):
+    """An expert axis that cannot mean what it says must be refused."""
+
+    def test_an_expert_dim_other_than_the_leading_one_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "expert_dim must be 0"):
+            TensorSpec("experts.w", (4, 32, 8), torch.bfloat16, 0, 1)
+
+    def test_tp_splitting_the_expert_dimension_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "is the expert dimension"):
+            TensorSpec("experts.w", (4, 32, 8), torch.bfloat16, 0, 0)
+
+    def test_an_expert_tensor_with_no_dimension_after_the_experts_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "needs a dimension after"):
+            TensorSpec("experts.bias", (4,), torch.bfloat16, None, 0)
+
+    def test_more_ep_ranks_than_experts_is_refused_by_name(self):
+        """The planner would report an uncovered placement, which does not say
+        which number was impossible."""
+        spec = TensorSpec("experts.w", (4, 32, 8), torch.bfloat16, 1, 0)
+        with self.assertRaisesRegex(ReshardError, "exceeds its 4 experts"):
+            plan_reshard(
+                specs=[spec],
+                source_tp=1,
+                target_tp=1,
+                source_ep=4,
+                target_ep=8,
+                resource_id=RESOURCE,
+            )
+
+    def test_more_tp_ranks_than_rows_is_refused_by_name(self):
+        """The same cryptic planner error, for the axis that existed first."""
+        spec = TensorSpec("w", (4, 32), torch.bfloat16, 0)
+        with self.assertRaisesRegex(ReshardError, "exceeds dimension 0's extent 4"):
+            plan_reshard(specs=[spec], source_tp=2, target_tp=8, resource_id=RESOURCE)
+
+    def test_a_tp_replicated_tensor_may_have_more_ranks_than_rows(self):
+        """Replication is not a split, so no rank is left owning nothing."""
+        spec = TensorSpec("norm.weight", (4,), torch.bfloat16, None)
+        plan = plan_reshard(
+            specs=[spec], source_tp=2, target_tp=8, resource_id=RESOURCE
+        )
+        self.assertEqual(plan.total_bytes(), 4 * 2 * 8)
+
+    def test_a_negative_ep_degree_is_refused(self):
+        with self.assertRaisesRegex(ReshardError, "ep_size must be positive"):
+            build_placement(
+                specs=[TensorSpec("w", (8, 8), torch.bfloat16, 1, 0)],
+                tp_size=1,
+                ep_size=0,
+                resource_id=RESOURCE,
+                revision="",
+                placement_set_id="x",
+            )
 
 
 class TestPlannerAvailability(CustomTestCase):

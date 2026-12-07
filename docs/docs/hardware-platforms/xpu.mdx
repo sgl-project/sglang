@@ -685,11 +685,11 @@ visible to the first — the two cards share one physical allocation. This was
 measured on this hardware, not assumed; the import path still handles failure
 rather than assuming peer access, because it does not generalise to every part.
 
-### TP resharding
+### Resharding across TP and EP layouts
 
-A pair of daemons running at one TP degree can populate workers running at
-another. Planning uses Mooncake's `mooncake.reshard.weight` placement planner —
-an **optional** dependency; everything else in the weight cache works without
+A set of daemons running at one TP (and EP) degree can populate workers running
+at another. Planning uses Mooncake's `mooncake.reshard.weight` placement planner
+— an **optional** dependency; everything else in the weight cache works without
 it — and the bytes move over the daemon-to-daemon path above, so there is no
 second data plane.
 
@@ -714,13 +714,38 @@ shard computed independently from the full tensor:
 | Column-parallel tensors (split on dim 1) | Supported |
 | Replicated tensors | Supported; copied to every target rank |
 | Uneven splits (remainder rows to the lowest ranks) | Supported |
-| Multiple tensors in one plan | Supported |
-| Expert parallelism (EP/MoE) | **Not implemented.** `TensorSpec` has no expert axis; a spec needing one is refused, not resharded as if experts were rows |
+| Several tensors in one plan | Supported |
+| Expert parallelism, `TensorSpec.expert_dim=0` | Supported; EP2 → EP4 and EP2 → TP2 (expert axis collapsing while rows split) validated on three B60s |
+| Both axes changing at once | Supported, including uneven expert counts (7 experts, EP2 → EP3) |
 | dtype conversion | Refused |
 | Packed or pre-shuffled quantized layouts | Refused by the layout fingerprint, never silently converted |
 
+EP splits the leading expert dimension, which is what the planner requires and
+what every expert-stacked weight in SGLang looks like. A tensor with *no*
+expert dimension inside an EP plan is replicated across EP groups — each group
+holding its own TP shard of it. Know which layout you have before mixing dense
+and expert tensors in one plan: SGLang's own MoE deployments overlay EP on the
+TP ranks rather than giving each EP group a separate copy of the dense weights.
+
 This is a Python API (`sglang.srt.weight_cache.reshard`), not yet a server flag:
-there is no option that reshards a checkpoint at engine startup.
+there is no option that reshards a checkpoint at engine startup, so no model has
+been *served* from a resharded layout.
+
+### Measured throughput
+
+One card to another, bfloat16, median of 5 iterations after a warm-up, on 8×
+Arc Pro B60. A fetch is everything a destination pays: the socket round trip,
+the dma-buf import, the mapping and the device copy.
+
+| Tensor | Peer fetch, card → card | Reshard TP2 → TP4, on-card |
+| --- | --- | --- |
+| 512 MiB | 26.7 ms (18.7 GiB/s) | 3.6 ms (138 GiB/s) |
+| 2 GiB | 97.8 ms (20.5 GiB/s) | 11.7 ms (171 GiB/s) |
+
+The *first* mapping on a card costs about ten times the steady-state figure —
+251 ms at 512 MiB, 520 ms at 2 GiB — because it pays page-table setup a
+steady-state fill does not. The two stages are sequential, so populating a
+destination costs one fetch per source fragment plus one reshard.
 
 ### Mooncake Transfer Engine
 
@@ -738,23 +763,27 @@ Transfer-Engine-backed cross-host weight transfer as unvalidated.
 **Fully implemented and hardware-validated on Intel XPU**
 
 - `vmm_fd` transport over Level Zero VMM, daemon → engine, with the engine
-  surviving daemon exit.
+  surviving daemon exit, and a real model served through it.
 - Daemon-to-daemon transfer, including identity and fingerprint refusals.
 - Dense TP resharding, TP2 → TP4 across three cards from two source daemons.
+- Expert-parallel resharding, EP2 → EP4 and EP2 → TP2, from the same daemons.
+- The throughput figures above.
 
 **Implemented, validated only off-hardware**
 
-- TP4 → TP2, TP2 → TP8 round trip, column-parallel, replicated and uneven
-  splits (CPU unit tests against the same byte-for-byte references).
+- TP4 → TP2, TP2 → TP8 round trips, column-parallel splits, replicated
+  tensors, uneven TP and expert splits, and mixed dense + expert plans across a
+  grid change (CPU unit tests against the same byte-for-byte references).
 
 **Not supported**
 
 - `torch_ipc` on XPU (blocked upstream in PyTorch).
-- EP/MoE resharding.
 - Resharding of quantized or packed layouts, and dtype conversion.
+- Resharding at engine startup: it is a library API, so no model has been
+  served from a resharded layout.
 
 **Not validated here**
 
 - Mooncake Transfer Engine integration and any RDMA or cross-host path.
-- Throughput and latency figures: none are published because none were
-  measured on this hardware.
+- Startup and recovery latency for a resharded deployment, which needs the
+  startup hook above.
