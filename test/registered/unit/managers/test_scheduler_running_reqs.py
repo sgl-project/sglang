@@ -800,8 +800,10 @@ class TestPendingPrefillAdmission(CustomTestCase):
         # A drains for B; a score ending no later than A's anchor may still join.
         self.assertEqual(self._admit(), [a2])
         self.assertEqual(s.lora_drainer.drained_adapter_to_drain["A"].anchor_req, a1)
-        # Reset the admitted boundary, then launch a2 with its row.
+        # Reset the admitted boundary, then launch a2 with its row; the test
+        # reuses a2, so clear the exit the reset recorded.
         s.request_retirer.release(a2, checkpoint=False)
+        a2.exit_via = None
         submitted_a2 = self._launch_score(a2)
         self._retire_score(submitted_a1)
         move([a3], s.waiting_queue)
