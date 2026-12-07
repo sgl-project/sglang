@@ -11,6 +11,11 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.c8_manager impor
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
     C8_ROW_BYTES,
 )
+from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_cumulative_query_lens,
+    dsa_token_shard_key_lens,
+    get_dsa_token_shard_plan,
+)
 
 
 def forward_packed_prefill(backend, q, q_rope, layer, batch, topk_indices):
@@ -54,11 +59,18 @@ def forward_packed_prefill(backend, q, q_rope, layer, batch, topk_indices):
     padded_heads = manager.budget.copy_sfa_query_heads
     if heads < padded_heads:
         query = torch.nn.functional.pad(query, (0, 0, 0, padded_heads - heads))
-    ends = backend.forward_metadata.actual_seq_lengths_q
-    if ends is None:
-        ends = batch.extend_seq_lens[:batch_size].cumsum(0)
+    shard = get_dsa_token_shard_plan(batch)
+    if shard is not None:
+        # KV publication is batch-wide, but attention sees this rank's queries.
+        ends = dsa_token_shard_cumulative_query_lens(batch, shard, q.device)
+        visible_lengths = dsa_token_shard_key_lens(batch, shard, q.device)
     else:
-        ends = ends[:batch_size]
+        ends = backend.forward_metadata.actual_seq_lengths_q
+        if ends is None:
+            ends = batch.extend_seq_lens[:batch_size].cumsum(0)
+        else:
+            ends = ends[:batch_size]
+        visible_lengths = lengths
     cache = packed.view(torch.float8_e4m3fn)
     result = torch_npu.npu_kv_quant_sparse_flash_attention(
         query=query.contiguous(),
@@ -71,7 +83,7 @@ def forward_packed_prefill(backend, q, q_rope, layer, batch, topk_indices):
         key_dequant_scale=None,
         value_dequant_scale=None,
         actual_seq_lengths_query=ends.to(device=q.device, dtype=torch.int32),
-        actual_seq_lengths_kv=lengths,
+        actual_seq_lengths_kv=visible_lengths,
         block_table=table.to(torch.int32),
         sparse_block_size=1,
         layout_query="TND",

@@ -166,7 +166,8 @@ def test_packed_prefill_dispatches_before_the_generic_cp_path():
     backend.do_cp_balance_attn.assert_not_called()
 
 
-def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows():
+@pytest.fixture
+def packed_prefill():
     module_path = (
         Path(__file__).parents[4]
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
@@ -178,7 +179,13 @@ def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows():
             (kwargs["query"].shape[0], kwargs["query"].shape[1], 512)
         )
     )
+    shard = SimpleNamespace(
+        get_dsa_token_shard_plan=Mock(return_value=None),
+        dsa_token_shard_cumulative_query_lens=Mock(),
+        dsa_token_shard_key_lens=Mock(),
+    )
     stubs = {
+        "sglang.srt.layers.attention.dsa.dsa_token_shard": shard,
         "torch_npu": SimpleNamespace(
             npu_kv_quant_sparse_flash_attention=quant_attention
         ),
@@ -210,6 +217,13 @@ def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows():
             actual_seq_lengths_q=torch.tensor([1, 2, 999])
         ),
     )
+    return module, backend, quant_attention, copy_packed, shard
+
+
+def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows(
+    packed_prefill,
+):
+    module, backend, quant_attention, copy_packed, _ = packed_prefill
     batch = SimpleNamespace(
         batch_size=2,
         req_pool_indices=torch.tensor([1, 2, -1]),
@@ -232,6 +246,38 @@ def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows():
     assert kwargs["actual_seq_lengths_query"].tolist() == [1, 2]
     assert kwargs["actual_seq_lengths_kv"].tolist() == [1, 129]
     assert kwargs["block_table"].tolist() == [[0, 0], [1, 2]]
+
+
+def test_packed_prefill_uses_rank_local_lengths_for_token_sharded_queries(
+    packed_prefill,
+):
+    module, backend, quant_attention, _, shard = packed_prefill
+    # Rank 6 of TP8 owns token 6 of an eight-token prefill and all its heads.
+    batch = SimpleNamespace(
+        batch_size=1,
+        req_pool_indices=torch.tensor([0]),
+        seq_lens=torch.tensor([8]),
+        seq_lens_cpu=torch.tensor([8]),
+    )
+    backend.forward_metadata.actual_seq_lengths_q = torch.tensor([8])
+    shard.get_dsa_token_shard_plan.return_value = object()
+    shard.dsa_token_shard_cumulative_query_lens.return_value = torch.tensor([1])
+    shard.dsa_token_shard_key_lens.return_value = torch.tensor([7])
+    indices = torch.tensor([[6, 5, 4]], dtype=torch.int32)
+    result = module.forward_packed_prefill(
+        backend,
+        torch.zeros((1, 64, 512)),
+        torch.zeros((1, 64, 64)),
+        SimpleNamespace(layer_id=0, tp_q_head_num=64, scaling=0.1),
+        batch,
+        indices,
+    )
+    args = quant_attention.call_args.kwargs
+    assert result.shape == (1, 64, 512)
+    assert args["query"].shape == (1, 64, 576)
+    torch.testing.assert_close(args["sparse_indices"], indices[:, None])
+    assert args["actual_seq_lengths_query"].tolist() == [1]
+    assert args["actual_seq_lengths_kv"].tolist() == [7]
 
 
 if __name__ == "__main__":
