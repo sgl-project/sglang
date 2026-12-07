@@ -396,6 +396,16 @@ impl CoreHandle {
     }
 
     async fn prepare_generations(&self, requests: &mut [GenerateRequest]) -> Result<(), CoreError> {
+        // This worker has no local MM pool: the router's encoder owns the media.
+        // Reject raw media before fetching any URL or admitting the request.
+        if self.inner.metadata.external_encoder_handoff {
+            if requests.iter().any(GenerateRequest::has_multimodal) {
+                return Err(CoreError::InvalidArgument(
+                    "external encoder mode requires encoder_handoff for multimodal requests".into(),
+                ));
+            }
+            return Ok(());
+        }
         // A multimodal model's requests wait here until the MM pool starts, so
         // none is admitted without the processor's media hooks. The wait has
         // no deadline: the pool starts during launch, and runtime shutdown
@@ -405,14 +415,19 @@ impl CoreHandle {
         } else {
             self.inner.mm_processor.get()
         };
-        prefetch::prefetch_all(requests, &self.inner.mm_limits, processor)
-            .await
-            .map_err(|error| {
-                if let (MediaError::Client(message), Some(request)) = (&error, requests.first()) {
-                    tracing::warn!(rid = %request.rid, error = %message, "rejected request");
-                }
-                CoreError::from(error)
-            })
+        prefetch::prefetch_all(
+            requests,
+            &self.inner.mm_limits,
+            processor,
+            &self.inner.metadata.media_policy,
+        )
+        .await
+        .map_err(|error| {
+            if let (MediaError::Client(message), Some(request)) = (&error, requests.first()) {
+                tracing::warn!(rid = %request.rid, error = %message, "rejected request");
+            }
+            CoreError::from(error)
+        })
     }
 }
 
@@ -944,6 +959,35 @@ mod tests {
     use bytes::Bytes;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn external_encoder_rejects_raw_media_before_prefetch() {
+        let mut harness = Harness::unbounded(8);
+        Arc::get_mut(&mut harness.handle.inner)
+            .unwrap()
+            .metadata
+            .external_encoder_handoff = true;
+        let raw_media = GenerateRequest {
+            mm: Some(Box::new(MmData {
+                image_data: vec![MmItem::Source("https://unused.invalid/image".into())],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let error = harness
+            .handle
+            .prepare_generations(&mut [raw_media])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CoreError::InvalidArgument(message) if message.contains("encoder_handoff"))
+        );
+        harness
+            .handle
+            .prepare_generations(&mut [GenerateRequest::default()])
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn scheduler_status_is_classified_once_for_non_http_adapters() {
         for (status, expected) in [
@@ -1040,6 +1084,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -1303,6 +1348,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -1344,7 +1390,12 @@ mod tests {
     #[tokio::test]
     async fn explicit_abort_during_batch_preprocessing_preserves_other_items() {
         for aborted in ["A", "B"] {
-            let harness = Harness::unbounded(8);
+            let mut harness = Harness::unbounded(8);
+            Arc::get_mut(&mut harness.handle.inner)
+                .unwrap()
+                .metadata
+                .media_policy
+                .domains = vec!["127.0.0.1".into()];
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = ["A", "B"]
@@ -1772,6 +1823,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -2044,6 +2096,7 @@ mod tests {
                 CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Vec::new(),

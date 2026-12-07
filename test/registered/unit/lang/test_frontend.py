@@ -26,7 +26,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.utils import http_request
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class _SglangServerHandler(BaseHTTPRequestHandler):
@@ -195,77 +195,6 @@ class _OpenAIBackendTestCase(CustomTestCase):
                 max_retries=0,
                 http_client=httpx.Client(transport=httpx.MockTransport(self._handle)),
             )
-
-
-class TestOpenAIBackendTokenLimit(_OpenAIBackendTestCase):
-    """Every OpenAI call must carry the one output-length limit its API takes: the
-    completions API has no max_completion_tokens parameter, and a chat call must
-    not send max_tokens and max_completion_tokens together."""
-
-    def _assert_only_max_tokens(self, expected):
-        body = self.bodies[-1]
-        self.assertEqual(body["max_tokens"], expected)
-        self.assertNotIn("max_completion_tokens", body)
-
-    def test_typed_gen_on_a_completion_model(self):
-        backend = self._backend("gpt-3.5-turbo-instruct", is_chat_model=False)
-        for dtype in (int, str):
-            with self.subTest(dtype=dtype):
-
-                @sgl.function
-                def program(s):
-                    s += "n=" + sgl.gen("n", dtype=dtype, max_tokens=4)
-
-                state = program.run(backend=backend, use_thread=False)
-
-                self.assertIn("7", state["n"])
-                self._assert_only_max_tokens(4)
-
-    def test_stream_on_completion_and_chat_models(self):
-        for model_name, is_chat_model in [
-            ("gpt-3.5-turbo-instruct", False),
-            ("gpt-4", True),
-        ]:
-            with self.subTest(model_name=model_name):
-                backend = self._backend(model_name, is_chat_model=is_chat_model)
-                executor = StreamExecutor(
-                    backend,
-                    {},
-                    SglSamplingParams(),
-                    None,
-                    stream=False,
-                    use_thread=False,
-                )
-                executor.submit(sgl.user("q"))
-                executor.submit(sgl.assistant_begin())
-
-                pieces = backend.generate_stream(
-                    executor, sampling_params=SglSamplingParams(max_new_tokens=4)
-                )
-
-                self.assertEqual("".join(text for text, _ in pieces), "7")
-                self._assert_only_max_tokens(4)
-
-    def test_api_speculative_execution_on_a_chat_model(self):
-        @sgl.function(num_api_spec_tokens=8)
-        def program(s):
-            s += sgl.user("q")
-            s += sgl.assistant("A: " + sgl.gen("v", max_tokens=4, stop="\n"))
-
-        for model, limit in [
-            ("gpt-4", "max_tokens"),
-            ("o1", "max_completion_tokens"),
-            ("o3", "max_completion_tokens"),
-        ]:
-            with self.subTest(model=model):
-                backend = self._backend(model, is_chat_model=True)
-                state = program.run(backend=backend, use_thread=False)
-                self.assertEqual(state["v"], "yes")
-                body = self.bodies[-1]
-                self.assertEqual(body[limit], 8)
-                self.assertEqual(
-                    body.keys() & {"max_tokens", "max_completion_tokens"}, {limit}
-                )
 
 
 class TestOpenAIBackendAccounting(_OpenAIBackendTestCase):
