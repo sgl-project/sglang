@@ -160,9 +160,11 @@ export const config = {
         {
           id: "on",
           label: "On",
-          disabled: (s) => ["mi355x", "tpu7x"].includes(s.hw),
-          disableReason: "The breakable prefill CUDA graph path is not qualified on ROCm or TPU.",
-          flags: ["--cuda-graph-backend-prefill breakable"],
+          disabled: (s) => s.hw === "tpu7x",
+          disableReason: "The breakable prefill CUDA graph path is not qualified on TPU.",
+          flags: (s) => s.hw === "mi355x"
+            ? ["--cuda-graph-backend-prefill breakable", "--cuda-graph-max-bs-prefill 2560"]
+            : ["--cuda-graph-backend-prefill breakable"],
           hints: ["Enables breakable prefill CUDA graphs; requires a build with PR #38522."],
         },
       ],
@@ -200,11 +202,12 @@ export const config = {
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "HiCache is not qualified for GLM-5.3-Flash on TPU7x.",
           flags: (s) => s.hw === "mi355x"
-            ? ["--enable-hierarchical-cache", "--hicache-size 180",
-              "--hicache-write-policy write_through"]
+            ? ["--enable-hierarchical-cache", "--hicache-size 216",
+              "--hicache-write-policy write_back", "--hicache-io-backend kernel",
+              "--hicache-mem-layout page_first"]
             : ["--enable-hierarchical-cache", "--hicache-size 32"],
           hints: (s) => s.hw === "mi355x"
-            ? ["About 750 GB of host memory per node; the measured MI355X agentic recipe."]
+            ? ["About 864 GB of host memory for TP4; the measured MI355X AgentX c64 recipe."]
             : ["32 GB host tier; the default ratio can demand more host RAM than the node has free."],
         },
         {
@@ -253,7 +256,7 @@ export const config = {
     "a5|w8a8-mxfp8": "GLM-5.3-Flash",
     default: "zai-org/GLM-5.3-Flash",
     nvfp4: "RadixArk/GLM-5.3-Flash-NVFP4",
-    "mi355x|mxfp4": "OneNexus/GLM-5.3-Flash-MXFP4",
+    "mi355x|mxfp4": "amd/GLM-5.3-Flash-Quark-MXFP4",
     "nvfp4-nvda": "nvidia/GLM-5.3-Flash-NVFP4",
   },
 
@@ -745,14 +748,15 @@ sgl-eval run gsm8k \\
         "--port {{PORT}}",
       ],
     },
-    // Four MI355X VFs, TP4/EP4. The MXFP4 Low Latency chunk and memory fraction
-    // come from AgentX with the 180 GB/rank HiCache L2 tier; the other cells
-    // are supported starting points, not measurements of every overlay.
+    // Four MI355X VFs, TP4/EP1. The Low Latency cells match the measured AgentX
+    // base (ReplaySSM / HiCache / monokernel overlays live in the mdx section).
     {
       match: { hw: "mi355x", strategy: "low-latency", quant: "fp8" },
       nnodes: 1,
       verified: false,
       env: [
+        "ROCM_QUICK_REDUCE_QUANTIZATION=NONE", "AITER_QUICK_REDUCE_QUANTIZATION=NONE",
+        "SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04",
         "SGLANG_USE_AITER=1", "AITER_ONLINE_TUNE=0",
         "SGLANG_OPT_FUSED_KDA_VERIFY=1", "SGLANG_DSA_FUSE_TOPK=0",
         "SGLANG_ENABLE_WAR_BARRIER=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -761,24 +765,25 @@ sgl-eval run gsm8k \\
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
         "--quantization fp8",
-        "--tp-size 4", "--ep-size 4",
-        "--page-size 64",
-        "--mem-fraction-static 0.82", "--max-running-requests 96",
-        "--cuda-graph-max-bs-decode 96", "--min-free-slots-delay 1",
-        "--chunked-prefill-size 8192", "--max-prefill-tokens 8192",
-        "--prefill-decode-interval 0",
+        "--tp-size 4", "--ep-size 1",
+        "--mem-fraction-static 0.85", "--max-running-requests 32",
+        "--cuda-graph-max-bs-decode 32",
+        "--chunked-prefill-size 16384",
         "--dsa-prefill-backend tilelang", "--dsa-decode-backend tilelang",
-        "--linear-attn-verify-backend triton", "--kv-cache-dtype fp8_e4m3",
+        "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend aiter",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer",
+        "--mamba-full-memory-ratio 0.9",
+        "--hybrid-cache-checkpoints-level 3",
+        "--cuda-graph-backend-prefill breakable",
+        "--cuda-graph-max-bs-prefill 2560",
         "--speculative-algorithm EAGLE", "--speculative-num-steps 5",
         "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 6",
-        "--speculative-attention-mode prefill",
-        "--speculative-accept-threshold-single 1.0",
-        "--speculative-accept-threshold-acc 1.0",
-        "--speculative-moe-a2a-backend none",
+        "--enable-linear-replayssm-spec",
         "--reasoning-parser glm45",
         "--tool-call-parser glm47", "--watchdog-timeout 1800",
-        "--dist-timeout 600", "--host {{HOST_IP}}", "--port {{PORT}}",
+        "--host {{HOST_IP}}", "--port {{PORT}}",
       ],
     },
     {
@@ -786,6 +791,8 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: false,
       env: [
+        "ROCM_QUICK_REDUCE_QUANTIZATION=NONE", "AITER_QUICK_REDUCE_QUANTIZATION=NONE",
+        "SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04",
         "SGLANG_USE_AITER=1", "AITER_ONLINE_TUNE=0",
         "SGLANG_OPT_FUSED_KDA_VERIFY=1", "SGLANG_DSA_FUSE_TOPK=0",
         "SGLANG_ENABLE_WAR_BARRIER=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -793,25 +800,25 @@ sgl-eval run gsm8k \\
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
-        "--quantization quark",
-        "--tp-size 4", "--ep-size 4",
-        "--page-size 64",
-        "--mem-fraction-static 0.85", "--max-running-requests 96",
-        "--cuda-graph-max-bs-decode 96", "--min-free-slots-delay 1",
-        "--chunked-prefill-size 65536", "--max-prefill-tokens 65536",
-        "--prefill-decode-interval 0",
+        "--tp-size 4", "--ep-size 1",
+        "--mem-fraction-static 0.85", "--max-running-requests 8",
+        "--cuda-graph-max-bs-decode 8",
+        "--chunked-prefill-size 16384",
         "--dsa-prefill-backend tilelang", "--dsa-decode-backend tilelang",
-        "--linear-attn-verify-backend triton", "--kv-cache-dtype fp8_e4m3",
+        "--kv-cache-dtype bfloat16",
         "--moe-runner-backend aiter",
-        "--speculative-algorithm EAGLE", "--speculative-num-steps 5",
-        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 6",
-        "--speculative-attention-mode prefill",
-        "--speculative-accept-threshold-single 1.0",
-        "--speculative-accept-threshold-acc 1.0",
-        "--speculative-moe-a2a-backend none",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer",
+        "--mamba-full-memory-ratio 0.9",
+        "--hybrid-cache-checkpoints-level 3",
+        "--cuda-graph-backend-prefill breakable",
+        "--cuda-graph-max-bs-prefill 2560",
+        "--speculative-algorithm EAGLE", "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4",
+        "--enable-amd-monokernel",
         "--reasoning-parser glm45",
         "--tool-call-parser glm47", "--watchdog-timeout 1800",
-        "--dist-timeout 600", "--host {{HOST_IP}}", "--port {{PORT}}",
+        "--host {{HOST_IP}}", "--port {{PORT}}",
       ],
     },
     {
