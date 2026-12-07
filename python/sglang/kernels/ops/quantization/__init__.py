@@ -59,6 +59,17 @@ register_kernel(
     )
 )
 
+for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.moe_fp8_packet:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name
+
 
 def sgl_per_token_quant_fp8(
     input: torch.Tensor,
@@ -172,6 +183,26 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="quantization.downcast_to_mxfp4",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.sail_mxfp4:downcast_to_mxfp4",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="quantization.preprocess_mxfp4_w4a16_mma_scales",
+        backend=KernelBackend.TORCH,
+        target=(
+            "sglang.kernels.ops.quantization.sail_mxfp4"
+            ":preprocess_mxfp4_w4a16_mma_scales"
+        ),
+    )
+)
+
 # act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
 # KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
 register_kernel(
@@ -220,3 +251,15 @@ register_kernel(
         ),
     )
 )
+# E4M3 rows with one FP32 scale per (token, head), grouped by rank for a Ulysses
+# all-to-all (multimodal_gen's FP8 exchange).
+for _fn in ("quantize_records", "dequantize_records"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.ulysses_fp8_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
