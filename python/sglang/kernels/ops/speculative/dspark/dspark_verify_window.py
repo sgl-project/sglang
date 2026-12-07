@@ -746,7 +746,13 @@ def build_out_tokens(
     return out_tokens
 
 
-@triton.jit
+# The batch-sized arguments are not specialized on: one build serves every batch.
+@triton.jit(
+    do_not_specialize=["gamma", "T", "n_out"],
+    do_not_specialize_on_alignment=[
+        "draft_tokens_ptr", "correct_len_ptr", "bonus_ptr", "out_ptr",
+    ],
+)  # fmt: skip
 def _build_out_tokens_kernel(
     draft_tokens_ptr,
     correct_len_ptr,

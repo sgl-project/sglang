@@ -11,7 +11,8 @@ _MAX_BLOCK = 4096
 _TARGET_CTAS = 512
 
 
-@triton.jit
+# The temperatures are often a view at any offset: not specialized on alignment.
+@triton.jit(do_not_specialize_on_alignment=["temperatures"])
 def _partial_max_sumexp_kernel(
     logits,
     temperatures,
@@ -42,7 +43,7 @@ def _partial_max_sumexp_kernel(
     tl.store(partial_sum + out_offset, block_sum)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["temperatures"])
 def _normalize_kernel(
     logits,
     temperatures,
@@ -145,3 +146,18 @@ def temperature_softmax(
         num_warps=8,
     )
     return probs
+
+
+def warm_temperature_softmax(vocab_size: int, device: torch.device) -> None:
+    """Build every variant ``temperature_softmax`` launches on fp32 logits of this
+    vocabulary: one row count per split geometry (beyond _TARGET_CTAS rows every
+    count takes the last one)."""
+    seen = set()
+    for rows in range(1, _TARGET_CTAS + 1):
+        geometry = _split_geometry(rows, vocab_size)
+        if geometry not in seen:
+            seen.add(geometry)
+            temperature_softmax(
+                torch.zeros((rows, vocab_size), dtype=torch.float32, device=device),
+                torch.ones((rows, 1), dtype=torch.float32, device=device),
+            )
