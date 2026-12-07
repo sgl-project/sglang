@@ -99,6 +99,7 @@ from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_lora,
     get_parallel,
     get_serving,
@@ -1076,7 +1077,12 @@ class TokenizerControlMixin:
         else:
             results = reader.read_all()
 
-        return results
+        # Each snapshot plus what was sent to its rank that it has not taken
+        # in: the requests that sit in the scheduler's input while it is busy.
+        pushed = self.all_pushed_to_ranks
+        if pushed is None:
+            return results
+        return [pushed.fill(load) for load in results]
 
     async def open_session(
         self: TokenizerManager,
@@ -1085,6 +1091,12 @@ class TokenizerControlMixin:
     ):
         self.auto_create_handle_loop()
         if obj.streaming:
+            if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
+                from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
+                    NemotronFastDiffuser,
+                )
+
+                raise ValueError(NemotronFastDiffuser.STREAMING_SESSION_UNSUPPORTED_MSG)
             if not get_serving().enable_streaming_session:
                 raise ValueError(
                     "Streaming sessions are disabled. "

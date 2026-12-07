@@ -46,7 +46,7 @@ import os
 import signal
 import socket
 import time
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -63,8 +63,11 @@ from sglang.srt.runtime_context import (
 )
 
 from .protocol import (
+    PROTOCOL_VERSION,
     CacheConfig,
+    ProtocolVersionError,
     check_ipc_quant_support,
+    check_protocol_version,
     cleanup_stale_daemon_files,
     compute_env_stamp,
     compute_global_rank,
@@ -72,15 +75,16 @@ from .protocol import (
     get_quant_method_name,
     get_ready_path,
     get_socket_path,
-    hash_quant_config,
     recv_msg,
     send_msg,
 )
 from .transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
+    check_hip_vmm_support,
     create_daemon_transport_backend,
     resolve_daemon_transport,
+    weight_cache_quant_hash,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,6 +97,40 @@ if TYPE_CHECKING:
 # healthy client, yet guarantees one hung/dead peer can't stall the other
 # engine ranks indefinitely.
 CLIENT_CONNECTION_TIMEOUT = 30.0
+
+
+def destroy_nccl_communicators() -> List[str]:
+    """Destroy the NCCL communicators (PyNccl) of this process's groups.
+
+    A group of more than one rank creates one when it is built and connects it
+    with a warm-up all-reduce, for the collectives of a forward pass, which a
+    daemon never runs. Loading registers no NCCL window on it (symmetric memory
+    is for forward passes). PyNccl has no teardown of its own: dropping it, as
+    GroupCoordinator.destroy() does, keeps the communicator and its buffers
+    until the process exits.
+
+    ncclCommDestroy can wait for the communicator's other ranks, so every rank
+    must call this at the same point. The groups go in registration order,
+    which model-parallel initialization makes the same on every rank. The
+    groups keep everything else. Returns the names of the groups whose
+    communicator was destroyed.
+    """
+    from sglang.srt.distributed import parallel_state
+
+    destroyed = []
+    for ref in list(parallel_state._groups.values()):
+        group = ref()
+        comm = group.get_available_pynccl_comm() if group is not None else None
+        if comm is None:
+            continue
+        # From here on the group has no PyNccl, and a stale reference can
+        # neither be enabled again nor reach the destroyed communicator.
+        group.pynccl_comm = None
+        handle, comm.comm = comm.comm, None
+        comm.available, comm.disabled = False, True
+        comm.nccl.ncclCommDestroy(handle)
+        destroyed.append(group.unique_name)
+    return destroyed
 
 
 @dataclasses.dataclass
@@ -166,6 +204,9 @@ class WeightCacheDaemon:
         dist_init_method: Optional[str] = None,
     ):
         self.server_args = server_args
+        # Resolution can still change fields read below (e.g. dtype), and the
+        # engine compares them via CacheConfig; a resolved record is kept as is.
+        server_args.resolve_once()
         cfg = resolving_view(server_args)
         self.model_path = cfg.model_path
         self.gpu_id = gpu_id
@@ -309,8 +350,16 @@ class WeightCacheDaemon:
         )
 
         from sglang.srt.layers.moe import initialize_moe_config
+        from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+        from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+        from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
+        # Weight post-processing reads these process-wide kernel choices (such as
+        # the AITER expert shuffle), so set them as the scheduler does before loading.
         initialize_moe_config()
+        initialize_fp8_gemm_config()
+        initialize_fp4_gemm_config()
+        initialize_bf16_gemm_config()
 
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
@@ -321,6 +370,7 @@ class WeightCacheDaemon:
             revision=self.revision,
             dtype=self.dtype,
             quantization=self.quantization,
+            load_format=self.load_format,
         )
 
         # Build cache config fingerprint before loading the model.
@@ -339,6 +389,7 @@ class WeightCacheDaemon:
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_hip_vmm_support(self.transport_name, quant_method)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
@@ -367,8 +418,14 @@ class WeightCacheDaemon:
             attn_cp_size=self.attn_cp_size,
             moe_dense_tp_size=self.moe_dense_tp_size,
             moe_a2a_backend=self.moe_a2a_backend,
+            moe_runner_backend=get_exec().moe.moe_runner_backend,
             quant_method=quant_method,
-            quant_config_hash=hash_quant_config(quant_config),
+            quant_config_hash=weight_cache_quant_hash(
+                quant_method,
+                quant_config,
+                transport=self.transport_name,
+                moe_runner_backend=get_exec().moe.moe_runner_backend,
+            ),
             dtype=str(model_config.dtype),
             revision=self.revision or "",
             **compute_env_stamp(),
@@ -391,11 +448,17 @@ class WeightCacheDaemon:
         tic = time.perf_counter()
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
+        from sglang.srt.model_loader.loader import resolve_model_shared_experts
+        from sglang.srt.runtime_context import get_model
+
+        # No runner selects this model's values: bind its layout for the build.
+        shared_experts = resolve_model_shared_experts(model_config, load_config)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
-        self.model = loader.load_model(
-            model_config=model_config,
-            device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
-        )
+        with get_model().override(shared_experts=shared_experts):
+            self.model = loader.load_model(
+                model_config=model_config,
+                device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
+            )
 
         elapsed = time.perf_counter() - tic
         logger.info(
@@ -413,7 +476,13 @@ class WeightCacheDaemon:
         )
 
         # Export all parameters and buffers through the transport backend
-        self._export_state()
+        self._export_state(
+            preserve_aiter_shuffle=(
+                self.transport_name == VMM_FD_BACKEND
+                and current_platform.is_rocm()
+                and not quant_method
+            )
+        )
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Add them to what it still
@@ -457,7 +526,7 @@ class WeightCacheDaemon:
                         f"engine itself), or use --weight-cache-transport vmm_fd."
                     )
 
-    def _export_state(self):
+    def _export_state(self, *, preserve_aiter_shuffle=False):
         """Export model state entries through the selected transport backend."""
         self.state_entries.clear()
 
@@ -465,9 +534,14 @@ class WeightCacheDaemon:
         # under every name. state_dict() below emits both tied keys, and with the
         # deduped set the duplicate would be mis-registered as a buffer, not a
         # parameter, on the client.
-        param_names = set(
-            name for name, _ in self.model.named_parameters(remove_duplicate=False)
-        )
+        param_flags = {
+            name: (
+                preserve_aiter_shuffle
+                and name.rsplit(".", 1)[-1] in ("w13_weight", "w2_weight")
+                and getattr(param, "is_shuffled", False) is True
+            )
+            for name, param in self.model.named_parameters(remove_duplicate=False)
+        }
         state_dict_names = set(self.model.state_dict().keys())
 
         # Comprehensions below leave no loop variable behind: with vmm_fd, a
@@ -475,7 +549,7 @@ class WeightCacheDaemon:
 
         # Export all items from state_dict (parameters + persistent buffers)
         state_tensors: Dict[str, Tuple[torch.Tensor, bool]] = {
-            name: (tensor.data, name in param_names)
+            name: (tensor.data, name in param_flags)
             for name, tensor in self.model.state_dict().items()
         }
 
@@ -504,6 +578,10 @@ class WeightCacheDaemon:
             _TRANSFORMERS_MOE_LAYERS.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        if preserve_aiter_shuffle:
+            for name, entry in self.state_entries.items():
+                if param_flags.get(name):
+                    entry["aiter_shuffled"] = True
 
         if self.transport_name == VMM_FD_BACKEND:
             # vmm_fd entries carry no handle blob: a client maps the packed
@@ -547,6 +625,18 @@ class WeightCacheDaemon:
                 moe_ep_rank=get_parallel().moe_ep_rank,
             )
         )
+
+    def release_nccl_communicators(self) -> None:
+        """Destroy the NCCL communicators that only loading used
+        (destroy_nccl_communicators); the exported weights stay as they are."""
+        tic = time.perf_counter()
+        destroyed = destroy_nccl_communicators()
+        if destroyed:
+            logger.info(
+                f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
+                f"Destroyed the NCCL communicators of {destroyed}, which only "
+                f"loading used, in {time.perf_counter() - tic:.2f}s"
+            )
 
     def serve(self):
         """Block and serve IPC handles over Unix socket."""
@@ -616,6 +706,33 @@ class WeightCacheDaemon:
     def _handle_connection(self, conn: socket.socket):
         """Handle a single client connection."""
         req = recv_msg(conn)
+
+        try:
+            if req.get("type") == "handshake":
+                check_protocol_version(req.get("protocol_version"))
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transport_backend": self.transport_backend.name,
+                    },
+                )
+                req = recv_msg(conn)
+
+            if req.get("type") == "fetch_state":
+                # Reject legacy clients before they reach config or IPC handling.
+                check_protocol_version(req.get("protocol_version"))
+        except ProtocolVersionError as e:
+            send_msg(
+                conn,
+                {
+                    "status": "protocol_mismatch",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "message": str(e),
+                },
+            )
+            return
 
         if req.get("type") == "query_config":
             # Client asks for config without requesting handles
@@ -717,9 +834,13 @@ def run_weight_cache_daemon(
     )
 
     daemon.load()
-    _await_cluster_ready_to_serve(
-        timeout=resolving_view(server_args).weight_cache_timeout
-    )
+    timeout = resolving_view(server_args).weight_cache_timeout
+    _await_cluster_ready_to_serve(timeout=timeout)
+    if dist.get_world_size() > 1:
+        # Every rank is past loading: free what only loading used, before an
+        # engine on this GPU sizes its KV cache, and publish once all have.
+        daemon.release_nccl_communicators()
+        _await_cluster_ready_to_serve(timeout=timeout)
     daemon.serve()
 
 
@@ -794,6 +915,9 @@ def launch_weight_cache_daemons(
             --nnodes 2 --node-rank 1 \\
             --dist-init-method tcp://node0-ip:29500
     """
+    # Resolve here, as the engine does before it spawns its daemons: the rank
+    # layout below and every child read the resolved record.
+    server_args.resolve_once()
     cfg = resolving_view(server_args)
     import socket as sock_mod
 
