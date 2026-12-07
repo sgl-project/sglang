@@ -5,6 +5,7 @@ from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
@@ -682,6 +683,90 @@ class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
         )
 
         self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
+
+
+class TestWeightsMemoryOccupationStaticState(_WeightUpdaterManagerTestBase):
+    """release/resume of the "weights" tag must stash/restore the static
+    buffers of every weight runner, not just the target model.
+
+    The draft model lives in the same "weights" memory region, so pause()
+    unmaps its pages too; its non-persistent buffers (e.g. the RoPE
+    cos_sin_cache) are not part of named_parameters()/checkpoints, so a
+    release/resume cycle that only covers the target leaves the draft cache
+    zeroed (sglang#55810).
+    """
+
+    def _static_buffer_model(self, value: float):
+        model = torch.nn.Module()
+        # Mirrors RotaryEmbedding.cos_sin_cache: a non-persistent buffer that
+        # no weight sync restores.
+        model.register_buffer(
+            "cos_sin_cache", torch.full((4,), value), persistent=False
+        )
+        return model
+
+    def _zeroing_memory_saver(self, models):
+        class _ZeroingMemorySaver:
+            # Simulates the VMM unmap/remap: pause() drops the pages and
+            # resume() maps fresh zero-filled ones.
+            enabled = True
+
+            def pause(self, tag):
+                if tag == GPU_MEMORY_TYPE_WEIGHTS:
+                    for m in models:
+                        for buf in m.buffers():
+                            buf.zero_()
+
+            def resume(self, tag):
+                pass
+
+        return _ZeroingMemorySaver()
+
+    def _weights_manager(self, target_model, draft_model):
+        target = SimpleNamespace(model=target_model)
+        draft = None if draft_model is None else SimpleNamespace(model=draft_model)
+        manager = self._manager(target, draft, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = self._zeroing_memory_saver(
+            [m for m in (target_model, draft_model) if m is not None]
+        )
+        return manager
+
+    def _release_and_resume_weights(self, manager):
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.get_model",
+                return_value=SimpleNamespace(weight_cache_mode="off"),
+            ),
+            patch("torch.get_device_module"),
+        ):
+            manager.release_memory_occupation(
+                ReleaseMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_WEIGHTS])
+            )
+            manager.resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_WEIGHTS])
+            )
+
+    def test_release_resume_restores_draft_static_buffers(self):
+        target_model = self._static_buffer_model(1.0)
+        draft_model = self._static_buffer_model(2.0)
+        manager = self._weights_manager(target_model, draft_model)
+
+        self._release_and_resume_weights(manager)
+
+        # Each runner gets its own stashed state back, not the target's.
+        self.assertTrue(torch.equal(target_model.cos_sin_cache, torch.full((4,), 1.0)))
+        self.assertTrue(torch.equal(draft_model.cos_sin_cache, torch.full((4,), 2.0)))
+        self.assertEqual(manager.offload_tags, set())
+
+    def test_release_resume_without_draft_restores_target(self):
+        target_model = self._static_buffer_model(1.0)
+        manager = self._weights_manager(target_model, None)
+
+        self._release_and_resume_weights(manager)
+
+        self.assertTrue(torch.equal(target_model.cos_sin_cache, torch.full((4,), 1.0)))
+        self.assertEqual(manager.offload_tags, set())
 
 
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):

@@ -549,9 +549,15 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("release_memory_occupation")
-            self.stashed_model_static_state = _export_static_state(
-                self.tp_worker.model_runner.model
-            )
+            # Stash the static buffers of every weight runner, not just the
+            # target model: the draft model lives in the same "weights" memory
+            # region, so pause() unmaps its pages too, and its non-persistent
+            # buffers (e.g. RotaryEmbedding.cos_sin_cache) are not part of
+            # named_parameters()/checkpoints, so nothing else restores them.
+            self.stashed_model_static_state = {
+                role: _export_static_state(runner.model)
+                for role, runner in self._select_runners()
+            }
             control_request_barrier()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
@@ -583,10 +589,11 @@ class SchedulerWeightUpdaterManager:
             self._assert_weight_cache_inactive("resume_memory_occupation")
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
             control_request_barrier()
-            _import_static_state(
-                self.tp_worker.model_runner.model,
-                self.stashed_model_static_state,
-            )
+            for role, runner in self._select_runners():
+                _import_static_state(
+                    runner.model,
+                    self.stashed_model_static_state[role],
+                )
             del self.stashed_model_static_state
             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
