@@ -19,7 +19,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def _eager(method):
@@ -68,11 +68,16 @@ class TestKPoolStreamScheduling(unittest.TestCase):
                 softmax_scale=128**-0.5,
             )
             expected = _eager(IndexerKPool._get_logits_head_gate)(indexer, x, q_scale)
-            projected = _eager(IndexerKPool._project_head_gates)(indexer, x)
+            projected = _eager(IndexerKPool._project_and_scale_head_gates)(indexer, x)
             actual = _eager(IndexerKPool._apply_q_scale_and_softmax_scale)(
                 indexer, projected, q_scale
             )
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            projected_unscaled = _eager(IndexerKPool._project_head_gates)(indexer, x)
+            actual_unscaled = _eager(IndexerKPool._apply_unscaled_head_gate_weights)(
+                indexer, projected_unscaled, q_scale
+            )
+            torch.testing.assert_close(actual_unscaled, expected, rtol=0, atol=0)
 
     def test_projection_reordering_preserves_rope_and_third_stream(self):
         for skip_rope in (False, True):
@@ -112,7 +117,7 @@ class TestKPoolStreamScheduling(unittest.TestCase):
             indexer.wk = project_k
             indexer.k_norm = lambda value: value
             indexer.rotary_emb = rope
-            indexer._project_head_gates = head_gate
+            indexer._project_and_scale_head_gates = head_gate
             with (
                 patch.object(
                     torch.cuda, "current_stream", side_effect=lambda: streams.current

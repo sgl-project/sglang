@@ -1,5 +1,6 @@
 """Single-rank groups get gloo, so NCCL does not reserve device buffers for them."""
 
+import os
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -10,10 +11,13 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.multimodal_gen.runtime.distributed import parallel_state as ps
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     new_device_group,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    destroy_distributed_environment,
+    init_distributed_environment,
     init_parallel_group_coordinator,
 )
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
@@ -57,7 +61,50 @@ def _check_pipeline_group_lifecycle(_rank):
             dist.destroy_process_group()
 
 
+def _check_standalone_rendezvous(_rank):
+    # a standalone worker must be able to start without a usable rendezvous port
+    with (
+        patch.dict(os.environ, MASTER_ADDR="127.0.0.1", MASTER_PORT="invalid"),
+        patch(
+            "sglang.multimodal_gen.runtime.distributed.group_coordinator.current_platform",
+            CpuPlatform(),
+        ),
+    ):
+        init_distributed_environment(distributed_init_method=None, backend="gloo")
+        try:
+            assert (dist.get_rank(), dist.get_world_size()) == (0, 1)
+            world = ps.get_world_group()
+            assert world.cpu_group is world.device_group
+            for _ in range(2):
+                with patch(
+                    NEW_GROUP_PATH, side_effect=AssertionError("redundant group")
+                ):
+                    ps.initialize_model_parallel(
+                        sequence_parallel_degree=1, backend="gloo"
+                    )
+                try:
+                    assert ps.get_tp_group() is world
+                    assert ps.get_dit_group() is world.device_group
+                    sp = ps.get_sp_group()
+                    assert sp.ulysses_group is sp.ring_group is world.device_group
+                    assert ps.get_decode_parallel_group_coordinator() is world
+                    world.barrier()
+                finally:
+                    ps.destroy_model_parallel()
+                assert not ps.model_parallel_is_initialized()
+                dist.barrier(group=world.cpu_group)
+
+            value = torch.tensor([3.0])
+            dist.all_reduce(value)
+            torch.testing.assert_close(value, torch.tensor([3.0]))
+        finally:
+            destroy_distributed_environment()
+
+
 class TestSingleRankDeviceGroup(CustomTestCase):
+    def test_standalone_rendezvous(self):
+        mp.spawn(_check_standalone_rendezvous, nprocs=1)
+
     def test_single_rank_group_avoids_the_device_backend(self):
         for ranks, requested in [([0], "nccl"), ([3], "hccl"), ([0], None)]:
             with self.subTest(ranks=ranks, requested=requested):

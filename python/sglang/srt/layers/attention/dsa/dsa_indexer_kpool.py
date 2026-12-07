@@ -311,15 +311,29 @@ class IndexerKPool(MultiPlatformOp):
         return weights
 
     @torch.compile(dynamic=True)
+    def _project_and_scale_head_gates(self, x: torch.Tensor) -> torch.Tensor:
+        weights, _ = self.weights_proj(x.float())
+        return weights * self.n_heads**-0.5
+
+    @torch.compile(dynamic=True)
     def _apply_q_scale_and_softmax_scale(
+        self, weights: torch.Tensor, q_scale: torch.Tensor
+    ) -> torch.Tensor:
+        return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+
+    @torch.compile(dynamic=True)
+    def _apply_unscaled_head_gate_weights(
         self, weights: torch.Tensor, q_scale: torch.Tensor
     ) -> torch.Tensor:
         weights = weights * self.n_heads**-0.5
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
-    def _resolve_head_gate_weights(self, x, q_scale, head_weights):
-        """head_weights: the unscaled weights_proj output, when already computed."""
+    def _resolve_head_gate_weights(
+        self, x, q_scale, head_weights, *, head_weights_are_unscaled=False
+    ):
         if head_weights is not None:
+            if head_weights_are_unscaled:
+                return self._apply_unscaled_head_gate_weights(head_weights, q_scale)
             return self._apply_q_scale_and_softmax_scale(head_weights, q_scale)
         return self._get_logits_head_gate(x, q_scale)
 
@@ -790,7 +804,7 @@ class IndexerKPool(MultiPlatformOp):
                     dim=-1,
                 )
             if precompute_head_gate:
-                head_weights = self._project_head_gates(x)
+                head_weights = self._project_and_scale_head_gates(x)
             if not apply_rope:
                 query = rotate_activation(query)
             with torch.cuda.stream(self.alt_stream):
@@ -1910,7 +1924,12 @@ class IndexerKPool(MultiPlatformOp):
                 self.alt_stream.wait_stream(self.compress_gate_stream)
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._resolve_head_gate_weights(
+                    x,
+                    q_scale,
+                    head_weights,
+                    head_weights_are_unscaled=fused_x_proj,
+                )
             with torch.cuda.stream(self.alt_stream):
                 _compress_write()
             current_stream.wait_stream(self.alt_stream)
@@ -1918,7 +1937,12 @@ class IndexerKPool(MultiPlatformOp):
             _compress_write()
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._resolve_head_gate_weights(
+                    x,
+                    q_scale,
+                    head_weights,
+                    head_weights_are_unscaled=fused_x_proj,
+                )
 
         if not return_indices:
             return None

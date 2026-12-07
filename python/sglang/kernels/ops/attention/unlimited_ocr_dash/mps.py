@@ -216,7 +216,6 @@ def route_decode(
     M: int,
 ) -> int:
     """Route decode queries over the full block-table width; returns ``M``."""
-    nd = int(idx_q.shape[0])
     W = min(int(max_block), int(block_table.shape[1]))
     if metal.route(
         idx_q,
