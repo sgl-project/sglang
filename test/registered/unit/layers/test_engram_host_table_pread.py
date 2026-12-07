@@ -190,6 +190,16 @@ class TestEngramHostTablePread(CustomTestCase):
         self._load(emb, weight, scale, expect_pread=True)
         self._assert_rows(emb, 334, 667)
 
+    def test_non_utf8_path(self):
+        # /proc/self/maps gives pathnames as raw bytes. A checkpoint whose name
+        # is not UTF-8 is still read with preadv, through the same name.
+        weight, scale = self._loaded()
+        bad = os.path.join(os.fsencode(self.dir.name), b"model-\xff.safetensors")
+        os.rename(self.path, bad)  # the mapping now lists the new name
+        emb = _embedding(7, 250, 251, EngramReplication.PER_NODE)
+        self._load(emb, weight, scale, expect_pread=True)
+        self._assert_rows(emb, 250, 501)
+
     def test_safe_open(self):
         # The loader's own path: safetensors.safe_open(...).get_tensor(name).
         import safetensors

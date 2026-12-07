@@ -692,7 +692,7 @@ def _in_checkpoint_mapping(t: torch.Tensor) -> bool:
     start = t.data_ptr()
     end = start + t.numel() * t.element_size()
     try:
-        with open("/proc/self/maps") as f:
+        with open("/proc/self/maps", errors="surrogateescape") as f:
             for line in f:
                 fields = line.rstrip("\n").split(None, 5)
                 lo, hi = (int(x, 16) for x in fields[0].split("-"))
@@ -777,7 +777,9 @@ def _open_file_backing(t: torch.Tensor) -> Optional[tuple[int, int]]:
     # [start, end, file offset, (dev major, dev minor), inode, path]
     regions = []
     try:
-        with open("/proc/self/maps") as f:
+        # Pathnames are bytes: surrogateescape keeps a non-UTF-8 one intact, and
+        # os.open encodes it back to the same bytes.
+        with open("/proc/self/maps", errors="surrogateescape") as f:
             for line in f:
                 m = _MAPS_REGION.match(line.rstrip("\n"))
                 if m and int(m[1], 16) < hi and int(m[2], 16) > lo:
