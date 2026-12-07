@@ -12,6 +12,7 @@ from sglang.srt.server_args import ServerArgs
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.mem_cache.kv.layout.stage_spans import EntryLayers
 
 
 class StateType(str, enum.Enum):
@@ -95,6 +96,10 @@ class KVArgs:
     state_data_lens: List[List[int]]
     state_item_lens: List[List[int]]
     state_layer_ids: List[List[int]]
+    # Unified memory: the layers each transfer entry holds, the KV entry first,
+    # then one per state entry (`KVStorage.entry_layers`); None for an entry
+    # no pipeline stage splits.
+    entry_layers: Tuple[Optional[EntryLayers], ...] = ()
     # Per-tensor TP slice dim, used when prefill/decode attn_tp_size differ.
     state_dim_per_tensor: List[List[int]]
     # Number of rows before the slice axis in each per-slot state tensor.

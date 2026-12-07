@@ -701,10 +701,16 @@ def handle_unified_memory_pool(server_args: Any) -> None:
                 get_platform().is_cuda
                 and envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get() == "UCX"
             ), "NIXL unified-memory PD currently requires CUDA and UCX"
-        assert cfg.pp_size == 1, (
-            "--enable-unified-memory with PD disaggregation does not support "
-            "pipeline parallelism (whole-envelope transfer has no per-layer "
-            "entries to subset)."
+        # A prefill stage's entries hold only its layers; Mooncake places them
+        # inside the decode's (`MooncakeKVManager._stage_spans_into`).
+        assert cfg.pp_size == 1 or (
+            cfg.disaggregation_mode == "prefill"
+            and cfg.disaggregation_transfer_backend == "mooncake"
+        ), (
+            "--enable-unified-memory with PD disaggregation supports --pp-size "
+            "above 1 only on a prefill server with the mooncake transfer "
+            "backend; a decode server with more than one stage, or the NIXL "
+            "backend, needs every stage's entries to hold every layer."
         )
         assert cfg.speculative_algorithm is None, (
             "--enable-unified-memory with PD disaggregation does not support "

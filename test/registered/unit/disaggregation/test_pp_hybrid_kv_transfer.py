@@ -1,26 +1,38 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
 hybrid-linear models and NPU MLA pools."""
 
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import _transfer_start_layer
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    setup_state_kv_args,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.stage_spans import EntryLayers
+from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import (
+    build_tri_pool,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -364,6 +376,227 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
         )
+
+
+def _stage_mha(layer_num: int) -> MHASubPoolSpec:
+    # 16-byte K and V rows: 32 bytes a layer, entries of 64 (stage) or 128 (decode).
+    return MHASubPoolSpec(
+        name="full",
+        layer_num=layer_num,
+        grow_direction="up",
+        head_num=1,
+        head_dim=8,
+        store_dtype=torch.bfloat16,
+    )
+
+
+def _stage_mamba(layer_num: int) -> MambaSubPoolSpec:
+    # A 32-byte conv row, then 64-byte temporal rows aligned to 64 bytes: slots
+    # of 128 bytes (one layer) or 192 (two).
+    return MambaSubPoolSpec(
+        name="state",
+        layer_num=layer_num,
+        grow_direction="down",
+        conv_state_shapes=((2, 8),),
+        conv_dtype=torch.bfloat16,
+        temporal_state_shape=(16,),
+        temporal_dtype=torch.float32,
+    )
+
+
+class _StageKVManager(_RecordingKVManager):
+    _publish_peer_registration = MooncakeKVManager._publish_peer_registration
+    _kv_layout_mismatch = MooncakeKVManager._kv_layout_mismatch
+    _validate_peer_state_layout = MooncakeKVManager._validate_peer_state_layout
+    _state_stride_mismatch = MooncakeKVManager._state_stride_mismatch
+    _import_peer = MooncakeKVManager._import_peer
+    _unblacklist_session = MooncakeKVManager._unblacklist_session
+    check_peer_aux_buffer_count = CommonKVManager.check_peer_aux_buffer_count
+    _stage_spans_into = MooncakeKVManager._stage_spans_into
+    _validate_envelope_kv_layout = MooncakeKVManager._validate_envelope_kv_layout
+    _send_stage_spans = MooncakeKVManager._send_stage_spans
+    send_kvcache = MooncakeKVManager.send_kvcache
+    maybe_send_extra = MooncakeKVManager.maybe_send_extra
+    _is_generic_kvcache_state_type = MooncakeKVManager._is_generic_kvcache_state_type
+    _requires_exact_state_index_match = (
+        MooncakeKVManager._requires_exact_state_index_match
+    )
+
+    def __init__(self, *, entry_layers):
+        super().__init__(prefill_start_layer=0, pp_size=2)
+        self.attn_tp_size = self.state_tp_size = 1
+        self.batches = 0
+        self.request_status = {}
+        self.kv_args.kv_item_lens = [2 * 64]
+        self.kv_args.aux_data_ptrs = []
+        self.kv_args.state_types = []
+        self.kv_args.entry_layers = entry_layers
+        self.kv_shard_state_peer_only = False
+        self.session_lock = threading.Lock()
+        self.failed_sessions = set()
+        self.session_failures = {}
+        self.failed_session_probes = {}
+        self.state_layout_rejections = {}
+        self.state_strides_validated = set()
+        self.decode_kv_args_table = {}
+
+    def _record(self, session, blocks):
+        self.batches += 1
+        return super()._record(session, blocks)
+
+    def register(self, info):
+        """Take the decode's registration as the bootstrap thread does; the
+        rejection reason, if any."""
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_spec",
+            return_value=SimpleNamespace(speculative_algorithm=None),
+        ):
+            return self._publish_peer_registration("session", info)
+
+
+def _unified():
+    return patch(
+        "sglang.srt.disaggregation.mooncake.conn.get_memory",
+        return_value=SimpleNamespace(enable_unified_memory=True),
+    )
+
+
+def _decode(**kw):
+    """A decode holding layers 1, 3, 5, 7 of the KV owner in 2-token pages."""
+    fields = dict(
+        mooncake_session_id="session",
+        dst_entry_layer_ids=[[1, 3, 5, 7]],
+        dst_kv_ptrs=[50000],
+        dst_kv_item_len=2 * 128,
+        dst_kv_item_lens=[2 * 128],
+        dst_kv_layer_ids=[],
+        dst_aux_ptrs=[],
+        dst_state_data_ptrs=[],
+        dst_state_item_lens=[],
+        dst_state_layer_ids=[],
+        dst_attn_tp_size=1,
+        dst_tp_rank=0,
+        requires_dcp_relayout=False,
+        staging_base_ptr=0,
+    )
+    fields.update(kw)
+    return SimpleNamespace(**fields)
+
+
+class TestUnifiedStageTransfer(CustomTestCase):
+    """Under unified memory a prefill PP stage's entries hold only its layers,
+    so its pages are shorter than the decode's. Each token's rows must land at
+    the stage's layers inside the decode's entry, never as a whole page at the
+    stage's page stride."""
+
+    KV = [EntryLayers(spec=_stage_mha(2), layer_ids=(5, 7), unit_tokens=2)]
+
+    def test_kv_pages_land_at_the_stage_layers(self):
+        manager = _StageKVManager(entry_layers=tuple(self.KV))
+        manager.max_transfer_batch_indices = 1
+        manager.attach(kv=[1000], peer_kv=[50000])
+        with _unified():
+            self.assertIsNone(manager.register(_decode()))
+            rc = manager.send_kvcache(
+                mooncake_session_id="session",
+                prefill_kv_indices=np.array([3, 0], dtype=np.int32),
+                dst_kv_ptrs=[50000],
+                dst_kv_indices=np.array([5, 1], dtype=np.int32),
+                executor=None,
+                dst_kv_item_len=2 * 128,
+            )
+        self.assertEqual(rc, 0)
+        # Stage tokens 6, 7, 0, 1 to decode tokens 10, 11, 2, 3, past its
+        # first two layers (64 bytes); a one-index cap sends a page per batch.
+        self.assertEqual(
+            manager.blocks,
+            [
+                (1384, 51344, 64),
+                (1448, 51472, 64),
+                (1000, 50320, 64),
+                (1064, 50448, 64),
+            ],
+        )
+        self.assertEqual(manager.batches, 2)
+
+    def test_window_and_state_entries_land_at_the_stage_layers(self):
+        window = EntryLayers(spec=_stage_mha(2), layer_ids=(5, 7), unit_tokens=2)
+        state = EntryLayers(spec=_stage_mamba(1), layer_ids=(4,), unit_tokens=1)
+        manager = _StageKVManager(entry_layers=(None, window, state))
+        manager.kv_args.state_types = [StateType.SWA, StateType.MAMBA]
+        manager.kv_args.state_sub_pools = ["window", "state"]
+        manager.kv_args.state_item_lens = [[2 * 64], [128]]
+        manager.kv_args.state_dim_per_tensor = [[], []]
+        manager.kv_args.state_layer_ids = [[], []]
+        manager.kv_args.state_data_ptrs = [[1000], [9000]]
+        manager.attach(state=[[1000], [9000]], peer_state=[[50000], [90000]])
+        decode = _decode(
+            dst_entry_layer_ids=[[], [1, 3, 5, 7], [2, 4]],
+            dst_kv_ptrs=[],
+            dst_state_data_ptrs=[[50000], [90000]],
+            dst_state_item_lens=[[2 * 128], [192]],
+            dst_state_dim_per_tensor=[[], []],
+            dst_state_layer_ids=[[], []],
+        )
+        req = SimpleNamespace(
+            mooncake_session_id="session", room=7, dst_state_indices=[[1], [3]]
+        )
+        with _unified():
+            # The window's decode pages are longer than this stage's: only its
+            # spans may judge them, not the whole-entry stride check.
+            self.assertIsNone(manager.register(decode))
+            rc = manager.maybe_send_extra(req, [[0], [2]], None, decode)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            manager.blocks,
+            [
+                # Window page 0 to page 1, past the decode's first two layers.
+                (1000, 50320, 64),
+                (1064, 50448, 64),
+                # Slot 2's conv and temporal rows to slot 3, behind layer 2's.
+                (9256, 90608, 32),
+                (9320, 90704, 64),
+            ],
+        )
+
+    def test_unified_storage_registers_each_entry_layers(self):
+        """Entry i + 1 describes state entry i, and one of its units is the
+        item length the entry registers: a stage's spans for a window or state
+        entry are built from it."""
+        setup_allocator_context()
+        _, allocator = build_tri_pool(page_size=2, ratio=(2, 3))
+        storage = allocator.storage
+        kv_args = KVArgs()
+        setup_state_kv_args(kv_args, storage)
+
+        owner, window, state = kv_args.entry_layers
+        self.assertEqual(owner.layer_ids, (0, 1))
+        self.assertEqual(window.layer_ids, (2, 3, 4))
+        self.assertEqual([window.spec.name, state.spec.name], kv_args.state_sub_pools)
+        item_lens = list(storage.regions(storage.owner).item_lens) + [
+            lens[0] for lens in kv_args.state_item_lens
+        ]
+        self.assertEqual(
+            [e.unit_tokens * e.spec.entry_bytes() for e in kv_args.entry_layers],
+            item_lens,
+        )
+        self.assertEqual([owner.unit_tokens, state.unit_tokens], [2, 1])
+
+    def test_a_decode_the_stage_cannot_place_is_refused(self):
+        """Registration is the only check: a decode unit equal to the stage's
+        would pass the whole-entry check at send time and misplace every row."""
+        manager = _StageKVManager(entry_layers=tuple(self.KV))
+        manager.attach(kv=[1000], peer_kv=[50000])
+        for reason, decode in (
+            ("published none", _decode(dst_entry_layer_ids=[])),
+            ("not on the decode", _decode(dst_entry_layer_ids=[[]])),
+            ("decode unit", _decode(dst_kv_item_len=2 * 64)),
+            ("one run", _decode(dst_entry_layer_ids=[[1, 5, 3, 7]])),
+        ):
+            with self.subTest(reason), _unified():
+                self.assertIn(reason, manager.register(decode))
+                self.assertIn(reason, manager.state_layout_rejections["session"])
+                self.assertEqual(manager._peers["session"].stage_spans, {})
 
 
 if __name__ == "__main__":

@@ -470,9 +470,9 @@ class StateView:
         )
 
     # The PD transfer item is a whole slot entry, addressed as
-    # ``raw_ptr + physical_slot * entry_bytes``. An entry cannot be TP-resliced
-    # or PP-subset, so the per-tensor metadata stays empty and both sides must
-    # build identical state specs (equal attention TP, pp=1).
+    # ``raw_ptr + physical_slot * entry_bytes``. An entry cannot be TP-resliced,
+    # so the per-tensor metadata stays empty and both sides need equal attention
+    # TP; a prefill PP stage places its layers by `stage_entry_spans`.
 
     def get_contiguous_buf_infos(self):
         raw = self._arena.raw

@@ -7,7 +7,17 @@ import os
 import threading
 import time
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import numpy as np
@@ -103,6 +113,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv.layout.stage_spans import StageEntrySpans
 from sglang.srt.observability.mooncake_trace import (
     MooncakeRequestStage,
     mooncake_trace_func,
@@ -157,6 +168,10 @@ class PeerBuffers(msgspec.Struct, frozen=True):
 
     remote: MooncakeRemoteBuffers
     keys: BufferKeys
+    # Where this pipeline stage's entries go inside the peer's, which hold
+    # every layer: by entry, 0 the KV entry and i + 1 state entry i. Empty
+    # when every entry matches the peer's whole.
+    stage_spans: Mapping[int, StageEntrySpans] = {}
 
 
 class _DcpEntryCopy(msgspec.Struct, frozen=True):
@@ -932,8 +947,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         reason, if any.
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
-        fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = kv_layout_mismatch or state_mismatch
+        stage_spans, stage_mismatch = self._stage_spans_into(decode_kv_args)
+        fully_checked, state_mismatch = self._validate_peer_state_layout(
+            decode_kv_args, split_entries=frozenset(stage_spans)
+        )
+        mismatch = kv_layout_mismatch or stage_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -947,7 +965,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.state_strides_validated.add(mooncake_session_id)
             self.decode_kv_args_table[mooncake_session_id] = decode_kv_args
             self._peers[mooncake_session_id] = self._import_peer(
-                mooncake_session_id, decode_kv_args
+                mooncake_session_id, decode_kv_args, stage_spans=stage_spans
             )
         return mismatch
 
@@ -971,7 +989,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def _import_peer(
-        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+        self,
+        mooncake_session_id: str,
+        decode_kv_args: KVArgsRegisterInfo,
+        *,
+        stage_spans: Mapping[int, StageEntrySpans],
     ) -> PeerBuffers:
         # Keys follow the registration message's field order, as on decode.
         ptrs = (
@@ -986,7 +1008,60 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         remote = self.transport.import_registration(
             session_id=mooncake_session_id, bases=bases
         )
-        return PeerBuffers(remote=remote, keys=keys)
+        return PeerBuffers(remote=remote, keys=keys, stage_spans=stage_spans)
+
+    def _stage_spans_into(
+        self, info: KVArgsRegisterInfo
+    ) -> Tuple[Dict[int, StageEntrySpans], Optional[str]]:
+        """Place this pipeline stage's unified entries, which hold only its
+        layers, inside the decode's, which hold every layer. Returns the spans
+        of the entries that differ from the decode's, or a reason to reject the
+        decode before any byte is written."""
+        if not get_memory().enable_unified_memory or self.pp_size == 1:
+            return {}, None
+        layers = self.kv_args.entry_layers
+        if not info.dst_entry_layer_ids:
+            return {}, (
+                "A pipeline-parallel prefill with --enable-unified-memory needs "
+                "the decode to publish the layers of each transfer entry; the "
+                "decode published none (an older version, or no unified memory)."
+            )
+        if len(info.dst_entry_layer_ids) != len(layers):
+            return {}, (
+                f"The decode registers {len(info.dst_entry_layer_ids)} transfer "
+                f"entries, this prefill stage {len(layers)}: both servers need "
+                "the same model and unified memory settings."
+            )
+        dst_item_lens = [info.dst_kv_item_len] + [
+            lens[0] if len(lens) == 1 else None for lens in info.dst_state_item_lens
+        ]
+        spans = {}
+        for entry, (stage, peer_ids) in enumerate(
+            zip(layers, info.dst_entry_layer_ids)
+        ):
+            if stage is None or list(stage.layer_ids) == peer_ids:
+                continue
+            if not peer_ids:
+                return {}, (
+                    f"PD entry {entry} is a unified sub-pool here but not on the "
+                    "decode: both servers need --enable-unified-memory."
+                )
+            try:
+                entry_spans = stage.spans_into(peer_ids)
+            except Exception as e:
+                # Runs on the bootstrap thread: reject the peer, never raise.
+                return {}, f"PD entry {entry} cannot be split across stages: {e}"
+            dst_item_len = dst_item_lens[entry] if entry < len(dst_item_lens) else None
+            if entry_spans.dst_unit_bytes != dst_item_len:
+                return {}, (
+                    f"PD entry {entry} layout mismatch: this stage's layers "
+                    f"{list(stage.layer_ids)} inside the decode's {peer_ids} need "
+                    f"a {entry_spans.dst_unit_bytes}-byte decode unit, but the "
+                    f"decode registered {dst_item_len}. Both servers must use "
+                    "the same model, page size and unified memory settings."
+                )
+            spans[entry] = entry_spans
+        return spans, None
 
     def _kv_layout_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
@@ -1083,7 +1158,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return None
 
     def _validate_peer_state_layout(
-        self, registration_info: KVArgsRegisterInfo
+        self,
+        registration_info: KVArgsRegisterInfo,
+        *,
+        split_entries: FrozenSet[int] = frozenset(),
     ) -> Tuple[bool, Optional[str]]:
         """Check every generic state component against one decode peer.
 
@@ -1153,8 +1231,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         fully_checked = True
         for i, st in enumerate(state_types):
-            if not self._is_generic_kvcache_state_type(st):
-                # Mamba, DSA tail and MiniMax send paths check their own layout.
+            if not self._is_generic_kvcache_state_type(st) or i + 1 in split_entries:
+                # Mamba, DSA tail and MiniMax send paths check their own layout;
+                # `_stage_spans_into` checked an entry a stage splits.
                 continue
             dst_data_ptrs = (
                 registration_info.dst_state_data_ptrs[i]
@@ -1480,13 +1559,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_ptrs: list[int],
         dst_kv_item_len: Optional[int],
         dst_attn_tp_size: Optional[int] = None,
+        stage_spans: Optional[StageEntrySpans] = None,
     ) -> None:
-        """Reject a peer whose KV registration shape differs from ours.
+        """Reject a peer whose KV registration shape differs from ours, or,
+        when this PP stage splits the entry, from ``stage_spans``'s decode unit.
 
         The unified memory pool registers ONE whole-envelope region and
         addresses the destination as ``dst_ptr + page_id * item_len`` using OUR
         ``item_len``, so a peer on a different page size / spec, or without
-        unified memory, would take envelope-sized blocks at the wrong offsets.
+        unified memory, would take envelope-sized blocks at the wrong offsets
+        (the span path addresses it by the decode's unit instead).
         Must run before the first RDMA write.
 
         Scoped to unified memory by config, not by region count: a non-unified
@@ -1506,7 +1588,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"decode={dst_attn_tp_size}): the whole-envelope state cannot "
                 "be TP-resliced."
             )
-        src_item_lens = self.kv_args.kv_item_lens
+        src_item_lens = (
+            self.kv_args.kv_item_lens
+            if stage_spans is None
+            else [stage_spans.dst_unit_bytes]
+        )
         if (
             len(src_item_lens) != 1
             or len(dst_kv_ptrs) != 1
@@ -1553,9 +1639,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
     ):
-        self._validate_envelope_kv_layout(
-            dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
+        stage_spans = (
+            self._peers[mooncake_session_id].stage_spans.get(0)
+            if get_memory().enable_unified_memory
+            else None
         )
+        self._validate_envelope_kv_layout(
+            dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size, stage_spans=stage_spans
+        )
+        if stage_spans is not None:
+            return self._send_stage_spans(
+                mooncake_session_id,
+                stage_spans,
+                src_units=prefill_kv_indices,
+                dst_units=dst_kv_indices,
+                src_keys=self._local_keys.kv,
+                dst_keys=self._peers[mooncake_session_id].keys.kv,
+            )
         dst_device_entries = None
         if dst_device_kv_indices is not None:
             compression_ratios = self.kv_args.mla_compression_ratios
@@ -1598,6 +1698,46 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
         )
+
+    def _send_stage_spans(
+        self,
+        mooncake_session_id: str,
+        spans: StageEntrySpans,
+        *,
+        src_units: Sequence[int],
+        dst_units: Sequence[int],
+        src_keys: Sequence[MooncakeBufferKey],
+        dst_keys: Sequence[MooncakeBufferKey],
+    ) -> int:
+        """Write this PP stage's rows of ``src_units`` into the peer's
+        ``dst_units``, whose entries hold every layer: a range per token per
+        span, batched by SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES units."""
+        if len(src_keys) != 1 or len(dst_keys) != 1:
+            raise RuntimeError(
+                "A unified entry a pipeline stage splits is one region per peer; "
+                f"got {len(src_keys)} prefill and {len(dst_keys)} decode regions"
+            )
+        src = np.asarray(src_units, dtype=np.int64)
+        dst = np.asarray(dst_units, dtype=np.int64)
+        if src.size != dst.size:
+            raise RuntimeError(
+                f"Stage transfer unit count mismatch: prefill={src.size}, "
+                f"decode={dst.size}"
+            )
+        cap = self.max_transfer_batch_indices
+        step = cap if cap > 0 else max(1, src.size)
+        for start in range(0, src.size, step):
+            copy = Copy(
+                src=src_keys[0],
+                dst=dst_keys[0],
+                ranges=spans.ranges(
+                    src[start : start + step], dst[start : start + step]
+                ),
+            )
+            ret = self._transfer_copies(mooncake_session_id, [copy])
+            if ret != 0:
+                return ret
+        return 0
 
     def _dsa_index_k_dcp_copies(
         self,
@@ -2632,8 +2772,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_indices = (
                 req.dst_state_indices[i] if i < len(req.dst_state_indices) else []
             )
+            stage_spans = (
+                self._peers[req.mooncake_session_id].stage_spans.get(i + 1)
+                if target_rank_registration_info is not None
+                else None
+            )
 
             if st == StateType.MAMBA:
+                if stage_spans is not None:
+                    rc = (
+                        self._send_stage_spans(
+                            req.mooncake_session_id,
+                            stage_spans,
+                            src_units=list(indices),
+                            dst_units=list(dst_indices),
+                            src_keys=src_keys,
+                            dst_keys=dst_keys,
+                        )
+                        or rc
+                    )
+                    continue
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(
                     src_item_lens
                 ) != list(dst_item_lens):
@@ -2805,6 +2963,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     if not src_indices:
                         continue
+                if stage_spans is not None:
+                    rc = (
+                        self._send_stage_spans(
+                            req.mooncake_session_id,
+                            stage_spans,
+                            src_units=src_indices,
+                            dst_units=dst_indices_local,
+                            src_keys=src_keys,
+                            dst_keys=dst_keys,
+                        )
+                        or rc
+                    )
+                    continue
                 if slice_kv_heads:
                     rc = (
                         self._send_swa_state_slice(
@@ -4059,6 +4230,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ],
             dst_kv_layer_ids=list(self.kv_args.kv_layer_ids),
             dst_state_layer_ids=[list(ids) for ids in self.kv_args.state_layer_ids],
+            dst_entry_layer_ids=[
+                [] if layers is None else list(layers.layer_ids)
+                for layers in self.kv_args.entry_layers
+            ],
             dst_dcp_size=self.dcp_size,
             dst_dcp_rank=self.dcp_rank,
             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,

@@ -155,6 +155,22 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
             )
         )
 
+    def test_pd_pipeline_parallelism_only_on_a_mooncake_prefill(self):
+        """A prefill PP stage places its layers inside the decode's entries on
+        Mooncake; a decode with PP stages and the NIXL backend still move whole
+        entries, so they refuse."""
+        mooncake = dict(disaggregation_transfer_backend="mooncake", pp_size=2)
+        self.assertTrue(_accepts(None, disaggregation_mode="prefill", **mooncake))
+        self.assertFalse(_accepts(None, disaggregation_mode="decode", **mooncake))
+        self.assertFalse(
+            _accepts(
+                None,
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="nixl",
+                pp_size=2,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
 from sglang.srt.mem_cache.kv.decl import Region, StateLifetime, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
+from sglang.srt.mem_cache.kv.layout.stage_spans import EntryLayers
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.host import page_envelope_pair
 from sglang.srt.mem_cache.kv.plan import (
@@ -971,6 +972,28 @@ class KVStorage:
             kv_layout=(
                 view.kv_cache_layout if isinstance(spec, MHASubPoolSpec) else None
             ),
+        )
+
+    def entry_layers(self, sub_pool: str) -> Optional[EntryLayers]:
+        """The layers ``sub_pool``'s transfer entry holds, in entry order: what a
+        pipeline stage needs to place its entries inside a peer holding every
+        layer. None when it is not one region of whole entries of routed layers."""
+        spec = self._plan.sub_pool(sub_pool).spec
+        item_lens = self.regions(sub_pool).item_lens
+        layer_indices = next(
+            (s.layer_indices for s in self._sub_pools if s.name == sub_pool), None
+        )
+        if (
+            len(item_lens) != 1
+            or item_lens[0] % spec.entry_bytes()
+            or not layer_indices
+        ):
+            return None
+        (item_len,) = item_lens
+        return EntryLayers(
+            spec=spec,
+            layer_ids=tuple(sorted(layer_indices, key=layer_indices.__getitem__)),
+            unit_tokens=item_len // spec.entry_bytes(),
         )
 
     def host_ids(

@@ -61,6 +61,8 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     request_scoped_state_transfer_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.stage_spans import EntryLayers
 from sglang.srt.mem_cache.qsa_kv_pool import (
     QSA_ROPE_STATE_LAYER_ID,
     QSATokenToKVPool,
@@ -2495,6 +2497,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=num_draft_entries,
             draft_rows_dcp_collapsed=False,
+            entry_layers=(),
         )
         manager.attn_tp_size = 1
         manager.dcp_size = 1
@@ -2515,6 +2518,31 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+
+    def test_registration_carries_each_entry_layers(self):
+        """A PP prefill stage places its rows by the layers each decode entry
+        holds; a decode that predates the frame publishes none."""
+        spec = MHASubPoolSpec(
+            name="full",
+            layer_num=2,
+            grow_direction="up",
+            head_num=1,
+            head_dim=8,
+            store_dtype=torch.bfloat16,
+        )
+        manager = self._manager(0)
+        manager.kv_args.entry_layers = (
+            EntryLayers(spec=spec, layer_ids=(0, 3), unit_tokens=4),
+            None,
+        )
+        msg = manager.build_receiver_registration_message()
+
+        self.assertEqual(
+            mooncake_legacy.parse_register(msg).dst_entry_layer_ids, [[0, 3], []]
+        )
+        self.assertEqual(
+            mooncake_legacy.parse_register(msg[:24]).dst_entry_layer_ids, []
+        )
 
 
 class TestEagleDsaSeedTransfer(CustomTestCase):

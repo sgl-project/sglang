@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         TokenizedGenerateReqInput,
     )
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.kv.layout.stage_spans import EntryLayers
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -2003,6 +2004,26 @@ def get_kv_transfer_buf_infos(storage: KVStorage | StaticKVStorage):
     return list(region.ptrs), list(region.lens), list(region.item_lens)
 
 
+def _entry_layers(
+    storage: KVStorage | StaticKVStorage,
+    sub_pool: Optional[str],
+    *,
+    part: Optional[str],
+) -> Optional[EntryLayers]:
+    """A unified sub-pool's whole-entry transfer layers; None for a static pool's
+    entry or a derived part, which no pipeline stage splits."""
+    from sglang.srt.mem_cache.kv.decl import KV_PART, STATE_PART
+    from sglang.srt.mem_cache.kv.storage import KVStorage
+
+    if (
+        not isinstance(storage, KVStorage)
+        or sub_pool is None
+        or part not in (None, KV_PART, STATE_PART)
+    ):
+        return None
+    return storage.entry_layers(sub_pool)
+
+
 def _wire_state_type(state_type) -> Enum:
     # Plans use wire strings, while static pools supply enum members.
     from sglang.srt.disaggregation.base.conn import StateType
@@ -2075,9 +2096,11 @@ def setup_state_kv_args(
         else None
     )
     kv_args.kv_packable = _nixl_kv_packable(owner_view, draft_token_to_kv_pool)
+    entry_layers = [_entry_layers(storage, storage.owner, part=None)]
     for entry in storage.wire_entries():
         region = storage.regions(entry.sub_pool, part=entry.part)
         state_type = _wire_state_type(entry.state_type)
+        entry_layers.append(_entry_layers(storage, entry.sub_pool, part=entry.part))
         append_state_component(
             kv_args,
             state_type,
@@ -2129,6 +2152,9 @@ def setup_state_kv_args(
         (window_tails or {}).get(sub_pool) if sub_pool is not None else None
         for sub_pool in kv_args.state_sub_pools
     ]
+    kv_args.entry_layers = tuple(
+        entry_layers + [None] * (1 + len(kv_args.state_types) - len(entry_layers))
+    )
     # MLA token KV beside recurrent state.
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
