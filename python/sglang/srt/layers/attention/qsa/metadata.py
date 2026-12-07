@@ -18,7 +18,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 
 if TYPE_CHECKING:
-    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAMetadata
+    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAIndexerMetadata
 
 
 def build_qsa_row_ranges(
@@ -102,8 +102,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
     prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
 
-    # The NPU indexer and attention backend share this batch's metadata.
-    npu_qsa: Optional[NPUQSAMetadata] = None
+    npu_qsa: Optional[NPUQSAIndexerMetadata] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)

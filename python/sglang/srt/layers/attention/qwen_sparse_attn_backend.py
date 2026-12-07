@@ -10,7 +10,7 @@ import logging
 import math
 from copy import copy
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -65,6 +65,9 @@ from sglang.srt.utils import (
     is_sm100_supported,
     is_sm120,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAAttentionMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +255,7 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     # token_slot_table translated to rows of the KV-shard scratch, during a
     # KV-sharded extend.
     kv_shard_slot_table: Optional[torch.Tensor] = None
+    npu_attention: Optional[NPUQSAAttentionMetadata] = None
 
 
 class QSAMTPSharedSparseIndices:
@@ -937,8 +941,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
             prefill_tp_layout=prefill_tp_layout,
         )
+        npu_attention = None
         if _is_npu:
-            indexer_metadata = self._prepare_npu_qsa(
+            indexer_metadata, npu_attention = self._prepare_npu_qsa(
                 indexer_metadata,
                 forward_batch.forward_mode,
                 forward_batch.spec_info,
@@ -950,6 +955,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_slot_table=token_slot_table,
             indexer_metadata=indexer_metadata,
             row_req_pool_indices=row_req_pool_indices,
+            npu_attention=npu_attention,
         )
 
     def _prepare_npu_qsa(self, indexer_metadata, mode, spec_info, batch=None):
@@ -958,13 +964,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             not self.use_npu_qsa_block_path
             or not indexer_metadata.token_to_batch_idx.numel()
         ):
-            return indexer_metadata
-        from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAMetadata
+            return indexer_metadata, None
+        from sglang.srt.hardware_backend.npu.attention.qsa import prepare_qsa_metadata
 
-        return msgspec.structs.replace(
-            indexer_metadata,
-            npu_qsa=NPUQSAMetadata(self, indexer_metadata, batch, mode, spec_info),
+        selection, attention = prepare_qsa_metadata(
+            self, indexer_metadata, batch, mode, spec_info
         )
+        return msgspec.structs.replace(indexer_metadata, npu_qsa=selection), attention
 
     def init_forward_metadata(self, forward_batch):
         if self._cp_kv_pending is not None:
@@ -1177,8 +1183,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             graph_ring_group_locs=self._graph_ring_group_locs[:metadata_rows],
             defer_block_expansion=self._can_defer_block_expansion(forward_mode),
         )
+        npu_attention = None
         if _is_npu:
-            indexer_metadata = self._prepare_npu_qsa(
+            indexer_metadata, npu_attention = self._prepare_npu_qsa(
                 indexer_metadata, forward_mode, spec_info
             )
         metadata = QwenSparseAttnMetadata(
@@ -1192,6 +1199,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             fa2_cu_seqlens_k=self._graph_fa2_cu_seqlens_k[: metadata_rows + 1],
             fa2_cu_seqlens_q=self._graph_cu_seqlens_q[: metadata_rows + 1],
             req_to_token=self.req_to_token,
+            npu_attention=npu_attention,
         )
         if _is_npu and self._can_replay_with_gpu_kernels(metadata, seq_lens):
             # [NPU QSA block path] Reuse the replay fast path to fill the buffers.
@@ -1269,7 +1277,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu and metadata.indexer_metadata.npu_qsa is not None:
             # [NPU QSA block path] Replay fallback updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
-            metadata.indexer_metadata.npu_qsa.refresh_graph(metadata.indexer_metadata)
+            indexer = metadata.indexer_metadata
+            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
+                indexer.sequence_lengths
+            )
+            indexer.npu_qsa.refresh_graph(indexer)
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
@@ -1368,6 +1380,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu and indexer.npu_qsa is not None:
             # [NPU QSA block path] Device fast path updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
+            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
+                indexer.sequence_lengths
+            )
             indexer.npu_qsa.refresh_graph(indexer)
 
     def _update_qsa_cuda_graph_metadata(
@@ -1795,7 +1810,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
             if _is_npu and self._uses_block_indices(topk_indices):
-                plan = metadata.indexer_metadata.npu_qsa
+                plan = metadata.npu_attention
                 if plan is not None:
                     # [NPU QSA block path] Pass block IDs to the FIA/GBSA prefill plan.
                     cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
@@ -2348,7 +2363,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.layer_router.read(layer.layer_id).key()
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
-        plan = metadata.indexer_metadata.npu_qsa
+        plan = metadata.npu_attention
         if _is_npu and self._uses_block_indices(topk_indices) and plan is not None:
             # [NPU QSA block path] GBSA reads block IDs directly for decode and verify.
             return plan.attend(
