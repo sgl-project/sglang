@@ -708,6 +708,7 @@ def fused_swiglu_quantize_groups(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     OUT_BF16: tl.constexpr,
+    SCALES_BY_GROUP: tl.constexpr = False,
 ):
     """Fused ``(F.silu(gate.float()) * up.float()).to(bf16)`` + groupwise INT8 quantize."""
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -731,11 +732,18 @@ def fused_swiglu_quantize_groups(
         tl.store(QUANTIZED + out_offsets, quantized_i8.to(tl.bfloat16), valid)
     else:
         tl.store(QUANTIZED + out_offsets, quantized_i8, valid)
-    tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+    if SCALES_BY_GROUP:
+        tl.store(SCALES + group * M + rows, scale, rows < M)
+    else:
+        tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
 
 
 def swiglu_quantize_rows(
-    flat: Tensor, group_size: int, dtype: torch.dtype = torch.int8
+    flat: Tensor,
+    group_size: int,
+    dtype: torch.dtype = torch.int8,
+    *,
+    scales_by_group: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Fused SwiGLU(BF16) + groupwise INT8 quantize, stored as ``dtype`` (INT8 or BF16)."""
     m, two_k = flat.shape
@@ -743,7 +751,10 @@ def swiglu_quantize_rows(
     groups = k // group_size
     out_bf16 = dtype == torch.bfloat16
     quantized = torch.empty((m, k), device=flat.device, dtype=dtype)
-    scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
+    if scales_by_group:
+        scales = torch.empty((groups, m), device=flat.device, dtype=torch.float32).T
+    else:
+        scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
     if m:
         block_k = max(32, triton.next_power_of_2(group_size))
         fused_swiglu_quantize_groups[(triton.cdiv(m, 16), groups)](
@@ -757,6 +768,7 @@ def swiglu_quantize_rows(
             16,
             block_k,
             out_bf16,
+            SCALES_BY_GROUP=scales_by_group,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -786,12 +798,17 @@ def int8_swiglu_linear(
     target_dtype = out_dtype or fc1_out.dtype
     output = torch.empty((m, n), device=fc1_out.device, dtype=target_dtype)
     if m:
-        out_bf16 = weight.dtype == torch.bfloat16
-        q_dtype = torch.bfloat16 if out_bf16 else torch.int8
         with torch.cuda.device(fc1_out.device):
-            quantized, scales = swiglu_quantize_rows(flat, group_size, q_dtype)
-            # Both fallback GEMMs read output-channel-major scales.
+            if use_by_group(flat, weight, group_size):
+                quantized, scales = swiglu_quantize_rows(
+                    flat, group_size, torch.int8, scales_by_group=True
+                )
+                by_group_matmul(quantized, scales, weight, weight_scale, output)
+                return output.reshape(*fc1_out.shape[:-1], n)
             weight_scale = weight_scale.contiguous()
+            out_bf16 = weight.dtype == torch.bfloat16
+            q_dtype = torch.bfloat16 if out_bf16 else torch.int8
+            quantized, scales = swiglu_quantize_rows(flat, group_size, q_dtype)
             if out_bf16:
                 bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
             else:

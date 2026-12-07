@@ -49,6 +49,14 @@ from .requests import (
 HEAD_AUDIO, BODY_AUDIO, BODY_FRAMES = 8, 25, 3
 
 
+def _has_prefix_cache_space(video: Tensor) -> bool:
+    # The per-layer buffers cost several GiB at native video resolutions.
+    return (
+        video.device.type != "cuda"
+        or torch.cuda.mem_get_info(video.device)[0] >= 16 * 1024**3
+    )
+
+
 class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
     """S2 Mini Avatar and Editing. Checkpoint dimensions and stream options stay separate."""
 
@@ -409,7 +417,11 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             video = split_sequence(video, self.cp_group)
             in_sink = self.sink_clean and chunk < self.sink_chunks
             # History and static condition KV stay invariant across Euler steps of one chunk.
-            step_kv_cache = [] if self.cache_denoising_prefixes else None
+            step_kv_cache = (
+                []
+                if self.cache_denoising_prefixes and _has_prefix_cache_space(video)
+                else None
+            )
             for step in range(len(self.timesteps) - 1, 0, -1):
                 if on_step is not None and step < len(self.timesteps) - 1:
                     on_step()
@@ -605,6 +617,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 video_rope,
                 history_rope,
                 step_kv=step_kv_cache[i] if reuse_step_kv else None,
+                cache_step_kv=step_kv_cache is not None,
                 return_kv=write,
             )
             if step_kv_cache is not None and not reuse_step_kv:
@@ -651,6 +664,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 cache_sink=cache_sink,
                 source_kv=source_cache[i] if reuse_source else None,
                 prefix_kv=prefix_cache[i] if reuse_prefix else None,
+                cache_prefix_kv=prefix_cache is not None,
                 return_kv=write,
             )
             if source_cache is not None and not reuse_source:
@@ -715,7 +729,11 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         # KV prefixes) for this single denoising window.
         source_cache: list[KV] | None = [] if self.reuse_editing_source_kv else None
         prefix_cache: list[KV] | None = (
-            [] if self.cache_denoising_prefixes and len(self.timesteps) > 2 else None
+            []
+            if self.cache_denoising_prefixes
+            and len(self.timesteps) > 2
+            and _has_prefix_cache_space(video)
+            else None
         )
         for step in range(len(self.timesteps) - 1, 0, -1):
             if on_step is not None and step < len(self.timesteps) - 1:
