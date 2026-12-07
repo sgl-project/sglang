@@ -783,7 +783,7 @@ class TestHostOnlyEmptyTrackingSlot(CustomTestCase):
                 mamba_last_track_idx=keep_idx,
                 mamba_ping_pong_track_buffer=buffer,
                 mamba_ping_pong_empty=empty,
-            )
+            ),
         )
         params = InsertParams()
         cache_len = comp.prepare_for_caching_req(
