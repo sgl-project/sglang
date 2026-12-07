@@ -153,5 +153,54 @@ def test_gptq_marlin_gemm_group_spans_two_k_tiles():
     assert max_err < 0.005
 
 
+def test_gptq_marlin_gemm_batch_invariant():
+    """With batch_invariant=True a row has the same bits at every batch size and position."""
+    size_k, size_n, group_size = 2560, 9728, 128
+    quant_type = scalar_types.uint4
+    max_m = 200
+
+    torch.manual_seed(0)
+    a_input = torch.randn((max_m, size_k), dtype=torch.float16, device="cuda")
+    b_weight = torch.randn((size_k, size_n), dtype=torch.float16, device="cuda")
+    w_ref, marlin_q_w, marlin_s, marlin_zp = awq_marlin_quantize(
+        b_weight, quant_type, group_size
+    )
+    workspace = marlin_make_workspace(w_ref.device)
+
+    def gemm(a):
+        return gptq_marlin_gemm(
+            a=a,
+            c=None,
+            b_q_weight=marlin_q_w,
+            b_scales=marlin_s,
+            global_scale=None,
+            b_zeros=marlin_zp,
+            g_idx=None,
+            perm=None,
+            workspace=workspace,
+            b_q_type=quant_type,
+            size_m=a.shape[0],
+            size_n=size_n,
+            size_k=size_k,
+            is_k_full=True,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
+            batch_invariant=True,
+        )
+
+    alone = torch.cat([gemm(a_input[i : i + 1]) for i in range(max_m)])
+
+    # The default launch changes its tiling at 17 rows and at 128, 192, ... rows;
+    # 65 and 200 also leave a remainder that is launched separately.
+    for size_m in (16, 17, 64, 65, 128, max_m):
+        assert torch.equal(gemm(a_input[:size_m]), alone[:size_m])
+    assert torch.equal(gemm(a_input.flip(0)).flip(0), alone)
+
+    output_ref = torch.matmul(a_input.double(), w_ref.double())
+    max_err = (alone.double() - output_ref).abs().max() / output_ref.abs().max()
+    assert max_err < 0.005
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

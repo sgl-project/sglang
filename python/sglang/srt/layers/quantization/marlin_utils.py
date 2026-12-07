@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional
 import numpy
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.quantization.utils import (
     get_scalar_types,
     pack_cols,
@@ -573,6 +574,7 @@ def apply_gptq_marlin_linear(
             use_atomic_add=use_atomic_add,
             use_fp32_reduce=use_fp32_reduce,
             is_zp_float=False,
+            batch_invariant=is_batch_invariant_mode_enabled(),
         )
     else:
         output = unified_apply_gptq_marlin_gemm_with_wtype(
@@ -642,6 +644,7 @@ def apply_awq_marlin_linear(
             use_atomic_add=use_atomic_add,
             use_fp32_reduce=use_fp32_reduce,
             is_zp_float=False,
+            batch_invariant=is_batch_invariant_mode_enabled(),
         )
     else:
         output = unified_apply_gptq_marlin_gemm(
@@ -718,6 +721,7 @@ def unified_apply_gptq_marlin_gemm(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=use_fp32_reduce,
         is_zp_float=is_zp_float,
+        batch_invariant=is_batch_invariant_mode_enabled(),
     )
 
 
@@ -785,4 +789,5 @@ def unified_apply_gptq_marlin_gemm_with_wtype(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=use_fp32_reduce,
         is_zp_float=is_zp_float,
+        batch_invariant=is_batch_invariant_mode_enabled(),
     )

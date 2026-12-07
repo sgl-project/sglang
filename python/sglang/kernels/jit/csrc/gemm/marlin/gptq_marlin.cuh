@@ -130,6 +130,14 @@ thread_config_t large_batch_thread_configs[] = {
     {64, 128, 128},
     {128, 64, 128}};
 
+// The shapes instantiated for every thread_m_blocks, so one of them can serve every M.
+thread_config_t batch_invariant_thread_configs[] = {
+    // Ordered by priority
+
+    // thread_k, thread_n, num_threads
+    {128, 64, 128},
+    {64, 128, 128}};
+
 typedef struct {
   int blocks_per_sm;
   thread_config_t tb_cfg;
@@ -543,6 +551,59 @@ exec_config_t determine_exec_config(
   return exec_cfg;
 }
 
+// Depends on N, K and the weight format only, never on M:
+// the config must fit the largest M tile and be instantiated for every M tile.
+template <typename scalar_t>
+thread_config_t determine_batch_invariant_config(
+    const host::ScalarType& q_type,
+    int max_thread_m_blocks,
+    int prob_n,
+    int prob_k,
+    int num_bits,
+    int group_size,
+    int group_blocks,
+    bool has_act_order,
+    bool is_k_full,
+    bool has_zp,
+    bool is_zp_float,
+    int max_shared_mem) {
+  for (thread_config_t const& th_config : batch_invariant_thread_configs) {
+    if (!is_valid_config(
+            th_config,
+            max_thread_m_blocks,
+            max_thread_m_blocks * 16,
+            prob_n,
+            prob_k,
+            num_bits,
+            group_size,
+            has_act_order,
+            is_k_full,
+            has_zp,
+            is_zp_float,
+            max_shared_mem)) {
+      continue;
+    }
+
+    bool instantiated = true;
+    for (int thread_m_blocks = 1; thread_m_blocks <= max_thread_m_blocks; thread_m_blocks++) {
+      instantiated &= get_marlin_kernel<scalar_t>(
+                          q_type,
+                          thread_m_blocks,
+                          th_config.thread_n / 16,
+                          th_config.thread_k / 16,
+                          false,
+                          has_act_order,
+                          has_zp,
+                          group_blocks,
+                          th_config.num_threads,
+                          is_zp_float) != MarlinDefault;
+    }
+    if (instantiated) return th_config;
+  }
+
+  return thread_config_t{-1, -1, -1};
+}
+
 template <typename scalar_t>
 void marlin_mm(
     const void* A,
@@ -573,7 +634,8 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool batch_invariant) {
   if (has_zp) {
     host::RuntimeCheck(
         q_type == host::kU4 || q_type == host::kU8, "q_type must be u4 or u8 when has_zp = True. Got = ", q_type.str());
@@ -641,11 +703,42 @@ void marlin_mm(
   host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   host::RuntimeCheck(max_shared_mem > 0);
 
+  int max_thread_m_blocks = 4;
+  thread_config_t batch_invariant_cfg = thread_config_t{-1, -1, -1};
+  if (batch_invariant) {
+    // Like the default launch, shrink the M tile until a config fits in shared memory;
+    // here the M tile is settled before the first launch, so it cannot depend on M.
+    while (true) {
+      batch_invariant_cfg = determine_batch_invariant_config<scalar_t>(
+          q_type,
+          max_thread_m_blocks,
+          prob_n,
+          prob_k,
+          num_bits,
+          group_size,
+          group_blocks,
+          has_act_order,
+          is_k_full,
+          has_zp,
+          is_zp_float,
+          max_shared_mem);
+      if (batch_invariant_cfg.thread_k != -1 || max_thread_m_blocks == 1) break;
+      max_thread_m_blocks--;
+    }
+    host::RuntimeCheck(
+        batch_invariant_cfg.thread_k != -1,
+        "No batch-invariant thread config for NK = [",
+        prob_n,
+        ", ",
+        prob_k,
+        "], group_size = ",
+        group_size);
+  }
+
   int max_par = 16;
   if (prob_n <= 4096) max_par = 16 * 8;
   int max_shared_mem_new = max_shared_mem;
   int rest_m = prob_m;
-  int max_thread_m_blocks = 4;
   while (rest_m) {
     int par_count = rest_m / (max_thread_m_blocks * 16);
     if (par_count > max_par) par_count = max_par;
@@ -655,12 +748,16 @@ void marlin_mm(
     int thread_n = thread_n_init;
 
     int thread_m_blocks = min(div_ceil(prob_m_split, 16), max_thread_m_blocks);
-    int m_block_size_8 = prob_m_split <= 8;
+    // The 8-row kernel is a separate instantiation, so the batch-invariant launch keeps the 16-row one.
+    int m_block_size_8 = prob_m_split <= 8 && !batch_invariant;
 
     // Set thread config
     exec_config_t exec_cfg;
     thread_config_t thread_tfg;
-    if (thread_k != -1 && thread_n != -1) {
+    if (batch_invariant) {
+      thread_tfg = batch_invariant_cfg;
+      exec_cfg = exec_config_t{1, thread_tfg};
+    } else if (thread_k != -1 && thread_n != -1) {
       thread_tfg = thread_config_t{thread_k, thread_n, default_threads};
       exec_cfg = exec_config_t{1, thread_tfg};
       host::RuntimeCheck(prob_n % thread_n == 0, "prob_n = ", prob_n, " is not divisible by thread_n = ", thread_n);
@@ -697,6 +794,13 @@ void marlin_mm(
 
     int thread_k_blocks = thread_k / 16;
     int thread_n_blocks = thread_n / 16;
+
+    if (batch_invariant) {
+      // One threadblock per (N tile, M tile): the kernel then gives each a whole K column,
+      // so no column is split across threadblocks at a place that depends on M or on the SM count.
+      int m_tiles = max(prob_m_split / (thread_m_blocks * 16), 1);
+      blocks = (prob_n / thread_n) * m_tiles;
+    }
 
     host::RuntimeCheck(
         is_valid_config(
@@ -836,7 +940,8 @@ void gptq_marlin_gemm(
     bool is_k_full,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool batch_invariant) {
   using namespace host;
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
@@ -1046,7 +1151,8 @@ void gptq_marlin_gemm(
       sms,
       use_atomic_add,
       use_fp32_reduce,
-      is_zp_float);
+      is_zp_float,
+      batch_invariant);
 }
 
 }  // namespace sglang
