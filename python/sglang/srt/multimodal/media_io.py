@@ -734,6 +734,7 @@ def _decode_forgiving_base64(value: str) -> Optional[bytes]:
     if len(value) % 4 == 1:
         # No padding makes this valid, so skip the copy and the decode.
         return None
+    # Truncated payloads also get past this step; the media decoder rejects them.
     value += "=" * (-len(value) % 4)
     try:
         return pybase64.b64decode(value, validate=True)

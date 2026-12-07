@@ -266,6 +266,22 @@ class TestInlineBase64Media(CustomTestCase):
             with self.subTest(junk=junk), self.assertRaises(binascii.Error):
                 get_image_bytes("data:image/webp;base64," + payload)
 
+    def test_whitespace_joined_payloads_stay_invalid(self):
+        """Two padded payloads joined by whitespace leave "=" mid-string once the
+        whitespace is removed, and must still be rejected as invalid base64."""
+        self.assertTrue(self.encoded.endswith("="))
+        joined = {
+            "short": "QQ== QQ==",
+            "two images": f"{self.encoded}\n{self.encoded}",
+        }
+        for name, payload in joined.items():
+            for prefix in ("data:image/webp;base64,", ""):
+                with (
+                    self.subTest(payload=name, prefix=prefix),
+                    self.assertRaises(binascii.Error),
+                ):
+                    get_image_bytes(prefix + payload)
+
 
 if __name__ == "__main__":
     unittest.main()
