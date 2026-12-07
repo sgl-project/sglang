@@ -16,7 +16,8 @@ and the moves they block, the transfer-done event waits, load-back admission,
 and the write-policy switch check.
 
 The pools are real CPU tensors. CUDA stream waits are recorded by a stand-in
-for `torch.cuda.current_stream()` rather than executed.
+for `torch.cuda.current_stream()` rather than executed, and the HiCache
+transfer events come from a stand-in device the test can hold in flight.
 
     python -m pytest test/registered/unit/mem_cache/test_unified_hicache_transfer_lifecycle.py -v
 """
@@ -30,8 +31,10 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers import cache_controller
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -44,6 +47,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.memory import host_backing
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pool_host import common as host_memory
@@ -66,7 +70,7 @@ from sglang.test.unified_allocator_fixtures import (
     chain_snapshot,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 PAGE = 4
 FULL = ComponentType.FULL
@@ -88,7 +92,7 @@ def _rust_inspector(params, _components):
     return RustUnifiedTreeCoreInspector(params)
 
 
-def _unified_swa_bundle(*, tokens: int = 64):
+def _unified_swa_bundle(*, tokens: int = 64, swa_layers: int = 1):
     return build_test_unified_pools(
         device="cpu",
         kv_cache_dtype=torch.float16,
@@ -100,8 +104,8 @@ def _unified_swa_bundle(*, tokens: int = 64):
         swa_v_head_dim=8,
         page_size=PAGE,
         start_layer=0,
-        end_layer=2,
-        swa_attention_layer_ids=[1],
+        end_layer=1 + swa_layers,
+        swa_attention_layer_ids=list(range(1, 1 + swa_layers)),
         full_attention_layer_ids=[0],
         full_max_total_num_tokens=tokens,
         swa_max_total_num_tokens=tokens,
@@ -114,6 +118,14 @@ def _unified_swa_bundle(*, tokens: int = 64):
 def _unified_swa():
     bundle = _unified_swa_bundle()
     return bundle.token_to_kv_pool_allocator, _Rows(bundle)
+
+
+def _first_of_two_stages(allocator, second) -> None:
+    """Answer capacity questions as the first of two pipeline stages, the second
+    holding ``second``'s geometry."""
+    allocator.install_stage_capacity(
+        0, [allocator.stage_geometry(), second.stage_geometry()]
+    )
 
 
 class _Rows:
@@ -159,6 +171,77 @@ class _Stream:
 
     def wait_stream(self, stream) -> None:
         self.log.append(("wait_stream", stream))
+
+    def synchronize(self) -> None:
+        pass
+
+
+class _Event:
+    """A device event that completes when recorded, unless its device holds it."""
+
+    def __init__(self, device: "_Device"):
+        self._device = device
+        # A never-recorded CUDA event also queries as complete.
+        self.done = True
+
+    def record(self, stream=None) -> None:
+        self.done = not self._device.holding
+        if not self.done:
+            self._device.pending.append(self)
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        # A host wait returns only once the work is done.
+        self.done = True
+
+    def wait(self, stream=None) -> None:
+        pass
+
+    def elapsed_time(self, end_event) -> float:
+        return 0.0
+
+
+class _Device:
+    """Stands in for the device module HiCache transfers run on, so the CPU
+    pools see the same events and streams whether or not an accelerator is
+    visible; `hold()` keeps the copies recorded under it in flight."""
+
+    def __init__(self):
+        self.holding = False
+        self.pending: list[_Event] = []
+        self._current = _Stream([])
+
+    def Event(self, **kwargs) -> _Event:
+        return _Event(self)
+
+    def Stream(self, *args, **kwargs) -> _Stream:
+        return _Stream([])
+
+    def current_stream(self, *args, **kwargs) -> _Stream:
+        return self._current
+
+    @contextlib.contextmanager
+    def stream(self, stream: _Stream):
+        previous, self._current = self._current, stream
+        try:
+            yield
+        finally:
+            self._current = previous
+
+    @contextlib.contextmanager
+    def hold(self):
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
+
+    def complete_pending(self) -> None:
+        for event in self.pending:
+            event.done = True
+        self.pending.clear()
 
 
 class _Copy:
@@ -253,11 +336,16 @@ class TestFloatSwaReservation(_ConfigCase):
     """The tri-pool's SWA middle floats: it relocates its pages to make room for
     a neighbour, so a load's SWA reservation must pin it as on an end pool."""
 
-    def _float_load(self):
+    def _float_load(self, stages: int = 1):
         """A tri-pool whose next state slot needs the float to move, and a
         load of one FULL page, one SWA page and one state slot: the
-        controller, its transfers, and the counts allocated before it."""
+        controller, its transfers, and the counts allocated before it. With
+        two ``stages``, the second holds three times the window layers."""
         bundle, allocator = build_tri_pool(page_size=PAGE)
+        if stages == 2:
+            _first_of_two_stages(
+                allocator, build_tri_pool(page_size=PAGE, ratio=(1, 3))[1]
+            )
         full, swa = allocator.full_attn_allocator, allocator.swa_attn_allocator
         states = allocator.state_slots
         mamba = allocator.mamba_allocator
@@ -324,9 +412,14 @@ class TestFloatSwaReservation(_ConfigCase):
         self.assertEqual(allocator.verify_byte_accounting(), [])
 
     def test_a_load_back_inside_its_scope_takes_every_part(self):
-        """Regression: a FULL + SWA + state load that fits as a whole takes every
-        part inside its scope, also on a chain with one window."""
-        allocator, controller, transfers, allocated, _ = self._float_load()
+        """A FULL + SWA + state load that fits as a whole takes every part inside
+        its scope, on one stage and as the first of two pipeline stages."""
+        for stages in (1, 2):
+            with self.subTest(stages=stages):
+                self._load_back_inside_its_scope(stages)
+
+    def _load_back_inside_its_scope(self, stages: int):
+        allocator, controller, transfers, allocated, _ = self._float_load(stages)
         full, swa = allocator.full_attn_allocator, allocator.swa_attn_allocator
         demand = KVDemand(PAGE, {swa.sub_pool_name: PAGE}, state_slots=1)
         self.assertTrue(allocator.admits(demand))
@@ -473,7 +566,7 @@ class _UnifiedHiCacheCase(_ConfigCase):
         self.allocator = bundle.token_to_kv_pool_allocator
         self.rows = _Rows(bundle)
         self.req_to_token_pool = ReqToTokenPool(
-            size=4, max_context_len=tokens, device="cpu", enable_memory_saver=False
+            size=4, row_width=tokens, device="cpu", enable_memory_saver=False
         )
         params = CacheInitParams(
             req_to_token_pool=self.req_to_token_pool,
@@ -487,9 +580,18 @@ class _UnifiedHiCacheCase(_ConfigCase):
             _TREE_CORE_REGISTRY, {"python": _python_inspector, "rust": _rust_inspector}
         ):
             cache = UnifiedRadixCache(params=params)
-        # CPU host tensors need no page-locking.
-        with mock.patch.object(host_memory, "_cuda_host_register"):
-            cache.init_hicache(server_args, params)
+        self.device = _Device()
+        # Patched until after the host pools are released: CPU host tensors
+        # need no page-locking, and every transfer event comes from `self.device`.
+        for patcher in (
+            mock.patch.object(host_memory, "_cuda_host_register"),
+            mock.patch.object(host_backing, "_cuda_host_unregister"),
+            mock.patch.object(cache_controller, "device_module", self.device),
+            mock.patch.object(l2_transfer, "device_module", self.device),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        cache.init_hicache(server_args, params)
         atexit.unregister(cache.shutdown)
         self.addCleanup(cache.release_host_resources)
         controller = cache.cache_controller
@@ -519,6 +621,29 @@ class _UnifiedHiCacheCase(_ConfigCase):
         full, swa = self.rows.read(ids)
         self.assertTrue(torch.equal(full, expected[0]))
         self.assertTrue(torch.equal(swa[-swa_tail:], expected[1][-swa_tail:]))
+
+
+class TestWriteThroughAck(_UnifiedHiCacheCase):
+    """A write-through backup pins its device rows until its copy's event completes."""
+
+    def test_rows_stay_pinned_while_the_backup_is_in_flight(self):
+        self._cache(write_policy="write_through", tokens=64)
+        tokens = list(range(1, 9))
+        with self.device.hold():
+            self._insert(tokens, 100)
+            self.cache.flush_pending_backups()
+        node = self._match(tokens).last_device_node
+        core = self.cache.tree_core
+
+        self.cache.writing_check()
+        self.assertEqual(len(self.controller.ack_write_queue), 1)
+        self.assertEqual(core.get_component_device_lock_ref(node, FULL), 1)
+
+        self.device.complete_pending()
+        self.cache.writing_check()
+        self.assertEqual(self.controller.ack_write_queue, [])
+        self.assertEqual(core.get_component_device_lock_ref(node, FULL), 0)
+        self.cache.sanity_check()
 
 
 class TestSwaLoadBackReservation(_UnifiedHiCacheCase):
@@ -584,10 +709,11 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             priority_scheduling_preemption_threshold=0,
         )
 
-    def _request(self, tokens):
+    def _request(self, tokens, rid: str = "load-back"):
         match = self._match(tokens)
         req = mock.MagicMock(spec=Req)
-        req.rid = "load-back"
+        req.rid = rid
+        req.bidir_prefix_len = -1
         req.extra_key = None
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = 0
@@ -606,6 +732,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         req.host_loaded_length = 0
         req.window_host_hit_lengths = dict(match.window_host_hit_lengths)
         req.retracted_stain = False
+        req.beam_group = None
         req.needs_host_load_back.return_value = True
         req.finished.return_value = False
         req.materialized_host_hit_len.return_value = match.host_hit_length
@@ -835,6 +962,69 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         self.assertTrue(
             torch.equal(swa_rows[-self.window :], expected[1][-self.window :])
         )
+        self.assertEqual(self.allocator.verify_byte_accounting(), [])
+        self.cache.sanity_check()
+
+    def test_a_later_load_back_moves_a_queued_one_under_pipeline_stages(self):
+        """A later load-back in the same pass is realized by compacting the window
+        band through a queued load-back's rows, which hold no page fixed, on one
+        stage and as the first of two pipeline stages."""
+        for stages in (1, 2):
+            with self.subTest(stages=stages):
+                self._later_load_back_moves_a_queued_one(stages)
+
+    def _later_load_back_moves_a_queued_one(self, stages: int):
+        tokens = 96
+        self._cache(write_policy="write_through", tokens=tokens)
+        swa = self.allocator.swa_attn_allocator
+        first, second = list(range(1, 17)), list(range(201, 217))
+        _, first_expected = self._insert(first, 100)
+        _, second_expected = self._insert(second, 300)
+        self.cache.flush_pending_backups()
+        self.cache.writing_check()
+        self.cache.evict(EvictParams(window_num_tokens={self.window_pool: 32}))
+        if stages == 2:
+            _first_of_two_stages(
+                self.allocator,
+                _unified_swa_bundle(
+                    tokens=tokens, swa_layers=3
+                ).token_to_kv_pool_allocator,
+            )
+        # Window rows above the first load's reservation, freed once it is queued.
+        gap = self.allocator.alloc(16 * PAGE)
+        adder = self._adder()
+        first_req = self._request(first + list(range(17, 21)), rid="first")
+        verdict = adder.add_one_req(
+            first_req, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertIs(verdict, AddReqResult.CONTINUE)
+        (op,) = self.controller.load_queue
+        (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
+        self.assertEqual(dict(swa.usage.fixed), {})
+        self.allocator.free_swa(gap)
+        # Owner pages fill the shared middle: the second load's layout must
+        # compact the window band through the queued load's rows.
+        for _ in range(4):
+            self.assertIsNotNone(self.allocator.full_attn_allocator.alloc(PAGE))
+        before = self.rows.swa_rows(window.device_indices)
+
+        second_req = self._request(second + list(range(217, 221)), rid="second")
+        verdict = adder.add_one_req(
+            second_req, has_chunked_req=False, truncation_align_size=None
+        )
+
+        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertEqual(len(self.controller.load_queue), 2)
+        self.assertFalse(torch.equal(before, self.rows.swa_rows(window.device_indices)))
+        self.cache.ready_to_load_host_cache()
+        self.cache.loading_check()
+        for req, expected in (
+            (first_req, first_expected),
+            (second_req, second_expected),
+        ):
+            self._assert_rows(
+                self.cache.prefix_device_indices(req), expected, swa_tail=self.window
+            )
         self.assertEqual(self.allocator.verify_byte_accounting(), [])
         self.cache.sanity_check()
 

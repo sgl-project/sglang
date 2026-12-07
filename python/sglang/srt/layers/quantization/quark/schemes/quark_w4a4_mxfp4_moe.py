@@ -30,6 +30,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 NVFP4_BLOCK_SIZE = 16
 
@@ -47,12 +48,12 @@ _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 # This scheme runs only on the AITER runner, so on the arches AITER has an MXFP4
 # MoE layout for, that layout is bound whatever SGLANG_USE_AITER says.
-_use_aiter = _is_hip and (
-    get_bool_env_var("SGLANG_USE_AITER") or _is_gfx95 or is_gfx1250_supported()
+_use_aiter_moe_layout = use_aiter() or (
+    _is_hip and (_is_gfx95 or is_gfx1250_supported())
 )
-_is_shuffle_moe_mxfp4 = _use_aiter and _is_gfx95
-_aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
-if _use_aiter:
+_is_shuffle_moe_mxfp4 = _use_aiter_moe_layout and _is_gfx95
+_aiter_k3_opt = _use_aiter_moe_layout and get_bool_env_var("SGLANG_AITER_K3_OPT")
+if _use_aiter_moe_layout:
     from aiter.ops.shuffle import (
         moe_shuffle_scale,
         moe_shuffle_weight,
@@ -121,6 +122,27 @@ _arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] if _is_hip
 _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 _use_triton_w4a16 = _is_consumer_rdna
 _TRITON_W4A16_NUM_WARPS = 8
+
+
+def _swizzle_mxfp4(quant_tensor, scale, num_warps):
+    """Convert packed MXFP4 weights and their scales to the triton_kernels matmul
+    layouts. triton_kernels comes from the ROCm image, not the sglang-kernel wheel."""
+    from triton_kernels.numerics import InFlexData
+    from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
+    from triton_kernels.tensor_details import layout
+
+    value_layout = layout.make_default_matmul_mxfp4_w_layout(mx_axis=-2)
+    scale_layout = layout.make_default_matmul_mxfp4_w_scale_layout(
+        mx_axis=-2, num_warps=num_warps
+    )
+    # transpose the tensor so that the quantization axis is on dim1
+    quant_tensor = quant_tensor.transpose(-2, -1)
+    scale = scale.transpose(-2, -1)
+    quant_tensor = convert_layout(
+        wrap_torch_tensor(quant_tensor, dtype=FP4), value_layout
+    )
+    scale = convert_layout(wrap_torch_tensor(scale), scale_layout)
+    return quant_tensor, InFlexData(), scale
 
 
 class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
@@ -259,7 +281,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # 512 (256 packed), adding 33% zero work and preventing the native-shape
         # MXMoE tuning table from binding. The K3 FlyDSL path supports 128-wide
         # alignment in the unpacked dimension, so retain the checkpoint shape.
-        pad_for_aiter = _use_aiter and not (_aiter_k3_opt or _use_triton_w4a16)
+        pad_for_aiter = _use_aiter_moe_layout and not (
+            _aiter_k3_opt or _use_triton_w4a16
+        )
         w13_up_dim, w2_down_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
             is_aiter_moe=pad_for_aiter,
@@ -545,7 +569,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # count up to a multiple of 8 which could cause weight K-blocks to be
         # miscalculated, leading to scale misalignment and garbage output
         inter_pad = 0
-        if _use_aiter:
+        if _use_aiter_moe_layout:
             if prefix == "w2":  # [E, hidden, inter // 2]
                 real_inter = packed_weight.shape[-1] * 2
             else:  # w13
@@ -970,7 +994,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if _use_triton_w4a16:
             self._process_weights_triton_w4a16(layer)
             return
-        if not _use_aiter and getattr(layer, "_gluon_moe_backend", None) is None:
+        if (
+            not _use_aiter_moe_layout
+            and getattr(layer, "_gluon_moe_backend", None) is None
+        ):
             raise RuntimeError(
                 "Quark MXFP4 MoE weight post-processing requires aiter on this "
                 "device (set SGLANG_USE_AITER=1 and install aiter). Consumer RDNA "
@@ -1166,8 +1193,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
         from triton_kernels.matmul import FlexCtx, PrecisionConfig
-
-        from sglang.srt.layers.quantization.mxfp4 import _swizzle_mxfp4
 
         assert (
             self.is_checkpoint_mxfp4_serialized and self.dequantization_config is None
