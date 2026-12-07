@@ -48,6 +48,7 @@ _TRITON_KERNELS = [
     ("pad", "seqlens_expand_triton"),
     ("position", "compute_position_triton"),
     ("table_qk_norm_rope", "table_qk_norm_rope_"),
+    ("table_qk_norm_rope", "table_qk_norm_rope_fp8_kv"),
     ("dsv4.attn_metadata_kernels", "expand_prefill_causally"),
     ("dsv4.attn_metadata_kernels", "build_page_table_positions"),
     ("dsv4.attn_metadata_kernels", "build_causal_swa_page_indices"),
