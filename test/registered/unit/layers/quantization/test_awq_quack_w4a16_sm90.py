@@ -1,5 +1,6 @@
 """SM90: SGLANG_USE_QUACK_W4A16 keeps only quack int4awq weights for AWQ int4 linears and serves every M."""
 
+import contextlib
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -46,6 +47,7 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         two_batch_overlap=False,
         scales_dtype=torch.bfloat16,
         group_size=_GROUP,
+        qweight_on_cpu=False,
     ):
         from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
             AWQMarlinLinearKernel,
@@ -75,12 +77,20 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
             t.numel() * t.element_size() for t in (layer.qweight, layer.qzeros, s)
         )
         kernel = AWQMarlinLinearKernel(cfg)
+        stage = contextlib.nullcontext()
+        if qweight_on_cpu:
+            # As --cpu-offload-gb leaves a layer whose budget ran out after qweight.
+            from sglang.srt.model_loader.post_load import stage_module_for_post_load
+
+            layer.qweight.data = layer.qweight.data.cpu()
+            stage = stage_module_for_post_load(layer, torch.device("cuda"))
         with (
             envs.SGLANG_USE_QUACK_W4A16.override(enabled),
             patch(
                 "sglang.srt.runtime_context.get_exec",
                 return_value=_exec(two_batch_overlap),
             ),
+            stage,
         ):
             kernel.process_weights_after_loading(layer)
         w = (q - z.repeat_interleave(_GROUP, 0)).float() * s.float().repeat_interleave(
@@ -108,19 +118,69 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         for n, k in ((6144, 4096), (4096, 12288)):
             kernel, layer, w, awq_bytes = self._layer(n, k, gen)
             self.assertTrue(layer.quack_w4)
-            for name in ("qweight", "qzeros", "scales", "workspace"):
+            for name in ("qzeros", "workspace"):
                 self.assertFalse(
                     hasattr(layer, name), name
                 )  # no AWQ / Marlin copy left
+            # qweight / scales now hold quack's blob and scale strip
+            self.assertEqual(layer.qweight.shape[0], n // 64)
             quack_bytes = sum(
-                t.numel() * t.element_size()
-                for t in (layer.quack_w4_blob, layer.quack_w4_sf)
+                t.numel() * t.element_size() for t in (layer.qweight, layer.scales)
             )
             # quack's int4awq strip holds a scale and a bias per 64-wide k-tile: 1.083x
             self.assertLess(quack_bytes, 1.1 * awq_bytes)
             self._check_parity(
                 kernel, layer, w, n, k, gen, (0, 1, 3, 16, 33, 64, 100, 256, 300, 2048)
             )
+
+    def test_repack_tail_matches_one_step(self):
+        """N % 1024 != 0: full 1024-row chunks plus a separately repacked tail."""
+        from sglang.kernels.ops.quantization.awq_quack_repack import (
+            _repack_rows,
+            awq_to_quack_w4a16,
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(4)
+        k = 512
+        for n in (2560, 1216, 640):  # 512-row tail, 192-row tail (padded), < 1024
+            q = _awq_pack(torch.randint(0, 16, (k, n), device="cuda", generator=gen))
+            z = _awq_pack(
+                torch.randint(0, 16, (k // _GROUP, n), device="cuda", generator=gen)
+            )
+            s = torch.rand(k // _GROUP, n, device="cuda", generator=gen).to(
+                torch.bfloat16
+            )
+            ref_blob, ref_sf = _repack_rows(q, z, s)
+            blob, sf = awq_to_quack_w4a16(q, z, s)
+            self.assertTrue(torch.equal(blob, ref_blob), f"N={n}")
+            self.assertTrue(torch.equal(sf, ref_sf), f"N={n}")
+        kernel, layer, w, _ = self._layer(2560, 4096, gen)
+        self._check_parity(kernel, layer, w, 2560, 4096, gen, (1, 64, 300))
+
+    def test_cpu_offloaded_qweight_stays_on_host(self):
+        """The quack blob keeps qweight's placement through post-load staging."""
+        gen = torch.Generator(device="cuda").manual_seed(5)
+        kernel, layer, w, _ = self._layer(4096, 4096, gen, qweight_on_cpu=True)
+        self.assertTrue(layer.quack_w4)
+        self.assertEqual(layer.qweight.device.type, "cpu")
+        self.assertEqual(layer.scales.device.type, "cuda")
+        # The offloader's forward moves it to the GPU for each call.
+        layer.qweight.data = layer.qweight.data.cuda()
+        self._check_parity(kernel, layer, w, 4096, 4096, gen, (1, 64))
+
+    def test_online_weight_update_rejected(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(6)
+        _, layer, _, _ = self._layer(4096, 4096, gen)
+        model = torch.nn.Sequential(layer)
+        self.assertIn(
+            "SGLANG_USE_QUACK_W4A16", _unsupported_derived_weight_cache_error(model)
+        )
+        _, marlin, _, _ = self._layer(4096, 4096, gen, enabled=False)
+        self.assertIsNone(getattr(marlin, "_derived_weight_cache_error", None))
 
     def test_split_k_off_under_two_batch_overlap(self):
         gen = torch.Generator(device="cuda").manual_seed(2)

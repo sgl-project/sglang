@@ -137,7 +137,12 @@ def _quack_w4a16_wanted(layer, quant_config) -> bool:
 
 
 def _quack_w4a16_load(layer: torch.nn.Module) -> None:
-    """Replace the AWQ tensors of one layer by quack int4awq weights; no Marlin copy is built."""
+    """Replace the AWQ tensors of one layer by quack int4awq weights; no Marlin copy is built.
+
+    The quack blob and scale strip take over the ``qweight`` and ``scales`` slots, as
+    the Marlin path does, so post-load staging puts them back where those tensors were
+    (e.g. ``qweight`` on the host under ``--cpu-offload-gb``).
+    """
     from sglang.kernels.ops.quantization.awq_quack_repack import awq_to_quack_w4a16
     from sglang.srt.runtime_context import get_exec
 
@@ -150,8 +155,15 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     blob, sf = blob.cpu(), sf.cpu()
     del layer.qweight, layer.qzeros, layer.scales
     torch.cuda.empty_cache()
-    layer.quack_w4_blob = torch.nn.Parameter(blob.to(device), requires_grad=False)
-    layer.quack_w4_sf = torch.nn.Parameter(sf.to(device), requires_grad=False)
+    layer.qweight = torch.nn.Parameter(blob.to(device), requires_grad=False)
+    layer.scales = torch.nn.Parameter(sf.to(device), requires_grad=False)
+    # An online update would write AWQ tensors into slots that now hold quack weights
+    # (and qzeros is gone); reject it before anything is written.
+    layer._derived_weight_cache_error = (
+        "Online weight updates are not supported with SGLANG_USE_QUACK_W4A16: the "
+        "AWQ weights are repacked into quack's layout at load. Unset it to update "
+        "weights online."
+    )
     # quack 0.6.5 shares one split-k semaphore per shape across callers: safe for the
     # serial replays of one stream, not for two micro-batches in flight together.
     layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
@@ -213,8 +225,8 @@ class AWQMarlinLinearKernel:
             n = layer.output_size_per_partition
             out = quack_w4a16_awq(
                 x.reshape(-1, x.shape[-1]).contiguous(),
-                layer.quack_w4_blob,
-                layer.quack_w4_sf,
+                layer.qweight,
+                layer.scales,
                 n,
                 layer.quack_w4_split_k_ok,
             )

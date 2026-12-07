@@ -12,6 +12,7 @@ import torch
 _AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
 # Output rows repacked per step. quack's repack widens its input ~20x, so a whole
 # 32B gate_up at once peaks at ~2.5 GB; 1024 rows keep it near 20 * 1024 * K / 2 bytes.
+# N that is not a multiple of 1024 repacks its tail on its own, not the whole N.
 _CHUNK_N = 1024
 
 
@@ -41,20 +42,29 @@ def awq_to_quack_w4a16(
     qweight: torch.Tensor, qzeros: torch.Tensor, scales: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """AWQ (K, N/8) qweight, (G, N/8) qzeros, (G, N) bf16 scales -> quack int4awq (blob, sf)."""
-    n = scales.shape[1]
-    if n % _CHUNK_N != 0:  # quack pads N to 128 itself; one step
-        return _repack_rows(qweight, qzeros, scales)
-    # blob and strip are laid out per 64 output rows, so row chunks repack independently.
-    blob = sf = None
-    for c in range(0, n, _CHUNK_N):
-        b, s = _repack_rows(
-            qweight[:, c // 8 : (c + _CHUNK_N) // 8],
-            qzeros[:, c // 8 : (c + _CHUNK_N) // 8],
-            scales[:, c : c + _CHUNK_N],
+
+    def rows(c: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return _repack_rows(
+            qweight[:, c // 8 : e // 8], qzeros[:, c // 8 : e // 8], scales[:, c:e]
         )
+
+    n = scales.shape[1]
+    if n <= _CHUNK_N:
+        return rows(0, n)
+    n_full = n - n % _CHUNK_N
+    # blob and strip are laid out per 64 output rows, so 1024-row chunks repack
+    # independently. The tail goes first: quack pads it to 128 rows, which sets the
+    # final row count, and only the tail is padded.
+    tail = rows(n_full, n) if n_full < n else None
+    total = n_full // 64 + (0 if tail is None else tail[0].shape[0])
+    blob = sf = None
+    for c in range(0, n_full, _CHUNK_N):
+        b, s = rows(c, c + _CHUNK_N)
         if blob is None:
-            blob = b.new_empty(n // 64, *b.shape[1:])
-            sf = s.new_empty(n // 64, *s.shape[1:])
+            blob = b.new_empty(total, *b.shape[1:])
+            sf = s.new_empty(total, *s.shape[1:])
         blob[c // 64 : (c + _CHUNK_N) // 64] = b
         sf[c // 64 : (c + _CHUNK_N) // 64] = s
+    if tail is not None:
+        blob[n_full // 64 :], sf[n_full // 64 :] = tail
     return blob, sf
