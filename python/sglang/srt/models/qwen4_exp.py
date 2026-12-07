@@ -1572,7 +1572,6 @@ class Qwen4ExpPLELayer(nn.Module):
 
         fused_gate_reduce = (
             self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
