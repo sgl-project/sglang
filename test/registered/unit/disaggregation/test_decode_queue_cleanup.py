@@ -67,6 +67,7 @@ class TestDecodePreallocBackfill(CustomTestCase):
             _user_cache_salt=None,
             priority=0,
             origin_input_ids=[0] * tokens,
+            bidir_prefix_len=-1,
             output_ids=[],
             finished_reason=None,
             sampling_params=SimpleNamespace(max_new_tokens=1),
