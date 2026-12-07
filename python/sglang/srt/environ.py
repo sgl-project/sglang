@@ -2703,6 +2703,9 @@ class Envs:
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
     # =0 keeps BF16 hipBLASLt.
     SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 = EnvBool(True)
+    # Those FP8 GEMMs at the fixed prefill widths in fp8_prefill_gemm.HIPBLASLT_ROWS on hipBLASLt's row-wise FP8
+    # GEMM (warmed at load); =0, a GPU other than gfx950, or torch < 2.7 keeps aiter's CK a8w8 GEMM.
+    SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT = EnvBool(True)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)

@@ -41,6 +41,7 @@ from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_applies,
     quantize_rows_fp8,
+    warm_hipblaslt_widths,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     fp8_gemm,
@@ -111,6 +112,7 @@ from sglang.srt.rocm_muse_spark.layers import (
 )
 from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_supported
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
+    PREFILL_FP8_HIPBLASLT,
     SPShape,
     prepare_ulysses,
     sp_gather,
@@ -572,7 +574,9 @@ def _dense_linear(
     (per-row FP8 copy of ``x``, scales) when a boundary kernel produced it."""
     if prefill_fp8 and fp8_prefill_gemm_applies(x, linear.small_m_fp8_weight):
         xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
-        return fp8_prefill_gemm(xq, xs, linear.small_m_fp8_weight)
+        return fp8_prefill_gemm(
+            xq, xs, linear.small_m_fp8_weight, PREFILL_FP8_HIPBLASLT
+        )
     if _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight):
         return rowmajor_gemm(x, linear.weight)
     tiled = getattr(linear, "small_m_tiled_weight", None)
@@ -820,7 +824,7 @@ class MuseSpark1xAttention(nn.Module):
                 xq, xs = (
                     x_fp8 if x_fp8 is not None else quantize_rows_fp8(hidden_states)
                 )
-                qkv = fp8_prefill_gemm(xq, xs, qkv_fp8)
+                qkv = fp8_prefill_gemm(xq, xs, qkv_fp8, PREFILL_FP8_HIPBLASLT)
             else:
                 qkv, _ = self.qkv_proj(hidden_states)
             split_sizes = [self.q_size, self.kv_size, self.kv_size]
@@ -859,7 +863,7 @@ class MuseSpark1xAttention(nn.Module):
         o_fp8 = self.o_proj.small_m_fp8_weight if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
-            output = fp8_prefill_gemm(xq, xs, o_fp8)
+            output = fp8_prefill_gemm(xq, xs, o_fp8, PREFILL_FP8_HIPBLASLT)
             # RowParallelLinear's reduction for this attention-TP layer (no symmetric memory, no DP attention here).
             if reduce and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
@@ -2548,6 +2552,18 @@ class MuseSparkTextForCausalLM(nn.Module):
         if _PREFILL_DENSE_FP8:
             for moe in moe_layers:
                 _prepare_prefill_fp8_projections(moe)
+        if _PREFILL_DENSE_FP8 and PREFILL_FP8_HIPBLASLT:
+            # Every layer's copies have the same shapes: one layer's warm every hipBLASLt width.
+            attn = self.model.layers[0].self_attn
+            projs = (
+                (moe_layers[0].pre_expert_proj, moe_layers[0].post_expert_proj)
+                if moe_layers
+                else ()
+            )
+            warm_hipblaslt_widths(
+                [attn.ulysses_qkv_fp8, attn.ulysses_o_fp8]
+                + [p.small_m_fp8_weight for p in projs if p is not None]
+            )
         for layer in self.model.layers:
             for residual in (
                 layer.post_attention_residual_gate,
