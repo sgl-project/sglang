@@ -278,6 +278,13 @@ class WeightOnlyIntLinearMethod(LinearMethodBase):
                 self.group_size,
                 output_dtype,
             )
+        if (
+            bias is not None
+            and x.device.type != "mps"
+            and bias.dtype != weight.dtype
+            and not (x.is_cuda and torch.is_autocast_enabled())
+        ):
+            bias = bias.to(weight.dtype)
         return apply_unquantized_linear(x, weight, bias)
 
 
