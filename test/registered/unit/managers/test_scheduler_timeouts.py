@@ -150,6 +150,7 @@ class TestQueuedLimitAbort(CustomTestCase):
         s.enable_priority_scheduling = True
         s.schedule_low_priority_values_first = False
         s.sampling_params_pool = idle_sampling_params_pool()
+        s.tree_cache.req_to_token_pool.available_size.return_value = 0
         s.init_request_retirer()
 
         with patch(

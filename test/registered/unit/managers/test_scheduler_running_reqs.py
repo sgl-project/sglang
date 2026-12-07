@@ -266,7 +266,6 @@ class TestPrefillOnlyMerge(CustomTestCase):
         enter_scope(self, published_topology())
         self.s = _scheduler()
         _schedule_without_admission(self.s)
-        self.s.enable_overlap = True
         self.s._should_defer_prefill = Mock(return_value=False)
         self.s.get_new_batch_prefill = Mock(
             side_effect=lambda batch: NextBatchPlan(None, batch)
@@ -279,7 +278,6 @@ class TestPrefillOnlyMerge(CustomTestCase):
         req.sampling_params.normalize(None)
         batch = _batch([req], ForwardMode.EXTEND)
         batch.is_prefill_only = req.is_prefill_only
-        batch.enable_overlap = True
         move([req], self.s.prefill_launched_reqs)
         return batch
 
@@ -411,7 +409,6 @@ class TestPrefillOnlyMerge(CustomTestCase):
         )
         kwargs.update(
             is_generation=False,
-            disaggregation_mode=DisaggregationMode.NULL,
             token_to_kv_pool_allocator=allocator,
             tree_cache=cache,
             req_to_token_pool=req_pool,
@@ -483,7 +480,6 @@ class TestPendingPrefillAdmission(CustomTestCase):
         s.enable_hicache_storage = s.enable_unified_cache_external_linker = False
         s.enable_lmcache = False
         s.truncation_align_size = None
-        s.enable_overlap = True
         s.last_batch = None
         s.result_queue = deque()
         s.enable_continuous_input_polling = False
@@ -531,7 +527,6 @@ class TestPendingPrefillAdmission(CustomTestCase):
         kwargs.update(
             is_generation=generation,
             model_config=SimpleNamespace(self_opened_think_start_ids=[]),
-            disaggregation_mode=DisaggregationMode.NULL,
             token_to_kv_pool_allocator=s.token_to_kv_pool_allocator,
             tree_cache=s.tree_cache,
             req_to_token_pool=s.req_to_token_pool,

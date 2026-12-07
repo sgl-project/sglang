@@ -209,6 +209,7 @@ class TestSchedulerLoRAUnload(CustomTestCase):
         scheduler.schedule_stream.wait_stream.side_effect = lambda stream: (
             events.append(("wait_stream", stream))
         )
+        scheduler.enable_lora_overlap_loading = False
         scheduler.tp_worker = Mock()
         scheduler.tp_worker.unload_lora_adapter.side_effect = lambda req: events.append(
             ("unload", req)
