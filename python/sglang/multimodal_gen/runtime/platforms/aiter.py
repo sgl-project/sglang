@@ -2,8 +2,8 @@
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
-    is_gfx942_supported,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
 )

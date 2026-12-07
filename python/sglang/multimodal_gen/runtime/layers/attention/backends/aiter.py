@@ -22,8 +22,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
-    USE_AITER_GFX942,
     USE_AITER_GFX95,
+    USE_AITER_GFX942,
     USE_AITER_GFX1250,
 )
 
