@@ -885,7 +885,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         request = await self._next_request()
         self._state(rid="other")
         full = await self._cancel("other-operation", rid="other")
-        self.assertEqual(full.status_code, 400)
+        self.assertEqual(full.status_code, 429)
         self.assertIn("capacity", full.text.lower())
         await self._no_request()
 

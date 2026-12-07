@@ -149,6 +149,7 @@ from sglang.srt.entrypoints.uvicorn_worker_spawn import (
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.managers.cancellation_retirement import CancellationReceiptCapacityError
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortRequestHttpInput,
@@ -1781,6 +1782,10 @@ async def abort_request(
             rid=obj.rid, abort_all=obj.abort_all
         )
         return Response(status_code=200)
+    except CancellationReceiptCapacityError as e:
+        return ORJSONResponse(
+            {"error": {"message": str(e)}}, status_code=HTTPStatus.TOO_MANY_REQUESTS
+        )
     except Exception as e:
         return _create_error_response(e)
 
