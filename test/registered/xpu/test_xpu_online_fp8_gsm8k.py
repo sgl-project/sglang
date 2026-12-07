@@ -17,7 +17,7 @@ from sglang.test.test_utils import (
 )
 from sglang.test.xpu.simple_eval_gsm8k_xpu_mixin import SimpleEvalGSM8KXPUMixin
 
-register_xpu_ci(est_time=300, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=300, suite="extra-test-1-gpu-xpu")
 
 
 @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
