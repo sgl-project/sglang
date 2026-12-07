@@ -977,7 +977,6 @@ class TestCommonKVManagerPrefillRecompute(CustomTestCase):
         self.assertEqual(_REBOOTSTRAP_CONNECT_TIMEOUT_S, 5.0)
 
 
-
 class TestDecodePrebuilt(unittest.TestCase):
     def setUp(self):
         # The code under test reads its config from the bags.
