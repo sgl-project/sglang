@@ -331,7 +331,8 @@ def _parse_parameters(
     closed where the body can only continue outside it: at the end of the
     body and, with ``split``, at the opening line of a parameter in
     ``declared`` not read yet. Anything else raises ToolCallParseError;
-    nothing is skipped.
+    nothing is skipped. A parameter written more than once keeps its first
+    value, so later text cannot change an argument already streamed.
     """
     lines = body.split("\n")
     if lines[-1] == "":
@@ -359,7 +360,7 @@ def _parse_parameters(
             raise _malformed(
                 f"a parameter ends with a closing line other than {_PARAMETER_CLOSE}"
             )
-        values[key] = "\n".join(value_lines)
+        values.setdefault(key, "\n".join(value_lines))
 
     for index, line in enumerate(lines):
         if key is None:
@@ -370,7 +371,7 @@ def _parse_parameters(
                 raise _malformed("text outside a parameter")
             continue
         if line == _PARAMETER_CLOSE:
-            values[key] = "\n".join(value_lines)
+            values.setdefault(key, "\n".join(value_lines))
             key = None
             continue
         if (
@@ -381,7 +382,7 @@ def _parse_parameters(
             # A misspelled closing line such as </parameter1>.
             if not value_lines:
                 raise _malformed("a parameter has no value")
-            values[key] = "\n".join(value_lines)
+            values.setdefault(key, "\n".join(value_lines))
             repaired = True
             key = None
             continue
@@ -462,141 +463,211 @@ def _read_arguments(
     return arguments, parameters.repaired
 
 
-def _streamable_json_prefix(
-    name: str, body: str, tools: Optional[list[Tool]]
-) -> Optional[str]:
-    """Serialize the part of a call that is safe to stream so far.
+class _ArgumentStreamer:
+    """Streams a call's arguments as a JSON prefix while its text arrives.
 
-    A string value can be escaped incrementally. Other values wait for their
-    closing line, while the closing brace remains buffered until the call ends.
+    The body of a call arrives in pieces of any size, split anywhere. Each
+    piece is read once: a line is read as far as it has arrived, a string value
+    is escaped as its characters arrive, a value of another type waits for its
+    closing line, and the closing brace waits for the call to end. Whatever
+    cannot be emitted with certainty stops the stream; the call is decoded as a
+    whole when it closes, so every emitted prefix only has to be a prefix of
+    that JSON.
+
+    A value is streamed open only when its schema admits nothing but a string:
+    a union such as ``["string", "integer"]`` may decode ``12`` as an integer,
+    so the text of such a value is not known to be the value.
     """
-    function = _function(name, tools)
-    root_schema = (
-        function.parameters
-        if function is not None and isinstance(function.parameters, dict)
-        else None
-    )
-    properties = get_schema_properties(root_schema)
-    additional = (root_schema or {}).get("additionalProperties")
-    declared = set(properties)
-    lines = body.removesuffix("\r").replace("\r\n", "\n").split("\n")
-    entries: list[tuple[str, str, bool]] = []
-    seen_keys: set[str] = set()
-    next_nonblank: list[Optional[str]] = [None] * (len(lines) + 1)
-    for index in range(len(lines) - 1, -1, -1):
-        next_nonblank[index] = (
-            lines[index] if lines[index].strip() else next_nonblank[index + 1]
+
+    def __init__(self, name: str, tools: Optional[list[Tool]]):
+        function = _function(name, tools)
+        self._root_schema = (
+            function.parameters
+            if function is not None and isinstance(function.parameters, dict)
+            else None
         )
-    key: Optional[str] = None
-    value_lines: list[str] = []
+        self._properties = get_schema_properties(self._root_schema)
+        self._additional = (self._root_schema or {}).get("additionalProperties")
+        self._declared = frozenset(self._properties)
+        # Encoded arguments JSON pieces not taken yet, and whether a parameter
+        # entry was started, so the next one is preceded by a comma.
+        self._new: list[str] = []
+        self._has_entry = False
+        # The parameter being read, its complete value lines, and whether its
+        # value may be streamed before the closing line.
+        self._key: Optional[str] = None
+        self._lines: list[str] = []
+        self._streamable = False
+        # The key of the open value, once part of it is streamed, and how many
+        # of its line separators are in the stream.
+        self._open_key: Optional[str] = None
+        self._separators = 0
+        # The line no newline has ended yet; whether it is known to be value
+        # text, and how much of it is already streamed.
+        self._line = ""
+        self._line_is_value = False
+        self._line_sent = 0
+        self._seen: set[str] = set()
+        self._stopped = False
 
-    def ends_parameter(index: int) -> bool:
-        next_line = next_nonblank[index]
-        return next_line is None or _parameter_key(next_line) is not None
-
-    for index, line in enumerate(lines):
-        if key is None:
-            next_key = _parameter_key(line)
-            if next_key is not None:
-                key = next_key
-                value_lines = []
-            elif line.strip():
-                return None
-            continue
-        if line == _PARAMETER_CLOSE:
-            entries.append((key, "\n".join(value_lines), True))
-            seen_keys.add(key)
-            key = None
-            continue
-        if (
-            line
-            and (
-                next_nonblank[index + 1] is None
-                or TOOL_CALL_CLOSE.startswith(next_nonblank[index + 1])
-            )
-            and (line.startswith(_FUNCTION_CLOSE) or _FUNCTION_CLOSE.startswith(line))
-        ):
-            break
-        if (
-            line.startswith(_PARAMETER_CLOSE[:-1])
-            and line != _PARAMETER_CLOSE
-            and not _PARAMETER_CLOSE.startswith(line)
-            and ends_parameter(index + 1)
-        ):
-            entries.append((key, "\n".join(value_lines), True))
-            seen_keys.add(key)
-            key = None
-            continue
-        next_line = next_nonblank[index + 1]
-        if (
-            line.startswith(_PARAMETER_CLOSE[:-1])
-            and next_line is not None
-            and not next_line.endswith(">")
-            and (
-                _PARAMETER_OPEN.startswith(next_line)
-                or next_line.startswith(_PARAMETER_OPEN)
-            )
-        ):
-            break
-        next_key = _parameter_key(line)
-        if (
-            next_key is not None
-            and next_key != key
-            and next_key in declared
-            and next_key not in seen_keys
-        ):
-            entries.append((key, "\n".join(value_lines), False))
-            key = None
-            break
-        if (
-            line
-            and next_nonblank[index + 1] is None
-            and (
-                _PARAMETER_CLOSE.startswith(line)
-                or (
-                    not line.endswith(">")
-                    and (
-                        _PARAMETER_OPEN.startswith(line)
-                        or line.startswith(_PARAMETER_OPEN)
-                    )
-                )
-            )
-        ):
-            break
-        value_lines.append(line)
-    if key is not None:
-        if value_lines and value_lines[-1] == "":
-            value_lines.pop()
-        entries.append((key, "\n".join(value_lines), False))
-    if not entries:
-        return None
-
-    encoded: list[str] = []
-    saw_string = False
-    for entry_key, raw, closed in entries:
-        schema = properties.get(entry_key, additional)
-        types = _schema_types(schema, root_schema)
-        if not closed:
-            if types is None or "string" not in types:
+    def feed(self, text: str) -> None:
+        """Read the next piece of the call's body."""
+        if self._stopped or not text:
+            return
+        data = self._line + text
+        start = 0
+        while True:
+            newline = data.find("\n", start)
+            if newline < 0:
+                self._line = data[start:]
                 break
-            saw_string = True
-            encoded.append(
-                json.dumps(entry_key, ensure_ascii=False)
+            line = data[start:newline]
+            if line.endswith("\r"):
+                line = line[:-1]
+            self._accept(line)
+            if self._stopped:
+                self._line = ""
+                return
+            start = newline + 1
+        self._stream_partial_line()
+
+    @property
+    def closed_count(self) -> int:
+        """How many parameters have closed."""
+        return len(self._seen)
+
+    def take(self) -> str:
+        """The arguments JSON text not sent yet."""
+        text = "".join(self._new)
+        self._new = []
+        return text
+
+    def _accept(self, line: str) -> None:
+        """Read one complete line, without its newline."""
+        if self._key is None:
+            key = _parameter_key(line)
+            if key is not None:
+                if key in self._seen:
+                    # Written again: the first value is the one kept.
+                    self._stopped = True
+                    return
+                self._key = key
+                self._lines = []
+                self._line_is_value = False
+                self._line_sent = 0
+                schema = self._properties.get(key, self._additional)
+                self._streamable = (
+                    _schema_types(schema, self._root_schema) == _STRING_ONLY
+                )
+                return
+            if line.strip():
+                self._stopped = True
+            return
+        if self._line_is_value:
+            # The line started with a character no marker starts with.
+            self._finish_value_line(line)
+            return
+        if line == _PARAMETER_CLOSE:
+            self._close_value()
+            return
+        if line.startswith("</"):
+            # A closing line that another reading may let close this value.
+            self._stopped = True
+            return
+        key = _parameter_key(line)
+        if (
+            key is not None
+            and key != self._key
+            and key in self._declared
+            and key not in self._seen
+        ):
+            # Here another parameter may start, or this value may continue.
+            self._stopped = True
+            return
+        if line:
+            self._start_value_line()
+            # The line is complete: emit it and close the partial-line state.
+            self._finish_value_line(line)
+        else:
+            self._lines.append(line)
+
+    def _stream_partial_line(self) -> None:
+        """Stream the part of the last line that can no longer change."""
+        if self._stopped or self._key is None or not self._streamable:
+            return
+        line = self._line
+        # A trailing carriage return may be the first half of a CRLF.
+        end = len(line) - 1 if line.endswith("\r") else len(line)
+        if self._line_is_value:
+            self._emit(line[self._line_sent : end])
+            self._line_sent = max(self._line_sent, end)
+            return
+        if not line or line[0] == "<":
+            return
+        # A line that does not start with '<' is value text under every reading.
+        self._start_value_line()
+        self._emit(line[:end])
+        self._line_sent = end
+
+    def _start_value_line(self) -> None:
+        """Open the value entry and its separators, so a line can stream."""
+        if not self._streamable or self._line_is_value:
+            return
+        if self._open_key is None:
+            self._new.append(
+                ("{" if not self._has_entry else ", ")
+                + json.dumps(self._key, ensure_ascii=False)
                 + ': "'
-                + json.dumps(raw, ensure_ascii=False)[1:-1]
             )
-            break
-        value = _decode_value(raw, schema, root_schema)
-        if types is not None and "string" in types:
-            saw_string = True
-        encoded.append(
-            json.dumps(entry_key, ensure_ascii=False)
-            + ": "
-            + json.dumps(value, ensure_ascii=False)
+            self._open_key = self._key
+            self._has_entry = True
+        missing = len(self._lines) - self._separators
+        if missing:
+            # Blank lines are read normally, and reach the stream only once a
+            # line follows them, or the value closes. The newline joining two
+            # value lines is written as the two characters JSON escapes it to.
+            self._new.append("\\n" * missing)
+            self._separators = len(self._lines)
+        self._line_is_value = True
+
+    def _finish_value_line(self, line: str) -> None:
+        self._emit(line[self._line_sent :])
+        self._lines.append(line)
+        self._line_is_value = False
+        self._line_sent = 0
+
+    def _emit(self, text: str) -> None:
+        if text and self._line_is_value:
+            self._new.append(json.dumps(text, ensure_ascii=False)[1:-1])
+
+    def _close_value(self) -> None:
+        key = self._key
+        value = _decode_value(
+            "\n".join(self._lines),
+            self._properties.get(key, self._additional),
+            self._root_schema,
         )
-    if not saw_string:
-        return None
-    return "{" + ", ".join(encoded)
+        if self._open_key is not None:
+            missing = len(self._lines) - 1 - self._separators
+            if missing > 0:
+                self._new.append("\\n" * missing)
+            self._new.append('"')
+        else:
+            self._new.append(
+                ("{" if not self._has_entry else ", ")
+                + json.dumps(key, ensure_ascii=False)
+                + ": "
+                + json.dumps(value, ensure_ascii=False)
+            )
+            self._has_entry = True
+        self._seen.add(key)
+        self._key = None
+        self._lines = []
+        self._streamable = False
+        self._open_key = None
+        self._separators = 0
+        self._line_is_value = False
+        self._line_sent = 0
 
 
 def _decode_block(
@@ -979,6 +1050,8 @@ class _CallScanner:
         # Pieces of the block being read; None outside a block.
         self._parts: Optional[list[str]] = None
         self._name_line: Optional[str] = None
+        # How many bytes of the current block's body were reported already.
+        self._reported = 0
 
     @staticmethod
     def _function_name_start(data: str, start: int) -> Optional[int]:
@@ -1029,6 +1102,7 @@ class _CallScanner:
                     continue
                 self._parts = []
                 self._name_line = None
+                self._reported = 0
                 pos = name_start
             if self._name_line is None:
                 newline = data.find("\n", pos)
@@ -1041,22 +1115,23 @@ class _CallScanner:
                 pos = newline + 1
             call_end = _CALL_END_RE.search(data, pos)
             if call_end is None:
+                # The call continues: report the body bytes that arrived.
+                start = max(pos, len(data) - len(text))
+                if start < len(data):
+                    events.append(_BlockProgress(self._name_line, data[start:]))
+                    self._reported += len(data) - start
                 # The end of the body may be the start of the closing lines.
-                events.append(
-                    _BlockProgress(
-                        self._name_line,
-                        "".join(self._parts) + data[pos:],
-                    )
-                )
                 settled = max(pos, len(data) - _CALL_END_OVERLAP)
                 self._parts.append(data[pos:settled])
                 self._held = data[settled:]
                 return events
             body = "".join(self._parts) + data[pos : call_end.start()]
-            events.append(_BlockProgress(self._name_line, body))
+            if len(body) > self._reported:
+                events.append(_BlockProgress(self._name_line, body[self._reported :]))
             self._parts.append(data[pos : call_end.start()])
             events.append(_Block(self._name_line, "".join(self._parts)))
             self._parts = None
+            self._reported = 0
             pos = call_end.end()
 
     def finish(self) -> list[Union[str, _Block, _BlockProgress]]:
@@ -1085,10 +1160,10 @@ class Qwen4Detector(BaseFormatDetector):
         </function>
         </tool_call>
 
-    A function name is emitted once its line arrives, and declared string
-    arguments stream as escaped JSON fragments. A block that does not become a
-    complete call (the output ends inside it, or its body is not a list of
-    parameters) is dropped,
+    A function name is emitted once one of its parameters closes, and string
+    arguments stream as escaped JSON fragments as their text arrives. A block
+    that does not become a complete call (the output ends inside it, or its
+    body is not a list of parameters) is dropped,
     ``parse_error`` describes it, and ``incomplete_tool_call_indices`` holds
     the index an unfinished call would have had. Serving raises ``parse_error``
     when the model ended the turn itself, and keeps ``length`` otherwise.
@@ -1102,6 +1177,8 @@ class Qwen4Detector(BaseFormatDetector):
         self.incomplete_tool_call_indices: set[int] = set()
         self.repaired_tool_call_count = 0
         self._scanner = _CallScanner()
+        # Reads the call's arguments as their text arrives; None between calls.
+        self._streamer: Optional[_ArgumentStreamer] = None
         # Text after a block is dropped while it is only whitespace.
         self._after_block = False
         self._held_space: list[str] = []
@@ -1123,7 +1200,9 @@ class Qwen4Detector(BaseFormatDetector):
                     name=call["name"],
                     parameters=json.dumps(call["arguments"], ensure_ascii=False),
                 )
-                for index, call in enumerate(stream.prev_tool_call_arr)
+                for index, call in enumerate(
+                    call for call in stream.prev_tool_call_arr if call
+                )
             ],
         )
 
@@ -1141,6 +1220,7 @@ class Qwen4Detector(BaseFormatDetector):
     def _call(self, block: _Block, tools: list[Tool]) -> Optional[ToolCallItem]:
         self._after_block = True
         self._held_space = []
+        self._streamer = None
         announced = self.current_tool_name_sent
         tool_index = self.current_tool_id if announced else self.current_tool_id + 1
         if block.body is None:
@@ -1159,67 +1239,73 @@ class Qwen4Detector(BaseFormatDetector):
                 self.current_tool_id = tool_index
                 self.current_tool_name_sent = False
                 self.repaired_tool_call_count += repaired
+                self._reserve(tool_index)
                 parameters = json.dumps(call["arguments"], ensure_ascii=False)
-                if announced:
-                    sent = self.streamed_args_for_tool[tool_index]
-                    parameters = (
-                        parameters[len(sent) :]
-                        if parameters.startswith(sent)
-                        else parameters
-                    )
-                    self.streamed_args_for_tool[tool_index] = json.dumps(
-                        call["arguments"], ensure_ascii=False
-                    )
-                else:
-                    self.streamed_args_for_tool.append(parameters)
+                sent = self.streamed_args_for_tool[tool_index]
+                if parameters.startswith(sent):
+                    parameters = parameters[len(sent) :]
+                self.streamed_args_for_tool[tool_index] = json.dumps(
+                    call["arguments"], ensure_ascii=False
+                )
                 item = ToolCallItem(
                     tool_index=tool_index,
                     name=None if announced else call["name"],
                     parameters=parameters,
                 )
-                self.prev_tool_call_arr.append(call)
+                self.prev_tool_call_arr[tool_index] = call
                 return item if item.name is not None or item.parameters else None
         # Serving logs the error with its request when it raises it.
         logger.debug("%s; the block is dropped", error)
-        if announced:
-            self.current_tool_id -= 1
-            self.streamed_args_for_tool.pop()
+        # The index already given to the client is not given again: the call
+        # after a dropped one stays at the index it announced.
+        self.current_tool_id = tool_index
         self.current_tool_name_sent = False
         self.parse_error = self.parse_error or error
         return None
 
+    def _reserve(self, tool_index: int) -> None:
+        """Make ``tool_index`` addressable in the per-call arrays.
+
+        An announced call keeps its index when it is dropped, so the calls
+        after it stay aligned with the indices the client was given.
+        """
+        while len(self.streamed_args_for_tool) <= tool_index:
+            self.streamed_args_for_tool.append("")
+        while len(self.prev_tool_call_arr) <= tool_index:
+            self.prev_tool_call_arr.append({})
+
     def _progress(self, event: _BlockProgress, tools: list[Tool]) -> list[ToolCallItem]:
         name_line = event.name_line.removesuffix("\r")
         name = name_line[:-1].strip() if name_line.endswith(">") else ""
-        if not self.current_tool_name_sent and name:
+        if not name:
+            return []
+        if self._streamer is None:
+            self._streamer = _ArgumentStreamer(name, tools)
+        self._streamer.feed(event.body)
+        calls: list[ToolCallItem] = []
+        if not self.current_tool_name_sent and self._streamer.closed_count:
+            # A call is announced once one of its parameters closed: a call cut
+            # before that leaves nothing behind for the client.
             self.current_tool_id += 1
             self.current_tool_name_sent = True
-            self.streamed_args_for_tool.append("")
-            calls = [
+            self._reserve(self.current_tool_id)
+            calls.append(
                 ToolCallItem(
                     tool_index=self.current_tool_id,
                     name=name,
                     parameters="",
                 )
-            ]
-        else:
-            calls = []
+            )
         if self.current_tool_name_sent:
-            prefix = _streamable_json_prefix(name, event.body, tools)
-            if prefix is not None:
-                sent = self.streamed_args_for_tool[self.current_tool_id]
-                if prefix.startswith(sent):
-                    argument_diff = prefix[len(sent) :]
-                    if argument_diff:
-                        self.streamed_args_for_tool[self.current_tool_id] += (
-                            argument_diff
-                        )
-                        calls.append(
-                            ToolCallItem(
-                                tool_index=self.current_tool_id,
-                                parameters=argument_diff,
-                            )
-                        )
+            arguments = self._streamer.take()
+            if arguments:
+                self.streamed_args_for_tool[self.current_tool_id] += arguments
+                calls.append(
+                    ToolCallItem(
+                        tool_index=self.current_tool_id,
+                        parameters=arguments,
+                    )
+                )
         return calls
 
     def _results(
