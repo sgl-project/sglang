@@ -42,6 +42,10 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    load_nemotron_decision_config,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -790,6 +794,11 @@ class ModelConfig:
                 num_passes=inkling2_loop_num_passes,
                 share_cache=inkling2_loop_share_cache,
             )
+        self.nemotron_decision_config = (
+            load_nemotron_decision_config(self.model_path, revision)
+            if is_nemotron_decision(self.hf_config)
+            else None
+        )
         self.decision_config = None
         if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.decision_config = load_decision_config(self.model_path, revision)
@@ -817,6 +826,14 @@ class ModelConfig:
             self.hf_config.architectures, self.hf_text_config
         )
         self.is_embedding_gemma = is_embedding_gemma(self.hf_text_config)
+        (
+            self.has_noncausal_attention,
+            self.has_inactive_beam_window,
+            self.has_custom_sliding_window,
+        ) = _bidir_attention_capabilities(
+            hf_config=self.hf_config,
+            hf_text_config=self.hf_text_config,
+        )
         self.embedding_model_spec = resolve_embedding_model_spec(
             self.hf_config.architectures,
             is_embedding_requested=bool(is_embedding),
@@ -2267,20 +2284,15 @@ class ModelConfig:
             return None
 
     def _is_already_quantized(self) -> bool:
-        """Check if the model is already quantized based on config files."""
-        # Check for quantization in hf_config (config.json)
-        if getattr(self.hf_config, "quantization_config", None) or getattr(
-            self.hf_config, "compression_config", None
-        ):
+        """Check checkpoint metadata using the same lookup as the weight loader."""
+        from sglang.srt.configs.quant_utils import has_hf_quant_config
+        from sglang.srt.model_loader.checkpoint_quantization import (
+            resolve_checkpoint_quant_spec,
+        )
+
+        if resolve_checkpoint_quant_spec(self.hf_config) is not None:
             return True
-
-        # Check for HuggingFace quantization config
-        quant_cfg = getattr(self.hf_config, "quantization_config", None)
-        if quant_cfg is None:
-            from sglang.srt.configs.quant_utils import has_hf_quant_config
-
-            return has_hf_quant_config(self.model_path)
-        return True
+        return has_hf_quant_config(self.model_path, revision=self.revision)
 
     def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
         """``flash_rl`` builds an unquantized checkpoint with native FP8."""
@@ -2723,6 +2735,54 @@ def is_embedding_nemotron3(config) -> bool:
         and fields.get("is_causal") is False
         and fields.get("pooling") == "avg"
     )
+
+
+_UNSUPPORTED_BIDIR_WINDOW_ARCHS = frozenset(
+    {
+        "IQuestLoopCoderForCausalLM",
+        "JetNemotronForCausalLM",
+        "JetVLMForConditionalGeneration",
+    }
+)
+
+
+def _has_noncausal_attention_fields(*, config_fields: dict, text_fields: dict) -> bool:
+    architectures = config_fields.get("architectures") or ()
+    is_hrm_text = (
+        config_fields.get("model_type") == "hrm_text"
+        or "HrmTextForCausalLM" in architectures
+    )
+    return (
+        text_fields.get("is_causal") is False
+        or bool(text_fields.get("use_bidirectional_attention"))
+        or is_hrm_text
+    )
+
+
+def _bidir_attention_capabilities(
+    *, hf_config, hf_text_config
+) -> tuple[bool, bool, bool]:
+    config_fields = hf_config.to_dict()
+    text_fields = (
+        config_fields if hf_text_config is hf_config else hf_text_config.to_dict()
+    )
+    architectures = config_fields.get("architectures") or ()
+    has_noncausal = _has_noncausal_attention_fields(
+        config_fields=config_fields, text_fields=text_fields
+    )
+    layer_types = text_fields.get("layer_types")
+    # Matches _is_listed_hybrid_swa_model: all-full Beam builds no sliding window.
+    has_inactive_beam_window = (
+        "BeamForCausalLM" in architectures
+        and isinstance(layer_types, (list, tuple))
+        and bool(layer_types)
+        and "sliding_attention" not in layer_types
+    )
+    # These architectures build local windows outside top-level sliding_window.
+    has_custom_window = any(
+        arch in _UNSUPPORTED_BIDIR_WINDOW_ARCHS for arch in architectures
+    )
+    return has_noncausal, has_inactive_beam_window, has_custom_window
 
 
 def is_generation_model(model_architectures: List[str], is_embedding: bool = False):

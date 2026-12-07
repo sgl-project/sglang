@@ -215,7 +215,9 @@ class MHATokenToKVPoolHost(HostKVCache):
         head_group_num: int = 1,
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
+        io_backend: str = "kernel",
     ):
+        self.io_backend = io_backend
         if _is_xpu:
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
@@ -326,9 +328,14 @@ class MHATokenToKVPoolHost(HostKVCache):
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
         # write-back kernel has a ROCm path, so enable them on HIP too. This
         # keeps the ROCm write-back path consistent with CUDA.
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size,
-            element_size=self.element_dim * self.dtype.itemsize,
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.can_use_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self.page_size,
+                element_size=self.element_dim * self.dtype.itemsize,
+            )
         )
 
         if self.layout == "page_unified":
@@ -1031,6 +1038,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        io_backend: str = "kernel",
     ):
         buffer_info.validate()
         if (
@@ -1100,8 +1108,14 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         self.lock = threading.RLock()
         self.clear()
 
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size, element_size=self.token_stride_size
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.io_backend = io_backend
+        self.can_use_jit = (
+            io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self.page_size, element_size=self.token_stride_size
+            )
         )
         self.k_device_ptrs = torch.tensor(
             [x.data_ptr() for x in self.device_k_buffers],
