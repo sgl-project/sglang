@@ -28,6 +28,72 @@ class PipelineControlKind(str, Enum):
     PREFIX_COMMIT = "prefix_commit"
 
 
+class PipelineFirstPassRegistry:
+    """Retain immutable publication values until all first passes are consumed.
+
+    COMPLETION does not own this lifetime. Every admission has an entry, even
+    when it needs no publication. An absent, already admitted sequence therefore
+    denotes a consumed/cancelled confirmation, never a reusable modulo slot.
+    """
+
+    def __init__(self, world_size: int, capacity: int):
+        self.world_size = world_size
+        self.capacity = capacity
+        self.highest_admitted = -1
+        self.snapshots: Dict[int, Optional[Tuple[str, int, int]]] = {}
+        self.acknowledgements: Dict[int, set[int]] = {}
+
+    def can_admit(self) -> bool:
+        return len(self.snapshots) < self.capacity
+
+    def admit(self, batch_seq: int, snapshot: Optional[Tuple[str, int, int]]):
+        if batch_seq != self.highest_admitted + 1 or not self.can_admit():
+            raise RuntimeError("invalid VPP first-pass snapshot admission")
+        if snapshot is not None:
+            rid, generation, end = snapshot
+            snapshot = (str(rid), int(generation), int(end))
+        self.snapshots[batch_seq] = snapshot
+        self.highest_admitted = batch_seq
+
+    def acknowledge(self, batch_seq: int, rank: int):
+        if not 0 <= rank < self.world_size:
+            raise RuntimeError("invalid VPP first-pass source rank")
+        if not 0 <= batch_seq <= self.highest_admitted:
+            raise RuntimeError("VPP first-pass confirmation precedes admission")
+        if batch_seq not in self.snapshots:
+            # Consumed or cancelled; duplicates must not recreate pending work.
+            return
+        self.acknowledgements.setdefault(batch_seq, set()).add(rank)
+
+    def ready(self):
+        return tuple(
+            batch_seq
+            for batch_seq, ranks in self.acknowledgements.items()
+            if len(ranks) == self.world_size
+        )
+
+    def consume(self, batch_seq: int):
+        if batch_seq not in self.snapshots:
+            raise RuntimeError("missing pending VPP first-pass snapshot")
+        self.snapshots.pop(batch_seq)
+        self.acknowledgements.pop(batch_seq, None)
+
+    def cancel(self, rid: str, request_generation: int):
+        cancelled = tuple(
+            batch_seq
+            for batch_seq, snapshot in self.snapshots.items()
+            if snapshot is not None and snapshot[:2] == (rid, request_generation)
+        )
+        for batch_seq in cancelled:
+            self.consume(batch_seq)
+        return cancelled
+
+    def reset_idle(self):
+        if self.snapshots or self.acknowledgements:
+            raise RuntimeError("cannot reset pending VPP first-pass snapshots")
+        # Keep highest_admitted so late controls in this epoch remain consumed.
+
+
 @dataclass(frozen=True)
 class PipelineControlEnvelope:
     protocol_version: int

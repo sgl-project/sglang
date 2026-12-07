@@ -444,6 +444,89 @@ class TestSchedulingVPPCore(CustomTestCase):
             )
         scheduler._pp_vpp_activation_receiver.queue.append(wire)
 
+    def test_first_pass_publication_survives_completion_and_slot_reuse(self):
+        """Retired batch zero must never publish batch two's identity or span."""
+        for same_request in (False, True):
+            for ack_tick in (1, 4, 5):
+                with self.subTest(same_request=same_request, ack_tick=ack_tick):
+                    advanced = []
+
+                    def before_tick(scheduler, context):
+                        tick = context["tick"]
+                        if tick == 0:
+                            self._tick_batches(scheduler, 4)
+                            scheduler._pp_vpp_advance_prefix_mapping = lambda *args: (
+                                advanced.append(args)
+                            )
+                            scheduler._pp_vpp_register_prefix_batch = lambda batch: None
+                            scheduler._pp_vpp_apply_prefix_materialized = (
+                                lambda envelope: None
+                            )
+                            for seq in (0, 2):
+                                batch = scheduler.batches[seq]
+                                req = batch.reqs[0]
+                                batch.chunked_req = req
+                                batch.disagg_prefill_chunk_end_by_rid = {
+                                    req.rid: 8 if seq == 0 else 16
+                                }
+                            if same_request:
+                                old = scheduler.batches[0].reqs[0]
+                                new = scheduler.batches[2]
+                                scheduler.waiting_queue.remove(new.reqs[0])
+                                new.reqs = [old]
+                                new.chunked_req = old
+                                new.disagg_prefill_chunk_end_by_rid = {old.rid: 16}
+                        if tick == 4 and same_request:
+                            scheduler.waiting_queue.append(scheduler.batches[0].reqs[0])
+                        if tick in (2, 3, 6, 7):
+                            seq = {2: 0, 3: 1, 6: 2, 7: 3}[tick]
+                            self._tick_activation(scheduler, seq, 2)
+                        if tick in (4, 5, 8, 9):
+                            seq = {4: 0, 5: 1, 8: 2, 9: 3}[tick]
+                            envelope, wire = self._control_message(
+                                scheduler, PipelineControlKind.COMPLETION, seq=seq
+                            )
+                            wire["next_token_ids"] = torch.tensor([seq + 4])
+                            scheduler.controls.append((envelope, wire))
+                        if tick == ack_tick or tick == 9:
+                            scheduler.controls.append(
+                                self._control_message(
+                                    scheduler,
+                                    PipelineControlKind.FIRST_PASS_DONE,
+                                    seq=0,
+                                )
+                            )
+                        # Consume the other batches, including those without
+                        # chunked_req. The repeated ack for zero must be inert.
+                        if tick == 9:
+                            for seq in (1, 2, 3):
+                                scheduler.controls.append(
+                                    self._control_message(
+                                        scheduler,
+                                        PipelineControlKind.FIRST_PASS_DONE,
+                                        seq=seq,
+                                    )
+                                )
+
+                    scheduler, context = self._control_loop(
+                        rank=0, core_type=_TickCore, ticks=10, before_tick=before_tick
+                    )
+                    commits = [
+                        wire
+                        for wire in scheduler.published
+                        if wire["kind"] == PipelineControlKind.PREFIX_COMMIT.value
+                        and wire["batch_seq"] == 0
+                    ]
+                    self.assertEqual(len(commits), 1)
+                    self.assertEqual(
+                        commits[0]["payload"],
+                        {"rid": "request-0", "request_generation": 1, "end": 8},
+                    )
+                    self.assertEqual(advanced[0], ("request-0", 1, 8))
+                    self.assertFalse(context["pending_first_pass"])
+                    if "first_passes" in context:
+                        self.assertFalse(context["first_passes"].snapshots)
+
     def test_native_ticks_run_two_batch_waves_and_reuse_retired_slots(self):
         def before_tick(scheduler, context):
             tick = context["tick"]
