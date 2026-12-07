@@ -134,7 +134,8 @@ class TestFlashInferPostCaptureState(CustomTestCase):
 )
 class TestFlashInferSm90InPlaceDecode(CustomTestCase):
     def test_in_place_decode_matches_triton(self):
-        """In-place pool decode matches the Triton decode and touches no other slot."""
+        """In-place pool decode matches the Triton decode on live lanes and touches no
+        slot but theirs and the slot-0 sink of the -1 padded lanes."""
         from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
             TritonGDNKernel,
         )
@@ -154,7 +155,10 @@ class TestFlashInferSm90InPlaceDecode(CustomTestCase):
                     indices = (torch.randperm(pool - 1, device="cuda")[:batch] + 1).to(
                         torch.int32
                     )
-                    rows = indices.long()
+                    # CUDA graph padding: the tail lanes carry -1.
+                    live = batch - batch // 4
+                    indices[live:] = -1
+                    rows = indices[:live].long()
                     q = torch.randn(
                         (1, batch, heads, dim), dtype=torch.bfloat16, device="cuda"
                     )
@@ -188,7 +192,9 @@ class TestFlashInferSm90InPlaceDecode(CustomTestCase):
                     expected = run(reference_kernel, reference)
                     out = run(kernel, states)
                     torch.cuda.synchronize()
-                    torch.testing.assert_close(out, expected, rtol=0, atol=2e-4)
+                    torch.testing.assert_close(
+                        out[:, :live], expected[:, :live], rtol=0, atol=2e-4
+                    )
                     torch.testing.assert_close(
                         states[rows].float(),
                         reference[rows].float(),
@@ -197,6 +203,7 @@ class TestFlashInferSm90InPlaceDecode(CustomTestCase):
                     )
                     untouched = torch.ones(pool, dtype=torch.bool, device="cuda")
                     untouched[rows] = False
+                    untouched[0] = False
                     torch.testing.assert_close(
                         states[untouched], reference[untouched], rtol=0, atol=0
                     )
