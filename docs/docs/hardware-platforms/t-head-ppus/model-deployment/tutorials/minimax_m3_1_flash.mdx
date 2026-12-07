@@ -13,6 +13,24 @@ This document demonstrates the deployment of MiniMax-M3.1-Flash on T-Head PPUs u
 For tuned launch commands and platform-measured performance, see
 [MiniMax-M3.1-Flash Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/minimax_m3_1_flash).
 
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism | `--tp-size 8` (single node, 8 cards) |
+| Expert Parallelism | `--ep-size 8` with `--attn-dp-size` (Decode) |
+| Quantization | FP8-Channelwise (ZhenWu M890); W8A8-INT8 (ZhenWu 810E) |
+| Attention Backend | `--attention-backend fa3` (SAIL MSA sparse attention) |
+| Speculative Decoding | `--speculative-algorithm DSPARK --speculative-use-block-verification` |
+| PD Disaggregation | 1P1D with `--disaggregation-transfer-backend mooncake` |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
 ## Prerequisites
 
 ### Environment

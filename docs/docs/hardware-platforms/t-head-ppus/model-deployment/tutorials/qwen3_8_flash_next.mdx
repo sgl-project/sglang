@@ -13,6 +13,22 @@ This document demonstrates the deployment of Qwen3.8-Flash-Next on T-Head PPUs u
 For tuned launch commands and platform-measured performance, see
 [Qwen3.8-Flash-Next Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_flash_next).
 
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism | TP4 prefill-only / TP8 decode-only (ZhenWu M890) |
+| Quantization | FP8-Channelwise / MXFP4-FP8 (ZhenWu M890); W8A8-INT8 (ZhenWu 810E) |
+| Attention Backend | `--attention-backend fa3` (QSA sparse attention) |
+| Sparse-attention optimizations | `SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1` / `SGLANG_SAIL_QSA_INDEXER_FP8_AVG_LOGITS=1` (optional) |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
 ## Prerequisites
 
 ### Environment

@@ -24,41 +24,41 @@ See the hardware and parallelism combinations in each section below — they dif
 ## Optimal Configuration
 
 
-## 1. 模型权重
+## 1. Model Weights
 
-| 量化类型 | 权重 |
+| Quantization | Weights |
 | --- | --- |
 | MXFP4 | [DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
 | INT8 | [DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://modelscope.cn/models/T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
 
 ---
 
-## 2. HugePage 配置（engram 查表必读）
+## HugePage configuration (required for engram lookup)
 
-DeepSeek-V4.1-Flash 的 engram 哈希表放在 Host 内存（`SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1`），每次查表随机访问其中一行。这块内存若没有用 2MB 大页（THP），每次查表都会产生 TLB miss，查表性能约下降 10 倍。server 加载完成后会打印一行自检日志：
+The DeepSeek-V4.1-Flash engram hash table resides in host memory (`SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1`), and every lookup randomly accesses one of its rows. If this memory is not backed by 2MB huge pages (THP), each lookup incurs a TLB miss, degrading lookup performance by roughly 10x. After the server finishes loading, it prints a self-check log line:
 
 ```text
 engram host table layer 14: layout=shared, 96684 MiB resident, 0 MiB in huge pages (0%). No huge pages: expect ~10x slower lookups (one TLB miss per row); transparent_hugepage/shmem_enabled is 'never'
 ```
 
-看到 `0 MiB in huge pages` 说明大页未生效，请按下文在**宿主机**上配置。
+If you see `0 MiB in huge pages`, huge pages are not in effect; configure them on the **host machine** as described below.
 
 <Note>
-engram 只在下列分支下发 Prefill（含非 P/D 分离与 P/D 分离）使用 `LAYOUT=shared`，P/D 分离的 Decode 使用 `LAYOUT=per_rank`；非 P/D 分离的 Decode 分支不下发 engram 变量。两种布局共用第 2.2 节同一套宿主机配置。
+For the Prefill branches below (both non-disaggregated and P/D-disaggregated), engram uses `LAYOUT=shared`; the Decode side of P/D disaggregation uses `LAYOUT=per_rank`. The non-disaggregated Decode branch does not set the engram variables. Both layouts share the same host configuration from the "How to set" section below.
 
-### 2.1 怎么查
+### How to check
 
 ```shell
-cat /sys/kernel/mm/transparent_hugepage/enabled         # 需要 [always] 或 [madvise]
-cat /sys/kernel/mm/transparent_hugepage/shmem_enabled   # 需要 [advise]
-cat /sys/kernel/mm/transparent_hugepage/defrag          # 建议 [madvise] 或更激进
+cat /sys/kernel/mm/transparent_hugepage/enabled         # must be [always] or [madvise]
+cat /sys/kernel/mm/transparent_hugepage/shmem_enabled   # must be [advise]
+cat /sys/kernel/mm/transparent_hugepage/defrag          # [madvise] or more aggressive is recommended
 ```
 
-`[]` 中是当前生效值，与上面的期望值不一致时，按 2.2 设置。
+The value inside `[]` is the currently effective setting; if it differs from the expected value above, set it as described below.
 
-### 2.2 怎么设置
+### How to set
 
-engram host table 有 `shared` 和 `per_rank` 两种布局，但两者可以共用同一套配置：下面三条在**宿主机**上以 root 执行一次即可（sysfs 是全局开关，容器内通常只读，需在宿主机执行）。
+The engram host table has two layouts, `shared` and `per_rank`, but both can share the same configuration: run the three commands below once as root on the **host machine** (sysfs settings are global switches and are usually read-only inside a container, so they must be applied on the host).
 
 ```shell
 echo advise > /sys/kernel/mm/transparent_hugepage/shmem_enabled
@@ -67,11 +67,11 @@ echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag
 ```
 </Note>
 <Note>
-- 只影响之后新分配的内存，配置后**必须重启 server**；建议在机器刚启动、内存干净时拉起服务，大页命中率更高。
-    - 不要把 `shmem_enabled` 设为 `force`，那会强制系统中所有 shmem 使用大页，可能显著增加内存占用。
-    - 写入失败时，检查 `/proc/cmdline` 是否带 `transparent_hugepage=never`，以及 `tuned-adm active` 是否锁定了该值。
+- This only affects memory allocated afterwards, so you **must restart the server** after configuring it; starting the service right after the machine boots, while memory is still clean, yields a higher huge-page hit rate.
+    - Do not set `shmem_enabled` to `force`; that forces all shmem in the system to use huge pages and may significantly increase memory usage.
+    - If a write fails, check whether `/proc/cmdline` contains `transparent_hugepage=never` and whether `tuned-adm active` has locked the value.
 
-sysfs 设置重启后失效，需要开机自动生效可新增 `/etc/tmpfiles.d/thp.conf`：
+sysfs settings do not survive a reboot; to make them take effect automatically at boot, create `/etc/tmpfiles.d/thp.conf`:
 
 ```text
 w /sys/kernel/mm/transparent_hugepage/enabled        - - - - madvise
@@ -79,42 +79,42 @@ w /sys/kernel/mm/transparent_hugepage/shmem_enabled  - - - - advise
 w /sys/kernel/mm/transparent_hugepage/defrag         - - - - defer+madvise
 ```
 
-### 2.3 怎么验证
+### How to verify
 
-重启 server 后，自检日志应显示非 0 的大页占比：
+After restarting the server, the self-check log line should show a non-zero huge-page percentage:
 
 ```text
 engram host table layer 14: layout=shared, 96684 MiB resident, 96684 MiB in huge pages (100%)
 ```
 
-宿主机侧可进一步确认：
+You can further confirm this on the host machine:
 
 ```shell
 awk '/AnonHugePages|ShmemPmdMapped/' /proc/meminfo
 grep -E 'thp_file_alloc|thp_file_fallback|thp_fault_alloc|thp_fault_fallback' /proc/vmstat
 ```
 
-`shared` 布局看 `ShmemPmdMapped` / `thp_file_*`，`per_rank` 布局看 `AnonHugePages` / `thp_fault_*`；`*_fallback` 持续增长说明连续内存不足，可用 `cat /proc/buddyinfo` 查看碎片情况，尽量在机器刚启动时拉起服务。
+For the `shared` layout, watch `ShmemPmdMapped` / `thp_file_*`; for `per_rank`, watch `AnonHugePages` / `thp_fault_*`. Steadily growing `*_fallback` values indicate a shortage of contiguous memory; use `cat /proc/buddyinfo` to inspect fragmentation, and start the service as soon after boot as possible.
 
 ---
 
-## 3. 真武 M890 最佳实践
+## ZhenWu M890
 
-### 3.1 SGLang v0.5.23 运行步骤
+### SGLang v0.5.23 deployment
 
-#### 3.1.1 运行环境
+#### 3.1.1 Runtime Environment
 
-| 项目 | 配置 |
+| Item | Configuration |
 | --- | --- |
-| 硬件 | 真武 M890 ICN64，每节点 8 卡 |
-| SGLang | 真武适配版 v0.5.23 |
-| 镜像 | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
-| 权重 | 第 1 章 MXFP4/FP8 权重 |
+| Hardware | ZhenWu M890 ICN64, 8 cards per node |
+| SGLang | ZhenWu-adapted v0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+| Weights | MXFP4/FP8 weights from section 1 |
 
-先按第 2 章配置 HugePage，再使用以下镜像创建容器。所有节点使用相同的镜像和模型权重。
+Configure HugePage as described in the HugePage configuration section first, then create the container with the following image. All nodes use the same image and model weights.
 
 ```shell
-# 宿主机：创建容器
+# Host machine: create the container
 PPU_IMAGE=pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
 WORKSPACE=/path/to/workspace
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
@@ -125,12 +125,12 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name sglang-v0523 "${PPU_IMAGE}" bash
 ```
 
-#### 3.1.2 非 P/D 分离 - Prefill 性能测试（cp8ep8）
+#### 3.1.2 Without P/D Disaggregation - Prefill Performance Test (cp8ep8)
 
-##### 3.1.2.1 server 命令
+#### Model Deployment
 
 ```shell
-# ---- 环境变量 ----
+# ---- Environment variables ----
 export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
 export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
 export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
@@ -148,14 +148,14 @@ export SGLANG_OPT_DEEPGEMM_HC_PRENORM=1
 export SGLANG_OPT_FUSE_MHC_POST_PRE=1
 export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768
 
-# DeepGEMM JIT 缓存按节点区分目录
+# Use a separate DeepGEMM JIT cache directory per node
 export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/$(hostname)"
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
 export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
 
 MODEL=/path/to/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
 
-# Prefill 单机 TP8 + CP8（MoE EP8）
+# Prefill: single node, TP8 + CP8 (MoE EP8)
 python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
     --model-path ${MODEL} --trust-remote-code \
     --disable-radix-cache --cuda-graph-backend-prefill disabled \
@@ -171,7 +171,7 @@ python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
     --dist-timeout 3600 --watchdog-timeout 3600
 ```
 
-##### 3.1.2.2 client 命令
+#### Benchmark
 
 ```shell
 python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
@@ -187,26 +187,26 @@ python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --
   --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
 ```
 
-##### 3.1.2.3 参考性能
+##### 3.1.2.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，MXFP4-FP8，1 节点 8 卡，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 1 node × 8 cards, throughput is a per-card value):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | 单卡 Total Throughput (tok/s) |
+| Parallel Configuration | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Per-card Total Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 CP8 EP8 | 1-8 | 4000 / 1 | 1 | 99.32 | 4977.14 |
 | TP8 CP8 EP8 | 1-8 | 16000 / 1 | 1 | 203.05 | 9777.17 |
 | TP8 CP8 EP8 | 1-8 | 64000 / 1 | 1 | 789.81 | 10111.65 |
 | TP8 CP8 EP8 | 1-8 | 100000 / 1 | 1 | 1229.42 | 10155.04 |
 
-##### 3.1.2.4 精度测试结果
+##### 3.1.2.4 Accuracy Test Results
 
-待实测。
-#### 3.1.3 非 P/D 分离 - Decode 性能测试（dp16ep16）
+To be measured.
+#### 3.1.3 Without P/D Disaggregation - Decode Performance Test (dp16ep16)
 
-##### 3.1.3.1 server 命令
+#### Model Deployment
 
 ```shell
-# ---- 环境变量 ----
+# ---- Environment variables ----
 export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
 export NCCL_CUMEM_ENABLE=1
 export SGLANG_WARMUP_TIMEOUT=3600
@@ -227,7 +227,7 @@ export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
 
 MODEL=/path/to/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
 
-# Decode 2机 TP16 DP16 - Node0
+# Decode, 2 nodes, TP16 DP16 - Node0
 python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
     --dist-init-addr node0:7678 --nnodes 2 --node-rank 0 \
     --model-path ${MODEL} --trust-remote-code \
@@ -246,38 +246,38 @@ python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
     --reasoning-parser auto --tool-call-parser auto \
     --dist-timeout 3600 --watchdog-timeout 3600
 
-# Decode 2机 TP16 DP16 - Node1
-# 仅 --node-rank 1，其它参数与 Node0 一致
+# Decode, 2 nodes, TP16 DP16 - Node1
+# Only --node-rank 1 differs; all other arguments are the same as Node0
 ```
 
-##### 3.1.3.2 client 命令
+#### Benchmark
 
 ```shell
-# 4000 / 1500，并发 64（num-prompts = 10 × 并发）
+# 4000 / 1500, concurrency 64 (num-prompts = 10 × concurrency)
 python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
   --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
 
-# 16 / 1000，并发 64（num-prompts = 10 × 并发）
+# 16 / 1000, concurrency 64 (num-prompts = 10 × concurrency)
 python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 640 \
   --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
 ```
 
-##### 3.1.3.3 参考性能
+##### 3.1.3.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，MXFP4-FP8，2 节点 16 卡，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 2 nodes × 16 cards, throughput is a per-card value):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallel Configuration | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP16 DP16 EP16 | 2-8 | 4000 / 1500 | 64 | 1012.59 | 22.06 | 636.21 | 173.51 |
 | TP16 DP16 EP16 | 2-8 | 16 / 1000 | 64 | 127.82 | 9.69 | 388.00 | 381.89 |
 
-#### 3.1.4 P/D 分离 - E2E 性能测试（Prefill cp8ep8 + Decode dp16ep16）
+#### 3.1.4 P/D Disaggregation - E2E Performance Test (Prefill cp8ep8 + Decode dp16ep16)
 
-##### 3.1.4.1 server 命令
+#### Model Deployment
 
 ```shell
-# ============ Prefill Node（单机 TP8 + CP8，MoE EP8）============
-# 按机型实际 RDMA bond 数目增删 --disaggregation-ib-device
+# ============ Prefill Node (single node, TP8 + CP8, MoE EP8) ============
+# Add or remove --disaggregation-ib-device entries according to the actual number of RDMA bonds on your machine
 export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
 export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
 export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
@@ -294,7 +294,7 @@ export SGLANG_ENABLE_JIT_DEEPGEMM=1
 export SGLANG_OPT_DEEPGEMM_HC_PRENORM=1
 export SGLANG_OPT_FUSE_MHC_POST_PRE=1
 export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768
-# CP Prefill：显式要求所有 CP rank 参与 KV 传输
+# CP Prefill: explicitly require all CP ranks to participate in KV transfer
 export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
 
 export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/$(hostname)"
@@ -322,8 +322,8 @@ python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
     --reasoning-parser auto --tool-call-parser auto \
     --dist-timeout 3600 --watchdog-timeout 3600
 
-# ============ Decode Node（2机 TP16 + DP16，MoE EP16）============
-# 按机型实际 RDMA bond 数目增删 --disaggregation-ib-device
+# ============ Decode Node (2 nodes, TP16 + DP16, MoE EP16) ============
+# Add or remove --disaggregation-ib-device entries according to the actual number of RDMA bonds on your machine
 export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
 export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
 export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
@@ -369,9 +369,9 @@ python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
     --dist-timeout 3600 --watchdog-timeout 3600
 
 # Decode Node1
-# 仅 --node-rank 1，其它参数与 Decode Node0 一致
+# Only --node-rank 1 differs; all other arguments are the same as Decode Node0
 
-# ============ 压测 Router（运行在 Prefill 节点容器内）============
+# ============ Benchmark Router (runs inside the Prefill node container) ============
 export MC_LOG_LEVEL=TRACE
 export MC_TE_METRIC=1
 
@@ -381,12 +381,12 @@ python3 -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 \
     --decode "http://<decode-node0>:8999"
 ```
 
-MiniLB 用于调试和压测，仅支持随机路由；`8998` 为 Prefill bootstrap 端口，需允许 Decode 节点访问。正式部署可移除 `--mini-lb --policy random`，使用配套 Rust Router，并设置 `--prefill-policy cache_aware`。
+MiniLB is intended for debugging and benchmarking and only supports random routing; `8998` is the Prefill bootstrap port and must be kept accessible to the Decode nodes. For production deployment, remove `--mini-lb --policy random`, switch to the bundled Rust Router, and set `--prefill-policy cache_aware`.
 
-##### 3.1.4.2 client 命令
+#### Benchmark
 
 ```shell
-# 4000 / 1500、8000 / 1000、64000 / 1500，各并发 48（num-prompts = 10 × 并发）
+# 4000 / 1500, 8000 / 1000, 64000 / 1500, each with concurrency 48 (num-prompts = 10 × concurrency)
 python3 -m sglang.benchmark.serving --max-concurrency 48 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 480 \
   --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 7000
 
@@ -397,19 +397,19 @@ python3 -m sglang.benchmark.serving --max-concurrency 48 --dataset-name random -
   --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 7000
 ```
 
-##### 3.1.4.3 参考性能
+##### 3.1.4.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，MXFP4-FP8，3 节点 24 卡（1P2D），吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 3 nodes × 24 cards (1P2D), throughput is a per-card value):
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 CP8 EP8 | TP16 DP16 EP16 | 3-8 | 4000 / 1500 | 48 | 1614.18 | 5.69 | 960.05 | 261.83 |
 | TP8 CP8 EP8 | TP16 DP16 EP16 | 3-8 | 8000 / 1000 | 48 | 2351.09 | 5.55 | 1913.44 | 212.60 |
 | TP8 CP8 EP8 | TP16 DP16 EP16 | 3-8 | 64000 / 1500 | 48 | 24990.88 | 4.50 | 3928.74 | 89.97 |
 
-##### 3.1.4.4 精度测试结果
+##### 3.1.4.4 Accuracy Test Results
 
-待实测。
+To be measured.
 
 ---
 </Note>

@@ -13,6 +13,24 @@ This document demonstrates the deployment of Kimi-K3.1 on T-Head PPUs using SGLa
 For tuned launch commands and platform-measured performance, see
 [Kimi-K3.1 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3_1).
 
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism | `--tp-size 1` (single node, 1 card, ZhenWu M890) |
+| Quantization | MXFP4 W4A4 / W4A8 / W4A16 (ZhenWu M890 only) |
+| Attention Backend | `--attention-backend fa3` (DSA sparse attention with DeepSelect) |
+| Speculative Decoding | `--speculative-algorithm DSPARK` with block verification; DFlash/KDA verification |
+| MegaMoE | `--moe-a2a-backend megamoe` (requires SM89+, matching quantized weights) |
+| MTP | MXFP4-MTP draft weights (via the built-in NEXTN-style path) |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
 ## Prerequisites
 
 ### Environment

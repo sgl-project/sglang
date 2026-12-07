@@ -26,29 +26,29 @@ See the hardware and parallelism combinations in each section below — they dif
 ## Optimal Configuration
 
 
-本文提供了在真武 M890 和 真武 810E 上运行 Qwen3.8-Flash-Next 的最佳实践方案。
+This page provides best practices for running Qwen3.8-Flash-Next on ZhenWu M890 and ZhenWu 810E.
 
-## 1. 真武 M890 运行指南
+## ZhenWu M890
 
-### 1.1 模型权重
+### Model weights
 
 - [Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken)
 - [Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken)
 - [Qwen3.8-Flash-Next-BF16](https://modelscope.cn/models/Qwen/Qwen3.8-Flash-Next)
 
-### 1.2 SGLang 运行步骤
+### SGLang deployment
 
-#### 1.2.1 环境准备
+### Environment
 
-| 配置类型 | 详情 |
+| Item | Value |
 | :---: | :---: |
-| 硬件 | 真武 M890 |
-| 推理框架 | SGLang-for-SAIL 0.5.23 |
-| 数据集 | [ShareGPT 数据集](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
-| 镜像 | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+| Hardware | ZhenWu M890 |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Dataset | [ShareGPT dataset](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
 
 ```bash
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=16g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -59,14 +59,14 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     <PPU DOCKER NAME> bash
 ```
 
-#### 1.2.2 单机配置
+#### 1.2.2 Single-node configuration
 
-##### 1.2.2.1 server 命令
+#### Model Deployment
 
 ```bash
-# 4卡 prefill only
+# 4-card prefill only
 export MODEL=<PATH/TO/Qwen3.8-Flash-Next-FP8/MXFP4FP8>
-# 若希望获得更好的性能，可尝试开启以下环境变量
+# For better performance, try enabling the following environment variables
 # export SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1
 # export SGLANG_SAIL_QSA_INDEXER_FP8_AVG_LOGITS=1
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
@@ -76,7 +76,7 @@ python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache
   --linear-attn-verify-backend triton --mamba-ssm-dtype bfloat16 --max-running-requests 16 \
   --reasoning-parser auto --ple-offload-embedding
 
-# 8卡 decode only
+# 8-card decode only
 export MODEL=<PATH/TO/Qwen3.8-Flash-Next-FP8/MXFP4FP8>
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 python3 -m sglang.launch_server --host 0.0.0.0 --port 8990 --disable-radix-cache --trust-remote-code \
@@ -88,13 +88,13 @@ python3 -m sglang.launch_server --host 0.0.0.0 --port 8990 --disable-radix-cache
   --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3
 ```
 
-##### 1.2.2.2 client 命令
+#### Benchmark
 
-以下命令与 1.2.2.3 参考性能中的实测规模一一对应。fp8-channel 与 mxfp4-fp8 精度使用相同的压测命令，仅需替换 `--model` / `--tokenizer` 指向对应精度权重目录
+The following commands correspond one-to-one to the measured workloads in the reference performance of section 1.2.2.3. The fp8-channel and mxfp4-fp8 precisions use the same benchmark commands; simply point `--model` / `--tokenizer` to the weights directory of the corresponding precision.
 
 ```bash
-# ---- Prefill Only 场景 ----
-# 按实测规模修改输入长度：4000 / 16000 / 64000 / 100000
+# ---- Prefill-only scenario ----
+# Adjust the input length according to the measured workloads: 4000 / 16000 / 64000 / 100000
 export INPUT_LEN=4000
 export MODEL=<PATH/TO/Qwen3.8-Flash-Next-FP8/MXFP4FP8> 
 python3 -m sglang.bench_serving \
@@ -104,7 +104,7 @@ python3 -m sglang.bench_serving \
     --host 0.0.0.0 --port 8999 \
     --dataset-path <Path/to/ShareGPT_V3_unfiltered_cleaned_split.json>
 
-# ---- Decode Only 场景 ----
+# ---- Decode-only scenario ----
 python3 -m sglang.bench_serving \
     --model ${MODEL} --tokenizer ${MODEL} \
     --dataset-name random --random-input-len 16 --random-output-len 1000 \
@@ -120,9 +120,9 @@ python3 -m sglang.bench_serving \
     --dataset-path <Path/to/ShareGPT_V3_unfiltered_cleaned_split.json>
 ```
 
-##### 1.2.2.3 参考性能
+##### 1.2.2.3 Reference performance
 
-| 精度 | 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Precision | Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | fp8-channel | TP4 | 1-4 | 4000 / 1 | 1 | 262.81 | — | 3789.8 | 0.95 |
 | fp8-channel | TP4 | 1-4 | 16000 / 1 | 1 | 912.53 | — | 3934.74 | 0.25 |
@@ -133,13 +133,10 @@ python3 -m sglang.bench_serving \
 | mxfp4-fp8 | TP4 | 1-4 | 64000 / 1 | 1 | 3823.15 | — | 3768.12 | 0.06 |
 | mxfp4-fp8 | TP4 | 1-4 | 100000 / 1 | 1 | 6964.03 | — | 3589.2 | 0.04 |
 
-
-| 精度 | 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Precision | Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | fp8-channel | TP8-DP8-EP-MTP | 1-8 | 16 / 1000 | 56 | 131.7 | 14.63 | 463.33 | 456.03 |
 | fp8-channel | TP8-DP8-EP-MTP | 1-8 | 4096 / 1500 | 40 | 883.03 | 23.05 | 763.46 | 204.64 |
 | mxfp4-fp8 | TP8-DP8-EP-MTP | 1-8 | 16 / 1000 | 56 | 131.17 | 13.82 | 489.28 | 481.58 |
 | mxfp4-fp8 | TP8-DP8-EP-MTP | 1-8 | 4096 / 1500 | 40 | 940.20 | 23.05 | 766.43 | 205.44 |
-
-
 

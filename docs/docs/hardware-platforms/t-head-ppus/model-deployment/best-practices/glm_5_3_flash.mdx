@@ -25,31 +25,31 @@ See the hardware and parallelism combinations in each section below — they dif
 ## Optimal Configuration
 
 
-本文汇总 GLM-5.3-Flash 在真武 M890 与真武 810E 上的运行配置与部署方法。
+This page summarizes the run configuration and deployment methods for GLM-5.3-Flash on ZhenWu M890 and ZhenWu 810E.
 
-## 1. 真武 M890 最佳实践
+## ZhenWu M890
 
-### 1.1 模型权重
+### Model weights
 
-+ FP8-Channelwise：[GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken)
-+ MXFP4-FP8：[GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken)
++ FP8-Channelwise: [GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken)
++ MXFP4-FP8: [GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken)
 
-### 1.2 SGLang 运行步骤
+### SGLang deployment
 
-#### 1.2.1 环境准备
+### Environment
 
-| 硬件配置 | 真武 M890 ICN互联 |
+| Hardware | ZhenWu M890 with ICN interconnect |
 | :---: | --- |
-| 软件配置 | SGLang 0.5.23<br>Docker: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+| Software | SGLang 0.5.23<br>Docker: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
 
 #### 1.2.2 FP8-Channelwise
 
 ##### 1.2.2.1 Prefill Only
 
-###### 1.2.2.1.1 server 命令
+###### 1.2.2.1.1 server command
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -59,13 +59,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -101,7 +101,7 @@ sglang serve \
   --host 0.0.0.0 --port 30000
 ```
 
-###### 1.2.2.1.2 client 命令
+###### 1.2.2.1.2 client command
 
 ```bash
 MODEL_PATH=<YOUR_MODEL_PATH>
@@ -115,11 +115,11 @@ for INPUT_LEN in 4000 16000 64000 100000; do
 done
 ```
 
-###### 1.2.2.1.3 参考性能
+###### 1.2.2.1.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，FP8-Channelwise，1 节点 8 卡，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, FP8-Channelwise, 1 node, 8 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 CP8 | 1-8 | 4000 / 1 | 1 | 163.00 | — | 3046.16 | 0.750 |
 | TP8 CP8 | 1-8 | 16000 / 1 | 1 | 495.59 | — | 4025.94 | 0.250 |
@@ -128,10 +128,10 @@ done
 
 ##### 1.2.2.2 Decode
 
-###### 1.2.2.2.1 server 命令
+###### 1.2.2.2.1 server command
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -141,13 +141,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -185,7 +185,7 @@ sglang serve \
   --host 0.0.0.0 --port 30000
 ```
 
-###### 1.2.2.2.2 client 命令
+###### 1.2.2.2.2 client command
 
 ```bash
 MODEL_PATH=<YOUR_MODEL_PATH>
@@ -202,21 +202,21 @@ python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 300
   --max-concurrency 64 --request-rate inf --tokenize-prompt
 ```
 
-###### 1.2.2.2.3 参考性能
+###### 1.2.2.2.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，FP8-Channelwise，DP+EP+MTP，1 节点 8 卡，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, FP8-Channelwise, DP+EP+MTP, 1 node, 8 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 DP8 EP8 | 1-8 | 4000 / 1500 | 64 | 1576.93 | 20.81 | 1313.04 | 358.10 |
 | TP8 DP8 EP8 | 1-8 | 16 / 1000 | 64 | 173.46 | 18.64 | 412.83 | 406.33 |
 
-##### 1.2.2.3 PD 分离配置
+##### 1.2.2.3 P/D Disaggregation Configuration
 
 ###### 1.2.2.3.1 Prefill Node
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -226,13 +226,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -274,7 +274,7 @@ sglang serve \
 ###### 1.2.2.3.2 Decode Node
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -284,13 +284,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -330,14 +330,14 @@ sglang serve \
   --disaggregation-decode-extra-slots 8
 ```
 
-###### 1.2.2.3.3 Router（on P_node）
+###### 1.2.2.3.3 Router (on P_node)
 
 ```shell
 export PREFILL_NODE=<prefill-ip>
 export DECODE_NODE=<decode-ip>
 
-#router运行在Prefill相同的Node上
-#router服务需要指明Prefill Node和Decode Node的服务接口
+# The router runs on the same node as Prefill
+# The router service requires the service endpoints of the Prefill Node and Decode Node
 python -m sglang_router.launch_router \
   --pd-disaggregation \
   --host 0.0.0.0 \
@@ -369,24 +369,24 @@ python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 900
   --max-concurrency 32 --request-rate inf --tokenize-prompt
 ```
 
-###### 1.2.2.3.5 参考性能
+###### 1.2.2.3.5 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，FP8-Channelwise，1P1D，2 节点 16 卡，两列均按 16 卡折算，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, FP8-Channelwise, 1P1D, 2 nodes, 16 cards, both throughput columns normalized to 16 cards, throughput reported per card):
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 CP8 | TP8 DP8 EP8 | 2-8 | 4000 / 1500 | 32 | 629.83 | 9.63 | 700.82 | 191.13 |
 | TP8 CP8 | TP8 DP8 EP8 | 2-8 | 8000 / 1000 | 32 | 1379.45 | 10.30 | 1453.99 | 161.56 |
 | TP8 CP8 | TP8 DP8 EP8 | 2-8 | 64000 / 1500 | 32 | 46552.54 | 8.29 | 2120.44 | 48.56 |
 
-#### 1.2.3 MXFP4-FP8
+### MXFP4-FP8
 
 ##### 1.2.3.1 Prefill Only
 
-###### 1.2.3.1.1 server 命令
+###### 1.2.3.1.1 server command
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -396,13 +396,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -438,7 +438,7 @@ sglang serve \
   --host 0.0.0.0 --port 30000
 ```
 
-###### 1.2.3.1.2 client 命令
+###### 1.2.3.1.2 client command
 
 ```bash
 MODEL_PATH=<YOUR_MODEL_PATH>
@@ -452,11 +452,11 @@ for INPUT_LEN in 4000 16000 64000 100000; do
 done
 ```
 
-###### 1.2.3.1.3 参考性能
+###### 1.2.3.1.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，MXFP4-FP8，1 节点 8 卡，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 1 node, 8 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 CP8 | 1-8 | 4000 / 1 | 1 | 143.58 | — | 3453.13 | 0.750 |
 | TP8 CP8 | 1-8 | 16000 / 1 | 1 | 433.76 | — | 4597.60 | 0.375 |
@@ -465,10 +465,10 @@ done
 
 ##### 1.2.3.2 Decode
 
-###### 1.2.3.2.1 server 命令
+###### 1.2.3.2.1 server command
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -478,13 +478,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -522,7 +522,7 @@ sglang serve \
   --host 0.0.0.0 --port 30000
 ```
 
-###### 1.2.3.2.2 client 命令
+###### 1.2.3.2.2 client command
 
 ```bash
 MODEL_PATH=<YOUR_MODEL_PATH>
@@ -539,21 +539,21 @@ python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 300
   --max-concurrency 64 --request-rate inf --tokenize-prompt
 ```
 
-###### 1.2.3.2.3 参考性能
+###### 1.2.3.2.3 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，MXFP4-FP8，DP+EP+MTP，1 节点 8 卡，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, DP+EP+MTP, 1 node, 8 cards, throughput reported per card):
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 DP8 EP8 | 1-8 | 4000 / 1500 | 64 | 1294.12 | 17.89 | 1528.96 | 416.99 |
 | TP8 DP8 EP8 | 1-8 | 16 / 1000 | 64 | 166.23 | 15.99 | 473.53 | 466.07 |
 
-##### 1.2.3.3 PD 分离配置
+##### 1.2.3.3 P/D Disaggregation Configuration
 
 ###### 1.2.3.3.1 Prefill Node
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -563,13 +563,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -611,7 +611,7 @@ sglang serve \
 ###### 1.2.3.3.2 Decode Node
 
 ```shell
-# 进到容器(示例命令如下)
+# Start a container (example)
 sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
     --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -621,13 +621,13 @@ sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
     --name <your docker_name> \
     <PPU DOCKER NAME>
 
-# 关掉代理
+# Disable proxies
 unset http_proxy
 unset https_proxy
 unset HTTP_PROXY
 unset HTTPS_PROXY
 
-# optional 设置deepgemm cache
+# Optional: set up the deepgemm cache
 CACHE_DIR=/path/to/dg_cache/
 export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
 export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
@@ -667,14 +667,14 @@ sglang serve \
   --disaggregation-decode-extra-slots 8
 ```
 
-###### 1.2.3.3.3 Router（on P_node）
+###### 1.2.3.3.3 Router (on P_node)
 
 ```shell
 export PREFILL_NODE=<prefill-ip>
 export DECODE_NODE=<decode-ip>
 
-#router运行在Prefill相同的Node上
-#router服务需要指明Prefill Node和Decode Node的服务接口
+# The router runs on the same node as Prefill
+# The router service requires the service endpoints of the Prefill Node and Decode Node
 python -m sglang_router.launch_router \
   --pd-disaggregation \
   --host 0.0.0.0 \
@@ -706,11 +706,11 @@ python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 900
   --max-concurrency 32 --request-rate inf --tokenize-prompt
 ```
 
-###### 1.2.3.3.5 参考性能
+###### 1.2.3.3.5 Reference Performance
 
-平台实测（`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`，SGLang 0.5.23，MXFP4-FP8，1P1D，2 节点 16 卡，两列均按 16 卡折算，吞吐为单卡值）：
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 1P1D, 2 nodes, 16 cards, both throughput columns normalized to 16 cards, throughput reported per card):
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 CP8 | TP8 DP8 EP8 | 2-8 | 4000 / 1500 | 32 | 554.75 | 8.02 | 825.40 | 225.11 |
 | TP8 CP8 | TP8 DP8 EP8 | 2-8 | 8000 / 1000 | 32 | 1194.54 | 8.48 | 1757.14 | 195.24 |

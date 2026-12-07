@@ -13,6 +13,23 @@ This document demonstrates the deployment of GLM-5.3-Flash on T-Head PPUs using 
 For tuned launch commands and platform-measured performance, see
 [GLM-5.3-Flash Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3_flash).
 
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism | `--tp-size 8` (Attn CP + MoE TP, single node) |
+| Expert Parallelism | `--ep-size 8` (Attn DP + MoE EP) |
+| Quantization | FP8-Channelwise / MXFP4-FP8 (ZhenWu M890); W8A8-INT8 (ZhenWu 810E) |
+| Attention Backend | `--attention-backend fa3` |
+| Speculative Decoding | MTP (`--speculative-algorithm MTP`) |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
 ## Prerequisites
 
 ### Environment

@@ -24,33 +24,33 @@ See the hardware and parallelism combinations in each section below — they dif
 ## Optimal Configuration
 
 
-本文介绍在真武 M890 和真武 810E 上使用 SGLang v0.5.23 运行 MiniMax-M3.1-Flash 的 Prefill、Decode 和 PD 分离步骤，量化支持 FP8 与 INT8。
+This page covers the Prefill, Decode, and P/D disaggregation steps for running MiniMax-M3.1-Flash with SGLang v0.5.23 on ZhenWu M890 and ZhenWu 810E, with FP8 and INT8 quantization.
 
-## 1. 模型信息
+## Model information
 
-| 属性 | 值 |
+| Attribute | Value |
 | :---: | :---: |
-| 模型 | MiniMax-M3.1-Flash |
-| 量化配置 | 真武 M890 采用 FP8 量化；真武 810E 采用 INT8 量化 |
-| 推理框架 | SGLang v0.5.23 |
+| Model | MiniMax-M3.1-Flash |
+| Quantization | FP8 on ZhenWu M890; INT8 on ZhenWu 810E |
+| Framework | SGLang v0.5.23 |
 
-## 2. 真武 M890 最佳实践
+## ZhenWu M890
 
-### 2.1 模型权重
+### Model weights
 
-| 权重 | 精度 | 下载链接 |
+| Weights | Download |
 | :---: | :---: | :--- |
 | MiniMax-M3.1-Flash FP8 Channelwise | FP8 | [T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
 
-### 2.2 SGLang v0.5.23 运行步骤
+### SGLang v0.5.23 deployment
 
-#### 2.2.1 环境准备
+### Environment
 
-| 配置类型 | 详情 |
+| Item | Value |
 | :--- | :--- |
-| 硬件配置 | 真武 M890，每节点 8 卡 |
-| 镜像 | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
-| 数据集 | [ShareGPT_V3_unfiltered_cleaned_split.json](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
+| Hardware | ZhenWu M890, 8 cards per node |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+| Dataset | [ShareGPT_V3_unfiltered_cleaned_split.json](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
 
 ```shell
 docker run --name m31-fp8 -it --network host --device=/dev/infiniband \
@@ -60,11 +60,11 @@ docker run --name m31-fp8 -it --network host --device=/dev/infiniband \
     "$IMAGE_NAME  # set the SGLang release image name first" bash
 ```
 
-#### 2.2.2 FP8-channelwise
+### FP8 channelwise
 
-##### 2.2.2.1 Prefill（TP8）
+#### Prefill (TP8)
 
-###### 2.2.2.1.1 server 命令
+###### 2.2.2.1.1 server command
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
@@ -79,7 +79,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3000
     --chunked-prefill-size 32768
 ```
 
-###### 2.2.2.1.2 client 命令
+###### 2.2.2.1.2 client command
 
 ```shell
 HOST=127.0.0.1
@@ -101,18 +101,18 @@ for INPUT_LEN in 4000 16000 64000 100000; do
 done
 ```
 
-###### 2.2.2.1.3 性能结果
+###### 2.2.2.1.3 Performance results
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 | 1-8 | 4000 / 1 | 1 | 225.86 | — | 2201.48 | 0.55 |
 | TP8 | 1-8 | 16000 / 1 | 1 | 753.42 | — | 2649.94 | 0.17 |
 | TP8 | 1-8 | 64000 / 1 | 1 | 3060.86 | — | 2612.43 | 0.04 |
 | TP8 | 1-8 | 100000 / 1 | 1 | 4908.06 | — | 2546.06 | 0.03 |
 
-##### 2.2.2.2 Decode - EP（DP8 + EP8 + DSPARK）
+#### Decode - EP (DP8 + EP8 + DSPARK)
 
-###### 2.2.2.2.1 server 命令
+###### 2.2.2.2.1 server command
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
@@ -130,7 +130,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3000
     --attn-dp-size 8 --enable-dp-lm-head --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto
 ```
 
-###### 2.2.2.2.2 client 命令
+###### 2.2.2.2.2 client command
 
 ```shell
 HOST=127.0.0.1
@@ -155,19 +155,19 @@ for CASE in "4096 1500 44"; do
 done
 ```
 
-###### 2.2.2.2.3 性能结果
+###### 2.2.2.2.3 Performance results
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | EP8 TP8 attn-DP8 | 1-8 | 4096 / 1500 | 44 | 1196.8 | 29.56 | 632.44 | 169.53 |
 
-##### 2.2.2.3 PD 分离（1P1D）
+#### PD disaggregation (1P1D)
 
-###### 2.2.2.3.1 server 命令
+###### 2.2.2.3.1 server command
 
-P、D 各用一个 8 卡节点，两端的 attention TP 大小须一致；`IB_DEVICES` 按节点实际网卡设置。
+The P and D nodes each use one 8-card node; the attention TP size must match on both sides. Set `IB_DEVICES` to the actual NICs of each node.
 
-**P 节点**
+**Prefill node**
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
@@ -184,7 +184,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3000
     --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
 ```
 
-**D 节点**
+**Decode node**
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
@@ -204,7 +204,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3010
     --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
 ```
 
-**Router**（将主机名替换为 P、D 节点地址）
+**Router** (replace the hostnames with the P and D node addresses)
 
 ```shell
 NODE_PREFILL=prefill-host
@@ -214,7 +214,7 @@ python3 -m sglang_router.launch_router --pd-disaggregation \
     --host 0.0.0.0 --port 8999
 ```
 
-###### 2.2.2.3.2 client 命令
+###### 2.2.2.3.2 client command
 
 ```shell
 HOST=127.0.0.1
@@ -239,32 +239,32 @@ for CASE in "4000 1500 256"; do
 done
 ```
 
-###### 2.2.2.3.3 性能结果
+###### 2.2.2.3.3 Performance results
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 attn-DP8 | EP8 TP8 attn-DP8 | 2-8 | 4000 / 1500 | 256 | 5536.30 | 28.93 | 1660.97 | 905.985 |
 
-## 3. 真武 810E 最佳实践
+## ZhenWu 810E
 
 <Note>
-第 3.2.2.3 节的 PD 分离传输配置仅适用于 Mellanox RDMA 网卡，使用 EIC 网卡时请自行调整配置。
+The PD disaggregation transfer configuration in section 3.2.2.3 only applies to Mellanox RDMA NICs; adjust the configuration yourself when using EIC NICs.
 
-### 3.1 模型权重
+### Model weights
 
-| 权重 | 精度 | 下载链接 |
+| Weights | Download |
 | :---: | :---: | :--- |
 | MiniMax-M3.1-Flash INT8 Channelwise | INT8 | [T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://modelscope.cn/models/T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
 
-### 3.2 SGLang v0.5.23 运行步骤
+### SGLang v0.5.23 deployment
 
-#### 3.2.1 环境准备
+### Environment
 
-| 配置类型 | 详情 |
+| Item | Value |
 | :--- | :--- |
-| 硬件配置 | 真武 810E，每节点 8 卡 |
-| 镜像 | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
-| 数据集 | [ShareGPT_V3_unfiltered_cleaned_split.json](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
+| Hardware | ZhenWu 810E, 8 cards per node |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+| Dataset | [ShareGPT_V3_unfiltered_cleaned_split.json](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
 
 ```shell
 docker run --name m31-int8 -it --network host --device=/dev/infiniband \
@@ -274,11 +274,11 @@ docker run --name m31-int8 -it --network host --device=/dev/infiniband \
     "$IMAGE_NAME  # set the SGLang release image name first" bash
 ```
 
-#### 3.2.2 INT8-channelwise
+### INT8 channelwise
 
-##### 3.2.2.1 Prefill（TP8）
+#### Prefill (TP8)
 
-###### 3.2.2.1.1 server 命令
+###### 3.2.2.1.1 server command
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
@@ -293,7 +293,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3000
     --chunked-prefill-size 32768
 ```
 
-###### 3.2.2.1.2 client 命令
+###### 3.2.2.1.2 client command
 
 ```shell
 HOST=127.0.0.1
@@ -315,16 +315,16 @@ for INPUT_LEN in 4000 64000; do
 done
 ```
 
-###### 3.2.2.1.3 性能结果
+###### 3.2.2.1.3 Performance results
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 | 1-8 | 4000 / 1 | 1 | 351.47 | — | 1413.08 | 0.353 |
 | TP8 | 1-8 | 64000 / 1 | 1 | 4952.53 | — | 1614.56 | 0.014 |
 
-##### 3.2.2.2 Decode - EP（DP4 + EP8 + DSPARK）
+#### Decode - EP (DP4 + EP8 + DSPARK)
 
-###### 3.2.2.2.1 server 命令
+###### 3.2.2.2.1 server command
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
@@ -342,7 +342,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3000
     --attn-dp-size 4 --enable-dp-lm-head --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto
 ```
 
-###### 3.2.2.2.2 client 命令
+###### 3.2.2.2.2 client command
 
 ```shell
 HOST=127.0.0.1
@@ -367,20 +367,19 @@ for CASE in "4000 1500 32"; do
 done
 ```
 
-###### 3.2.2.2.3 性能结果
+###### 3.2.2.2.3 Performance results
 
-| 并行配置 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 DP4 | 1-8 | 4000 / 1500 | 32 | 1451.31 | 27.13 | 494.771 | 134.937 |
 
+#### PD disaggregation (1P1D)
 
-##### 3.2.2.3 PD 分离（1P1D）
+###### 3.2.2.3.1 server command
 
-###### 3.2.2.3.1 server 命令
+The P and D nodes each use one 8-card node; the attention TP size must match on both sides. Set `IB_DEVICES` to the actual NICs of each node.
 
-P、D 各用一个 8 卡节点，两端的 attention TP 大小须一致；`IB_DEVICES` 按节点实际网卡设置。
-
-**P 节点**
+**Prefill node**
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
@@ -397,7 +396,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3000
     --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
 ```
 
-**D 节点**
+**Decode node**
 
 ```shell
 MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
@@ -417,7 +416,7 @@ python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 3010
     --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
 ```
 
-**Router**（将主机名替换为 P、D 节点地址）
+**Router** (replace the hostnames with the P and D node addresses)
 
 ```shell
 NODE_PREFILL=prefill-host
@@ -427,10 +426,10 @@ python3 -m sglang_router.launch_router --pd-disaggregation \
     --host 0.0.0.0 --port 8999
 ```
 
-###### 3.2.2.3.2 client 命令
+###### 3.2.2.3.2 client command
 
 ```shell
-HOST=127.0.0.1  # Router 地址
+HOST=127.0.0.1  # Router address
 PORT=8999
 INPUT_LEN=4096
 OUTPUT_LEN=1500
@@ -448,9 +447,9 @@ python3 -m sglang.bench_serving \
     --host "$HOST" --port "$PORT"
 ```
 
-###### 3.2.2.3.3 性能结果
+###### 3.2.2.3.3 Performance results
 
-| Prefill 并行 | Decode 并行 | 节点-卡数 | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | 单卡 Total Throughput (tok/s) | 单卡 Output Throughput (tok/s) |
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | TP8 attn-DP4 | EP8 TP8 attn-DP4 | 2-8 | 4096 / 1500 | 104 | 4931 | 28.52 | 689.88 | 369.84 |
 </Note>
