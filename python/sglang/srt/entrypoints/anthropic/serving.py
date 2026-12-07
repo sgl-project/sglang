@@ -981,6 +981,10 @@ class AnthropicServing:
                 if isinstance(system, str)
                 else [block.model_dump(exclude_none=True) for block in system]
             )
+        if anthropic_request.output_config is not None:
+            body["output_config"] = anthropic_request.output_config.model_dump(
+                exclude_none=True, by_alias=True
+            )
         choice = anthropic_request.tool_choice
         if choice is not None and choice.type == "none":
             body["tool_choice"] = {"type": "none"}
