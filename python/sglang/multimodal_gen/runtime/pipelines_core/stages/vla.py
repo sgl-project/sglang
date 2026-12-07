@@ -152,6 +152,38 @@ class VLAObservationPreprocessStage(PipelineStage):
         super().__init__()
         self.preprocessor = preprocessor
 
+    def run_grouped_requests(
+        self, batches: list[Req], server_args: ServerArgs
+    ) -> list[Req]:
+        prepare = getattr(self.preprocessor, "prepare_batch_images", None)
+        if prepare is None:
+            return super().run_grouped_requests(batches, server_args)
+
+        active = [
+            batch for batch in batches if vla_state(batch).get("pi05_flow") is None
+        ]
+        if len(active) < 2:
+            return super().run_grouped_requests(batches, server_args)
+
+        start = time.perf_counter()
+        prepared = prepare(
+            [vla_state(batch).get("observation") or {} for batch in active]
+        )
+        if prepared is None:
+            return super().run_grouped_requests(batches, server_args)
+        shared_ms = (time.perf_counter() - start) * 1000 / len(active)
+        # Keep the normal per-request stage checks, profiling and media budget.
+        try:
+            for batch, images in zip(active, prepared, strict=True):
+                vla_state(batch)["_prepared_camera_images"] = images
+            results = super().run_grouped_requests(batches, server_args)
+        finally:
+            for batch in active:
+                vla_state(batch).pop("_prepared_camera_images", None)
+        for batch in active:
+            vla_timings(batch)["preprocess_ms"] += shared_ms
+        return results
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if vla_state(batch).get("pi05_flow") is not None:
             return batch
@@ -159,7 +191,11 @@ class VLAObservationPreprocessStage(PipelineStage):
         state = vla_state(batch)
         raw_observation = dict(state.get("observation") or {})
         raw_observation.setdefault("prompt", batch.prompt)
-        observation = self.preprocessor(raw_observation)
+        prepared = state.get("_prepared_camera_images")
+        if prepared is None:
+            observation = self.preprocessor(raw_observation)
+        else:
+            observation = self.preprocessor(raw_observation, prepared_images=prepared)
         state["observation_batch"] = observation
         vla_timings(batch)["preprocess_ms"] = (time.perf_counter() - start) * 1000
         return batch

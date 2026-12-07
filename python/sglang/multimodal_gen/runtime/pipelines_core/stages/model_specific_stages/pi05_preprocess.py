@@ -10,8 +10,10 @@ import torch.nn.functional as F
 from PIL import Image
 from transformers import AutoTokenizer
 
+from sglang.kernels import get_kernel
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.runtime.vla.observation import VLAObservationBatch
+from sglang.srt.environ import envs
 
 
 def _tensor_from_image(value: Any) -> tuple[torch.Tensor, bool, bool]:
@@ -115,8 +117,22 @@ def _preprocess_image(value: Any, size: tuple[int, int]) -> torch.Tensor:
 
 
 class Pi05Preprocessor:
-    def __init__(self, config: Pi05PipelineConfig):
+    def __init__(
+        self, config: Pi05PipelineConfig, image_device: torch.device | None = None
+    ):
         self.config = config
+        self.image_device = None
+        if (
+            image_device is not None
+            and image_device.type == "cuda"
+            and torch.version.hip is None
+        ):
+            from sglang.kernels.ops.mm.process.resize import (
+                torch_float_resize_supported,
+            )
+
+            if torch_float_resize_supported():
+                self.image_device = image_device
         self.tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_name)
         self.tokenizer.padding_side = "right"
 
@@ -145,7 +161,80 @@ class Pi05Preprocessor:
             torch.bool
         )
 
-    def __call__(self, raw_observation: dict[str, Any]) -> VLAObservationBatch:
+    @property
+    def _active_image_device(self) -> torch.device | None:
+        if envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get():
+            return None
+        return self.image_device
+
+    def prepare_batch_images(
+        self, observations: list[dict[str, Any]]
+    ) -> list[dict[str, torch.Tensor]] | None:
+        device = self._active_image_device
+        if device is None:
+            return None
+
+        groups = {}
+        for index, observation in enumerate(observations):
+            images = observation.get("images") or {}
+            masks = observation.get("image_masks") or {}
+            for key in observation.get("camera_order") or self.config.image_keys:
+                image = images.get(key)
+                if (
+                    isinstance(image, np.ndarray)
+                    and image.dtype == np.uint8
+                    and image.ndim == 3
+                    and image.shape[-1] == 3
+                    # The scalar preprocessor interprets ambiguous arrays as CHW.
+                    and image.shape[0] not in (1, 3, 4)
+                    and min(image.shape) > 0
+                    and masks.get(key, True)
+                ):
+                    groups.setdefault(image.shape, []).append((index, key, image))
+
+        height, width = self.config.image_size
+        prepared = [{} for _ in observations]
+        for shape, entries in groups.items():
+            src_h, src_w, _ = shape
+            ratio = max(src_w / width, src_h / height)
+            resized_h, resized_w = int(src_h / ratio), int(src_w / ratio)
+            if min(resized_h, resized_w) == 0:
+                continue  # Preserve the scalar interpolation error.
+            top, extra_h = divmod(height - resized_h, 2)
+            left, extra_w = divmod(width - resized_w, 2)
+            if len(entries) == 1:
+                host = torch.from_numpy(np.ascontiguousarray(entries[0][2])).unsqueeze(
+                    0
+                )
+            else:
+                host = torch.empty(
+                    (len(entries), *shape),
+                    dtype=torch.uint8,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                np.stack([image for _, _, image in entries], out=host.numpy())
+            pixels = get_kernel("mm.resize_rgb")(
+                host.to(device, non_blocking=True),
+                resized_h,
+                resized_w,
+                filter="bilinear",
+                reference="torch_float",
+                padding=(left, left + extra_w, top, top + extra_h),
+                round_output_to_uint8_grid=True,
+                mean=(0.5, 0.5, 0.5),
+                std=(0.5, 0.5, 0.5),
+            ).permute(0, 3, 1, 2)
+            for (index, key, _), image in zip(entries, pixels.unbind(0), strict=True):
+                prepared[index][key] = image
+        return prepared
+
+    def __call__(
+        self,
+        raw_observation: dict[str, Any],
+        *,
+        prepared_images: dict[str, torch.Tensor] | None = None,
+    ) -> VLAObservationBatch:
         prompt_value = raw_observation.get("prompt", "")
         if isinstance(prompt_value, list):
             prompt = [str(x) for x in prompt_value]
@@ -160,19 +249,27 @@ class Pi05Preprocessor:
             raw_observation.get("camera_order") or self.config.image_keys
         )
 
+        device = self._active_image_device
+        if prepared_images is None:
+            prepared = self.prepare_batch_images([raw_observation])
+            prepared_images = prepared[0] if prepared is not None else {}
         images: dict[str, torch.Tensor] = {}
         image_masks: dict[str, torch.Tensor] = {}
         for key in camera_order:
             value = raw_images.get(key)
             is_present = value is not None and bool(image_masks_in.get(key, True))
-            if is_present:
-                tensor = _preprocess_image(value, self.config.image_size)
+            if key in prepared_images:
+                image = prepared_images[key]
+            elif is_present:
+                image = _preprocess_image(value, self.config.image_size).to(device)
             else:
-                channels = 3
-                height, width = self.config.image_size
-                tensor = torch.ones(channels, height, width, dtype=torch.float32) * -1.0
-
-            images[key] = tensor.unsqueeze(0)
+                image = torch.full(
+                    (3, *self.config.image_size),
+                    -1.0,
+                    dtype=torch.float32,
+                    device=device,
+                )
+            images[key] = image.unsqueeze(0)
             image_masks[key] = torch.tensor([is_present], dtype=torch.bool)
 
         state = raw_observation.get("state")

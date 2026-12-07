@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from torch import nn
 import sglang.multimodal_gen.runtime.models.vlas.pi05_core as pi05_core_module
 import sglang.multimodal_gen.runtime.models.vlas.pi05_policy as pi05_policy_module
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
 from sglang.multimodal_gen.runtime.loader.utils import set_default_torch_dtype
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
@@ -23,9 +25,18 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import (
     Pi05CheckpointManifest,
     Pi05PolicyModel,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages import base
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+    pi05_preprocess,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_preprocess import (
+    Pi05Preprocessor,
     _preprocess_image,
     _resize_with_pad_image_tensor,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
+    VLAObservationPreprocessStage,
 )
 from sglang.multimodal_gen.runtime.vla import cuda_graph
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
@@ -902,6 +913,99 @@ def test_sample_actions_only_hoists_denoise_layout_for_eager():
         use_cuda_graph=False,
     )
     assert len(layout_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("device", "force_cpu"), [("cpu", False), ("cuda", False), ("cuda", True)]
+)
+def test_pi05_rgb_preprocessing_matches_cpu_for_mixed_cameras(
+    monkeypatch, device, force_cpu
+):
+    # Explicit tokens keep this test independent of tokenizer files.
+    from transformers import AutoTokenizer
+
+    if device == "cuda" and (not torch.cuda.is_available() or torch.version.hip):
+        pytest.skip("Pi0.5 fused RGB preprocessing requires CUDA")
+
+    monkeypatch.setattr(
+        AutoTokenizer,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(pad_token_id=0),
+    )
+    processor = Pi05Preprocessor(
+        Pi05PipelineConfig(image_size=(16, 20)), image_device=torch.device(device)
+    )
+    rng = np.random.default_rng(543)
+    rgb = rng.integers(0, 256, size=(11, 17, 3), dtype=np.uint8)
+    request = {
+        "camera_order": ["rgb", "empty", "float", "second", "other_size", "chw"],
+        "images": {
+            "rgb": rgb,
+            "empty": rgb,
+            "float": rng.random((17, 13, 3), dtype=np.float32),
+            "second": rgb[:, ::-1, :],
+            "other_size": rgb[1:],
+            "chw": rgb[:3],  # existing CHW convention for an ambiguous shape
+        },
+        "image_masks": {"empty": False},
+        "tokens": [1, 2],
+    }
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        reference = {
+            name: _preprocess_image(value, (16, 20)).unsqueeze(0)
+            for name, value in request["images"].items()
+            if name != "empty"
+        }
+        monkeypatch.setenv("SGLANG_FORCE_CPU_IMAGE_PREPROCESSING", str(int(force_cpu)))
+        uses_cuda = processor.image_device is not None and not force_cpu
+        with patch.object(
+            torch.nn.functional, "interpolate", wraps=torch.nn.functional.interpolate
+        ) as calls:
+            actual = processor(request)
+        if not uses_cuda:
+            assert calls.call_count == len(reference)
+            assert all(call.args[0].shape[0] == 1 for call in calls.call_args_list)
+        else:
+            # Two requests with two cameras share one native GPU dispatch.
+            args = SimpleNamespace(
+                enable_layerwise_nvtx_marker=False, comfyui_mode=True
+            )
+            monkeypatch.setattr(base, "get_global_server_args", lambda: args)
+            stage = VLAObservationPreprocessStage(processor)
+            requests = [
+                Req(
+                    sampling_params=Pi05SamplingParams(),
+                    extra={"vla": {"observation": {**request, "camera_order": order}}},
+                )
+                for order in (["rgb", "second"], ["second", "rgb"])
+            ]
+            resize = pi05_preprocess.get_kernel("mm.resize_rgb")
+            with patch.object(pi05_preprocess, "get_kernel") as lookup:
+                lookup.return_value.side_effect = resize
+                with torch.device("cuda"):
+                    stage.run_grouped_requests(requests, args)
+            lookup.return_value.assert_called_once()
+            assert lookup.return_value.call_args.args[0].shape == (4, 11, 17, 3)
+            for req in requests:
+                for key, image in req.extra["vla"]["observation_batch"].images.items():
+                    assert torch.equal(
+                        image.cpu().view(torch.int32), reference[key].view(torch.int32)
+                    )
+    finally:
+        torch.set_num_threads(threads)
+    assert list(actual.images) == request["camera_order"]
+    for name, tensor in actual.images.items():
+        assert tensor.is_cuda == uses_cuda
+        assert actual.image_masks[name].item() == (name != "empty")
+        expected = reference.get(name)
+        if expected is None:
+            assert torch.all(tensor == -1)
+        else:
+            assert torch.equal(
+                tensor.cpu().view(torch.int32), expected.view(torch.int32)
+            )
 
 
 def test_uint8_resize_rounds_before_normalization():

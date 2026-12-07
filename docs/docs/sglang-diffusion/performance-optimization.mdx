@@ -20,8 +20,8 @@ The docs use "output-preserving" instead of promising bit-exact "lossless" becau
 
 ## Image and Video Input Processing
 
-Eligible RGB inputs on NVIDIA CUDA use GPU Lanczos resize, crop, and normalization before
-encoding. This path retains Pillow's uint8 rounding, model-specific crop
+Several pipelines use GPU Lanczos resize, crop, and normalization for RGB inputs on
+NVIDIA CUDA. This path retains Pillow's uint8 rounding, model-specific crop
 geometry, and the encoder input layout.
 It covers Cosmos3 image/video conditioning, Wan TI2V, FLUX.2/Klein reference
 images, Qwen-Image-Edit 2509/2511 VAE inputs, and RGB conversion in the shared
@@ -36,6 +36,25 @@ not move the learned encoder to CPU. File/image decoding, tokenization, and
 model-specific preprocessing outside these paths are unchanged; video readers
 stop early where only a prefix is required. GPU hardware codecs are not enabled
 by this setting.
+
+### Choosing an RGB resize reference
+
+Each model's preprocessor selects the reference when it calls `mm.resize_rgb`.
+When integrating a model, match its original CPU preprocessing. The required
+`filter` argument selects the interpolation method (e.g. `bilinear`), and
+`reference` selects the pixel values that the GPU must reproduce. All three
+references accept uint8 RGB input.
+
+| Original CPU resize | `reference` | Downsampling and rounding before normalization |
+| --- | --- | --- |
+| Pillow `Image.resize` on an RGB image (`Pillow < 13`) | `"pillow"` | Antialiased. Uses Pillow's weights with 22 fractional bits and rounds to uint8 after each resized axis. |
+| torchvision v2 `functional.resize` on a CPU uint8 tensor with `antialias=True` | `"torchvision"` | Antialiased. Uses torchvision's int16 filter weights and rounds to uint8 after each resized axis. |
+| Single-threaded x86 PyTorch CPU `F.interpolate` on RGB converted to FP32 and divided by 255, with `mode="bilinear"` and `align_corners=False` | `"torch_float"` | Uses `antialias=False` and returns FP32. Optional `round_output_to_uint8_grid=True` rounds once after interpolation to the nearest 1/255, keeping the FP32 dtype. |
+
+For example, Pi0.5 uses `filter="bilinear", reference="torch_float", round_output_to_uint8_grid=True`
+for byte RGB cameras because its original preprocessor rounds the resized pixels before mapping them to `[-1, 1]`.
+Pi0.5 batches same-sized, unmasked RGB cameras across requests on CUDA. On CPU,
+it processes each camera image separately.
 
 ## Choose a request quality tier
 

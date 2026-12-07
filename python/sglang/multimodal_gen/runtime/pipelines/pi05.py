@@ -107,7 +107,14 @@ class Pi05Pipeline(ComposedPipelineBase):
             raise ValueError(
                 "Segmented pi05 actions require SP=1 and CFG parallelism disabled"
             )
-        self.preprocessor = Pi05Preprocessor(pipeline_config)
+        policy = self.get_module("policy_model")
+        paligemma = policy.core_model.paligemma_with_expert.paligemma
+        image_device = (
+            next(paligemma.model.vision_tower.parameters()).device
+            if paligemma is not None
+            else None
+        )
+        self.preprocessor = Pi05Preprocessor(pipeline_config, image_device=image_device)
         self.prefix_cache = VLAPrefixCacheManager(
             max_entries=pipeline_config.prefix_cache_max_entries
         )
