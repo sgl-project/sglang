@@ -75,7 +75,6 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     alloc_verify_window,
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
-    ragged_layout_exceeds_captured_grid,
 )
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
@@ -1012,35 +1011,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             global_tier_num_tokens=batch.global_spec_verify_tier_num_tokens
         )
 
-    def _compact_dp_verify_num_reqs(
-        self, batch: ScheduleBatch, *, dp_tier_num_tokens: Optional[int] = None
-    ) -> Optional[int]:
-        """Return the common request count when target verify can replay a graph."""
-        counts = batch.global_num_tokens
-        runner = self.model_runner.decode_cuda_graph_runner
-        if (
-            # A singleton contains only the local count under attention DP.
-            counts is not None
-            and len(counts) > 1
-            and batch.can_run_decode_cuda_graph
-            and not batch.is_extend_in_batch
-            and runner is not None
-            and runner.ragged_verify_mode
-            and runner.attn_backend.supports_ragged_verify_graph
-            and runner.capture_hidden_mode >= CaptureHiddenMode.FULL
-        ):
-            num_reqs = max(counts)
-            if num_reqs > 0 and not ragged_layout_exceeds_captured_grid(
-                num_reqs=num_reqs,
-                verify_num_draft_tokens=self.verify_num_draft_tokens,
-                model_runner=self.model_runner,
-                tier_tokens_hint=dp_tier_num_tokens,
-            ):
-                return num_reqs
-        # Without a common tier, target verify uses the uniform eager path.
-        batch.can_run_decode_cuda_graph = False
-        return None
-
     def _decode_idle_result(
         self,
         *,
@@ -1100,7 +1070,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         global_num_reqs = (
             max(batch.global_num_tokens)
-            if self._draft_is_moe
+            if (self._draft_is_moe or self._compact_attention_dp)
             and get_parallel().attn_dp_enabled
             and batch.global_num_tokens is not None
             else None
@@ -1219,22 +1189,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
 
-        dp_tier_num_tokens = self._dp_verify_tier_num_tokens(batch)
-        if self._compact_attention_dp:
-            global_num_reqs = self._compact_dp_verify_num_reqs(
-                batch, dp_tier_num_tokens=dp_tier_num_tokens
-            )
-        layout = None
-        if not self._compact_attention_dp or global_num_reqs is not None:
-            layout = self._verify_planner.schedule_layout(
-                req_pool_indices=batch.req_pool_indices,
-                prefix_lens=prefix_lens,
-                device=device,
-                confidence=confidence,
-                budget=verify_token_budget,
-                global_num_reqs=global_num_reqs,
-                dp_tier_num_tokens=dp_tier_num_tokens,
-            )
+        layout = self._verify_planner.schedule_layout(
+            req_pool_indices=batch.req_pool_indices,
+            prefix_lens=prefix_lens,
+            device=device,
+            confidence=confidence,
+            budget=verify_token_budget,
+            global_num_reqs=global_num_reqs,
+            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+        )
         run_compact = self._verify_planner.should_run_compact(layout=layout)
 
         verify_ids_2d = proposal.verify_ids
@@ -1458,7 +1421,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
-            dp_tier_num_tokens=dp_tier_num_tokens,
+            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
         )
 
         next_draft_input = make_next_draft_input(
