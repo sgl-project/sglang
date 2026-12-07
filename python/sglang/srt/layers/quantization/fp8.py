@@ -3618,6 +3618,46 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_block_shape=self.w2_weight_block_size,
         )
 
+    def get_deep_gemm_quant_info(self, layer: torch.nn.Module) -> DeepGemmMoeQuantInfo:
+        w13_weight = layer.w13_weight
+        w2_weight = layer.w2_weight
+
+        if self.block_quant:
+            block_shape = self.quant_config.weight_block_size
+            w13_scale = layer.w13_weight_scale_inv
+            w2_scale = layer.w2_weight_scale_inv
+        else:
+            # Convert per-tensor quant to per-block quant by repeating scales for forward_deepgemm
+            scale_block_size = 128
+            block_shape = [scale_block_size, scale_block_size]
+            w13_scale_n = (w13_weight.shape[1] - 1) // scale_block_size + 1
+            w13_scale_k = (w13_weight.shape[2] - 1) // scale_block_size + 1
+            w13_scale = (
+                layer.w13_weight_scale.unsqueeze(1)
+                .repeat_interleave(w13_scale_n, dim=1)
+                .unsqueeze(2)
+                .repeat_interleave(w13_scale_k, dim=2)
+            )
+            w2_scale_n = (w2_weight.shape[1] - 1) // scale_block_size + 1
+            w2_scale_k = (w2_weight.shape[2] - 1) // scale_block_size + 1
+            w2_scale = (
+                layer.w2_weight_scale.unsqueeze(1)
+                .repeat_interleave(w2_scale_n, dim=1)
+                .unsqueeze(2)
+                .repeat_interleave(w2_scale_k, dim=2)
+            )
+        return DeepGemmMoeQuantInfo(
+            w13_weight=w13_weight,
+            w2_weight=w2_weight,
+            use_fp8=True,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
+            block_shape=block_shape,
+            w2_block_shape=self.w2_weight_block_size,
+            is_fp4_experts=self.is_fp4_expert,
+            use_mxfp8=self.use_mxfp8,
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -3804,44 +3844,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 ),
             )
         elif self.runner.runner_backend.is_deep_gemm():
-            w13_weight = layer.w13_weight
-            w2_weight = layer.w2_weight
-
-            if self.block_quant:
-                block_shape = self.quant_config.weight_block_size
-                w13_scale = layer.w13_weight_scale_inv
-                w2_scale = layer.w2_weight_scale_inv
-            else:
-                # Convert per-tensor quant to per-block quant by repeating scales for forward_deepgemm
-                scale_block_size = 128
-                block_shape = [scale_block_size, scale_block_size]
-                w13_scale_n = (w13_weight.shape[1] - 1) // scale_block_size + 1
-                w13_scale_k = (w13_weight.shape[2] - 1) // scale_block_size + 1
-                w13_scale = (
-                    layer.w13_weight_scale.unsqueeze(1)
-                    .repeat_interleave(w13_scale_n, dim=1)
-                    .unsqueeze(2)
-                    .repeat_interleave(w13_scale_k, dim=2)
-                )
-                w2_scale_n = (w2_weight.shape[1] - 1) // scale_block_size + 1
-                w2_scale_k = (w2_weight.shape[2] - 1) // scale_block_size + 1
-                w2_scale = (
-                    layer.w2_weight_scale.unsqueeze(1)
-                    .repeat_interleave(w2_scale_n, dim=1)
-                    .unsqueeze(2)
-                    .repeat_interleave(w2_scale_k, dim=2)
-                )
-            quant_info = DeepGemmMoeQuantInfo(
-                w13_weight=w13_weight,
-                w2_weight=w2_weight,
-                use_fp8=True,
-                w13_scale=w13_scale,
-                w2_scale=w2_scale,
-                block_shape=block_shape,
-                w2_block_shape=self.w2_weight_block_size,
-                is_fp4_experts=self.is_fp4_expert,
-                use_mxfp8=self.use_mxfp8,
-            )
+            quant_info = self.get_deep_gemm_quant_info(layer)
         elif (
             self.runner.runner_backend.is_flashinfer_trtllm()
             or self.runner.runner_backend.is_flashinfer_trtllm_routed()
