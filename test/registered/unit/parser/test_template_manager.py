@@ -218,6 +218,52 @@ def test_guard_and_filter_default_precedence(initializer, guard_first):
         assert rendered.render(enable_thinking=override) == str(override)
 
 
+@pytest.mark.parametrize("first_default", [False, True])
+@pytest.mark.parametrize(
+    "later_guard",
+    [
+        "{% if not enable_thinking is defined %}SET{% endif %}",
+        "{% if enable_thinking is undefined %}SET{% endif %}",
+        "{% if enable_thinking is defined %}{% else %}SET{% endif %}",
+    ],
+)
+def test_first_missing_value_guard_wins(first_default, later_guard):
+    template = (
+        "{% if enable_thinking is not defined %}{% set enable_thinking = "
+        + str(first_default).lower()
+        + " %}{% endif %}"
+        + later_guard.replace(
+            "SET", "{% set enable_thinking = " + str(not first_default).lower() + " %}"
+        )
+        + "{{ enable_thinking }}"
+    )
+    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=first_default
+    )
+    rendered = jinja2.Template(template)
+    assert rendered.render() == str(first_default)
+    for override in (False, True):
+        assert rendered.render(enable_thinking=override) == str(override)
+
+
+@pytest.mark.parametrize(
+    "later_write",
+    [
+        "SET",
+        "{% if tools %}SET{% endif %}",
+        "{% if other is not defined %}SET{% endif %}",
+        "{% if tools %}{% if enable_thinking is not defined %}SET{% endif %}{% endif %}",
+        "{% if enable_thinking is defined %}{% elif tools %}{% else %}SET{% endif %}",
+    ],
+)
+def test_later_competing_guard_is_not_an_initializer(later_write):
+    template = (
+        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
+        + later_write.replace("SET", "{% set enable_thinking = true %}")
+    )
+    assert detect_reasoning_pattern(template) == (False, None)
+
+
 @pytest.mark.parametrize(
     "expression",
     [
@@ -341,6 +387,12 @@ def test_guarded_default_rejects_ambiguous_elif(template):
             "poolside_v1",
         ),
         (_MIMO_TEMPLATE, "mimo", "mimo"),
+        (
+            "{% set keep_all_reasoning = keep_all_reasoning | default(false) %}"
+            "Custom assistant.\n" + _XML_TOOL_CALL_BLOCK,
+            "mimo",
+            "mimo",
+        ),
         ("<think></think>", "qwen3", "qwen"),
         (_XML_TOOL_CALL_BLOCK, "qwen3", "qwen3_coder"),
     ],

@@ -234,6 +234,7 @@ def _get_guarded_toggle_default(
             for child in reversed(list(_generation_statements(node.iter_child_nodes())))
         )
     # Unrelated conditional branches cannot establish a default for every request.
+    missing_branches = []
     for node in guards:
         missing = _is_missing_test(node.test, param)
         if missing is None:
@@ -242,7 +243,8 @@ def _get_guarded_toggle_default(
         if missing_branch is node.else_ and node.elif_:
             # An intervening condition may intercept an undefined value.
             continue
-        missing_branch = list(_generation_statements(missing_branch))
+        missing_branches.append(list(_generation_statements(missing_branch)))
+    for guard_index, missing_branch in enumerate(missing_branches):
         defaults = [
             assignment
             for assignment in assignments
@@ -278,6 +280,12 @@ def _get_guarded_toggle_default(
                         and (
                             _get_toggle_default_filter(other.node, param) is not None
                             or _is_preserving_conditional(other.node, param)
+                            # Later missing-value guards cannot run after initialization.
+                            or any(
+                                other is statement
+                                for branch in missing_branches[guard_index + 1 :]
+                                for statement in branch
+                            )
                         )
                     )
                 )
@@ -580,8 +588,8 @@ def _is_poolside_v1(ctx):
 
 def _is_mimo(ctx):
     # A newly detected default-off toggle alone does not identify MiMo.
-    return ctx.has_text(
-        "You are MiMo"
+    return (
+        ctx.has_text("You are MiMo") or ctx.has_text("keep_all_reasoning")
     ) and ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=False
     )
