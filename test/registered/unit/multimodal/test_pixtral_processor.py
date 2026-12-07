@@ -56,7 +56,6 @@ class TestPixtralProcessor(CustomTestCase):
         processor._img_break_id = 12
         processor._img_end_id = 13
         processor._grid_token_ids = {10, 12, 13}
-        processor._non_img_grid_token_ids = (12, 13)
         processor.image_token = "[IMG]"
         processor.mm_tokens = MagicMock()
         processor._mistral_common_image_encoder = None
