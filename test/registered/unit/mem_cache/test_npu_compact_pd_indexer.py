@@ -2,15 +2,17 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.disaggregation import register_npu_indexer_state
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache import kv_cache_configurator as config
 from sglang.srt.mem_cache.pool_host import mla
@@ -93,6 +95,8 @@ class TestNPUCompactPDIndexer(CustomTestCase):
         *,
         flag=True,
         role="prefill",
+        dtype=torch.bfloat16,
+        backend="mooncake",
         hicache=True,
         arch35=False,
         draft=False,
@@ -115,7 +119,9 @@ class TestNPUCompactPDIndexer(CustomTestCase):
             patch.object(
                 config,
                 "get_disagg",
-                return_value=SimpleNamespace(disaggregation_mode=role),
+                return_value=SimpleNamespace(
+                    disaggregation_mode=role, disaggregation_transfer_backend=backend
+                ),
             ),
             patch.object(
                 config,
@@ -131,7 +137,24 @@ class TestNPUCompactPDIndexer(CustomTestCase):
                 return_value=arch35,
             ),
         ):
-            return config._should_elide_dsa_index_k(is_draft_worker=draft)
+            return config._should_elide_dsa_index_k(
+                is_draft_worker=draft, kv_cache_dtype=dtype
+            )
+
+    def test_arch35_fp8_keeps_upstream_pd_layout_with_either_flag(self):
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                args = dict(
+                    flag=flag, arch35=True, dtype=torch.float8_e4m3fn, hicache=False
+                )
+                self.assertTrue(self.enabled(**args, role="decode"))
+                self.assertTrue(self.enabled(**args, role="prefill", pp=2))
+                self.assertFalse(self.enabled(**args, role="decode", pp=2))
+                self.assertFalse(
+                    self.enabled(**args, role="prefill", pp=2, backend="ascend")
+                )
+                self.assertFalse(self.enabled(**args, dcp=2))
+                self.assertFalse(self.enabled(**{**args, "hicache": True}))
 
     def test_opt_in_enables_both_pd_roles(self):
         for role in ("prefill", "decode"):
@@ -174,12 +197,19 @@ class TestNPUCompactPDIndexer(CustomTestCase):
             )
         pointers, lengths, row_bytes = pool.get_contiguous_buf_infos()
         layers = pool.get_kv_layer_ids()
-        self.assertEqual(len(pointers), 19)
+        state_ptrs, state_lengths, state_row_bytes = pool.get_state_buf_infos()
+        self.assertEqual(len(pointers), 16)
+        self.assertEqual(len(state_ptrs), 3)
+        self.assertEqual(len(state_lengths), len(state_ptrs))
+        self.assertEqual(pool.get_state_layer_ids(), [0, 3, 6])
         self.assertEqual(len(lengths), len(layers))
-        self.assertEqual(layers, list(range(8)) * 2 + [0, 3, 6])
+        self.assertEqual(layers, list(range(8)) * 2)
         self.assertEqual(pool.index_k_buffer.shape[0], 3)
         self.assertEqual(pool._mla_buffer_info().buffers.index_layer_indices, (0, 3, 6))
-        self.assertEqual(sum(row_bytes), 128 * (8 * (512 + 64) * 2 + 3 * 128 * 2))
+        self.assertEqual(
+            sum(row_bytes) + sum(state_row_bytes),
+            128 * (8 * (512 + 64) * 2 + 3 * 128 * 2),
+        )
         for layer, slot in ((0, 0), (3, 1), (6, 2)):
             self.assertEqual(
                 pool.get_index_k_buffer(layer).data_ptr(),
@@ -228,34 +258,41 @@ class TestNPUCompactPDIndexer(CustomTestCase):
             num_hidden_layers=8,
             storage=storage,
         )
-        self.assertEqual(ids, list(range(8)) * 2 + [0, 3, 6] + list(range(8, 16)) * 3)
+        self.assertEqual(ids, list(range(8)) * 2 + list(range(8, 16)) * 2)
         self.assertEqual(
             build_transfer_entry_pairs(ids, ids, len(ids), len(ids)),
             list(enumerate(range(len(ids)))),
         )
-        dense = draft.get_kv_layer_ids()
+        # NPU index-K is replicated DSA state, independent of token KV.
+        add = Mock()
+        register_npu_indexer_state(add, target, draft, total_kv_layers=8)
+        add.assert_called_once()
+        state, ptrs, lengths, strides = add.call_args.args
+        self.assertEqual(state, StateType.DSA)
+        expected = [0, 3, 6] + list(range(8, 16))
+        self.assertEqual(add.call_args.kwargs["layer_ids"], expected)
+        for field, target_part, draft_part in zip(
+            (ptrs, lengths, strides),
+            target.get_state_buf_infos(),
+            draft.get_state_buf_infos(),
+        ):
+            self.assertEqual(field, target_part + draft_part)
+        dense = draft.get_state_layer_ids()
+        compact = target.get_state_layer_ids()
         with self.assertRaisesRegex(RuntimeError, "missing a transfer entry"):
-            build_transfer_entry_pairs(
-                dense,
-                target.get_kv_layer_ids(),
-                len(dense),
-                len(target.get_kv_layer_ids()),
-            )
+            build_transfer_entry_pairs(dense, compact, len(dense), len(compact))
 
     def test_packed_registration_has_no_empty_value_entries(self):
-        pool = NPUMLATokenToKVPool.__new__(NPUMLATokenToKVPool)
-        pool.start_layer = 2
-        pool.layer_num = 3
-        pool.indexer_layer_ids = (2, 4)
-        pool.is_draft_worker = False
-        pool.k_buffer = torch.empty(3, 1)
-        pool.v_buffer = torch.empty(0)
-        pool.index_head_dim = 128
-        pool.index_k_buffer = torch.empty(2, 1)
-        pool.index_k_scale_buffer = torch.empty(2, 1)
-        pool.use_combined_kv_buffer = False
-        pool.dsa_kv_cache_store_c8 = True
-        self.assertEqual(pool.get_kv_layer_ids(), [2, 3, 4, 2, 4, 2, 4])
+        pool = self.build_pool(dtype=torch.int8)
+        self.assertEqual(pool.get_kv_layer_ids(), list(range(8)))
+        self.assertEqual(pool.get_state_layer_ids(), [0, 3, 6] * 2)
+        for infos, count in (
+            (pool.get_contiguous_buf_infos(), 8),
+            (pool.get_state_buf_infos(), 6),
+        ):
+            for field in infos:
+                self.assertEqual(len(field), count)
+                self.assertTrue(all(field))
 
     def test_l2_backup_and_restore_preserve_compact_rows(self):
         def exchange(backup, **kwargs):

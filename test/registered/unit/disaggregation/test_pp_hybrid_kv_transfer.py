@@ -4,10 +4,8 @@ hybrid-linear models and NPU MLA pools."""
 import unittest
 from types import SimpleNamespace
 
-import numpy as np
 import torch
 
-from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
@@ -25,8 +23,6 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.runtime_context import get_memory, publish, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.mori_stub import mori_stub
@@ -254,56 +250,6 @@ class _RecordingKVManager:
     def _record(self, session, blocks):
         self.blocks.extend(blocks)
         return 0
-
-
-class TestCompactNPUIndexerTransfer(CustomTestCase):
-    def test_both_transports_use_the_published_compact_entry_order(self):
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        self.addCleanup(reset_context)
-        source_ids = [0, 1, 2, 0, 1, 2, 0, 2]
-        destination_ids = [0, 2, 1, 0, 2, 1, 0, 2, 3, 3, 3]
-        source_ptrs = [1000 + i * 100 for i in range(len(source_ids))]
-        destination_ptrs = [10000 + i * 100 for i in range(len(destination_ids))]
-        lengths = [10] * 6 + [4] * 2
-        for transport in (MooncakeKVManager, AscendKVManager):
-            with self.subTest(transport=transport.__name__):
-                manager = _RecordingKVManager(prefill_start_layer=0, pp_size=1)
-                manager.attach(
-                    kv=source_ptrs, peer_kv=destination_ptrs, sessions=("peer",)
-                )
-                manager.is_mla_backend = True
-                manager.kv_args.kv_data_ptrs = source_ptrs
-                manager.kv_args.kv_item_lens = lengths
-                manager.kv_args.kv_layer_ids = source_ids
-                manager._validate_envelope_kv_layout = (
-                    MooncakeKVManager._validate_envelope_kv_layout.__get__(manager)
-                )
-                manager._send_kvcache_generic = (
-                    MooncakeKVManager._send_kvcache_generic.__get__(manager)
-                )
-                with get_memory().override(enable_unified_memory=False):
-                    result = transport.send_kvcache(
-                        manager,
-                        "peer",
-                        np.array([1], dtype=np.int32),
-                        destination_ptrs,
-                        np.array([2], dtype=np.int32),
-                        None,
-                        dst_layer_ids=destination_ids,
-                    )
-                self.assertEqual(result, 0)
-                order = [0, 2, 1, 3, 5, 4, 6, 7]
-                self.assertEqual(
-                    manager.blocks,
-                    [
-                        (
-                            source_ptrs[i] + lengths[i],
-                            destination_ptrs[j] + 2 * lengths[i],
-                            lengths[i],
-                        )
-                        for i, j in enumerate(order)
-                    ],
-                )
 
 
 class TestMambaSlotTransfer(CustomTestCase):
@@ -598,6 +544,19 @@ class TestNpuMlaLayerMetadata(CustomTestCase):
                 len(draft.get_contiguous_buf_infos()[0]) if draft is not None else 0
             ),
             num_hidden_layers=8,
+        )
+
+    def test_compact_indexer_pairs_as_state_separately_from_token_kv(self):
+        pool = _npu_mla_pool(
+            2, 3, fp8=True, indexer_layer_ids=(2, 4), indexer_scale=True
+        )
+        self.assertEqual(self._ids(pool), [2, 3, 4])
+        ids = pool.get_state_layer_ids()
+        self.assertEqual(ids, [2, 4, 2, 4])
+        peer = [0, 2, 4, 0, 2, 4]
+        self.assertEqual(
+            build_transfer_entry_pairs(ids, peer, len(ids), len(peer)),
+            [(0, 1), (1, 2), (2, 4), (3, 5)],
         )
 
     def test_owner_ids_follow_registered_groups(self):
