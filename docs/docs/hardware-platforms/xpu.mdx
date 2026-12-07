@@ -450,10 +450,14 @@ A quantized KV cache is refused for DCP on this backend whatever the attention
 architecture, so `--kv-cache-dtype` has to resolve to fp16 or bf16 (bf16 for
 DSA).
 
-DCP needs XPU graph capture off, which is its default. What blocks capture is the
-per-forward DCP metadata: it reads the local sequence lengths back to the host to
-size the sharded page table, so there is no capture/replay path for it yet. The
-collectives themselves are no longer the obstacle --- on torch 2.14.0+xpu
+DCP needs XPU graph capture off, which is its default. What blocks capture is
+that the per-forward DCP metadata is never built on a capture path:
+`_init_forward_metadata_dcp` is reached only from the eager
+`init_forward_metadata`, and neither `init_forward_metadata_out_graph` nor
+`init_forward_metadata_in_graph` builds it. A captured graph would replay with no
+DCP metadata at all, which is wrong output rather than an error, so the
+configuration is refused instead. The collectives themselves are no longer the
+obstacle --- on torch 2.14.0+xpu
 `all_gather`, `all_reduce`, `reduce_scatter` and `all_to_all_single` all capture
 and replay correctly, where `all_to_all_single` used to fail with "Graph nodes
 cannot depend on events from outside the graph".
