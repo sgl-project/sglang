@@ -157,7 +157,8 @@ ensure_httpx() {
 # What this job runs on: the image and its pinned components (commits for the
 # ones built from source), then every pip package. Never fails the job.
 print_env() {
-  docker exec -e CI_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CI_CONTAINER_NAME")" "$CI_CONTAINER_NAME"     python3 /sglang-checkout/python/sglang/test/amd/env_probe.py || true
+  docker exec -e CI_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CI_CONTAINER_NAME")" "$CI_CONTAINER_NAME" \
+    python3 /sglang-checkout/python/sglang/test/amd/env_probe.py || true
   echo "::group::pip list"
   docker exec "$CI_CONTAINER_NAME" pip list || true
   echo "::endgroup::"
