@@ -524,7 +524,7 @@ sgl-eval run gsm8k \\
       commands: { python: command } };
   },
 
-  npuRouterCommand: "sgl-router \\\n  --model-id GLM-5.3-Flash \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}} \\\n  --policy round_robin \\\n  --request-timeout-secs 7200 \\\n  --stale-request-timeout-secs 7200",
+  npuRouterCommand: "sgl-router \\\n  --model-id GLM-5.3-Flash \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}} \\\n  --request-timeout-secs 7200 \\\n  --stale-request-timeout-secs 7200",
 
   npuPdRecipes: [
     {

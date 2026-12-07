@@ -291,7 +291,8 @@ class TestDeclaredParts(CustomTestCase):
         from unittest.mock import patch
 
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
             InsertParams,
@@ -416,7 +417,8 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_decode_retires_each_declared_window(self):
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
@@ -525,7 +527,8 @@ class TestDeclaredParts(CustomTestCase):
         window is due, and the prefill shield holds every window's rows below
         it, not only the first window's."""
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
@@ -1859,7 +1862,7 @@ class TestDeclaredParts(CustomTestCase):
                             a.free_full(ids[:16])
                             a.free(ids[16:])
                         else:
-                            from sglang.srt.managers.schedule_batch import ReqKvInfo
+                            from sglang.srt.managers.req import ReqKvInfo
 
                             storage.requests.req_to_token[0, :32] = ids
                             kv = ReqKvInfo(req_pool_idx=0)
@@ -2102,7 +2105,7 @@ class TestDeclaredParts(CustomTestCase):
                     cache.dec_lock_ref(node, receipt.to_dec_params())
 
     def test_host_match_keeps_each_window_restore_length(self):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
         from sglang.srt.mem_cache.base_prefix_cache import MatchResult
         from sglang.srt.mem_cache.storage_prefetch import (
             StagedPrefetchPlan,

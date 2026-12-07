@@ -846,19 +846,6 @@ class MiniCPMBaseModel(nn.Module):
 
         return resampler.to(device=get_device(), dtype=torch.get_default_dtype())
 
-    def get_vision_embedding(
-        self,
-        pixel_values: List[torch.Tensor],
-        patch_attn_mask: Optional[torch.Tensor] = None,
-        tgt_sizes: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        vision_embedding = self.vpm(
-            pixel_values,
-            patch_attention_mask=patch_attn_mask,
-            tgt_sizes=tgt_sizes,
-        )
-        return vision_embedding
-
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
             result = torch.cat([item.feature for item in items])
@@ -1279,19 +1266,6 @@ class MiniCPMV4_6(MiniCPMBaseModel):
             )
         return merger.to(device=get_device(), dtype=torch.get_default_dtype())
 
-    def get_vision_embedding(
-        self,
-        pixel_values: List[torch.Tensor],
-        patch_attn_mask: Optional[torch.Tensor] = None,
-        tgt_sizes: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        hidden, _ = self.vpm(
-            pixel_values,
-            patch_attention_mask=patch_attn_mask,
-            target_sizes=tgt_sizes,
-        )
-        return hidden
-
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
             result = torch.cat([item.feature for item in items])
@@ -1487,12 +1461,20 @@ class MiniCPMV:
 
     minicpmv: nn.Module
 
+    # 4.6/4.7 nest a Qwen3.5 config (dense or MoE) under ``text_config``;
+    # older versions are dense, for which the Qwen3.5 hooks fuse nothing.
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        # 4.6/4.7 nest a Qwen3.5 config (dense or MoE) under ``text_config``;
-        # older versions are dense, for which the Qwen3.5 gate answers None.
         return Qwen3_5ForCausalLM.shared_experts_fusion_disable_reason(
             getattr(hf_config, "text_config", hf_config), quant_config
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen3_5ForCausalLM.num_fusable_shared_experts(
+            getattr(hf_config, "text_config", hf_config)
         )
 
     def __init__(
@@ -1529,6 +1511,13 @@ class MiniCPMV:
         if name == "minicpmv":
             return None
         return getattr(self.minicpmv, name)
+
+    def __setattr__(self, name, value):
+        # eval() returns the inner model, so attributes the loader sets must land on it.
+        if name in ("minicpmv", "config"):
+            super().__setattr__(name, value)
+        else:
+            setattr(self.minicpmv, name, value)
 
     def __call__(self, *args, **kwargs):
         return self.minicpmv(*args, **kwargs)
