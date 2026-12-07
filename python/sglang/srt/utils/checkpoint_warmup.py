@@ -1,0 +1,169 @@
+"""Read a local checkpoint into the OS page cache while the server starts up.
+
+The launcher and the scheduler spend tens of seconds importing and resolving
+arguments before the loader opens the first shard. Reading the shards in the
+background during that time turns the loader's disk reads into page-cache hits.
+Reads release the GIL, so the imports are not slowed. Best effort: any failure
+skips the warmup and leaves loading as it was.
+"""
+
+from __future__ import annotations
+
+import atexit
+import glob
+import json
+import logging
+import os
+import queue
+import stat
+import threading
+
+logger = logging.getLogger(__name__)
+
+_BLOCK_BYTES = 16 * 1024 * 1024
+_NUM_READERS = 8
+# Leave the page cache room for everything else the start needs; arbitrary.
+_MAX_FRACTION_OF_AVAILABLE_MEMORY = 0.5
+# Shared storage is left to --weight-loader-prefetch-checkpoints, which splits
+# the reads across ranks; a whole-checkpoint read per node is unmeasured there.
+_SHARED_FILESYSTEMS = frozenset(
+    (
+        "nfs",
+        "nfs4",
+        "lustre",
+        "cifs",
+        "smb3",
+        "ceph",
+        "glusterfs",
+        "beegfs",
+        "gpfs",
+        "wekafs",
+        "9p",
+        "virtiofs",
+    )
+)
+
+
+def maybe_start_checkpoint_warmup(server_args) -> bool:
+    """Warm the page cache for a plain safetensors checkpoint on a local disk."""
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_DISABLE_CHECKPOINT_WARMUP.get():
+        return False
+    if server_args.load_format not in ("auto", "safetensors"):
+        return False
+    # These modes own the reads: the rank-aware prefetch, the overlapped
+    # startup load with its own prefetch, and weights served by the cache daemon.
+    if (
+        server_args.weight_loader_prefetch_checkpoints
+        or server_args.startup_weight_load_mode == "overlap"
+        or server_args.weight_cache_mode != "off"
+    ):
+        return False
+    try:
+        return _start_checkpoint_warmup(server_args.model_path)
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        logger.debug("Checkpoint warmup skipped: %s", error)
+        return False
+
+
+def _mount_table() -> list[tuple[str, str]]:
+    """(mount point, filesystem type), longest mount point first."""
+    mounts = []
+    with open("/proc/self/mounts") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) >= 3:
+                mounts.append((fields[1].replace("\\040", " "), fields[2]))
+    return sorted(mounts, key=lambda mount: len(mount[0]), reverse=True)
+
+
+def _filesystem_type(path: str, mounts: list[tuple[str, str]]) -> str | None:
+    path = os.path.realpath(path)
+    for mount, fs_type in mounts:
+        if path == mount or path.startswith(mount.rstrip("/") + "/"):
+            return fs_type
+    return None
+
+
+def _is_shared_filesystem(fs_type: str | None) -> bool:
+    return fs_type is not None and (
+        fs_type in _SHARED_FILESYSTEMS or fs_type.startswith("fuse")
+    )
+
+
+def _checkpoint_shards(model_dir: str) -> list[str]:
+    """The regular ``*.safetensors`` files the loader would open.
+
+    Index entries count only when they name such a file in ``model_dir``.
+    """
+    on_disk = set(glob.glob(os.path.join(model_dir, "*.safetensors")))
+    index_path = os.path.join(model_dir, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path) as f:
+            listed = set(json.load(f)["weight_map"].values())
+        on_disk &= {os.path.join(model_dir, name) for name in listed}
+    return sorted(path for path in on_disk if stat.S_ISREG(os.stat(path).st_mode))
+
+
+def _read_through(path: str, cancel: threading.Event) -> None:
+    # O_NONBLOCK keeps a shard swapped for a FIFO after the listing from
+    # blocking the open; the fstat check then refuses anything but a regular file.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb", buffering=0) as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        buffer = bytearray(_BLOCK_BYTES)
+        while not cancel.is_set() and f.readinto(buffer):
+            pass
+
+
+def _reader(shards: queue.SimpleQueue, cancel: threading.Event) -> None:
+    while not cancel.is_set():
+        try:
+            path = shards.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            _read_through(path, cancel)
+        except OSError as error:
+            logger.debug("Checkpoint warmup read of %s failed: %s", path, error)
+
+
+def _start_checkpoint_warmup(model_path: str) -> bool:
+    """Start reading ``model_path``'s safetensors shards in daemon threads.
+
+    Skipped for a non-local path or any shard on shared storage (symlinked
+    shards are checked where they resolve), or when the shards exceed half of
+    the memory the container may still use, so the warmup cannot evict itself
+    before the loader runs.
+    """
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+
+    if not os.path.isdir(model_path):
+        return False
+    shards = _checkpoint_shards(model_path)
+    if not shards:
+        return False
+    mounts = _mount_table()
+    if any(_is_shared_filesystem(_filesystem_type(p, mounts)) for p in shards):
+        return False
+    total = sum(os.path.getsize(path) for path in shards)
+    if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
+        return False
+
+    pending: queue.SimpleQueue = queue.SimpleQueue()
+    for path in shards:
+        pending.put(path)
+    # Daemon threads and a cancel flag set at exit: a launcher that fails while
+    # the disk is still being read exits without waiting for the remaining shards.
+    cancel = threading.Event()
+    atexit.register(cancel.set)
+    for i in range(min(_NUM_READERS, len(shards))):
+        threading.Thread(
+            target=_reader,
+            args=(pending, cancel),
+            name=f"checkpoint-warmup-{i}",
+            daemon=True,
+        ).start()
+    return True

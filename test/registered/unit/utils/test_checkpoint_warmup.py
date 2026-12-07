@@ -1,0 +1,162 @@
+"""Unit tests for srt/utils/checkpoint_warmup.py -- no GPU, no model loading."""
+
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from sglang.srt.utils import checkpoint_warmup as cw
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(1.0, "base-a-test-cpu")
+
+_LOCAL_MOUNTS = [("/", "ext4")]
+
+
+def _server_args(model_path, **overrides):
+    args = dict(
+        model_path=model_path,
+        load_format="auto",
+        weight_loader_prefetch_checkpoints=False,
+        startup_weight_load_mode="serial",
+        weight_cache_mode="off",
+    )
+    args.update(overrides)
+    return SimpleNamespace(**args)
+
+
+class TestCheckpointWarmup(CustomTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = self._tmp.name
+        for name in ("a.safetensors", "b.safetensors"):
+            with open(os.path.join(self.dir, name), "wb") as f:
+                f.write(b"x" * 1024)
+        self._write_index({"w1": "a.safetensors", "w2": "b.safetensors"})
+        patches = [
+            mock.patch.object(cw, "_mount_table", lambda: _LOCAL_MOUNTS),
+            mock.patch(
+                "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
+                lambda: 1 << 40,
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_index(self, weight_map):
+        with open(os.path.join(self.dir, "model.safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": weight_map}, f)
+
+    def _start(self, **overrides):
+        return cw.maybe_start_checkpoint_warmup(_server_args(self.dir, **overrides))
+
+    def test_modes_that_own_loading_skip(self):
+        """Prefetch, overlapped load and the weight cache own the reads; warm only otherwise."""
+        self.assertTrue(self._start())
+        self.assertFalse(self._start(weight_loader_prefetch_checkpoints=True))
+        self.assertFalse(self._start(startup_weight_load_mode="overlap"))
+        self.assertFalse(self._start(weight_cache_mode="client"))
+        self.assertFalse(self._start(weight_cache_mode="daemon"))
+        self.assertFalse(self._start(load_format="pt"))
+
+    def test_index_entries_outside_the_shards_are_ignored(self):
+        """Only regular *.safetensors files in the directory are read."""
+        with open(os.path.join(self.dir, "notes.txt"), "wb") as f:
+            f.write(b"x")
+        self._write_index(
+            {"w1": "a.safetensors", "w2": "notes.txt", "w3": "../outside.safetensors"}
+        )
+        self.assertEqual(
+            cw._checkpoint_shards(self.dir), [os.path.join(self.dir, "a.safetensors")]
+        )
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_fifo_shard_is_not_read(self):
+        """A FIFO named like a shard is neither listed nor able to block a read."""
+        fifo = os.path.join(self.dir, "b.safetensors")
+        os.unlink(fifo)
+        os.mkfifo(fifo)
+        self.assertNotIn(fifo, cw._checkpoint_shards(self.dir))
+        done = threading.Event()
+        threading.Thread(
+            target=lambda: (cw._read_through(fifo, threading.Event()), done.set()),
+            daemon=True,
+        ).start()
+        self.assertTrue(done.wait(5), "reading a FIFO shard blocked")
+
+    def test_shard_symlinked_onto_shared_storage_skips(self):
+        """The check uses where each shard resolves, not the model directory."""
+        target_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, target_dir)
+        target = os.path.join(target_dir, "b.safetensors")
+        os.replace(os.path.join(self.dir, "b.safetensors"), target)
+        os.symlink(target, os.path.join(self.dir, "b.safetensors"))
+        mounts = [(os.path.realpath(target_dir), "nfs4"), ("/", "ext4")]
+        with mock.patch.object(cw, "_mount_table", lambda: mounts):
+            self.assertFalse(self._start())
+
+    def test_shard_vanishing_before_sizing_does_not_raise(self):
+        real_getsize = os.path.getsize
+
+        def vanished(path):
+            if path.endswith("b.safetensors"):
+                raise FileNotFoundError(path)
+            return real_getsize(path)
+
+        with mock.patch.object(cw.os.path, "getsize", vanished):
+            self.assertFalse(self._start())
+
+    def test_cancel_stops_readers_between_blocks(self):
+        """A set cancel flag stops a reader before it reads the next block."""
+        reads = []
+        cancel = threading.Event()
+
+        class _File:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def readinto(self, buffer):
+                reads.append(1)
+                cancel.set()
+                return len(buffer)
+
+        with (
+            mock.patch.object(cw.os, "fdopen", _File),
+            mock.patch.object(
+                cw.os, "fstat", lambda fd: os.stat(self.dir + "/a.safetensors")
+            ),
+        ):
+            start = time.monotonic()
+            cw._read_through(os.path.join(self.dir, "a.safetensors"), cancel)
+        self.assertEqual(len(reads), 1)
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_readers_are_daemon_threads(self):
+        before = set(threading.enumerate())
+        self.assertTrue(self._start())
+        started = [
+            t
+            for t in threading.enumerate()
+            if t not in before and t.name.startswith("checkpoint-warmup")
+        ]
+        self.assertTrue(all(t.daemon for t in started))
+
+
+if __name__ == "__main__":
+    unittest.main()
