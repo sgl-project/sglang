@@ -67,10 +67,38 @@ class TestAllocExtendJitBounds(CustomTestCase):
                     call = operator.call_args
                     self.assertEqual(call.args[-1], expected_bound)
                     self.assertEqual(call.args[4], allocator.page_size)
-                    self.assertEqual(call.args[5].dtype, torch.int64)
+                    self.assertEqual(call.args[5].dtype, torch.int32)
                     self.assertEqual(out.numel(), length)
                     self.assertEqual(out.dtype, torch.int32)
                     self.assertEqual(allocator.free_pages[0].item(), pages)
+
+    def test_new_operator_receives_exact_token_and_page_counts(self):
+        seen = []
+
+        def alloc_extend_indices(
+            prefix, seq, last_loc, free_pages, page_size, out, length, *, num_new_pages
+        ):
+            seen.append((length, num_new_pages))
+            out.copy_(torch.arange(length, dtype=out.dtype))
+
+        ops = SimpleNamespace(alloc_extend_indices=alloc_extend_indices)
+        allocator = SimpleNamespace(
+            device="cpu",
+            page_size=128,
+            roundup=127,
+            debug_mode=False,
+            free_pages=torch.arange(4),
+        )
+        prefix = torch.tensor([0])
+        seq = torch.tensor([131])
+        with patch.dict(sys.modules, {"sgl_kernel_npu.operators.mem_cache": ops}):
+            out = NPUPagedTokenToKVPoolAllocator.alloc_extend(
+                allocator, prefix, prefix, seq, seq, torch.tensor([-1]), 131, 2
+            )
+
+        self.assertEqual(seen, [(131, 2)])
+        torch.testing.assert_close(out, torch.arange(131, dtype=torch.int32))
+        self.assertEqual(allocator.free_pages.tolist(), [2, 3])
 
 
 if __name__ == "__main__":
