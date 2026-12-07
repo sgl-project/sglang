@@ -549,8 +549,8 @@ def test_tile_encode_graphs_keep_eager_bits():
         return conv(tile.contiguous()).relu()[..., ::4, ::4]
 
     graphs = TileEncodeGraphs()
-    with torch.no_grad():
-        for _ in range(3):
+    for mode in (torch.inference_mode, torch.no_grad, torch.inference_mode):
+        with mode():
             pixels = torch.randn(1, 3, 1, 64, 80, device="cuda")
             tiles = [
                 pixels[..., y : y + 32, x : x + 32]
@@ -561,11 +561,11 @@ def test_tile_encode_graphs_keep_eager_bits():
             actual = graphs.encode(tiles, encode_tile)
             for tile, latent in zip(tiles, actual):
                 assert torch.equal(latent, encode_tile(tile))
-        # One graph set per tile shape: 32x32 and the 32x16 right edge.
-        assert len(graphs.graphs) == 2
-        # Graphs read the weights by address; moved weights drop them.
-        conv.weight.data = conv.weight.data.clone()
-        assert graphs.usable(list(conv.parameters())) and not graphs.graphs
+    # One graph set per tile shape: 32x32 and the 32x16 right edge.
+    assert len(graphs.graphs) == 2
+    # Graphs read the weights by address; moved weights drop them.
+    conv.weight.data = conv.weight.data.clone()
+    assert graphs.usable(list(conv.parameters())) and not graphs.graphs
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

@@ -138,7 +138,9 @@ class TileEncodeGraphs:
             self.pools = [torch.cuda.graph_pool_handle() for _ in range(self.streams)]
         entries = []
         for pool in self.pools:
-            static_tile = tile.clone(memory_format=torch.contiguous_format)
+            # Conditioning may capture in inference mode and feedback replay in no_grad.
+            with torch.inference_mode(False):
+                static_tile = tile.detach().clone(memory_format=torch.contiguous_format)
             graph = torch.cuda.CUDAGraph()
             # thread_local: the MP4 writer thread may use CUDA during capture
             with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
@@ -284,7 +286,8 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         return out.clone()
 
     def _capture_encode_tile(self, pixels):
-        static = pixels.contiguous().clone()
+        with torch.inference_mode(False):
+            static = pixels.detach().clone(memory_format=torch.contiguous_format)
         stream = torch.cuda.Stream(pixels.device)
         stream.wait_stream(torch.cuda.current_stream(pixels.device))
         with torch.cuda.stream(stream):
