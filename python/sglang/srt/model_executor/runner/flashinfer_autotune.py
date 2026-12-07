@@ -721,6 +721,8 @@ def maybe_flashinfer_autotune_extend(
             tuned = prefill_autotune(
                 max(num_tokens, decode_num_tokens or 0), dtype=mr.dtype
             )
+        # Release the tuning buffers before graph capture measures free memory.
+        torch.cuda.empty_cache()
         if tuned:
             return
 

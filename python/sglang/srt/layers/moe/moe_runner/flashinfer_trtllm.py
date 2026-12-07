@@ -350,11 +350,7 @@ def select_trtllm_routed_body(
     method = layer.quant_method
     if not (
         isinstance(method, Mxfp4MoEMethod)
-        and method.use_flashinfer
-        and not method.use_marlin
-        and method._fi_kernel == "trtllm_sm100"
-        and method.flashinfer_mxfp4_moe_precision == "default"
-        and method.moe_runner_config.activation == "situ"
+        and method.uses_trtllm_situ_routed()
         and method.hidden_size == x.shape[-1]
     ) or _flashinfer_lacks_sm107_moe_fixes(x.device):
         return None
@@ -1405,6 +1401,114 @@ class FlashInferTrtllmGenMxfp4MoeQuantInfo(MoeQuantInfo):
     use_cuda_mxfp4_decode_moe: bool = False
 
 
+# MXFP8 activations: one UE8M0 scale per 32 elements; byte 127 encodes 1.0.
+_MXFP8_BLOCK_SIZE = 32
+_UE8M0_ONE = 127
+_TRTLLM_FP4_MOE_OP = "flashinfer::trtllm_fp4_block_scale_moe"
+
+
+# Shared by the runtime SiTU routed call and its prefill autotune:
+# the autotuner keys tactics on these arguments, so both must pass the same ones.
+def _situ_routed_moe_kwargs(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+) -> dict[str, Any]:
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
+
+    return dict(
+        routing_bias=None,
+        gemm1_weights=quant_info.w13_weight,
+        gemm1_weights_scale=quant_info.w13_weight_scale,
+        gemm1_bias=None,
+        gemm1_alpha=quant_info.gemm1_alpha,
+        gemm1_beta=quant_info.gemm1_clamp_limit,
+        gemm1_clamp_limit=None,
+        gemm2_weights=quant_info.w2_weight,
+        gemm2_weights_scale=quant_info.w2_weight_scale,
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=quant_info.global_num_experts,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=quant_info.intermediate_size_per_partition,
+        local_expert_offset=quant_info.local_expert_offset,
+        local_num_experts=quant_info.local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Situ.value,
+    )
+
+
+def _dummy_situ_routed_inputs(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    device = quant_info.w13_weight.device
+    # Fixed seed: every TP rank must tune on identical routing.
+    rng = torch.Generator(device=device).manual_seed(0)
+    expert_ids = torch.topk(
+        torch.rand(
+            num_tokens, quant_info.global_num_experts, generator=rng, device=device
+        ),
+        top_k,
+        dim=1,
+    ).indices.to(torch.int32)
+    weights = torch.full(
+        (num_tokens, top_k), 1.0 / top_k, dtype=torch.bfloat16, device=device
+    )
+    # Packed routing: expert id in the high 16 bits, bf16 weight bits in the low 16.
+    packed_topk = (expert_ids << 16) | (
+        weights.view(torch.int16).to(torch.int32) & 0xFFFF
+    )
+    hidden_size = quant_info.hidden_size
+    hidden_states = torch.zeros(
+        num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device
+    )
+    hidden_states_scale = torch.full(
+        (num_tokens, hidden_size // _MXFP8_BLOCK_SIZE),
+        _UE8M0_ONE,
+        dtype=torch.uint8,
+        device=device,
+    ).view(torch.float8_e4m3fn)
+    output = torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    return packed_topk, hidden_states, hidden_states_scale, output
+
+
+def situ_routed_moe_autotune_skipped() -> bool:
+    from sglang.srt.model_executor.runner.flashinfer_autotune import (
+        get_flashinfer_autotune_skip_ops,
+    )
+
+    return _TRTLLM_FP4_MOE_OP in get_flashinfer_autotune_skip_ops()
+
+
+# Call inside an active FlashInfer autotune context. Packed and (ids,
+# weights) routing share one tactic key, so a single call covers every routing form.
+def tune_situ_routed_moe(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
+) -> bool:
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+
+    if situ_routed_moe_autotune_skipped():
+        return False
+    packed_topk, hidden_states, hidden_states_scale, output = _dummy_situ_routed_inputs(
+        quant_info, num_tokens=num_tokens, top_k=top_k
+    )
+    trtllm_fp4_block_scale_routed_moe(
+        topk_ids=packed_topk,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
+        top_k=top_k,
+        # The runtime call's bucket ceiling, so the tuned buckets are the ones it reads.
+        tune_max_num_tokens=next_power_of_2(num_tokens),
+        output=output,
+        do_finalize=True,
+        enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        **_situ_routed_moe_kwargs(quant_info),
+    )
+    return True
+
+
 def _cuda_mxfp4_decode_moe_mismatch(
     layer: torch.nn.Module,
     activation: str,
@@ -1750,31 +1854,9 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
             defer_finalize = _deferred_finalize_enabled.get()
             result = trtllm_fp4_block_scale_routed_moe(
                 topk_ids=routing,
-                routing_bias=None,
                 hidden_states=x_quant,
                 hidden_states_scale=x_scale,
-                gemm1_weights=quant_info.w13_weight,
-                gemm1_weights_scale=quant_info.w13_weight_scale,
-                gemm1_bias=None,
-                gemm1_alpha=quant_info.gemm1_alpha,
-                gemm1_beta=quant_info.gemm1_clamp_limit,
-                gemm1_clamp_limit=None,
-                gemm2_weights=quant_info.w2_weight,
-                gemm2_weights_scale=quant_info.w2_weight_scale,
-                gemm2_bias=None,
-                output1_scale_scalar=None,
-                output1_scale_gate_scalar=None,
-                output2_scale_scalar=None,
-                num_experts=quant_info.global_num_experts,
                 top_k=routed_top_k,
-                n_group=None,
-                topk_group=None,
-                intermediate_size=quant_info.intermediate_size_per_partition,
-                local_expert_offset=quant_info.local_expert_offset,
-                local_num_experts=quant_info.local_num_experts,
-                routed_scaling_factor=None,
-                routing_method_type=RoutingMethodType.TopK.value,
-                activation_type=ActivationType.Situ.value,
                 tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
                 output=symm_output,
                 do_finalize=not defer_finalize,
@@ -1785,6 +1867,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                     if defer_finalize
                     else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
                 ),
+                **_situ_routed_moe_kwargs(quant_info),
             )
             if defer_finalize:
                 gemm2_out, topk_weights, expanded_idx = result

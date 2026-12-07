@@ -197,6 +197,9 @@ def _get_flashinfer_mxfp4_device_permute_indices(
 
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        FlashInferTrtllmGenMxfp4MoeQuantInfo,
+    )
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
         StandardDispatchOutput,
@@ -1744,9 +1747,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(dispatch_output, quant_info)
 
     def _apply_sm100_trtllm_gen(self, layer, dispatch_output):
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-            FlashInferTrtllmGenMxfp4MoeQuantInfo,
-        )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
 
         routing_bias = layer._situ_routing_bias_bf16
@@ -1761,7 +1761,30 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 routing_bias = correction_bias.to(torch.bfloat16)
                 layer._situ_routing_bias_bf16 = routing_bias
 
-        quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
+        quant_info = self.trtllm_gen_quant_info(layer, routing_bias=routing_bias)
+        return self.runner.run(dispatch_output, quant_info)
+
+    def uses_trtllm_situ_routed(self) -> bool:
+        return (
+            self.use_flashinfer
+            and not self.use_marlin
+            and self._fi_kernel == "trtllm_sm100"
+            and self.flashinfer_mxfp4_moe_precision == "default"
+            and self.moe_runner_config.activation == "situ"
+        )
+
+    def runs_trtllm_situ_routed(self) -> bool:
+        # MegaMoE keeps DeepGEMM-layout weights and never runs the trtllm-gen op.
+        return self.uses_trtllm_situ_routed() and not self.use_mega_moe
+
+    def trtllm_gen_quant_info(
+        self, layer: torch.nn.Module, *, routing_bias: Optional[torch.Tensor] = None
+    ) -> FlashInferTrtllmGenMxfp4MoeQuantInfo:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            FlashInferTrtllmGenMxfp4MoeQuantInfo,
+        )
+
+        return FlashInferTrtllmGenMxfp4MoeQuantInfo(
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,
             w13_weight_scale=layer.w13_weight_scale,
@@ -1780,7 +1803,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             routing_bias=routing_bias,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
         )
-        return self.runner.run(dispatch_output, quant_info)
 
     def apply(
         self,
