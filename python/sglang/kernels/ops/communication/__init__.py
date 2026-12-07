@@ -115,6 +115,14 @@ for _bk in ("torch", "cute_dsl", "helion"):
         )
     )
 del _bk
+register_kernel(
+    KernelSpec(
+        op="communication.muse_spark_attn_all_reduce_boundary",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.muse_spark_attn_all_reduce_boundary:attn_all_reduce_boundary",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 
 # DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
 for _fn in ("push_rows_to_peers", "push_cols_to_peers"):

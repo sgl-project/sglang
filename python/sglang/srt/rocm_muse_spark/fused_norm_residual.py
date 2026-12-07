@@ -281,6 +281,34 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         self._cc_empty_fp32 = torch.empty(0, dtype=torch.float32, device=device)
         self._weights_cached = True
 
+    @property
+    def hidden_size(self) -> int:
+        return self._hidden_size
+
+    def is_weightless_post_channel_gate_weighted_pre(self) -> bool:
+        """Weightless plain post-norm, channel-wise gated residual and weighted pre-norm."""
+        return (
+            not self._post_norm_is_input_scale
+            and not self._post_norm.has_weight
+            and self._use_residual_gate
+            and self._residual_add.gate.numel() == self._hidden_size
+            and self._pre_norm.has_weight
+        )
+
+    def kernel_operands(
+        self, branch_dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float]:
+        """(pre-norm weight, gate alpha, gate beta, post-norm eps, pre-norm eps) as the fused kernels read them; the
+        tensors are the cached ones, valid for a weighted pre-norm and a gated residual."""
+        self._ensure_cached_weights(branch_dtype)
+        return (
+            self._cc_pre_weight,
+            self._cc_alpha,
+            self._cc_beta,
+            float(self._post_norm.eps),
+            float(self._pre_norm.eps),
+        )
+
     def forward_triton(
         self,
         stream: torch.Tensor,
