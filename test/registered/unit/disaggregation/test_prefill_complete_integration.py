@@ -670,6 +670,74 @@ class TestAllocationIntegration(CustomTestCase):
         # and must be dropped without failing the new request.
         self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
 
+    def test_decode_generation_check_and_failure_commit_are_atomic(self):
+        """Generation check and failure commit hold _status_lock so clear/reuse cannot interleave."""
+        old_receiver = self.receiver(room=42)
+        self.flush()
+        old_gen = old_receiver._bootstrap_wakeup_generation
+
+        entered_commit = threading.Event()
+        release_commit = threading.Event()
+        cleared = threading.Event()
+        orig_failure_lock = self.decode.failure_lock
+
+        class _GatedLock:
+            def __enter__(self):
+                orig_failure_lock.__enter__()
+                entered_commit.set()
+                release_commit.wait(5)
+                return self
+
+            def __exit__(self, *args):
+                return orig_failure_lock.__exit__(*args)
+
+        self.decode.failure_lock = _GatedLock()
+        try:
+            apply_thread = threading.Thread(
+                target=self.decode.apply_prefill_status,
+                kwargs=dict(
+                    bootstrap_room=42,
+                    status=KVPoll.Failed,
+                    prefill_rank=0,
+                    failure_reason="Prefill bootstrap failed (HTTP 400)",
+                    generation=old_gen,
+                ),
+            )
+            apply_thread.start()
+            self.assertTrue(entered_commit.wait(1))
+
+            clear_thread = threading.Thread(
+                target=lambda: (old_receiver.clear(), cleared.set())
+            )
+            clear_thread.start()
+            # clear() must block on _status_lock until the generation-checked
+            # failure commit finishes, preventing an interleaved room reuse.
+            self.assertFalse(cleared.wait(0.05))
+        finally:
+            release_commit.set()
+            apply_thread.join(timeout=2)
+            clear_thread.join(timeout=2)
+            self.decode.failure_lock = orig_failure_lock
+
+        self.assertTrue(cleared.is_set())
+        self.assertEqual(old_receiver.conclude_state, KVPoll.Failed)
+        # Reusing room 42 after clear() and expiration rejects any stale wakeup.
+        self.wire.clear()
+        with self.prefill.deferred_bootstrap.lock:
+            self.prefill.deferred_bootstrap.rooms.pop(42, None)
+        self.decode.failure_records.pop(42, None)
+        new_receiver = self.receiver(room=42)
+        self.flush()
+        self.decode.apply_prefill_status(
+            bootstrap_room=42,
+            status=KVPoll.Failed,
+            prefill_rank=0,
+            failure_reason="Prefill bootstrap failed (HTTP 400)",
+            generation=old_gen,
+        )
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        self.assertNotIn(42, self.decode.failure_records)
+
     def test_recovery_scans_skip_decode_canceled_rooms(self):
         """Recovery scans only select endpoints owed a wakeup, skipping Decode-canceled rooms."""
         bootstrap = self.prefill.deferred_bootstrap

@@ -974,30 +974,36 @@ class CommonKVManager(BaseKVManager):
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
-            current = self.request_status.get(bootstrap_room)
-            if current is None:
-                # Only an opening status may create a room; anything else would
-                # resurrect a cleared one. A new room drops stale deferred-ACK state.
-                if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
-                    self._deferred_ack_targets.pop(bootstrap_room, None)
-                    self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
-                    self._pop_staging_outstanding(bootstrap_room)
-                    self._forget_sends(bootstrap_room)
-                    if isinstance(self.request_status, PPConsensusStore):
-                        self.request_status.pop(_pp_abort_key(bootstrap_room), None)
-                        self.request_status.pop(_pp_held_key(bootstrap_room), None)
-                    self.request_status[bootstrap_room] = status
-                return
-            if status != KVPoll.Failed:
-                if current != KVPoll.Failed:
-                    # Failed is terminal and sorts lowest, so max() must not see it.
-                    self.request_status[bootstrap_room] = max(current, status)
-                return
-            self.request_status[bootstrap_room] = KVPoll.Failed
-            if self.deferred_bootstrap is None:
-                return
-            notification = self.deferred_bootstrap.fail(bootstrap_room)
-        self._notify_bootstrap(bootstrap_room, notification)
+            notification = self._update_status_locked(bootstrap_room, status)
+        if notification is not None:
+            self._notify_bootstrap(bootstrap_room, notification)
+
+    def _update_status_locked(
+        self, bootstrap_room: int, status: KVPoll
+    ) -> BootstrapNotification:
+        current = self.request_status.get(bootstrap_room)
+        if current is None:
+            # Only an opening status may create a room; anything else would
+            # resurrect a cleared one. A new room drops stale deferred-ACK state.
+            if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+                self._deferred_ack_targets.pop(bootstrap_room, None)
+                self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+                self._pop_staging_outstanding(bootstrap_room)
+                self._forget_sends(bootstrap_room)
+                if isinstance(self.request_status, PPConsensusStore):
+                    self.request_status.pop(_pp_abort_key(bootstrap_room), None)
+                    self.request_status.pop(_pp_held_key(bootstrap_room), None)
+                self.request_status[bootstrap_room] = status
+            return None
+        if status != KVPoll.Failed:
+            if current != KVPoll.Failed:
+                # Failed is terminal and sorts lowest, so max() must not see it.
+                self.request_status[bootstrap_room] = max(current, status)
+            return None
+        self.request_status[bootstrap_room] = KVPoll.Failed
+        if self.deferred_bootstrap is None:
+            return None
+        return self.deferred_bootstrap.fail(bootstrap_room)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -1644,6 +1650,41 @@ class CommonKVManager(BaseKVManager):
         generation: Optional[int] = None,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
+        if generation is not None and (
+            (status == KVPoll.WaitingForInput and self.defer_decode_allocation)
+            or status == KVPoll.Failed
+        ):
+            with self._status_lock:
+                if bootstrap_room not in self.request_status:
+                    logger.debug(
+                        "Dropping late status for cleared room %s", bootstrap_room
+                    )
+                    return
+                gens = self.__dict__.get("_bootstrap_wakeup_generations")
+                current_gen = gens.get(bootstrap_room) if gens is not None else None
+                if current_gen != generation:
+                    logger.debug(
+                        "Dropping stale bootstrap status for room %s (gen %s != %s)",
+                        bootstrap_room,
+                        generation,
+                        current_gen,
+                    )
+                    return
+                if status == KVPoll.WaitingForInput:
+                    self._update_status_locked(bootstrap_room, KVPoll.WaitingForInput)
+                    return
+                reason = failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
+                with self.failure_lock:
+                    if is_abort_failure_reason(reason):
+                        reason = self.failure_records.setdefault(bootstrap_room, reason)
+                    else:
+                        self.failure_records[bootstrap_room] = reason
+                if isinstance(self.request_status, PPConsensusStore):
+                    self.request_status[_pp_abort_key(bootstrap_room)] = int(
+                        is_abort_failure_reason(reason)
+                    )
+                self._update_status_locked(bootstrap_room, KVPoll.Failed)
+                return
         if bootstrap_room not in self.request_status:
             # The room concluded and was cleared. Recording a failure now would
             # leave an entry that a later request reusing this bootstrap_room
