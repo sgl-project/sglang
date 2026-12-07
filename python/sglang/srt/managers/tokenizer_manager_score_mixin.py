@@ -102,6 +102,11 @@ class TokenizerManagerScoreMixin:
         delimiter_indices = []
 
         for item in items:
+            if not item:
+                raise ValueError(
+                    "Multi-item scoring (--enable-mis) does not support empty items; "
+                    "each item must contain at least one token."
+                )
             delimiter_indices.append(len(combined_sequence))
             combined_sequence.append(delimiter_token_id)  # Add delimiter
             combined_sequence.extend(item)  # Add item tokens
@@ -933,7 +938,9 @@ class TokenizerManagerScoreMixin:
             )
         if items is None:
             raise ValueError("items must be provided")
-        if not items:
+        if not items and not (
+            isinstance(items, str) and get_exec().features.enable_mis
+        ):
             return ScoreResult(
                 scores=[], token_logprobs=[] if return_token_logprobs else None
             )
