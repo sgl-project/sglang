@@ -60,7 +60,7 @@ class InternS1ProTextAttention(Qwen3MoeAttention):
         )
         self.use_fused_qk_norm_rope = False
         # The parent built self.attn with its own RoPE; this model never fused the K/V store.
-        self.attn.set_rope(self.rotary_emb, fuse_kv_store=False)
+        self.attn.set_rope(self.rotary_emb, allow_fused_kv_store=False)
 
     def forward_prepare_npu(
         self,

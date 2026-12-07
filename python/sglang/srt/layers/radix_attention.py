@@ -83,12 +83,14 @@ class RadixAttention(nn.Module):
         window_anchor_at_start: bool = False,
         strided_lse: bool = False,
         rotary_emb: Optional[nn.Module] = None,
-        fuse_kv_store: bool = True,
+        allow_fused_kv_store: bool = True,
         rope_output_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
         self.set_rope(
-            rotary_emb, fuse_kv_store=fuse_kv_store, rope_output_dtype=rope_output_dtype
+            rotary_emb,
+            allow_fused_kv_store=allow_fused_kv_store,
+            rope_output_dtype=rope_output_dtype,
         )
         self.tp_q_head_num = num_heads
         self.tp_k_head_num = num_kv_heads
@@ -133,17 +135,17 @@ class RadixAttention(nn.Module):
         self,
         rotary_emb: Optional[nn.Module],
         *,
-        fuse_kv_store: bool = True,
+        allow_fused_kv_store: bool = True,
         rope_output_dtype: Optional[torch.dtype] = None,
     ) -> None:
         """The RoPE forward() applies to q and k when given positions.
 
-        fuse_kv_store=False keeps the K/V store out of the RoPE kernel; rope_output_dtype
-        casts q and k after RoPE.
+        allow_fused_kv_store=False keeps the K/V store out of the RoPE kernel;
+        rope_output_dtype casts q and k after RoPE.
         """
         # Unregistered: the model owns the RoPE module and its state_dict entries.
         object.__setattr__(self, "rotary_emb", rotary_emb)
-        self.fuse_kv_store = fuse_kv_store
+        self.allow_fused_kv_store = allow_fused_kv_store
         self.rope_output_dtype = rope_output_dtype
 
     @property
@@ -170,7 +172,7 @@ class RadixAttention(nn.Module):
             )
 
             if (
-                self.fuse_kv_store
+                self.allow_fused_kv_store
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
             ):

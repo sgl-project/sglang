@@ -128,7 +128,9 @@ class TestHipFusedStoreGate(CustomTestCase):
 
 class TestRadixAttentionRopeStore(CustomTestCase):
     def _forward(self, positions, can_fuse, enabled):
-        rope = MagicMock(side_effect=lambda pos, q, k, fused_set_kv_buffer_arg: (q, k))
+        rope = MagicMock(
+            side_effect=lambda pos, q, k, fused_set_kv_buffer_arg=None: (q, k)
+        )
         rope.can_fuse_kv_store.return_value = can_fuse
         layer = radix_attention.RadixAttention(1, _DIM, 1.0, 1, 0, rotary_emb=rope)
         backend = MagicMock()
@@ -150,7 +152,9 @@ class TestRadixAttentionRopeStore(CustomTestCase):
             layer(q, k, v, SimpleNamespace(), positions=positions)
         save_kv_cache = backend.forward.call_args.args[5]
         rope_arg = (
-            rope.call_args.kwargs["fused_set_kv_buffer_arg"] if rope.called else None
+            rope.call_args.kwargs.get("fused_set_kv_buffer_arg")
+            if rope.called
+            else None
         )
         return rope.called, rope_arg, save_kv_cache
 
