@@ -432,10 +432,11 @@ class MediaArtifactCacheMixin:
             )
             for index in load_indices
         }
-        await wait_for_all(list(load_futures.values()))
+        group = list(load_futures.values())
+        await wait_for_all(group)
         decoded: list[Any] = [None] * media_count
         for index, future in load_futures.items():
-            snapshot, decoded[index] = await worker_result(future)
+            snapshot, decoded[index] = await worker_result(future, group)
             snapshots[index] = snapshot
             key = self._artifact_key(
                 snapshot.content_digest, media_data[index], modality=modality
@@ -552,7 +553,7 @@ class MediaArtifactCacheMixin:
         await wait_for_all(load_futures)
         entries = []
         for source, future in zip(media_data, load_futures):
-            snapshot, media = await worker_result(future)
+            snapshot, media = await worker_result(future, load_futures)
             entries.append(
                 MediaArtifactInput(
                     content_digest=snapshot.content_digest,
@@ -617,13 +618,14 @@ class MediaArtifactCacheMixin:
                 for index in indices
                 if decoded[index] is None
             }
-            await wait_for_all(list(late_decodes.values()))
+            group = list(late_decodes.values())
+            await wait_for_all(group)
             missed_media = []
             for missed, index in zip(misses_to_compute, indices):
                 snapshot = snapshots[index]
                 assert snapshot is not None
                 media = (
-                    await worker_result(late_decodes[index])
+                    await worker_result(late_decodes[index], group)
                     if index in late_decodes
                     else decoded[index]
                 )

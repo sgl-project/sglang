@@ -405,10 +405,11 @@ class MultimodalProcessorMixin:
         videos: List[Any] = [None] * len(video_data) if video_data else []
         audios: List[Any] = [None] * len(audio_data) if audio_data else []
 
-        await wait_for_all([future for _, _, future in futures])
+        group = [future for _, _, future in futures]
+        await wait_for_all(group)
         for modality, idx, future in futures:
             try:
-                result = await worker_result(future)
+                result = await worker_result(future, group)
             except ValueError as e:
                 logger.info(
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",

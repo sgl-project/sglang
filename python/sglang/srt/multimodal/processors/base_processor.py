@@ -1070,7 +1070,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             try:
                 if multimodal_tokens_pattern.match(text_part):
                     modality, raw_data, frame_limit = next(task_info_iter)
-                    result = await worker_result(next(futures_iter))
+                    result = await worker_result(next(futures_iter), futures)
 
                     is_precomputed, new_imgs, new_vids, new_auds = (
                         self._process_loaded_mm_data(modality, raw_data, result)
