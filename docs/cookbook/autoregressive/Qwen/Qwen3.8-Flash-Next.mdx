@@ -47,7 +47,7 @@ The NVFP4 checkpoint is 126 GiB (78 GiB of experts and dense weights plus a 47.7
 
 <a id="rtx6000-note" />
 
-<Accordion title="RTX PRO 6000 notes (1x 96 GB, TP=1)">
+<Accordion title="RTX PRO 6000 notes (1x 96 GB TP=1, or 4x 96 GB TP4×EP4 / DEP4)">
 
 The NVFP4 checkpoint fits a single 96 GB RTX PRO 6000 Blackwell (SM120) only with the 47.7 GiB FP8 N-gram table in **CPU pinned memory** (`--ple-offload-embedding`, the forced setting of the PLE Offload row on this hardware): the other 78 GiB of the checkpoint loads onto the card. After the loader's temporaries are collected, 74.7 GiB stays resident without speculative decoding and 81.8 GiB with it (the draft head is 0.5 GiB; the rest is memory the loader still holds), leaving 19.4 GiB and 12.3 GiB of the 94.2 GiB the process can use. `--mem-fraction-static` keeps (1 − fraction) × 94.2 GiB of that as runtime slack and the pools take the rest: 6.6 GiB of slack and 12.8 GiB of pools at 0.93, 3.8 GiB and 8.3 GiB at 0.96. (The 81 GiB "mem usage" in the load log is the delta before that collection.) The host needs ≥ 64 GB of free RAM for the locked table (plus page cache for the checkpoint) and Docker needs `--ulimit memlock=-1`, or the pinned allocation fails.
 
@@ -58,6 +58,11 @@ The NVFP4 checkpoint fits a single 96 GB RTX PRO 6000 Blackwell (SM120) only wit
 - **Measured (1024-in / 256-out random prompts, `ignore_eos`).** MTP vs no-MTP at 1 request: TTFT 115 vs 116 ms median, TPOT 5.9 vs 11.4 ms, 148 vs 83 tok/s. At 16: TPOT 19.3 vs 25.6 ms, 613 vs 524 tok/s. No-MTP at 64: TPOT 55 ms, 861 tok/s, 3.4 req/s. ShareGPT chat (thinking off, ≤ 512 output tokens): 785 tok/s at 16-way with MTP, 1,258 tok/s at 64-way without. MTP accept length 3.3 of 4 on GSM8K / random prompts, 2.9 on long-form ShareGPT answers. On the `dev-qwen38-next-local` image (`4ccff141db`): 6.0 / 11.44 ms TPOT at 1 request (MTP / no MTP), 685 / 561 tok/s at 16, 909 tok/s at 64 without MTP, accept length 3.16.
 
 - **NVIDIA export (NVFP4 (NVDA)).** `nvidia/Qwen3.8-Flash-Next-NVFP4` runs on this card with the same shape, pools and flags as the RadixArk cells on the `lmsysorg/sglang:dev-qwen38-next-local` image (it carries the loader from [#38121](https://github.com/sgl-project/sglang/pull/38121); `qwen38flashnext` cannot load this export). Do not pass `--quantization`: the checkpoint resolves to `modelopt_mixed`. Low latency keeps the in-checkpoint MTP head: at TP=1 its fp8 block-scaled experts need no sharding, and #38121 runs them on triton under the `flashinfer_cutlass` pin. The RadixArk BF16 draft measured the same here (accept 3.33 vs 3.31, TPOT 18.5 vs 19.1 ms at 16), so the cell stays single-checkpoint. Verified on that image (`4ccff141db`): full GSM8K in the Accuracy bullet above; 6.02 ms TPOT at 1 request with MTP, 675 output tok/s at 16; 906 output tok/s at 64 without, the same as the RadixArk export. The smaller fp8 draft leaves a ~170k-token KV pool at 16 concurrent. To shrink the draft further, add `--speculative-draft-model-quantization modelopt_fp4` (needs a build that includes [#48295](https://github.com/sgl-project/sglang/pull/48295); the `dev-qwen38-next-local` image ignores this flag): it converts the 512 block-FP8 MTP experts to NVFP4 while they load (the online path `--quantization modelopt_fp4` uses for FP8 checkpoints), and the draft then runs on the same `flashinfer_cutlass` NVFP4 MoE path as the target. In a TP=1 test on upstream main with 8 running requests (`--mem-fraction-static 0.94 --max-mamba-cache-size 40 --disable-radix-cache`), free memory after the draft load rose from 14.7 to 15.7 GB and the KV pool from 24,320 to 64,064 tokens, with GSM8K (200 questions, thinking off) at 97.0% vs 96.5% and MTP accept length 3.50 in both. The conversion is verified on RTX PRO 6000 and GB200; it is untested on GPUs without native NVFP4 MoE kernels, such as H100.
+
+- **4× RTX PRO 6000 workstation (384 GiB GDDR7, SM120, `Single Node (4× GPU)`).** Selecting **Single Node (4× GPU)** enables single-node `TP4 × EP4` and `DEP4` (`--attn-dp-size 4 --enable-dp-lm-head`) recipes for both **NVFP4** (`~126 GiB`, `~32.6–36.8 GB/GPU` weights, `~50–52 GB/GPU` KV pool) and **FP8** (`Qwen/Qwen3.8-Flash-Next-FP8`, `~224 GB`, `~57.5–58.7 GB/GPU` weights, `~25.3–26.5 GB/GPU` KV pool, `~1.22M–1.32M` FP8 KV tokens per pool at `--mem-fraction-static 0.85`):
+  - **GPU-sharded PLE table (`--no-ple-offload-embedding`).** Offloading the `47.7 GiB` FP8 N-gram table per rank across 4 GPUs would pin `190.8 GiB` of host DRAM and OOM `96–128 GiB` single-socket workstations. Keeping PLE GPU-resident shards it 4-ways (`11.9 GiB/GPU` in GDDR7, `0 B` PLE host RAM).
+  - **SM120 operator pins.** Both NVFP4 exports pin `--moe-runner-backend flashinfer_cutlass` and `--fp4-gemm-backend flashinfer_cutlass` (SM100 `tcgen05` runners `flashinfer_trtllm` and `flashinfer_cutedsl` do not run on SM120) plus `--moe-a2a-backend none` (NCCL over PCIe Gen5). All 4× cells pin `--attention-backend triton` (`QwenSparseAttnBackend` with BF16 QSA indexer; `--qsa-indexer-dtype fp8_e4m3` is restricted to SM90/SM100), `--kv-cache-dtype fp8_e4m3`, `--mamba-ssm-dtype bfloat16`, `--mamba-radix-cache-strategy extra_buffer_lazy`, explicit `--max-mamba-cache-size` (preventing SGLang's `0.9` Mamba ratio fallback from carving out `47.4%` of remaining GDDR7), and `--disable-prefill-cuda-graph` (SGLang `main` flag, reclaiming `+3.14 GiB/GPU`).
+  - **High-throughput `DEP4` slot alignment & router.** On NVFP4 high-throughput, `--attn-dp-size 4 --enable-dp-lm-head` eliminates 49 PCIe Gen5 attention AllReduces per decode step while multiplying aggregate KV capacity across 4 independent DP ranks. Admission stays slot-aligned (`--max-running-requests 48`, `48 % 4 == 0`, `48 // 4 == 12 >= --cuda-graph-max-bs-decode 12`, `--max-mamba-cache-size 192` → `48` slots/rank). Front the `DEP4` worker with `sglang-router --policy consistent_hashing --dp-aware --request-id-headers x-correlation-id` so multi-turn prefixes stay sticky to their DP rank.
 
 </Accordion>
 
@@ -328,17 +333,17 @@ Each precision is its own repository:
     <tr>
       <td style={{padding: "9px 12px"}}><strong>FP8</strong></td>
       <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8">Qwen/Qwen3.8-Flash-Next-FP8</a></td>
-      <td style={{padding: "9px 12px"}}>H200, B200, B300, GB300, MI350X, MI355X</td>
+      <td style={{padding: "9px 12px"}}>H200, B200, B300, GB300, 4x RTX PRO 6000, MI350X, MI355X</td>
     </tr>
     <tr style={{background: "rgba(255,255,255,0.02)"}}>
       <td style={{padding: "9px 12px"}}><strong>NVFP4 (RDXA)</strong></td>
       <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4">RadixArk/Qwen3.8-Flash-Next-NVFP4</a></td>
-      <td style={{padding: "9px 12px"}}>B200, B300, GB300, RTX PRO 6000, 1x or 2x DGX Spark (Blackwell only)</td>
+      <td style={{padding: "9px 12px"}}>B200, B300, GB300, 1x or 4x RTX PRO 6000, 1x or 2x DGX Spark (Blackwell only)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}><strong>NVFP4 (NVDA)</strong></td>
       <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4">nvidia/Qwen3.8-Flash-Next-NVFP4</a> (ModelOpt MIXED_PRECISION)</td>
-      <td style={{padding: "9px 12px"}}>RTX PRO 6000, 1x or 2x DGX Spark (needs <a href="https://github.com/sgl-project/sglang/pull/38121">#38121</a>: the <code>dev-qwen38-next-local</code> image or the Python install path)</td>
+      <td style={{padding: "9px 12px"}}>B200, B300, GB300, 1x or 4x RTX PRO 6000, 1x or 2x DGX Spark (needs <a href="https://github.com/sgl-project/sglang/pull/38121">#38121</a>: SGLang main / <code>latest</code> or the <code>dev-qwen38-next-local</code> image)</td>
     </tr>
     <tr style={{background: "rgba(255,255,255,0.02)"}}>
       <td style={{padding: "9px 12px"}}><strong>MXFP4</strong></td>
