@@ -2394,20 +2394,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 prompt = prompt[: -len(conv.sep2)]
         else:
             prompt = conv.get_prompt()
-            if self.template_manager.chat_template_name == "minicpmv-4.5":
-                merged_kwargs = {}
-                if self.default_chat_template_kwargs:
-                    merged_kwargs.update(self.default_chat_template_kwargs)
-                if request.chat_template_kwargs:
-                    merged_kwargs.update(request.chat_template_kwargs)
-                enable_thinking = merged_kwargs.get("enable_thinking")
-                if enable_thinking is False:
-                    prompt += "<think>\n\n</think>\n\n"
-                elif enable_thinking is True or self._get_reasoning_from_request(
-                    request
-                ):
-                    prompt += "<think>\n"
-            elif self._get_reasoning_from_request(request) and (
+            reasoning = self._get_reasoning_from_request(request)
+            enable_thinking = (request.chat_template_kwargs or {}).get(
+                "enable_thinking"
+            )
+            if conv.enable_thinking_suffix and (
+                enable_thinking is not None or reasoning
+            ):
+                # Left unset, it follows the reasoning parser
+                thinking = (
+                    reasoning if enable_thinking is None else bool(enable_thinking)
+                )
+                prompt += conv.enable_thinking_suffix[thinking]
+            elif reasoning and (
                 self._reasoning_detector is None
                 or not self._reasoning_detector.thinks_internally
             ):

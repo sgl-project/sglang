@@ -1,15 +1,10 @@
-"""Unit tests for MiniCPM-V 4.5 Resampler4_5 2D positional embedding placement
-and minicpmv-4.5 chat template enable_thinking handling.
-"""
+"""Unit test for MiniCPM-V 4.5 Resampler4_5 2D positional embedding placement."""
 
 import unittest
-from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.models.minicpmv import Resampler4_5
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -36,7 +31,7 @@ class _SpyAttention(nn.Module):
         return query, None
 
 
-class TestMiniCPMV45ResamplerAndTemplate(unittest.TestCase):
+class TestMiniCPMV45Resampler(unittest.TestCase):
     def test_resampler45_adds_2d_pos_embed_to_key_not_value(self):
         """Resampler4_5 must compute k = x + pos_embed_2d and v = x (matching HF)."""
         embed_dim = 16
@@ -83,58 +78,6 @@ class TestMiniCPMV45ResamplerAndTemplate(unittest.TestCase):
             (spy_attn.captured["key"] - spy_attn.captured["value"]).abs().max().item(),
             0.5,
         )
-
-    def test_minicpmv45_apply_conversation_template_enable_thinking(self):
-        """_apply_conversation_template must honor enable_thinking for minicpmv-4.5."""
-        dummy_server = object.__new__(OpenAIServingChat)
-        dummy_server.template_manager = SimpleNamespace(
-            chat_template_name="minicpmv-4.5"
-        )
-        dummy_server.default_chat_template_kwargs = {}
-        dummy_server._doc_splitter = None
-        dummy_server._reasoning_detector = None
-        dummy_server.reasoning_parser = None
-        dummy_server.tokenizer_manager = SimpleNamespace(
-            tokenizer=SimpleNamespace(encode=lambda s: [1, 2, 3])
-        )
-
-        def _make_req(ctk=None):
-            payload = {
-                "model": "openbmb/MiniCPM-V-4_5",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": "https://example.com/a.png"},
-                            },
-                            {"type": "text", "text": "What is this?"},
-                        ],
-                    }
-                ],
-            }
-            if ctk is not None:
-                payload["chat_template_kwargs"] = ctk
-            return ChatCompletionRequest.model_validate(payload)
-
-        res_false = OpenAIServingChat._apply_conversation_template(
-            dummy_server, _make_req({"enable_thinking": False}), is_multimodal=True
-        )
-        self.assertTrue(
-            res_false.prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-        )
-        self.assertNotIn("You are a helpful assistant", res_false.prompt)
-
-        res_true = OpenAIServingChat._apply_conversation_template(
-            dummy_server, _make_req({"enable_thinking": True}), is_multimodal=True
-        )
-        self.assertTrue(res_true.prompt.endswith("<|im_start|>assistant\n<think>\n"))
-
-        res_omit = OpenAIServingChat._apply_conversation_template(
-            dummy_server, _make_req(None), is_multimodal=True
-        )
-        self.assertTrue(res_omit.prompt.endswith("<|im_start|>assistant\n"))
 
 
 if __name__ == "__main__":

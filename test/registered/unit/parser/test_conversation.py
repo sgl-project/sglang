@@ -681,6 +681,12 @@ class TestTemplateRegistry(CustomTestCase):
             "<|im_start|>user\n(<image>./</image>)\nDescribe this.<|im_end|>\n<|im_start|>assistant\n",
         )
 
+        self.assertEqual(
+            conv.enable_thinking_suffix,
+            {True: "<think>\n", False: "<think>\n\n</think>\n\n"},
+        )
+        self.assertIsNone(chat_templates["minicpmv"].enable_thinking_suffix)
+
         conv_sys = chat_templates["minicpmv-4.5"].copy()
         conv_sys.system_message = "Be concise"
         conv_sys.append_message(conv_sys.roles[0], "Hi")
