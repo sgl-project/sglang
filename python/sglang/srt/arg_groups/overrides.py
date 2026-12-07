@@ -1218,6 +1218,27 @@ def _deterministic_allreduce_fusion_disable(view: Any) -> dict:
 
 
 @register_post_process
+def _deterministic_moe_runner_backend(view: Any) -> dict:
+    # FlashInfer's TRT-LLM BF16 MoE finalizes small and large batches in different orders
+    # (flashinfer-ai/flashinfer#8831), so a token's output depends on its batch size.
+    if not (
+        view.enable_deterministic_inference
+        and view.quantization is None
+        and view.moe_runner_backend == "flashinfer_trtllm"
+    ):
+        return {}
+    if record_of(view).moe_runner_backend != "auto":
+        raise ValueError(
+            "--moe-runner-backend flashinfer_trtllm is batch-size dependent for BF16 MoE "
+            "and cannot be combined with --enable-deterministic-inference."
+        )
+    logger.warning(
+        "MoE runner backend is set to triton for BF16 MoE because deterministic inference is enabled."
+    )
+    return {"moe_runner_backend": "triton"}
+
+
+@register_post_process
 def _deterministic_rocm_rccl_check(view: Any) -> dict:
     # Deterministic TP on ROCm relies on the one-stage custom all-reduce; above two ranks
     # RCCL's results change with the batch, even with its algorithm and protocol pinned.

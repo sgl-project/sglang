@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.overrides import (
     _deterministic_aiter_prefill_page_size,
     _deterministic_allreduce_fusion_disable,
     _deterministic_attention_backend,
+    _deterministic_moe_runner_backend,
     _deterministic_rocm_rccl_check,
     _deterministic_sampling_backend,
     _fa4_page_constraint,
@@ -649,6 +650,7 @@ def handle_deterministic_inference(server_args: Any):
         # legacy slot.
 
         run_post_process_pass(server_args, _deterministic_allreduce_fusion_disable)
+        run_post_process_pass(server_args, _deterministic_moe_runner_backend)
 
         # The forced-pytorch sampling write and the attention backend
         # fill/validation moved to the resolution pipeline
