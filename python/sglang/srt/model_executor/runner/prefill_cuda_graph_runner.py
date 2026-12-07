@@ -1666,6 +1666,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return True
 
+    def can_replay_dp_padding(self, logical_counts, bucket_tokens) -> bool:
+        route_matches = self._backend_prefill_graph_replay_matches_eager
+        # Request-count checks already passed the local votes. Recheck every
+        # rank's reduction route against the shared bucket before DP padding.
+        return route_matches is None or all(
+            route_matches(None, count, bucket_tokens) for count in logical_counts
+        )
+
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).

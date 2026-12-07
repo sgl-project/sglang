@@ -343,9 +343,88 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
         self.assertIsNone(metadata.page_table)
         self.assertEqual(metadata.cu_seqlens_q.tolist(), [0, 2, 3])
         self.assertEqual(metadata.cu_seqlens_k.tolist(), [0, 3, 5])
-        table = backend._get_mla_dcp_prefill_page_table(batch)
+        materialized = []
+        real_where = torch.where
+
+        def record_where(*args):
+            materialized.append(real_where(*args))
+            return materialized[-1]
+
+        with (
+            patch.object(torch, "zeros", side_effect=AssertionError("redundant clear")),
+            patch.object(torch, "where", side_effect=record_where) as where,
+        ):
+            table = backend._get_mla_dcp_prefill_page_table(batch)
+            self.assertEqual(where.call_count, 1)
+        self.assertIs(table, materialized[0])
+        self.assertEqual(table.dtype, torch.int32)
         self.assertEqual(table.tolist(), [[4, 1, 7], [2, 6, 0]])
         self.assertIs(backend._get_mla_dcp_prefill_page_table(batch), table)
+
+    def test_empty_gathered_prefill_table_is_zero(self):
+        backend = self._backend()
+        backend.forward_metadata = flashattention_module.FlashAttentionMetadata(
+            max_seq_len_k=3
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.zeros(2, dtype=torch.int64),
+            attn_dcp_metadata=SimpleNamespace(
+                dcp_kv_indptr=torch.zeros(3, dtype=torch.int32),
+                dcp_kv_indices=torch.empty(0, dtype=torch.int32),
+            ),
+        )
+        table = backend._get_mla_dcp_prefill_page_table(batch)
+        self.assertEqual(table.dtype, torch.int32)
+        self.assertEqual(table.tolist(), [[0, 0, 0], [0, 0, 0]])
+
+    def test_metadata_glue_keeps_length_dependent_dcp_fill_eager(self):
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.model_executor.runner.metadata_glue_graph import (
+            MetadataGlueGraph,
+        )
+
+        backend = self._backend()
+        backend.max_kv_len = 512
+        backend.decode_cuda_graph_metadata["page_table"] = torch.full(
+            (4, 512), -1, dtype=torch.int32
+        )
+        backend.req_to_token = torch.arange(512, dtype=torch.int32)[None, :]
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        launches = []
+
+        class Kernel:
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    launches.append(grid)
+                    table = args[3]
+                    covered = min(table.shape[1], grid[1] * kwargs["PAGES_PER_BLOCK"])
+                    table[:, :covered] = torch.arange(1, covered + 1)
+
+                return launch
+
+        hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+        hybrid.prefill_backend = hybrid.decode_backend = backend
+        key = (1, "decode", None)
+        with (
+            get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0),
+            patch.object(
+                flashattention_module, "create_mla_kv_page_table_for_dcp", Kernel()
+            ),
+        ):
+            for wrapped in (backend, hybrid):
+                glue = MetadataGlueGraph("cpu")
+                launches.clear()
+                backend.decode_cuda_graph_metadata["page_table"].fill_(-1)
+                for length in (128, 128, 128, 258):
+                    glue.run(wrapped, self._decode_batch([length]), key)
+                self.assertTrue(glue.disabled)
+                self.assertEqual(glue._states, {})
+                self.assertFalse(glue.is_captured(key))
+                self.assertEqual(launches, [(1, 1)] * 3 + [(1, 2)])
+                self.assertEqual(
+                    backend.forward_metadata.page_table[0, 128].item(), 129
+                )
 
     def test_graph_decode_metadata_views_the_max_bs_buffers(self):
         """Each captured batch size must not allocate its own DCP page table."""

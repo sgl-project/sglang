@@ -712,7 +712,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if boundary is None or num_tokens == 0:
             return True
         # One token per sequence uses Triton eagerly; otherwise match FlashInfer's reduction.
-        return num_tokens > batch_size and not (num_tokens < boundary <= bucket_tokens)
+        return (batch_size is None or num_tokens > batch_size) and not (
+            num_tokens < boundary <= bucket_tokens
+        )
 
     def supports_prefill_graph_extend(self) -> bool:
         return (

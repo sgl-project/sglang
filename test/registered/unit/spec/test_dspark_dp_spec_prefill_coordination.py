@@ -586,6 +586,27 @@ class TestCoordinationMasks(CustomTestCase):
                 plan.apply(batch, phase, 1, local_only=local_only)
                 self.assertIsNone(batch.dp_spec_prefill_coordination_prefills)
 
+    def test_uniform_dspark_steps_do_not_materialize_masks(self):
+        for counts, prefills in (
+            ([11, 2], [1, 1]),
+            ([11, 0], [1, 0]),
+            ([2, 3], [0, 0]),
+        ):
+            with (
+                self.subTest(counts=counts, prefills=prefills),
+                patch.object(
+                    torch.Tensor,
+                    "tolist",
+                    side_effect=AssertionError("mask materialized"),
+                ),
+            ):
+                plan = DPSpecPrefillCoordinationPlan.for_dspark(
+                    counts, counts, torch.tensor(prefills), 3, 4
+                )
+                self.assertFalse(plan.heterogeneous)
+                self.assertIsNone(plan.dspark_prefill_mask)
+                self.assertIsNone(plan.dspark_draft_mask)
+
     def test_dspark_reuses_phase_masks(self):
         plan = DPSpecPrefillCoordinationPlan.for_dspark(
             [11, 2, 0], [1, 2, 0], torch.tensor([1, 0, 0]), 3, 4

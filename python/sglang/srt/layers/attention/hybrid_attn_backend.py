@@ -58,6 +58,13 @@ class HybridAttnBackend(AttentionBackend):
         return [self.prefill_backend, self.decode_backend]
 
     @property
+    def requires_eager_metadata(self) -> bool:
+        return (
+            self.prefill_backend.requires_eager_metadata
+            or self.decode_backend.requires_eager_metadata
+        )
+
+    @property
     def supports_ragged_verify_graph(self) -> bool:
         # Ragged verify is TARGET_VERIFY-only; delegate to its executor.
         return self.target_verify_backend().supports_ragged_verify_graph

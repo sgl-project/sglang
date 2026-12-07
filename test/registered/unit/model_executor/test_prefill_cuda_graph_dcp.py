@@ -10,7 +10,7 @@ so prefix hits replay too.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -115,6 +115,86 @@ class TestDcpReplayMetadata(unittest.TestCase):
 
 
 class TestKdaReplayReductionRoute(unittest.TestCase):
+    def test_dp_shared_bucket_rechecks_every_ranks_logical_tokens(self):
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.dp_attention import DpPaddingMode
+        from sglang.srt.model_executor import forward_batch_info as fbi
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend._prefill_graph_min_engine_seqs = 5  # 16 heads on 148 SMs.
+        graph_runner = _runner(dcp_active=False)
+        graph_runner.capture_num_tokens = [2, 8]
+        graph_runner._backend_prefill_graph_replay_matches_eager = (
+            backend.prefill_graph_replay_matches_eager
+        )
+        runner = MagicMock(enable_elastic_ep=False, is_draft_worker=False)
+        runner.prefill_cuda_graph_runner = graph_runner
+        runner.attn_tp_sequence_sharded.return_value = False
+        runner.attn_backend.late_layer_num_tokens.return_value = None
+        config = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=[2, 8]))
+            )
+        )
+        for counts, admitted in (([2, 8], False), ([8, 2], False), ([5, 8], True)):
+            for rank, tokens in enumerate(counts):
+                with self.subTest(counts=counts, rank=rank):
+                    # Both local votes pass before the all-gather resolves bucket 8.
+                    self.assertTrue(
+                        graph_runner.can_replay_locally(
+                            batch_size=1,
+                            num_tokens=tokens,
+                            input_embeds=None,
+                            replace_embeds=None,
+                            prefix_lens=[0],
+                            is_target_verify=False,
+                            capture_hidden_mode=None,
+                            return_logprob=False,
+                        )
+                    )
+                    batch = fbi.ForwardBatch(
+                        forward_mode=ForwardMode.EXTEND,
+                        batch_size=1,
+                        input_ids=torch.arange(tokens),
+                        req_pool_indices=torch.zeros(1, dtype=torch.int64),
+                        seq_lens=torch.tensor([tokens]),
+                        out_cache_loc=torch.arange(tokens),
+                        seq_lens_sum=tokens,
+                        positions=torch.arange(tokens),
+                        is_extend_in_batch=True,
+                        can_run_dp_prefill_cuda_graph=True,
+                        global_num_tokens_cpu=list(counts),
+                        global_num_tokens_for_logprob_cpu=list(counts),
+                        global_num_tokens_gpu=torch.tensor(counts),
+                    )
+                    with (
+                        patch.multiple(
+                            fbi,
+                            get_parallel=lambda: SimpleNamespace(attn_tp_size=1),
+                            get_exec=lambda: config,
+                            dp_slot_in=lambda _: rank,
+                            set_dp_buffer_len_from_batch=lambda *_: None,
+                            set_is_extend_in_batch=lambda *_: None,
+                            prefill_graph_tolerates_sum_len=lambda: False,
+                            _is_cpu=True,
+                        ),
+                        patch.object(
+                            DpPaddingMode,
+                            "get_dp_padding_mode",
+                            return_value=DpPaddingMode.MAX_LEN,
+                        ),
+                        patch.object(fbi.ForwardBatch, "_pad_inputs_to_size"),
+                        patch(
+                            "sglang.srt.batch_overlap.two_batch_overlap.TboForwardBatchPreparer.prepare"
+                        ),
+                    ):
+                        batch.prepare_mlp_sync_batch(runner)
+                    self.assertEqual(batch.global_num_tokens_cpu, [8, 8])
+                    self.assertEqual(batch.can_run_dp_prefill_cuda_graph, admitted)
+                    if not admitted:
+                        self.assertFalse(graph_runner.can_run_graph(batch))
+
     def test_short_extend_does_not_cross_the_captured_reduction_route(self):
         from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
         from sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph import (

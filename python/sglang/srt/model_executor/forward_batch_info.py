@@ -1924,14 +1924,19 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and max_len_with_idle_allowed
             and not prefill_graph_tolerates_sum_len()
         ):
-            dp_padding_mode = DpPaddingMode.MAX_LEN
             # Keep every DP rank on the same captured token bucket. The raw
             # global maximum can sit between buckets, while the BCG replay
             # requires a common padded shape for MoE collectives and attention.
             bucket = min(
                 size for size in prefill_cg.bs if size >= max(global_num_tokens)
             )
-            global_num_tokens = [bucket] * sync_group_size
+            if model_runner.prefill_cuda_graph_runner.can_replay_dp_padding(
+                dp_real_rows, bucket
+            ):
+                dp_padding_mode = DpPaddingMode.MAX_LEN
+                global_num_tokens = [bucket] * sync_group_size
+            else:
+                self.can_run_dp_prefill_cuda_graph = False
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN

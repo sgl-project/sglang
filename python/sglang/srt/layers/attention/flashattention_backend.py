@@ -1180,6 +1180,11 @@ class FlashAttentionBackend(AttentionBackend):
         except (RuntimeError, ValueError):
             return False
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        # The DCP fill grid depends on the live host sequence lengths.
+        return self._use_mla_dcp()
+
     def _fill_mla_dcp_decode_page_table(
         self, page_table, req_pool_indices, local_seq_lens
     ):
@@ -1346,13 +1351,14 @@ class FlashAttentionBackend(AttentionBackend):
             positions = torch.arange(width, dtype=torch.int32, device=device)[None, :]
             lens = dcp.dcp_kv_indptr[1 : bs + 1] - dcp.dcp_kv_indptr[:bs]
             offsets = dcp.dcp_kv_indptr[:bs, None] + positions
-            metadata.page_table = torch.zeros(
-                (bs, width), dtype=torch.int32, device=device
-            )
             if dcp.dcp_kv_indices.numel():
                 safe = offsets.clamp(max=dcp.dcp_kv_indices.numel() - 1).long()
-                metadata.page_table.copy_(
-                    torch.where(positions < lens[:, None], dcp.dcp_kv_indices[safe], 0)
+                metadata.page_table = torch.where(
+                    positions < lens[:, None], dcp.dcp_kv_indices[safe], 0
+                )
+            else:
+                metadata.page_table = torch.zeros(
+                    (bs, width), dtype=torch.int32, device=device
                 )
         return metadata.page_table
 

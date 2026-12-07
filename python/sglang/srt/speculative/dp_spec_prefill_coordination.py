@@ -18,12 +18,11 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
 
     @classmethod
     def for_dspark(cls, counts, logprob_counts, prefills, draft_width, verify_width):
-        return cls(
-            counts,
-            logprob_counts,
-            prefills,
-            draft_width,
-            verify_width,
+        plan = cls(counts, logprob_counts, prefills, draft_width, verify_width)
+        if not plan.heterogeneous:
+            return plan
+        return msgspec.structs.replace(
+            plan,
             dspark_prefill_mask=prefills.bool().tolist(),
             dspark_draft_mask=[False] * len(counts),
         )
