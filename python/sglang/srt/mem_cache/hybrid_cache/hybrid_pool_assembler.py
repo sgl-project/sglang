@@ -215,6 +215,7 @@ def build_kv_host_pool(
         get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
         pool_label=pool_label,
+        io_backend=get_memory().hicache_io_backend,
         **kwargs,
     )
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
@@ -438,6 +439,7 @@ def _draft_swa_entry(
         page_size=page_size,
         layout=get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
+        io_backend=get_memory().hicache_io_backend,
         **host_kwargs,
         pool_label="draft_swa",
     )
@@ -1515,6 +1517,7 @@ def build_unified_host_stack(
             pool_label=name,
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
+            io_backend=memory.hicache_io_backend,
         )
         return layout.build(
             options,
@@ -1680,6 +1683,7 @@ def _build_sidecar_host_pool(
         # mirror spends one page per rank, a replicated one spends dcp_size.
         storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
         allocator_type=_get_allocator_type(),
+        io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
     return host
@@ -1790,6 +1794,7 @@ def _build_mha_mla_host_pool(
         allocator_type=allocator_type,
         pool_label=pool_label,
         host_token_capacity=host_token_capacity,
+        io_backend=get_memory().hicache_io_backend,
     )
     if is_mha:
         host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info)
@@ -2845,6 +2850,7 @@ def build_minimax_sparse_hicache_stack(
                 anchor_host=kv_host_pool,
                 layout=memory.hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                io_backend=memory.hicache_io_backend,
             )
         entries.append(
             build_pool_entry(
