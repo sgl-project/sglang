@@ -11,6 +11,7 @@ import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
 import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
+from sglang.srt.configs.model_config import get_dsa_index_topk
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
     forward_mla_attention_npu,
@@ -589,7 +590,11 @@ def prepare_dcp_extend_metadata_npu(
     """
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
     # the query gather rather than raising there.
-    if not m.use_dsa or kv_cache_dtype not in (torch.bfloat16, torch.float16):
+    if kv_cache_dtype not in (torch.bfloat16, torch.float16):
+        return None
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    # Draft workers keep a replicated KV pool even with a DCP target.
+    if getattr(backend, "is_draft_worker", False) or not m.use_dsa:
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
@@ -609,7 +614,7 @@ def prepare_dcp_extend_metadata_npu(
         **planner_kwargs,
         # NPU pools shard in page_size runs, and the gather reuses its own
         # buffers rather than a context-sized dcp_kv_buffer per forward.
-        interleave_size=forward_context.get_attn_backend().page_size,
+        interleave_size=backend.page_size,
         allocate_kv_buffer=False,
     )
     if metadata is None:
@@ -619,7 +624,7 @@ def prepare_dcp_extend_metadata_npu(
         **{f.name: getattr(metadata, f.name) for f in fields(metadata)},
         extend_crop_free=dcp_extend_crop_free(
             extend_prefix_lens_cpu,
-            m.indexer.index_topk if m.indexer is not None else None,
+            get_dsa_index_topk(m.config),
         ),
     )
 

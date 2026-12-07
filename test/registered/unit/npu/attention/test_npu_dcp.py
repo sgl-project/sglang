@@ -37,6 +37,9 @@ try:
         forward_dcp_sparse_attention,
     )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.hardware_backend.npu.modules import (
+        deepseek_v2_attention_mla_npu as mla_npu,
+    )
     from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu
     from sglang.srt.layers.dcp.layout import (
         filter_dcp_local_chunk_kv_indices,
@@ -45,9 +48,60 @@ try:
         localize_dcp_indices,
         remap_dcp_sparse_indices,
     )
+    from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
+    from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 finally:
     _device_utils.is_npu = _real_is_npu
     _utils.is_npu = _real_utils_is_npu
+
+
+class TestNpuDcpExtendMetadata(CustomTestCase):
+    def test_crop_free_uses_model_config(self):
+        backend = SimpleNamespace(page_size=128, is_draft_worker=False)
+        parallel = SimpleNamespace(attn_dcp_size=2, attn_tp_size=2)
+        with (
+            patch.object(mla_npu.runtime_context, "get_parallel", return_value=parallel),
+            forward_context(ForwardContext(attn_backend=backend)),
+            patch.object(
+                mla_npu,
+                "prepare_decode_context_parallel_metadata",
+                return_value=DecodeContextParallelMetadata(),
+            ),
+        ):
+            for architecture in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"):
+                model = SimpleNamespace(
+                    use_dsa=True,
+                    config=SimpleNamespace(
+                        architectures=[architecture],
+                        index_topk=64,
+                        num_attention_heads=64,
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                    ),
+                )
+                for prefix_len, expected in ((62, False), (63, True)):
+                    with self.subTest(architecture=architecture, prefix_len=prefix_len):
+                        prefix_lens = [prefix_len, 128]
+                        metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                            model,
+                            kv_cache_dtype=torch.bfloat16,
+                            seq_lens_sum=sum(prefix_lens) + 8,
+                            extend_prefix_lens_cpu=prefix_lens,
+                        )
+                        self.assertEqual(metadata.extend_crop_free, expected)
+
+    def test_draft_worker_skips_dcp_metadata(self):
+        backend = SimpleNamespace(is_draft_worker=True)
+        # NextN models carry config and have no model-level use_dsa attribute.
+        model = SimpleNamespace(config=SimpleNamespace())
+        with forward_context(ForwardContext(attn_backend=backend)):
+            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                model,
+                kv_cache_dtype=torch.bfloat16,
+                seq_lens_sum=4,
+                extend_prefix_lens_cpu=[0],
+            )
+        self.assertIsNone(metadata)
 
 
 class _Mode:
