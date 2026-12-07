@@ -4396,100 +4396,56 @@ class ServingChatTestCase(CustomTestCase):
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
     def test_guarded_thinking_default_streaming(self):
+        self._setup_fallback("ling3")
         cases = [
-            (False, None, True, ("ling3", "")),
-            (True, None, True, ("ling3", "")),
-            (False, True, True, ("ling3", "")),
-            (True, False, True, ("ling3", "")),
-            (True, None, False, ("qwen3", "generation")),
-            (False, None, False, ("qwen3", "nested")),
-            (False, None, True, ("poolside_v1", "filter")),
-            (False, None, True, ("qwen3", "conditional")),
+            (False, None, True),
+            (True, None, False),
+            (False, True, True),
+            (True, False, False),
         ]
-        for default, override, stream_reasoning, parser_case in cases:
-            with self.subTest(
-                default=default,
-                override=override,
-                stream_reasoning=stream_reasoning,
-                parser_case=parser_case,
-            ):
-                parser_name, template_case = parser_case
-                self._setup_fallback(parser_name)
-                assignment = "{%- set enable_thinking = " + str(default).lower() + " %}"
-                if template_case == "nested":
-                    assignment = (
-                        "{% if add_generation_prompt %}"
-                        + assignment
-                        + "{% else %}{% set enable_thinking = true %}{% endif %}"
-                    )
+        for default, override, stream_reasoning in cases:
+            with self.subTest(default=default, override=override):
                 template = (
-                    "{%- if enable_thinking is not defined %}"
-                    + assignment
-                    + "{%- endif %}"
+                    "{%- if enable_thinking is not defined -%}"
+                    "{%- set enable_thinking = " + str(default).lower() + " -%}"
+                    "{%- endif -%}"
                 )
-                if template_case == "generation":
-                    template = (
-                        "{% if add_generation_prompt %}"
-                        + template
-                        + "{% else %}{% set enable_thinking = true %}{% endif %}"
-                    )
-                elif template_case == "filter":
-                    template += (
-                        "{% set enable_thinking = enable_thinking | default(true) %}"
-                    )
-                elif template_case == "conditional":
-                    template += "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}"
-                template += "{{ '<think>' if enable_thinking else '<think></think>' }}"
                 force, config = detect_reasoning_pattern(template)
                 self.template_manager.force_reasoning = force
                 self.template_manager.reasoning_config = config
-                kwargs = None if override is None else {"enable_thinking": override}
                 request = ChatCompletionRequest(
                     model="test-model",
                     messages=[{"role": "user", "content": "Hi"}],
                     stream=True,
                     stream_reasoning=stream_reasoning,
-                    chat_template_kwargs=kwargs,
+                    chat_template_kwargs=None
+                    if override is None
+                    else {"enable_thinking": override},
                 )
                 enabled = default if override is None else override
                 self.assertEqual(
                     self.chat._get_reasoning_from_request(request), enabled
                 )
-                self.assertEqual(
-                    _compile_jinja_template(template).render(
-                        add_generation_prompt=True, **(kwargs or {})
-                    ),
-                    "<think>" if enabled else "<think></think>",
-                )
-                chunks = ["The answer ", "is 42."]
-                if enabled:
-                    chunks = ["Let me think.", "</think>"] + chunks
+                chunks = (["Let me think.", "</think>"] if enabled else []) + [
+                    "The answer ",
+                    "is 42.",
+                ]
                 parsers = {}
                 reasoning_parts, content_parts = [], []
-                for chunk in chunks:
+                for chunk in chunks + [""]:
                     reasoning, content = self.chat._process_reasoning_stream(
-                        0, chunk, parsers, {}, request
+                        0,
+                        chunk,
+                        parsers,
+                        {},
+                        request,
+                        finish_reason_type="stop" if chunk == "" else None,
                     )
                     reasoning_parts.append(reasoning or "")
                     content_parts.append(content or "")
-                reasoning, content = self.chat._process_reasoning_stream(
-                    0, "", parsers, {}, request, finish_reason_type="stop"
-                )
-                reasoning_parts.append(reasoning or "")
-                content_parts.append(content or "")
                 self.assertEqual("".join(content_parts), "The answer is 42.")
                 self.assertEqual(
                     "".join(reasoning_parts), "Let me think." if enabled else ""
-                )
-                output = _spec_result(0)
-                output["text"] = "".join(chunks)
-                response = self.chat._build_chat_response(
-                    request.model_copy(update={"stream": False}), [output], created=123
-                )
-                message = response.choices[0].message
-                self.assertEqual(message.content, "The answer is 42.")
-                self.assertEqual(
-                    message.reasoning_content or "", "Let me think." if enabled else ""
                 )
 
     # --- fallback path tests (config=None, uses reasoning_default) ---

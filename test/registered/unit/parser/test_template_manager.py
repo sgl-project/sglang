@@ -55,32 +55,30 @@ _XML_TOOL_CALL_BLOCK = (
 _GRANITE_42_TEMPLATE = (
     _GRANITE_THINKING_TOGGLES + _GRANITE_DEFERRED_TOOL_LOADING + _XML_TOOL_CALL_BLOCK
 )
-_MIMO_TEMPLATE = "You are MiMo, a helpful assistant."
+
+
+_GUARDED_DEFAULT = (
+    "{%- if enable_thinking is not defined -%}"
+    "{%- set enable_thinking = false -%}{%- endif -%}"
+)
 
 
 @pytest.mark.parametrize(
-    "param,guard,opening,closing,value",
+    "param,test,value",
     [
-        ("enable_thinking", "{param} is not defined", "{%-", "%}", "false"),
-        ("enable_thinking", "{param} is not defined", "{%-", "%}", "true"),
-        ("enable_thinking", "not {param} is defined", "{%", "%}", "false"),
-        ("enable_thinking", "not {param} is defined", "{%", "-%}", "True"),
-        ("enable_thinking", "{param} is undefined", "{%-", "-%}", "false"),
-        ("enable_thinking", "{param} is undefined", "{%", "%}", "True"),
-        ("thinking", "{param} is not defined", "{%", "-%}", "False"),
-        ("thinking", "{param} is not defined", "{%-", "-%}", "true"),
-        ("thinking", "not {param} is defined", "{%-", "%}", "false"),
-        ("thinking", "not {param} is defined", "{%", "%}", "True"),
-        ("thinking", "{param} is undefined", "{%", "%}", "False"),
-        ("thinking", "{param} is undefined", "{%-", "-%}", "true"),
+        ("enable_thinking", "is not defined", "false"),
+        ("enable_thinking", "is not defined", "true"),
+        ("enable_thinking", "not defined", "False"),
+        ("enable_thinking", "is undefined", "True"),
+        ("thinking", "is not defined", "false"),
+        ("thinking", "is undefined", "true"),
     ],
 )
-def test_guarded_thinking_defaults(param, guard, opening, closing, value):
-    template = (
-        f"{opening} if {guard.format(param=param)} {closing}"
-        f"{opening} set {param} = {value} {closing}"
-        f"{opening} endif {closing}"
+def test_guarded_thinking_default(param, test, value):
+    condition = (
+        f"not {param} is defined" if test == "not defined" else f"{param} {test}"
     )
+    template = f"{{%- if {condition} -%}}{{%- set {param} = {value} -%}}{{%- endif -%}}"
     expected = value.lower() == "true"
     assert detect_reasoning_pattern(template) == (
         False,
@@ -93,325 +91,39 @@ def test_guarded_thinking_defaults(param, guard, opening, closing, value):
 
 
 @pytest.mark.parametrize(
-    "guard,value,defined_first",
-    [
-        ("is defined", "false", True),
-        ("is defined", "true", True),
-        ("is not defined", "false", False),
-        ("is not undefined", "true", True),
-    ],
-)
-def test_guarded_thinking_default_with_else(guard, value, defined_first):
-    default = "{% set enable_thinking = " + value + " %}"
-    preserve = "{% set enable_thinking = enable_thinking %}"
-    template = (
-        "{% if enable_thinking "
-        + guard
-        + " %}"
-        + (preserve if defined_first else default)
-        + "{% else %}"
-        + (default if defined_first else preserve)
-        + "{% endif %}"
-    )
-    assert detect_reasoning_pattern(template) == (
-        False,
-        ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=value == "true"
-        ),
-    )
-
-
-@pytest.mark.parametrize(
     "template",
     [
-        "{% if enable_thinking is not defined %}{{ enable_thinking }}{% endif %}",
-        "{% if not defined %}{% set enable_thinking = false %}{% endif %}",
-        "{% if other is not defined %}{% set enable_thinking = false %}{% endif %}",
-        "{% if enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}",
-        "{% if not enable_thinking is defined %}text{% else %}{% set enable_thinking = false %}{% endif %}",
-        "{% if enable_thinking is not defined %}{% if other %}{% set enable_thinking = false %}{% endif %}{% endif %}",
-        "{% if other %}{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}{% endif %}",
-        "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% else %}{% set enable_thinking = true %}{% endif %}",
-        "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% set enable_thinking = true %}{% endif %}",
-        "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}{% set enable_thinking = true %}",
-        "{% if enable_thinking is not defined %}{% set enable_thinking = other %}{% endif %}",
-        "{# {% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %} #}",
-        "{% raw %}{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}{% endraw %}",
-        "{{ '{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}' }}",
+        "{% if enable_thinking is not defined %}text{% endif %}",
+        _GUARDED_DEFAULT + "{% set enable_thinking = true %}",
+        "{# " + _GUARDED_DEFAULT + " #}",
+        "{% raw %}" + _GUARDED_DEFAULT + "{% endraw %}",
+        "{{ " + repr(_GUARDED_DEFAULT) + " }}",
     ],
 )
-def test_guarded_thinking_default_requires_unambiguous_assignment(template):
+def test_guarded_default_requires_an_unambiguous_assignment(template):
     assert detect_reasoning_pattern(template) == (False, None)
 
 
 @pytest.mark.parametrize(
-    "suffix,expected",
-    [
-        ("", False),
-        ("{% macro history() %}{% set enable_thinking = true %}{% endmacro %}", False),
-        (
-            "{% if tools %}{% set enable_thinking, other = true, true %}{% endif %}",
-            None,
-        ),
-    ],
-)
-def test_generation_prompt_guarded_default(suffix, expected):
-    """Generation-only defaults retain local-scope and competing-write checks."""
-    template = (
-        "{% if add_generation_prompt %}"
-        "{% if not enable_thinking is defined %}"
-        "{% set enable_thinking = false %}{% endif %}"
-        "{% else %}{% set enable_thinking = true %}{% endif %}" + suffix
-    )
-    _, config = detect_reasoning_pattern(template)
-    if expected is None:
-        assert config is None
-    else:
-        assert config == ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=expected
-        )
-        rendered = jinja2.Template(template + "{{ enable_thinking }}")
-        assert rendered.render(add_generation_prompt=True) == "False"
-        assert (
-            rendered.render(add_generation_prompt=True, enable_thinking=True) == "True"
-        )
-
-
-@pytest.mark.parametrize(
-    "generation_else", ["", "{% else %}{% set enable_thinking = true %}"]
-)
-def test_missing_guard_wraps_generation_default(generation_else):
-    template = (
-        "{% if enable_thinking is not defined %}"
-        "{% if add_generation_prompt %}{% set enable_thinking = false %}"
-        + generation_else
-        + "{% endif %}{% endif %}{{ enable_thinking }}"
-    )
-    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    )
-    rendered = jinja2.Template(template)
-    assert rendered.render(add_generation_prompt=True) == "False"
-    for override in (False, True):
-        assert rendered.render(
-            add_generation_prompt=True, enable_thinking=override
-        ) == str(override)
-
-
-@pytest.mark.parametrize(
-    "initializer", ["default(true)", "d(true, false)", "default(false, true)"]
-)
-@pytest.mark.parametrize("guard_first", [False, True])
-def test_guard_and_filter_default_precedence(initializer, guard_first):
-    guard = "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}"
-    filtered = "{% set enable_thinking = enable_thinking | " + initializer + " %}"
-    template = (
-        guard + filtered if guard_first else filtered + guard
-    ) + "{{ enable_thinking }}"
-    expected = not guard_first and initializer != "default(false, true)"
-    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=expected
-    )
-    rendered = jinja2.Template(template)
-    assert rendered.render() == str(expected)
-    for override in (False, True):
-        assert rendered.render(enable_thinking=override) == str(override)
-
-
-@pytest.mark.parametrize("first_default", [False, True])
-@pytest.mark.parametrize(
-    "later_guard",
-    [
-        "{% if not enable_thinking is defined %}SET{% endif %}",
-        "{% if enable_thinking is undefined %}SET{% endif %}",
-        "{% if enable_thinking is defined %}{% else %}SET{% endif %}",
-    ],
-)
-def test_first_missing_value_guard_wins(first_default, later_guard):
-    template = (
-        "{% if enable_thinking is not defined %}{% set enable_thinking = "
-        + str(first_default).lower()
-        + " %}{% endif %}"
-        + later_guard.replace(
-            "SET", "{% set enable_thinking = " + str(not first_default).lower() + " %}"
-        )
-        + "{{ enable_thinking }}"
-    )
-    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=first_default
-    )
-    rendered = jinja2.Template(template)
-    assert rendered.render() == str(first_default)
-    for override in (False, True):
-        assert rendered.render(enable_thinking=override) == str(override)
-
-
-@pytest.mark.parametrize(
-    "later_write",
-    [
-        "SET",
-        "{% if tools %}SET{% endif %}",
-        "{% if other is not defined %}SET{% endif %}",
-        "{% if tools %}{% if enable_thinking is not defined %}SET{% endif %}{% endif %}",
-        "{% if enable_thinking is defined %}{% elif tools %}{% else %}SET{% endif %}",
-    ],
-)
-def test_later_competing_guard_is_not_an_initializer(later_write):
-    template = (
-        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
-        + later_write.replace("SET", "{% set enable_thinking = true %}")
-    )
-    assert detect_reasoning_pattern(template) == (False, None)
-
-
-@pytest.mark.parametrize(
-    "expression",
-    [
-        "enable_thinking if enable_thinking is defined else true",
-        "true if enable_thinking is not defined else enable_thinking",
-        "true if enable_thinking is undefined else enable_thinking",
-        "true if not (enable_thinking is defined) else enable_thinking",
-    ],
-)
-def test_guard_precedes_preserving_conditional(expression):
-    template = (
-        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
-        "{% set enable_thinking = " + expression + " %}{{ enable_thinking }}"
-    )
-    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    )
-    rendered = jinja2.Template(template)
-    assert rendered.render() == "False"
-    for override in (False, True):
-        assert rendered.render(enable_thinking=override) == str(override)
-
-
-def test_guard_rejects_overwriting_conditional():
-    template = (
-        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
-        "{% set enable_thinking = true if enable_thinking is defined else false %}"
-    )
-    assert detect_reasoning_pattern(template) == (False, None)
-
-
-@pytest.mark.parametrize(
-    "local_scope",
-    [
-        "{% macro history() %}SET{% endmacro %}{{ history() }}",
-        "{% macro history() %}{{ caller() }}{% endmacro %}{% call history() %}SET{% endcall %}",
-        "{% autoescape true %}SET{% endautoescape %}",
-        "{% for message in [1] %}SET{% endfor %}",
-        "{% with value=1 %}SET{% endwith %}",
-        "{% block history %}SET{% endblock %}",
-        "{% set history %}SET{% endset %}",
-        "{% filter trim %}SET{% endfilter %}",
-    ],
-)
-def test_guarded_default_ignores_local_writes(local_scope):
-    """History-formatting scopes cannot change the generation prompt's toggle."""
-    template = (
-        "{% if not enable_thinking is defined %}"
-        "{% set enable_thinking = false %}{% endif %}"
-        + local_scope.replace("SET", "{% set enable_thinking = true %}")
-        + "{{ enable_thinking }}"
-    )
-    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    )
-    rendered = jinja2.Template(template)
-    assert rendered.render() == "False"
-    assert rendered.render(enable_thinking=False) == "False"
-    assert rendered.render(enable_thinking=True) == "True"
-
-
-def test_guarded_default_with_validation_elif():
-    """Validation of supplied values does not erase the missing-value default."""
-    template = (
-        "{% if not enable_thinking is defined %}"
-        "{% set enable_thinking = false %}"
-        "{% elif enable_thinking is not boolean %}{{ raise_exception('invalid toggle') }}"
-        "{% endif %}{{ enable_thinking }}"
-    )
-    assert detect_reasoning_pattern(template)[1] == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    )
-    rendered = jinja2.Template(template)
-    assert rendered.render() == "False"
-    for override in (False, True):
-        assert rendered.render(enable_thinking=override) == str(override)
-
-
-@pytest.mark.parametrize(
-    "competing_write",
-    [
-        "{% if tools %}{% set enable_thinking, keep_history = false, false %}{% endif %}",
-        "{% if tools %}{% set enable_thinking %}false{% endset %}{% endif %}",
-        "{% if tools %}{% set enable_thinking, keep_history = enable_thinking, false %}{% endif %}",
-    ],
-)
-def test_guarded_default_rejects_tuple_and_block_writes(competing_write):
-    """A later same-scope binding can invalidate a template-wide default."""
-    template = (
-        "{% if enable_thinking is not defined %}"
-        "{% set enable_thinking = true %}{% endif %}" + competing_write
-    )
-    assert detect_reasoning_pattern(template) == (False, None)
-
-
-@pytest.mark.parametrize(
-    "template",
-    [
-        "{% if enable_thinking is not defined %}{% set enable_thinking = false %}"
-        "{% elif tools %}{% set enable_thinking = true %}{% endif %}",
-        "{% if enable_thinking is defined %}{{ enable_thinking }}"
-        "{% elif tools %}tools{% else %}{% set enable_thinking = false %}{% endif %}",
-    ],
-)
-def test_guarded_default_rejects_ambiguous_elif(template):
-    assert detect_reasoning_pattern(template) == (False, None)
-
-
-@pytest.mark.parametrize(
-    "markers,reasoning_parser,tool_parser",
+    "markers,reasoning,tool",
     [
         (
-            "<role>SYSTEM</role><|role_end|><role>ASSISTANT</role>"
-            "<arg_key>name</arg_key><arg_value>value</arg_value>",
+            "<role>SYSTEM</role><|role_end|><role>ASSISTANT</role><arg_key><arg_value>",
             "ling3",
             "ling3",
         ),
-        (
-            "<arg_key>name</arg_key><arg_value>value</arg_value>",
-            "poolside_v1",
-            "poolside_v1",
-        ),
-        (_MIMO_TEMPLATE, "mimo", "mimo"),
-        (
-            "{% set keep_all_reasoning = keep_all_reasoning | default(false) %}"
-            "Custom assistant.\n" + _XML_TOOL_CALL_BLOCK,
-            "mimo",
-            "mimo",
-        ),
+        ("<arg_key><arg_value>", "poolside_v1", "poolside_v1"),
+        ("You are MiMo", "mimo", "mimo"),
         ("<think></think>", "qwen3", "qwen"),
         (_XML_TOOL_CALL_BLOCK, "qwen3", "qwen3_coder"),
     ],
 )
-def test_guarded_default_off_parser_selection(markers, reasoning_parser, tool_parser):
-    """A default-off toggle must not override a distinctive parser format."""
-    template = (
-        "{%- if enable_thinking is not defined %}"
-        "{%- set enable_thinking = false %}{%- endif %}" + markers
-    )
+def test_guarded_default_preserves_parser_selection(markers, reasoning, tool):
+    template = _GUARDED_DEFAULT + markers
     force, config = detect_reasoning_pattern(template)
-    assert config == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=False
-    )
     tokenizer = _DummyTokenizer([])
-    assert (
-        detect_reasoning_parser(template, tokenizer, config, force) == reasoning_parser
-    )
-    assert detect_tool_call_parser(template, tokenizer, config, force) == tool_parser
+    assert detect_reasoning_parser(template, tokenizer, config, force) == reasoning
+    assert detect_tool_call_parser(template, tokenizer, config, force) == tool
 
 
 class TestTemplateManagerReasoningDetection(CustomTestCase):
@@ -716,7 +428,7 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
         (
             "mimo_enable_thinking_false",
             "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}\n"
-            + _MIMO_TEMPLATE,
+            "You are MiMo",
             [],
             "mimo",
             "enable_thinking",

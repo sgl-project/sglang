@@ -119,180 +119,67 @@ def _has_toggle_default_assignment(
     guarded_default = _get_guarded_toggle_default(tree, param)
     if guarded_default is not None:
         return guarded_default is default
-    return any(
-        _get_toggle_default_filter(node, param) is default
-        for node in tree.find_all(jinja2.nodes.Filter)
-    )
+    for node in tree.find_all(jinja2.nodes.Filter):
+        if node.name not in ("default", "d") or node.dyn_args or node.dyn_kwargs:
+            continue
+        if not isinstance(node.node, jinja2.nodes.Name) or node.node.name != param:
+            continue
+        args = list(node.args)
+        kwargs = {kw.key: kw.value for kw in node.kwargs}
+        if not args or not isinstance(args[0], jinja2.nodes.Const):
+            continue
+        default_value = args[0].value
+        if not isinstance(default_value, bool):
+            continue
+        boolean_arg = args[1] if len(args) > 1 else kwargs.get("boolean")
+        if boolean_arg is not None and not isinstance(boolean_arg, jinja2.nodes.Const):
+            continue
+        boolean_mode = bool(boolean_arg.value) if boolean_arg is not None else False
+        if boolean_mode and default_value:
+            # default(true, true): any falsy value is replaced by True, so an
+            # explicit enable_thinking=false still renders thinking on -- the
+            # assignment is not a working toggle.
+            continue
+        if default_value is default:
+            return True
+    return False
 
 
-def _get_toggle_default_filter(node: jinja2.nodes.Node, param: str) -> Optional[bool]:
-    if not (
-        isinstance(node, jinja2.nodes.Filter)
-        and node.name in ("default", "d")
-        and not node.dyn_args
-        and not node.dyn_kwargs
-        and isinstance(node.node, jinja2.nodes.Name)
-        and node.node.name == param
-    ):
-        return None
-    args = list(node.args)
-    kwargs = {kw.key: kw.value for kw in node.kwargs}
-    if not args or not isinstance(args[0], jinja2.nodes.Const):
-        return None
-    default_value = args[0].value
-    if not isinstance(default_value, bool):
-        return None
-    boolean_arg = args[1] if len(args) > 1 else kwargs.get("boolean")
-    if boolean_arg is not None and not isinstance(boolean_arg, jinja2.nodes.Const):
-        return None
-    boolean_mode = bool(boolean_arg.value) if boolean_arg is not None else False
-    # default(true, true) replaces an explicit False, so it is not a toggle.
-    return None if boolean_mode and default_value else default_value
-
-
-def _is_missing_test(test, param):
-    negated = isinstance(test, jinja2.nodes.Not)
-    if negated:
-        test = test.node
-    if (
-        isinstance(test, jinja2.nodes.Test)
-        and test.name in ("defined", "undefined")
-        and isinstance(test.node, jinja2.nodes.Name)
-        and test.node.name == param
-    ):
-        return (test.name == "undefined") != negated
-    return None
-
-
-def _is_preserving_conditional(node, param):
-    if not isinstance(node, jinja2.nodes.CondExpr):
-        return False
-    missing = _is_missing_test(node.test, param)
-    if missing is None:
-        return False
-    default, defined = (node.expr1, node.expr2) if missing else (node.expr2, node.expr1)
-    return (
-        isinstance(defined, jinja2.nodes.Name)
-        and defined.name == param
-        and isinstance(default, jinja2.nodes.Const)
-        and isinstance(default.value, bool)
-    )
-
-
-def _generation_statements(statements):
-    for node in statements:
-        if (
-            isinstance(node, jinja2.nodes.If)
-            and isinstance(node.test, jinja2.nodes.Name)
-            and node.test.name == "add_generation_prompt"
-        ):
-            yield from _generation_statements(node.body)
-        else:
-            yield node
-
-
-def _get_guarded_toggle_default(
-    tree: jinja2.nodes.Template, param: str
-) -> Optional[bool]:
-    assignments = []
-    guards = []
-    pending = [
-        (node, True) for node in reversed(list(_generation_statements(tree.body)))
+def _get_guarded_toggle_default(tree, param) -> Optional[bool]:
+    # Only infer a single binding; competing writes and nested scopes are not
+    # evaluated. The existing rules handle other template conventions.
+    writes = [
+        node
+        for node in tree.find_all(jinja2.nodes.Name)
+        if node.name == param and node.ctx == "store"
     ]
-    while pending:
-        node, unconditional = pending.pop()
-        if isinstance(
-            node,
-            (
-                jinja2.nodes.Macro,
-                jinja2.nodes.CallBlock,
-                jinja2.nodes.FilterBlock,
-                jinja2.nodes.ScopedEvalContextModifier,
-                jinja2.nodes.For,
-                jinja2.nodes.With,
-                jinja2.nodes.Block,
-                jinja2.nodes.Scope,
-            ),
-        ):
-            # These bodies cannot rebind the outer toggle.
+    if len(writes) != 1:
+        return None
+    for guard in tree.body:
+        if not isinstance(guard, jinja2.nodes.If) or guard.else_ or guard.elif_:
             continue
-        if unconditional and isinstance(node, jinja2.nodes.If):
-            guards.append(node)
-        if isinstance(node, (jinja2.nodes.Assign, jinja2.nodes.AssignBlock)):
-            names = (
-                [node.target]
-                if isinstance(node.target, jinja2.nodes.Name)
-                else node.target.find_all(jinja2.nodes.Name)
-            )
-            if any(name.name == param for name in names):
-                assignments.append(node)
-            if isinstance(node, jinja2.nodes.AssignBlock):
-                # The captured value binds here; the capture body has its own scope.
-                continue
-        pending.extend(
-            (child, False)
-            for child in reversed(list(_generation_statements(node.iter_child_nodes())))
-        )
-    # Unrelated conditional branches cannot establish a default for every request.
-    missing_branches = []
-    for node in guards:
-        missing = _is_missing_test(node.test, param)
-        if missing is None:
-            continue
-        missing_branch = node.body if missing else node.else_
-        if missing_branch is node.else_ and node.elif_:
-            # An intervening condition may intercept an undefined value.
-            continue
-        missing_branches.append(list(_generation_statements(missing_branch)))
-    for guard_index, missing_branch in enumerate(missing_branches):
-        defaults = [
-            assignment
-            for assignment in assignments
-            if any(assignment is statement for statement in missing_branch)
-        ]
-        if len(defaults) != 1:
-            continue
-        assignment = defaults[0]
+        test = guard.test
+        negated = isinstance(test, jinja2.nodes.Not)
+        if negated:
+            test = test.node
         if not (
-            isinstance(assignment, jinja2.nodes.Assign)
-            and isinstance(assignment.target, jinja2.nodes.Name)
-            and isinstance(assignment.node, jinja2.nodes.Const)
-            and isinstance(assignment.node.value, bool)
+            isinstance(test, jinja2.nodes.Test)
+            and isinstance(test.node, jinja2.nodes.Name)
+            and test.node.name == param
+            and (
+                (test.name == "defined" and negated)
+                or (test.name == "undefined" and not negated)
+            )
         ):
             continue
-        # Later default filters preserve a value already bound by this guard.
-        # Source order matters: a preceding initializer would win instead.
-        assignment_index = next(
-            i for i, other in enumerate(assignments) if other is assignment
-        )
-        if all(
-            other is assignment
-            or (
-                isinstance(other, jinja2.nodes.Assign)
-                and isinstance(other.target, jinja2.nodes.Name)
-                and (
-                    (
-                        isinstance(other.node, jinja2.nodes.Name)
-                        and other.node.name == param
-                    )
-                    or (
-                        i > assignment_index
-                        and (
-                            _get_toggle_default_filter(other.node, param) is not None
-                            or _is_preserving_conditional(other.node, param)
-                            # Later missing-value guards cannot run after initialization.
-                            or any(
-                                other is statement
-                                for branch in missing_branches[guard_index + 1 :]
-                                for statement in branch
-                            )
-                        )
-                    )
-                )
-            )
-            for i, other in enumerate(assignments)
-        ):
-            return assignment.node.value
+        for statement in guard.body:
+            if (
+                isinstance(statement, jinja2.nodes.Assign)
+                and statement.target is writes[0]
+                and isinstance(statement.node, jinja2.nodes.Const)
+                and isinstance(statement.node.value, bool)
+            ):
+                return statement.node.value
     return None
 
 
