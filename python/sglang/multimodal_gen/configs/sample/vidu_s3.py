@@ -95,12 +95,16 @@ class ViduS3SamplingParams(SamplingParams):
             probe_limit = self.num_frames
         for index, path in enumerate(self.reference_images, start=1):
             image_size(path, f"Editing reference image {index}")
+        source_size = []
         (self.width, self.height), frames = probe_source(
             self.image_path if avatar else self.video_path,
             avatar=avatar,
             frame_limit=probe_limit,
             requested=(self.width, self.height) if self.width is not None else None,
+            source_size=source_size,
         )
+        if not avatar:
+            req.extra["vidu_source_size"] = tuple(source_size)
         if not avatar and probe_limit is None:
             self.num_frames = frames
         req.extra["vidu_caption_segments"] = segments

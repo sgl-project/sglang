@@ -265,7 +265,9 @@ class ViduS3MediaStage(_ViduS3SourceStage):
             path = batch.video_path
             if isinstance(path, list):
                 path = path[0]
-            src, frames = _video(path, size, limit)
+            src, frames = _video(
+                path, size, limit, source_size=batch.extra.get("vidu_source_size")
+            )
             refs = [_reference_image(path) for path in batch.reference_images]
         batch.extra.update(source=src, references=refs, valid_frames=frames)
         batch.height, batch.width = src.size(-2) * 2, src.size(-1) * 2

@@ -102,8 +102,12 @@ def image_size(path, label):
         raise ValueError(f"{label} requires a readable local image: {path}") from exc
 
 
-def probe_source(path, *, avatar, frame_limit, requested=None):
-    """Return the refiner canvas and the number of video frames probed."""
+def probe_source(path, *, avatar, frame_limit, requested=None, source_size=None):
+    """Return the refiner canvas and the number of video frames probed.
+
+    ``source_size``, when a list, receives the oriented source width and height
+    so the media stage can decode without probing the file again.
+    """
     if isinstance(path, list):
         path = path[0]
     if avatar:
@@ -119,6 +123,8 @@ def probe_source(path, *, avatar, frame_limit, requested=None):
             width, height, frames = _editing_source_metadata(path, frame_limit)
         except (OSError, subprocess.CalledProcessError) as exc:
             raise ValueError(f"Cannot read Editing source video: {path}") from exc
+    if source_size is not None:
+        source_size[:] = [width, height]
     if requested is not None:
         return requested, frames
     low_width, low_height = (_size if avatar else _editing_size)(width, height)
@@ -152,14 +158,17 @@ def _reference_image(path):
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
-def _video(path, size, limit):
+def _video(path, size, limit, source_size=None):
     """Sample at 24 fps, then resize full-resolution frames in float.
 
     Each output timestamp takes the source frame at or before it, and frames
     are resized with antialiased bilinear interpolation, as in the reference.
     """
     width, height = size
-    source_width, source_height, _ = _editing_source_metadata(path, limit)
+    if source_size is None:
+        source_width, source_height, _ = _editing_source_metadata(path, limit)
+    else:
+        source_width, source_height = source_size
     frame_bytes = source_width * source_height * 3
     # Read about 4 MiB at a time in whole groups of eight frames, and resize
     # each group of eight as FFmpeg delivers it.

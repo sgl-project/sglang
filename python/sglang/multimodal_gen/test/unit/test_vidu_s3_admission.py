@@ -527,6 +527,9 @@ def test_editing_video_normalization_and_tail(monkeypatch, frames):
         media, "_editing_source_metadata", lambda *args: (16, 8, frames)
     )
     actual, valid = media._video("clip.mp4", (16, 8), frames)
+    assert torch.equal(
+        media._video("clip.mp4", (16, 8), frames, source_size=(16, 8))[0], actual
+    )
     expected = torch.from_numpy(rgb).permute(3, 0, 1, 2)[None].float() / 127.5 - 1
     assert actual.dtype == torch.float32
     padded = 9 if frames <= 9 else 13
