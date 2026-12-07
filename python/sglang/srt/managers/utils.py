@@ -132,6 +132,8 @@ class GenerationBatchResult:
     # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
     # to validate that skipped output is never consumed.
     skipped_output_comm: bool = False
+    # Requests whose external-linker load failed on this or an earlier PP stage.
+    pp_failed_load_rids: tuple[str, ...] = ()
 
     # For output processing
     extend_input_len_per_req: Optional[List[int]] = None
@@ -159,6 +161,11 @@ class GenerationBatchResult:
     output_ids: Optional[List[List[int]]] = None
     grammar_rejected_rows: Optional[List[bool]] = None
     accept_lens_cpu: Optional[List[int]] = None
+
+    # Set by emit_decode_output, which streams a decode result before its retire;
+    # per row, the accepted tokens it sent (None for a row that left the batch).
+    output_emitted: bool = False
+    emitted_accept_tokens: Optional[List[Optional[List[int]]]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
@@ -359,11 +366,16 @@ def get_context_length_sentence(max_tokens: int) -> str:
 
 
 def get_input_length_error(
-    input_len: int, max_req_input_len: int, *, is_multimodal: bool
+    input_len: int,
+    max_req_input_len: int,
+    *,
+    is_multimodal: bool,
+    is_bidir: bool = False,
 ) -> Optional[str]:
     """The rejection of a prompt over max_req_input_len, or None.
 
-    A multimodal prompt is never truncated (a cut can split placeholder tokens).
+    A multimodal prompt is never truncated (a cut can split placeholder tokens),
+    nor is a block-bidirectional one (its boundary indexes the whole prompt).
     """
     if input_len <= max_req_input_len:
         return None
@@ -376,6 +388,11 @@ def get_input_length_error(
         return (
             "Multimodal prompt is too long after expanding multimodal tokens. "
             f"{error_msg}Use a shorter input."
+        )
+    if is_bidir:
+        return (
+            f"{error_msg}Use a shorter input because "
+            "a bidir_prefix_len prompt is never truncated."
         )
     return f"{error_msg}Use a shorter input or enable --allow-auto-truncate."
 
@@ -400,10 +417,14 @@ def validate_input_length(
     Returns:
         Error message if validation fails, None if successful
     """
+    is_bidir = req.bidir_prefix_len >= 0
     error_msg = get_input_length_error(
-        len(req.origin_input_ids), max_req_input_len, is_multimodal=is_multimodal
+        input_len=len(req.origin_input_ids),
+        max_req_input_len=max_req_input_len,
+        is_multimodal=is_multimodal,
+        is_bidir=is_bidir,
     )
-    if error_msg is None or is_multimodal or not allow_auto_truncate:
+    if error_msg is None or is_multimodal or is_bidir or not allow_auto_truncate:
         return error_msg
     logger.warning(
         "Request length is longer than the KV cache pool size or "
