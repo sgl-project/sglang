@@ -713,5 +713,181 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
         self.assertGreaterEqual(demand, live)
 
 
+def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
+    """The most window rows one request makes unavailable from its last
+    admission on, past what was unavailable then, and the window demand that
+    admission commits. Real storage, prefix tree and decode retirement; the
+    scheduler's order of chunks, inserts and decode steps is replayed by hand,
+    with no forward."""
+    from array import array
+
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.base_prefix_cache import (
+        InsertParams,
+        MatchPrefixParams,
+    )
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+    from sglang.srt.mem_cache.kv.decl import (
+        MHAGeometry,
+        WindowLayers,
+        kv_layer_decls,
+    )
+    from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+    from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+    from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.sampling.sampling_params import SamplingParams
+    from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+    page, window, new_tokens, rows = 4, 32, 120, 1024
+    setup_allocator_context()
+    geometry = MHAGeometry(
+        head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+    )
+    plan = plan_kv_storage(
+        kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=geometry,
+            windows=[WindowLayers(layer_ids=(1,), geometry=geometry, window=window)],
+        ),
+        page_size=page,
+    )
+    sized = size_plan(
+        plan,
+        KVSizingInputs(
+            full_tokens=rows,
+            window_tokens=rows,
+            state_slots=0,
+            max_running_requests=2,
+            context_len=rows,
+            req_to_token_row_width=rows,
+            alignment=1,
+        ),
+    )
+    storage = build_kv_storage(
+        plan,
+        sized,
+        UnifiedBuildContext(
+            device="cpu",
+            start_layer=0,
+            end_layer=2,
+            enable_memory_saver=False,
+            need_sort=False,
+            max_num_reqs=2,
+            lazy_compaction=True,
+        ),
+    )
+    a = storage.allocator
+    (name,) = a.window_pool_names()
+    cache = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=storage.requests,
+            token_to_kv_pool_allocator=a,
+            page_size=page,
+            sliding_window_size=window,
+            tree_slots=storage.tree_slots(),
+            tree_core_backend="python",
+        )
+    )
+
+    def unavailable():
+        return a.window_allocators[
+            name
+        ].allocated_count() - cache.window_evictable_size(name)
+
+    tokens = array("q", range(1000, 1000 + prompt))
+    if prefix:
+        # Another request left this prefix in the tree.
+        cache.insert(
+            InsertParams(key=RadixKey(tokens[:prefix]), value=a.alloc(prefix).clone())
+        )
+    schedule = SimpleNamespace(chunked_prefill_size=chunk, launches_before_result=True)
+    with (
+        envs.SGLANG_SWA_EVICTION_INTERVAL.override(8),
+        envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(release),
+        _decode_reserve(1),
+        patch("sglang.srt.managers.schedule_batch.get_schedule", return_value=schedule),
+    ):
+        budget = ChainPrefillBudget(a, cache)
+        req = Req(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=tokens,
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=new_tokens),
+        )
+        req.refresh_fill_ids()
+        (row,) = storage.requests.alloc([req])
+        req.kv.req_pool_idx = row
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(tokens)))
+        start = match.device_prefix_len
+        storage.requests.req_to_token[row, :start] = cache.path_device_indices(
+            match.last_device_node
+        )[:start]
+        req.last_node = match.last_device_node
+        req.lock = cache.lock(match.last_device_node)
+        req.kv.protect_prefix(start)
+        req.kv.set_row_len(start)
+        batch = ScheduleBatch(
+            reqs=[req],
+            tree_cache=cache,
+            req_to_token_pool=storage.requests,
+            token_to_kv_pool_allocator=a,
+            forward_mode=ForwardMode.EXTEND,
+        )
+        while start < prompt:
+            # Each chunk is admitted with what the tree holds before it.
+            committed = budget.request_demand(
+                prompt - start, new_tokens, chunk_limit=chunk, cached_tokens=start
+            ).window_tokens[name]
+            base = peak = unavailable()
+            end = min(prompt, start + chunk)
+            storage.requests.req_to_token[row, start:end] = a.alloc(end - start)
+            req.kv.set_row_len(end)
+            peak = max(peak, unavailable())
+            req.extend_end = end
+            cache.checkpoint_into_tree(req, up_to=end)
+            start = end
+        batch.forward_mode = ForwardMode.DECODE
+        req.output_ids.append(1)
+        allocated = prompt
+        for step in range(new_tokens - 1):
+            req.decode_batch_idx = step
+            batch.maybe_evict_swa()
+            peak = max(peak, unavailable())
+            # The next row and the one allocated ahead, in whole pages.
+            if prompt + len(req.output_ids) > allocated:
+                ids = a.alloc(page)
+                storage.requests.req_to_token[row, allocated : allocated + page] = ids
+                allocated += page
+            req.kv.kv_allocated_len = prompt + len(req.output_ids)
+            peak = max(peak, unavailable())
+            req.output_ids.append(1)
+            req.refresh_fill_ids()
+            req.kv.kv_committed_len = prompt + len(req.output_ids) - 1
+    return peak - base, committed
+
+
+class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
+    def test_a_short_admission_after_a_long_prefix(self):
+        """REGRESSION: the tree keeps the prompt's last insert locked through
+        decode, beside a window of new decode rows, so a cached prefix earns no
+        credit against the decode; with the prefix lock released once decode
+        passes the window, too."""
+        cases = {
+            "cached by another request": dict(prefix=96, prompt=104, chunk=64),
+            "its own earlier chunks": dict(prefix=0, prompt=132, chunk=64),
+        }
+        for label, case in cases.items():
+            for release in (False, True):
+                with self.subTest(label, release=release):
+                    growth, committed = _window_rows_beside_the_locked_prompt(
+                        release=release, **case
+                    )
+                    self.assertLessEqual(growth, committed)
+
+
 if __name__ == "__main__":
     unittest.main()

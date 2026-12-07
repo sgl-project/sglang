@@ -153,9 +153,6 @@ def request_demand(
             # publication with no replacement slot inserts nothing and retires
             # behind the request's frontier (`checkpoint_into_tree`).
             # (Sub-grid chunks are cut on the grid by `mamba_prefill_chunk_grid`.)
-            # TODO(ch-wan): in decode, what the request's last prefill checkpoint
-            # locks stays beside its decode window; only the prefill terms below
-            # count it, and not always fully.
             retained = retained_window_tokens(window, page_size)
             in_prefix = min(retained, cached_tokens)
             # Past its latest checkpoint a chunk keeps up to an interval less a
@@ -181,10 +178,22 @@ def request_demand(
             # ahead, so they add up; the cached prefix's rows are held already,
             # as are the rows the request holds itself, uncapped: retirement
             # lets those run past the retained window.
-            held = min(
-                held,
-                max(0, retained + beside + ahead - in_prefix - own_rows.get(name, 0)),
+            own = own_rows.get(name, 0)
+            prefill = retained + beside + ahead - in_prefix - own
+            # In decode the tree keeps the prompt's last insert locked, at most
+            # two retained windows less a page as above, beside the decode's
+            # own rows: a window and what retirement keeps past it. The cached
+            # prefix gives no credit there: the decode window never reaches it,
+            # and the prefix rows the lock keeps were held at admission.
+            decode = (
+                min(max_new_tokens, retained + retention - 1)
+                + ahead
+                + min(input_tokens, 2 * retained - page_size)
+                - own
+                if decodes
+                else 0
             )
+            held = min(held, max(0, prefill, decode))
         return held + page_size + hit_pages
 
     return KVDemand(
