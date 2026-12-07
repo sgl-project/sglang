@@ -10,12 +10,14 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=400, suite="full-test-16-npu-a3", nightly=True)
 
 
-class TestDeepEpDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
+class TestAscendOpsDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
     """Testcase: Verify that for the DeepSeek V3.2 model in the single-machine colocation scenario,
-    its inference accuracy on the MMLU and GSM8K dataset meets the preset standard when the parameter --deepep-mode auto is configured.
+    its inference accuracy on the MMLU and GSM8K dataset meets the preset standard when the parameter
+    --moe-a2a-backend ascend_ops is configured with the auto-equivalent config of
+    --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}'.
 
     [Test Category] Expert Parallelism
-    [Test Target] --moe-a2a-backend deepep;--deepep-mode
+    [Test Target] --moe-a2a-backend ascend_ops;--moe-ascend-ops-config
     """
 
     model = DEEPSEEK_V3_2_W8A8_WEIGHTS_PATH
@@ -28,9 +30,9 @@ class TestDeepEpDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "--quantization",
         "modelslim",
         "--moe-a2a-backend",
-        "deepep",
-        "--deepep-mode",
-        "auto",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
         "--mem-fraction-static",
         0.82,
         "--disable-decode-cuda-graph",
@@ -51,7 +53,6 @@ class TestDeepEpDeepseekV32(GSM8KAscendMixin, TestMMLU, CustomTestCase):
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "STREAMS_PER_DEVICE": "32",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
-        "DEEPEP_HYBRID_DEPLOYMENT": "1",
         "HCCL_BUFFSIZE": "1600",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "SGLANG_NPU_USE_MLAPO": "0",
