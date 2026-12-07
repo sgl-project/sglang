@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
 import subprocess
+import sys
+from collections import deque
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +23,7 @@ def _size(width, height, side=512):
     )
 
 
-def _read_video(path, filters, limit, output):
+def _read_video(path, filters, limit, output, *, block_bytes=64 * 1024):
     args = [
         resolve_ffmpeg_exe(),
         "-v",
@@ -38,9 +41,21 @@ def _read_video(path, filters, limit, output):
     ]
     if limit is not None:
         args.extend(["-frames:v", str(limit)])
-    return subprocess.check_output(
-        [*args, *output, "pipe:1"], env=local_media_subprocess_env()
-    )
+    args.extend([*output, "pipe:1"])
+    with subprocess.Popen(
+        args, stdout=subprocess.PIPE, env=local_media_subprocess_env()
+    ) as process:
+        with process.stdout as stream:
+            if sys.platform == "linux" and block_bytes >= 1024 * 1024:
+                import fcntl
+
+                # Some containers cap pipe capacity below 1 MiB.
+                with suppress(OSError):
+                    fcntl.fcntl(stream, fcntl.F_SETPIPE_SZ, 1024 * 1024)
+            while block := stream.read(block_bytes):
+                yield block
+        if status := process.wait():
+            raise subprocess.CalledProcessError(status, args)
 
 
 def _check_frames(count, limit):
@@ -55,16 +70,10 @@ def _check_frames(count, limit):
 def _editing_source_metadata(path, frame_limit):
     # framecrc reports oriented dimensions and one record per sampled frame.
     # wrapped_avframe avoids encoding or transferring the pixels during admission.
-    records = (
-        _read_video(
-            path,
-            "fps=24",
-            frame_limit,
-            ["-c:v", "wrapped_avframe", "-f", "framecrc"],
-        )
-        .decode("ascii")
-        .splitlines()
+    metadata = _read_video(
+        path, "fps=24", frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"]
     )
+    records = b"".join(metadata).decode("ascii").splitlines()
     frames = sum(line.startswith("0,") for line in records)
     _check_frames(frames, frame_limit)
     for line in records:
@@ -120,24 +129,40 @@ def _image(path, size=None):
 
 def _video(path, size, limit):
     width, height = size
-    raw = _read_video(
-        path,
-        f"fps=24,scale={width}:{height}:flags=bicubic",
-        limit,
-        ["-f", "rawvideo", "-pix_fmt", "rgb24"],
+    frame_bytes = width * height * 3
+    block_frames = max(1, (4 * 1024 * 1024) // frame_bytes)
+    blocks = deque(
+        _read_video(
+            path,
+            f"fps=24,scale={width}:{height}:flags=bicubic",
+            limit,
+            ["-f", "rawvideo", "-pix_fmt", "rgb24"],
+            block_bytes=block_frames * frame_bytes,
+        )
     )
-    frames = len(raw) // (width * height * 3)
+    frames, partial_frame = divmod(sum(map(len, blocks)), frame_bytes)
+    if partial_frame:
+        raise ValueError("Incomplete RGB frame from Editing source")
     _check_frames(frames, limit)
-    rgb = np.frombuffer(raw, np.uint8).reshape(frames, height, width, 3)
 
     # The VAE consumes at least nine frames and then groups of four.
     padded = max(9, frames)
     padded += (1 - padded) % 4
     if padded == frames:
-        pixels = rgb.copy().transpose(3, 0, 1, 2)
+        pixels = np.empty((frames, height, width, 3), dtype=np.uint8).transpose(
+            3, 0, 1, 2
+        )
     else:
         pixels = np.empty((3, padded, height, width), dtype=np.uint8)
-        pixels[:, :frames] = rgb.transpose(3, 0, 1, 2)
+    # Release each FFmpeg block as its frames enter the final tensor. This
+    # preserves the input strides without retaining a second full clip.
+    start = 0
+    while blocks:
+        rgb = np.frombuffer(blocks.popleft(), np.uint8).reshape(-1, height, width, 3)
+        stop = start + len(rgb)
+        pixels[:, start:stop] = rgb.transpose(3, 0, 1, 2)
+        start = stop
+    if padded > frames:
         pixels[:, frames:] = pixels[:, frames - 1 : frames]
     # Keep the clip in RGB bytes across the media stage's rank broadcast.
     return torch.from_numpy(pixels)[None], frames
