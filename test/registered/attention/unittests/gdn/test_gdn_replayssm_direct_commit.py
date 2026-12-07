@@ -139,6 +139,7 @@ class _Arm:
 
             self.pool = SimpleNamespace(
                 replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
                 replayssm_spec_fold=False,
                 replayssm_spec_write_pos=cursor(torch.int32),
                 replayssm_cache_base=cursor(torch.int32),
@@ -154,7 +155,9 @@ class _Arm:
                 intermediate_conv_window=[_conv_window(conv.dtype)],
             )
             self.pool = SimpleNamespace(
-                replayssm_is_kda=False, replayssm_spec_fold=False
+                replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
+                replayssm_spec_fold=False,
             )
         self.dispatcher = dispatcher
         self.lazy = lazy

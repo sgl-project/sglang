@@ -303,17 +303,29 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
         )
         branches = {
             "circular": (
-                dict(replayssm_spec_fold=False, replayssm_is_kda=False),
+                dict(
+                    replayssm_spec_fold=False,
+                    replayssm_is_kda=False,
+                    replayssm_is_mamba2=False,
+                ),
                 "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
                 "commit_gdn_replayssm_circular",
             ),
             "fold": (
-                dict(replayssm_spec_fold=True, replayssm_is_kda=False),
+                dict(
+                    replayssm_spec_fold=True,
+                    replayssm_is_kda=False,
+                    replayssm_is_mamba2=False,
+                ),
                 "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold."
                 "commit_gdn_replayssm_fold_after_verify",
             ),
             "kda": (
-                dict(replayssm_spec_fold=True, replayssm_is_kda=True),
+                dict(
+                    replayssm_spec_fold=True,
+                    replayssm_is_kda=True,
+                    replayssm_is_mamba2=False,
+                ),
                 "sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode."
                 "commit_kda_replayssm_after_verify",
             ),
@@ -420,7 +432,11 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
             f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=graph)
             target_worker = self._target_worker(
                 f,
-                SimpleNamespace(replayssm_spec_fold=False, replayssm_cache_base=None),
+                SimpleNamespace(
+                    replayssm_spec_fold=False,
+                    replayssm_is_mamba2=False,
+                    replayssm_cache_base=None,
+                ),
             )
             graphs = eagle_post_verify_graphs.EaglePostVerifyGraphs(
                 target_worker=target_worker,
