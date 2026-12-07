@@ -1,16 +1,10 @@
-"""Multi-layer EAGLE's draft proposal inside per-step CUDA graphs.
-
-MultiLayerEagleMultiStepDraftExtendCudaGraphRunner captures one graph per draft
-step and capture size into a shared memory pool, steps in reverse, and replays
-them forward. Under rejection sampling each graph runs the production
-_sample_draft_proposal: q = softmax(logits / T) into the step's draft_probs
-slot, then X ~ q, seeded under deterministic inference. Here the model forward
-is a copy of staged logits; the rest of the graph body is production code.
-"""
+"""Multi-layer EAGLE's rejection-sampling proposal drawn inside per-step draft-extend
+CUDA graphs. The model forward is a copy of staged logits; the graph body is the
+production _sample_draft_proposal."""
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=30, stage="extra-a", runner_config="1-gpu-small")
 
 import math
 import unittest
