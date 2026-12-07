@@ -265,9 +265,13 @@ class AscendKVManager(MooncakeKVManager):
         # Compact NPU indexer entries and hybrid MLA stages publish the exact
         # layer sequence. Use it before constructing transfer descriptors.
         src_layer_ids = getattr(self.kv_args, "kv_layer_ids", [])
-        if src_layer_ids or dst_layer_ids or (
-            self.is_hybrid_mla_backend
-            and (self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split)
+        if (
+            src_layer_ids
+            or dst_layer_ids
+            or (
+                self.is_hybrid_mla_backend
+                and (self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split)
+            )
         ):
             return self._send_kvcache_generic(
                 mooncake_session_id=mooncake_session_id,
