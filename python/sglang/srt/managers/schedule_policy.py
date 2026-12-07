@@ -603,7 +603,7 @@ class SchedulePolicy:
         candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
-            match_kv_cache(r, self.tree_cache, prefix_ids)
+            self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
@@ -644,6 +644,20 @@ class SchedulePolicy:
                     )
                 )
         return temporary_deprioritized
+
+    def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+        # The external store lookup is a remote call plus a collective, so ranking
+        # does it once per request and reuses the hit; admission looks up afresh.
+        probe = r.external_hit_end is None
+        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        if not self.tree_cache.probes_external_store():
+            return
+        if probe:
+            r.external_hit_end = r.num_matched_prefix_tokens
+        else:
+            r.num_matched_prefix_tokens = max(
+                r.num_matched_prefix_tokens, r.external_hit_end
+            )
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
@@ -966,7 +980,7 @@ class SchedulePolicy:
             # (new or retracted: last_node is None); its count may go stale.
             for r in waiting_queue:
                 if r.last_node is None:
-                    match_kv_cache(r, self.tree_cache)
+                    self._match_for_ranking(r)
             waiting_queue.sort(key=phi)
         window = waiting_queue[:UNIBOOST_MATCH_WINDOW_SIZE]
         deprioritized = self._compute_prefix_matches(window, CacheAwarePolicy.UNIBOOST)
@@ -1112,7 +1126,6 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
-        request_retirer: Optional[RequestRetirer] = None,
         kv_awaiting_transfer: bool = False,
     ):
         self.page_size = page_size
@@ -1132,7 +1145,6 @@ class PrefillAdder:
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.running_batch = running_batch
-        self.request_retirer = request_retirer
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
@@ -1181,11 +1193,13 @@ class PrefillAdder:
 
         if running_batch is not None:
             # Estimate the offset in the remaining token space
-            self.memory_budget.total_offset += sum(
-                [
-                    self._get_running_request_total_token_offset(r)
-                    for r in running_batch.reqs
-                ]
+            running_new_tokens = [
+                self._get_running_request_total_token_offset(r)
+                for r in running_batch.reqs
+            ]
+            self.memory_budget.total_offset += sum(running_new_tokens)
+            self.memory_budget.reserve_running_windows(
+                running_batch.reqs, max_new_tokens=running_new_tokens
             )
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
@@ -2498,7 +2512,7 @@ class PrefillAdder:
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
-    def preempt_to_schedule(self, req: Req) -> bool:
+    def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
         """
         Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
         Returns True if preemption was committed, and the new request can be scheduled.
@@ -2569,7 +2583,7 @@ class PrefillAdder:
                 self.running_batch.release_req(
                     i,
                     len(self.running_batch.reqs) - release_counter,
-                    self.request_retirer,
+                    request_retirer,
                 )
             else:
                 keep_indices.append(i)

@@ -32,7 +32,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _run_as_single_rank(test: unittest.TestCase) -> None:
@@ -177,7 +177,8 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             queue._clean_hicache_prefetch_resources = MagicMock()
             queue._commit_transfer_to_req = MagicMock()
             queue._record_transfer_failure = MagicMock()
-            scheduler = MagicMock(request_retirer=leaving_retirer())
+            queue.request_retirer = leaving_retirer()
+            scheduler = MagicMock()
             scheduler.enable_decode_hicache = True
             scheduler.enable_hisparse = False
             scheduler.metrics_reporter.enable_metrics = False
@@ -220,7 +221,7 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
         self.assertEqual(queue.move_transferred(IndexedReqList(ListKind.WAITING)), [])
         self.assertEqual(list(queue.queue.items()), [decode_req])
         mock_prepare_abort.assert_not_called()
-        queue.scheduler.request_retirer.release.assert_not_called()
+        queue.request_retirer.release.assert_not_called()
 
 
 class _PollingReceiver:

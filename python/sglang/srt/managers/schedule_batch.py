@@ -91,6 +91,7 @@ from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_t
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
@@ -418,6 +419,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    # Carries an external-linker load verdict around the PP ring.
+    pp_linker_load: bool = False
 
     # Tracks process_prefill_chunk() on the original scheduler batch only.
     prefill_chunk_processed: bool = False
@@ -448,6 +451,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     forward_iter: Optional[int] = None
     launch_ts: Optional[float] = None
     after_idle_gap: bool = False
+    # The step every attention-DP rank launches together (see DPStepCounter);
+    # None when no MLP-sync gather numbered this step.
+    dp_step_id: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -680,21 +686,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
-        """Custom logit processors at verify read req.output_ids, which only
-        result processing extends. A mixed step ignores the barrier's pending output ids."""
+        """Whether a custom logit processor reads req.output_ids, which only result
+        processing extends, without the sampling barrier's pending output ids. A
+        speculative mixed step calls the barrier for grammar only."""
         info = self.sampling_info
-        if (
-            info is None
-            or not info.facts.custom_logit_processor
-            or self.spec_algorithm.is_none()
-        ):
+        if info is None or not info.facts.custom_logit_processor:
             return False
-        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
+        if not self.spec_algorithm.is_none() and (
+            mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
+        ):
             return True
-        return any(
-            not entry.processor.supports_row_prefix
-            for entry in info.custom_logit_processors
-        )
+        return has_first_row_only_processor(info)
 
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]
@@ -1958,6 +1960,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             reqs=self.reqs[:],
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
+            pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,
             req_to_token_pool=self.req_to_token_pool,
@@ -2001,6 +2004,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             forward_iter=self.forward_iter,
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
+            dp_step_id=self.dp_step_id,
             extend_num_tokens=self.extend_num_tokens,
         )
 
