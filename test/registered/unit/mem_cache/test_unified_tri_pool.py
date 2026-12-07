@@ -66,7 +66,7 @@ from sglang.test.unified_allocator_fixtures import (
 
 # Hermetic convention of this directory's pool tests: plain unittest.TestCase,
 # only ci_register imported (no heavy sglang.test.test_utils chain).
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 
@@ -973,7 +973,7 @@ class TestTriFactorySizing(_PoolTestCase):
                                 "get_schedule",
                                 return_value=SimpleNamespace(
                                     max_mamba_cache_size=20,
-                                    disable_overlap_schedule=False,
+                                    launches_before_result=True,
                                     mamba_full_memory_ratio=None,
                                 ),
                             ),

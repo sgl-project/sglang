@@ -66,9 +66,11 @@ from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_flags,
     get_lora,
+    get_memory,
     get_parallel,
     mamba_cache_chunk_size,
 )
@@ -84,6 +86,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_h2d_stack,
+    is_cuda,
     is_pin_memory_available,
 )
 
@@ -189,6 +192,21 @@ def _host_ints_to_device(values: List[int], dtype: torch.dtype, device) -> torch
         stop = min(start + _HOST_INTS_PER_LAUNCH, size)
         write_host_ints((out[start:stop],), (padded[start:stop],))
     return out[:n]
+
+
+def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
+    if (
+        is_cuda()
+        and torch.device(device).type == "cuda"
+        and get_disagg().disaggregation_mode == "decode"
+        and get_disagg().disaggregation_decode_host_receive_threshold < 1
+        and get_memory().hicache_io_backend == "direct"
+    ):
+        return _host_ints_to_device(values, torch.int64, device)
+    pin = is_pin_memory_available(device)
+    return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(
+        device, non_blocking=pin if non_blocking is None else non_blocking
+    )
 
 
 def _kernel_writes_metadata(device) -> bool:
@@ -583,6 +601,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # Setwise pooling readout positions (CPU tensors, one per request)
     token_indices_to_pool: Optional[List[torch.Tensor]] = None
+    # Per-request (state end, question end) token indices, (-1, -1) for causal;
+    # the question block ends at the prompt, so re-prefilled outputs stay causal.
+    bidir_blocks: Optional[List[Tuple[int, int]]] = None
 
     # Joint schema head decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
@@ -1021,6 +1042,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
+        bidir_blocks = None
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
@@ -1031,6 +1053,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 for req, final in zip(batch.reqs, extend_is_final_cpu)
                 if id(req) not in decoding_req_ids
             )
+            if batch.has_bidir_reqs and any(
+                req.bidir_prefix_len >= 0 and id(req) not in decoding_req_ids
+                for req in batch.reqs
+            ):
+                # Decoding rows are past the prompt and stay causal;
+                # must agree with dp_attn._has_bidir_prefill_reqs, the DP graph vote.
+                bidir_blocks = [
+                    (
+                        (req.bidir_prefix_len, len(req.origin_input_ids))
+                        if req.bidir_prefix_len >= 0 and id(req) not in decoding_req_ids
+                        else (-1, -1)
+                    )
+                    for req in batch.reqs
+                ]
 
         ret = cls(
             # Required core inputs
@@ -1108,6 +1144,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
             ),

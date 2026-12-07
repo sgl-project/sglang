@@ -87,6 +87,7 @@ from sglang.srt.configs.all_configs import (
     NemotronH_Omni_Reasoning_V3_Config,
     NemotronHConfig,
     NemotronHPuzzleConfig,
+    NemotronLabsDiffusionConfig,
     Olmo3Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -176,6 +177,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         NemotronH_Omni_Reasoning_V3_Config,
         NemotronHConfig,
         NemotronHPuzzleConfig,
+        NemotronLabsDiffusionConfig,
         NanbeigeConfig,
         DeepseekVLV2Config,
         Qwen3_5Config,
@@ -785,4 +787,11 @@ _ADDITIONAL_STOP_TOKEN_TEXTS = (
 def attach_additional_stop_token_ids(tokenizer):
     added = tokenizer.get_added_vocab()
     stop_ids = {added[text] for text in _ADDITIONAL_STOP_TOKEN_TEXTS if text in added}
+    assistant_id = added.get("<|assistant|>")
+    if assistant_id is not None and isinstance(tokenizer.chat_template, str):
+        from sglang.srt.parser.template_detection import is_glm53_template
+
+        if is_glm53_template(tokenizer.chat_template):
+            # The checkpoint can emit another assistant turn after the answer.
+            stop_ids.add(assistant_id)
     tokenizer.additional_stop_token_ids = stop_ids or None
