@@ -8,10 +8,9 @@ import time
 
 import pytest
 from xgrammar import Grammar
-
-import sglang.srt.function_call.qwen4_detector as qwen4_detector
 from xgrammar.testing import _is_grammar_accept_string
 
+import sglang.srt.function_call.qwen4_detector as qwen4_detector
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
     Tool,
