@@ -46,6 +46,23 @@ class TestHostTier(CustomTestCase):
         self.assertEqual(hit.embedding.device.type, "cpu")
         self.assertEqual(float(hit.embedding[0, 0]), 3.0)
 
+    def test_cpu_view_spill_keeps_compact_storage(self):
+        base = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+        for view in (base[:4], base[:, ::2]):
+            with self.subTest(shape=view.shape, stride=view.stride()):
+                cache = MultiModalStaticCache(32, host_max_size=64)
+                self.assertTrue(cache.set(b"view", EmbeddingResult(embedding=view)))
+
+                stored = cache.host_cache[b"view"].embedding
+                logical_size = view.numel() * view.element_size()
+                self.assertEqual(stored.untyped_storage().nbytes(), logical_size)
+                self.assertNotEqual(
+                    stored.untyped_storage().data_ptr(),
+                    view.untyped_storage().data_ptr(),
+                )
+                self.assertEqual(cache.host_size, logical_size)
+                self.assertTrue(torch.equal(stored, view))
+
     def test_host_hit_does_not_promote_back_to_device(self):
         cache = MultiModalStaticCache(100 * MIB, host_max_size=512 * MIB)
         cache.set(b"4k", entry(127))

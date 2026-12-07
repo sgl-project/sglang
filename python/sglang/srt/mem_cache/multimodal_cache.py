@@ -314,10 +314,14 @@ class MultiModalStaticCache(MultimodalCache):
         if self.host_max_size is None or data_size > self.host_max_size:
             return False
         host_tensor = tensor.detach().to("cpu")
+        logical_size = host_tensor.numel() * host_tensor.element_size()
         try:
             host_tensor = host_tensor.pin_memory()
         except (RuntimeError, AttributeError):
             pass  # Pageable memory is slower to copy but works.
+        if _get_tensor_size(host_tensor) > logical_size:
+            # Compact CPU views so the host tier does not retain the full batch storage.
+            host_tensor = host_tensor.clone()
         old = self.host_cache.pop(mm_hash, None)
         if old is not None:
             self.host_size -= _get_tensor_size(old.embedding)
