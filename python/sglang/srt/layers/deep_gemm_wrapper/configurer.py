@@ -1,6 +1,8 @@
 import logging
+import os
 from typing import Optional
 
+from sglang.kernels.jit.utils.compile import toolchain
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import (
@@ -32,6 +34,14 @@ def _sm120_deep_gemm_apis_available() -> bool:
     )
 
 
+def _export_pip_cuda_home() -> None:
+    # DeepGEMM finds nvcc only via CUDA_HOME / CUDA_PATH, PATH or /usr/local/cuda,
+    # so it misses the pip toolkit that sglang's JIT falls back to.
+    home = toolchain.cuda_home()
+    if home == toolchain._pip_cuda_home():
+        os.environ.setdefault("CUDA_HOME", home)
+
+
 def _deep_gemm_build() -> Optional[str]:
     """The DeepGEMM build this platform loads, or None when it loads none."""
     if _is_sail:
@@ -59,6 +69,9 @@ def _compute_enable_deep_gemm():
     sm_version = get_device_sm()
     if sm_version < _DEEPGEMM_MIN_SM[build]:
         return False
+    if build == "cuda":
+        # Before the first `import deep_gemm`, which resolves and pins CUDA_HOME.
+        _export_pip_cuda_home()
     # SM120/SM121 support (mma.sync block-scale, no TMEM) landed in DeepGEMM#324;
     # probe every API used by the SM120 DSV4 paths since installed builds may
     # expose fp8_einsum but still predate the SM120 kernels. The SAIL build does
