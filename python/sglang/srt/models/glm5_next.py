@@ -1371,7 +1371,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         if (
             isinstance(self.mlp, Glm5NextMoE)
-            and not self.mlp.experts.moe_runner_config.inplace
+            and not getattr(
+                getattr(self.mlp.experts, "moe_runner_config", None), "inplace", True
+            )
             and not torch.compiler.is_compiling()
             and hidden_states_orig.shape[0] == hidden_states.shape[0]
         ):

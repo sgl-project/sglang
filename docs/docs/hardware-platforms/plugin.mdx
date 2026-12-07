@@ -646,6 +646,11 @@ field defaults to the conservative answer.
       <td>Paged allocator class, honored at every paged-allocator construction site. With <code>capabilities.supports_triton=False</code> the in-tree allocator already uses torch-native kernels, so most platforms return <code>None</code>. At <code>page_size == 1</code> core uses the flat allocator on every platform.</td>
     </tr>
     <tr>
+      <td><code>get_moe_expert_executor_cls(context)</code></td>
+      <td><code>return None</code></td>
+      <td>Return a platform-specific MoE expert executor <code>nn.Module</code> class given a <code>MoeExpertExecutorContext</code> (model family, expert counts, activation, <code>reduce_results</code>, <code>routed_scaling_factor</code>, bias/gating/interleaving flags, quant config, TP/EP sizes), or return <code>None</code> to keep SGLang&#39;s built-in MoE implementation. The returned class must accept the model&#39;s expert constructor kwargs, expose <code>runner_backend</code>, implement <code>forward(hidden_states, topk_output)</code> (owning <code>routed_scaling_factor</code> when set), and preserve the <code>w13_*</code>/<code>w2_*</code> parameter loader ABI.</td>
+    </tr>
+    <tr>
       <td><code>get_quantization_config(quantization)</code></td>
       <td><code>return None</code></td>
       <td>Return hardware-specific quantization config for the specific quantization scheme, raise an error if not supported or return None to use the default config.</td>

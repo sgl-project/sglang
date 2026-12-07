@@ -62,6 +62,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE, get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.topk import (
     TopK,
     TopKOutputChecker,
@@ -458,10 +459,25 @@ class MiMoV2MoE(nn.Module):
             if self.gate.e_score_correction_bias is not None and config.norm_topk_prob
             else None
         )
-        experts_type = get_moe_impl_class(quant_config)
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "mimo_v2",
+                layer_id=self.layer_id,
+                num_experts=config.n_routed_experts,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=config.num_experts_per_tok,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                routed_scaling_factor=1.0,
+            ),
+        )
         self.experts = experts_type(
-            num_experts=config.n_routed_experts
-            + get_exec().moe.ep_num_redundant_experts,
+            num_experts=config.n_routed_experts + num_redundant_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -469,7 +485,7 @@ class MiMoV2MoE(nn.Module):
             quant_config=quant_config,
             routed_scaling_factor=1.0,
             routing_method_type=routing_method_type,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
         )
 
         self.topk = TopK(
@@ -484,18 +500,22 @@ class MiMoV2MoE(nn.Module):
             scoring_func=config.scoring_func,
             quant_config=quant_config,
             routed_scaling_factor=1.0,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=getattr(
+                self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+            ),
             # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
             # and requires the output format to be standard. We use quant_config to determine the output format.
             output_format=TopKOutputFormat.STANDARD if quant_config is None else None,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", routing_method_type
+            ),
         )
 
         uses_mxfp4_runner = isinstance(
-            self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod
+            getattr(self.experts, "quant_method", None), Mxfp4FlashinferTrtllmMoEMethod
         )
         self._uses_expert_remap = (
             not is_draft_moe_model() and is_expert_remapping_enabled()

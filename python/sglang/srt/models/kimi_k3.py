@@ -87,6 +87,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import route_quant_handoff
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import (
     TopK,
@@ -676,8 +677,29 @@ class KimiK3MoE(nn.Module):
 
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
-        self.experts = get_moe_impl_class(moe_quant_config)(
-            num_experts=getattr(config, "n_routed_experts", config.num_experts),
+        num_experts_for_moe = getattr(config, "n_routed_experts", config.num_experts)
+        experts_prefix = add_prefix("experts", prefix)
+        routing_method_type = getattr(
+            config, "routing_method_type", RoutingMethodType.DeepSeekV3
+        )
+        experts_type = get_moe_impl_class(
+            moe_quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "kimi_k3",
+                layer_id=self.layer_idx,
+                num_experts=num_experts_for_moe,
+                hidden_size=self.moe_hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=config.num_experts_per_token,
+                activation=config.hidden_act,
+                quant_config=moe_quant_config,
+                prefix=experts_prefix,
+                routed_scaling_factor=self.routed_scaling_factor,
+                gate_up_interleaved=False,
+            ),
+        )
+        self.experts = experts_type(
+            num_experts=num_experts_for_moe,
             top_k=config.num_experts_per_token,
             hidden_size=self.moe_hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -691,10 +713,8 @@ class KimiK3MoE(nn.Module):
             # trtllm fused-routing MoE backends (e.g. nvfp4 w4a4) route inside
             # the kernel and require the routing method; K3 uses DSv3-style
             # grouped topk with e_score_correction_bias.
-            routing_method_type=getattr(
-                config, "routing_method_type", RoutingMethodType.DeepSeekV3
-            ),
-            prefix=add_prefix("experts", prefix),
+            routing_method_type=routing_method_type,
+            prefix=experts_prefix,
         )
 
         self.topk = TopK(
@@ -708,7 +728,9 @@ class KimiK3MoE(nn.Module):
             correction_bias=self.gate.e_score_correction_bias,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=getattr(
+                self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+            ),
             # TRT-LLM cannot consume fused-front's row-strided router logits;
             # keep K3's FP32 router and pass precomputed top-k instead.
             output_format=(
@@ -729,7 +751,9 @@ class KimiK3MoE(nn.Module):
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", routing_method_type
+            ),
         )
 
         # MegaMoE (deep_gemm fused a2a+GEMM over the EP symm buffer) replaces
@@ -1154,7 +1178,9 @@ class KimiK3MoE(nn.Module):
         # the combine writes zeros for a row with no route, so only mxf4 masks.
         if valid_rows is not None:
             y.masked_fill_(~valid_rows[:, None], 0)
-        if not self.experts.should_fuse_routed_scaling_factor_in_topk:
+        if not getattr(
+            self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+        ):
             if (
                 self.routed_scaling_factor is not None
                 and self.routed_scaling_factor != 1.0
@@ -1599,8 +1625,8 @@ class KimiK3MoE(nn.Module):
             _aiter_situ_uses_a8w4,
         )
 
-        method = self.experts.quant_method
-        runner = self.experts.runner
+        method = getattr(self.experts, "quant_method", None)
+        runner = getattr(self.experts, "runner", None)
         return not (
             isinstance(method, Mxfp4MoEMethod)
             and (
@@ -1628,7 +1654,7 @@ class KimiK3MoE(nn.Module):
         activations consumes the staged quant, so only that runner stages."""
         from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
-        method = self.experts.quant_method
+        method = getattr(self.experts, "quant_method", None)
         return (
             isinstance(method, Mxfp4MoEMethod)
             and method.use_flashinfer

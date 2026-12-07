@@ -415,7 +415,9 @@ class Xing4_0DecoderLayer(nn.Module):
 
         if (
             isinstance(self.mlp, deepseek_v2.DeepseekV2MoE)
-            and not self.mlp.experts.moe_runner_config.inplace
+            and not getattr(
+                getattr(self.mlp.experts, "moe_runner_config", None), "inplace", True
+            )
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
             and isinstance(hidden_states_orig, torch.Tensor)

@@ -45,6 +45,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import RoutingMethodType
@@ -159,14 +160,30 @@ class ExaoneMoESparseMoEBlock(nn.Module):
             torch.empty(config.num_experts, dtype=torch.float32)
         )
 
-        self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.num_experts + get_exec().moe.ep_num_redundant_experts,
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "exaone_moe",
+                layer_id=self.layer_id,
+                num_experts=config.num_experts,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=config.num_experts_per_tok,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+            ),
+        )
+        self.experts = experts_type(
+            num_experts=config.num_experts + num_redundant_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             layer_id=self.layer_id,
             quant_config=quant_config,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             routing_method_type=RoutingMethodType.RenormalizeNaive,
         )
 
@@ -184,7 +201,9 @@ class ExaoneMoESparseMoEBlock(nn.Module):
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", RoutingMethodType.RenormalizeNaive
+            ),
         )
 
         if config.num_shared_experts is not None:

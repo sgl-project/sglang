@@ -68,6 +68,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
@@ -433,12 +434,30 @@ class MiniMaxM3MoE(nn.Module):
         else:
             self.e_score_correction_bias = None
 
-        self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.num_local_experts
-            + self.num_fused_shared_experts
-            + get_exec().moe.ep_num_redundant_experts,
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        num_experts_for_moe = config.num_local_experts + self.num_fused_shared_experts
+        top_k_for_moe = config.num_experts_per_tok + self.num_fused_shared_experts
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "minimax_m3",
+                layer_id=layer_id,
+                num_experts=num_experts_for_moe,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                top_k=top_k_for_moe,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                num_fused_shared_experts=self.num_fused_shared_experts,
+                gate_up_interleaved=False,
+            ),
+        )
+        self.experts = experts_type(
+            num_experts=num_experts_for_moe + num_redundant_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
-            top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
+            top_k=top_k_for_moe,
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             layer_id=layer_id,
@@ -448,7 +467,7 @@ class MiniMaxM3MoE(nn.Module):
             gemm1_alpha=config.swiglu_alpha,
             gemm1_beta=1.0,
             gemm1_clamp_limit=config.swiglu_limit,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             gate_up_interleaved=False,
         )
         self.experts._minimax_activation = (
@@ -531,7 +550,7 @@ class MiniMaxM3MoE(nn.Module):
             and self.shared_experts is not None
             and get_moe_a2a_backend().is_none()
             and get_moe_runner_backend().is_flashinfer_trtllm_routed()
-            and self.experts.supports_deferred_finalize
+            and getattr(self.experts, "supports_deferred_finalize", False)
         )
 
     @staticmethod
@@ -724,7 +743,9 @@ class MiniMaxM3MoE(nn.Module):
             return self.experts.forward_deferred_finalize(
                 hidden_states, topk_output, pre_quant_input=pre_quant
             )
-        return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+        if pre_quant is not None:
+            return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+        return self.experts(hidden_states, topk_output)
 
     def forward_deepep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch

@@ -63,6 +63,7 @@ from sglang.srt.layers.moe import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
@@ -428,17 +429,35 @@ class Glm4MoeSparseMoeBlock(nn.Module):
 
         self.gate = Glm4MoeGate(config=config, prefix=add_prefix("gate", prefix))
 
-        self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.n_routed_experts + self.num_fused_shared_experts,
+        experts_prefix = add_prefix("experts", prefix)
+        num_experts_for_moe = config.n_routed_experts + self.num_fused_shared_experts
+        top_k_for_moe = self.top_k + self.num_fused_shared_experts
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "glm4_moe",
+                layer_id=self.layer_id,
+                num_experts=num_experts_for_moe,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=top_k_for_moe,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                num_fused_shared_experts=self.num_fused_shared_experts,
+                routed_scaling_factor=self.routed_scaling_factor,
+            ),
+        )
+        self.experts = experts_type(
+            num_experts=num_experts_for_moe,
             num_fused_shared_experts=self.num_fused_shared_experts,
-            top_k=self.top_k + self.num_fused_shared_experts,
+            top_k=top_k_for_moe,
             layer_id=self.layer_id,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
             routing_method_type=RoutingMethodType.DeepSeekV3,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
         )
 
         self.topk = TopK(
@@ -457,7 +476,9 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", RoutingMethodType.DeepSeekV3
+            ),
         )
         # Fixed once the runner is bound; forward reads the flag, not the config.
         self.routed_scaling_fused_in_topk = is_routed_scaling_factor_fused_in_topk(
@@ -590,8 +611,15 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk(hidden_states, router_logits)
             final_hidden_states = self.experts(hidden_states, topk_output)
             if (
-                not _is_cuda or isinstance(self.experts.quant_method, KTEPWrapperMethod)
-            ) and not self.routed_scaling_fused_in_topk:
+                isinstance(self.experts, FusedMoE)
+                and (
+                    not _is_cuda
+                    or isinstance(
+                        getattr(self.experts, "quant_method", None), KTEPWrapperMethod
+                    )
+                )
+                and not self.routed_scaling_fused_in_topk
+            ):
                 final_hidden_states *= self.routed_scaling_factor
 
         current_stream.wait_stream(self.alt_stream)
@@ -612,7 +640,11 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         final_hidden_states = self.experts(hidden_states, topk_output)
-        if not _is_cuda and not self.routed_scaling_fused_in_topk:
+        if (
+            isinstance(self.experts, FusedMoE)
+            and not _is_cuda
+            and not self.routed_scaling_fused_in_topk
+        ):
             final_hidden_states *= self.routed_scaling_factor
         if shared_output is not None:
             with use_symmetric_memory(

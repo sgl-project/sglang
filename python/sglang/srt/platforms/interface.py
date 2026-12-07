@@ -172,13 +172,20 @@ class SRTPlatform(DeviceMixin):
         ``MoeRunnerBackendLike`` (or ``None``), and support the
         ``forward(hidden_states, topk_output)`` call. The model binds that
         backend to its ``TopK`` instance and remains responsible for producing
-        ``topk_output``. Existing model loaders remain responsible for
-        checkpoint loading, so the class must preserve the ``FusedMoE`` expert
-        parameter ABI (``w13_*``/``w2_*`` names and their ``weight_loader``
-        callbacks).
+        ``topk_output``. When ``context.routed_scaling_factor`` is set, custom
+        (non-``FusedMoE``) executors own applying that scale unless they opt
+        into fusing it in ``TopK`` via
+        ``should_fuse_routed_scaling_factor_in_topk = True``; models do not
+        post-multiply custom executor outputs. Existing model loaders remain
+        responsible for checkpoint loading, so the class must preserve the
+        ``FusedMoE`` expert parameter ABI (``w13_*``/``w2_*`` names and their
+        ``weight_loader`` callbacks; expose ``num_local_experts`` if EPLB is
+        enabled).
 
-        Models opt into this hook individually; Gemma4 is currently the only
-        caller that supplies ``MoeExpertExecutorContext``.
+        Wired across frontier MoE model families (including Gemma4, GPT-OSS,
+        Llama4, DeepSeek-V2/V3/V4, Qwen2/Qwen3/Qwen3.5 MoE, GLM-4 MoE,
+        EXAONE MoE, Nemotron-H, MiniMax M2/M3, MiMo-V2, Kimi-K3/Linear, and
+        Mixtral).
         """
         return None
 

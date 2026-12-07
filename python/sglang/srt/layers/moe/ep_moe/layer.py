@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
+import sglang.srt.platforms as _platforms
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import (
@@ -45,7 +46,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip, is_npu, is_sail
 from sglang.srt.utils.aiter import use_aiter
 
@@ -315,18 +315,39 @@ class DeepEPMoE(FusedMoE):
         )
 
 
+# Exposed via module ``__getattr__`` so patches on either
+# ``sglang.srt.platforms.current_platform`` or
+# ``sglang.srt.layers.moe.ep_moe.layer.current_platform`` take effect
+# dynamically while keeping attribute reads live.
+current_platform: Any
+
+
+def _active_platform() -> Any:
+    if "current_platform" in globals():
+        return globals()["current_platform"]
+    return _platforms.current_platform
+
+
+def __getattr__(name: str) -> Any:
+    if name == "current_platform":
+        return _platforms.current_platform
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def get_moe_impl_class(
     quant_config: Optional[QuantizationConfig],
     *,
     context: Optional[MoeExpertExecutorContext] = None,
+    allow_deepep: bool = True,
 ) -> type[torch.nn.Module]:
     """Select an OOT expert executor or SGLang's built-in MoE implementation."""
-    if context is not None and current_platform.is_out_of_tree():
-        executor_cls = current_platform.get_moe_expert_executor_cls(context)
+    active_platform = _active_platform()
+    if context is not None and active_platform.is_out_of_tree():
+        executor_cls = active_platform.get_moe_expert_executor_cls(context)
         if executor_cls is not None:
             return executor_cls
 
-    if get_moe_a2a_backend().is_mori_epv2():
+    if not allow_deepep or get_moe_a2a_backend().is_mori_epv2():
         return FusedMoE
 
     # [TODO] kk, temporary solution

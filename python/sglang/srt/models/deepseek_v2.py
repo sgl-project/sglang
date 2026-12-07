@@ -119,6 +119,7 @@ from sglang.srt.layers.moe import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
@@ -787,7 +788,27 @@ class DeepseekV2MoE(nn.Module):
         num_redundant_experts = (
             get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
         )
-        self.experts = get_moe_impl_class(quant_config)(
+        experts_prefix = add_prefix("experts", prefix)
+        routing_method_type = getattr(
+            config, "routing_method_type", RoutingMethodType.DeepSeekV3
+        )
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "deepseek_v2",
+                layer_id=self.layer_id,
+                num_experts=num_experts_for_moe,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=top_k_for_moe,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                num_fused_shared_experts=self.num_fused_shared_experts,
+                routed_scaling_factor=self.routed_scaling_factor,
+            ),
+        )
+        self.experts = experts_type(
             num_experts=num_experts_for_moe + num_redundant_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
             top_k=top_k_for_moe,
@@ -796,14 +817,15 @@ class DeepseekV2MoE(nn.Module):
             layer_id=self.layer_id,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
-            routing_method_type=getattr(
-                config, "routing_method_type", RoutingMethodType.DeepSeekV3
-            ),
+            routing_method_type=routing_method_type,
             swiglu_limit=getattr(config, "swiglu_limit", None),
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             uses_expert_location=uses_expert_location,
         )
 
+        should_fuse_routed_scaling_factor_in_topk = getattr(
+            self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+        )
         if self.is_hash and not (is_nextn and is_deepseek_v4):
             self.topk = HashTopK(
                 topk=config.num_experts_per_tok,
@@ -811,7 +833,7 @@ class DeepseekV2MoE(nn.Module):
                 vocab_size=config.vocab_size,
                 scoring_func=config.scoring_func,
                 routed_scaling_factor=self.routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+                apply_routed_scaling_factor_on_output=should_fuse_routed_scaling_factor_in_topk,
                 layer_id=self.layer_id,
             )
             # Hash routing folds the factor only when its flag asks for it.
@@ -831,7 +853,7 @@ class DeepseekV2MoE(nn.Module):
                 correction_bias=self.gate.e_score_correction_bias,
                 quant_config=quant_config,
                 routed_scaling_factor=self.routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+                apply_routed_scaling_factor_on_output=should_fuse_routed_scaling_factor_in_topk,
                 fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
                 # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
                 # and requires the output format to be standard (except trtllm). We use quant_config to determine the output format.
@@ -859,13 +881,15 @@ class DeepseekV2MoE(nn.Module):
                     apply_routed_scaling_factor_on_output=(
                         True
                         if _use_aiter
-                        else self.experts.should_fuse_routed_scaling_factor_in_topk
+                        else should_fuse_routed_scaling_factor_in_topk
                     ),
                 )
             self.topk = TopK(**topk_kwargs)
             self.topk.bind_runner_backend(
                 self.experts.runner_backend,
-                routing_method_type=self.experts.routing_method_type,
+                routing_method_type=getattr(
+                    self.experts, "routing_method_type", routing_method_type
+                ),
             )
             self.routed_scaling_factor_fused_in_topk = (
                 is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
@@ -1341,9 +1365,9 @@ class DeepseekV2MoE(nn.Module):
             has_shared_output
             and not self._shared_expert_tp1
             and (
-                self.experts.supports_deferred_finalize
+                getattr(self.experts, "supports_deferred_finalize", False)
                 if topk_output.format == TopKOutputFormat.BYPASSED
-                else self.experts.supports_routed_deferred_finalize
+                else getattr(self.experts, "supports_routed_deferred_finalize", False)
             )
             and (
                 self._deferred_finalize_max_tokens <= 0
@@ -1353,7 +1377,10 @@ class DeepseekV2MoE(nn.Module):
         # NOTE: if `return_moe_output`, always try to defer finalize
         deferred_finalize = deferred_finalize or (
             return_moe_output
-            and isinstance(self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod)
+            and isinstance(
+                getattr(self.experts, "quant_method", None),
+                Mxfp4FlashinferTrtllmMoEMethod,
+            )
         )
         if deferred_finalize:
             final_hidden_states = self.experts.forward_deferred_finalize(
@@ -1367,11 +1394,13 @@ class DeepseekV2MoE(nn.Module):
             )
         else:
             final_hidden_states = self.experts(hidden_states, topk_output)
-        if (
+        if isinstance(self.experts, FusedMoE) and (
             not _is_cuda
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+            or isinstance(
+                getattr(self.experts, "quant_method", None), KTEPWrapperMethod
+            )
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1491,7 +1520,9 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj
         ):
             return self.forward_cpu(hidden_states)
-        defer_shared = not self.experts.moe_runner_config.inplace
+        defer_shared = not getattr(
+            getattr(self.experts, "moe_runner_config", None), "inplace", True
+        )
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1573,12 +1604,14 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 topk_output,
             )
-        if (
+        if isinstance(self.experts, FusedMoE) and (
             not _is_cuda
             and not _is_musa
             and not _is_xpu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+            or isinstance(
+                getattr(self.experts, "quant_method", None), KTEPWrapperMethod
+            )
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -3085,7 +3118,9 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         if (
             isinstance(self.mlp, DeepseekV2MoE)
-            and not self.mlp.experts.moe_runner_config.inplace
+            and not getattr(
+                getattr(self.mlp.experts, "moe_runner_config", None), "inplace", True
+            )
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
             and isinstance(hidden_states_orig, torch.Tensor)
@@ -3346,7 +3381,7 @@ class DeepseekV2Model(nn.Module):
             # A TP1 shared expert is added after the all-reduce and cannot move it.
             can_defer_finalize=lambda layer: (
                 isinstance(layer.mlp, DeepseekV2MoE)
-                and layer.mlp.experts.supports_deferred_finalize
+                and getattr(layer.mlp.experts, "supports_deferred_finalize", False)
                 and layer.mlp.num_fused_shared_experts == 0
                 and not layer.mlp._shared_expert_tp1
             ),

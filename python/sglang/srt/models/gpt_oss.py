@@ -52,6 +52,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
@@ -217,7 +218,24 @@ class GptOssSparseMoeBlock(nn.Module):
         )
 
         self.top_k = config.num_experts_per_tok
-        experts_type = get_moe_impl_class(quant_config)
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "gpt_oss",
+                layer_id=layer_id,
+                num_experts=config.num_local_experts,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                top_k=config.num_experts_per_tok,
+                activation=self.activation,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                with_bias=True,
+            ),
+        )
         extra_kwargs = {}
         if experts_type.__name__ == "FusedMoE":
             quant_config_name = (
@@ -229,8 +247,7 @@ class GptOssSparseMoeBlock(nn.Module):
             }
 
         self.experts = experts_type(
-            num_experts=config.num_local_experts
-            + get_exec().moe.ep_num_redundant_experts,
+            num_experts=config.num_local_experts + num_redundant_experts,
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
             hidden_size=config.hidden_size,
@@ -240,7 +257,7 @@ class GptOssSparseMoeBlock(nn.Module):
             gemm1_alpha=self.gemm1_alpha,
             gemm1_clamp_limit=self.gemm1_clamp_limit,
             with_bias=True,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             **extra_kwargs,
         )
         scheme = getattr(self.experts, "scheme", None)
@@ -970,10 +987,11 @@ class GptOssForCausalLM(nn.Module):
             ):
                 continue
             experts = self.get_submodule(name.rsplit(".", 1)[0])
-            moe_tp_rank = experts.moe_tp_rank
-            moe_tp_size = experts.moe_tp_size
-            moe_ep_rank = experts.moe_ep_rank
-            moe_ep_size = experts.moe_ep_size
+            parallel = get_parallel()
+            moe_tp_rank = getattr(experts, "moe_tp_rank", parallel.moe_tp_rank)
+            moe_tp_size = getattr(experts, "moe_tp_size", parallel.moe_tp_size)
+            moe_ep_rank = getattr(experts, "moe_ep_rank", parallel.moe_ep_rank)
+            moe_ep_size = getattr(experts, "moe_ep_size", parallel.moe_ep_size)
 
             per_rank_intermediate_size_block = math.ceil(
                 intermediate_size_block / moe_tp_size
@@ -1260,7 +1278,10 @@ class GptOssForCausalLM(nn.Module):
                         loaded_weight = loaded_weight.transpose(-2, -1)
                     if "w2_weight_bias" in name:
                         experts = self.get_submodule(name.rsplit(".", 1)[0])
-                        if experts.moe_tp_rank != 0:
+                        if (
+                            getattr(experts, "moe_tp_rank", get_parallel().moe_tp_rank)
+                            != 0
+                        ):
                             loaded_weight = loaded_weight.zero_()
 
                     weight_loader(

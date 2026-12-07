@@ -57,6 +57,7 @@ from sglang.srt.layers.moe import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import (
@@ -211,18 +212,36 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
 
         self.gate = Glm4MoeLiteGate(config=config, prefix=add_prefix("gate", prefix))
 
-        self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.n_routed_experts
-            + self.num_fused_shared_experts
-            + get_exec().moe.ep_num_redundant_experts,
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        num_experts_for_moe = config.n_routed_experts + self.num_fused_shared_experts
+        top_k_for_moe = config.num_experts_per_tok + self.num_fused_shared_experts
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "glm4_moe_lite",
+                layer_id=self.layer_id,
+                num_experts=num_experts_for_moe,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=top_k_for_moe,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                num_fused_shared_experts=self.num_fused_shared_experts,
+                routed_scaling_factor=self.routed_scaling_factor,
+            ),
+        )
+        self.experts = experts_type(
+            num_experts=num_experts_for_moe + num_redundant_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
-            top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
+            top_k=top_k_for_moe,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             layer_id=self.layer_id,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
         )
 
         self.topk = TopK(
@@ -235,7 +254,9 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
             correction_bias=self.gate.e_score_correction_bias,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=getattr(
+                self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+            ),
             # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
             # and requires the output format to be standard. We use quant_config to determine the output format.
             output_format=TopKOutputFormat.STANDARD if quant_config is None else None,
@@ -336,7 +357,12 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
             final_hidden_states = self.experts(hidden_states, topk_output)
-            if not _is_cuda or isinstance(self.experts.quant_method, KTEPWrapperMethod):
+            if isinstance(self.experts, FusedMoE) and (
+                not _is_cuda
+                or isinstance(
+                    getattr(self.experts, "quant_method", None), KTEPWrapperMethod
+                )
+            ):
                 final_hidden_states *= self.routed_scaling_factor
 
         current_stream.wait_stream(self.alt_stream)
@@ -357,7 +383,12 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         final_hidden_states = self.experts(hidden_states, topk_output)
-        if not _is_cuda and not _is_xpu and not _use_aiter:
+        if (
+            isinstance(self.experts, FusedMoE)
+            and not _is_cuda
+            and not _is_xpu
+            and not _use_aiter
+        ):
             final_hidden_states *= self.routed_scaling_factor
         if shared_output is not None:
             with use_symmetric_memory(
