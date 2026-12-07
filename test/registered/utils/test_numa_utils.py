@@ -566,7 +566,7 @@ class TestAllocateOnNode(unittest.TestCase):
     def test_bind_over_every_allowed_node_is_replaced_then_restored(self):
         # A bind on all of cpuset.mems constrains nothing; kept, it would fill
         # the CPUs' node first, which may be another server's GPU node.
-        for allowed in ((0, 1, 2, 3), (0, 1)):
+        for allowed in ((0, 1, 2, 3), (2, 3)):
             lib = _FakeLibnuma(
                 current_mode=2, current_nodes=(0, 1, 2, 3), allowed_nodes=allowed
             )
@@ -574,6 +574,36 @@ class TestAllocateOnNode(unittest.TestCase):
             self.assertEqual(mode, "preferred")
             self.assertEqual(inside, [(1, [3])])
             self.assertEqual(lib.calls[-1], (2, [0, 1, 2, 3]))
+
+    def test_covering_bind_is_kept_when_replacing_it_cannot_help(self):
+        cases = {
+            # Relative mask bits are positions in cpuset.mems, not nodes.
+            "relative": dict(
+                current_mode=2 | (1 << 14), current_nodes=(0, 3), allowed_nodes=(0, 3)
+            ),
+            # One allowed node: the bind already places the pool on it.
+            "single node": dict(current_mode=2, current_nodes=(3,), allowed_nodes=(3,)),
+            # The target is outside cpuset.mems: a preference for it cannot be set.
+            "target not allowed": dict(
+                current_mode=2, current_nodes=(0, 1), allowed_nodes=(0, 1)
+            ),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                lib = _FakeLibnuma(**kwargs)
+                mode, _ = self._run(lib)
+                self.assertEqual(mode, "existing bind")
+                self.assertEqual(lib.calls, [])
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
+    def test_kept_bind_needs_no_policy_write(self):
+        # seccomp refusing set_mempolicy must not fail a worker whose bind
+        # already places the pool on its node.
+        lib = _FakeLibnuma(
+            refuse={0, 1, 2}, current_mode=2, current_nodes=(3,), allowed_nodes=(3,)
+        )
+        mode, _ = self._run(lib)
+        self.assertEqual(mode, "existing bind")
 
     def test_existing_preferred_is_replaced_then_restored(self):
         lib = _FakeLibnuma(current_mode=1)
