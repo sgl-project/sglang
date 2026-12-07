@@ -2169,7 +2169,6 @@ def test_replacing_an_anonymous_original_is_not_charged_as_new(tmp_path, monkeyp
         ),
         prefetch_size=1,
     )
-    pinned = {i for i in range(4) if 0 in manager._consolidated_cpu_weights}
     on_mapping = {i for i in range(4) if manager._mapped_cpu_weights.get(i)}
     assert not on_mapping, (
         "the net addition is three pinned mapped-halves plus one pageable "
