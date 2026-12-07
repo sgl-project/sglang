@@ -239,7 +239,9 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=err, num_paused_requests=0
             )
-        if (err := self._unsupported_transport_error("update_weights_from_disk", "disk")) is not None:
+        if (
+            err := self._unsupported_transport_error("update_weights_from_disk", "disk")
+        ) is not None:
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=err, num_paused_requests=0
             )
@@ -271,7 +273,11 @@ class SchedulerWeightUpdaterManager:
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
         """Initialize the online model parameter update group."""
-        if (err := self._unsupported_transport_error("init_weights_update_group", "distributed")) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "init_weights_update_group", "distributed"
+            )
+        ) is not None:
             return InitWeightsUpdateGroupReqOutput(success=False, message=err)
         success, message = self.tp_worker.init_weights_update_group(recv_req)
         return InitWeightsUpdateGroupReqOutput(success=success, message=message)
@@ -281,7 +287,11 @@ class SchedulerWeightUpdaterManager:
         recv_req: DestroyWeightsUpdateGroupReqInput,
     ):
         """Destroy the online model parameter update group."""
-        if (err := self._unsupported_transport_error("destroy_weights_update_group", "distributed")) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "destroy_weights_update_group", "distributed"
+            )
+        ) is not None:
             return DestroyWeightsUpdateGroupReqOutput(success=False, message=err)
         success, message = self.tp_worker.destroy_weights_update_group(recv_req)
         return DestroyWeightsUpdateGroupReqOutput(success=success, message=message)
@@ -300,7 +310,11 @@ class SchedulerWeightUpdaterManager:
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
         """Update the online model parameter, fanning out to the selected runners."""
-        if (err := self._unsupported_transport_error("update_weights_from_distributed", "distributed", recv_req.selector)) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "update_weights_from_distributed", "distributed", recv_req.selector
+            )
+        ) is not None:
             return UpdateWeightsFromDistributedReqOutput(success=False, message=err)
         if self._session is None:
             return UpdateWeightsFromDistributedReqOutput(
@@ -354,7 +368,11 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
-        if (err := self._unsupported_transport_error("update_weights_from_tensor", "tensor", recv_req.selector)) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "update_weights_from_tensor", "tensor", recv_req.selector
+            )
+        ) is not None:
             return UpdateWeightsFromTensorReqOutput(success=False, message=err)
         if self._session is None:
             return UpdateWeightsFromTensorReqOutput(
@@ -398,7 +416,9 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
-        if (err := self._unsupported_transport_error("update_weights_from_ipc", "ipc")) is not None:
+        if (
+            err := self._unsupported_transport_error("update_weights_from_ipc", "ipc")
+        ) is not None:
             return UpdateWeightsFromIPCReqOutput(success=False, message=err)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
@@ -445,7 +465,11 @@ class SchedulerWeightUpdaterManager:
 
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
-        if (err := self._unsupported_transport_error("begin_weight_update", "online", recv_req.selector)) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "begin_weight_update", "online", recv_req.selector
+            )
+        ) is not None:
             return BeginWeightUpdateReqOutput(success=False, message=err)
         if self._session is not None:
             return BeginWeightUpdateReqOutput(
@@ -477,7 +501,11 @@ class SchedulerWeightUpdaterManager:
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
         """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""
         selector = self._session.selector if self._session is not None else "all"
-        if (err := self._unsupported_transport_error("end_weight_update", "online", selector)) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "end_weight_update", "online", selector
+            )
+        ) is not None:
             return EndWeightUpdateReqOutput(success=False, message=err)
         if self._session is None:
             return EndWeightUpdateReqOutput(
@@ -506,7 +534,11 @@ class SchedulerWeightUpdaterManager:
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
-        if (err := self._unsupported_transport_error("plugin_weight_update", "plugin", recv_req.selector)) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "plugin_weight_update", "plugin", recv_req.selector
+            )
+        ) is not None:
             return PluginWeightUpdateReqOutput(success=False, message=err)
         if self._session is None:
             return PluginWeightUpdateReqOutput(
@@ -692,7 +724,11 @@ class SchedulerWeightUpdaterManager:
         return ResumeMemoryOccupationReqOutput()
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
-        if (err := self._unsupported_transport_error("check_weights", "check", recv_req.selector)) is not None:
+        if (
+            err := self._unsupported_transport_error(
+                "check_weights", "check", recv_req.selector
+            )
+        ) is not None:
             return CheckWeightsReqOutput(success=False, message=err)
         try:
             role_payloads = []

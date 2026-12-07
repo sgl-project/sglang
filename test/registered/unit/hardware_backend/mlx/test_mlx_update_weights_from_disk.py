@@ -13,7 +13,6 @@ import platform
 import tempfile
 import unittest
 from collections import deque
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,11 +34,6 @@ if _IS_APPLE_SILICON and _HAS_MLX:
     import torch
     from mlx.utils import tree_flatten
     from mlx_lm.models import llama, qwen3
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import Whitespace
-    from transformers import PreTrainedTokenizerFast
-
     from sglang.srt.hardware_backend.mlx.kv_cache import MLXAttentionWrapper
     from sglang.srt.hardware_backend.mlx.model_runner import MlxModelRunner
     from sglang.srt.hardware_backend.mlx.model_runner_stub import (
@@ -67,7 +61,6 @@ if _IS_APPLE_SILICON and _HAS_MLX:
         SchedulerWeightUpdaterManager,
     )
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
-    from sglang.srt.utils.aio_rwlock import RWLock
     from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -75,8 +68,13 @@ if _IS_APPLE_SILICON and _HAS_MLX:
     from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
     from sglang.srt.runtime_context import get_context, get_serving
+    from sglang.srt.utils.aio_rwlock import RWLock
     from sglang.test.test_utils import enter_scope, published_topology
     from sglang.test.tree_slots import tree_slots_of
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
 
 
 def _default_vocab() -> dict[str, int]:
@@ -407,7 +405,9 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
         )
         self.assertGreater(tree_cache.evictable_size(), 0)
         self.assertEqual(
-            tree_cache.match_prefix(MatchPrefixParams(key=RadixKey(prompt))).device_prefix_len,
+            tree_cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(prompt))
+            ).device_prefix_len,
             len(prompt),
         )
 
@@ -420,7 +420,9 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
         self.assertTrue(output.success, output.message)
         self.assertEqual(tree_cache.evictable_size(), 0)
         self.assertEqual(
-            tree_cache.match_prefix(MatchPrefixParams(key=RadixKey(prompt))).device_prefix_len,
+            tree_cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(prompt))
+            ).device_prefix_len,
             0,
         )
         self.assertEqual(mlx_runner._cache_pool, [])
@@ -615,7 +617,9 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
                 self.assertAlmostEqual(got, exp, places=4)
 
         # 1. Running batch busy
-        scheduler.running_batch = SimpleNamespace(is_empty=lambda: False, reqs=[object()])
+        scheduler.running_batch = SimpleNamespace(
+            is_empty=lambda: False, reqs=[object()]
+        )
         _assert_rejected("running_batch non-empty")
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: True, reqs=[])
 
@@ -661,7 +665,9 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
     def test_single_runner_constraint_rejects_draft_worker(self):
         _, manager, _, _, _, _ = self._build_scheduler_stack(self.ckpt_a)
         manager.draft_worker = SimpleNamespace(
-            weight_update_runners=lambda: [("draft", SimpleNamespace(weight_updater=MagicMock()))]
+            weight_update_runners=lambda: [
+                ("draft", SimpleNamespace(weight_updater=MagicMock()))
+            ]
         )
         out = manager.update_weights_from_disk(
             UpdateWeightFromDiskReqInput(
@@ -726,7 +732,9 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
 
         shape_dir = self._copy_ckpt_with_config(self.root / "bad_shape")
         w_shape = dict(mx.load(str(shape_dir / "model.safetensors")))
-        w_shape["lm_head.weight"] = mx.zeros((len(_default_vocab()), 16), dtype=mx.float16)
+        w_shape["lm_head.weight"] = mx.zeros(
+            (len(_default_vocab()), 16), dtype=mx.float16
+        )
         mx.save_safetensors(str(shape_dir / "model.safetensors"), w_shape)
 
         dtype_dir = self._copy_ckpt_with_config(self.root / "bad_dtype")
@@ -824,7 +832,10 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
                 arr = (
                     mx.ones(v.shape, dtype=mx.float16)
                     if "norm" in k
-                    else mx.random.normal(shape=v.shape, dtype=mx.float32).astype(mx.float16) * 0.2
+                    else mx.random.normal(shape=v.shape, dtype=mx.float32).astype(
+                        mx.float16
+                    )
+                    * 0.2
                 )
                 weights[k] = arr
             emb = weights["model.embed_tokens.weight"].astype(mx.float32)
@@ -891,7 +902,9 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
         traversal_dir = self._copy_ckpt_with_config(self.root / "bad_traversal")
         (traversal_dir / "model.safetensors").unlink()
         (traversal_dir / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": {"lm_head.weight": "../ckpt_b/model.safetensors"}})
+            json.dumps(
+                {"weight_map": {"lm_head.weight": "../ckpt_b/model.safetensors"}}
+            )
         )
         bad_out = manager.update_weights_from_disk(
             UpdateWeightFromDiskReqInput(
