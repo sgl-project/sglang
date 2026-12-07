@@ -746,11 +746,11 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa() -> Optional[str]:
-    """This process's GPU as "sm_<major><minor>", or None without a visible GPU."""
+def device_isa(gpu_id: Optional[int] = None) -> Optional[str]:
+    """Return the supplied CUDA device target, defaulting to the current device."""
     if not torch.cuda.is_available():
         return None
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(gpu_id)
     return f"sm_{props.major}{props.minor}"
 
 
@@ -766,9 +766,9 @@ def _ragged_verify(cfg: Any) -> bool:
     return cfg.speculative_algorithm is not None and mode != "static"
 
 
-# One probe a feature, on the resolved settings; a spec accepts features by listing
-# them. PARTITIONED_GPU needs the loaded device, so the runtime checks it.
-FEATURE_PROBES = {
+# Resolve launch settings directly in the binding. The enum keys carry the
+# compatibility declarations from existing providers.
+_LAUNCH_FEATURE_PROBES = {
     Feature.PIPELINE_PARALLEL: lambda c: c.pp_size > 1,
     Feature.MULTI_NODE_TP: lambda c: c.nnodes > 1,
     Feature.DP_ATTENTION: lambda c: (c.attn_dp_size or 1) > 1,
@@ -806,8 +806,15 @@ FEATURE_PROBES = {
 }
 
 
-def features_in_use(cfg: Any) -> set[Feature]:
-    return {feature for feature, probe in FEATURE_PROBES.items() if probe(cfg)}
+def _launch_feature_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
+    """Reject unsupported settings from the launcher's resolving view."""
+    return [
+        f"{feature.value} is in use and {spec.name} does not accept it"
+        for feature, probe in sorted(
+            _LAUNCH_FEATURE_PROBES.items(), key=lambda item: item[0].name
+        )
+        if feature not in spec.features and probe(cfg)
+    ]
 
 
 def plugin_reasons() -> list[str]:
@@ -839,10 +846,7 @@ def megakernel_disable_reasons(
     if spec is None:
         return None, [why]
     req = spec.requires
-    reasons = [
-        f"{f.value} is in use and {spec.name} does not accept it"
-        for f in sorted(features_in_use(cfg) - spec.features, key=lambda f: f.name)
-    ]
+    reasons = _launch_feature_reasons(cfg, spec)
     one_of = [
         ("tp_size", cfg.tp_size, req.tp_sizes),
         (
@@ -1011,8 +1015,8 @@ def install_megakernel(
     spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
     if spec is None:
         return
-    # Resolution checked the target's spec on the server arguments; a draft's spec
-    # is checked only here, on what the runner reads (no server-argument checks).
+    # Argument resolution checks the target against launch settings. Installation
+    # checks the selected provider against this worker and its loaded model.
     tokens = _tokens_per_request()
     tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
@@ -1307,7 +1311,7 @@ def _find_spec_on_every_rank(
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    isa = device_isa()
+    isa = device_isa(get_device().gpu_id)
     spec, why = find_spec(architectures=archs, isa=isa)
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
@@ -1406,12 +1410,10 @@ def _model_disable_reasons(
 
 def _residency_reasons(spec: MegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
-    sms = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
     if sms < spec.requires.resident_blocks:
         return [
-            f"{Feature.PARTITIONED_GPU.value}: {sms} SMs, the persistent grids need "
+            f"partitioned GPUs: {sms} SMs, the persistent grids need "
             f"{spec.requires.resident_blocks}"
         ]
     return []

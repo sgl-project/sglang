@@ -13,7 +13,7 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.kernel_plugins.nvidia import binding, kimi_k31_dflash_binding
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -174,6 +174,20 @@ class TestMegakernelRuntime(CustomTestCase):
         small_gpu = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
         with self.assertRaisesRegex(ValueError, "persistent grids need 161"):
             self._install_spec(small_gpu)
+
+    def test_worker_residency_checks_the_assigned_gpu(self):
+        publish(
+            server_args(enable_nvidia_megakernel=True),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=3),
+        )
+        spec = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with patch.object(
+            torch.cuda, "get_device_properties", return_value=gpu
+        ) as props:
+            self.assertIn("160 SMs", binding._residency_reasons(spec)[0])
+        props.assert_called_once_with(3)
 
     def test_each_architecture_gets_its_registered_binding(self):
         with patch.dict(binding._BINDINGS, {ARCH: OtherBinding}):
