@@ -2322,22 +2322,27 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
+        result_dict.update(self.hicache_discovery_metadata())
+        return result_dict
+
+    def hicache_discovery_metadata(self) -> Dict[str, Any]:
+        metadata = {}
 
         # Reported only by a storage backend that owns a router source.
         if self.enable_hierarchical_cache and (
             hint_sources := self.tree_cache.storage_kv_hint_sources()
         ):
-            result_dict["kv_hint_sources"] = hint_sources
+            metadata["kv_hint_sources"] = hint_sources
 
         # A backend publishing its own residency needs a discoverable raw
         # event source (e.g. for Dynamo's in-process engine).
         if self.tree_cache.storage_kv_events_enabled:
-            result_dict["kv_event_sources"] = (
+            metadata["kv_event_sources"] = (
                 self.kv_events_publisher.local_kv_event_sources(
                     self.page_size * get_parallel().dcp_size
                 )
             )
-        return result_dict
+        return metadata
 
     def release_host_resources(self) -> None:
         self.request_receiver.close()

@@ -58,6 +58,7 @@ class SchedulerInternalStateController:
             self._add_env_vars,
         ):
             contribute(state)
+        state.update(self.scheduler.hicache_discovery_metadata())
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
