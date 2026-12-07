@@ -60,7 +60,10 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import (
+    get_moe_a2a_backend,
+    get_num_fused_shared_experts,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
@@ -110,11 +113,10 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils import is_cuda, is_npu, logger
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
@@ -2529,11 +2531,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if prepare is not None:
             prepare(model_runner)
 
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen4ExpVLModel.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen4ExpVLModel.num_fusable_shared_experts(hf_config)
 
     def __init__(
         self,
@@ -2543,6 +2551,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen4ExpVLModel,
     ) -> None:
         super().__init__(config, quant_config, prefix, language_model_cls)
+        # A fused shared expert is loaded into routed slot `num_experts`.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}
         )
@@ -2630,13 +2640,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         num_experts = getattr(self.config, "num_experts", None)
         # A fused shared expert lives in routed slot `num_experts`, so the
         # mapping has to cover one more expert than the config declares.
-        num_fused_shared_experts = 0
-        if _use_aiter:
-            for module in self.modules():
-                fused = getattr(module, "num_fused_shared_experts", 0)
-                if fused:
-                    num_fused_shared_experts = fused
-                    break
+        num_fused_shared_experts = self.num_fused_shared_experts
         expert_params_mapping = (
             FusedMoE.make_expert_params_mapping(
                 ckpt_gate_proj_name="gate_proj",
@@ -2849,11 +2853,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
-            if (
-                _use_aiter
-                and num_fused_shared_experts > 0
-                and "mlp.shared_expert." in name
-            ):
+            if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
                 # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
                 name = name.replace(
                     "mlp.shared_expert.",

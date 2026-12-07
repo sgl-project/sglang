@@ -17,15 +17,16 @@ class TestDiffusionRustGate(unittest.TestCase):
         ]
         for name in ("rust-ext-build", "rust-ext-build-aarch64"):
             for event in ("pull_request_target", "schedule", "workflow_dispatch"):
-                for main, jit, kernel, diffusion in (
-                    (False, False, False, True),
-                    (True, False, False, True),
-                    (False, True, False, True),
-                    (False, False, True, True),
-                    (False, False, False, False),
+                for main, jit, kernel, diffusion, vlm in (
+                    (False, False, False, True, False),
+                    (True, False, False, True, False),
+                    (False, True, False, True, False),
+                    (False, False, True, True, False),
+                    (False, False, False, True, True),
+                    (False, False, False, False, False),
                 ):
                     with self.subTest(
-                        job=name, event=event, flags=(main, jit, kernel, diffusion)
+                        job=name, event=event, flags=(main, jit, kernel, diffusion, vlm)
                     ):
                         expression = jobs[name]["if"]
                         values = {
@@ -43,6 +44,7 @@ class TestDiffusionRustGate(unittest.TestCase):
                             "needs.check-changes.outputs.multimodal_gen": str(
                                 diffusion
                             ).lower(),
+                            "needs.check-changes.outputs.vlm": str(vlm).lower(),
                         }
                         for key, value in values.items():
                             expression = expression.replace(key, repr(value))
@@ -59,6 +61,7 @@ class TestDiffusionRustGate(unittest.TestCase):
                             or main
                             or jit
                             or kernel
+                            or vlm
                         )
                         self.assertEqual(actual, expected)
 
