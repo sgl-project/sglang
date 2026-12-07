@@ -8,13 +8,15 @@ from torch.distributed.device_mesh import init_device_mesh
 from transformers import AutoModelForCausalLM
 
 from sglang.srt.entrypoints.engine import Engine
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
+    GetWeightsByNameReqInput,
 )
 from sglang.srt.weight_sync.utils import update_weights
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST
+from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST, CustomTestCase
 
 register_cuda_ci(est_time=49, stage="base-b", runner_config="1-gpu-small")
 
@@ -38,6 +40,11 @@ class AsyncEngine(Engine):
             EndWeightUpdateReqInput(), None
         )
 
+    async def get_weights_by_name(self, name, truncate_size=2):
+        return await self.tokenizer_manager.get_weights_by_name(
+            GetWeightsByNameReqInput(name=name, truncate_size=truncate_size), None
+        )
+
 
 def is_distributed_available():
     """Check if distributed training environment is available"""
@@ -55,8 +62,14 @@ def setup_single_process_distributed():
         os.environ["LOCAL_RANK"] = "0"
 
 
-class TestUtilsUpdateWeights(unittest.TestCase):
+class TestUtilsUpdateWeights(CustomTestCase):
     """Test class for utils.update_weights function"""
+
+    def _callTestMethod(self, method):
+        # A failed attempt leaves mutated weights and a closed asyncio.run loop.
+        # Retrying against the same Engine can hang waiting for its receive task.
+        with envs.SGLANG_TEST_MAX_RETRY.override(0):
+            return super()._callTestMethod(method)
 
     @classmethod
     def setUpClass(cls):
@@ -145,41 +158,69 @@ class TestUtilsUpdateWeights(unittest.TestCase):
             "cuda", (cls.world_size,), mesh_dim_names=(cls.device_mesh_key,)
         )
 
-    def create_test_params_batch(self, model, num_params=64):
-        """Create a batch of test parameters from the model"""
-        param_names = []
-        test_tensors = []
-
-        # Get first few parameters from the model for testing
-        for i, (name, tensor) in enumerate(model.named_parameters()):
-            if i >= num_params:
-                break
-            param_names.append(name)
-            # Create test tensor with known values, matching original shape and dtype
-            test_tensor = torch.full_like(tensor, 1.5, dtype=tensor.dtype).cuda()
-            test_tensors.append(test_tensor)
-
-        return list(zip(param_names, test_tensors))
-
     def test_utils_update_weights(self):
-        """Test basic functionality of utils.update_weights"""
+        """A successful update must write each named tensor, and only those tensors."""
 
         async def async_test():
-            # Create test parameters batch
-            params_batch = self.create_test_params_batch(self.model, num_params=2)
+            # o_proj is not fused or tied to another parameter. Using two layers
+            # with identical shapes and distinct, exactly representable values
+            # also catches swapped name/tensor associations.
+            updated_values = {
+                "model.layers.0.self_attn.o_proj.weight": 1.25,
+                "model.layers.1.self_attn.o_proj.weight": 1.5,
+            }
+            untouched_name = "model.layers.2.self_attn.o_proj.weight"
+            truncate_size = 2
 
-            # Test the utils.update_weights function
+            async def read_weight(name):
+                values = await self.engine.get_weights_by_name(name, truncate_size)
+                self.assertIsNotNone(values, f"Weight readback failed: {name}")
+                actual = torch.tensor(values, dtype=torch.float32)
+                expected_shape = self.model.get_parameter(name)[:truncate_size].shape
+                self.assertEqual(actual.shape, expected_shape, name)
+                return actual
+
+            before = {
+                name: await read_weight(name)
+                for name in [*updated_values, untouched_name]
+            }
+            params_batch = []
+            for name, value in updated_values.items():
+                self.assertFalse(
+                    torch.equal(before[name], torch.full_like(before[name], value)),
+                    f"Updated value must differ from the initial weight: {name}",
+                )
+                tensor = self.model.get_parameter(name)
+                params_batch.append((name, torch.full_like(tensor, value).cuda()))
+
             await self.engine.begin_weight_update()
-            result = await update_weights(
-                engine=self.engine,
-                params_batch=params_batch,
-                device_mesh_key=self.device_mesh_key,
-                device_mesh=self.mesh,
-                load_format=None,
-            )
-            await self.engine.end_weight_update()
+            try:
+                result = await update_weights(
+                    engine=self.engine,
+                    params_batch=params_batch,
+                    device_mesh_key=self.device_mesh_key,
+                    device_mesh=self.mesh,
+                    load_format=None,
+                )
+            finally:
+                await self.engine.end_weight_update()
 
             self.assertIn("Success", result)
+            for name, value in updated_values.items():
+                torch.testing.assert_close(
+                    await read_weight(name),
+                    torch.full_like(before[name], value),
+                    rtol=0,
+                    atol=0,
+                    msg=f"Updated weight mismatch: {name}",
+                )
+            torch.testing.assert_close(
+                await read_weight(untouched_name),
+                before[untouched_name],
+                rtol=0,
+                atol=0,
+                msg=f"Untouched weight changed: {untouched_name}",
+            )
 
         # Run the async test
         asyncio.run(async_test())
