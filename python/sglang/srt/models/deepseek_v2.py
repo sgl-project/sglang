@@ -213,9 +213,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_musa,
     _is_npu,
     _is_xpu,
-    _use_aiter,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
     is_wint4afp8_or_wint4a16_config,
 )
 from sglang.srt.models.utils import is_non_idle_and_non_empty
@@ -240,8 +237,16 @@ from sglang.srt.utils import (
     is_sm90_supported,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 

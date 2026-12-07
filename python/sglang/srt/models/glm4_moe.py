@@ -96,10 +96,11 @@ from sglang.srt.utils import (
     is_npu,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_npu = is_npu()
 
 logger = logging.getLogger(__name__)
