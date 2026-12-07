@@ -49,7 +49,7 @@ from sglang.srt.weight_cache.vmm_layout import LAYOUT_VERSION
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(__file__)
+register_xpu_ci(est_time=90, suite="extra-test-1-gpu-xpu")
 
 SOURCE_DEVICES = (0, 1)
 DEST_DEVICE = 2

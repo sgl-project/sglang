@@ -479,9 +479,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 f"backend does not have"
             )
         address = (
-            self._reservation.base
-            + self._alloc_offsets[alloc_index]
-            + entry["offset"]
+            self._reservation.base + self._alloc_offsets[alloc_index] + entry["offset"]
         )
         fd, alloc_base, alloc_size = self.export_region(
             address, entry["storage_nbytes"]

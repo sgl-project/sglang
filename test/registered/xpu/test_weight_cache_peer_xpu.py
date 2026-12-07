@@ -26,7 +26,6 @@ from sglang.srt.utils import xpu_vmm_utils as vmm
 from sglang.srt.weight_cache.peer import (
     PEER_FETCH_SHARD_REQUEST,
     PEER_IDENTITY_REQUEST,
-    PEER_PROTOCOL_VERSION,
     PeerIdentity,
     PeerShardMismatchError,
     PeerShardUnavailableError,
@@ -42,7 +41,7 @@ from sglang.srt.weight_cache.vmm_layout import LAYOUT_VERSION
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(__file__)
+register_xpu_ci(est_time=60, suite="extra-test-1-gpu-xpu")
 
 SOURCE_DEVICE = 0
 DEST_DEVICE = 1
@@ -91,9 +90,9 @@ def _weights(device):
         .reshape(_ROWS, _COLS)
         .to(torch.bfloat16)
     )
-    norm = (
-        torch.arange(_COLS, dtype=torch.float32, device=device) % 7
-    ).to(torch.bfloat16)
+    norm = (torch.arange(_COLS, dtype=torch.float32, device=device) % 7).to(
+        torch.bfloat16
+    )
     return {GATE: (gate, True), NORM: (norm, True)}
 
 
@@ -314,9 +313,7 @@ class TestPeerTransferAcrossTwoB60s(CustomTestCase):
         socks = [self._connect() for _ in range(4)]
         names = [GATE, NORM, GATE, NORM]
         owned = [
-            copy_peer_tensor(
-                sock, name, device=torch.device("xpu", DEST_DEVICE)
-            )
+            copy_peer_tensor(sock, name, device=torch.device("xpu", DEST_DEVICE))
             for sock, name in zip(socks, names)
         ]
         for name, tensor in zip(names, owned):

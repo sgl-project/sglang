@@ -50,8 +50,8 @@ from sglang.srt.weight_cache.protocol import (
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
-    VmmFdTransportBackend,
     TorchIpcTransportBackend,
+    VmmFdTransportBackend,
     get_client_transport_backend,
     recv_fds,
     resolve_daemon_transport,

@@ -62,6 +62,13 @@ from sglang.srt.runtime_context import (
     spawn_world_rank,
 )
 
+from .peer import (
+    PEER_FETCH_SHARD_REQUEST,
+    PEER_IDENTITY_REQUEST,
+    PeerIdentity,
+    serve_peer_identity,
+    serve_peer_shard,
+)
 from .protocol import (
     PROTOCOL_VERSION,
     CacheConfig,
@@ -78,13 +85,6 @@ from .protocol import (
     is_moe_checkpoint,
     recv_msg,
     send_msg,
-)
-from .peer import (
-    PEER_FETCH_SHARD_REQUEST,
-    PEER_IDENTITY_REQUEST,
-    PeerIdentity,
-    serve_peer_identity,
-    serve_peer_shard,
 )
 from .transport import (
     TORCH_IPC_BACKEND,

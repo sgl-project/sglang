@@ -18,8 +18,6 @@ import unittest
 from typing import Any, Dict
 from unittest import mock
 
-import torch
-
 from sglang.srt.weight_cache.peer import (
     PEER_PROTOCOL_VERSION,
     PeerIdentity,
@@ -41,7 +39,7 @@ from sglang.srt.weight_cache.vmm_layout import LAYOUT_VERSION
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(__file__)
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _make_cache_config(**overrides) -> CacheConfig:
@@ -140,9 +138,7 @@ class TestCheckpointFingerprint(CustomTestCase):
         fingerprint that covered tp_size would reject every useful transfer."""
         source = _make_cache_config(tp_size=2, tp_rank=1)
         target = _make_cache_config(tp_size=4, tp_rank=3)
-        self.assertEqual(
-            checkpoint_fingerprint(source), checkpoint_fingerprint(target)
-        )
+        self.assertEqual(checkpoint_fingerprint(source), checkpoint_fingerprint(target))
 
     def test_it_separates_weights_that_are_actually_different(self):
         base = checkpoint_fingerprint(_make_cache_config())
@@ -228,7 +224,9 @@ class TestEntryValidation(CustomTestCase):
     def test_a_storage_running_past_its_allocation_is_refused(self):
         with self.assertRaisesRegex(PeerShardMismatchError, "past the"):
             _validate_peer_entry(
-                "w", _entry(storage_nbytes=4096), allocation_size=4096,
+                "w",
+                _entry(storage_nbytes=4096),
+                allocation_size=4096,
                 offset_in_allocation=1024,
             )
 

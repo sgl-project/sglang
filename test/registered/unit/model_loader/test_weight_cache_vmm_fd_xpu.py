@@ -281,7 +281,9 @@ class _HostPlatform:
         return (self.free_bytes, self.free_bytes)
 
 
-def _host_tensor(pointer: int, nbytes: int, *, shape=None, dtype=torch.uint8, device_id):
+def _host_tensor(
+    pointer: int, nbytes: int, *, shape=None, dtype=torch.uint8, device_id
+):
     storage = torch._C._construct_storage_from_data_pointer(pointer, CPU, nbytes)
     return torch.empty(0, dtype=dtype).set_(storage, 0, shape or (nbytes,))
 
@@ -312,9 +314,7 @@ def _level_zero(**kwargs):
             # attribute, so that it cannot be the thing that raises.
             mock.patch.object(platforms_mod, "current_platform", platform),
             mock.patch.object(transport_mod, "tensor_from_pointer", _host_tensor),
-            mock.patch.object(
-                transport_mod, "_vmm_driver", lambda: _xpu_driver(fake)
-            ),
+            mock.patch.object(transport_mod, "_vmm_driver", lambda: _xpu_driver(fake)),
             mock.patch.object(
                 torch.xpu, "device_count", return_value=fake.device_count()
             ),
@@ -493,9 +493,7 @@ class TestEngineImport(CustomTestCase):
                         client._map_imported(fds, sizes)
                     try:
                         self.assertEqual(len(fake.imported), 1)
-                        self.assertEqual(
-                            fake.imported[0].device_index, device_index
-                        )
+                        self.assertEqual(fake.imported[0].device_index, device_index)
                         self.assertEqual(
                             fake.reservations[-1].device_index, device_index
                         )

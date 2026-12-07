@@ -136,7 +136,9 @@ class TestXpuRuntimeCoherence(CustomTestCase):
         )
         _assert_clean(self, proc, "runtime library inventory")
         found = dict(
-            line.split("\t", 1) for line in proc.stdout.strip().splitlines() if "\t" in line
+            line.split("\t", 1)
+            for line in proc.stdout.strip().splitlines()
+            if "\t" in line
         )
         self.assertTrue(found, f"no Intel runtime libraries mapped: {proc.stdout!r}")
         prefixes = set(found.values())
