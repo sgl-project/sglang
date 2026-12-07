@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestBaseProcessorConfigExtraction(CustomTestCase):
@@ -168,7 +168,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                             video_data=["clip"],
                         )
                     )
-                load_image.assert_called_once_with("img", decode_on_gpu)
+                load_image.assert_called_once()
+                self.assertEqual(load_image.call_args.args, ("img", decode_on_gpu))
                 load_video.assert_called_once_with("clip", use_gpu=decode_on_gpu)
 
 

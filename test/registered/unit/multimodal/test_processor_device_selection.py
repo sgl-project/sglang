@@ -8,6 +8,7 @@ process-wide device, which the encode-server DP workers cannot express), and
 
 import asyncio
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
 )
@@ -42,7 +44,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 BASE = "sglang.srt.multimodal.processors.base_processor"
 MIXIN = "sglang.srt.multimodal.multimodal_processor_mixin"
@@ -81,7 +83,8 @@ def _make(cls=_StubProcessor, **fields):
     return processor
 
 
-def _gpu_platform():
+def _gpu_placement(empty_cache=None):
+    """Patch placement so the fast image processor picks cuda:0 on any host."""
     return patch.multiple(
         PLACEMENT,
         _is_cpu=False,
@@ -89,7 +92,9 @@ def _gpu_platform():
         _is_npu=False,
         platforms=SimpleNamespace(
             current_platform=SimpleNamespace(
-                is_cuda_alike=lambda: True, device_type="cuda"
+                is_cuda_alike=lambda: True,
+                device_type="cuda",
+                empty_cache=empty_cache or (lambda: None),
             )
         ),
     )
@@ -236,7 +241,7 @@ class TestFastImageProcessorDevice(CustomTestCase):
                 processor.hf_config = SimpleNamespace(
                     dtype=torch.float32, vision_config=SimpleNamespace(patch_size=2)
                 )
-                with _gpu_platform():
+                with _gpu_placement():
                     result = processor.process_mm_data("t", images=["image"])
                 self.assertEqual(calls[-1], expected)
                 torch.testing.assert_close(
@@ -263,7 +268,7 @@ class TestPreprocessingCompetesWithTheScheduler(CustomTestCase):
                 processor._processor = SimpleNamespace(
                     image_processor=_FastImageProcessor()
                 )
-                with _gpu_platform():
+                with _gpu_placement():
                     self.assertEqual(
                         processor._preprocessing_competes_with_the_scheduler(),
                         competes,
@@ -314,7 +319,8 @@ class TestCpuDecode(CustomTestCase):
                                 video_data=["clip"],
                             )
                         )
-                    load_image.assert_called_once_with("img", False)
+                    load_image.assert_called_once()
+                    self.assertEqual(load_image.call_args.args, ("img", False))
                     load_video.assert_called_once_with("clip", use_gpu=False)
 
     def test_load_single_item_uses_the_given_decode_mode(self):
@@ -526,7 +532,7 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
                 events.append("exit")
 
         with (
-            _gpu_platform(),
+            _gpu_placement(),
             patch(f"{BASE}.BaseImageProcessor", ImageProcessor),
             patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
             patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
@@ -555,6 +561,130 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             self._events(_CpuVideoProcessor, videos=["video"]),
             [("call", "cpu"), ("copy", "cpu")],
         )
+
+
+class _ImageProcessor:
+    pass
+
+
+def _image_processor_stub(gpu_error=None, *, retry=None):
+    """A base processor whose HF call raises `gpu_error()` off the CPU, if given.
+
+    `retry=None` keeps the class default of `retry_on_cpu_after_gpu_oom`.
+    """
+    calls = []
+    held = []
+
+    class Held:
+        pass
+
+    class Processor:
+        image_processor = _ImageProcessor()
+        tokenizer = SimpleNamespace(bos_token=None)
+
+        def __call__(self, **kwargs):
+            calls.append(kwargs["device"])
+            if gpu_error is not None and kwargs["device"] != "cpu":
+                # Stands in for the GPU tensors the failed attempt allocated.
+                gpu_tensors = Held()
+                held.append(weakref.ref(gpu_tensors))
+                raise gpu_error()
+            return {"input_ids": [1]}
+
+    processor = _make(base_gpu_id=0)
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
+    processor.precompute_hash_before_cpu_transfer = False
+    processor._processor = Processor()
+    processor._tokenizer = processor._processor.tokenizer
+    processor._tokenizer_auto_adds_specials = False
+    processor.disable_fast_image_processor = False
+    if retry is not None:
+        processor.retry_on_cpu_after_gpu_oom = retry
+    processor.video_preprocessing_device = None
+    processor.image_config = {}
+    processor.video_config = {}
+    processor.audio_config = {}
+    processor.FEATURE_NAMES = ["pixel_values"]
+    return processor, calls, held
+
+
+class TestRetryOnCpuAfterGpuOom(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _run(self, processor, empty_cache=None):
+        with (
+            _gpu_placement(empty_cache),
+            patch(f"{BASE}.BaseImageProcessor", _ImageProcessor),
+            patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
+            patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
+            patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=nullcontext()),
+        ):
+            return processor.process_mm_data("test", images=["image"])
+
+    def test_gpu_oom_retries_on_cpu(self):
+        """A processor that sets nothing retries on CPU; GLM-V did not and
+        answered 500. A CUDA OOM raised outside the caching allocator (cuBLAS,
+        a kernel launch) arrives as a RuntimeError and must take the retry too."""
+        for name, error in [
+            ("allocator", lambda: torch.cuda.OutOfMemoryError("CUDA out of memory")),
+            ("cuda call", lambda: RuntimeError("CUDA error: out of memory")),
+        ]:
+            with self.subTest(name):
+                processor, calls, _ = _image_processor_stub(error)
+                result = self._run(processor)
+                self.assertEqual(calls, ["cuda:0", "cpu"])
+                self.assertEqual(result, {"input_ids": [1]})
+
+    def test_other_errors_are_not_retried(self):
+        cases = [
+            ("illegal address", RuntimeError("an illegal memory access"), True),
+            ("retry disabled", torch.cuda.OutOfMemoryError("oom"), False),
+        ]
+        for name, error, retry in cases:
+            with self.subTest(name):
+                processor, calls, _ = _image_processor_stub(lambda: error, retry=retry)
+                with self.assertRaises(RuntimeError):
+                    self._run(processor)
+                self.assertEqual(calls, ["cuda:0"])
+
+    def test_failed_attempt_is_released_before_the_cpu_retry(self):
+        """Retrying inside the except block kept the failed GPU attempt's frames
+        alive, so empty_cache freed nothing and the CPU retry ran with that GPU
+        memory still held."""
+        processor, calls, held = _image_processor_stub(
+            lambda: torch.cuda.OutOfMemoryError("oom")
+        )
+        released_at_empty_cache = []
+        self._run(
+            processor,
+            empty_cache=lambda: released_at_empty_cache.append(held[0]() is None),
+        )
+        self.assertEqual(released_at_empty_cache, [True])
+        self.assertEqual(calls, ["cuda:0", "cpu"])
+
+    def test_non_cuda_accelerator_oom_retries_on_cpu(self):
+        """An XPU or NPU out-of-memory error must reach the CPU retry, and the
+        cache emptied before it must be that accelerator's."""
+        calls = []
+
+        def run():
+            calls.append("xpu:0")
+            raise torch.OutOfMemoryError("XPU out of memory")
+
+        def run_on_cpu():
+            calls.append("cpu")
+            return "features"
+
+        with _gpu_placement(empty_cache=lambda: calls.append("empty_cache")):
+            result = retry_on_cpu_after_gpu_oom(
+                run, run_on_cpu, device="xpu:0", what="Image preprocessing"
+            )
+        self.assertEqual(result, "features")
+        self.assertEqual(calls, ["xpu:0", "empty_cache", "cpu"])
 
 
 if __name__ == "__main__":

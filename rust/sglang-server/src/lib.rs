@@ -392,11 +392,11 @@ impl Server {
         );
     }
 
-    /// Block, without the GIL, until the startup warmup fails (its error) or
-    /// the server shuts down (`None`, whether the warmup succeeded, was
-    /// skipped, or never finished).
-    pub fn wait_startup_failure(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.rt.wait_startup_failure())
+    /// Block, without the GIL, until the server fails fatally (the error: a
+    /// failed startup warmup, or the panic of a stage it cannot serve
+    /// without) or shuts down (`None`).
+    pub fn wait_fatal_failure(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.rt.wait_fatal_failure())
     }
 
     /// The requests a crash dump writes, as JSON: the finished requests of the

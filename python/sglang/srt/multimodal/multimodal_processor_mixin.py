@@ -36,6 +36,8 @@ class MultimodalProcessorMixin:
     """Share media loading and preprocessing resources across training and serving."""
 
     gpu_image_decode = True  # Enable device image decoding by default
+    # False keeps images in their stored orientation, ignoring the EXIF tag.
+    apply_exif_orientation = True
     gpu_video_decode = True
     smart_rgb_conversion = False
     auto_mm_io_worker_num = 4
@@ -217,7 +219,11 @@ class MultimodalProcessorMixin:
             gpu_image_decode = cls.gpu_image_decode
         try:
             if modality == Modality.IMAGE:
-                img, _ = load_image(data, gpu_image_decode)
+                img, _ = load_image(
+                    data,
+                    gpu_image_decode,
+                    apply_exif_orientation=cls.apply_exif_orientation,
+                )
                 if isinstance(img, torch.Tensor):
                     return img  # JPEG already decoded to a device tensor
                 # PIL decodes lazily; do it here in the io worker so the decode
