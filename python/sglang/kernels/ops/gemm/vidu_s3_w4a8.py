@@ -123,7 +123,8 @@ def load_w4a8_tile(
     b = expand_w4a8(nibble, scale, PADDED_K == BLOCK_K)
     if STORAGE_ORDER:
         return b.T
-    return b
+    else:
+        return b
 
 
 @triton.jit
