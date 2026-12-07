@@ -396,6 +396,113 @@ __global__ __quickreduce_launch_bounds_two_shot__ static void all_gather_rows_ke
   }
 }
 
+// Exact (kRaw) all-gather of up to kMaxSegs separately allocated parts of one row block, each landing contiguous in
+// its own output: part p of rank r is src[p] (bytes[p] = off[p + 1] - off[p] per rank) and lands at dst[p] + r *
+// bytes[p], so an (S, ...) part gathers into (W * S, ...) with no packing before or unpacking after. Same flags, slots
+// and counters as AllGatherRows, so it is an all-gather for the alternation rule. bytes[p] % 16 == 0: a 16 B atom
+// never straddles two parts.
+constexpr int kMaxSegs = 4;
+struct SegTable {
+  const uint8_t* src[kMaxSegs];
+  uint8_t* dst[kMaxSegs];
+  uint32_t off[kMaxSegs + 1];  // off[0] = 0, off[n] = block bytes; unused entries repeat off[n]
+};
+
+template <class Codec>
+struct AllGatherSegs {
+  static constexpr int kWorldSize = Codec::kWorldSize;
+
+  __quickreduce_device_inline__ static int seg_of(SegTable const& t, uint32_t o) {
+    int s = 0;
+#pragma unroll
+    for (int p = 1; p < kMaxSegs; p++) s += o >= t.off[p] ? 1 : 0;
+    return s;
+  }
+
+  __device__ static void
+  run(SegTable const& t,
+      uint32_t const shard_bytes,
+      int const block,
+      int const rank,
+      uint8_t** __restrict__ buffer_list,
+      uint32_t const data_offset,
+      uint32_t flag_color,
+      int64_t data_size_per_phase) {
+    int thread = threadIdx.x + threadIdx.y * kWavefront;
+    uint8_t* rank_buffer = buffer_list[rank];
+    Codec codec(thread, rank);
+    const uint32_t tile = block * kRankTileBytes<Codec> + thread * sizeof(int32x4_t);
+
+    int32x4_t tR[Codec::kRankAtoms];
+    for (int k = 0; k < Codec::kRankAtoms; k++) {
+      const uint32_t o = tile + k * kAtomStride * sizeof(int32x4_t);
+      if (o < shard_bytes) {
+        const int s = seg_of(t, o);
+        BufferResource src(const_cast<uint8_t*>(t.src[s]), t.off[s + 1] - t.off[s]);
+        tR[k] = load_cast<Codec, false>(src, o - t.off[s]);
+      } else {
+        tR[k] = int32x4_t{0, 0, 0, 0};
+      }
+    }
+
+    uint32_t comm_data1_offset = data_size_per_phase + data_offset + block * Codec::kTransmittedTileSize;
+    uint32_t comm_flags1_offset = (data_offset / 2) + block * (kWorldSize * sizeof(uint32_t));
+    for (int r = 0; r < kWorldSize; r++) {
+      int32x4_t* send_buffer =
+          reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data1_offset + rank * Codec::kRankTransmittedTileSize);
+      codec.send(send_buffer, tR);
+    }
+    __syncthreads();
+    if (thread < kWorldSize) {
+      uint32_t* flag_ptr =
+          reinterpret_cast<uint32_t*>(buffer_list[thread] + comm_flags1_offset + rank * sizeof(uint32_t));
+      set_sync_flag(flag_ptr, flag_color);
+    }
+    int32x4_t tA[kAtoms];
+    {
+      int32x4_t* recv_buffer = reinterpret_cast<int32x4_t*>(rank_buffer + comm_data1_offset);
+      uint32_t* flag_ptr = reinterpret_cast<uint32_t*>(rank_buffer + comm_flags1_offset);
+      for (int r = 0; r < kWorldSize; r++) {
+        if (thread == 0) {
+          wait_sync_flag(&flag_ptr[r], flag_color);
+        }
+        __syncthreads();
+        codec.recv(&recv_buffer, &tA[r * Codec::kRankAtoms]);
+      }
+    }
+    for (int k = 0; k < Codec::kRankAtoms; k++) {
+      const uint32_t o = tile + k * kAtomStride * sizeof(int32x4_t);
+      if (o < shard_bytes) {
+        const int s = seg_of(t, o);
+        const uint32_t bytes = t.off[s + 1] - t.off[s];
+        BufferResource dst(t.dst[s], kWorldSize * bytes);
+        for (int r = 0; r < kWorldSize; r++) {
+          store_cast<Codec, false>(tA[r * Codec::kRankAtoms + k], dst, r * bytes + (o - t.off[s]));
+        }
+      }
+    }
+  }
+};
+
+template <class Kernel>
+__global__ __quickreduce_launch_bounds_two_shot__ static void all_gather_segs_kernel(
+    SegTable t,
+    uint32_t shard_bytes,
+    uint32_t num_blocks,
+    int rank,
+    uint8_t** dbuffer_list,
+    uint32_t data_offset,
+    uint32_t* d_flag_counters,
+    int64_t data_size_per_phase) {
+  for (int block = blockIdx.x; block < num_blocks; block += gridDim.x) {
+    uint32_t flag_color = d_flag_counters[block];
+    Kernel::run(t, shard_bytes, block, rank, dbuffer_list, data_offset, flag_color, data_size_per_phase);
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+      d_flag_counters[block] = flag_color + 1;
+    }
+  }
+}
+
 }  // namespace quickreduce
 
 namespace sglang {
@@ -626,6 +733,63 @@ struct QuickRsAg {
     run(comm, shard, full, level, false, 0, segments);
   }
 
+  /// \brief Exact all-gather of up to 4 separately allocated parts of this rank's row block (AllGatherSegs).
+  /// \param table CPU int64 (n, 3): source address, destination address and bytes per rank of each part; part p's
+  /// destination holds world_size x bytes[p] (rank r's part at r * bytes[p]).
+  /// \param ref any tensor on the GPU of the call (its stream). An all-gather for the alternation rule.
+  static void all_gather_segs(int64_t comm, const tvm::ffi::TensorView ref, const tvm::ffi::TensorView table) {
+    using namespace host;
+    auto* c = reinterpret_cast<Comms*>(comm);
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    auto R = SymbolicSize{"ref_elements"};
+    TensorMatcher({R}).with_device(device).verify(ref);
+    auto n = SymbolicSize{"parts"};
+    TensorMatcher({n, 3}).with_dtype<int64_t>().with_device<kDLCPU>().verify(table);
+    const int64_t parts = n.unwrap();
+    RuntimeCheck(1 <= parts && parts <= quickreduce::kMaxSegs, "1 to 4 parts");
+    const auto* row = static_cast<const int64_t*>(table.data_ptr());
+    quickreduce::SegTable t{};
+    int64_t total = 0;
+    for (int p = 0; p < quickreduce::kMaxSegs; p++) {
+      if (p < parts) {
+        const int64_t bytes = row[3 * p + 2];
+        RuntimeCheck(bytes > 0 && bytes % 16 == 0, "every part: a positive multiple of 16 bytes per rank");
+        // the kernel moves 16 B atoms through buffer loads and stores
+        RuntimeCheck(row[3 * p] % 16 == 0 && row[3 * p + 1] % 16 == 0, "every part: 16-byte aligned addresses");
+        t.src[p] = reinterpret_cast<const uint8_t*>(row[3 * p]);
+        t.dst[p] = reinterpret_cast<uint8_t*>(row[3 * p + 1]);
+        t.off[p] = static_cast<uint32_t>(total);
+        total += bytes;
+      } else {
+        t.src[p] = t.src[0];
+        t.dst[p] = t.dst[0];
+        t.off[p] = static_cast<uint32_t>(total);
+      }
+    }
+    t.off[quickreduce::kMaxSegs] = static_cast<uint32_t>(total);
+    RuntimeCheck(total * c->world_size <= c->max_bytes, "larger than the communication buffer");
+    RuntimeCheck(
+        total <= int64_t{c->max_tiles} * quickreduce::kBlockSize * (quickreduce::kAtoms / c->world_size) * 16,
+        "more tiles than the flag slots");
+    RuntimeCheck(
+        c->last_kind != CallKind::kAllGather, "two all-gathers in a row on one communicator: calls must alternate");
+    const auto stream = static_cast<hipStream_t>(LaunchKernel::resolve_device(device.unwrap()));
+    const uint32_t shard_bytes = static_cast<uint32_t>(total);
+    switch (c->world_size) {
+      case 2:
+        launch_segs<quickreduce::aot::CodecFP<2>>(c, t, shard_bytes, stream);
+        break;
+      case 4:
+        launch_segs<quickreduce::aot::CodecFP<4>>(c, t, shard_bytes, stream);
+        break;
+      default:
+        launch_segs<quickreduce::aot::CodecFP<8>>(c, t, shard_bytes, stream);
+        break;
+    }
+    c->last_kind = CallKind::kAllGather;
+  }
+
   /// \brief Frees everything, past a failed call too; raises the first HIP error after the last free.
   static void destroy(int64_t comm) {
     auto* c = reinterpret_cast<Comms*>(comm);
@@ -639,6 +803,28 @@ struct QuickRsAg {
   }
 
  private:
+  template <class Codec>
+  static void launch_segs(Comms* c, quickreduce::SegTable const& t, uint32_t shard_bytes, hipStream_t stream) {
+    using namespace quickreduce;
+    using K = AllGatherSegs<Codec>;
+    const uint32_t num_blocks = divceil(shard_bytes, kRankTileBytes<Codec>);
+    hipLaunchKernelGGL(
+        (all_gather_segs_kernel<K>),
+        dim3(std::min<uint32_t>(kMaxNumBlocks, num_blocks)),
+        dim3(kBlockTwoShot),
+        0,
+        stream,
+        t,
+        shard_bytes,
+        num_blocks,
+        c->rank,
+        c->dbuffer_list,
+        c->data_offset,
+        c->ag_counters,
+        c->phase_bytes);
+    QRSAG_CHECK(hipGetLastError());
+  }
+
   static void allocate(Comms* c, int64_t world_size, int64_t rank, int64_t max_bytes) {
     using namespace quickreduce;
     c->world_size = static_cast<int>(world_size);

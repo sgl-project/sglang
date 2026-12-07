@@ -1,8 +1,9 @@
 """Row-block reduce-scatter and all-gather on ROCm from quick all-reduce's two phases (JIT, csrc/distributed/
 quick_rs_ag_hip.cuh, on the JIT codecs in csrc/distributed/quick_all_reduce/). Rank r owns rows
 [r * T / W, (r + 1) * T / W) of a (T, H) bf16 tensor; reduce_scatter returns that block of the group sum,
-all_gather reassembles the blocks. Each phase quantizes at the given level
-(sgl-kernel's QuickReduceQuantLevel), so all_gather(reduce_scatter(x)) has the error of one quick all-reduce.
+all_gather reassembles the blocks (all_gather_parts: up to four separately allocated per-row parts in one call).
+Each phase quantizes at the given level (sgl-kernel's QuickReduceQuantLevel), so all_gather(reduce_scatter(x)) has
+the error of one quick all-reduce.
 
 Coverage: gfx94x / gfx95x, world size 2, 4 or 8 on one node (``supported()``), bf16 data (any dtype for the RAW
 all-gather), at most 1 GiB per call, 16-byte aligned tensors.
@@ -22,6 +23,7 @@ _ENTRY_POINTS = (
     "open_handles",
     "reduce_scatter",
     "all_gather",
+    "all_gather_segs",
     "destroy",
     "handle_bytes",
 )
@@ -207,6 +209,41 @@ class QuickRsAg:
             flat_out = out.view(-1)
         _module().all_gather(self._ptr, shard.view(-1), flat_out, level, segments)
         return out
+
+    def all_gather_parts(self, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Exact all-gather of up to 4 separately allocated per-row parts of this rank's block in one call: each
+        contiguous (S, ...) part of any dtype, a multiple of 16 bytes, gathers into (W * S, ...), blocks in rank
+        order. The bytes of all_gather(level=RAW) on the parts concatenated per row, without the concatenation
+        before or the per-part copies after. An all-gather for the alternation rule."""
+        if not 1 <= len(parts) <= 4:
+            raise ValueError(f"all_gather_parts takes 1 to 4 parts, got {len(parts)}")
+        outs, table = [], []
+        for part in parts:
+            if (
+                not part.is_contiguous()
+                or part.ndim < 1
+                or part.device != parts[0].device
+            ):
+                raise ValueError(
+                    "all_gather_parts takes contiguous tensors on one device"
+                )
+            out = torch.empty(
+                (part.shape[0] * self.world_size, *part.shape[1:]),
+                dtype=part.dtype,
+                device=part.device,
+            )
+            outs.append(out)
+            table.append(
+                (part.data_ptr(), out.data_ptr(), part.numel() * part.element_size())
+            )
+        # Host tensor: the addresses become kernel arguments (captured by value in a CUDA graph).
+        _module().all_gather_segs(
+            self._ptr,
+            # only its device is read; uint8 so any dtype (e.g. fp4x2) crosses the FFI
+            outs[0].view(-1).view(torch.uint8),
+            torch.tensor(table, dtype=torch.int64, device="cpu"),
+        )
+        return tuple(outs)
 
     def close(self) -> None:
         if self._ptr:

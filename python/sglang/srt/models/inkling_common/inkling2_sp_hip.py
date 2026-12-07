@@ -113,7 +113,7 @@ class SpStep(msgspec.Struct):
     )  # conv-state slots written this step (sequences, then track snapshots), int64
     owned: torch.Tensor  # slots whose source rows this rank owns, bool
     track_rows: torch.Tensor | None  # window rows of the track snapshots
-    staged: list = []  # (cache, staging) per conv module
+    staged: list = []  # the conv caches this step wrote, in order
 
     @property
     def padded(self) -> int:
@@ -146,22 +146,10 @@ class SpStep(msgspec.Struct):
         return full[: self.tokens]
 
     def gather_rows(self, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """Exact all-gather of several per-row tensors of this rank's block (each (S, ...), any dtype) in one
-        call: their bytes side by side per row (a multiple of 16 bytes), split again on every rank -> (T, ...)."""
-        rows = parts[0].shape[0]
-        flat = [p.reshape(rows, -1).contiguous().view(torch.uint8) for p in parts]
-        widths = [f.shape[1] for f in flat]
-        full = self.gather(torch.cat(flat, dim=1))
-        out, col = [], 0
-        for part, width in zip(parts, widths):
-            out.append(
-                full[:, col : col + width]
-                .contiguous()
-                .view(part.dtype)
-                .view(self.tokens, *part.shape[1:])
-            )
-            col += width
-        return tuple(out)
+        """Exact all-gather of up to 4 per-row tensors of this rank's block (each (S, ...), any dtype, a multiple
+        of 16 bytes) in one call, straight from and into the parts -> (T, ...) each."""
+        full = self.comms.layers.all_gather_parts(*(p.contiguous() for p in parts))
+        return tuple(f[: self.tokens] for f in full)
 
     def reduce_scatter(self, partial_sums: torch.Tensor) -> torch.Tensor:
         """(T, H) per-rank partial sums -> this rank's window of the sum (INT4: one quantization per sum)."""
@@ -176,33 +164,76 @@ class SpStep(msgspec.Struct):
         )
 
     def stage_conv_state(self, cache: torch.Tensor) -> None:
-        """After a conv module updated its cache from the window: keep the slots this rank owns."""
-        rows = cache[self.slots.clamp(min=0)]
-        # Exact zeros from non-owners, whatever their slot holds, so the sum is the owner's value.
-        self.staged.append(
-            (
-                cache,
-                torch.where(self.owned.view(-1, 1, 1), rows, torch.zeros_like(rows)),
-            )
-        )
+        """After a conv module updated its cache from the window: its slots are read at sync time (each module
+        writes its cache once per forward, so they hold the same bytes then)."""
+        self.staged.append(cache)
 
     def sync_conv_states(self) -> None:
-        """Every rank's caches get every owner's states: one exact sum (one owner + zeros) over all modules."""
+        """Every rank's caches get every owner's states: one exact sum (one owner + zeros) over all modules. The
+        caches are grouped into strided views of their conv-state pools, so each group takes one gather of the
+        slots and one write back instead of several kernels per module."""
         if not self.staged:
             return
-        stacked = torch.stack([rows for _, rows in self.staged])
-        with self.comms.pynccl.change_state(enable=True):
-            self.comms.pynccl.all_reduce(stacked)
-        # Dead entries (padding sequences, untracked snapshots) rewrite the first live entry with its own value:
-        # an index_put with duplicate indices is only deterministic when the duplicates carry equal values.
+        slots = self.slots.clamp(min=0)
         live = self.slots >= 0
         # index_select, not a 0-d tensor index: that reads the index on the host, which graph capture forbids.
         first = torch.argmax(live.to(torch.int32)).view(1)
+        # Dead entries (padding sequences, untracked snapshots) rewrite the first live entry with its own value:
+        # an index_put with duplicate indices is only deterministic when the duplicates carry equal values.
         index = torch.where(live, self.slots, self.slots.index_select(0, first))
-        for (cache, _), rows in zip(self.staged, stacked.unbind(0)):
-            cache[index] = torch.where(
-                live.view(-1, 1, 1), rows, rows.index_select(0, first)
+        pools = _pool_views(self.staged)
+        rows = (
+            torch.cat([pool[:, slots] for pool in pools])
+            if len(pools) > 1
+            else pools[0][:, slots]
+        )
+        extra = (1,) * (rows.dim() - 2)
+        # Exact zeros from non-owners, whatever their slot holds, so the sum is the owner's value.
+        zero = torch.zeros((), dtype=rows.dtype, device=rows.device)
+        rows = torch.where(self.owned.view(1, -1, *extra), rows, zero)
+        with self.comms.pynccl.change_state(enable=True):
+            self.comms.pynccl.all_reduce(rows)
+        rows = torch.where(live.view(1, -1, *extra), rows, rows.index_select(1, first))
+        start = 0
+        for pool in pools:
+            pool[:, index] = rows[start : start + pool.shape[0]]
+            start += pool.shape[0]
+
+
+def _pool_views(caches: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Strided (L, slots, ...) views covering the caches: caches sharing storage, shape, strides and dtype (one
+    conv-state pool stream; the staging order interleaves the streams) whose storage offsets, in staging order,
+    step by one fixed positive stride (the pool's layer stride) form one view; any other cache is a view of its
+    own. Rows are gathered from and written back through the same views, so the grouping changes no value."""
+    groups: dict = {}
+    for cache in caches:
+        key = (
+            cache.untyped_storage().data_ptr(),
+            tuple(cache.shape),
+            cache.stride(),
+            cache.dtype,
+        )
+        groups.setdefault(key, []).append(cache)
+    views = []
+    for run in groups.values():
+        offsets = [cache.storage_offset() for cache in run]
+        stride = offsets[1] - offsets[0] if len(run) > 1 else 0
+        if (
+            len(run) > 1
+            and stride > 0
+            and all(b - a == stride for a, b in zip(offsets, offsets[1:]))
+        ):
+            head = run[0]
+            views.append(
+                head.as_strided(
+                    (len(run), *head.shape),
+                    (stride, *head.stride()),
+                    head.storage_offset(),
+                )
             )
+        else:
+            views.extend(cache.unsqueeze(0) for cache in run)
+    return views
 
 
 def _owner_mask(last_rows: torch.Tensor, shard: int, rank: int) -> torch.Tensor:
