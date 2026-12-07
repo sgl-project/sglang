@@ -162,6 +162,14 @@ def _estimate_preprocess_bytes(
     )
 
 
+def _keep(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor
+
+
+def _to_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.cpu()
+
+
 def _chunk_by_byte_budget(
     costs: list[int], budget: int
 ) -> list[tuple[list[int], bool]]:
@@ -726,9 +734,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     ):
         """Run the HF image processor under a bounded GPU memory budget.
 
-        Images are split into byte-capped chunks; each chunk's output is moved
-        to CPU and joined there. Single images over budget, and chunks that hit
-        a GPU OOM, are retried on CPU.
+        Images are split into byte-capped chunks, and each image's output is
+        moved to CPU on its own. Single images over budget, and chunks that hit
+        a GPU OOM, are retried on CPU. Returns one feature per image.
         """
         on_gpu = processor_device is not None and str(processor_device) != "cpu"
         if not on_gpu:
@@ -736,7 +744,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 features, grid = self._run_image_processor(
                     processor, entries, image_kwargs, processor_device
                 )
-            return self._maybe_offload_features(features), grid
+            return self._split_per_image(
+                features, grid, len(entries), self._maybe_offload_features
+            )
 
         factor, min_pixels, max_pixels = self._preprocess_cost_params(
             processor, image_kwargs
@@ -755,14 +765,19 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     features, grid = self._run_image_processor(
                         processor, entries, image_kwargs, processor_device
                     )
-                return self._maybe_offload_features(features), grid
+                return self._split_per_image(
+                    features, grid, len(entries), self._maybe_offload_features
+                )
             except RuntimeError as e:
                 if not is_cuda_out_of_memory(e):
                     raise
                 logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
             # Outside the except block, once the failed attempt's tensors are freed.
             torch.cuda.empty_cache()
-            return self._run_image_processor_on_cpu(processor, entries, image_kwargs)
+            features, grid = self._run_image_processor_on_cpu(
+                processor, entries, image_kwargs
+            )
+            return self._split_per_image(features, grid, len(entries), _keep)
 
         feature_parts, grid_parts = [], []
         for indices, oversized in groups:
@@ -774,8 +789,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         f, g = self._run_image_processor(
                             processor, chunk, image_kwargs, processor_device
                         )
-                        if isinstance(f, torch.Tensor):
-                            f = f.cpu()
+                        f, g = self._split_per_image(f, g, len(chunk), _to_cpu)
                     done = True
                 except RuntimeError as e:
                     if not is_cuda_out_of_memory(e):
@@ -787,11 +801,35 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     torch.cuda.empty_cache()
             if not done:
                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
-            feature_parts.append(f)
-            grid_parts.append(torch.as_tensor(g, dtype=torch.long))
-        if not all(isinstance(f, torch.Tensor) for f in feature_parts):
+                f, g = self._split_per_image(f, g, len(chunk), _keep)
+            feature_parts.extend(f)
+            grid_parts.append(g)
+        return feature_parts, torch.cat(grid_parts, dim=0)
+
+    @staticmethod
+    def _split_per_image(features, image_grid_thw, num_images, offload):
+        """Split one processor output into a feature per image, offloading each.
+
+        A CPU copy of the whole batch would leave every image a view of one
+        storage, which the preprocess cache would charge, and keep, per image.
+        """
+        if not isinstance(features, torch.Tensor):
             raise TypeError("Qwen-VL image processor must return pixel_values")
-        return torch.cat(feature_parts, dim=0), torch.cat(grid_parts, dim=0)
+        image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
+        if image_grid_thw.ndim != 2 or image_grid_thw.shape != (num_images, 3):
+            raise ValueError(
+                "Qwen-VL image processor returned an invalid image_grid_thw shape: "
+                f"{tuple(image_grid_thw.shape)}"
+            )
+        feature_lengths = image_grid_thw.prod(dim=1).tolist()
+        if sum(feature_lengths) != features.shape[0]:
+            raise ValueError(
+                "Qwen-VL image processor feature count does not match image grids: "
+                f"{features.shape[0]} != {sum(feature_lengths)}"
+            )
+        return [
+            offload(part.contiguous()) for part in features.split(feature_lengths)
+        ], image_grid_thw
 
     def _run_image_processor_on_cpu(self, processor, entries, image_kwargs):
         features, grid = self._run_image_processor(
@@ -835,31 +873,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             processor, entries, image_kwargs, processor_device
         )
 
-        if not isinstance(features, torch.Tensor):
-            raise TypeError("Qwen-VL image processor must return pixel_values")
-        if not isinstance(image_grid_thw, torch.Tensor):
-            image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
-        if image_grid_thw.ndim != 2 or image_grid_thw.shape != (len(entries), 3):
-            raise ValueError(
-                "Qwen-VL image processor returned an invalid image_grid_thw shape: "
-                f"{tuple(image_grid_thw.shape)}"
-            )
-        feature_lengths = image_grid_thw.prod(dim=1).tolist()
-        if sum(feature_lengths) != features.shape[0]:
-            raise ValueError(
-                "Qwen-VL image processor feature count does not match image grids: "
-                f"{features.shape[0]} != {sum(feature_lengths)}"
-            )
-
         artifacts = []
-        feature_offset = 0
-        for entry, grid, feature_length in zip(
-            entries, image_grid_thw, feature_lengths
-        ):
-            feature = features[
-                feature_offset : feature_offset + feature_length
-            ].contiguous()
-            feature_offset += feature_length
+        for entry, feature, grid in zip(entries, features, image_grid_thw):
             # hash typed encoder inputs once on a miss; retain the complete
             # digest even when cache_value drops the device feature
             feature_hash = resolve_multimodal_item_hash(
