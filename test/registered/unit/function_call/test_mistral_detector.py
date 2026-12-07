@@ -20,6 +20,16 @@ class _Vocab:
         return self._vocab
 
 
+class _Vocab:
+    def __init__(self, tokens):
+        self._vocab = {token: i for i, token in enumerate(tokens)}
+        self.get_vocab_calls = 0
+
+    def get_vocab(self):
+        self.get_vocab_calls += 1
+        return self._vocab
+
+
 class TestMistralDetector(CustomTestCase):
     def setUp(self):
         self.tools = [
@@ -145,29 +155,27 @@ class TestMistralDetector(CustomTestCase):
 
     # ==================== Internal Methods Tests ====================
 
-    def test_extract_json_array(self):
+    def test_extract_json_array_span(self):
         text = (
             '[TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Beijing"}}]'
         )
-        result = self.detector._extract_json_array(text)
-        self.assertIsNotNone(result)
+        result, end = self.detector._extract_json_array_span(
+            text, text.find(self.detector.bot_token)
+        )
+        self.assertEqual(end, len(text))
         parsed = json.loads(result)
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["name"], "get_weather")
 
-    def test_extract_json_array_nested_brackets(self):
+    def test_extract_json_array_span_nested_brackets(self):
         text = (
             '[TOOL_CALLS] [{"name": "get_weather", "arguments": {"tags": ["a", "b"]}}]'
         )
-        result = self.detector._extract_json_array(text)
-        self.assertIsNotNone(result)
+        result, _ = self.detector._extract_json_array_span(
+            text, text.find(self.detector.bot_token)
+        )
         parsed = json.loads(result)
         self.assertEqual(parsed[0]["arguments"]["tags"], ["a", "b"])
-
-    def test_extract_json_array_no_marker(self):
-        text = "no tool calls here"
-        result = self.detector._extract_json_array(text)
-        self.assertIsNone(result)
 
     # ==================== structure_info Tests ====================
 
@@ -215,6 +223,40 @@ class TestMistralDetector(CustomTestCase):
         full_params = "".join(c.parameters for c in all_calls if c.parameters)
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Beijing")
+
+    def test_streaming_compact_args_split_after_backslash(self):
+        """A chunk ending right after a backslash inside a JSON string carries the
+        escape into the next chunk, so an escaped quote or brace cannot close the args."""
+        detector = MistralDetector()
+        chunks = [
+            '[TOOL_CALLS]search[ARGS]{"query": "a \\',
+            '"} {b} \\',
+            '\\"}',
+        ]
+        all_calls = []
+        for chunk in chunks:
+            all_calls.extend(
+                detector.parse_streaming_increment(chunk, self.tools).calls
+            )
+
+        self.assertEqual([c.name for c in all_calls if c.name], ["search"])
+        params = json.loads("".join(c.parameters for c in all_calls))
+        self.assertEqual(params, {"query": 'a "} {b} \\'})
+
+    def test_tool_call_integer_wider_than_64_bits_keeps_its_value(self):
+        """Tool-call arguments keep an integer wider than 64 bits exact in the
+        canonical, compact and streaming compact formats."""
+        big = 2**64 + 1
+        args = f'{{"city": "Paris", "id": {big}}}'
+        canonical = f'[TOOL_CALLS] [{{"name": "get_weather", "arguments": {args}}}]'
+        compact = f"[TOOL_CALLS]get_weather[ARGS]{args}"
+        for text in (canonical, compact):
+            with self.subTest(text=text):
+                calls = self.detector.detect_and_parse(text, self.tools).calls
+                self.assertEqual(json.loads(calls[0].parameters)["id"], big)
+        calls = MistralDetector().parse_streaming_increment(compact, self.tools).calls
+        params = "".join(c.parameters for c in calls if c.parameters)
+        self.assertEqual(json.loads(params)["id"], big)
 
     def test_streaming_normal_text_before_tool(self):
         detector = MistralDetector()

@@ -1455,7 +1455,13 @@ def _single_token_id(tokenizer: PreTrainedTokenizerBase, marker: str) -> Optiona
 # streaming leaves without their closing "]".
 _MISTRAL_TOOL_CALLS = "[TOOL_CALLS"
 _MISTRAL_ARGS = "[ARGS"
+# (think_start_token, think_end_token)
+_MISTRAL_THINK_MARKERS = ("[THINK]", "[/THINK]")
+_MISTRAL_TEXT_MARKERS = (*_MISTRAL_THINK_MARKERS, _MISTRAL_TOOL_CALLS)
+_MISTRAL_HEADER_MARKERS = (*_MISTRAL_TEXT_MARKERS, _MISTRAL_ARGS)
 _JSON_VALUE_START = re.compile(r"[{\[]")
+_PAYLOAD_IN_STR_RE = re.compile(r'[\\"]')
+_PAYLOAD_OUT_STR_RE = re.compile(r'["{}\[\]]')
 
 
 class MistralDetector(BaseReasoningFormatDetector):
@@ -1479,8 +1485,7 @@ class MistralDetector(BaseReasoningFormatDetector):
         # The model opens its own [THINK] block; forcing reasoning would route a
         # think-free reply (e.g. under a JSON response_format) into reasoning.
         super().__init__(
-            "[THINK]",
-            "[/THINK]",
+            *_MISTRAL_THINK_MARKERS,
             force_reasoning=False,
             stream_reasoning=stream_reasoning,
             continue_final_message=continue_final_message,
@@ -1512,16 +1517,30 @@ class MistralDetector(BaseReasoningFormatDetector):
         return _single_token_id(tokenizer, self.think_start_token)
 
     def _split(self, text: str, hold_partial: bool) -> StreamingParseResult:
+        if not text:
+            self._buffer = ""
+            return StreamingParseResult()
+        end, marker = self._scan(text, hold_partial)
+        if marker is None and end == len(text):
+            self._buffer = ""
+            return (
+                StreamingParseResult(reasoning_text=text)
+                if self._in_reasoning
+                else StreamingParseResult(normal_text=text)
+            )
         reasoning, normal = [], []
-        while text:
-            end, marker = self._scan(text, hold_partial)
-            (reasoning if self._in_reasoning else normal).append(text[:end])
-            text = text[end:]
+        while True:
+            if end:
+                (reasoning if self._in_reasoning else normal).append(text[:end])
+                text = text[end:]
             if marker is not None:
                 text = text[len(marker) :]
                 self._enter(marker, normal)
             elif end == 0:
                 break
+            if not text:
+                break
+            end, marker = self._scan(text, hold_partial)
         self._buffer = text
         return StreamingParseResult(
             normal_text="".join(normal), reasoning_text="".join(reasoning)
@@ -1530,16 +1549,13 @@ class MistralDetector(BaseReasoningFormatDetector):
     def _scan(self, text: str, hold_partial: bool) -> Tuple[int, Optional[str]]:
         """Length of content before the next marker, and that marker; None with
         a held-back tail, or where a tool-call payload starts or ends."""
-        think = (self.think_start_token, self.think_end_token)
         if self._in_reasoning:
-            return self._find_marker(text, think, hold_partial)
+            return self._find_marker(text, _MISTRAL_THINK_MARKERS, hold_partial)
         if self._payload_depth:
             return self._scan_payload(text, hold_partial)
         if not self._in_tool_header:
-            return self._find_marker(text, think + (_MISTRAL_TOOL_CALLS,), hold_partial)
-        end, marker = self._find_marker(
-            text, think + (_MISTRAL_TOOL_CALLS, _MISTRAL_ARGS), hold_partial
-        )
+            return self._find_marker(text, _MISTRAL_TEXT_MARKERS, hold_partial)
+        end, marker = self._find_marker(text, _MISTRAL_HEADER_MARKERS, hold_partial)
         payload = _JSON_VALUE_START.search(text, 0, end)
         if payload is None:
             return end, marker
@@ -1550,48 +1566,83 @@ class MistralDetector(BaseReasoningFormatDetector):
     def _find_marker(
         self, text: str, markers: Tuple[str, ...], hold_partial: bool
     ) -> Tuple[int, Optional[str]]:
-        hits = [(text.find(m), m) for m in markers if m in text]
-        if hits:
-            return min(hits)
-        keep = (
-            max(self._ends_with_partial_token(text, m) for m in markers)
-            if hold_partial
-            else 0
-        )
-        return len(text) - keep, None
+        # Every marker starts with '[' and contains no other '['.
+        bracket = text.find("[")
+        if bracket == -1:
+            return len(text), None
+        best_pos = -1
+        best_marker = None
+        for m in markers:
+            pos = text.find(m, bracket)
+            if pos != -1 and (best_pos == -1 or pos < best_pos):
+                best_pos = pos
+                best_marker = m
+        if best_marker is not None:
+            return best_pos, best_marker
+        if not hold_partial:
+            return len(text), None
+        last_bracket = text.rfind("[")
+        tail = text[last_bracket:]
+        for m in markers:
+            if m.startswith(tail):
+                return last_bracket, None
+        return len(text), None
 
     def _scan_payload(self, text: str, hold_partial: bool) -> Tuple[int, Optional[str]]:
-        think = (self.think_start_token, self.think_end_token)
-        for i, ch in enumerate(text):
+        pos = 0
+        n = len(text)
+        while pos < n:
             if self._payload_in_string:
                 if self._payload_escaped:
                     self._payload_escaped = False
-                elif ch == "\\":
-                    self._payload_escaped = True
-                elif ch == '"':
+                    pos += 1
+                    if pos >= n:
+                        break
+                match = _PAYLOAD_IN_STR_RE.search(text, pos)
+                if match is None:
+                    return n, None
+                idx = match.start()
+                if text[idx] == "\\":
+                    if idx + 1 < n:
+                        pos = idx + 2
+                    else:
+                        self._payload_escaped = True
+                        return n, None
+                else:
                     self._payload_in_string = False
-                continue
-            if ch == "[":
-                # Outside strings a marker is not JSON, so it still ends a malformed payload.
-                for marker in think:
-                    head = text[i : i + len(marker)]
-                    if head == marker:
-                        return i, marker
-                    if (
-                        hold_partial
-                        and len(head) < len(marker)
-                        and marker.startswith(head)
-                    ):
-                        return i, None
-            if ch == '"':
-                self._payload_in_string = True
-            elif ch in "{[":
-                self._payload_depth += 1
-            elif ch in "}]":
-                self._payload_depth -= 1
-                if self._payload_depth == 0:
-                    return i + 1, None
-        return len(text), None
+                    pos = idx + 1
+            else:
+                match = _PAYLOAD_OUT_STR_RE.search(text, pos)
+                if match is None:
+                    return n, None
+                idx = match.start()
+                ch = text[idx]
+                if ch == "[":
+                    # Outside strings a marker is not JSON, so it still ends a malformed payload.
+                    for marker in _MISTRAL_THINK_MARKERS:
+                        head = text[idx : idx + len(marker)]
+                        if head == marker:
+                            return idx, marker
+                        if (
+                            hold_partial
+                            and len(head) < len(marker)
+                            and marker.startswith(head)
+                        ):
+                            return idx, None
+                    self._payload_depth += 1
+                    pos = idx + 1
+                elif ch == '"':
+                    self._payload_in_string = True
+                    pos = idx + 1
+                elif ch == "{":
+                    self._payload_depth += 1
+                    pos = idx + 1
+                else:
+                    self._payload_depth -= 1
+                    pos = idx + 1
+                    if self._payload_depth == 0:
+                        return pos, None
+        return n, None
 
     def _enter(self, marker: str, normal: List[str]) -> None:
         if marker in (_MISTRAL_TOOL_CALLS, _MISTRAL_ARGS):
