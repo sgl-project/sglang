@@ -8,6 +8,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.fp8_block32_sm90 import (
+    fp8_block32_sm90_gemm,
+    use_fp8_block32_sm90_gemm,
+)
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
@@ -598,6 +603,23 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
+def _is_deterministic_inference_enabled() -> bool:
+    context = get_context()
+    return (
+        context.is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
+def is_batch_invariant_or_deterministic() -> bool:
+    """Whether batch-invariant or deterministic mode pins GEMMs to one kernel.
+
+    Safe in standalone callers (tools, unit tests) with no published ``exec``
+    runtime-context namespace.
+    """
+    return is_batch_invariant_mode_enabled() or _is_deterministic_inference_enabled()
+
+
 def w8a8_block_fp8_matmul_triton(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -623,6 +645,19 @@ def w8a8_block_fp8_matmul_triton(
         torch.Tensor: The result of matmul.
     """
 
+    deterministic = _is_deterministic_inference_enabled()
+    require_batch_invariant = deterministic or is_batch_invariant_mode_enabled()
+
+    # Route eligible SM90 block-32x32 BF16 matmuls directly to the SM90 kernel
+    # family before prepare_block_fp8_matmul_inputs (faster than both tuned
+    # H20/H200 JSON configs and the generic fallback). Existing per-shape JSON
+    # configs are retained for deterministic/batch-invariant mode, non-BF16
+    # outputs, and N % 64 != 0 fallback shapes.
+    if not require_batch_invariant and use_fp8_block32_sm90_gemm(
+        A, B, As, Bs, block_size, output_dtype
+    ):
+        return fp8_block32_sm90_gemm(A, B, As, Bs, validate=False)
+
     M, N, K, C = prepare_block_fp8_matmul_inputs(A, B, As, Bs, block_size, output_dtype)
 
     block_n, block_k = block_size
@@ -634,14 +669,12 @@ def w8a8_block_fp8_matmul_triton(
         config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
         # Split-K accumulates K in separate partials whose reduction order
         # depends on M, so the same row can produce different results at
-        # different batch sizes. Deterministic inference promises batch
-        # invariant ops, so drop these meta-parameters instead of passing
-        # disabled values that the single-accumulator kernels do not accept.
-        # Standalone callers (tools, unit tests) have no published exec
-        # namespace and are not running deterministic inference: default off.
-        context = get_context()
-        if context.is_config_namespace_published("exec") and (
-            get_exec().deterministic.enable_deterministic_inference
+        # different batch sizes. Deterministic inference (and batch-invariant
+        # mode for block-32) promises batch-invariant ops, so drop these
+        # meta-parameters instead of passing disabled values that the
+        # single-accumulator kernels do not accept.
+        if deterministic or (
+            require_batch_invariant and block_n == 32 and block_k == 32
         ):
             config = {
                 key: value
