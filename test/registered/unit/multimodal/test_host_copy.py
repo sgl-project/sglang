@@ -50,8 +50,7 @@ class TestCopyToHost(CustomTestCase):
     @staticmethod
     def _reset():
         host_copy._staging.buffer = None
-        host_copy._copy_pool.cache_clear()
-        host_copy._workers_unavailable.clear()
+        host_copy._reset_copy_workers()
 
     @staticmethod
     def _pageable_staging():
@@ -87,7 +86,7 @@ class TestCopyToHost(CustomTestCase):
         first = (torch.arange(3000) % 251).to(torch.uint8).cuda()
         second = first.flip(0)
         with (
-            patch.object(host_copy, "_copy_pool", return_value=(pool, 3)),
+            patch.object(host_copy, "ThreadPoolExecutor", return_value=pool),
             self._pageable_staging(),
         ):
             first_out = copy_to_host(first)
@@ -106,7 +105,7 @@ class TestCopyToHost(CustomTestCase):
         self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
         gpu = (torch.arange(3000) % 251).to(torch.uint8).cuda()
         with (
-            patch.object(host_copy, "_copy_pool", return_value=(pool, 3)),
+            patch.object(host_copy, "ThreadPoolExecutor", return_value=pool),
             self._pageable_staging(),
             patch.object(
                 threading.Thread,
@@ -144,6 +143,28 @@ class TestCopyToHost(CustomTestCase):
             ):
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
                 self.assertEqual(pin_attempts, [])
+
+
+class TestCopyWorkerRecovery(CustomTestCase):
+    def test_cooldown_replaces_only_the_failed_pool(self):
+        workers = host_copy._CopyWorkers()
+        failed, recovered = _ThreadStartFails(), _ThreadStartFails()
+        with (
+            patch.object(host_copy, "_available_cpus", return_value=3),
+            patch.object(
+                host_copy, "ThreadPoolExecutor", side_effect=[failed, recovered]
+            ) as create,
+            patch.object(host_copy.time, "monotonic", return_value=100.0) as now,
+        ):
+            self.assertEqual(workers.get(), (failed, 3))
+            workers.retire(failed)
+            self.assertEqual(workers.get(), (None, 1))
+            now.return_value += workers.retry_delay_s
+            self.assertEqual(workers.get(), (recovered, 3))
+            # Another caller still holding the first pool can fail late.
+            workers.retire(failed)
+            self.assertEqual(workers.get(), (recovered, 3))
+            self.assertEqual(create.call_count, 2)
 
 
 class TestAvailableCpus(CustomTestCase):

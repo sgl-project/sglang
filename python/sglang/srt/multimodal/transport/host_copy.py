@@ -1,13 +1,13 @@
 """Device-to-host copies of preprocessed multimodal features."""
 
 import ctypes
-import functools
 import logging
 import math
 import os
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
@@ -33,8 +33,6 @@ class _PinnedStaging(threading.local):
 
 
 _staging = _PinnedStaging()
-# Set once a copy worker fails to start; later copies stay on the calling thread.
-_workers_unavailable = threading.Event()
 
 
 def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
@@ -69,7 +67,7 @@ def _pinned_staging() -> Optional[torch.Tensor]:
 def _copy_from_staging(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     # torch's copy_ would spread this over every intra-op thread, which spin
     # when the process has fewer cores than that pool. memmove releases the GIL.
-    pool, threads = (None, 1) if _workers_unavailable.is_set() else _copy_pool()
+    pool, threads = _workers.get()
     step = -(-dst.numel() // threads)
     copies = [
         _RangeCopy(dst=dst[start : start + step], src=src[start : start + step])
@@ -81,10 +79,7 @@ def _copy_from_staging(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     except RuntimeError:
         # submit queues a job before starting its thread, so a failed start leaves
         # it queued; cancel the queue and stop submitting. finish() runs the rest.
-        if not _workers_unavailable.is_set():
-            _workers_unavailable.set()
-            logger.warning("Host copy workers cannot start; copying on one thread.")
-        pool.shutdown(wait=False, cancel_futures=True)
+        _workers.retire(pool)
     for copy in copies:
         copy.finish()
 
@@ -111,21 +106,59 @@ class _RangeCopy:
         self._done.wait()
 
 
-@functools.cache
-def _copy_pool() -> tuple[Optional[ThreadPoolExecutor], int]:
-    """Workers that copy alongside the calling thread, one per usable core up to the cap."""
-    threads = min(_MAX_COPY_THREADS, _available_cpus())
-    pool = (
-        ThreadPoolExecutor(max_workers=threads - 1, thread_name_prefix="mm-host-copy")
-        if threads > 1
-        else None
-    )
-    return pool, threads
+class _CopyWorkers:
+    """Reuse copy threads; give a process at its thread limit time to recover."""
+
+    retry_delay_s = 30
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._current = None
+        self._retry_at = 0.0
+
+    def get(self) -> tuple[Optional[ThreadPoolExecutor], int]:
+        current = self._current
+        if current is not None:
+            return current
+        with self._lock:
+            if self._current is None:
+                if self._retry_at and time.monotonic() < self._retry_at:
+                    return None, 1
+                threads = min(_MAX_COPY_THREADS, _available_cpus())
+                pool = (
+                    ThreadPoolExecutor(
+                        max_workers=threads - 1, thread_name_prefix="mm-host-copy"
+                    )
+                    if threads > 1
+                    else None
+                )
+                self._current = pool, threads
+            return self._current
+
+    def retire(self, pool: ThreadPoolExecutor) -> None:
+        with self._lock:
+            if self._current is None or self._current[0] is not pool:
+                return
+            pool.shutdown(wait=False, cancel_futures=True)
+            self._retry_at = time.monotonic() + self.retry_delay_s
+            self._current = None
+            logger.warning(
+                "Host copy workers cannot start; retrying in %d seconds.",
+                self.retry_delay_s,
+            )
+
+
+_workers = _CopyWorkers()
+
+
+def _reset_copy_workers() -> None:
+    # A child inherits neither live worker threads nor a usable parent lock.
+    global _workers
+    _workers = _CopyWorkers()
 
 
 if sys.platform == "linux":
-    # A forked child has none of the parent's worker threads.
-    os.register_at_fork(after_in_child=_copy_pool.cache_clear)
+    os.register_at_fork(after_in_child=_reset_copy_workers)
 
 
 def _available_cpus() -> int:
