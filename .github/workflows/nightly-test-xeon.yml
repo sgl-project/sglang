@@ -113,6 +113,16 @@ jobs:
           docker exec -e SGLANG_IS_IN_CI=true -w /sglang-checkout/ ci_sglang_${{ matrix.name }} \
             bash -c "source /opt/.venv/bin/activate && python3 -c 'import torch; import sgl_kernel; assert torch.cpu._is_amx_tile_supported(); assert hasattr(torch.ops.sgl_kernel, \"convert_weight_packed\"); '"
 
+      - name: Download olmOCR-bench dataset (for test_deepseek_ocr_2_olmbench)
+        timeout-minutes: 30
+        run: |
+          # PyMuPDF renders the bench PDFs; bench_sglang.py errors every sample without it.
+          docker exec ci_sglang_${{ matrix.name }} bash -c '
+            source /opt/.venv/bin/activate &&
+            pip install pymupdf &&
+            hf download --repo-type dataset allenai/olmOCR-bench \
+              --local-dir /sglang-checkout/olmOCR-bench'
+
       # Phase 1: the current Xeon PR suites (non-TP + TP), partitioned
       # across the 2 GNR boxes by est_time. Small models -> partitioning safe.
       - name: Run unit test suites
@@ -141,6 +151,7 @@ jobs:
           docker restart ci_sglang_${{ matrix.name }}
           docker exec -w /sglang-checkout/ \
             -e SGLANG_IS_IN_CI=true -e PYTHONUNBUFFERED=1 \
+            -e OLMOCR_BENCH_DIR=/sglang-checkout/olmOCR-bench/bench_data \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/$REPORT_DIR/model-summary.md" \
             -e SGLANG_TEST_METRICS_FILE="/sglang-checkout/$REPORT_DIR/metrics.jsonl" \
             ci_sglang_${{ matrix.name }} \
@@ -156,6 +167,7 @@ jobs:
           docker restart ci_sglang_${{ matrix.name }}
           docker exec -w /sglang-checkout/ \
             -e SGLANG_IS_IN_CI=true -e PYTHONUNBUFFERED=1 \
+            -e OLMOCR_BENCH_DIR=/sglang-checkout/olmOCR-bench/bench_data \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/$REPORT_DIR/model-summary.md" \
             -e SGLANG_TEST_METRICS_FILE="/sglang-checkout/$REPORT_DIR/metrics.jsonl" \
             ci_sglang_${{ matrix.name }} \
