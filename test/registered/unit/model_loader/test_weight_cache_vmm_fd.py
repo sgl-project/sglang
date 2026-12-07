@@ -63,7 +63,7 @@ from sglang.srt.weight_cache.vmm_layout import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 GRANULARITY = 4096
@@ -105,14 +105,18 @@ def _host_vmm(free_bytes=1 << 40):
     free device memory."""
     with (
         mock.patch.object(cuda_vmm_utils, "VmmReservation", _HostReservation),
-        mock.patch.object(
-            cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
-        ),
+        mock.patch.object(transport, "tensor_from_pointer", _cpu_tensor_from_pointer),
         mock.patch("torch.cuda.synchronize"),
         mock.patch("torch.cuda.empty_cache") as empty_cache,
         mock.patch("torch.cuda.mem_get_info", return_value=(free_bytes, free_bytes)),
     ):
         yield empty_cache
+
+
+def setUpModule():
+    force_cuda_vmm = mock.patch.object(transport, "is_hip", return_value=False)
+    force_cuda_vmm.start()
+    unittest.addModuleCleanup(force_cuda_vmm.stop)
 
 
 def _open_fd_count() -> int:
@@ -392,7 +396,7 @@ class TestVmmExportAndImport(CustomTestCase):
                 mock.patch.object(backend, "_export_fds", return_value=exported),
                 mock.patch.object(client, "_map_imported", side_effect=fake_map),
                 mock.patch.object(
-                    cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                    transport, "tensor_from_pointer", _cpu_tensor_from_pointer
                 ),
             ):
                 backend.send_fetch_state_response(
@@ -431,6 +435,49 @@ class TestVmmExportAndImport(CustomTestCase):
         client.close()
         backend.close()
         self.assertEqual(reservation.close_calls, 1)
+
+    def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+
+        def model_on(device):
+            model = torch.nn.Module()
+            for name in ("w13_weight", "w2_weight", "dense"):
+                weight = torch.arange(4, dtype=torch.bfloat16, device=device)
+                model.register_parameter(name, torch.nn.Parameter(weight))
+            return model
+
+        owner = model_on(CPU)
+        owner.w13_weight.is_shuffled = True
+        owner.dense.is_shuffled = True  # unrelated parameter metadata stays local
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        daemon = _make_daemon(owner, backend)
+        del owner
+
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        loader._transport_backend = backend
+        with (
+            _host_vmm(),
+            mock.patch.object(
+                ipc_loader, "_initialize_model", return_value=model_on("meta")
+            ),
+        ):
+            daemon._export_state(preserve_aiter_shuffle=True)
+            model = loader._load_zero_copy_mode(
+                SimpleNamespace(dtype=torch.bfloat16), None, daemon.state_entries, None
+            )
+        try:
+            self.assertTrue(model.w13_weight.is_shuffled)
+            self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
+            self.assertFalse(hasattr(model.dense, "is_shuffled"))
+            for weight in model.parameters():
+                torch.testing.assert_close(
+                    weight, torch.arange(4, dtype=torch.bfloat16)
+                )
+        finally:
+            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+            backend.close()
 
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
@@ -800,7 +847,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 cuda_vmm_utils, "_get_cuda_driver", return_value=self.driver
             ),
             mock.patch.object(
-                cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                transport, "tensor_from_pointer", _cpu_tensor_from_pointer
             ),
         ):
             patcher.start()

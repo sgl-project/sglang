@@ -477,7 +477,7 @@ class Model(msgspec.Struct):
         Arg(
             help="How the weight cache daemon shares weights with engines: "
             "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
-            "'vmm_fd' (CUDA VMM allocations passed as file descriptors; the "
+            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
             "engine maps them at addresses it reserves and keeps them if the "
             "daemon exits). The daemon's setting picks the transport, and "
             "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "
