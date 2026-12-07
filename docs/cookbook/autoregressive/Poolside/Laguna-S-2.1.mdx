@@ -2,6 +2,7 @@
 title: Laguna-S-2.1
 description: "Deploy poolside's Laguna-S-2.1 — a 118B hybrid-SWA Mixture-of-Experts model (8B active) for agentic coding — with SGLang on NVIDIA H200, B300, and GB300 in BF16, FP8, NVFP4, and INT4."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

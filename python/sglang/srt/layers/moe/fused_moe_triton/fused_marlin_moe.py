@@ -169,6 +169,7 @@ def fused_marlin_moe(
     w2_bias: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     num_bits: int = 8,
+    quant_type_id: Optional[int] = None,
     is_k_full: bool = True,
     inplace: bool = False,
     routed_scaling_factor: Optional[float] = None,
@@ -178,6 +179,7 @@ def fused_marlin_moe(
     is_gated: bool = True,
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
+    apply_router_weight_on_input: bool = False,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -201,11 +203,18 @@ def fused_marlin_moe(
     - topk_ids (torch.Tensor): Indices of topk-k elements.
     - w1_zeros (Optional[torch.Tensor]): Optional zero points to be used for w1.
     - w2_zeros (Optional[torch.Tensor]): Optional zero points to be used for w2.
+    - quant_type_id (Optional[int]): ScalarType id of the expert weights, e.g.
+        ``scalar_types.float8_e4m3fn.id`` for FP8 with float group scales.
+        Inferred from num_bits, the zero points and the scales when None.
     - num_bits (int): The number of bits in expert weights quantization.
     - no_combine (bool): Return the router-weighted per-(token, expert) outputs,
         ``[num_tokens, topk, hidden]``, instead of their top-k sum.
     - no_combine_keep_router_weight (bool): With no_combine, False returns the
-        rows without router weights.
+        rows without router weights, except with apply_router_weight_on_input,
+        where each row already carries its weight (as in the Triton MoE).
+    - apply_router_weight_on_input (bool): Weight each expert's input by its
+        router weight instead of its output, for any top-k. Not supported with
+        a w1 bias.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -213,6 +222,10 @@ def fused_marlin_moe(
     from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
 
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
+    assert not (apply_router_weight_on_input and w1_bias is not None), (
+        "Marlin adds the w1 bias before it multiplies GEMM1's rows by the router "
+        "weight, so a router weight on the input would also scale the bias"
+    )
     assert hidden_states.shape[1] == w1.shape[1] * 16, "Hidden size mismatch w1"
     assert hidden_states.shape[1] == w2.shape[2] // (num_bits // 2), (
         "Hidden size mismatch w2"
@@ -304,12 +317,20 @@ def fused_marlin_moe(
             max_workspace_size, dtype=torch.int, device=device, requires_grad=False
         )
 
-    scalar_type1 = get_scalar_type(
-        num_bits, w1_zeros is not None, w1_scale, w1_global_scale
-    )
-    scalar_type2 = get_scalar_type(
-        num_bits, w2_zeros is not None, w2_scale, w2_global_scale
-    )
+    if quant_type_id is None:
+        scalar_type1 = get_scalar_type(
+            num_bits, w1_zeros is not None, w1_scale, w1_global_scale
+        )
+        scalar_type2 = get_scalar_type(
+            num_bits, w2_zeros is not None, w2_scale, w2_global_scale
+        )
+    else:
+        from sgl_kernel.scalar_type import ScalarType
+
+        scalar_type1 = scalar_type2 = ScalarType.from_id(quant_type_id)
+        assert scalar_type1.size_bits == num_bits, (
+            f"quant_type_id {scalar_type1} does not have {num_bits} bits"
+        )
 
     intermediate_cache2 = torch.empty(
         (M * topk_ids.shape[1], N),
@@ -348,7 +369,10 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=topk,
-        mul_topk_weights=False,
+        # Weighting GEMM1's output rows equals weighting its input (up to
+        # rounding) since there is no w1 bias; with NVFP4 the kernel folds the
+        # global scale into the same factor.
+        mul_topk_weights=apply_router_weight_on_input,
         is_ep=expert_map is not None,
         expert_ids_are_sorted=expert_map is None,
         has_inactive_prefix_count=expert_map is None,
@@ -416,7 +440,8 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=not no_combine or no_combine_keep_router_weight,
+        mul_topk_weights=not apply_router_weight_on_input
+        and (not no_combine or no_combine_keep_router_weight),
         zero_inactive_output=True,
         is_ep=expert_map is not None,
         expert_ids_are_sorted=expert_map is None,

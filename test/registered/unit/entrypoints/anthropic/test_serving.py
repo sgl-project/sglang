@@ -26,7 +26,7 @@ from sglang.srt.parser.template_detection import (  # noqa: E402
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class _FakeOpenAIServingChat:
@@ -549,6 +549,30 @@ class TestAnthropicServing(unittest.TestCase):
 
         self.assertIsNone(chat_request.tools)
         self.assertEqual(chat_request.tool_choice, "none")
+
+    def test_custom_tool_without_description_matches_openai_path(self):
+        """A tool sent without a description converts with none, as
+        /v1/chat/completions passes it, not with an empty one."""
+        request = self._anthropic_request(
+            tools=[
+                {"name": "bare", "input_schema": {"type": "object"}},
+                {
+                    "name": "read",
+                    "description": "Read a file",
+                    "input_schema": {"type": "object"},
+                },
+            ],
+        )
+
+        bare, read = (
+            tool.function.model_dump()
+            for tool in self._serving()
+            ._convert_to_chat_completion_request(request)
+            .tools
+        )
+
+        self.assertIsNone(bare["description"])
+        self.assertEqual(read["description"], "Read a file")
 
     def test_custom_tool_without_schema_is_rejected(self):
         # With the discriminated union, an AnthropicCustomTool variant must

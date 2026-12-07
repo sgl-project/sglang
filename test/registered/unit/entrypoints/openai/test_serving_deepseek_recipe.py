@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
@@ -546,7 +546,7 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(chat_request.input_ids, encoding.encode(expected))
         self.assertEqual(
             [(tool.function.name, tool.function.strict) for tool in chat_request.tools],
-            [("search_docs", None), ("create_ticket", True)],
+            [("search_docs", False), ("create_ticket", True)],
         )
 
     def test_responses_search_results_reuse_exact_definitions(self):
@@ -644,7 +644,7 @@ class TestNativeToolLoading(CustomTestCase):
             _dsml_call("get_weather", city="Paris"),
             previous_response_id=events[-1]["response"]["id"],
             tools=tools,
-            input=[found],
+            input=[{"type": "reasoning", "content": []}, found],
         )
         prompt = engine.prompts[-1]
         loaded = prompt.index("### Updated Tool Schemas")
@@ -656,13 +656,30 @@ class TestNativeToolLoading(CustomTestCase):
         )
 
         result = _result(call.call_id)
+        native_prompts = []
+        prepare = serving.prepare_native_prompt
+
+        def capture_prompt(*args, **kwargs):
+            prompt = prepare(*args, **kwargs)
+            native_prompts.append(prompt)
+            return prompt
+
         for later in ([], [{**DEFERRED_WEATHER, "strict": True}]):
-            respond(
-                "Sunny.",
-                previous_response_id=called.id,
-                tools=[SEARCH_TOOL, *later],
-                input=[result],
+            with patch.object(
+                serving, "prepare_native_prompt", side_effect=capture_prompt
+            ):
+                respond(
+                    "Sunny.",
+                    previous_response_id=called.id,
+                    tools=[SEARCH_TOOL, *later],
+                    input=[result],
+                )
+            weather = next(
+                tool
+                for tool in native_prompts[-1].tools
+                if tool.function.name == "get_weather"
             )
+            self.assertNotEqual(weather.function.strict, True)
         sent_back = [
             {"role": "user", "content": "Weather in Paris?"},
             search[-1],
