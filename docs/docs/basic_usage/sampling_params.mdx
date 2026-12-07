@@ -105,6 +105,11 @@ The `/generate` endpoint accepts the following parameters in JSON format. For de
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Custom logit processor for advanced sampling control. Must be a serialized instance of `CustomLogitProcessor` using its `to_str()` method. For usage see below.</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>bidir_prefix_len</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[Union[List[int], int]] = None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Block-bidirectional (prefix-LM) attention for decision models trained that way, such as Base Labs' elephant-1 and mammoth-1. Prompt tokens before this index form the state block and attend to each other in both directions; tokens at or after it form the question block and attend to the whole prompt. Linear-attention (GDN/Mamba) layers stay causal. The radix cache reuses the state block only when it matches in full. Requires `--attention-backend triton` with `--page-size 1`; the prompt must fit in `--chunked-prefill-size`. `None` or `-1` is ordinary causal attention.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>return_hidden_states</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Union[List[bool], bool] = False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Whether to return hidden states.</td>
@@ -117,7 +122,7 @@ The `/generate` endpoint accepts the following parameters in JSON format. For de
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>routed_experts_start_len</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`int = 0`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>If `return_routed_experts`, the absolute start position for returned routed-experts rows. `0` preserves the default full sequence; set it to an accumulated prefix length to return only `[routed_experts_start_len, seqlen - 1)`. For example, in multi-turn RL rollouts, routed experts for tokens from previous turns have already been collected, so setting this value avoids unnecessary transfer that cause bottlenecks. Must be in `[0, prompt_tokens]`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>If `return_routed_experts`, the absolute start position for returned routed-experts rows. `0` preserves the default full sequence; set it to an accumulated prefix length to return only `[routed_experts_start_len, seqlen - 1)`. For example, in multi-turn RL rollouts, routed experts for tokens from previous turns have already been collected, so setting this value avoids unnecessary transfer that cause bottlenecks. `-1` skips the prompt: it starts at `prompt_tokens - 1`, so the result has logical shape `[num_generated_tokens, num_layers, top_k]` and row `i` holds the experts picked in the forward pass that produced generated token `i`. The prompt length is taken after multimodal expansion, which the client cannot compute itself. Must be `-1` or in `[0, prompt_tokens]`.</td>
     </tr>
   </tbody>
 </table>
@@ -159,7 +164,7 @@ python -m sglang.launch_server --model-path <MODEL> --sampling-defaults openai
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>max_new_tokens</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`int = 128`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>The maximum output length measured in tokens.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>The maximum output length measured in tokens. If the prompt plus an explicit `max_new_tokens` exceeds the model's context length, the request is rejected with HTTP 400; with `--allow-auto-truncate`, `max_new_tokens` is clipped instead and a warning is logged.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>stop</td>
@@ -332,8 +337,8 @@ Please refer to our dedicated guide on [constrained decoding](../advanced_featur
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>custom_params</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[List[Optional[Dict[str, Any]]]] = None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Used when employing `CustomLogitProcessor`. For usage, see below.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[Dict[str, CustomParamValue]] = None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Used when employing `CustomLogitProcessor`. An object whose values are JSON scalars, lists of scalars, or objects of scalars; any other shape is rejected with HTTP 400. For usage, see below.</td>
     </tr>
   </tbody>
 </table>
@@ -452,17 +457,20 @@ Detailed example in [OpenAI API Vision](./openai_api_vision).
 
 You can specify a JSON schema, regular expression or [EBNF](https://en.wikipedia.org/wiki/Extended_Backus%E2%80%93Naur_form) to constrain the model output. The model output will be guaranteed to follow the given constraints. Only one constraint parameter (`json_schema`, `regex`, or `ebnf`) can be specified for a request. With XGrammar, `ebnf` also accepts Lark grammars; see [Structured Outputs](../advanced_features/structured_outputs) for the supported syntax.
 
-SGLang supports two grammar backends:
+SGLang supports three grammar backends:
 
 - [XGrammar](https://github.com/mlc-ai/xgrammar) (default): Supports JSON schema, regular expression, EBNF, and Lark grammar constraints.
   - For EBNF, XGrammar uses the [GGML BNF format](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md).
 - [Outlines](https://github.com/dottxt-ai/outlines): Supports JSON schema and regular expression constraints.
+- [llguidance](https://github.com/guidance-ai/llguidance): Supports JSON schema, regular expression, and EBNF constraints.
+
+`--grammar-backend none` turns constrained decoding off.
 
 If instead you want to initialize the Outlines backend, you can use `--grammar-backend outlines` flag:
 
 ```bash Command
 python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
---port 30000 --host 0.0.0.0 --grammar-backend [xgrammar|outlines] # xgrammar or outlines (default: xgrammar)
+--port 30000 --host 0.0.0.0 --grammar-backend [xgrammar|outlines|llguidance|none] # default: xgrammar
 ```
 
 ```python Example
