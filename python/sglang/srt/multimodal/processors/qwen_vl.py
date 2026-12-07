@@ -8,7 +8,7 @@ from typing import Any, List, Optional, Union
 
 import torch
 from PIL import Image
-from transformers import BaseImageProcessor
+from transformers import BaseImageProcessor, ProcessorMixin
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
@@ -42,6 +42,9 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     IMAGE_FACTOR,
     MAX_PIXELS,
@@ -53,11 +56,12 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart_resize
+from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import cpu_has_amx_support, is_cpu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +105,7 @@ class QwenVLImagePreprocessArtifact:
 
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 if _is_cpu and _is_cpu_amx_available:
     try:
         import transformers
@@ -254,6 +259,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             hf_config = hf_config.thinker_config
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        if (
+            _is_cuda
+            and not self.disable_fast_image_processor
+            and isinstance(_processor, ProcessorMixin)
+        ):
+            self._processor = with_exact_gpu_image_preprocess(_processor)
 
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
@@ -745,8 +756,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         processor, entries, image_kwargs, processor_device
                     )
                 return self._maybe_offload_features(features), grid
-            except torch.cuda.OutOfMemoryError:
+            except RuntimeError as e:
+                if not is_cuda_out_of_memory(e):
+                    raise
                 logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
+            # Outside the except block, once the failed attempt's tensors are freed.
+            torch.cuda.empty_cache()
             return self._run_image_processor_on_cpu(processor, entries, image_kwargs)
 
         feature_parts, grid_parts = [], []
@@ -762,10 +777,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         if isinstance(f, torch.Tensor):
                             f = f.cpu()
                     done = True
-                except torch.cuda.OutOfMemoryError:
+                except RuntimeError as e:
+                    if not is_cuda_out_of_memory(e):
+                        raise
                     logger.warning(
                         "Qwen-VL image preprocessing OOM on a chunk; retrying on CPU"
                     )
+                if not done:
+                    torch.cuda.empty_cache()
             if not done:
                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
             feature_parts.append(f)

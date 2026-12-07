@@ -1101,6 +1101,16 @@ def _note_dp_gather_in_prefill_graph() -> None:
         dp.prefill_graph_has_dp_gather = True
 
 
+def note_dp_exchange_in_prefill_graph() -> None:
+    """For collectives outside _dp_gather that exchange rows across DP ranks.
+
+    A prefill graph holding one must not replay on a step where a DP rank is
+    idle: that rank runs eagerly and issues the exchange with its own per-rank
+    sizes, which do not match the fixed sizes the graph captured.
+    """
+    _note_dp_gather_in_prefill_graph()
+
+
 def note_rank_barrier_in_prefill_graph() -> None:
     """For breaks that capture graphs of their own behind TP-group barriers."""
     dp = get_flags().dp

@@ -113,6 +113,7 @@ from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
+    current_moe_backends,
     get_num_fused_shared_experts,
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
@@ -197,7 +198,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
-    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (
@@ -940,6 +940,15 @@ def deepseek_v4_write_tail_source_kv(layer, x, positions) -> None:
 
 def _write_tail_source_kv_on_capture(layer, x, positions) -> None:
     get_attn_backend().tail_source_kv_layer_id = layer.layer_id
+
+
+def maybe_prefetch_next_layer_kv(
+    forward_batch: ForwardBatch, next_layer_id: int
+) -> None:
+    """One-layer-ahead KV owner-broadcast under cache layer-split."""
+    maybe = getattr(get_token_to_kv_pool(), "maybe_prefetch_next_layer", None)
+    if maybe is not None:
+        maybe(next_layer_id, forward_batch)
 
 
 # The captured tail reads this layer id to skip the source layer's compressor,
@@ -3289,6 +3298,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.hc_stats_stream = hc_stats_stream
         self.config = config
+        self.boundary_reduction = current_moe_backends().boundary_reduction
         self.hidden_size = config.hidden_size
         self.layer_id = layer_id
         self.boundary_pre_from_prev = (
@@ -4857,6 +4867,11 @@ class DeepseekV4Model(nn.Module):
                     mhc_stream_mean(
                         completed, out=dspark_aux_hidden_states.slot(completed[:, 0])
                     )
+                # Layer-split prefetch (loop-body tail, matching the hc-pre
+                # loop): layer i's reads consumed kick(i), and kick(i+1) issued
+                # here overlaps the next layer's head kernels. No-op unless the
+                # layer-split pool is active.
+                maybe_prefetch_next_layer_kv(forward_batch, i + 1)
             if _is_cuda:
                 hidden_states = residual_batch.read_output(
                     hidden_states, forward_batch, hc_boundary.FinalRead(), None
@@ -5173,7 +5188,7 @@ class DeepseekV4ForCausalLM(
         model is built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "

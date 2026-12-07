@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
+    _is_bidir_extra_key,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
@@ -110,12 +111,13 @@ def _tlru_float_config(native_bindings, threshold, next_prompt_estimate):
     return native_bindings.TlruFloatConfig(threshold, float(next_prompt_estimate))
 
 
-def _radix_key_buffer(key: RadixKey) -> array:
-    """The key's token ids honoring `limit`; view-independent since the
-    binding derives its own atoms."""
-    token_ids = key.raw_token_ids()
+def _radix_key_buffer(key: RadixKey) -> array | memoryview:
+    """The key's token ids honoring `limit`, a zero-copy memoryview when capped;
+    the same for a bigram key, since the binding derives its own atoms."""
+    token_ids = key.token_ids
     assert_int64_array(token_ids, "tree key token ids")
-    return token_ids
+    n = len(token_ids) if key.limit is None else min(key.limit, len(token_ids))
+    return token_ids if n == len(token_ids) else memoryview(token_ids)[:n]
 
 
 def _kv_event_from_tagged(
@@ -137,7 +139,8 @@ def _kv_event_from_tagged(
         )
         seed = (
             kv_event_namespace_seed(extra_key=event[8], cache_salt=None)
-            if not dynamo_format and lora_name is not None
+            if not dynamo_format
+            and (lora_name is not None or _is_bidir_extra_key(event[8]))
             else None
         )
         parent = event[2]
@@ -169,7 +172,8 @@ def _kv_event_from_tagged(
     if tag == "block_removed":
         seed = (
             kv_event_namespace_seed(extra_key=event[3], cache_salt=None)
-            if not dynamo_format and lora_names.get(event[3]) is not None
+            if not dynamo_format
+            and (lora_names.get(event[3]) is not None or _is_bidir_extra_key(event[3]))
             else None
         )
         return BlockRemoved(
@@ -1013,12 +1017,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def begin_insert(self, params: InsertParams) -> InsertStepResult:
         key = params.key
-        key_buffer = _radix_key_buffer(key)
         value = params.value
         if value is None:
             # The binding always receives a value tensor; fall back to the
             # token ids materialized on the core's device.
-            value = torch.tensor(key_buffer, dtype=torch.int64, device=self.device)
+            value = torch.tensor(
+                _radix_key_buffer(key), dtype=torch.int64, device=self.device
+            )
         # Shared identity marks inheritance;
         # equal-but-distinct salts use the explicit path.
         has_request_cache_salt = (
@@ -1027,7 +1032,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
-                key=key_buffer,
+                key=_radix_key_buffer(key),
                 value=value,
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
