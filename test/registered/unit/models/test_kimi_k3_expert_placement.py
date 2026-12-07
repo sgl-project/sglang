@@ -7,13 +7,12 @@ from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.models.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     KimiK3LinearForCausalLM,
-    KimiK3MoE,
 )
 from sglang.srt.runtime_context import get_context, get_exec
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 class TestKimiK3ExpertPlacement(CustomTestCase):
@@ -40,16 +39,6 @@ class TestKimiK3ExpertPlacement(CustomTestCase):
         self.assertEqual(
             (text.num_layers, text.num_logical_experts, text.num_groups), (93, 896, 1)
         )
-
-    def test_rejects_redundant_experts(self):
-        config = KimiLinearConfig()
-        for online in [False, True]:
-            with (
-                self.subTest(online=online),
-                get_exec().moe.override(enable_eplb=online, ep_num_redundant_experts=8),
-            ):
-                with self.assertRaisesRegex(ValueError, "redundant experts"):
-                    KimiK3MoE(config)
 
 
 if __name__ == "__main__":

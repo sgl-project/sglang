@@ -1,4 +1,7 @@
+import gc
+import sys
 import unittest
+from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -6,9 +9,26 @@ import torch
 
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
     FullXPUGraphBackend,
+    _allocate_output_buffer,
+    _copy_output_to_buffer,
 )
-from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
+from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
+    _ACTIVE_GRAPH_FINALIZERS,
+    _GRAPH_SCRATCHPAD_STATE,
+    patch_sgl_kernel_scratchpad_buffers,
+    register_graph_scratchpad_owner,
+    reset_sgl_kernel_graph_scratchpads,
+    safe_get_gdn_workspace,
+    safe_get_moe_ws,
+    unregister_graph_scratchpad_owner,
+)
+from sglang.srt.layers.attention.xpu_backend import (
+    XPUAttentionBackend,
+    _decode_layer_shapes,
+)
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
@@ -239,6 +259,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                     spec_algorithm = SimpleNamespace(
                         is_eagle=lambda: False,
                         is_dflash_family=lambda: False,
+                        uses_block_verify=lambda: False,
                     )
                     dtype = torch.float16
                     pp_group = SimpleNamespace(is_first_rank=True)
@@ -263,6 +284,780 @@ class TestXPUGraphMetadata(CustomTestCase):
                     ),
                 ):
                     PrefillCudaGraphRunner(_FakeModelRunner())
+
+    def test_full_prefill_context_aware_max_context_override(self):
+        """Verify that max_seq_len_override sizes the capture page table and bounds max_seq_len_k."""
+        page_size = 16
+        configured_max_context = 1024
+        override_max_context = 64
+
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.page_size = page_size
+        backend.max_kv_len = configured_max_context
+        backend.max_num_pages = -(-configured_max_context // page_size)
+        backend.full_cg_prefill_metadata = None
+        backend.req_to_token = torch.zeros((1, override_max_context), dtype=torch.int32)
+
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            seq_lens=torch.tensor([32], dtype=torch.int32),
+            extend_seq_lens=torch.tensor([32], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([32], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0], dtype=torch.int64),
+            out_cache_loc=None,
+            positions=torch.arange(32, dtype=torch.int64),
+            max_seq_len_override=override_max_context,
+        )
+
+        backend._init_full_cg_prefill_metadata(forward_batch, in_capture=True)
+
+        m = backend.full_cg_prefill_metadata
+        expected_pages = (override_max_context + page_size - 1) // page_size
+        self.assertEqual(m.page_table.shape[1], expected_pages)
+        self.assertEqual(
+            backend.full_cg_prefill_strided_indices.numel(), expected_pages
+        )
+        self.assertEqual(m.max_seq_len_k, override_max_context)
+
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.use_mla = False
+        backend.num_splits = 0
+        backend.is_encoder_decoder = False
+        backend.bidirectional_block_ids = None
+        backend.bidirectional_sliding_layers_only = False
+        k_cache = torch.zeros((4, page_size, 1, 16))
+        v_cache = torch.zeros((4, page_size, 1, 16))
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(
+                read=lambda layer_id: SimpleNamespace(kv=lambda: (k_cache, v_cache))
+            )
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            sliding_window_size=-1,
+            is_cross_attention=False,
+            attn_type=None,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            tp_q_head_num=1,
+            head_dim=16,
+            v_head_dim=16,
+            scaling=0.25,
+            logit_cap=0.0,
+        )
+        forward_batch.forward_mode = SimpleNamespace(is_target_verify=lambda: False)
+        forward_batch._attn_output = None
+        captured = {}
+
+        def fake_fa(**kwargs):
+            captured.update(kwargs)
+            return torch.zeros((32, 1, 16))
+
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend.flash_attn_with_kvcache",
+            side_effect=fake_fa,
+        ):
+            backend.forward_extend(
+                q=torch.zeros((32, 16)),
+                k=None,
+                v=None,
+                layer=layer,
+                forward_batch=forward_batch,
+                save_kv_cache=False,
+            )
+        self.assertEqual(captured["max_seqlen_k"], override_max_context)
+
+    def test_xpu_attention_backend_max_context_capabilities(self):
+        """Verify that XPUAttentionBackend declares prefill max context capability,
+        while keeping chunked-prefix FullCG disabled (as XPU uses plain EXTEND full graph).
+        """
+        from sglang.srt.arg_groups.choices import (
+            CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS,
+        )
+
+        self.assertTrue(
+            XPUAttentionBackend.supports_prefill_cuda_graph_max_context_size
+        )
+        self.assertFalse(
+            getattr(
+                XPUAttentionBackend,
+                "supports_full_cuda_graph_chunked_prefix",
+                False,
+            )
+        )
+        self.assertNotIn("intel_xpu", CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS)
+
+    def test_decode_full_graph_context_optimization_and_bakes_bound(self):
+        """Verify capture bakes variant-specific max_seq_len_k bounds and replay updates dynamically."""
+        page_size = 64
+        max_context_len = 32768
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.page_size = page_size
+        backend.max_kv_len = max_context_len
+        backend.max_num_pages = -(-max_context_len // page_size)
+        backend.is_encoder_decoder = False
+        backend.device = "cpu"
+
+        backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
+        backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+
+        self.assertEqual(
+            backend.decode_cuda_graph_metadata["page_table"].shape, (2, 512)
+        )
+
+        def make_batch(seq_lens):
+            return SimpleNamespace(
+                batch_size=2,
+                seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+                seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
+                req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+                forward_mode=SimpleNamespace(
+                    is_extend=lambda: False,
+                    is_target_verify=lambda: False,
+                    is_draft_extend_v2=lambda: False,
+                    is_dllm_extend=lambda: False,
+                    is_decode_or_idle=lambda: True,
+                ),
+                spec_info=None,
+                out_cache_loc=None,
+                encoder_lens=None,
+            )
+
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend.normal_decode_set_metadata"
+        ):
+            for variant, expected in (
+                ("short", 2048),
+                ("long", 32768),
+                (None, 32768),
+            ):
+                with patch(
+                    "sglang.srt.model_executor.runner_utils.capture_mode.get_capture_attention_variant",
+                    return_value=variant,
+                ):
+                    backend._init_full_cg_decode_metadata(
+                        make_batch([1, 1]), in_capture=True
+                    )
+                    self.assertEqual(backend.forward_metadata.max_seq_len_k, expected)
+
+            with patch(
+                "sglang.srt.model_executor.runner_utils.capture_mode.get_capture_attention_variant",
+                return_value="unknown_tier",
+            ):
+                with self.assertRaises(ValueError):
+                    backend._init_full_cg_decode_metadata(
+                        make_batch([1, 1]), in_capture=True
+                    )
+
+            backend._init_full_cg_decode_metadata(
+                make_batch([128, 64]), in_capture=False
+            )
+            self.assertEqual(backend.forward_metadata.max_seq_len_k, 128)
+
+    def test_xpu_context_graph_variants_splits(self):
+        """Verify XPUAttentionBackend.get_decode_graph_variants tiers and exclusions."""
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.page_size = 128  # 32 * 128 = 4096 threshold
+        backend.use_mla = False
+        backend.is_encoder_decoder = False
+
+        # 1. Short context (<= 4096): single default tier (None returned -> 1 graph)
+        backend.max_kv_len = 4096
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+        # 2. Long context (> 4096): 2-tier short (<= 32 * page_size) and long (fallback)
+        backend.max_kv_len = 32768
+        variants_large = backend.get_decode_graph_variants(ForwardMode.DECODE, 1)
+        self.assertIsNotNone(variants_large)
+        self.assertEqual(variants_large.capture_labels, ("short", "long"))
+        self.assertEqual(variants_large.graph_limits, (("short", 4096),))
+        self.assertEqual(variants_large.fallback_label, "long")
+
+        # 3. Selection based on seq_lens_cpu across the 4096 boundary
+        fb_short = SimpleNamespace(seq_lens_cpu=torch.tensor([4096], dtype=torch.int32))
+        self.assertEqual(variants_large.select(fb_short), "short")
+        fb_long = SimpleNamespace(seq_lens_cpu=torch.tensor([4097], dtype=torch.int32))
+        self.assertEqual(variants_large.select(fb_long), "long")
+
+        # 4. page_size = 64 -> split_threshold = 32 * 64 = 2048
+        backend.page_size = 64
+        variants_small_page = backend.get_decode_graph_variants(ForwardMode.DECODE, 1)
+        self.assertEqual(variants_small_page.capture_labels, ("short", "long"))
+        self.assertEqual(variants_small_page.graph_limits, (("short", 2048),))
+
+        # 5. MLA, encoder-decoder, and fixed num_splits (1 or >1) opt out of tiers.
+        backend.use_mla = True
+        backend.page_size = 128
+        backend.max_kv_len = 32768
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+        backend.use_mla = False
+        backend.is_encoder_decoder = True
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+        backend.is_encoder_decoder = False
+        backend.num_splits = 1
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+        backend.num_splits = 4
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+        backend.num_splits = 0
+
+        # 6. Pure head_size_v >= 512 opts out of 32-page tiering.
+        backend._decode_layer_shapes = ((512, -1),)
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+        backend._decode_layer_shapes = ((256, -1),)
+        self.assertIsNotNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+        # 7. _decode_layer_shapes inspects RadixAttention layers (v_head_dim & SWA).
+        class DummyHybridModel(torch.nn.Module):
+            def __init__(
+                self, full_v_dim: int, swa_window: int = 1023, full_window: int = -1
+            ):
+                super().__init__()
+                self.swa = RadixAttention(
+                    num_heads=8,
+                    head_dim=256,
+                    scaling=1.0,
+                    num_kv_heads=2,
+                    layer_id=0,
+                    sliding_window_size=swa_window,
+                )
+                self.full = RadixAttention(
+                    num_heads=8,
+                    head_dim=512 if full_v_dim == 512 else 192,
+                    v_head_dim=full_v_dim,
+                    scaling=1.0,
+                    num_kv_heads=1,
+                    layer_id=1,
+                    sliding_window_size=full_window,
+                )
+
+        # Gemma 4-style hybrid (SWA d_v=256/win=1023 + Full d_v=512/win=-1):
+        # SWA layers already stay <= 1024 (<= 4096) and Full layers have d_v=512 -> opts out!
+        backend.max_kv_len = 262144
+        backend._decode_layer_shapes = _decode_layer_shapes(
+            SimpleNamespace(model=DummyHybridModel(full_v_dim=512, swa_window=1023))
+        )
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+        # Hybrid where SWA window (8192) > 4096 with d_v=256 -> SWA layers benefit from 'short'!
+        backend._decode_layer_shapes = _decode_layer_shapes(
+            SimpleNamespace(model=DummyHybridModel(full_v_dim=512, swa_window=8191))
+        )
+        self.assertEqual(
+            backend.get_decode_graph_variants(ForwardMode.DECODE, 1).graph_limits,
+            (("short", 4096),),
+        )
+
+        # Asymmetric KV (head_dim=192, v_head_dim=128) -> uses v_head_dim (128 < 512) -> enabled
+        backend.max_kv_len = 32768
+        backend._decode_layer_shapes = _decode_layer_shapes(
+            SimpleNamespace(model=DummyHybridModel(full_v_dim=128))
+        )
+        self.assertEqual(
+            backend.get_decode_graph_variants(ForwardMode.DECODE, 1).graph_limits,
+            (("short", 4096),),
+        )
+
+        # All-SWA model with window=1024 <= 32 * 128 -> opts out
+        backend._decode_layer_shapes = _decode_layer_shapes(
+            SimpleNamespace(
+                model=DummyHybridModel(
+                    full_v_dim=256, swa_window=1023, full_window=1023
+                )
+            )
+        )
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+    def test_forward_decode_passes_int_max_seqlen_k_when_zero(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.kv_cache_dtype_str = "auto"
+        backend.use_mla = False
+        backend.num_splits = 0
+        backend.page_size = 64
+        backend.is_encoder_decoder = False
+        backend.use_sliding_window_kv_pool = False
+        backend.forward_metadata = SimpleNamespace(
+            page_table=torch.zeros((1, 1), dtype=torch.int32),
+            cache_seqlens_int32=torch.zeros((1,), dtype=torch.int32),
+            cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 0], dtype=torch.int32),
+            max_seq_len_q=1,
+            max_seq_len_k=0,
+        )
+        k_cache = torch.zeros((1, 64, 1, 16))
+        v_cache = torch.zeros((1, 64, 1, 16))
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(
+                read=lambda layer_id: SimpleNamespace(kv=lambda: (k_cache, v_cache))
+            )
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            sliding_window_size=-1,
+            is_cross_attention=False,
+            attn_type=None,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            tp_q_head_num=1,
+            head_dim=16,
+            v_head_dim=16,
+            scaling=0.25,
+            logit_cap=0.0,
+        )
+        fb = SimpleNamespace(spec_info=None)
+        captured = {}
+
+        def fake_fa(**kwargs):
+            captured["max_seqlen_k"] = kwargs["max_seqlen_k"]
+            return torch.zeros((1, 1, 16))
+
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend.flash_attn_with_kvcache",
+            side_effect=fake_fa,
+        ):
+            backend.forward_decode(
+                q=torch.zeros((1, 16)),
+                k=None,
+                v=None,
+                layer=layer,
+                forward_batch=fb,
+                save_kv_cache=False,
+            )
+        self.assertIs(type(captured["max_seqlen_k"]), int)
+        self.assertEqual(captured["max_seqlen_k"], 0)
+
+    def test_full_prefill_metadata_rejects_mismatched_capture_override(self):
+        page_size = 16
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.page_size = page_size
+        backend.max_kv_len = 1024
+        backend.max_num_pages = -(-1024 // page_size)
+        backend.full_cg_prefill_metadata = None
+        backend.req_to_token = torch.zeros((2, 128), dtype=torch.int32)
+
+        def make_batch(max_seq_len_override, batch_size=1, seq_len=32):
+            return SimpleNamespace(
+                batch_size=batch_size,
+                seq_lens=torch.tensor([seq_len] * batch_size, dtype=torch.int32),
+                extend_seq_lens=torch.tensor([seq_len] * batch_size, dtype=torch.int32),
+                seq_lens_cpu=torch.tensor([seq_len] * batch_size, dtype=torch.int32),
+                req_pool_indices=torch.tensor(
+                    list(range(batch_size)), dtype=torch.int64
+                ),
+                out_cache_loc=None,
+                positions=torch.arange(seq_len * batch_size, dtype=torch.int64),
+                max_seq_len_override=max_seq_len_override,
+            )
+
+        backend._init_full_cg_prefill_metadata(make_batch(64), in_capture=True)
+        self.assertEqual(backend.full_cg_prefill_metadata.page_table.shape[1], 4)
+
+        with self.assertRaisesRegex(ValueError, "one fixed max_seq_len_override"):
+            backend._init_full_cg_prefill_metadata(make_batch(128), in_capture=True)
+
+        with self.assertRaisesRegex(ValueError, "one fixed max_seq_len_override"):
+            backend._init_full_cg_prefill_metadata(make_batch(32), in_capture=True)
+
+        with self.assertRaisesRegex(ValueError, "one fixed max_seq_len_override"):
+            backend._init_full_cg_prefill_metadata(
+                make_batch(64, batch_size=2), in_capture=True
+            )
+
+        with self.assertRaisesRegex(ValueError, "exceeds captured full-CG prefill"):
+            backend._init_full_cg_prefill_metadata(
+                make_batch(64, seq_len=80), in_capture=False
+            )
+
+    def test_nested_output_copy_is_atomic_on_shape_mismatch(self):
+        output_buffer = (torch.zeros(2, 3), torch.zeros(2, 4))
+        output = (torch.ones(1, 3), torch.ones(1, 5))
+        first_leaf_before = output_buffer[0].clone()
+
+        self.assertIsNone(_copy_output_to_buffer(output, output_buffer))
+        self.assertTrue(torch.equal(output_buffer[0], first_leaf_before))
+
+    def test_namedtuple_output_buffer_reuse_preserves_type(self):
+        Output = namedtuple("Output", ("hidden", "aux"))
+        output = Output(torch.ones(1, 3), torch.ones(1, 2))
+        output_buffer = _allocate_output_buffer(output)
+
+        self.assertIsInstance(output_buffer, Output)
+        shared_output = _copy_output_to_buffer(output, output_buffer)
+        self.assertIsInstance(shared_output, Output)
+        self.assertTrue(torch.equal(shared_output.hidden, output.hidden))
+        self.assertIsNone(
+            _copy_output_to_buffer((output.hidden, output.aux), output_buffer)
+        )
+
+        # Empty container or tuple containing None leaf disables buffer reuse
+        self.assertIsNone(_allocate_output_buffer(()))
+        self.assertIsNone(_allocate_output_buffer((torch.ones(1, 2), None)))
+
+    def test_xpu_mem_get_info(self):
+        """Verify XPU free-memory query, allocator upper-bound clamp, and fallback."""
+        from sglang.srt.utils.device import get_available_gpu_memory
+
+        gib = 1024**3
+        fake_total = 16 * gib
+
+        with (
+            patch("torch.xpu.device_count", return_value=1),
+            patch("torch.xpu.current_device", return_value=0),
+            patch("sglang.srt.utils.device.empty_device_cache") as mock_empty_cache,
+            patch("torch.xpu.memory_reserved", return_value=4 * gib),
+            patch("torch.xpu.memory_allocated", return_value=2 * gib),
+            patch(
+                "torch.xpu.get_device_properties",
+                return_value=SimpleNamespace(total_memory=fake_total),
+            ),
+        ):
+            # 1. Normal driver report (10 GiB <= 16 - 4 = 12 GiB): uses driver free.
+            with patch(
+                "torch.xpu.mem_get_info", return_value=(10 * gib, fake_total)
+            ) as mock_mem_info:
+                self.assertAlmostEqual(
+                    get_available_gpu_memory("xpu", 0), 10.0, places=2
+                )
+                mock_empty_cache.assert_called_once()
+                mock_mem_info.assert_called_once_with(0)
+
+            # 2. Frozen Sysman report (free == total): clamped by total - reserved.
+            with patch("torch.xpu.mem_get_info", return_value=(fake_total, fake_total)):
+                self.assertAlmostEqual(
+                    get_available_gpu_memory("xpu", 0), 12.0, places=2
+                )
+
+            # 3. Unsupported Sysman (RuntimeError): falls back to total_memory - reserved.
+            with patch("torch.xpu.mem_get_info", side_effect=RuntimeError("no sysman")):
+                self.assertAlmostEqual(
+                    get_available_gpu_memory("xpu", 0), 12.0, places=2
+                )
+
+    def test_sgl_kernel_scratchpad_custom_op_schema(self):
+        """Verify that scratchpad custom ops are registered with symbolic SymInt schemas."""
+        patch_sgl_kernel_scratchpad_buffers()
+        self.assertIn("SymInt[]", str(torch.ops.sgl_xpu.get_moe_ws_op.default._schema))
+        self.assertIn(
+            "SymInt nbytes", str(torch.ops.sgl_xpu.get_gdn_ws_op.default._schema)
+        )
+
+    def test_sgl_kernel_scratchpad_owner_refcount_and_gc(self):
+        """Verify multi-instance owner reference counting, idempotent unregister, and GC cleanup."""
+        gc.collect()
+        saved_finalizers = dict(_ACTIVE_GRAPH_FINALIZERS)
+        _ACTIVE_GRAPH_FINALIZERS.clear()
+        reset_sgl_kernel_graph_scratchpads()
+
+        def _restore():
+            reset_sgl_kernel_graph_scratchpads()
+            _ACTIVE_GRAPH_FINALIZERS.clear()
+            _ACTIVE_GRAPH_FINALIZERS.update(saved_finalizers)
+
+        self.addCleanup(_restore)
+
+        class DummyOwner:
+            pass
+
+        owner1 = DummyOwner()
+        owner2 = DummyOwner()
+        register_graph_scratchpad_owner(owner1)
+        register_graph_scratchpad_owner(owner2)
+        self.assertIn(id(owner1), _ACTIVE_GRAPH_FINALIZERS)
+        self.assertIn(id(owner2), _ACTIVE_GRAPH_FINALIZERS)
+
+        # Populate dummy cache
+        _GRAPH_SCRATCHPAD_STATE["moe_cache"]["test_key"] = torch.empty(1)
+
+        # Discarding one owner does NOT clear containers
+        unregister_graph_scratchpad_owner(owner1)
+        self.assertNotIn(id(owner1), _ACTIVE_GRAPH_FINALIZERS)
+        self.assertIn(id(owner2), _ACTIVE_GRAPH_FINALIZERS)
+        self.assertEqual(len(_GRAPH_SCRATCHPAD_STATE["moe_cache"]), 1)
+
+        # Idempotent unregister on already-unregistered owner is a no-op
+        unregister_graph_scratchpad_owner(owner1)
+        self.assertEqual(len(_GRAPH_SCRATCHPAD_STATE["moe_cache"]), 1)
+
+        # Discarding all owners triggers reset
+        unregister_graph_scratchpad_owner(owner2)
+        self.assertEqual(len(_ACTIVE_GRAPH_FINALIZERS), 0)
+        self.assertTrue(all(len(c) == 0 for c in _GRAPH_SCRATCHPAD_STATE.values()))
+
+        # Idempotent unregister on empty finalizers does not falsely crash or reset non-empty cache
+        _GRAPH_SCRATCHPAD_STATE["moe_cache"]["test_key2"] = torch.empty(1)
+        unregister_graph_scratchpad_owner(owner2)
+        unregister_graph_scratchpad_owner(DummyOwner())
+        self.assertEqual(len(_GRAPH_SCRATCHPAD_STATE["moe_cache"]), 1)
+        _GRAPH_SCRATCHPAD_STATE["moe_cache"].clear()
+
+        # Implicit GC of last owner (without explicit unregister) also triggers reset
+        owner3 = DummyOwner()
+        register_graph_scratchpad_owner(owner3)
+        _GRAPH_SCRATCHPAD_STATE["moe_cache"]["test_key3"] = torch.empty(1)
+        self.assertGreater(len(_GRAPH_SCRATCHPAD_STATE["moe_cache"]), 0)
+        del owner3
+        gc.collect()
+        self.assertEqual(len(_ACTIVE_GRAPH_FINALIZERS), 0)
+        self.assertTrue(all(len(c) == 0 for c in _GRAPH_SCRATCHPAD_STATE.values()))
+
+    def test_sgl_kernel_scratchpad_dual_compatibility_and_recursion_guard(self):
+        """Verify dual compatibility bypass when _XPU_GRAPH_SAFE=True and self-patch recursion guard."""
+        import sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch as xpu_sp_patch
+
+        def orig_moe_fn(*a, **kw):
+            return None
+
+        def orig_gdn_fn(*a, **kw):
+            return None
+
+        mock_moe = SimpleNamespace(
+            _XPU_GRAPH_SAFE=True,
+            _get_moe_ws=orig_moe_fn,
+        )
+        mock_gdn = SimpleNamespace(
+            _XPU_GRAPH_SAFE=False,
+            _get_gdn_workspace=orig_gdn_fn,
+        )
+        mock_pkg = SimpleNamespace(moe=mock_moe, gdn_attn=mock_gdn)
+        saved_orig_moe = xpu_sp_patch._orig_moe_ws
+        saved_orig_gdn = xpu_sp_patch._orig_gdn_ws
+
+        try:
+            with patch.dict(
+                sys.modules,
+                {
+                    "sgl_kernel": mock_pkg,
+                    "sgl_kernel.moe": mock_moe,
+                    "sgl_kernel.gdn_attn": mock_gdn,
+                },
+            ):
+                patch_sgl_kernel_scratchpad_buffers()
+                # _XPU_GRAPH_SAFE=True on moe leaves it untouched without blocking gdn
+                self.assertIs(mock_moe._get_moe_ws, orig_moe_fn)
+                self.assertFalse(getattr(mock_moe, "_xpu_graph_safe_ws_patched", False))
+                self.assertIs(mock_gdn._get_gdn_workspace, safe_get_gdn_workspace)
+                self.assertTrue(getattr(mock_gdn, "_xpu_graph_safe_ws_patched", False))
+
+                # Self-patch guard: resetting _xpu_graph_safe_ws_patched must not bind
+                # _orig_gdn_ws to safe_get_gdn_workspace
+                mock_gdn._xpu_graph_safe_ws_patched = False
+                patch_sgl_kernel_scratchpad_buffers()
+                self.assertIs(xpu_sp_patch._orig_gdn_ws, orig_gdn_fn)
+                self.assertIsNot(xpu_sp_patch._orig_gdn_ws, safe_get_gdn_workspace)
+                self.assertIsNot(xpu_sp_patch._orig_moe_ws, safe_get_moe_ws)
+        finally:
+            xpu_sp_patch._orig_moe_ws = saved_orig_moe
+            xpu_sp_patch._orig_gdn_ws = saved_orig_gdn
+
+    def test_sgl_kernel_scratchpad_realloc_safety_under_graph(self):
+        """Verify that sgl_kernel internal scratchpad buffers (MoE and GDN)
+        are graph-safe, memory-efficient, and fully compatible under XPU Graph execution:
+        1. Capture state (stream capturing): all graphs and layers share a single
+           dedicated graph workspace buffer (reused via narrow slice).
+        2. Capture expansion (small -> large capture): retired buffers are retained
+           so earlier captured graph pointers remain valid.
+        3. GDN workspace coverage: small -> large capture retains retired GDN buffers.
+        4. Real GPU replay test: verifies that graph execution accurately reads and writes
+           tensors through the shared workspace and matches eager ground truth.
+        """
+        # Isolate active finalizer / scratchpad state from prior tests in this process.
+        gc.collect()
+        saved_finalizers = dict(_ACTIVE_GRAPH_FINALIZERS)
+        _ACTIVE_GRAPH_FINALIZERS.clear()
+        reset_sgl_kernel_graph_scratchpads()
+
+        def _restore_scratchpad_test_state():
+            reset_sgl_kernel_graph_scratchpads()
+            _ACTIVE_GRAPH_FINALIZERS.clear()
+            _ACTIVE_GRAPH_FINALIZERS.update(saved_finalizers)
+
+        self.addCleanup(_restore_scratchpad_test_state)
+        patch_sgl_kernel_scratchpad_buffers()
+
+        try:
+            import sgl_kernel.gdn_attn as sk_gdn
+            import sgl_kernel.moe as sk_moe
+        except ImportError:
+            self.skipTest("sgl_kernel not available")
+
+        if not torch.xpu.is_available():
+            self.skipTest("torch.xpu not available")
+
+        device = torch.device("xpu:0")
+        pool = torch.xpu.graph_pool_handle()
+
+        # 1. Under graph capture (large to small): all graphs share ONE workspace
+        if hasattr(sk_moe, "_get_moe_ws"):
+            g4 = torch.xpu.XPUGraph()
+            with torch.xpu.graph(g4, pool=pool):
+                buf_g4 = sk_moe._get_moe_ws(
+                    "test_shared_ws", (4, 128), torch.bfloat16, device
+                )
+
+            g1 = torch.xpu.XPUGraph()
+            with torch.xpu.graph(g1, pool=pool):
+                buf_g1 = sk_moe._get_moe_ws(
+                    "test_shared_ws", (1, 128), torch.bfloat16, device
+                )
+
+            # Both graphs must share the exact same underlying buffer pointer under our patch
+            if not getattr(sk_moe, "_XPU_GRAPH_SAFE", False):
+                self.assertEqual(buf_g4.data_ptr(), buf_g1.data_ptr())
+
+        # 2. Under graph capture (small to large): expansion retains retired buffer
+        if hasattr(sk_moe, "_get_moe_ws"):
+            g_expand_small = torch.xpu.XPUGraph()
+            with torch.xpu.graph(g_expand_small, pool=pool):
+                buf_small = sk_moe._get_moe_ws(
+                    "test_expand_ws", (1, 64), torch.bfloat16, device
+                )
+            ptr_small = buf_small.data_ptr()
+
+            g_expand_large = torch.xpu.XPUGraph()
+            with torch.xpu.graph(g_expand_large, pool=pool):
+                buf_large = sk_moe._get_moe_ws(
+                    "test_expand_ws", (16, 64), torch.bfloat16, device
+                )
+            ptr_large = buf_large.data_ptr()
+            if not getattr(sk_moe, "_XPU_GRAPH_SAFE", False):
+                self.assertNotEqual(ptr_small, ptr_large)
+                retired_moe = _GRAPH_SCRATCHPAD_STATE["moe_retired"]
+                self.assertTrue(any(b.data_ptr() == ptr_small for b in retired_moe))
+
+        # 3. GDN workspace expansion retains retired GDN buffers
+        if hasattr(sk_gdn, "_get_gdn_workspace"):
+            g_gdn1 = torch.xpu.XPUGraph()
+            with torch.xpu.graph(g_gdn1, pool=pool):
+                gdn_ws1 = sk_gdn._get_gdn_workspace(1024, device)
+            ptr_gdn1 = gdn_ws1.data_ptr()
+
+            g_gdn2 = torch.xpu.XPUGraph()
+            with torch.xpu.graph(g_gdn2, pool=pool):
+                gdn_ws2 = sk_gdn._get_gdn_workspace(8192, device)
+            ptr_gdn2 = gdn_ws2.data_ptr()
+            if not getattr(sk_gdn, "_XPU_GRAPH_SAFE", False):
+                self.assertNotEqual(ptr_gdn1, ptr_gdn2)
+                retired_gdn = _GRAPH_SCRATCHPAD_STATE["gdn_retired"]
+                self.assertTrue(any(b.data_ptr() == ptr_gdn1 for b in retired_gdn))
+
+        # 4. Real GPU execution & replay correctness under expansion + eager shock
+        from sgl_kernel import fused_experts
+
+        E, hidden, inter, topk = 8, 256, 512, 2
+        torch.manual_seed(42)
+
+        # Test M=1 input and ground truth
+        a_in1 = torch.randn((1, hidden), dtype=torch.bfloat16, device=device)
+        w1 = torch.randn((E, 2 * inter, hidden), dtype=torch.bfloat16, device=device)
+        w2 = torch.randn((E, hidden, inter), dtype=torch.bfloat16, device=device)
+        score1 = torch.softmax(
+            torch.randn((1, E), dtype=torch.float32, device=device), dim=-1
+        )
+        topk_w1, topk_i1 = torch.topk(score1, topk)
+        expected_out1 = fused_experts(a_in1, w1, w2, topk_w1, topk_i1.int()).clone()
+
+        # Capture M=1 small graph
+        replay_graph1 = torch.xpu.XPUGraph()
+        with torch.xpu.graph(replay_graph1, pool=pool):
+            graph_out1 = fused_experts(a_in1, w1, w2, topk_w1, topk_i1.int())
+
+        # Test M=16 input and ground truth (triggers capture expansion)
+        a_in16 = torch.randn((16, hidden), dtype=torch.bfloat16, device=device)
+        score16 = torch.softmax(
+            torch.randn((16, E), dtype=torch.float32, device=device), dim=-1
+        )
+        topk_w16, topk_i16 = torch.topk(score16, topk)
+        expected_out16 = fused_experts(a_in16, w1, w2, topk_w16, topk_i16.int()).clone()
+
+        # Capture M=16 expanded graph
+        replay_graph16 = torch.xpu.XPUGraph()
+        with torch.xpu.graph(replay_graph16, pool=pool):
+            graph_out16 = fused_experts(a_in16, w1, w2, topk_w16, topk_i16.int())
+
+        # Simulate large eager allocation (512 tokens)
+        a_eager = torch.randn((512, hidden), dtype=torch.bfloat16, device=device)
+        score_e = torch.softmax(
+            torch.randn((512, E), dtype=torch.float32, device=device), dim=-1
+        )
+        topk_we, topk_ie = torch.topk(score_e, topk)
+        fused_experts(a_eager, w1, w2, topk_we, topk_ie.int())
+
+        # Replay both graphs and assert numeric correctness
+        replay_graph1.replay()
+        torch.xpu.synchronize()
+        self.assertTrue(torch.allclose(graph_out1, expected_out1, atol=1e-2, rtol=1e-2))
+
+        replay_graph16.replay()
+        torch.xpu.synchronize()
+        self.assertTrue(
+            torch.allclose(graph_out16, expected_out16, atol=1e-2, rtol=1e-2)
+        )
+
+        # Verify dynamic torch.compile fullgraph execution with SymInt shapes
+        if (
+            hasattr(sk_moe, "_get_moe_ws")
+            and hasattr(sk_gdn, "_get_gdn_workspace")
+            and not getattr(sk_moe, "_XPU_GRAPH_SAFE", False)
+            and not getattr(sk_gdn, "_XPU_GRAPH_SAFE", False)
+        ):
+
+            def _compiled_ws_fn(x: torch.Tensor) -> int:
+                m = x.shape[0]
+                moe_ws = sk_moe._get_moe_ws(
+                    "test_dyn_ws", (m * 2, 16), x.dtype, x.device
+                )
+                gdn_ws = sk_gdn._get_gdn_workspace(m * 64, x.device)
+                return moe_ws.shape[0] + gdn_ws.shape[0]
+
+            compiled_ws = torch.compile(_compiled_ws_fn, dynamic=True, fullgraph=True)
+            self.assertEqual(
+                compiled_ws(torch.empty((4, 8), dtype=torch.bfloat16, device=device)),
+                4 * 2 + 4 * 64,
+            )
+            self.assertEqual(
+                compiled_ws(torch.empty((7, 8), dtype=torch.bfloat16, device=device)),
+                7 * 2 + 7 * 64,
+            )
+
+        # Verify torch.compile + XPUGraph joint capture & replay across 2 back-to-back layers
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            register_fake_ops,
+        )
+        from sglang.srt.utils import register_xpu_device_properties_for_dynamo
+
+        register_fake_ops()
+        register_xpu_device_properties_for_dynamo()
+
+        def _two_layer_compiled_moe(x, w1_p, w2_p, tw, ti):
+            h = fused_experts(x, w1_p, w2_p, tw, ti)
+            return fused_experts(h, w1_p, w2_p, tw, ti)
+
+        compiled_two_layer = torch.compile(_two_layer_compiled_moe, dynamic=False)
+        expected_joint = compiled_two_layer(
+            a_in16, w1, w2, topk_w16, topk_i16.int()
+        ).clone()
+
+        joint_graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(joint_graph, pool=pool):
+            joint_out = compiled_two_layer(a_in16, w1, w2, topk_w16, topk_i16.int())
+
+        # Trigger large eager compiled run to ensure graph workspace stays isolated
+        compiled_two_layer(a_eager, w1, w2, topk_we, topk_ie.int())
+
+        joint_graph.replay()
+        torch.xpu.synchronize()
+        self.assertTrue(torch.allclose(joint_out, expected_joint, atol=1e-2, rtol=1e-2))
 
     def test_full_xpu_graph_backend_retains_capture_inputs_and_cleans_up(self):
         from contextlib import nullcontext
