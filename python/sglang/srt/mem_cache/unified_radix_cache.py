@@ -2028,7 +2028,13 @@ class UnifiedRadixCache(BasePrefixCache):
             not is_finished
             and result.swa_branch_inserted
             and effective_cache_len < len(token_ids)
-            and req.extend_end >= len(req.origin_input_ids)
+            and (
+                up_to >= len(req.origin_input_ids)
+                or (
+                    self.checkpoint_holdback_tokens > 0
+                    and req.extend_end >= len(req.origin_input_ids)
+                )
+            )
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 
