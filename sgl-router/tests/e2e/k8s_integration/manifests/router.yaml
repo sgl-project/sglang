@@ -37,6 +37,10 @@ spec:
             - "tiny"
             - "--tokenizer-path"
             - "/etc/tokenizer/tiny.json"
+            # Legacy round_robin: test_h2c_forwarding.py counts turns per worker,
+            # which the default power_of_two cannot promise in 12 requests.
+            - "--chat-routing"
+            - "legacy"
             - "--policy"
             - "round_robin"
             - "--cb-threshold"

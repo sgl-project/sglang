@@ -8,8 +8,11 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.custom_logit_processor import (
-    ROW_PREFIX_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -25,6 +28,7 @@ from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -34,22 +38,30 @@ VOCAB = 32
 ROOT = 1
 
 
-class _CountUp(CustomLogitProcessor):
-    """Forces the token after the last one the row sees, its draft prefix included."""
+class _Req:
+    """A request stub, hashable like Req: the barrier's tokens key on it."""
 
-    supports_row_prefix = True
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+class _CountUp(CustomLogitProcessor):
+    """Forces the token after the last one the row sees, its uncommitted output
+    ids included."""
+
+    supports_uncommitted_output_ids = True
 
     def __call__(self, logits, custom_param_list):
         for i, params in enumerate(custom_param_list):
             req = params["__req__"]
-            last = [*req.output_ids, *params.get(ROW_PREFIX_KEY, ())][-1]
+            last = [*req.output_ids, *params.get(UNCOMMITTED_OUTPUT_IDS_KEY, ())][-1]
             logits[i, :] = -float("inf")
             logits[i, last + 1] = 0.0
         return logits
 
 
-class _CountUpWithoutRowPrefix(_CountUp):
-    supports_row_prefix = False
+class _CountUpWithoutUncommitted(_CountUp):
+    supports_uncommitted_output_ids = False
 
 
 def _chain():
@@ -82,7 +94,7 @@ def _host_tree(layout, bs):
 
 def _sampling_info(processor, *, greedy, device):
     # Request 0 runs the processor after its committed output; request 1 has none.
-    req = SimpleNamespace(output_ids=[5, ROOT])
+    req = _Req(output_ids=[5, ROOT])
     return SamplingBatchInfo(
         temperatures=torch.ones((2, 1), device=device),
         top_ps=torch.ones(2, device=device),
@@ -105,11 +117,13 @@ def _sampling_info(processor, *, greedy, device):
 
 
 def _batch(processor, *, greedy, device):
+    info = _sampling_info(processor, greedy=greedy, device=device)
     return SimpleNamespace(
+        reqs=[info.custom_params[0]["__req__"], _Req()],
         device=device,
         forward_mode=SimpleNamespace(is_idle=lambda: False),
         seq_lens=torch.tensor([7, 11], device=device),
-        sampling_info=_sampling_info(processor, greedy=greedy, device=device),
+        sampling_info=info,
         req_pool_indices=torch.tensor([3, 5], device=device),
         return_logprob=False,
     )
@@ -121,6 +135,117 @@ def _verify(batch, verify_input):
         rows=VerifyRows.tree(verify_input, full_mask=False),
         watermark=None,
     )
+
+
+class TestPendingOutputIdsLeadDraftPath(CustomTestCase):
+    def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
+        batch = _batch(_CountUp(), greedy=True, device="cpu")
+        batch.sampling_info.facts = SamplingFacts(
+            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
+        )
+        req = batch.reqs[0]
+        events, seen = [], []
+
+        def barrier():
+            events.append("barrier")
+            return {req: [ROOT]}
+
+        module = "sglang.srt.sampling.sampling_pipeline"
+        with (
+            patch(
+                f"{module}.build_verify_grammar_mask",
+                side_effect=lambda **kwargs: events.append("grammar mask"),
+            ),
+            patch(
+                f"{module}.apply_custom_logit_processor",
+                side_effect=lambda t, info, **kwargs: seen.append(
+                    kwargs["uncommitted_output_ids"]
+                ),
+            ),
+        ):
+            VerifyStep(
+                batch=batch,
+                rows=VerifyRows.block(torch.zeros(2, 3, dtype=torch.long)),
+                watermark=None,
+            ).adjust(
+                LogitsProcessorOutput(next_token_logits=torch.zeros(6, VOCAB)),
+                host_tree=_host_tree(_chain(), 2),
+                barrier=barrier,
+            )
+        self.assertEqual(events, ["barrier", "grammar mask"])
+        self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
+
+
+class TestSamplingBarrier(CustomTestCase):
+    def test_the_barrier_merges_processor_runs_and_skips_prefill_only_results(self):
+        processor_req, left, plain = _Req(), _Req(), _Req()
+        for req in (processor_req, left):
+            req.custom_logit_processor = "p"
+        plain.custom_logit_processor = None
+
+        def queued(mode, reqs, output_ids, has_grammar=False, is_prefill_only=False):
+            batch = SimpleNamespace(
+                forward_mode=mode,
+                reqs=reqs,
+                has_grammar=has_grammar,
+                is_prefill_only=is_prefill_only,
+            )
+            return batch, output_ids
+
+        queue = [
+            queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
+            queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
+            queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
+            queued(
+                ForwardMode.EXTEND,
+                [processor_req],
+                [[0]],
+                has_grammar=True,
+                is_prefill_only=True,
+            ),
+        ]
+        computed = []
+        scheduler = SimpleNamespace(
+            result_queue=queue,
+            still_in_batch=lambda req: req is not left,
+            _emits_output_at_grammar_barrier=lambda: False,
+            batch_result_processor=SimpleNamespace(
+                resolve_output_ids=lambda output_ids, batch: (
+                    computed.append(output_ids) or output_ids
+                )
+            ),
+        )
+        self.assertEqual(
+            Scheduler._sampling_barrier(scheduler), {processor_req: [1, 2, 9]}
+        )
+        self.assertEqual(computed, [[[1, 2], [5]], [[7]], [[3], [9]]])
+
+
+class TestCustomLogitProcessorSync(CustomTestCase):
+    def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
+        for name, processor, mixed_chunk, want in [
+            (None, _CountUpWithoutUncommitted(), False, True),
+            (None, _CountUp(), True, False),
+            ("DFLY", _CountUp(), False, False),
+            ("EAGLE", _CountUpWithoutUncommitted(), False, True),
+            ("EAGLE", _CountUp(), True, True),
+            ("NGRAM", _CountUp(), False, True),
+        ]:
+            batch = SimpleNamespace(
+                sampling_info=_sampling_info(processor, greedy=True, device="cpu"),
+                spec_algorithm=SpeculativeAlgorithm.from_string(name),
+            )
+            with self.subTest(
+                algorithm=name,
+                processor=type(processor).__name__,
+                mixed_chunk=mixed_chunk,
+            ):
+                self.assertEqual(
+                    ScheduleBatch.custom_logit_processor_needs_sync(
+                        batch, mixed_chunk=mixed_chunk
+                    ),
+                    want,
+                )
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):
@@ -199,7 +324,7 @@ def _logits(layout, bs, *, peak):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
-    def test_processor_sees_each_row_prefix_or_commits_one_token(self):
+    def test_processor_sees_each_rows_uncommitted_ids_or_commits_one_token(self):
         group = SimpleNamespace(world_size=1)
         parallel = SimpleNamespace(tp_group=group, attn_tp_group=group)
         spec = SimpleNamespace(
@@ -213,9 +338,9 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
             ("eagle-tree", _tree()),
             ("ngram", _tree()),
         ]
-        # A row-prefix processor accepts the whole path; without the declaration,
-        # its request keeps the first token only.
-        processors = [(_CountUp(), [2, 3, 4]), (_CountUpWithoutRowPrefix(), [2])]
+        # A processor reading uncommitted output ids accepts the whole path;
+        # without the declaration, its request keeps the first token only.
+        processors = [(_CountUp(), [2, 3, 4]), (_CountUpWithoutUncommitted(), [2])]
         for (kind, layout), ((processor, accept), greedy) in itertools.product(
             cases, itertools.product(processors, (True, False))
         ):
