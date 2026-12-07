@@ -110,6 +110,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    quant_sub_configs,
+)
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
 )
@@ -2905,8 +2908,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             and quant_config is not None
             and not (
                 adaln_cache_path is None
-                and quant_config.get_name() in ("fp8", "mxfp8")
-                and not getattr(quant_config, "is_checkpoint_fp8_serialized", True)
+                and all(
+                    config.get_name() in ("fp8", "mxfp8")
+                    and not getattr(config, "is_checkpoint_fp8_serialized", True)
+                    for config in quant_sub_configs(quant_config)
+                )
             )
         ):
             raise ValueError(

@@ -291,6 +291,7 @@ fn prepare_now<'a>(
                 headers,
                 body,
                 needs_tokens,
+                ctx.config.server.strict_openai_lowering,
             )?
         }
         Endpoint::Generate => ctx.preprocessor.generate(model, body)?,
@@ -344,6 +345,19 @@ fn require_plain_workers(ctx: &AppContext, model: &ModelId, path: &str) -> Resul
     Ok(())
 }
 
+/// Whether a selection could still land on workers the request has not tried:
+/// a plain worker, or in PD mode a prefill and a decode. A retry with nowhere
+/// to go returns the last failure at once, without a backoff.
+fn has_untried_worker(ctx: &AppContext, model: &ModelId, excluded: &[WorkerId]) -> bool {
+    let workers = ctx.registry.workers_for(model);
+    let untried = |mode| {
+        workers
+            .iter()
+            .any(|w| w.mode() == mode && !excluded.contains(&w.id))
+    };
+    untried(WorkerMode::Plain) || (untried(WorkerMode::Prefill) && untried(WorkerMode::Decode))
+}
+
 /// A model's routing state, resolved before the request is prepared.
 enum ModelRouting<'a> {
     Legacy(Arc<dyn Policy>),
@@ -360,11 +374,13 @@ impl<'a> ModelRouting<'a> {
     }
 
     fn needs_request_tokens(&self, ctx: &AppContext) -> bool {
+        // `--dp-aware` places the prompt on the rank holding its prefix under either path.
+        let dp_aware = ctx.config.model.dp_aware;
         match self {
-            Self::Legacy(policy) => policy.needs_request_tokens() || ctx.config.model.dp_aware,
-            // The same predicate gates `--no-tokenizer` at startup,
-            // so a load-only bucket skips the body parse.
-            Self::Reorg(resolver) => resolver.needs_request_tokens(),
+            Self::Legacy(policy) => policy.needs_request_tokens() || dp_aware,
+            // The resolver's predicate also gates `--no-tokenizer` at startup,
+            // so a load-only bucket without `--dp-aware` skips the body parse.
+            Self::Reorg(resolver) => resolver.needs_request_tokens() || dp_aware,
         }
     }
 
@@ -383,6 +399,9 @@ impl<'a> ModelRouting<'a> {
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
             if attempt > 0 {
+                if !has_untried_worker(ctx, &request.model, &excluded) {
+                    break;
+                }
                 // A retry never starts past the request's stale deadline, so the
                 // backoff is capped by what remains of it. Backing off before
                 // selecting lets the pick see fresh breaker and load state.
