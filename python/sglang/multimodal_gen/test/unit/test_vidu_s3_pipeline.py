@@ -523,6 +523,21 @@ def test_vae_encode_rank_pixels_with_halo_and_padding(
     )
 
 
+def test_uncached_feedback_tile_matches_the_graph_input_layout():
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import ViduS3VideoCodec
+
+    pixels = torch.arange(48.0).reshape(1, 3, 1, 4, 4)[..., :3]
+    assert not pixels.is_contiguous()
+
+    def encode(tile, *, use_cache):
+        assert tile.is_contiguous()
+        assert not use_cache
+        return SimpleNamespace(mode=lambda: tile)
+
+    codec = SimpleNamespace(_raw_encode=encode, encoder_mean=0, encoder_inv_std=1)
+    assert torch.equal(ViduS3VideoCodec._encode_tile_uncached(codec, pixels), pixels)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs need a GPU")
 def test_tile_encode_graphs_keep_eager_bits():
     from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import TileEncodeGraphs

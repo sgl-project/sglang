@@ -248,7 +248,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
     def _encode_tile_uncached(self, pixels):
         # The undecorated encode: a cache lookup would hash (and sync) inside
         # the capture. The stage caches the whole clip encode instead.
-        posterior = self._raw_encode(pixels, use_cache=False)
+        posterior = self._raw_encode(pixels.contiguous(), use_cache=False)
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
     def _graphed_encode_tile(self, pixels):
@@ -265,15 +265,15 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         if entry is None:
             if key not in self._encode_shapes:
                 self._encode_shapes.add(key)
-                return self._encode_tile_uncached(pixels.contiguous())
+                return self._encode_tile_uncached(pixels)
             if torch.cuda.mem_get_info(pixels.device)[0] < _ENCODE_GRAPH_MIN_FREE:
-                return self._encode_tile_uncached(pixels.contiguous())
+                return self._encode_tile_uncached(pixels)
             try:
                 entry = self._capture_encode_tile(pixels)
             except RuntimeError as exc:
                 logger.warning("Vidu S3 VAE encode graph capture failed: %s", exc)
                 self._encode_graphs_failed = True
-                return self._encode_tile_uncached(pixels.contiguous())
+                return self._encode_tile_uncached(pixels)
             self._encode_graphs[key] = entry
             while len(self._encode_graphs) > _ENCODE_GRAPHS:
                 self._encode_graphs.popitem(last=False)
