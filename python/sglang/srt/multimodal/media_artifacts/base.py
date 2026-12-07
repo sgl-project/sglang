@@ -112,6 +112,7 @@ class MediaArtifactCacheMixin:
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
     artifact_discard_alpha_channel: bool = True
     smart_rgb_conversion: bool = False
+    apply_exif_orientation: bool = True
 
     def artifact_preprocess_kwargs(
         self, source: Any, modality: Modality
@@ -162,12 +163,13 @@ class MediaArtifactCacheMixin:
             return data
         if isinstance(data, np.ndarray):
             return torch.from_numpy(data)
-        if isinstance(data, Image.Image):
-            data.load()
-            return self._ensure_rgb_image(data)
         try:
             with decoding_admitted_media(data):
-                image, _ = load_image(data, self.gpu_image_decode)
+                image, _ = load_image(
+                    data,
+                    self.gpu_image_decode,
+                    apply_exif_orientation=self.apply_exif_orientation,
+                )
             if isinstance(image, Image.Image):
                 image.load()
         except CLIENT_MEDIA_EXCEPTIONS as e:
@@ -180,8 +182,6 @@ class MediaArtifactCacheMixin:
             image, Image.Image
         ):
             return image
-        # NOTE: smart_to_rgb also applies EXIF orientation, so RGB images take
-        # it too, as in MultimodalProcessorMixin._load_single_item.
         if self.smart_rgb_conversion:
             return smart_to_rgb(image)
         if image.mode == "RGB":
