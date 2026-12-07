@@ -47,7 +47,7 @@ from sglang.srt.multimodal.processors.glm4v import (
     preprocess_video_frames_sync,
     split_glm_video_items,
 )
-from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+from sglang.srt.multimodal.qwen_vl_media_processing import preprocess_video_sync
 from sglang.srt.runtime_context import (
     get_device,
     get_mm,
@@ -549,12 +549,19 @@ class EncoderPreprocessor:
         try:
             video_processor_kwargs = {}
             if "qwen" in self.model_type:
-                video_processed = [
-                    await preprocess_video(
-                        video, video_config=self.vision_config.get("video", {})
+                loop = asyncio.get_running_loop()
+                video_config = self.vision_config.get("video", {})
+                video_processed = await asyncio.gather(
+                    *(
+                        loop.run_in_executor(
+                            self.io_executor,
+                            functools.partial(
+                                preprocess_video_sync, video, video_config=video_config
+                            ),
+                        )
+                        for video in video_items
                     )
-                    for video in video_items
-                ]
+                )
                 videos, video_metadata = map(list, zip(*video_processed))
                 video_processor_kwargs["do_sample_frames"] = False
                 if video_metadata:

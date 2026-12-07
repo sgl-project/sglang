@@ -132,13 +132,17 @@ class TestVideoDecoderCleanup(CustomTestCase):
             None,
         )
 
-        async def failing_preprocess(video, video_config):
+        def failing_preprocess(video, video_config):
             raise RuntimeError("decode failed")
 
-        with patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.preprocess_video",
-            failing_preprocess,
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+            patch(
+                "sglang.srt.disaggregation.encoder.preprocessor.preprocess_video_sync",
+                failing_preprocess,
+            ),
         ):
+            preprocessor.io_executor = executor
             with self.assertRaises(RuntimeError):
                 asyncio.run(preprocessor._flatten_and_load_videos([reader]))
         reader.close.assert_called_once_with()

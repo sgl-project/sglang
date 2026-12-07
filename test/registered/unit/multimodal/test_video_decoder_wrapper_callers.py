@@ -7,7 +7,9 @@ models raised ``AttributeError``.
 """
 
 import asyncio
+import threading
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import patch
 
 import numpy as np
@@ -54,6 +56,57 @@ def _frames(num_frames: int, height: int, width: int) -> np.ndarray:
 
 
 class TestVideoDecoderWrapperCallers(CustomTestCase):
+    def test_qwen_encoder_decodes_off_loop_in_input_order(self):
+        """Frame decoding leaves the loop responsive and keeps metadata aligned."""
+        from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+        from sglang.srt.multimodal import qwen_vl_media_processing
+
+        async def run(executor):
+            loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+
+            class OffLoopVideo(_InMemoryVideo):
+                def get_frames_as_tensor(reader, indices):
+                    self.assertNotEqual(
+                        threading.get_ident(),
+                        loop_thread,
+                        "decode ran on the event loop",
+                    )
+                    progressed = threading.Event()
+                    loop.call_soon_threadsafe(progressed.set)
+                    self.assertTrue(
+                        progressed.wait(timeout=5), "event loop was blocked"
+                    )
+                    return super().get_frames_as_tensor(indices)
+
+            def submit_readers(items, _modalities):
+                futures = []
+                for fps in items:
+                    frames = np.full((2, 56, 56, 3), fps, dtype=np.uint8)
+                    loaded = Future()
+                    loaded.set_result(OffLoopVideo(frames, fps=float(fps)))
+                    futures.append(loaded)
+                return futures, None
+
+            encoder = EncoderPreprocessor.__new__(EncoderPreprocessor)
+            encoder.model_type = "qwen3_vl"
+            encoder.vision_config = {
+                "video": {"nframes": 2, "resized_height": 56, "resized_width": 56}
+            }
+            encoder.io_executor = executor
+            encoder._submit_data_loading_tasks = submit_readers
+            return await encoder._flatten_and_load_videos([4, 8])
+
+        with (
+            ThreadPoolExecutor(max_workers=2) as executor,
+            patch.object(qwen_vl_media_processing, "is_cpu", return_value=True),
+        ):
+            videos, kwargs = asyncio.run(run(executor))
+
+        self.assertEqual([int(frames[0, 0, 0, 0]) for frames in videos], [4, 8])
+        self.assertEqual([item["fps"] for item in kwargs["video_metadata"]], [4, 8])
+        self.assertFalse(kwargs["do_sample_frames"])
+
     def test_ernie45_vl_preprocess_video(self):
         video = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
 

@@ -1,14 +1,14 @@
+import asyncio
 import logging
 import time
+from functools import partial
 from typing import List, Union
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.interns1pro import InternS1ProForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.qwen_vl import (
-    QwenVLImageProcessor,
-    preprocess_video,
-)
+from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+from sglang.srt.multimodal.qwen_vl_media_processing import preprocess_video_sync
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +60,20 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
 
         video_metadata = None
         if base_output.videos:
-            videos_processed = [
-                await preprocess_video(video, video_config=self.video_config)
-                for video in base_output.videos
-            ]
+            loop = asyncio.get_running_loop()
+            videos_processed = await asyncio.gather(
+                *(
+                    loop.run_in_executor(
+                        self.io_executor,
+                        partial(
+                            preprocess_video_sync,
+                            video,
+                            video_config=self.video_config,
+                        ),
+                    )
+                    for video in base_output.videos
+                )
+            )
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         preprocess_time = time.perf_counter()
