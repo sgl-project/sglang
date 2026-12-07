@@ -166,7 +166,7 @@ class TestNpuCompactMetadata(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         init(backend, runner)
 
-    def test_dp_eager_backend_uses_sink_metadata_for_idle_and_busy(self):
+    def test_dp_eager_backend_uses_sink_metadata_for_padding(self):
         backend = SimpleNamespace(
             graph_metadata={},
             req_to_token=torch.arange(256).view(4, 64),
@@ -178,28 +178,22 @@ class TestNpuCompactMetadata(CustomTestCase):
         init = _backend_method(
             get_parallel=lambda: SimpleNamespace(attn_dp_enabled=True)
         )
-        for lens, prefixes in (([0], [0]), ([0], [1]), ([1, 3], [7, 15])):
-            layout = RaggedVerifyLayout.from_verify_lens_device(
-                verify_lens=torch.tensor(lens), graph_num_tokens=8
-            )
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                batch_size=len(lens),
-                seq_lens=torch.tensor(prefixes),
-                req_pool_indices=torch.arange(len(lens)),
-                ragged_verify_layout=layout,
-            )
-            init(backend, batch)
-            metadata = backend.forward_metadata
-            expected_q = torch.tensor(lens).cumsum(0).tolist() + [8]
-            self.assertEqual(metadata.actual_seq_lengths_q.tolist(), expected_q)
-            self.assertFalse(metadata.block_tables[-1].any())
-            self.assertFalse(backend.graph_mode)
-            self.assertFalse(backend.graph_metadata)
-            if lens == [0]:
-                # The upstream idle prefix=1 must not expose request-pool row 0.
-                self.assertFalse(metadata.block_tables.any())
-                self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [0, 8])
+        layout = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=torch.tensor([1, 3]), graph_num_tokens=8
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=2,
+            seq_lens=torch.tensor([7, 15]),
+            req_pool_indices=torch.arange(2),
+            ragged_verify_layout=layout,
+        )
+        init(backend, batch)
+        metadata = backend.forward_metadata
+        self.assertEqual(metadata.actual_seq_lengths_q.tolist(), [1, 4, 8])
+        self.assertFalse(metadata.block_tables[-1].any())
+        self.assertFalse(backend.graph_mode)
+        self.assertFalse(backend.graph_metadata)
 
     def test_compact_metadata_dispatch_is_glm_verify_only(self):
         layout = layout_for([1, 3])

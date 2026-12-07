@@ -985,26 +985,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         return batch_output
 
     def _idle_verify_ragged_layout(self, batch: ScheduleBatch):
-        if self._compact_attention_dp:
-            dp_tier_num_tokens = self._dp_verify_tier_num_tokens(batch)
-            num_reqs = self._compact_dp_verify_num_reqs(
-                batch, dp_tier_num_tokens=dp_tier_num_tokens
-            )
-            if num_reqs is None:
-                return None
-            tier = self._verify_planner._resolve_verify_tier(
-                num_reqs=0,
-                global_num_reqs=num_reqs,
-                dp_tier_num_tokens=dp_tier_num_tokens,
-                budget=None,
-            )
-            assert tier.graph_num_tokens is not None
-            # GLM directs all padding to the sink KV row. The placeholder slot
-            # has no real query rows.
-            return RaggedVerifyLayout.from_verify_lens_device(
-                verify_lens=torch.zeros(1, dtype=torch.int32, device=self.device),
-                graph_num_tokens=tier.graph_num_tokens,
-            )
         if batch.global_num_tokens is None or not self._verify_planner.is_compact_mode:
             return None
         global_bs = max(batch.global_num_tokens)
@@ -1057,8 +1037,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 tier_tokens_hint=dp_tier_num_tokens,
             ):
                 return num_reqs
-        # Without a common tier, IDLE must not replay a graph while busy
-        # groups run uniform target verify eagerly.
+        # Without a common tier, target verify uses the uniform eager path.
         batch.can_run_decode_cuda_graph = False
         return None
 

@@ -1,13 +1,10 @@
-"""Exercise GLM compact DP coordination using the scheduler's existing Gloo exchange."""
+"""Exercise GLM compact DP verification with scheduler metadata."""
 
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components import dp_attn
@@ -54,29 +51,24 @@ def _worker(*, graph=True):
     return worker
 
 
-def _sync_info(bs, *, counts=None, prefill=False):
-    mode = (
-        fbi.ForwardMode.EXTEND
-        if prefill
-        else (fbi.ForwardMode.DECODE if bs else fbi.ForwardMode.IDLE)
-    )
+def _sync_info(bs, *, counts=None):
     return dp_attn.MLPSyncBatchInfo(
         num_dp_ranks=2,
         tp_size=2,
         cp_size=1,
         num_tokens=bs,
         num_tokens_for_logprob=bs,
-        can_run_decode_cuda_graph=not prefill,
+        can_run_decode_cuda_graph=True,
         can_run_draft_cuda_graph=True,
         can_run_prefill_cuda_graph=False,
-        is_extend_in_batch=prefill,
+        is_extend_in_batch=False,
         local_can_run_tbo=False,
-        local_forward_mode=mode.value,
+        local_forward_mode=fbi.ForwardMode.DECODE.value,
         global_num_tokens=counts,
     )
 
 
-def _sync_batch(info, *, require_mlp_tp_gather=True, skip_global_metadata=False):
+def _sync_batch(info, *, skip_global_metadata=False):
     batch = SimpleNamespace(
         forward_mode=fbi.ForwardMode(info.local_forward_mode),
         global_spec_verify_tier_num_tokens=None,
@@ -85,103 +77,22 @@ def _sync_batch(info, *, require_mlp_tp_gather=True, skip_global_metadata=False)
         dp_attn._update_gather_batch(
             batch,
             info,
-            require_mlp_tp_gather=require_mlp_tp_gather,
+            require_mlp_tp_gather=True,
             skip_global_metadata=skip_global_metadata,
         )
     return batch
 
 
-def _busy_idle_worker(rank, init_path):
-    dist.init_process_group(
-        "gloo",
-        init_method="file://" + init_path,
-        rank=rank,
-        world_size=4,
-        timeout=timedelta(seconds=30),
-    )
-    try:
-        parallel = SimpleNamespace(
-            tp_group=SimpleNamespace(active_ranks_cpu=torch.ones(4, dtype=torch.bool))
-        )
-        worker = _worker()
-        # Same TP pair, independent request counts per DP group. Change which
-        # side is idle, then exceed the captured grid and mix in a prefilling peer.
-        for counts, prefill_group, expected in (
-            ([5, 2], None, 64),
-            ([5, 0], None, 64),
-            ([0, 2], None, 32),
-            ([8, 0], None, None),
-            ([6, 2], 0, None),
-        ):
-            local_bs = counts[rank // 2]
-            prefill = rank // 2 == prefill_group
-            info = _sync_info(local_bs, prefill=prefill)
-            with patch.object(dp_attn, "get_parallel", return_value=parallel):
-                info.all_gather("cpu", dist.group.WORLD)
-            batch = _sync_batch(info)
-            assert batch.global_num_tokens == counts
-            if prefill:
-                continue
-            if local_bs:
-                num_reqs = worker._compact_dp_verify_num_reqs(batch)
-                if expected is None:
-                    assert num_reqs is None
-                else:
-                    lens = torch.tensor(([4, 2] * local_bs)[:local_bs])
-                    planner = worker._verify_planner
-                    with patch.object(
-                        planner, "_schedule_verify_lens", return_value=lens
-                    ):
-                        layout = planner.schedule_layout(
-                            req_pool_indices=torch.arange(local_bs),
-                            prefix_lens=torch.full((local_bs,), 32),
-                            device=worker.device,
-                            confidence=None,
-                            budget=int(lens.sum()),
-                            global_num_reqs=num_reqs,
-                        )
-                    assert layout.graph_num_tokens == expected
-                    assert layout.verify_lens.tolist() == lens.tolist()
-            else:
-                layout = worker._idle_verify_ragged_layout(batch)
-                if expected is None:
-                    assert layout is None
-                else:
-                    assert layout.graph_num_tokens == expected
-                    assert layout.verify_lens.tolist() == [0]
-            assert batch.can_run_decode_cuda_graph == (expected is not None)
-            assert batch.can_run_dp_draft_cuda_graph
-
-            batch = _sync_batch(info, require_mlp_tp_gather=False)
-            assert batch.global_num_tokens == [local_bs]
-            assert batch.can_run_decode_cuda_graph == (prefill_group is None)
-            if local_bs:
-                assert worker._compact_dp_verify_num_reqs(batch) is None
-            else:
-                assert worker._idle_verify_ragged_layout(batch) is None
-            assert not batch.can_run_decode_cuda_graph
-            assert batch.can_run_dp_draft_cuda_graph
-    finally:
-        dist.destroy_process_group()
-
-
-def test_busy_and_idle_reuse_dp_scheduler_exchange(tmp_path):
-    mp.spawn(
-        _busy_idle_worker, args=(str(tmp_path / "gloo_init"),), nprocs=4, join=True
-    )
-
-
 @pytest.mark.parametrize(
-    ("global_tier_num_tokens", "expected"), [([16, 7, 0], 18), ([16, -1, 0], 36)]
+    ("global_tier_num_tokens", "expected"),
+    [([16, 7], 18), ([16, -1], 36)],
 )
-def test_busy_and_idle_use_the_same_dp_verify_budget(global_tier_num_tokens, expected):
+def test_dp_verify_uses_common_budget(global_tier_num_tokens, expected):
     worker = _worker()
     worker.model_runner.decode_cuda_graph_runner.capture_num_tokens = [9, 18, 36]
-    counts = [4, 2, 0]
+    counts = [4, 2]
     busy_batch = _sync_batch(_sync_info(4, counts=counts))
-    idle_batch = _sync_batch(_sync_info(0, counts=counts))
     busy_batch.global_spec_verify_tier_num_tokens = global_tier_num_tokens
-    idle_batch.global_spec_verify_tier_num_tokens = global_tier_num_tokens
     planner = worker._verify_planner
     dp_tier_num_tokens = worker._dp_verify_tier_num_tokens(busy_batch)
     lens = torch.full((4,), 4, dtype=torch.int32)
@@ -197,15 +108,13 @@ def test_busy_and_idle_use_the_same_dp_verify_budget(global_tier_num_tokens, exp
             ),
             dp_tier_num_tokens=dp_tier_num_tokens,
         )
-    idle_layout = worker._idle_verify_ragged_layout(idle_batch)
-    assert busy_layout.graph_num_tokens == idle_layout.graph_num_tokens == expected
+    assert busy_layout.graph_num_tokens == expected
     assert busy_layout.verify_lens.tolist() == [4, 4, 4, 4]
-    assert idle_layout.verify_lens.tolist() == [0]
 
 
-@pytest.mark.parametrize("bs", [0, 2])
-def test_no_common_tier_blocks_busy_and_idle_graph_replay(bs):
+def test_no_common_tier_blocks_graph_replay():
     worker = _worker()
+    bs = 2
     # This rank's scheduler was configured to skip the DP exchange.
     batch = _sync_batch(_sync_info(bs), skip_global_metadata=True)
     assert worker._compact_dp_verify_num_reqs(batch) is None
@@ -221,7 +130,7 @@ def test_no_common_tier_blocks_busy_and_idle_graph_replay(bs):
     )
     runner.model_runner.spec_algorithm.is_ngram.return_value = False
     fb = SimpleNamespace(
-        forward_mode=fbi.ForwardMode.TARGET_VERIFY if bs else fbi.ForwardMode.IDLE,
+        forward_mode=fbi.ForwardMode.TARGET_VERIFY,
         batch_size=bs,
         replace_embeds=None,
         ragged_verify_layout=None,
@@ -232,21 +141,18 @@ def test_no_common_tier_blocks_busy_and_idle_graph_replay(bs):
     assert not DecodeCudaGraphRunner.can_run_graph(runner, fb)
 
 
-@pytest.mark.parametrize("bs", [0, 2])
-def test_no_ragged_graph_uses_uniform_verify_inputs(bs):
+def test_no_ragged_graph_uses_uniform_verify_inputs():
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
     from sglang.srt.speculative.dspark_components.dspark_verify import (
         TargetVerifyExecutor,
     )
 
     worker = _worker(graph=False)
+    bs = 2
     batch = _sync_batch(_sync_info(bs, counts=[2, 0]))
     batch.seq_lens_cpu = torch.arange(bs)
     batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-    layout = worker._idle_verify_ragged_layout(batch) if not bs else None
-    if bs:
-        assert worker._compact_dp_verify_num_reqs(batch) is None
-    assert layout is None
+    assert worker._compact_dp_verify_num_reqs(batch) is None
     assert not batch.can_run_decode_cuda_graph
     executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
     executor.model_runner = worker.model_runner
@@ -264,21 +170,16 @@ def test_no_ragged_graph_uses_uniform_verify_inputs(bs):
         return Mock(), False
 
     with patch.object(DFlashVerifyInput, "prepare_for_verify", prepare):
-        if bs:
-            executor.run_non_compact(
-                batch=batch,
-                draft_input=Mock(),
-                verify_ids_2d=ids,
-                verify_window=SimpleNamespace(
-                    positions_2d=ids, verify_cache_loc=ids.flatten(), iteration_ids=None
-                ),
-            )
-        else:
-            executor.run_idle_participation(batch=batch, idle_layout=layout)
+        executor.run_non_compact(
+            batch=batch,
+            draft_input=Mock(),
+            verify_ids_2d=ids,
+            verify_window=SimpleNamespace(
+                positions_2d=ids, verify_cache_loc=ids.flatten(), iteration_ids=None
+            ),
+        )
     executor.target_worker.forward_batch_generation.assert_called_once()
-    assert batch.forward_mode == (
-        fbi.ForwardMode.DECODE if bs else fbi.ForwardMode.IDLE
-    )
+    assert batch.forward_mode == fbi.ForwardMode.DECODE
 
 
 @pytest.mark.parametrize(

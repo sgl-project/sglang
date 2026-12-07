@@ -19,8 +19,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 
-@pytest.mark.parametrize("idle", [False, True])
-def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader(idle):
+def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader():
     from sglang.srt.hardware_backend.npu.dsv4 import dsv4_common_hooks
     from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
         NPUCudaGraphBackend,
@@ -48,10 +47,10 @@ def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader(idle):
     executor.verify_num_draft_tokens = 9
     executor._target_is_dsv41 = False
     layout = RaggedVerifyLayout.from_verify_lens_device(
-        verify_lens=torch.tensor([0 if idle else 3]), graph_num_tokens=8
+        verify_lens=torch.tensor([3]), graph_num_tokens=8
     )
     batch = SimpleNamespace(
-        forward_mode=ForwardMode.IDLE if idle else ForwardMode.DECODE,
+        forward_mode=ForwardMode.DECODE,
         seq_lens_cpu=torch.tensor([7]),
         seq_lens_sum=7,
     )
@@ -62,20 +61,17 @@ def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader(idle):
         patch.object(dsv4_common_hooks, "maybe_build_dsv4_verify_bundle"),
         patch.object(spec_utils, "prepare_mamba_track_for_verify"),
     ):
-        if idle:
-            executor.run_idle_participation(batch=batch, idle_layout=layout)
-        else:
-            executor._run_ragged(
-                batch=batch,
-                layout=layout,
-                ragged_window=SimpleNamespace(
-                    verify_ids=torch.arange(8),
-                    positions=torch.arange(8),
-                    verify_cache_loc=torch.arange(8),
-                    window_index=torch.arange(8),
-                ),
-                iteration_ids=None,
-            )
+        executor._run_ragged(
+            batch=batch,
+            layout=layout,
+            ragged_window=SimpleNamespace(
+                verify_ids=torch.arange(8),
+                positions=torch.arange(8),
+                verify_cache_loc=torch.arange(8),
+                window_index=torch.arange(8),
+            ),
+            iteration_ids=None,
+        )
 
     target.forward_batch_generation.assert_called_once_with(
         batch=None, forward_batch=forward_batch, is_verify=True
@@ -216,43 +212,6 @@ def test_future_map_resolves_cpu_seq_lens(
             create_stream.assert_called_once_with(priority=-1)
         else:
             create_stream.assert_not_called()
-
-
-def test_idle_executor_keeps_upstream_prefix():
-    from sglang.srt.speculative.dspark_components import dspark_verify
-
-    idle_seq_len = 1
-    backend = SimpleNamespace()
-    runner = SimpleNamespace(device="cpu", attn_backend=backend)
-    executor = dspark_verify.TargetVerifyExecutor.__new__(
-        dspark_verify.TargetVerifyExecutor
-    )
-    executor.model_runner = runner
-    executor.verify_epilogue = None
-    executor.verify_num_draft_tokens = 9
-    executor.target_worker = Mock()
-    layout = RaggedVerifyLayout.from_verify_lens_device(
-        verify_lens=torch.tensor([0]), graph_num_tokens=8
-    )
-    batch = SimpleNamespace()
-    forward_batch = Mock()
-
-    def prepare(verify_input, actual_batch, worker):
-        assert actual_batch is batch
-        assert batch.seq_lens.tolist() == [idle_seq_len]
-        assert batch.seq_lens_cpu.tolist() == [idle_seq_len]
-        assert batch.seq_lens_sum == idle_seq_len
-        assert verify_input.live_seq_lens_cpu is batch.seq_lens_cpu
-        assert verify_input.draft_token.numel() == 8
-        return forward_batch, False
-
-    def forward(**kwargs):
-        assert kwargs["forward_batch"] is forward_batch
-
-    executor.target_worker.forward_batch_generation.side_effect = forward
-    with patch.object(dspark_verify.DFlashVerifyInput, "prepare_for_verify", prepare):
-        executor.run_idle_participation(batch=batch, idle_layout=layout)
-    executor.target_worker.forward_batch_generation.assert_called_once()
 
 
 if __name__ == "__main__":
