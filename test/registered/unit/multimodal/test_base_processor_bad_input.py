@@ -149,9 +149,13 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
     def test_encoder_redacts_decoder_details(self):
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
         from sglang.srt.disaggregation.encoder.server import BadRequestError
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
 
         processor = object.__new__(EncoderPreprocessor)
         processor.use_image_processor_gpu = False
+        processor.encoder_media_processor_config = EncoderMediaProcessorConfig()
         with (
             patch(
                 "sglang.srt.disaggregation.encoder.preprocessor.load_image",
