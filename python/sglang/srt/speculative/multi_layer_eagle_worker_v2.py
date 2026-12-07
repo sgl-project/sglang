@@ -43,8 +43,12 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.runtime_context import (
+    attention_backends,
     get_device,
+    get_disagg,
+    get_memory,
     get_schedule,
+    get_serving,
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
@@ -238,8 +242,35 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     def mtp_model_runner(self, step: int):
         return self.draft_runner_list[step]
 
+    def _supports_parallel_mtp_boundary_repair(self) -> bool:
+        runner = self.draft_runner
+        if runner.model_config.hf_config.architectures[0] not in (
+            "MiMoMTP",
+            "MiMoV2MTP",
+        ):
+            return False
+
+        # The stash is seeded by a complete prefill on this worker. Rewrites
+        # require request-owned KV and a draft cache that retains the front.
+        if (
+            not get_memory().disable_radix_cache
+            or get_schedule().chunked_prefill_size > 0
+            or get_serving().enable_streaming_session
+            or get_disagg().disaggregation_mode != "null"
+            or runner.runner_ids.is_fused_draft
+        ):
+            return False
+
+        prefill, decode = attention_backends()
+        backend = runner.draft_attention_backend or (
+            decode if get_spec().speculative_attention_mode == "decode" else prefill
+        )
+        # The widened query can start before position zero on short requests.
+        # These backends align it against the real length of the paged KV.
+        return backend in ("fa3", "fa4")
+
     def _init_boundary_kv_fix_state(self):
-        """Boundary-KV fix state: stash + widened draft-extend front. Chain topk=1 only."""
+        """Set up the topk=1 boundary stash and draft-extend front rows."""
         self.draft_extend_num_front_tokens = 0
         self.draft_extend_num_warmup_tokens = 0
         self.boundary_kv_stash_tokens = None
@@ -249,9 +280,10 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             boundary_kv_fix_enabled()
             and self.topk == 1
             and self.speculative_num_steps > 1
-            # The fix stashes the mamba/sconv boundary state, so it only applies
-            # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
-            and self.req_to_token_pool.holds_state_slots
+            and (
+                self.req_to_token_pool.holds_state_slots
+                or self._supports_parallel_mtp_boundary_repair()
+            )
         ):
             return
         draft_model_runner = self.draft_runner_list[0]
