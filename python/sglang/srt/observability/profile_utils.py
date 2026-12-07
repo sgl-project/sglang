@@ -1,69 +1,32 @@
+from __future__ import annotations
+
 import logging
-import os
 import time
-from abc import ABC
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
-
-import torch
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import ProfileReqOutput
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import (
     build_detailed_annotation_suffix,
     detailed_annotations_enabled,
     set_detailed_annotations_enabled,
 )
-from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
-from sglang.srt.platforms import current_platform
+from sglang.srt.observability.profiling_session import (
+    MemoryProfile,
+    ProfilingSession,
+    TorchProfile,
+    VendorProfileContext,
+    resolve_torch_activities,
+)
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils import is_npu
-from sglang.srt.utils.common import is_mlu
 
-_is_mlu = is_mlu()
-_is_npu = is_npu()
-if _is_npu:
-    NPUTraceHandler.apply_patches("srt")
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
-
-# Single source of truth for the CUDA-graph capture trace output directory,
-# shared by both the original single-trace export and the per-batch-size
-# (SGLANG_GRAPH_BATCH_CAPTURE) traces so they land in the same place.
-GRAPH_CAPTURE_PROFILE_DIRNAME = "graph_capture_profile"
-
-
-def graph_capture_profile_dir() -> str:
-    """``<SGLANG_TORCH_PROFILER_DIR>/graph_capture_profile`` — the one directory
-    both capture-trace modes write to. Change the location here only."""
-    return os.path.join(
-        envs.SGLANG_TORCH_PROFILER_DIR.get(), GRAPH_CAPTURE_PROFILE_DIRNAME
-    )
-
-
-def export_cuda_graph_capture_trace(prof_context, *, runner_name: str):
-    """Persist a CUDA-graph capture profiler trace (chrome trace) to disk.
-
-    Opt-in via ``SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE`` (no-op otherwise). The
-    capture profiler must have run with ``record_shapes=True`` so the trace can
-    be inspected offline as a per-kernel shape/identity record. The file lands in
-    ``graph_capture_profile_dir()`` and is namespaced by runner class and TP rank
-    so concurrent capture passes (e.g. EAGLE3 target/draft/draft-extend) and
-    ranks don't overwrite each other.
-    """
-    if not envs.SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE.get():
-        return
-    tp_rank = get_parallel().tp_rank
-    output_dir = graph_capture_profile_dir()
-    os.makedirs(output_dir, exist_ok=True)
-    path = os.path.join(
-        output_dir, f"cuda_graph_capture-{runner_name}-TP-{tp_rank}.json.gz"
-    )
-    prof_context.export_chrome_trace(path)
-    logger.info(f"CUDA graph capture trace saved to: {path}")
 
 
 class ProfileManager:
@@ -101,7 +64,6 @@ class ProfileManager:
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
     ):
-        self.detailed_annotations = detailed_annotations
         # not supported yet
         assert start_step is None
         assert profile_by_stage, (
@@ -111,10 +73,8 @@ class ProfileManager:
 
         if output_dir is None:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
-        if activities is None:
-            activities = ["CPU", "GPU"]
 
-        self.profiler_kwargs = dict(
+        profiler_kwargs = dict(
             activities=activities,
             with_stack=with_stack,
             record_shapes=record_shapes,
@@ -123,11 +83,24 @@ class ProfileManager:
             profile_id=profile_id,
         )
 
+        try:
+            # Session construction checks support without starting any profiler.
+            create_serving_profile(
+                **profiler_kwargs,
+                cpu_group=self.cpu_group,
+                first_rank_in_node=self.first_rank_in_node,
+                output_suffix="",
+            )
+        except ValueError as error:
+            return ProfileReqOutput(success=False, message=str(error))
+
         self.stage_based_trigger.configure(
             num_steps=num_steps,
             interesting_stages=profile_stages or ["prefill", "decode"],
         )
 
+        self.profiler_kwargs = profiler_kwargs
+        self.detailed_annotations = detailed_annotations
         return ProfileReqOutput(success=True, message="Succeeded")
 
     def manual_start(self):
@@ -147,25 +120,29 @@ class ProfileManager:
         # Fold the per-phase c_/g_ aggregates into the step span while this
         # stage's profile is active (v2 auto-start path; reset in _do_stop).
         set_detailed_annotations_enabled(self.detailed_annotations)
-        self.profiler = _ProfilerBase.create(
-            **self.profiler_kwargs,
-            cpu_group=self.cpu_group,
-            first_rank_in_node=self.first_rank_in_node,
-            output_suffix=f"-{stage}" if stage else "",
-        )
-        self.profiler.start()
+        try:
+            profiler = create_serving_profile(
+                **self.profiler_kwargs,
+                cpu_group=self.cpu_group,
+                first_rank_in_node=self.first_rank_in_node,
+                output_suffix=f"-{stage}" if stage else "",
+            )
+            profiler.start()
+        except BaseException:
+            set_detailed_annotations_enabled(False)
+            raise
+        self.profiler = profiler
 
     def _do_stop(self):
         logger.info("Stop profiling...")
-        self.profiler.stop()
+        try:
+            self.profiler.stop()
+        finally:
+            self.profiler = None
+            set_detailed_annotations_enabled(False)
         logger.info(
             f"Profiling done. Traces are saved to: {self.profiler_kwargs['output_dir']}"
         )
-        self.profiler = None
-        # Clear the detailed step-span toggle here too: the v2 trigger auto-stop
-        # goes through _do_stop (not SchedulerProfilerManager._stop_profile), so
-        # this guarantees the flag resets on every stop path.
-        set_detailed_annotations_enabled(False)
 
 
 def _get_stage_from_forward_mode(forward_mode: ForwardMode):
@@ -227,7 +204,12 @@ class _StageBasedTrigger:
                 curr_stage=stage,
                 curr_count=0,
             )
-            self.on_start(stage=stage)
+            try:
+                self.on_start(stage=stage)
+            except BaseException:
+                self.running_state = None
+                del self.stage_configs[stage]
+                raise
 
         # Sanity check
         assert (self.running_state is not None) == (stage in self.stage_configs)
@@ -235,240 +217,81 @@ class _StageBasedTrigger:
             assert s.curr_stage == stage
 
 
-# ======================================== Concrete profilers ==========================================
+def create_serving_profile(
+    *,
+    activities,
+    with_stack,
+    record_shapes,
+    output_dir,
+    output_prefix,
+    output_suffix,
+    profile_id,
+    cpu_group,
+    first_rank_in_node,
+):
+    from sglang.srt.platforms import current_platform
 
+    platform = current_platform
+    activity_map = platform.get_torch_profiler_activities()
+    parallel = get_parallel()
+    output_dir = Path(output_dir)
+    prefix = f"{output_prefix}-" if output_prefix else ""
+    parts = [profile_id, f"TP-{parallel.tp_rank}"]
+    if parallel.num_dp_ranks > 1:
+        parts.append(f"DP-{parallel.dp_rank}")
+    if parallel.pp_size > 1:
+        parts.append(f"PP-{parallel.pp_rank}")
+    if parallel.moe_ep_size > 1:
+        parts.append(f"EP-{parallel.moe_ep_rank}")
 
-class _ProfilerBase(ABC):
-    @staticmethod
-    def create(activities, with_stack, record_shapes, **kwargs):
-        inners = []
-        if current_platform.is_out_of_tree():
-            if current_platform.get_torch_profiler_activity_str() in activities:
-                inners.append(
-                    _ProfilerTorch(
-                        **kwargs,
-                        activities=activities,
-                        with_stack=with_stack,
-                        record_shapes=record_shapes,
-                    )
-                )
-        if (
-            "CPU" in activities
-            or "GPU" in activities
-            or (current_platform.is_mlu() and "MLU" in activities)
-        ):
-            inners.append(
-                _ProfilerTorch(
-                    **kwargs,
-                    activities=activities,
-                    with_stack=with_stack,
-                    record_shapes=record_shapes,
-                )
+    inners = []
+    torch_activities = resolve_torch_activities(
+        activity_map,
+        None
+        if activities is None
+        else [name for name in activities if name in activity_map],
+    )
+    activities = activities or ()
+    if torch_activities:
+        stem = prefix + "-".join(parts) + output_suffix
+        inners.append(
+            TorchProfile(
+                platform,
+                torch_activities,
+                output_dir=str(output_dir),
+                trace_path=str(output_dir / f"{stem}.trace.json.gz"),
+                cpu_group=cpu_group,
+                with_stack=True if with_stack is None else with_stack,
+                record_shapes=False if record_shapes is None else record_shapes,
             )
-        if "MEM" in activities:
-            inners.append(_ProfilerMemory(**kwargs))
-        if "CUDA_PROFILER" in activities:
-            inners.append(_ProfilerCudart(**kwargs))
-        if "RPD" in activities:  # for ROCM
-            inners.append(_ProfilerRPD(**kwargs))
-
-        return _ProfilerList(inners)
-
-    def start(self):
-        raise NotImplementedError
-
-    def stop(self):
-        raise NotImplementedError
-
-
-class _ProfilerList(_ProfilerBase):
-    def __init__(self, inners: List[_ProfilerBase]):
-        self.inners = inners
-
-    def start(self):
-        for inner in self.inners:
-            inner.start()
-
-    def stop(self):
-        for inner in self.inners:
-            inner.stop()
-
-
-class _ProfilerConcreteBase(_ProfilerBase):
-    def __init__(
-        self,
-        output_dir: str,
-        output_prefix: str,
-        output_suffix: str,
-        profile_id: str,
-        cpu_group,
-        first_rank_in_node: bool,
-    ):
-        self.output_dir = output_dir
-        self.output_prefix = output_prefix
-        self.output_suffix = output_suffix
-        self.profile_id = profile_id
-        self.cpu_group = cpu_group
-        self.first_rank_in_node = first_rank_in_node
-
-
-class _ProfilerTorch(_ProfilerConcreteBase):
-    def __init__(self, with_stack: bool, record_shapes: bool, activities, **kwargs):
-        super().__init__(**kwargs)
-        self.with_stack = with_stack
-        self.record_shapes = record_shapes
-        self.activities = activities
-
-    def start(self):
-        activity_map = {
-            "CPU": torch.profiler.ProfilerActivity.CPU,
-            "GPU": torch.profiler.ProfilerActivity.CUDA,
-        }
-
-        if current_platform.is_out_of_tree():
-            activity_map[current_platform.get_torch_profiler_activity_str()] = (
-                current_platform.get_torch_profiler_activity()
-            )
-
-        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
-            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
-
-        torchprof_activities = [
-            activity_map[a] for a in self.activities if a in activity_map
-        ]
-
-        self.torch_profiler = torch.profiler.profile(
-            activities=torchprof_activities,
-            with_stack=self.with_stack if self.with_stack is not None else True,
-            record_shapes=(
-                self.record_shapes if self.record_shapes is not None else False
-            ),
-            on_trace_ready=(
-                NPUTraceHandler.get_on_trace_ready(self.output_dir) if _is_npu else None
-            ),
-        )
-        self.torch_profiler.start()
-
-    def stop(self):
-        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
-
-        if _is_npu:
-            NPUTraceHandler.stop_capture(self.torch_profiler)
-        else:
-            self.torch_profiler.stop()
-            # Build filename with only non-zero ranks to maintain backward compatibility
-            filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
-
-            # Only add other ranks if parallelism is enabled (size > 1)
-            if get_parallel().num_dp_ranks > 1:
-                filename_parts.append(f"DP-{get_parallel().dp_rank}")
-            if get_parallel().pp_size > 1:
-                filename_parts.append(f"PP-{get_parallel().pp_rank}")
-            if get_parallel().moe_ep_size > 1:
-                filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
-
-            filename = (
-                (self.output_prefix + "-" if self.output_prefix else "")
-                + "-".join(filename_parts)
-                + self.output_suffix
-                + ".trace.json.gz"
-            )
-
-            self.torch_profiler.export_chrome_trace(
-                os.path.join(self.output_dir, filename)
-            )
-        torch.distributed.barrier(self.cpu_group)
-
-        # TODO: migrate `_merge_profile_traces`
-
-
-class _ProfilerMemory(_ProfilerConcreteBase):
-    def start(self):
-        if _is_mlu:
-            torch.mlu.memory._record_memory_history(
-                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
-            )
-        else:
-            torch.cuda.memory._record_memory_history(
-                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
-            )
-
-    def stop(self):
-        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
-
-        memory_profile_path = os.path.join(
-            self.output_dir,
-            (self.output_prefix + "-" if self.output_prefix else "")
-            + str(time.time())
-            + f"-TP-{get_parallel().tp_rank}-memory"
-            + self.output_suffix
-            + ".pickle",
-        )
-        if _is_mlu:
-            torch.mlu.memory._dump_snapshot(memory_profile_path)
-            torch.mlu.memory._record_memory_history(enabled=None)
-        else:
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
-
-
-class _ProfilerCudart(_ProfilerConcreteBase):
-    def start(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStart")
-            torch.cuda.cudart().cudaProfilerStart()
-
-    def stop(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStop")
-            torch.cuda.cudart().cudaProfilerStop()
-
-
-class _ProfilerRPD(_ProfilerConcreteBase):
-    def start(self):
-        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
-
-        from rpdTracerControl import rpdTracerControl
-
-        rpdTracerControl.skipCreate()
-
-        self.rpd_profile_path = os.path.join(
-            self.output_dir,
-            "rpd-"
-            + str(time.time())
-            + f"-TP-{get_parallel().tp_rank}"
-            + ".trace.json.gz",
         )
 
-        if get_parallel().tp_rank == 0:
-            import sqlite3
+    if "MEM" in activities:
+        history = platform.memory_history(
+            max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+        )
+        if history is None:
+            raise ValueError("MEM profiling is unsupported on the active platform")
+        memory_path = output_dir / (
+            f"{prefix}{time.time()}-TP-{parallel.tp_rank}-memory{output_suffix}.pickle"
+        )
+        inners.append(MemoryProfile(history, memory_path))
 
-            from rocpd.schema import RocpdSchema
-
-            if os.path.exists("trace.rpd"):
-                os.unlink("trace.rpd")
-            schema = RocpdSchema()
-            connection = sqlite3.connect("trace.rpd")
-            schema.writeSchema(connection)
-            connection.commit()
-            del connection
-        torch.distributed.barrier(self.cpu_group)
-
-        self.rpd_profiler = rpdTracerControl()
-        self.rpd_profiler.setPythonTrace(True)
-        self.rpd_profiler.start()
-        self.rpd_profiler.rangePush("", "rpd profile range", "")
-
-    def stop(self):
-        self.rpd_profiler.rangePop()
-        self.rpd_profiler.stop()
-        self.rpd_profiler.flush()
-
-        torch.distributed.barrier(self.cpu_group)
-        if get_parallel().tp_rank == 0:
-            from sglang.srt.utils.rpd_utils import rpd_to_chrome_trace
-
-            rpd_to_chrome_trace("trace.rpd", self.rpd_profile_path)
+    context = VendorProfileContext(
+        output_dir=str(output_dir),
+        cpu_group=cpu_group,
+        tp_rank=parallel.tp_rank,
+        first_rank_in_node=first_rank_in_node,
+    )
+    vendor_activities = dict.fromkeys(
+        name for name in activities if name not in activity_map and name != "MEM"
+    )
+    for name in vendor_activities:
+        profiler = platform.get_vendor_profiler(name, context)
+        if profiler is None:
+            raise ValueError(f"Unsupported profiling activity: {name}")
+        inners.append(profiler)
+    return ProfilingSession(inners)
 
 
 def build_step_span_name(

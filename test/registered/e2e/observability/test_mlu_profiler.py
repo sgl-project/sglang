@@ -7,7 +7,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.observability.profile_utils import _ProfilerBase
+from sglang.srt.observability.profile_utils import create_serving_profile
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -24,7 +24,7 @@ class TestMLUProfiler(CustomTestCase):
             ),
             mock.patch.object(torch.distributed, "barrier"),
         ):
-            profiler = _ProfilerBase.create(
+            profiler = create_serving_profile(
                 activities=["MLU"],
                 with_stack=False,
                 record_shapes=False,

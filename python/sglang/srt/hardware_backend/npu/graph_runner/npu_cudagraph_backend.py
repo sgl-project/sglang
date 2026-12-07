@@ -13,11 +13,9 @@ non-NPU hosts.
 from __future__ import annotations
 
 import logging
-import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import numpy as np
@@ -372,37 +370,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             )
         else:
             yield model.forward
-
-    def finish_capture_profile(self, options, profile_context):
-        # NPU exports traces through its profiler handler.
-        pass
-
-    def capture_profile_context(self, options):
-        import torch_npu
-        from torch_npu.profiler import ProfilerActivity, profile
-
-        output_dir = os.path.join(
-            os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp"), "graph_capture_profile"
-        )
-        if not Path(output_dir).exists():
-            Path(output_dir).mkdir(parents=True, exist_ok=True)
-        logger.info(
-            f"Profiling starts for graph capture for NPU. Traces will be saved to: {output_dir}"
-        )
-        experimental_config = torch_npu.profiler._ExperimentalConfig(
-            export_type=[torch_npu.profiler.ExportType.Text],
-            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
-        )
-        profile_context = profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
-            record_shapes=True,
-            profile_memory=True,
-            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
-                output_dir, async_mode=True
-            ),
-            experimental_config=experimental_config,
-        )
-        return profile_context
 
     @contextmanager
     def capture_session(self, stream):

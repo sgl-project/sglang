@@ -46,6 +46,9 @@ class XpuDeviceMixin(DeviceMixin):
     device_name: str = "xpu"
     device_type: str = "xpu"
 
+    def memory_history(self, *, max_entries: int | None = None):
+        return self._record_allocator_history(torch.xpu.memory, max_entries)
+
     def get_device_total_memory(self, device_id: int = 0) -> int:
         return int(torch.xpu.get_device_properties(device_id).total_memory)
 
@@ -118,3 +121,23 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
         graph_capture=True,
         piecewise_graph=True,
     )
+
+    def get_torch_profiler_activity_str(self) -> str:
+        return "XPU"
+
+    def get_torch_profiler_activity(self):
+        return torch.profiler.ProfilerActivity.XPU
+
+    def get_graph_capture_profile_config(self):
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig(
+            supports_per_shape=False,
+            export_trace=False,
+            snapshot="xpu_graph_runner_memory_usage.pickle",
+            device_time_key="self_xpu_time_total",
+            cpu_time_key="self_cpu_time_total",
+            row_limit=None,
+        )

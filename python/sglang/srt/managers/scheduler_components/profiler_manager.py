@@ -32,18 +32,6 @@ from sglang.srt.utils.profile_merger import ProfileMerger
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
-_is_mlu = is_mlu()
-_is_npu = is_npu()
-_is_mps = is_mps()
-if _is_npu:
-    import torch_npu
-
-    NPUTraceHandler.apply_patches("srt")
-elif _is_mps:
-    from sglang.srt.hardware_backend.mlx.profiler import apply_metal_profiler_patches
-
-    apply_metal_profiler_patches()
-
 logger = logging.getLogger(__name__)
 
 
@@ -61,6 +49,17 @@ class SchedulerProfilerManager:
                 cpu_group=self.dp_tp_cpu_group,
             )
             return
+
+        self._is_mlu = is_mlu()
+        self._is_npu = is_npu()
+        if self._is_npu:
+            NPUTraceHandler.apply_patches("srt")
+        elif is_mps():
+            from sglang.srt.hardware_backend.mlx.profiler import (
+                apply_metal_profiler_patches,
+            )
+
+            apply_metal_profiler_patches()
 
         self.torch_profiler = None
         self.torch_profiler_output_dir: Optional[Path] = None
@@ -234,6 +233,9 @@ class SchedulerProfilerManager:
             self.rpd_profiler.rangePush("", "rpd profile range", "")
             self.profile_in_progress = True
         elif torchprof_activities:
+            if self._is_npu:
+                import torch_npu
+
             self.torch_profiler = torch.profiler.profile(
                 activities=torchprof_activities,
                 with_stack=with_stack if with_stack is not None else True,
@@ -242,12 +244,12 @@ class SchedulerProfilerManager:
                     NPUTraceHandler.get_on_trace_ready(
                         str(self.torch_profiler_output_dir)
                     )
-                    if _is_npu
+                    if self._is_npu
                     else None
                 ),
                 experimental_config=(
                     None
-                    if not _is_npu
+                    if not self._is_npu
                     else torch_npu.profiler._ExperimentalConfig(
                         export_type=torch_npu.profiler.ExportType.Text,
                         profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
@@ -269,7 +271,7 @@ class SchedulerProfilerManager:
             self.profile_in_progress = True
 
         if "MEM" in activities:
-            if _is_mlu:
+            if self._is_mlu:
                 torch.mlu.memory._record_memory_history(
                     max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
                 )
@@ -342,7 +344,7 @@ class SchedulerProfilerManager:
         stage_suffix = f"-{stage.name}" if stage else ""
         logger.info("Stop profiling" + stage_suffix + "...")
         if self.torch_profiler is not None:
-            if _is_npu:
+            if self._is_npu:
                 NPUTraceHandler.stop_capture(self.torch_profiler)
             else:
                 self.torch_profiler.stop()
@@ -391,7 +393,7 @@ class SchedulerProfilerManager:
                 + stage_suffix
                 + ".pickle",
             )
-            if _is_mlu:
+            if self._is_mlu:
                 torch.mlu.memory._dump_snapshot(memory_profile_path)
                 torch.mlu.memory._record_memory_history(enabled=None)
             else:

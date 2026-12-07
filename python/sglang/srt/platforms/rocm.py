@@ -30,3 +30,62 @@ class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
         hicache_device_kernels=True,
         supports_pynccl=True,
     )
+
+    def get_vendor_profiler(self, activity: str, context):
+        if activity == "RPD":
+            return _RpdProfiler(context)
+        return super().get_vendor_profiler(activity, context)
+
+
+class _RpdProfiler:
+    def __init__(self, context):
+        self.context = context
+
+    def start(self):
+        import sqlite3
+        import time
+        from pathlib import Path
+
+        import torch
+        from rocpd.schema import RocpdSchema
+        from rpdTracerControl import rpdTracerControl
+
+        output_dir = Path(self.context.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        rpdTracerControl.skipCreate()
+        self.trace_path = output_dir / (
+            f"rpd-{time.time()}-TP-{self.context.tp_rank}.trace.json.gz"
+        )
+        if self.context.tp_rank == 0:
+            Path("trace.rpd").unlink(missing_ok=True)
+            connection = sqlite3.connect("trace.rpd")
+            try:
+                RocpdSchema().writeSchema(connection)
+                connection.commit()
+            finally:
+                connection.close()
+        torch.distributed.barrier(self.context.cpu_group)
+
+        self.profiler = rpdTracerControl()
+        self.profiler.setPythonTrace(True)
+        self.profiler.start()
+        try:
+            self.profiler.rangePush("", "rpd profile range", "")
+        except BaseException:
+            self.profiler.stop()
+            raise
+
+    def stop(self, *, export: bool):
+        import torch
+
+        try:
+            self.profiler.rangePop()
+        finally:
+            self.profiler.stop()
+            self.profiler.flush()
+        if export:
+            torch.distributed.barrier(self.context.cpu_group)
+            if self.context.tp_rank == 0:
+                from sglang.srt.utils.rpd_utils import rpd_to_chrome_trace
+
+                rpd_to_chrome_trace("trace.rpd", str(self.trace_path))

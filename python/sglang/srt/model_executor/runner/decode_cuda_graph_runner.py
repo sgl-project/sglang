@@ -1398,12 +1398,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # scheduled per-bs profiler (SGLANG_GRAPH_BATCH_CAPTURE) needs stepping;
         # the original unscheduled pass leaves this None.
         self._profiler = None
-        if self.enable_profile_cuda_graph:
-            profile_options = self._capture_profile_options()
-            profile_context = self.backend.capture_profile_context(profile_options)
-            if profile_options.per_shape:
-                self._profiler = profile_context
-
         # share_buffers() coalesces seq_lens / seq_lens_cpu through the process-
         # wide pool, so they may alias a buffer seeded by an earlier runner (the
         # eager registry fills them with 0). The capture-time attention-metadata
@@ -1424,20 +1418,28 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
         # can reuse the memory pool allocated for the large shapes.
-        with freeze_gc(get_exec().graph.enable_cudagraph_gc):
-            with (
-                graph_capture(
-                    stream=get_or_create_global_graph_capture_stream()
-                ) as graph_capture_context,
-                profile_context as prof,
-            ):
-                self.stream = graph_capture_context.stream
-                with self.backend.capture_session(self.stream):
-                    self._capture_one_stream()
+        try:
+            if self.enable_profile_cuda_graph:
+                profile_options = self._capture_profile_options()
+                profile_context = self.backend.capture_profile_context(profile_options)
+                if profile_options.per_shape:
+                    self._profiler = profile_context
 
-        if self.enable_profile_cuda_graph:
-            self.backend.finish_capture_profile(profile_options, prof)
-        self._profiler = None
+            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+                with (
+                    graph_capture(
+                        stream=get_or_create_global_graph_capture_stream()
+                    ) as graph_capture_context,
+                    profile_context as prof,
+                ):
+                    self.stream = graph_capture_context.stream
+                    with self.backend.capture_session(self.stream):
+                        self._capture_one_stream()
+
+            if self.enable_profile_cuda_graph:
+                self.backend.finish_capture_profile(profile_options, prof)
+        finally:
+            self._profiler = None
 
     def _capture_one_stream(self) -> None:
         avail_mem = get_available_gpu_memory(

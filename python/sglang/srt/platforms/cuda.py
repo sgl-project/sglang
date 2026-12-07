@@ -24,6 +24,25 @@ class CudaDeviceMixin(DeviceMixin):
     device_name: str = "cuda"
     device_type: str = "cuda"
 
+    def get_torch_profiler_activity_str(self) -> str:
+        return "CUDA"
+
+    def get_torch_profiler_activity(self):
+        return torch.profiler.ProfilerActivity.CUDA
+
+    def memory_history(self, *, max_entries: int | None = None):
+        return self._record_allocator_history(torch.cuda.memory, max_entries)
+
+    def get_graph_capture_profile_config(self):
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig(
+            snapshot="cuda_graph_runner_memory_usage.pickle",
+            device_time_key="cuda_time_total",
+        )
+
     def get_device_total_memory(self, device_id: int = 0) -> int:
         return int(torch.cuda.get_device_properties(device_id).total_memory)
 
@@ -100,6 +119,19 @@ class CudaDeviceMixin(DeviceMixin):
             torch.cuda.manual_seed_all(seed)
 
 
+class _CudaRuntimeProfiler:
+    def __init__(self, first_rank_in_node: bool):
+        self.first_rank_in_node = first_rank_in_node
+
+    def start(self):
+        if self.first_rank_in_node:
+            torch.cuda.cudart().cudaProfilerStart()
+
+    def stop(self, *, export: bool):
+        if self.first_rank_in_node:
+            torch.cuda.cudart().cudaProfilerStop()
+
+
 class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
     """Default in-tree CUDA SRT platform."""
 
@@ -111,3 +143,8 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    def get_vendor_profiler(self, activity: str, context):
+        if activity == "CUDA_PROFILER":
+            return _CudaRuntimeProfiler(context.first_rank_in_node)
+        return super().get_vendor_profiler(activity, context)

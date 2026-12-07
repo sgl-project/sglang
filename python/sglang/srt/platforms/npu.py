@@ -88,3 +88,59 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         )
 
         destroy_mega_moe_buffers()
+
+    def get_torch_profiler_activity_str(self) -> str:
+        return "NPU"
+
+    def get_torch_profiler_activity(self):
+        from sglang.srt.hardware_backend.npu import get_torch_npu
+
+        return get_torch_npu().profiler.ProfilerActivity.NPU
+
+    def create_torch_profiler(
+        self, *, activities, output_dir: str, graph_capture: bool, **options
+    ):
+        from pathlib import Path
+
+        from sglang.srt.hardware_backend.npu import get_torch_npu
+        from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
+
+        profiler = get_torch_npu().profiler
+        activities = [
+            profiler.ProfilerActivity.CPU if activity.name == "CPU" else activity
+            for activity in activities
+        ]
+        if graph_capture:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            options.update(
+                profile_memory=True,
+                on_trace_ready=profiler.tensorboard_trace_handler(
+                    output_dir, async_mode=True
+                ),
+                experimental_config=profiler._ExperimentalConfig(
+                    export_type=[profiler.ExportType.Text],
+                    profiler_level=profiler.ProfilerLevel.Level1,
+                ),
+            )
+        else:
+            options["on_trace_ready"] = NPUTraceHandler.get_on_trace_ready(output_dir)
+        return profiler.profile(activities=activities, **options)
+
+    def stop_torch_profiler(self, profiler, *, graph_capture: bool, export: bool):
+        if graph_capture:
+            profiler.stop()
+        else:
+            from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
+
+            NPUTraceHandler.stop_capture(profiler, export_trace=export)
+
+    def export_torch_profiler_trace(self, profiler, path: str):
+        # Native trace-ready handlers export to the requested output directory.
+        pass
+
+    def get_graph_capture_profile_config(self):
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig(supports_per_shape=False, export_trace=False)

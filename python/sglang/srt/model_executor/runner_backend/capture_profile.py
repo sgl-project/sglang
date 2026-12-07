@@ -1,22 +1,20 @@
-"""CUDA graph capture profiling shared by graph backends.
-
-The runner supplies naming metadata only; profiler construction, CUDA memory
-history, trace export and device-specific summaries live here.
-"""
+"""Graph-capture scheduling and artifacts for the shared profiling session."""
 
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional
 
 import torch
-from torch.profiler import ProfilerActivity, profile
 
-from sglang.srt.observability.profile_utils import (
-    export_cuda_graph_capture_trace,
-    graph_capture_profile_dir,
+from sglang.srt.environ import envs
+from sglang.srt.observability.profiling_session import (
+    MemoryProfile,
+    ProfilingSession,
+    TorchProfile,
+    resolve_torch_activities,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -30,81 +28,112 @@ class CaptureProfileOptions:
     get_trace_tag: Callable[[], Optional[str]]
 
 
-def create_cuda_capture_profile(options: CaptureProfileOptions):
-    if options.per_shape:
-        # SGLANG_GRAPH_BATCH_CAPTURE: the profiler is stepped once per
-        # captured shape (see FullCudaGraphBackend.capture_one), so
-        # on_trace_ready writes one chrome trace per shape.
-        rank = get_parallel().tp_rank
+@dataclass(frozen=True)
+class GraphCaptureProfileConfig:
+    supports_per_shape: bool = True
+    export_trace: bool = True
+    qualify_runner_name: bool = False
+    snapshot: str | None = None
+    snapshot_in_trace_dir: bool = False
+    device_time_key: str | None = None
+    cpu_time_key: str = "cpu_time_total"
+    row_limit: int | None = 10
+
+
+class GraphCaptureProfile(ProfilingSession):
+    def __init__(self, options, platform):
+        self.config = config = platform.get_graph_capture_profile_config()
+        parallel = get_parallel()
+        rank = parallel.tp_rank
         runner_name = options.runner_name
-        trace_dir = graph_capture_profile_dir()
-        os.makedirs(trace_dir, exist_ok=True)
+        if config.qualify_runner_name:
+            # Replicas can share an output directory and have the same TP rank.
+            runner_name += f"-DP-{parallel.dp_rank or 0}"
+            if parallel.pp_size > 1:
+                runner_name += f"-PP-{parallel.pp_rank}"
+        trace_dir = Path(envs.SGLANG_TORCH_PROFILER_DIR.get()) / "graph_capture_profile"
+        self.snapshot_path = None
+        self.per_shape = options.per_shape and config.supports_per_shape
 
         def on_trace_ready(prof):
             tag = options.get_trace_tag()
             if tag is None:
-                # Reachable only if a subclass overrides _capture_one_stream
-                # without tagging; exporting would collide every flush on
-                # one name.
                 logger.warning(
-                    "%s: capture trace flushed with no shape tag; skipping "
-                    "export. A subclass likely overrides _capture_one_stream "
-                    "without calling _set_profile_trace_tag.",
+                    "%s: capture trace flushed with no shape tag; skipping export",
                     runner_name,
                 )
                 return
-            trace_file = os.path.join(
-                trace_dir, f"{runner_name}_{tag}_rank{rank}.json.gz"
+            trace_path = trace_dir / f"{runner_name}_{tag}_rank{rank}.json.gz"
+            platform.export_torch_profiler_trace(prof, str(trace_path))
+            logger.info("Saved trace for %s to %s", tag, trace_path)
+
+        kwargs = {"record_shapes": True}
+        if self.per_shape:
+            # The graph backend steps over two dummy runs and one capture.
+            kwargs.update(
+                schedule=torch.profiler.schedule(wait=2, warmup=0, active=1, repeat=0),
+                with_stack=True,
+                with_flops=True,
+                profile_memory=True,
+                on_trace_ready=on_trace_ready,
             )
-            prof.export_chrome_trace(trace_file)
-            logger.info(f"Saved trace for {tag} to {trace_file}")
-
-        profile_context = profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-            # Schedule: wait=2 (skip 2 dummy runs), warmup=0, active=1
-            # (capture run); repeat=0 repeats the cycle so each captured
-            # shape gets its own trace.
-            schedule=torch.profiler.schedule(wait=2, warmup=0, active=1, repeat=0),
-            record_shapes=True,
-            with_stack=True,
-            with_flops=True,
-            profile_memory=True,
-            on_trace_ready=on_trace_ready,
+        self.trace_path = (
+            trace_dir / f"cuda_graph_capture-{runner_name}-TP-{rank}.json.gz"
+            if config.export_trace and envs.SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE.get()
+            else None
         )
-    else:
-        # a single unscheduled pass over the whole
-        # capture. The combined trace (if any) is exported in
-        # finish_cuda_capture_profile via export_cuda_graph_capture_trace,
-        # gated by SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE.
-        profile_context = profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-            record_shapes=True,
+
+        activities = resolve_torch_activities(
+            platform.get_torch_profiler_activities(), None
         )
-    torch.cuda.memory._record_memory_history()
-    return profile_context
+        self.torch = TorchProfile(
+            platform,
+            activities,
+            output_dir=str(trace_dir),
+            graph_capture=True,
+            **kwargs,
+        )
+        inners = [self.torch]
+        if config.snapshot is not None:
+            history = platform.memory_history()
+            if history is not None:
+                snapshot = config.snapshot.format(runner_name=runner_name, tp_rank=rank)
+                self.snapshot_path = (
+                    trace_dir / snapshot
+                    if config.snapshot_in_trace_dir
+                    else Path(snapshot)
+                )
+                inners.append(MemoryProfile(history, self.snapshot_path))
+        super().__init__(inners)
+
+    def step(self):
+        if self.per_shape:
+            self.torch.torch_profiler.step()
+
+    def finish(self):
+        config = self.config
+        profiler = self.torch.torch_profiler
+        if config.device_time_key is not None:
+            averages = profiler.key_averages(group_by_input_shape=True)
+            table_kwargs = {"row_limit": config.row_limit} if config.row_limit else {}
+            device = config.device_time_key.removeprefix("self_").split("_", 1)[0]
+            logger.info(
+                "Sorted by %s Time:\n%s\n\nSorted by CPU Time:\n%s",
+                device.upper(),
+                averages.table(sort_by=config.device_time_key, **table_kwargs),
+                averages.table(sort_by=config.cpu_time_key, **table_kwargs),
+            )
+        if self.snapshot_path is not None:
+            logger.info("Memory usage is saved to %s", self.snapshot_path)
+        if self.trace_path is not None:
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+            self.torch.platform.export_torch_profiler_trace(
+                profiler, str(self.trace_path)
+            )
+            logger.info("Graph capture trace saved to %s", self.trace_path)
 
 
-def finish_cuda_capture_profile(options: CaptureProfileOptions, prof_context):
-    torch.cuda.memory._dump_snapshot("cuda_graph_runner_memory_usage.pickle")
-    torch.cuda.memory._record_memory_history(enabled=None)
-    log_message = (
-        "Sorted by CUDA Time:\n"
-        + prof_context.key_averages(group_by_input_shape=True).table(
-            sort_by="cuda_time_total", row_limit=10
-        )
-        + "\n\nSorted by CPU Time:\n"
-        + prof_context.key_averages(group_by_input_shape=True).table(
-            sort_by="cpu_time_total", row_limit=10
-        )
-        + "\n\nMemory Usage is saved to cuda_graph_runner_memory_usage.pickle\n"
-    )
-    logger.info(log_message)
+def create_capture_profile(options: CaptureProfileOptions) -> GraphCaptureProfile:
+    from sglang.srt.platforms import current_platform
 
-    # single-trace export for the whole capture pass; no-op unless
-    # SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE is set. In per-bs mode
-    # (SGLANG_GRAPH_BATCH_CAPTURE) that env is unset, so this stays a no-op
-    # and the per-bs on_trace_ready handles export instead.
-    export_cuda_graph_capture_trace(
-        prof_context,
-        runner_name=options.runner_name,
-    )
+    return GraphCaptureProfile(options, current_platform)

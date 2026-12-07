@@ -1,0 +1,146 @@
+"""Shared profiling lifecycle for serving steps and graph capture."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class VendorProfileContext:
+    output_dir: str
+    cpu_group: Any
+    tp_rank: int
+    first_rank_in_node: bool
+
+
+class ProfilingSession:
+    def __init__(self, inners):
+        self.inners = inners
+        self._started = []
+
+    def start(self):
+        try:
+            for inner in self.inners:
+                inner.start()
+                self._started.append(inner)
+        except BaseException:
+            self._abort()
+            raise
+
+    def stop(self, *, export: bool = True):
+        started, self._started = self._started, []
+        first_error = None
+        for inner in started if export else reversed(started):
+            try:
+                inner.stop(export=export and first_error is None)
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+                else:
+                    logger.exception("Additional error while stopping profiling")
+        if first_error is not None:
+            raise first_error
+
+    def _abort(self):
+        try:
+            self.stop(export=False)
+        except BaseException:
+            logger.exception("Failed to clean up an interrupted profiling session")
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc_type is None:
+            self.stop()
+        else:
+            self._abort()
+
+
+class TorchProfile:
+    def __init__(
+        self,
+        platform,
+        activities,
+        *,
+        output_dir,
+        trace_path=None,
+        graph_capture=False,
+        cpu_group=None,
+        **options,
+    ):
+        self.platform = platform
+        self.trace_path = trace_path
+        self.graph_capture = graph_capture
+        self.cpu_group = cpu_group
+        self.activities = activities
+        self.output_dir = output_dir
+        self.options = options
+        self.torch_profiler = None
+
+    def start(self):
+        if (
+            self.trace_path is not None
+            or self.options.get("on_trace_ready") is not None
+        ):
+            Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+        self._export_trace = True
+        options = self.options
+        if (on_trace_ready := options.get("on_trace_ready")) is not None:
+            # A scheduled profiler can flush its current cycle from stop().
+            def export_completed_cycle(profiler):
+                if self._export_trace:
+                    on_trace_ready(profiler)
+
+            options = {**options, "on_trace_ready": export_completed_cycle}
+        self.torch_profiler = self.platform.create_torch_profiler(
+            activities=self.activities,
+            output_dir=self.output_dir,
+            graph_capture=self.graph_capture,
+            **options,
+        )
+        self.torch_profiler.start()
+
+    def stop(self, *, export):
+        self._export_trace = export
+        self.platform.stop_torch_profiler(
+            self.torch_profiler, graph_capture=self.graph_capture, export=export
+        )
+        if export and self.trace_path is not None:
+            self.platform.export_torch_profiler_trace(
+                self.torch_profiler, self.trace_path
+            )
+        if export and not self.graph_capture:
+            torch.distributed.barrier(self.cpu_group)
+
+
+class MemoryProfile:
+    def __init__(self, history, snapshot_path):
+        self.history = history
+        self.snapshot_path = snapshot_path
+
+    def start(self):
+        self.dump_snapshot = self.history.__enter__()
+
+    def stop(self, *, export):
+        try:
+            if export:
+                path = Path(self.snapshot_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self.dump_snapshot(str(path))
+        finally:
+            self.history.__exit__(None, None, None)
+
+
+def resolve_torch_activities(activity_map, requested):
+    if requested is None:
+        requested = ["CPU", "GPU"] if "GPU" in activity_map else ["CPU"]
+    return list(dict.fromkeys(activity_map[name] for name in requested))

@@ -149,6 +149,15 @@ class MetalTorchProfiler:
             logger.info("Metal trace saved to: %s", final_path)
 
 
+def create_metal_torch_profiler(cpu_profiler_factory=None) -> MetalTorchProfiler:
+    if use_mlx():
+        return MetalTorchProfiler(start_metal_capture=MetalCaptureProfiler.start_mlx)
+    return MetalTorchProfiler(
+        start_metal_capture=MetalCaptureProfiler.start_mps,
+        torch_profiler=cpu_profiler_factory() if cpu_profiler_factory else None,
+    )
+
+
 def apply_metal_profiler_patches() -> None:
     if getattr(torch.profiler.profile, "_sglang_metal_patched", False):
         return
@@ -160,24 +169,16 @@ def apply_metal_profiler_patches() -> None:
         if not _has_cuda_activity(activities):
             return original_profile(*args, **kwargs)
 
-        if use_mlx():
-            return MetalTorchProfiler(
-                start_metal_capture=MetalCaptureProfiler.start_mlx
-            )
-
         torch_activities = [
             activity for activity in activities if not _is_cuda_activity(activity)
         ]
-        torch_profiler = None
-        if torch_activities:
-            patched_args, patched_kwargs = _replace_activities(
-                args, kwargs, torch_activities
-            )
-            torch_profiler = original_profile(*patched_args, **patched_kwargs)
-
-        return MetalTorchProfiler(
-            start_metal_capture=MetalCaptureProfiler.start_mps,
-            torch_profiler=torch_profiler,
+        if not torch_activities:
+            return create_metal_torch_profiler()
+        patched_args, patched_kwargs = _replace_activities(
+            args, kwargs, torch_activities
+        )
+        return create_metal_torch_profiler(
+            lambda: original_profile(*patched_args, **patched_kwargs)
         )
 
     profile._sglang_metal_patched = True
