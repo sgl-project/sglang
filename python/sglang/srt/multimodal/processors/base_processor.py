@@ -843,7 +843,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         frame_count_limit,
                         audio_sample_rate,
                         discard_alpha_channel,
-                        **self._load_single_item_kwargs(),
+                        **self._load_single_item_kwargs(modality),
                     )
                 )
                 task_info.append((modality, data, frame_count_limit))

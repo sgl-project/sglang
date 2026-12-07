@@ -252,14 +252,14 @@ class MultimodalProcessorMixin:
         raise error from cause
 
     def _load_single_item_kwargs(
-        self, video_decode_device: Optional[str] = None
+        self, modality: Modality, video_decode_device: Optional[str] = None
     ) -> dict[str, Any]:
         # Legacy loader overrides predate these arguments, so only non-default
-        # choices are sent.
+        # choices are sent, and only for the modality that uses them.
         kwargs: dict[str, Any] = {}
-        if video_decode_device is not None:
+        if modality == Modality.VIDEO and video_decode_device is not None:
             kwargs["video_decode_device"] = video_decode_device
-        if self.image_decode_backend != "pil":
+        if modality == Modality.IMAGE and self.image_decode_backend != "pil":
             kwargs["image_decode_backend"] = self.image_decode_backend
         return kwargs
 
@@ -312,7 +312,7 @@ class MultimodalProcessorMixin:
             )
             return futures
 
-        load_kwargs = self._load_single_item_kwargs(video_decode_device)
+        load_kwargs = self._load_single_item_kwargs(modality, video_decode_device)
         for idx, data in enumerate(data_list):
             logger.debug(
                 "[_submit_mm_data_loading_tasks_simple] submit load task: "

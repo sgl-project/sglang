@@ -434,6 +434,36 @@ class TestTorchCodecImageBackend(CustomTestCase):
         )
         self.assertIsInstance(future.result(), torch.Tensor)
 
+    def test_legacy_loader_overrides_still_load_other_modalities(self):
+        """Overrides without **kwargs must not get image-only loader kwargs."""
+
+        class _LegacyProcessor(_TensorStubProcessor):
+            @classmethod
+            def _load_single_item(
+                cls,
+                data,
+                modality,
+                frame_count_limit=None,
+                audio_sample_rate=None,
+                discard_alpha_channel=True,
+            ):
+                return modality
+
+        processor = object.__new__(_LegacyProcessor)
+        processor.image_decode_backend = "torchcodec"
+        processor.io_executor = concurrent.futures.ThreadPoolExecutor(1)
+        self.addCleanup(processor.io_executor.shutdown)
+
+        for modality in (Modality.VIDEO, Modality.AUDIO):
+            with self.subTest(modality.name):
+                [(_, _, future)] = processor._submit_mm_data_loading_tasks_simple(
+                    [b"data"],
+                    modality,
+                    audio_sample_rate=None,
+                    discard_alpha_channel=True,
+                )
+                self.assertEqual(future.result(), modality)
+
 
 if __name__ == "__main__":
     unittest.main()
