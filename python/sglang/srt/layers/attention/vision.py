@@ -16,7 +16,7 @@ from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
-from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -26,7 +26,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     get_device_capability,
     is_cpu,
     is_cuda,
@@ -36,6 +35,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
@@ -104,7 +104,7 @@ from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
 from sglang.srt.layers.utils.common import add_prefix
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 # === Vision Encoder === #
 FLASHINFER_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
@@ -1316,6 +1316,8 @@ class VisionAttention(nn.Module):
         self.workspace_buffer = workspace_buffer
         self.aux_stream = aux_stream
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()] if aux_stream else []
+        # read once: forward runs per layer, and this setting is fixed for the server
+        self._rl_on_policy_target = self._uses_rl_on_policy_target()
 
         self.window_size = window_size
         if use_sink:
@@ -1489,7 +1491,7 @@ class VisionAttention(nn.Module):
         if x.dim() == 2:
             x = x.unsqueeze(0)
         assert x.dim() == 3, x.shape
-        if position_embeddings is not None and self._uses_rl_on_policy_target():
+        if position_embeddings is not None and self._rl_on_policy_target:
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"
                 f"but got {type(position_embeddings)}, change if needed"
@@ -1557,10 +1559,11 @@ class VisionAttention(nn.Module):
         if cos is not None and sin is not None:
             original_q_shape = q.shape
             original_k_shape = k.shape
-
-            # [total_tokens, head, head_size] for q / [total_tokens, kv_head, head_size] for k
-            q = q.view(-1, head, self.head_size)
-            k = k.view(-1, kv_head, self.head_size)
+            # 3-D q/k are already [total_tokens, head, head_size]; views would only add host time
+            needs_view = q.dim() != 3
+            if needs_view:
+                q = q.view(-1, head, self.head_size)
+                k = k.view(-1, kv_head, self.head_size)
 
             if cos.size(-1) * 2 == self.head_size:
                 cos = torch.cat([cos, cos], dim=-1)
@@ -1579,8 +1582,9 @@ class VisionAttention(nn.Module):
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)
-            q = q.view(original_q_shape)
-            k = k.view(original_k_shape)
+            if needs_view:
+                q = q.view(original_q_shape)
+                k = k.view(original_k_shape)
 
         if q.dim() == 4:
             # [b, s, head, head_size] --> [b * s, head, head_size]
