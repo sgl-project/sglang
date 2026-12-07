@@ -9,6 +9,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
 from sglang.multimodal_gen.runtime.layers.attention.ulysses_fp8_exchange import (
     request_wants_fp8_exchange,
+    set_high_precision_comm,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     set_forward_context,
@@ -26,12 +27,17 @@ class TestUlyssesCommQuantization(unittest.TestCase):
             SamplingParams(prompt="p", ulysses_comm_quantization="fp8", quality="exact")
 
     def test_request_switch(self):
+        self.addCleanup(set_high_precision_comm, False)
         self.assertFalse(request_wants_fp8_exchange())
         for value, wanted in ((None, False), ("fp8", True)):
             batch = SimpleNamespace(
                 sampling_params=SimpleNamespace(ulysses_comm_quantization=value)
             )
             with set_forward_context(0, None, forward_batch=batch):
+                self.assertEqual(request_wants_fp8_exchange(), wanted)
+                set_high_precision_comm(True)
+                self.assertFalse(request_wants_fp8_exchange())
+                set_high_precision_comm(False)
                 self.assertEqual(request_wants_fp8_exchange(), wanted)
         with set_forward_context(0, None):
             self.assertFalse(request_wants_fp8_exchange())

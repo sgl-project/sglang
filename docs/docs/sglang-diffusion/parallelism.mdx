@@ -168,7 +168,8 @@ operands. This changes the output, so it is an explicit opt-in that
 `quality="exact"` rejects; it pays off where the exchange is slow, on PCIe
 groups and across nodes, and costs time on NVLink, where it also gives up the
 pipelined exchange. It applies to the dense Ulysses path; a backend that takes
-the exchange in its own format keeps that format.
+the exchange in its own format keeps that format. High-precision steps of a
+`step_precision` request keep the 16-bit exchange.
 
 On two RTX PRO 6000 GPUs over PCIe, one Wan2.1 14B 480p attention layer on
 cuDNN SDPA took 40 ms instead of 52 ms; with NCCL sent over TCP loopback as a

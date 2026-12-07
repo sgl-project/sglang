@@ -26,8 +26,19 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
+# Set by the denoising stage on high-precision steps of a step_precision request.
+_HIGH_PRECISION_COMM = False
+
+
+def set_high_precision_comm(enabled: bool) -> None:
+    global _HIGH_PRECISION_COMM
+    _HIGH_PRECISION_COMM = enabled
+
+
 def request_wants_fp8_exchange() -> bool:
     """Whether the request of this forward pass asked for FP8 Ulysses exchanges."""
+    if _HIGH_PRECISION_COMM:
+        return False
     context = get_forward_context_or_none()
     batch = None if context is None else context.forward_batch
     sampling_params = getattr(batch, "sampling_params", None)
