@@ -190,13 +190,14 @@ them:
 - Attention sinks at a head dimension other than 64, or together with
   `--page-size 1`.
 - A nonzero attention logit soft cap at a head dimension other than 128 or 256.
-- Bidirectional image-block attention (multimodal Gemma 3 and Gemma 4) together
-  with `--page-size 1`.
+- Multimodal Gemma 3 together with `--page-size 1`, which loses the
+  bidirectional image-block mask. Gemma 4 takes `triton` on XPU regardless.
 - `--page-size 1` together with CUDA graph capture.
 - `--enable-unified-memory` or `--enable-page-major-kv-layout`.
 - Grok's attention temperature scaling.
 
-Naming `intel_xpu` explicitly still forces it.
+Naming `intel_xpu` explicitly still forces it. `--enable-deterministic-inference`
+picks a backend earlier, but applies the same list.
 
 To run the vision encoder and the language model of a multimodal model as separate servers, see [EPD disaggregation on Intel XPU](/docs/advanced_features/epd_disaggregation#intel-xpu).
 

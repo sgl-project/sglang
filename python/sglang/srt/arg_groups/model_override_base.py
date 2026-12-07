@@ -423,17 +423,10 @@ _SOFT_CAP_WITHOUT_CONFIG_ARCHS = frozenset(
     {"Grok1ForCausalLM", "Grok1ModelForCausalLM"}
 )
 
-# The archs whose prepare_attn_masks hands the XPU backend per-token image-block
-# ids: gemma3_mm.py, gemma4_mm.py (and its Gemma4Unified subclass) and
-# gemma4_diffusion.py, which calls Gemma4's.
-_BIDIRECTIONAL_IMAGE_BLOCK_ARCHS = frozenset(
-    {
-        "Gemma3ForConditionalGeneration",
-        "Gemma4ForConditionalGeneration",
-        "Gemma4UnifiedForConditionalGeneration",
-        "DiffusionGemmaForBlockDiffusion",
-    }
-)
+# gemma3_mm.py and gemma4_mm.py both hand the XPU backend per-token image-block
+# ids from prepare_attn_masks, but _gemma4_overrides declares triton for every
+# Gemma 4 arch before this pass runs, so only Gemma 3 reaches the check.
+_BIDIRECTIONAL_IMAGE_BLOCK_ARCHS = frozenset({"Gemma3ForConditionalGeneration"})
 
 
 def _standalone_hf_quant_config(model_config) -> dict:
@@ -450,7 +443,11 @@ def _standalone_hf_quant_config(model_config) -> dict:
     import os
 
     path = model_config.model_path
-    if os.path.isdir(path):
+    # Local-vs-repo split as _parse_quant_hf_config makes it: a local path that is
+    # a file, such as a .gguf checkpoint, must not reach try_to_load_from_cache,
+    # whose repo-id check raises HFValidationError. The join below then names a
+    # path under a file, which open reports as the OSError this already handles.
+    if os.path.exists(path):
         candidate = os.path.join(path, "hf_quant_config.json")
     else:
         from huggingface_hub import try_to_load_from_cache

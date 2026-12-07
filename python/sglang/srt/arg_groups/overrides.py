@@ -43,6 +43,7 @@ from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
+    intel_xpu_serves_model,
     is_attention_backend_not_set,
     mamba_extra_buffer_of,
     model_config_of,
@@ -1232,6 +1233,23 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
         return False
 
 
+def _deterministic_intel_xpu_serves_model(view: Any) -> bool:
+    """Whether the intel_xpu kernels serve this config (see
+    `intel_xpu_serves_model`). MLA, speculative decoding and configs that cannot
+    be read take triton, as the non-deterministic default does."""
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if use_mla_backend(view) or view.speculative_algorithm is not None:
+        return False
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        return intel_xpu_serves_model(view, model_config_of(view))
+    except Exception:
+        return False
+
+
 def _deterministic_flashinfer_serves_head_dims(view: Any) -> bool:
     """Whether flashinfer's FA2 prefill handles the model's head dims (see
     `flashinfer_fa2_serves_head_dims`). Unknown configs keep flashinfer."""
@@ -1357,8 +1375,13 @@ def _deterministic_attention_backend(view: Any) -> dict:
     if view.attention_backend is None:
         # User didn't specify attention backend, fallback based on GPU architecture
         if get_platform().is_xpu:
-            # fa3 and flashinfer have no XPU kernels.
-            backend = "intel_xpu"
+            # fa3 and flashinfer have no XPU kernels, so the choice is intel_xpu
+            # where its kernels serve the config and triton everywhere else. This
+            # pass runs before _attention_backend_default, so the capability guard
+            # has to be applied here too.
+            backend = (
+                "intel_xpu" if _deterministic_intel_xpu_serves_model(view) else "triton"
+            )
         elif get_platform().is_hip:
             backend = "triton"
         elif get_platform().is_sm100 or get_platform().is_sm120:

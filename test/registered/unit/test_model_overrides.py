@@ -22,6 +22,7 @@ from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
+from sglang.srt.arg_groups.model_overrides import gemma4 as gemma4_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     _attention_backend_default,
@@ -2313,7 +2314,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             dtype=dtype,
             hf_quant_config={} if hf_quant_config is None else hf_quant_config,
             # The standalone-hf_quant_config.json probe reads these; the default
-            # is a repo id that is neither a directory nor in the HF cache.
+            # is a repo id that is neither a local path nor in the HF cache.
             model_path=model_path,
             revision=None,
             # Sharding math as ModelConfig does it, so a guard reading the wrong
@@ -2586,11 +2587,10 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         )
 
     def test_compressed_tensors_fp8_kv_under_auto_keeps_triton(self):
-        # ModelConfig.hf_quant_config holds only hf_config.quantization_config,
-        # so a checkpoint declaring FP8 KV under compression_config (or a
-        # multimodal text_config) left the guard blind while get_quant_config
-        # still resolved an fp8 pool through resolve_checkpoint_quant_spec and
-        # prefill raised "fp8 KV cache requires k_descale and v_descale".
+        # resolve_checkpoint_quant_spec also reads compression_config and a
+        # multimodal text_config, so FP8 KV declared in either still reaches
+        # configure_kv_cache_dtype and prefill raises "fp8 KV cache requires
+        # k_descale and v_descale".
         kv_cache_scheme = {
             "type": "float",
             "num_bits": 8,
@@ -2692,9 +2692,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         )
 
     def test_gqa_group_uses_attention_tp_size(self):
-        # Attention shards over tp_size // attn_dp_size // attn_cp_size, so
-        # dividing by tp_size understated the per-rank GQA group: tp 2 with
-        # attn_dp 2 leaves attention un-sharded at 32 q heads over 1 KV head.
+        # Attention shards over tp_size // attn_dp_size // attn_cp_size, so tp 2
+        # with attn_dp 2 leaves attention un-sharded at 32 q heads over 1 KV head.
         wide = dict(q_heads=32, kv_heads=1)
         for name, parallel in {
             "attention DP": dict(tp_size=2, attn_dp_size=2),
@@ -2728,9 +2727,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         self.assertEqual(self._default(), "intel_xpu")
 
     def test_attention_sinks_with_page_size_1_keep_triton(self):
-        # The sink head-dim clause and the page_size 1 clause each admitted this
-        # config on its own, but page_size 1 routes through mha_fwd_nopage, which
-        # takes no sink pointer: "No-page attention does not support sink logits".
+        # page_size 1 routes through mha_fwd_nopage, which takes no sink pointer:
+        # "No-page attention does not support sink logits".
         self.assertEqual(
             self._default(page_size=1, model_config=self._model_config(64, sinks=True)),
             "triton",
@@ -2765,9 +2763,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         self.assertEqual(self._default(), "intel_xpu")
 
     def test_swa_gqa_group_counts_toward_the_limit(self):
-        # The guard measured only the full-attention ratio, so a hybrid-SWA
-        # checkpoint whose sliding layers have their own head counts could hand
-        # the decode dispatch a group above 16.
+        # A hybrid-SWA checkpoint's sliding layers can carry their own head
+        # counts and reach the same decode dispatch as the full-attention ones.
         limit = base_module._INTEL_XPU_MAX_Q_GROUP_SIZE
         cases = {
             "full 16, swa 16": (dict(q_heads=limit, kv_heads=1), "intel_xpu"),
@@ -2806,10 +2803,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         self.assertEqual(self._default(model_config=model_config), "triton")
 
     def test_logit_soft_cap_outside_head_dim_128_256_keeps_triton(self):
-        # Gemma2ForCausalLM at head_dim 64 with attn_logit_softcapping 50.0 was
-        # admitted by the paged head-dim clause and then raised inside
-        # torch.ops.sgl_kernel.fwd: "logit soft-cap is only compiled for head_dim
-        # 128 and 256". That limit holds on the paged and no-page kernels alike.
+        # torch.ops.sgl_kernel.fwd raises "logit soft-cap is only compiled for
+        # head_dim 128 and 256", on the paged and no-page kernels alike.
         for head_dim in base_module._INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
             expected = (
                 "intel_xpu"
@@ -2852,11 +2847,10 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         )
 
     def test_bidirectional_image_blocks_with_page_size_1_keep_triton(self):
-        # Gemma3ForConditionalGeneration image prefill hands the backend
-        # bidirectional_block_ids, and flash_attn_with_kvcache gathers page_size 1
-        # into the no-page varlen kernel, which carries no block mask:
-        # "bidirectional_block_ids (bidirectional-block mask) requires page_size
-        # > 1". origin/main picked triton here and served the request.
+        # prepare_attn_masks hands the backend bidirectional_block_ids, and
+        # flash_attn_with_kvcache gathers page_size 1 into the no-page varlen
+        # kernel, which carries no block mask: "bidirectional_block_ids
+        # (bidirectional-block mask) requires page_size > 1".
         for architecture in sorted(base_module._BIDIRECTIONAL_IMAGE_BLOCK_ARCHS):
             with self.subTest(architecture):
                 self.assertEqual(
@@ -2911,6 +2905,96 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             ),
             "intel_xpu",
         )
+
+    def test_local_checkpoint_file_path_stays_eligible(self):
+        # try_to_load_from_cache validates its first argument as a repo id and
+        # raises HFValidationError on a path, so a local single-file checkpoint
+        # such as .gguf must not reach it.
+        with tempfile.TemporaryDirectory() as model_dir:
+            gguf = os.path.join(model_dir, "model.gguf")
+            with open(gguf, "wb") as f:
+                f.write(b"GGUF")
+            self.assertEqual(
+                self._default(model_config=self._model_config(model_path=gguf)),
+                "intel_xpu",
+            )
+
+    def test_gemma4_takes_triton_before_this_pass(self):
+        # _gemma4_overrides declares triton for every Gemma 4 arch on XPU, so
+        # they never reach the bidirectional-block check.
+        for architecture in (
+            "Gemma4ForConditionalGeneration",
+            "Gemma4ForCausalLM",
+            "Gemma4UnifiedForConditionalGeneration",
+            "DiffusionGemmaForBlockDiffusion",
+        ):
+            with self.subTest(architecture):
+                self.assertNotIn(
+                    architecture, base_module._BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
+                )
+                self.assertEqual(
+                    gemma4_module._gemma4_default_attention_backend(
+                        architecture == "DiffusionGemmaForBlockDiffusion"
+                    ),
+                    "triton",
+                )
+
+    def test_deterministic_inference_applies_the_same_guard(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        # This pass fills the backend before _attention_backend_default runs, so
+        # an unserved config would otherwise reach the kernel through it.
+        cases = {
+            "served": (self._model_config(), "auto", False, "intel_xpu"),
+            "soft cap at head_dim 64": (
+                self._model_config(
+                    64, architecture="Gemma2ForCausalLM", attn_logit_softcapping=50.0
+                ),
+                "auto",
+                False,
+                "triton",
+            ),
+            "fp8 kv cache": (self._model_config(), "fp8_e4m3", False, "triton"),
+            "mla": (self._model_config(), "auto", True, "triton"),
+        }
+        for name, (model_config, kv_cache_dtype, use_mla, expected) in cases.items():
+            view = ResolvedView(
+                SimpleNamespace(
+                    enable_deterministic_inference=True,
+                    attention_backend=None,
+                    prefill_attention_backend=None,
+                    decode_attention_backend=None,
+                    speculative_algorithm=None,
+                    model_path=model_config.model_path,
+                    kv_cache_dtype=kv_cache_dtype,
+                    tp_size=1,
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                    page_size=None,
+                    uses_mamba_radix_cache=False,
+                    mamba_radix_cache_strategy="auto",
+                    enable_unified_memory=False,
+                    enable_page_major_kv_layout=False,
+                    cuda_graph_config=self._graph_config(),
+                )
+            )
+            with (
+                self.subTest(name),
+                override_platform(**self.XPU),
+                patch(
+                    "sglang.srt.arg_groups.overrides.model_config_of",
+                    return_value=model_config,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.use_mla_backend",
+                    return_value=use_mla,
+                ),
+            ):
+                self.assertEqual(
+                    _deterministic_attention_backend(view),
+                    {"attention_backend": expected},
+                )
 
     def test_explicit_backend_is_not_overridden(self):
         # The eligibility guard only picks a default; an explicit intel_xpu
