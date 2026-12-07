@@ -1142,6 +1142,43 @@ def test_kimi_k3_rank_uses_ready_and_raw_images_after_a_partial_cache_hit():
     torch.testing.assert_close(features, expected)
 
 
+@pytest.mark.parametrize("keep_on_device", [False, True])
+def test_kimi_k3_artifact_hash_oom_reuses_resized_pixels(keep_on_device):
+    processor = object.__new__(KimiK3ImageProcessor)
+    processor._feature_transport = SimpleNamespace(
+        keep_mm_features_on_device=keep_on_device
+    )
+    host = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    feature = Mock(device=torch.device("cuda"))
+    feature.cpu.return_value = host
+    key = "sha256:" + "01" * 32
+
+    def hash_feature(*, feature, namespace):
+        if feature.device.type == "cuda":
+            raise torch.OutOfMemoryError("GPU hash scratch")
+        return resolve_multimodal_item_hash(feature=feature, namespace=namespace)
+
+    with patch(
+        "sglang.srt.multimodal.processors.kimi_k3.resolve_multimodal_item_hash",
+        side_effect=hash_feature,
+    ):
+        artifact = processor._make_artifact(
+            content_digest="sha256:" + "ab" * 32,
+            artifact_key=key,
+            original_size=(2, 2),
+            grid_thw=(1, 1, 1),
+            feature=feature,
+            resize_config=dict(
+                num_tokens=1, new_width=2, new_height=2, pad_width=0, pad_height=0
+            ),
+        )
+    feature.cpu.assert_called_once_with()
+    assert artifact.feature is (feature if keep_on_device else host)
+    assert artifact.feature_hash == resolve_multimodal_item_hash(
+        feature=host, namespace=key
+    )
+
+
 def test_kimi_k3_artifact_and_data_item_share_hash_resolution():
     processor = object.__new__(KimiK3ImageProcessor)
     processor.mm_tokens = SimpleNamespace(image_token_id=99)

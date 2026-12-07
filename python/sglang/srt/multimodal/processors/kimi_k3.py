@@ -707,9 +707,21 @@ class KimiK3ImageProcessor(
     ) -> KimiK3ImagePreprocessArtifact:
         """Freeze one image's prompt-independent preprocessing result."""
         # Use the same feature-hash contract as MultimodalDataItem.
-        feature_hash = resolve_multimodal_item_hash(
-            feature=feature, namespace=artifact_key
-        )
+        try:
+            feature_hash = resolve_multimodal_item_hash(
+                feature=feature, namespace=artifact_key
+            )
+        except RuntimeError as error:
+            if feature.device.type != "cuda" or not is_cuda_out_of_memory(error):
+                raise
+            # CPU and GPU use the same typed BLAKE3 identity. Keep the resized
+            # pixels and retry only the hash whose GPU scratch allocation failed.
+            host_feature = feature.cpu()
+            feature_hash = resolve_multimodal_item_hash(
+                feature=host_feature, namespace=artifact_key
+            )
+            if not self.keep_mm_features_on_device:
+                feature = host_feature
         if not self.keep_mm_features_on_device and feature.device.type != "cpu":
             feature = feature.cpu()
         return KimiK3ImagePreprocessArtifact(
