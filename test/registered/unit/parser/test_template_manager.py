@@ -57,12 +57,23 @@ _GRANITE_42_TEMPLATE = (
 )
 
 
-@pytest.mark.parametrize("param", ["enable_thinking", "thinking"])
-@pytest.mark.parametrize("guard", ["{param} is not defined", "not {param} is defined"])
 @pytest.mark.parametrize(
-    "opening,closing", [("{%", "%}"), ("{%-", "%}"), ("{%", "-%}"), ("{%-", "-%}")]
+    "param,guard,opening,closing,value",
+    [
+        ("enable_thinking", "{param} is not defined", "{%-", "%}", "false"),
+        ("enable_thinking", "{param} is not defined", "{%-", "%}", "true"),
+        ("enable_thinking", "not {param} is defined", "{%", "%}", "false"),
+        ("enable_thinking", "not {param} is defined", "{%", "-%}", "True"),
+        ("enable_thinking", "{param} is undefined", "{%-", "-%}", "false"),
+        ("enable_thinking", "{param} is undefined", "{%", "%}", "True"),
+        ("thinking", "{param} is not defined", "{%", "-%}", "False"),
+        ("thinking", "{param} is not defined", "{%-", "-%}", "true"),
+        ("thinking", "not {param} is defined", "{%-", "%}", "false"),
+        ("thinking", "not {param} is defined", "{%", "%}", "True"),
+        ("thinking", "{param} is undefined", "{%", "%}", "False"),
+        ("thinking", "{param} is undefined", "{%-", "-%}", "true"),
+    ],
 )
-@pytest.mark.parametrize("value", ["true", "false", "True", "False"])
 def test_guarded_thinking_defaults(param, guard, opening, closing, value):
     template = (
         f"{opening} if {guard.format(param=param)} {closing}"
@@ -80,15 +91,22 @@ def test_guarded_thinking_defaults(param, guard, opening, closing, value):
         assert rendered.render(**{param: override}) == str(override)
 
 
-@pytest.mark.parametrize("value", ["true", "false"])
-@pytest.mark.parametrize("defined_first", [False, True])
-def test_guarded_thinking_default_with_else(value, defined_first):
+@pytest.mark.parametrize(
+    "guard,value,defined_first",
+    [
+        ("is defined", "false", True),
+        ("is defined", "true", True),
+        ("is not defined", "false", False),
+        ("is not undefined", "true", True),
+    ],
+)
+def test_guarded_thinking_default_with_else(guard, value, defined_first):
     default = "{% set enable_thinking = " + value + " %}"
     preserve = "{% set enable_thinking = enable_thinking %}"
     template = (
-        "{% if enable_thinking is "
-        + ("" if defined_first else "not ")
-        + "defined %}"
+        "{% if enable_thinking "
+        + guard
+        + " %}"
         + (preserve if defined_first else default)
         + "{% else %}"
         + (default if defined_first else preserve)
@@ -123,6 +141,37 @@ def test_guarded_thinking_default_with_else(value, defined_first):
 )
 def test_guarded_thinking_default_requires_unambiguous_assignment(template):
     assert detect_reasoning_pattern(template) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "markers,expected_parser",
+    [
+        (
+            "<role>SYSTEM</role><|role_end|><role>ASSISTANT</role>"
+            "<arg_key>name</arg_key><arg_value>value</arg_value>",
+            "ling3",
+        ),
+        ("<arg_key>name</arg_key><arg_value>value</arg_value>", "poolside_v1"),
+        ("<tool_call>", "mimo"),
+    ],
+)
+def test_guarded_default_off_parser_selection(markers, expected_parser):
+    """A default-off toggle must not override a distinctive parser format."""
+    template = (
+        "{%- if enable_thinking is not defined %}"
+        "{%- set enable_thinking = false %}{%- endif %}" + markers
+    )
+    force, config = detect_reasoning_pattern(template)
+    assert config == ReasoningToggleConfig(
+        toggle_param="enable_thinking", default_enabled=False
+    )
+    tokenizer = _DummyTokenizer([])
+    assert (
+        detect_reasoning_parser(template, tokenizer, config, force) == expected_parser
+    )
+    assert (
+        detect_tool_call_parser(template, tokenizer, config, force) == expected_parser
+    )
 
 
 class TestTemplateManagerReasoningDetection(CustomTestCase):

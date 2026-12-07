@@ -158,19 +158,23 @@ def _get_guarded_toggle_default(
         if not isinstance(node, jinja2.nodes.If) or node.elif_:
             continue
         test = node.test
-        missing_branch = node.else_
-        if isinstance(test, jinja2.nodes.Not):
+        negated = isinstance(test, jinja2.nodes.Not)
+        if negated:
             test = test.node
-            missing_branch = node.body
         if not (
             isinstance(test, jinja2.nodes.Test)
-            and test.name == "defined"
+            and test.name in ("defined", "undefined")
             and isinstance(test.node, jinja2.nodes.Name)
             and test.node.name == param
         ):
             continue
+        missing_branch = (
+            node.body if (test.name == "undefined") != negated else node.else_
+        )
         defaults = [
-            assignment for assignment in assignments if assignment in missing_branch
+            assignment
+            for assignment in assignments
+            if any(assignment is statement for statement in missing_branch)
         ]
         if len(defaults) != 1:
             continue
@@ -591,6 +595,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="nemotron_3", value="nemotron_3", predicate=_is_nemotron_3),
     DetectionRule(name="glm45", value="glm45", predicate=_is_glm_family),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
+    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
@@ -598,7 +603,6 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
-    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="qwen3", value="qwen3", predicate=_is_qwen3),
     DetectionRule(
         name="deepseek_v41", value="deepseek-v41", predicate=_is_deepseek_v41
@@ -642,11 +646,11 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="glm45", value="glm", predicate=_is_glm_family),
     DetectionRule(name="minicpm5", value="minicpm5", predicate=_is_minicpm5),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
+    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
     DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
-    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="xml_kv_tool_call", value="glm", predicate=_is_xml_kv_tool_call),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(
