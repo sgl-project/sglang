@@ -1,10 +1,4 @@
-"""Rid-addressed aborts that arrive before their request.
-
-An abort only reaches what is held when it lands, and the generate it names is a
-separate HTTP request that can come later. The process every request passes on
-its way to the scheduler (the multi-tokenizer router, or the single tokenizer
-manager) records it here and applies it when the request passes.
-"""
+"""Aborts that arrive before the request they name, applied when it passes."""
 
 import time
 from typing import Dict
@@ -13,13 +7,11 @@ from typing import Dict
 class PendingAbortTable:
     """Rids whose abort arrived before the request; each entry is one-shot."""
 
-    # Measured gap between an abort and its request passing: up to 26 s in an
-    # abort storm. An expired entry's abort is lost, as before this table.
+    # The gap from an abort to its request measured up to 26 s in an abort storm.
     TTL = 30.0
 
     def __init__(self) -> None:
-        # Insertion order is deadline order: the TTL is fixed and record()
-        # re-inserts a refreshed rid at the end.
+        # Insertion order is deadline order: fixed TTL, and record() re-inserts.
         self._deadlines: Dict[str, float] = {}
 
     def __len__(self) -> int:

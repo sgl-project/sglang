@@ -2241,8 +2241,6 @@ def _tokenized(rid):
 
 
 class TestPendingAbortReplay(CustomTestCase):
-    """An abort that reaches the router before its generate still aborts it."""
-
     @staticmethod
     def _make_router():
         router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
@@ -2257,8 +2255,7 @@ class TestPendingAbortReplay(CustomTestCase):
     @staticmethod
     @contextlib.contextmanager
     def _sched_patch():
-        # A replayed abort goes through async_sock_send, the rest through
-        # sock_send; record both in send order.
+        # Replayed aborts use async_sock_send, the rest sock_send; keep send order.
         sent = []
 
         async def async_send(sock, obj):
