@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wan2.2 encoder and EMA LightVAE decoder used by Vidu S3."""
 
+from collections import OrderedDict
 from pathlib import Path
 
 import torch
@@ -14,6 +15,7 @@ from sglang.multimodal_gen.configs.models.vaes.base import (
 )
 from sglang.multimodal_gen.configs.models.vaes.vidu_s3 import ViduS3VAEArchConfig
 from sglang.multimodal_gen.configs.models.vaes.wanvae import WanVAEConfig
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
 from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
     load_vidu_s3_vae_weights,
 )
@@ -21,6 +23,122 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+
+class TileEncodeGraphs:
+    """CUDA graphs of a single-frame tile encode, one set per tile shape.
+
+    Each window re-encodes its last decoded frame as ~35 small tiles. The eager
+    encoder is host-bound on them, and its deeper layers leave most SMs idle.
+    Replays run the same kernels, so the latents are bit-identical. Tiles
+    alternate between side streams, each with its own graphs and memory pool.
+    A shape is captured the second time it is seen; moved or replaced weights
+    drop every graph.
+    """
+
+    streams = 3
+    max_shapes = 8
+
+    def __init__(self):
+        self._reset()
+        self.disabled = False
+
+    def _reset(self):
+        self.graphs = OrderedDict()
+        self.seen = set()
+        self.weights = None
+        self.pools = None
+        self.side_streams = None
+
+    def usable(self, tensors: list[torch.Tensor]) -> bool:
+        if (
+            self.disabled
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or not all(t.is_cuda for t in tensors)
+        ):
+            return False
+        # graphs read weights by address; offload, reload or replacement moves them
+        weights = tuple(t.data_ptr() for t in tensors)
+        if weights != self.weights:
+            self._reset()
+            self.weights = weights
+        return True
+
+    def encode(self, tiles: list[torch.Tensor], run) -> list[torch.Tensor]:
+        outputs = [None] * len(tiles)
+        replays = []
+        for i, tile in enumerate(tiles):
+            entries = self._graphs(tile, run)
+            if entries is None:
+                outputs[i] = run(tile)
+            else:
+                replays.append((i, tile, entries))
+        if not replays:
+            return outputs
+        main = torch.cuda.current_stream(replays[0][1].device)
+        if self.side_streams is None:
+            self.side_streams = [
+                torch.cuda.Stream(main.device) for _ in range(self.streams)
+            ]
+        for stream in self.side_streams:
+            stream.wait_stream(main)
+        for n, (i, tile, entries) in enumerate(replays):
+            k = n % self.streams
+            graph, static_tile, output = entries[k]
+            # Allocated on the main stream, which waits for the side streams.
+            outputs[i] = torch.empty_like(output)
+            with torch.cuda.stream(self.side_streams[k]):
+                static_tile.copy_(tile)
+                graph.replay()
+                outputs[i].copy_(output)
+        for stream in self.side_streams:
+            main.wait_stream(stream)
+        return outputs
+
+    def _graphs(self, tile, run):
+        if self.disabled:
+            return None
+        key = (tuple(tile.shape), tile.dtype, tile.device)
+        entries = self.graphs.get(key)
+        if entries is None:
+            if key not in self.seen:
+                self.seen.add(key)
+                return None
+            try:
+                entries = self._capture(tile, run)
+            except Exception as e:
+                logger.warning("Vidu S3 tile encode CUDA graphs disabled: %s", e)
+                self.disabled = True
+                return None
+            self.graphs[key] = entries
+            if len(self.graphs) > self.max_shapes:
+                self.graphs.popitem(last=False)
+        self.graphs.move_to_end(key)
+        return entries
+
+    def _capture(self, tile, run):
+        device = tile.device
+        # the side-stream warmup settles lazy allocations before capture
+        warmup = torch.cuda.Stream(device)
+        warmup.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(warmup):
+            run(tile.contiguous())
+        torch.cuda.current_stream(device).wait_stream(warmup)
+        if self.pools is None:
+            self.pools = [torch.cuda.graph_pool_handle() for _ in range(self.streams)]
+        entries = []
+        for pool in self.pools:
+            static_tile = tile.clone(memory_format=torch.contiguous_format)
+            graph = torch.cuda.CUDAGraph()
+            # thread_local: the MP4 writer thread may use CUDA during capture
+            with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
+                output = run(static_tile)
+            entries.append((graph, static_tile, output))
+        return entries
 
 
 class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
@@ -77,19 +195,43 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             self.register_buffer(f"{side}_inv_std", 1 / std, persistent=False)
         if unused:
             raise ValueError(f"Unused Vidu S3 VAE weights: {sorted(unused)}")
+        self.tile_graphs = TileEncodeGraphs()
 
     def _encode_tile(self, pixels):
         posterior = self.encoder.encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
     def _encode_tiles(self, pixels):
-        rows = [
-            [
-                self._encode_tile(pixels[..., y : y + 256, x : x + 256])
-                for x in range(0, pixels.size(-1), 192)
-            ]
+        tiles = [
+            pixels[..., y : y + 256, x : x + 256]
             for y in range(0, pixels.size(-2), 192)
+            for x in range(0, pixels.size(-1), 192)
         ]
+        if (
+            pixels.size(2) == 1
+            and not self.layerwise_offload_managers
+            and self.tile_graphs.usable(
+                [*self.encoder.parameters(), self.encoder_mean, self.encoder_inv_std]
+            )
+        ):
+            # Replays skip the per-tile posterior cache, so cache the blended
+            # frame: one digest instead of one per overlapping tile.
+            return cached_vae_call(
+                self,
+                "encode_tiles",
+                (pixels,),
+                lambda: self._blend_tiles(
+                    self.tile_graphs.encode(tiles, self._encode_tile), pixels.size(-1)
+                ),
+            )
+        return self._blend_tiles(
+            [self._encode_tile(tile) for tile in tiles], pixels.size(-1)
+        )
+
+    @staticmethod
+    def _blend_tiles(tiles, width):
+        columns = len(range(0, width, 192))
+        rows = [tiles[i : i + columns] for i in range(0, len(tiles), columns)]
         for i, row in enumerate(rows):
             for j, tile in enumerate(row):
                 for dim, previous in (
