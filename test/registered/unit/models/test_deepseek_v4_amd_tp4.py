@@ -235,6 +235,7 @@ def _moe_stub(rank, *, dual, shared_tp1):
         is_nextn=False,
         is_hash=False,
         _fuse_shared_experts_inside_sbo=False,
+        _ml4_sm100_fast_paths=False,
         num_fused_shared_experts=0,
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
