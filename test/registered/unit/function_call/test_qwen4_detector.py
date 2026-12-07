@@ -8,6 +8,8 @@ import time
 
 import pytest
 from xgrammar import Grammar
+
+import sglang.srt.function_call.qwen4_detector as qwen4_detector
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -571,6 +573,27 @@ def test_whitespace_after_a_call_streams_in_linear_time():
 
     stream(1000)()
     assert _seconds(stream(80_000)) < 8 * _seconds(stream(20_000))
+
+
+def test_partial_marker_scan_skips_chunks_without_opening_angle_bracket(monkeypatch):
+    calls = 0
+
+    class Marker:
+        def __init__(self, value: str):
+            self.value = value
+
+        def startswith(self, suffix: str) -> bool:
+            nonlocal calls
+            calls += 1
+            return self.value.startswith(suffix)
+
+    monkeypatch.setattr(
+        qwen4_detector,
+        "_CALL_MARKERS",
+        tuple(Marker(marker) for marker in qwen4_detector._CALL_MARKERS),
+    )
+    assert qwen4_detector._CallScanner._partial_marker_len("x" * 32, 0) == 0
+    assert calls == 0
 
 
 def test_long_argument_streams_in_linear_time_with_small_chunks():

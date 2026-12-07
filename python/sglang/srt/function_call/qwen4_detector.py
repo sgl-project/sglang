@@ -1094,11 +1094,12 @@ class _CallScanner:
     @staticmethod
     def _partial_marker_len(data: str, start: int) -> int:
         """Length of the trailing bytes that may still become a line marker."""
-        limit = min(len(data) - start, _MAX_MARKER_LEN)
-        for size in range(limit, 0, -1):
-            suffix = data[-size:]
+        marker_start = data.find("<", max(start, len(data) - _MAX_MARKER_LEN))
+        while marker_start >= 0:
+            suffix = data[marker_start:]
             if any(marker.startswith(suffix) for marker in _CALL_MARKERS):
-                return size
+                return len(suffix)
+            marker_start = data.find("<", marker_start + 1)
         return 0
 
     def feed(self, text: str) -> list[Union[str, _Block, _BlockProgress]]:
