@@ -2,7 +2,7 @@
 """FP8 records for a Ulysses all-to-all: E4M3 rows with one FP32 scale each.
 
 Each (token, head) row of up to three [B, S, H, D] tensors is quantized with
-scale = amax / 448 (1 for an all-zero row) into a record of N * D E4M3 bytes
+scale = max(amax / 448, 1e-12) into a record of N * D E4M3 bytes
 followed by N FP32 scales. quantize_records() writes the records grouped by the
 rank they go to, split by head (the input exchange, records
 [world, B, S, H / world]) or by token (the output exchange, records
@@ -21,6 +21,8 @@ SPLIT_NONE = 0
 SPLIT_HEADS = 1
 SPLIT_TOKENS = 2
 FP8_MAX = tl.constexpr(448.0)
+# Floor scale well above FP32 FLT_MIN (~1.18e-38) so FTZ cannot flush amax / 448 to 0.
+MIN_SCALE = tl.constexpr(1e-12)
 
 
 @triton.jit
@@ -55,7 +57,7 @@ def _quantize_one(
     tile = tl.load(x + source[:, None] + columns[None, :], mask=mask, other=0.0)
     tile = tile.to(tl.float32)
     amax = tl.max(tl.abs(tile), axis=1)
-    scale = tl.where(amax > 0.0, amax / FP8_MAX, 1.0)
+    scale = tl.maximum(amax / FP8_MAX, MIN_SCALE)
     quantized = tl.clamp(tile / scale[:, None], -FP8_MAX, FP8_MAX)
     record_bytes: tl.constexpr = N * (D + 4)
     tl.store(
@@ -98,7 +100,7 @@ def _quantize_records(
     mask = rows[:, None] & (columns < D)[None, :]
     t64 = t.to(tl.int64)
     record = _record_index(b, t64, h, batch, tokens, heads, world, SPLIT)
-    source = b.to(tl.int64) * stride_b + t64 * stride_t + h * stride_h
+    source = b.to(tl.int64) * stride_b + t64 * stride_t + h.to(tl.int64) * stride_h
     _quantize_one(x0, payload, scales, source, record, columns, rows, mask, 0, N, D)
     if N > 1:
         _quantize_one(x1, payload, scales, source, record, columns, rows, mask, 1, N, D)
