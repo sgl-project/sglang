@@ -32,7 +32,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
-    Feature,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
@@ -862,60 +861,56 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _ragged_verify(cfg: Any) -> bool:
-    mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-    return cfg.speculative_algorithm is not None and mode != "static"
-
-
-# Resolve launch settings directly in the binding. The enum keys carry the
-# compatibility declarations from existing providers.
-_LAUNCH_FEATURE_PROBES = {
-    Feature.PIPELINE_PARALLEL: lambda c: c.pp_size > 1,
-    Feature.MULTI_NODE_TP: lambda c: c.nnodes > 1,
-    Feature.DP_ATTENTION: lambda c: (c.attn_dp_size or 1) > 1,
-    Feature.EXPERT_PARALLEL: lambda c: (c.ep_size or 1) > 1,
-    Feature.EPLB: lambda c: bool(c.enable_eplb),
-    Feature.CONTEXT_PARALLEL: lambda c: (
-        (c.attn_cp_size or 1) > 1 or (c.dcp_size or 1) > 1 or bool(c.enable_prefill_cp)
-    ),
-    Feature.SPECULATIVE_DECODING: lambda c: c.speculative_algorithm is not None,
-    Feature.RAGGED_VERIFY: _ragged_verify,
-    Feature.TWO_BATCH_OVERLAP: lambda c: bool(
-        c.enable_two_batch_overlap or c.enable_single_batch_overlap
-    ),
-    Feature.LORA: lambda c: bool(c.enable_lora or c.lora_paths),
-    Feature.PD_DISAGGREGATION: lambda c: (c.disaggregation_mode or "null") != "null",
-    Feature.RETURN_ROUTED_EXPERTS: lambda c: bool(c.enable_return_routed_experts),
-    Feature.RETURN_INDEXER_TOPK: lambda c: bool(c.enable_return_indexer_topk),
-    Feature.KV_OFFLOAD: lambda c: bool(
-        c.enable_hierarchical_cache
-        or c.disaggregation_decode_enable_offload_kvcache
-        or c.enable_lmcache
-        or c.enable_flexkv
-    ),
-    Feature.HISPARSE: lambda c: bool(c.enable_hisparse),
-    Feature.MEMORY_RELEASE: lambda c: bool(
-        c.enable_memory_saver or c.enable_weights_cpu_backup
-    ),
-    Feature.CPU_OFFLOAD: lambda c: (
-        (c.cpu_offload_gb or 0) > 0 or (c.offload_group_size or 0) > 0
-    ),
-    Feature.TORCH_COMPILE: lambda c: bool(c.enable_torch_compile),
-    Feature.DETERMINISTIC_INFERENCE: lambda c: bool(
-        c.enable_deterministic_inference or c.rl_on_policy_target
-    ),
+# Reject active launch options unless the provider overrides that argument.
+# Predicates preserve the launcher's unset and disabled values.
+_DEFAULT_LAUNCH_REJECTIONS = {
+    "pp_size": lambda value: value > 1,
+    "nnodes": lambda value: value > 1,
+    "attn_dp_size": lambda value: (value or 1) > 1,
+    "ep_size": lambda value: (value or 1) > 1,
+    "enable_eplb": bool,
+    "attn_cp_size": lambda value: (value or 1) > 1,
+    "dcp_size": lambda value: (value or 1) > 1,
+    "enable_prefill_cp": bool,
+    "speculative_algorithm": lambda value: value is not None,
+    "enable_two_batch_overlap": bool,
+    "enable_single_batch_overlap": bool,
+    "enable_lora": bool,
+    "lora_paths": bool,
+    "disaggregation_mode": lambda value: (value or "null") != "null",
+    "enable_return_routed_experts": bool,
+    "enable_return_indexer_topk": bool,
+    "enable_hierarchical_cache": bool,
+    "disaggregation_decode_enable_offload_kvcache": bool,
+    "enable_lmcache": bool,
+    "enable_flexkv": bool,
+    "enable_hisparse": bool,
+    "enable_memory_saver": bool,
+    "enable_weights_cpu_backup": bool,
+    "cpu_offload_gb": lambda value: (value or 0) > 0,
+    "offload_group_size": lambda value: (value or 0) > 0,
+    "enable_torch_compile": bool,
+    "enable_deterministic_inference": bool,
+    "rl_on_policy_target": bool,
 }
 
 
-def _launch_feature_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
-    """Reject unsupported settings from the launcher's resolving view."""
-    return [
-        f"{feature.value} is in use and {spec.name} does not accept it"
-        for feature, probe in sorted(
-            _LAUNCH_FEATURE_PROBES.items(), key=lambda item: item[0].name
-        )
-        if feature not in spec.features and probe(cfg)
+def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
+    """Check shared megakernel admission against the resolving config."""
+    requires = spec.requires
+    reasons = [
+        f"{arg}={value!r} is in use and {spec.name} does not accept it"
+        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
+        if arg not in requires.server_args and rejects(value := getattr(cfg, arg))
     ]
+    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
+        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
+        if mode not in requires.ragged_verify_modes:
+            reasons.append(
+                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
+                f"{sorted(requires.ragged_verify_modes)}"
+            )
+    return reasons
 
 
 def plugin_reasons() -> list[str]:
@@ -947,7 +942,7 @@ def megakernel_disable_reasons(
     if spec is None:
         return None, [why]
     req = spec.requires
-    reasons = _launch_feature_reasons(cfg, spec)
+    reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
         ("tp_size", cfg.tp_size, req.tp_sizes),
         (

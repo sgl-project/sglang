@@ -47,6 +47,20 @@ monokernel providers import `sglang.kernels.plugin_kernels.amd.spec`. The
 runtime integrations live in `sglang.srt.kernel_plugins.<hardware>`. Unit tests are in
 `test/registered/unit/kernel_plugins/<hardware>/`.
 
+## Launch compatibility
+
+The launcher checks the resolved server arguments before loading weights. The
+binding supplies conservative defaults for launch options such as pipeline
+parallelism and speculative decoding. A provider can override a default by
+listing the argument in `Requirements.server_args`. An empty set admits any
+resolved value for that key. Use `config_disable_reasons` for constraints
+involving multiple settings and `model_disable_reasons` for loaded-model
+checks.
+
+API v5 replaces `MegakernelSpec.features` with these argument-level
+requirements. Use `Requirements.ragged_verify_modes` to declare supported
+speculative verify modes.
+
 ## Operators
 
 An external kernel exposed as an operator registers into its logical group

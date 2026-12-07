@@ -25,7 +25,6 @@ def make_spec(name, *targets):
         requires=registry.Requirements(
             device_targets=frozenset(targets), tp_sizes=frozenset()
         ),
-        features=frozenset(),
         numerics=registry.Numerics(kind=registry.NumericsKind.BITWISE),
         max_rows=1,
         build=lambda model, config, context: None,

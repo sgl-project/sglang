@@ -56,9 +56,9 @@ class TestMegakernelGuards(CustomTestCase):
             self.assertRaises(ValueError) as error,
         ):
             binding.handle_nvidia_megakernel(args)
-        self.assertIn("pipeline parallelism is in use", str(error.exception))
-        self.assertIn("LoRA is in use", str(error.exception))
-        self.assertNotIn("speculative decoding is in use", str(error.exception))
+        self.assertIn("pp_size=2 is in use", str(error.exception))
+        self.assertIn("enable_lora=True is in use", str(error.exception))
+        self.assertNotIn("speculative_algorithm", str(error.exception))
 
     def test_an_unmet_tp_size_is_refused_and_an_empty_field_accepts_any(self):
         hf_config = SimpleNamespace(architectures=[ARCH], model_type="fake")
