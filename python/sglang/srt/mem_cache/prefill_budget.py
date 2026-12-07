@@ -679,6 +679,7 @@ class ChainPrefillBudget(PrefillBudget):
                 host_hit_lengths=host_hit_lengths,
                 extra_tokens=extra_tokens,
                 held_window_tokens=held_window_tokens,
+                shares_prefixes=self.retirement.shares_prefixes,
             ).demand()
             demand = msgspec.structs.replace(
                 demand, window_tokens=MappingProxyType(demand.window_tokens)

@@ -79,6 +79,60 @@ def retained_window_tokens(
     return ceil_align(max(sliding_window_size, page_size), page_size)
 
 
+def _decode_window_rows(
+    window: int,
+    page_size: int,
+    *,
+    retention: int,
+    checkpoint_interval: int,
+    ahead: int,
+    prompt_end: int,
+    new_prompt_rows: int,
+    max_new_tokens: int,
+    shares_prefixes: bool,
+) -> int:
+    """The most window rows a decode keeps, in whole pages: its own rows
+    behind the retirement cursor and, with ``shares_prefixes``, what the tree
+    locks of the prompt rows this request writes.
+
+    Decode retires (`ScheduleBatch.maybe_evict_swa`, `retire_window_rows`)
+    once the frontier is ``retention`` rows past the cursor plus the window,
+    to a page floor a kept length behind the frontier. The frontier is the
+    processed length less one, and the allocation leads the processed length
+    by at most the decode-ahead (``ahead``: the step whose result the overlap
+    scheduler has not processed yet, or a speculative step's double buffer),
+    so it leads the frontier by ``ahead + 1`` rows. Between retirements the
+    rows past a page-aligned cursor thus reach the page ceiling of the window
+    and retention less one, plus that lead; when a retirement frees no whole
+    page, the cursor stays until the frontier is a page past the kept length.
+    """
+    kept = retained_window_tokens(
+        window, page_size, supports_prefix_sharing=shares_prefixes
+    )
+    lead = ahead + 1
+    own = ceil_align(max(window + retention, kept + page_size) - 1 + lead, page_size)
+    if checkpoint_interval:
+        # The checkpoint's floor (`swa_retain_floor`) is cut to a page too.
+        own += page_size
+    if not shares_prefixes:
+        return own
+    # Rows below the page the prompt ends in belong to the tree; the request
+    # owns at most the rest of that page and what it allocates past it.
+    own = min(
+        own,
+        ceil_align(prompt_end % page_size + max_new_tokens - 1 + ahead, page_size),
+    )
+    # The tree keeps the request's last insert locked (released past the
+    # window only with SGLANG_OPT_RELEASE_PREFILL_SWA): whole pages of the
+    # prompt rows this request wrote, at most two retained windows less a page
+    # (see `request_demand`). A cached prefix was pinned before admission.
+    retained = retained_window_tokens(window, page_size)
+    written = max(
+        0, prompt_end // page_size * page_size - (prompt_end - new_prompt_rows)
+    )
+    return own + min(written, 2 * retained - page_size)
+
+
 def request_demand(
     input_tokens: int,
     max_new_tokens: int,
@@ -96,6 +150,7 @@ def request_demand(
     extra_tokens: int = 0,
     cached_tokens: int = 0,
     held_window_tokens: Optional[Mapping[str, int]] = None,
+    shares_prefixes: bool = True,
 ) -> KVDemand:
     """What one request still needs to place ``input_tokens`` prompt tokens in
     chunks of at most ``chunk_size`` and then decode ``max_new_tokens``.
@@ -108,7 +163,9 @@ def request_demand(
     window plus the larger of a prefill chunk with what retirement keeps beside
     it and what decode keeps past the window, less the rows ``cached_tokens``
     already hold and the window's rows ``held_window_tokens`` names (by window);
-    plus a rounding page and the pages a host hit restores.
+    plus a rounding page and the pages a host hit restores. Decode is bounded
+    on its own as well: the most rows decode retirement keeps, and, with
+    ``shares_prefixes``, the prompt rows the tree keeps locked beside them.
 
     The bound never falls as the chunk grows. Every site that prices a request
     (the ceiling clip, admission, a chunked request's commitment) calls this,
@@ -180,20 +237,24 @@ def request_demand(
             # lets those run past the retained window.
             own = own_rows.get(name, 0)
             prefill = retained + beside + ahead - in_prefix - own
-            # In decode the tree keeps the prompt's last insert locked, at most
-            # two retained windows less a page as above, beside the decode's
-            # own rows: a window and what retirement keeps past it. The cached
-            # prefix gives no credit there: the decode window never reaches it,
-            # and the prefix rows the lock keeps were held at admission.
             decode = (
-                min(max_new_tokens, retained + retention - 1)
-                + ahead
-                + min(input_tokens, 2 * retained - page_size)
+                _decode_window_rows(
+                    window,
+                    page_size,
+                    retention=retention,
+                    checkpoint_interval=checkpoint_interval,
+                    ahead=ahead,
+                    prompt_end=cached_tokens + input_tokens,
+                    new_prompt_rows=input_tokens,
+                    max_new_tokens=max_new_tokens,
+                    shares_prefixes=shares_prefixes,
+                )
                 - own
                 if decodes
                 else 0
             )
-            held = min(held, max(0, prefill, decode))
+            # The decode bound counts its rounding already.
+            held = min(held, max(0, prefill, decode - page_size))
         return held + page_size + hit_pages
 
     return KVDemand(
@@ -293,6 +354,9 @@ class WindowRetirement(NamedTuple):
     prefill_retire_lag: int
     decode_retire_lag: int
     eviction_interval: int
+    # Whether the cache shares prefixes: its tree then locks a prompt's rows,
+    # and retirement keeps the window in whole pages.
+    shares_prefixes: bool = True
 
 
 def windows_retire_by_forward() -> bool:
@@ -336,7 +400,7 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
             else 1
         )
         interval *= per_forward
-    return WindowRetirement(prefill_lag, decode_lag, interval)
+    return WindowRetirement(prefill_lag, decode_lag, interval, shares_prefixes)
 
 
 class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
@@ -358,6 +422,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
     extra_tokens: int
     cached_tokens: int
     held_window_tokens: Mapping[str, int]
+    shares_prefixes: bool
 
     @property
     def rule(self) -> DemandRule:
@@ -380,6 +445,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
             extra_tokens=self.extra_tokens,
             cached_tokens=self.cached_tokens,
             held_window_tokens=self.held_window_tokens,
+            shares_prefixes=self.shares_prefixes,
         )
 
 
@@ -401,6 +467,7 @@ def demand_inputs(
     host_hit_lengths: Optional[Mapping[str, int]] = None,
     extra_tokens: int = 0,
     held_window_tokens: Optional[Mapping[str, int]] = None,
+    shares_prefixes: bool = True,
 ) -> DemandInputs:
     """The `request_demand` inputs every pricing site builds alike; the
     purpose's `DEMAND_RULES` row sets what differs. ``chunk_limit`` is the
@@ -434,6 +501,7 @@ def demand_inputs(
         extra_tokens=extra_tokens,
         cached_tokens=cached_tokens,
         held_window_tokens=dict(held_window_tokens or {}),
+        shares_prefixes=shares_prefixes,
     )
 
 

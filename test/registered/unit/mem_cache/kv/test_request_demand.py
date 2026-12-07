@@ -2,6 +2,7 @@
 window retirement keeps live, grows with the chunk, and the chunk grid
 admission searches."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -713,12 +714,19 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
         self.assertGreaterEqual(demand, live)
 
 
-def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
+def _window_rows_beside_the_locked_prompt(
+    *, prefix, prompt, chunk, release, page=4, window=32, interval=8, overlap=True
+):
     """The most window rows one request makes unavailable from its last
     admission on, past what was unavailable then, and the window demand that
-    admission commits. Real storage, prefix tree and decode retirement; the
+    admission commits; and the same for each re-pricing of the running request
+    before a decode step (`DemandPurpose.RUNNING`, as every admission pass
+    commits it). Real storage, prefix tree and window retirement; the
     scheduler's order of chunks, inserts and decode steps is replayed by hand,
-    with no forward."""
+    with no forward. Under overlap each decode step is allocated before the
+    previous step's result is processed, so the retirement frontier trails
+    the allocation, and the last chunk enters the tree after the first decode
+    step is allocated."""
     from array import array
 
     from sglang.srt.managers.req import Req
@@ -727,6 +735,7 @@ def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
         MatchPrefixParams,
     )
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.kv.alloc.demand import DemandPurpose
     from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
     from sglang.srt.mem_cache.kv.decl import (
         MHAGeometry,
@@ -741,7 +750,7 @@ def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-    page, window, new_tokens, rows = 4, 32, 120, 1024
+    new_tokens, rows = 2 * (window + interval) + 3 * page, 1024
     setup_allocator_context()
     geometry = MHAGeometry(
         head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
@@ -804,12 +813,17 @@ def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
         cache.insert(
             InsertParams(key=RadixKey(tokens[:prefix]), value=a.alloc(prefix).clone())
         )
-    schedule = SimpleNamespace(chunked_prefill_size=chunk, launches_before_result=True)
+    schedule = SimpleNamespace(
+        chunked_prefill_size=chunk,
+        launches_before_result=overlap,
+        disable_overlap_schedule=not overlap,
+    )
     with (
-        envs.SGLANG_SWA_EVICTION_INTERVAL.override(8),
+        envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(release),
         _decode_reserve(1),
         patch("sglang.srt.managers.schedule_batch.get_schedule", return_value=schedule),
+        patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
     ):
         budget = ChainPrefillBudget(a, cache)
         req = Req(
@@ -827,6 +841,7 @@ def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
             match.last_device_node
         )[:start]
         req.last_node = match.last_device_node
+        # Admission prices the request with its matched prefix pinned.
         req.lock = cache.lock(match.last_device_node)
         req.kv.protect_prefix(start)
         req.kv.set_row_len(start)
@@ -837,37 +852,86 @@ def _window_rows_beside_the_locked_prompt(*, prefix, prompt, chunk, release):
             token_to_kv_pool_allocator=a,
             forward_mode=ForwardMode.EXTEND,
         )
+
+        def into_tree(end):
+            req.extend_end = end
+            cache.checkpoint_into_tree(req, up_to=end)
+
+        trace, running = [], []
+
+        def record():
+            trace.append(unavailable())
+
+        allocated = start
         while start < prompt:
-            # Each chunk is admitted with what the tree holds before it.
+            if allocated > start:
+                # The previous chunk enters the tree as the next is scheduled.
+                into_tree(start)
             committed = budget.request_demand(
                 prompt - start, new_tokens, chunk_limit=chunk, cached_tokens=start
             ).window_tokens[name]
-            base = peak = unavailable()
+            record()
+            admitted = len(trace) - 1
             end = min(prompt, start + chunk)
-            storage.requests.req_to_token[row, start:end] = a.alloc(end - start)
+            top = -(-end // page) * page
+            storage.requests.req_to_token[row, allocated:top] = a.alloc(top - allocated)
+            allocated = top
             req.kv.set_row_len(end)
-            peak = max(peak, unavailable())
-            req.extend_end = end
-            cache.checkpoint_into_tree(req, up_to=end)
+            req.kv.kv_allocated_len = end
+            record()
             start = end
         batch.forward_mode = ForwardMode.DECODE
-        req.output_ids.append(1)
-        allocated = prompt
-        for step in range(new_tokens - 1):
-            req.decode_batch_idx = step
-            batch.maybe_evict_swa()
-            peak = max(peak, unavailable())
-            # The next row and the one allocated ahead, in whole pages.
-            if prompt + len(req.output_ids) > allocated:
-                ids = a.alloc(page)
-                storage.requests.req_to_token[row, allocated : allocated + page] = ids
-                allocated += page
-            req.kv.kv_allocated_len = prompt + len(req.output_ids)
-            peak = max(peak, unavailable())
+
+        def process_result():
             req.output_ids.append(1)
             req.refresh_fill_ids()
             req.kv.kv_committed_len = prompt + len(req.output_ids) - 1
-    return peak - base, committed
+
+        if not overlap:
+            into_tree(prompt)
+            process_result()
+            record()
+        # Under overlap the step past the last token is allocated before the
+        # finish is seen.
+        for step in range(1, new_tokens + 1 if overlap else new_tokens):
+            req.decode_batch_idx = step - 1
+            if len(req.output_ids) < new_tokens:
+                record()
+                running.append(
+                    (
+                        budget.request_demand(
+                            0,
+                            new_tokens - len(req.output_ids),
+                            purpose=DemandPurpose.RUNNING,
+                            held_window_tokens=budget._retiring_window_rows(req),
+                        ).window_tokens[name],
+                        len(trace) - 1,
+                    )
+                )
+            batch.maybe_evict_swa()
+            record()
+            # The step writes position prompt + step - 1, in whole pages.
+            if prompt + step > allocated:
+                ids = a.alloc(page)
+                storage.requests.req_to_token[row, allocated : allocated + page] = ids
+                allocated += page
+            req.kv.kv_allocated_len = prompt + step
+            record()
+            if overlap and step == 1:
+                into_tree(prompt)
+                record()
+            if len(req.output_ids) < new_tokens:
+                process_result()
+            record()
+
+    def growth(at):
+        return max(trace[at:]) - trace[at]
+
+    return (
+        growth(admitted),
+        committed,
+        [(growth(at), commit) for commit, at in running],
+    )
 
 
 class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
@@ -875,18 +939,111 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
         """REGRESSION: the tree keeps the prompt's last insert locked through
         decode, beside a window of new decode rows, so a cached prefix earns no
         credit against the decode; with the prefix lock released once decode
-        passes the window, too."""
+        passes the window, too. Under overlap a cached prefix's short tail
+        reaches the bound exactly."""
         cases = {
             "cached by another request": dict(prefix=96, prompt=104, chunk=64),
             "its own earlier chunks": dict(prefix=0, prompt=132, chunk=64),
+            "unaligned window, page 16": dict(
+                prefix=96, prompt=104, chunk=64, page=16, window=33, interval=3
+            ),
         }
         for label, case in cases.items():
-            for release in (False, True):
-                with self.subTest(label, release=release):
-                    growth, committed = _window_rows_beside_the_locked_prompt(
-                        release=release, **case
+            for release, overlap in itertools.product((False, True), (True, False)):
+                with self.subTest(label, release=release, overlap=overlap):
+                    growth, committed, running = _window_rows_beside_the_locked_prompt(
+                        release=release, overlap=overlap, **case
                     )
                     self.assertLessEqual(growth, committed)
+                    for later, recommitted in running:
+                        self.assertLessEqual(later, recommitted)
+        growth, committed, running = _window_rows_beside_the_locked_prompt(
+            prefix=96, prompt=104, chunk=64, release=False
+        )
+        self.assertEqual(growth, committed)
+        # A running request is re-priced to what retirement still lets it add.
+        self.assertEqual(min(c - g for g, c in running), 0)
+
+    def test_decode_holds_its_window_and_interval_beside_a_cached_prefix(self):
+        """The decode bound is what retirement keeps: a page-ceiled window and
+        eviction interval plus the rows allocated ahead of the frontier, with
+        nothing for a cached prefix the request inserts no row of."""
+        demand = request_demand(
+            36,
+            1024,
+            windows={"swa": 127},
+            page_size=64,
+            prefill_retire_lag=0,
+            eviction_interval=128,
+            decode_retire_lag=1,
+            chunk_size=16384,
+            cached_tokens=4224,
+        ).window_tokens["swa"]
+        self.assertEqual(demand, 256)
+
+
+class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
+    def test_no_prompt_lock_without_a_tree(self):
+        """BUG REGRESSION: a cache that shares no prefixes locks no prompt rows
+        in decode, so the window demand of a long prompt with a short decode
+        is its prefill's, and the empty-pool clip leaves its decode whole."""
+        args = dict(
+            windows={"swa": WINDOW},
+            page_size=PAGE,
+            chunk_size=CHUNK,
+            prefill_retire_lag=CHUNK,
+            eviction_interval=128,
+            decode_retire_lag=1,
+        )
+        prefill_only = request_demand(16384, 0, **args).window_tokens["swa"]
+        decode = request_demand(16384, 256, shares_prefixes=False, **args)
+        self.assertEqual(decode.window_tokens["swa"], prefill_only + 1)
+        shared = request_demand(16384, 256, **args).window_tokens["swa"]
+        self.assertGreater(shared, decode.window_tokens["swa"])
+
+        from sglang.test.unified_allocator_fixtures import (
+            build_test_unified_pools,
+            setup_allocator_context,
+        )
+
+        setup_allocator_context()
+        allocator = build_test_unified_pools(
+            device="cpu",
+            kv_cache_dtype=torch.float16,
+            head_num=1,
+            head_dim=8,
+            v_head_dim=8,
+            swa_head_num=1,
+            swa_head_dim=8,
+            swa_v_head_dim=8,
+            page_size=PAGE,
+            start_layer=0,
+            end_layer=2,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            # 24576 rows of either band.
+            total_bytes=24576 * 32,
+            enable_memory_saver=False,
+            need_sort=False,
+            lazy_compaction=True,
+        ).token_to_kv_pool_allocator
+        clip = dict(
+            token_capacity=10**6,
+            sliding_window_size=WINDOW,
+            chunk_size=CHUNK,
+            prefill_retire_lag=CHUNK,
+            eviction_interval=128,
+            decode_retire_lag=1,
+        )
+        self.assertEqual(
+            allocator.max_new_tokens_for_memory(
+                16384, 256, shares_prefixes=False, **clip
+            ),
+            256,
+        )
+        self.assertLess(
+            allocator.max_new_tokens_for_memory(16384, 256, **clip) or 0, 256
+        )
 
 
 if __name__ == "__main__":
