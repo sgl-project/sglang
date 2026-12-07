@@ -33,7 +33,10 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.cache.prefix_identity import (
     supports_causal_media_architectures,
 )
-from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
+from sglang.srt.multimodal.media_budget import (
+    clear_inherited_media_budget,
+    cpu_only_media_tasks,
+)
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
@@ -417,15 +420,15 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
 
-    def _worker_thread_initializer(self):
+    def _worker_task_setup(self):
         if not is_cuda_alike():
             return None
-        return self._bind_worker_thread_to_base_gpu
+        return self._select_base_gpu
 
-    def _bind_worker_thread_to_base_gpu(self):
-        # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
-        # set_device opens a CUDA context, so bind only a processor that can
-        # decode images or video on the GPU.
+    def _select_base_gpu(self):
+        # nvJPEG, GPU video decode and preprocessing use bare "cuda", cuda:0 on a
+        # pool thread. set_device opens a CUDA context, so tasks submitted CPU-only
+        # and processors that decode nothing on the GPU skip it.
         if self._decodes_media_on_gpu():
             torch.cuda.set_device(self.server_args.base_gpu_id)
 
@@ -879,16 +882,17 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                             "Mismatch between image tokens and estimated frame counts."
                         )
 
-                futures.append(
-                    self.io_executor.submit(
-                        self.__class__._load_single_item,
-                        data,
-                        modality,
-                        frame_count_limit,
-                        audio_sample_rate,
-                        discard_alpha_channel,
+                with cpu_only_media_tasks(self._loads_on_cpu(data, modality)):
+                    futures.append(
+                        self.io_executor.submit(
+                            self.__class__._load_single_item,
+                            data,
+                            modality,
+                            frame_count_limit,
+                            audio_sample_rate,
+                            discard_alpha_channel,
+                        )
                     )
-                )
                 task_info.append((modality, data, frame_count_limit))
 
         for modality, iterator in data_iterators.items():
@@ -1656,16 +1660,28 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         **kwargs,
     ) -> Tuple[List[MultimodalDataItem], torch.Tensor, dict]:
         """Run multimodal preprocessing without blocking the event loop."""
+        # Precomputed inputs skip the processor; selecting a GPU would open a context.
+        on_cpu = self._inputs_are_preprocessed(base_output)
         if self.mm_processor_executor is None:
             # Inline, this runs on the event-loop thread, which stays on cuda:0.
-            with self._on_base_gpu():
+            with nullcontext() if on_cpu else self._on_base_gpu():
                 return self.process_and_combine_mm_data(
                     base_output, mm_tokens, **kwargs
                 )
 
-        return await self.mm_processor_executor.run(
-            self.process_and_combine_mm_data,
-            base_output,
-            mm_tokens,
-            **kwargs,
-        )
+        with cpu_only_media_tasks(on_cpu):
+            return await self.mm_processor_executor.run(
+                self.process_and_combine_mm_data,
+                base_output,
+                mm_tokens,
+                **kwargs,
+            )
+
+    @classmethod
+    def _inputs_are_preprocessed(cls, base_output: BaseMultiModalProcessorOutput):
+        items = [
+            *(base_output.images or []),
+            *(base_output.videos or []),
+            *(base_output.audios or []),
+        ]
+        return bool(items) and all(cls._is_preprocessed_input(item) for item in items)

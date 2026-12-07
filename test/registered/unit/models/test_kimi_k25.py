@@ -55,7 +55,10 @@ from sglang.srt.multimodal.media_artifacts.kimi_k3 import (
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultimodalProcessor,
+    MultimodalSpecialTokens,
+)
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.kimi_common import (
     kimi_image_identity,
@@ -1117,7 +1120,9 @@ def test_kimi_k3_video_plan_matches_hosted_api(
 def test_kimi_k3_video_request_serves_chunks_and_images_in_prompt_order():
     processor = object.__new__(KimiK3ImageProcessor)
     processor.server_args = SimpleNamespace(base_gpu_id=0)
-    processor.mm_tokens = SimpleNamespace(image_token_id=99)
+    processor.mm_tokens = MultimodalSpecialTokens(
+        image_token="<|media_pad|>", image_token_id=99
+    )
     processor.video_slot_token_id = 77
     processor.media_proc_cfg = _K3_VIDEO_CFG
     processor._feature_transport = MultimodalFeatureTransport(

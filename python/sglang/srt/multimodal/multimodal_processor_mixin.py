@@ -5,7 +5,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.multimodal.media_budget import MediaThreadPool
+from sglang.srt.multimodal.media_budget import MediaThreadPool, cpu_only_media_tasks
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -52,6 +52,11 @@ class MultimodalProcessorMixin:
         """Runs first on every IO and processor worker thread; None runs nothing."""
         return None
 
+    def _worker_task_setup(self):
+        """Runs before every IO and processor worker task not submitted inside
+        `cpu_only_media_tasks()`; None runs nothing."""
+        return None
+
     def _initialize_processor(self, hf_config, _processor, *, processor_config):
         self.hf_config = hf_config
         self._processor = _processor
@@ -95,6 +100,7 @@ class MultimodalProcessorMixin:
             max_workers=self.mm_io_worker_num,
             thread_name_prefix="sglang-mm-io",
             initializer=self._worker_thread_initializer(),
+            prepare_task=self._worker_task_setup(),
         )
         if self.mm_io_worker_num > 4:
             logger.info(
@@ -127,6 +133,7 @@ class MultimodalProcessorMixin:
                     lambda: self._processor,
                     self.mm_processor_worker_num,
                     initializer=self._worker_thread_initializer(),
+                    prepare_task=self._worker_task_setup(),
                 )
             except Exception:
                 logger.warning(
@@ -241,6 +248,11 @@ class MultimodalProcessorMixin:
             return None
         raise error from cause
 
+    @classmethod
+    def _loads_on_cpu(cls, data, modality: Modality) -> bool:
+        """Whether `_load_single_item` keeps this item off the GPU."""
+        return modality == Modality.AUDIO or cls._is_preprocessed_input(data)
+
     @staticmethod
     def _get_preprocessed_input_format(data):
         """returns the detailed format if the provided data is already preprocessed.
@@ -304,15 +316,16 @@ class MultimodalProcessorMixin:
                 idx,
                 type(data),
             )
-            future = self.io_executor.submit(
-                self.__class__._load_single_item,
-                data,
-                modality,
-                None,  # frame_count_limit: no consider for fast path
-                audio_sample_rate,
-                discard_alpha_channel,
-                **load_kwargs,
-            )
+            with cpu_only_media_tasks(self._loads_on_cpu(data, modality)):
+                future = self.io_executor.submit(
+                    self.__class__._load_single_item,
+                    data,
+                    modality,
+                    None,  # frame_count_limit: no consider for fast path
+                    audio_sample_rate,
+                    discard_alpha_channel,
+                    **load_kwargs,
+                )
             futures.append((modality, idx, future))
 
         return futures

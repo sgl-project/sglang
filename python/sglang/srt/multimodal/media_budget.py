@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from threading import Lock
+from typing import Callable, Optional
 
 # same encoded ingress allowance as sglang-mm's MAX_REQUEST_BYTES
 MAX_REQUEST_BYTES = 1280 << 20
@@ -69,9 +70,37 @@ def charge_base64(encoded: str | bytes | bytearray):
     charge_media_bytes(max(0, ((len(encoded) + 3) // 4) * 3 - padding))
 
 
+_cpu_only_tasks = ContextVar("cpu_only_media_tasks", default=False)
+
+
+@contextmanager
+def cpu_only_media_tasks(enabled: bool = True):
+    """Tasks submitted inside touch no GPU, so their pool skips its `prepare_task`."""
+    token = _cpu_only_tasks.set(enabled)
+    try:
+        yield
+    finally:
+        _cpu_only_tasks.reset(token)
+
+
 class MediaThreadPool(ThreadPoolExecutor):
+    def __init__(
+        self, *args, prepare_task: Optional[Callable[[], None]] = None, **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self._prepare_task = prepare_task
+
     def submit(self, fn, /, *args, **kwargs):
-        return super().submit(copy_context().run, fn, *args, **kwargs)
+        prepare = None if _cpu_only_tasks.get() else self._prepare_task
+        return super().submit(
+            copy_context().run, _run_task, prepare, fn, *args, **kwargs
+        )
+
+
+def _run_task(prepare, fn, /, *args, **kwargs):
+    if prepare is not None:
+        prepare()
+    return fn(*args, **kwargs)
 
 
 def clear_inherited_media_budget():
