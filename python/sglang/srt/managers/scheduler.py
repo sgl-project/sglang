@@ -2643,16 +2643,18 @@ class Scheduler(
                     get_device().gpu_id
                 )
 
-        vmm_errors = None
+        mm_errors = None
         if get_mm().mm_feature_transport == "cuda_vmm":
-            vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
+            mm_errors = self._materialize_cuda_vmm_inputs(recv_req)
+        elif get_mm().mm_feature_transport == "cuda_ipc":
+            mm_errors = self._confirm_cuda_ipc_inputs_published(recv_req)
 
         if (
             not isinstance(
                 recv_req, (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
             )
             or is_health_check_generate_req(recv_req)
-            or (vmm_errors is not None and any(vmm_errors))
+            or (mm_errors is not None and any(mm_errors))
         ):
             # Anything but a plain generate request is an ordering barrier.
             self._flush_linker_ingress_batch()
@@ -2666,8 +2668,8 @@ class Scheduler(
             )
             return
 
-        if vmm_errors is not None and any(vmm_errors):
-            self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+        if mm_errors is not None and any(mm_errors):
+            self._dispatch_tokenized_mm_requests(recv_req, mm_errors)
             return
 
         output = self._request_dispatcher(recv_req)
@@ -2794,7 +2796,7 @@ class Scheduler(
             return tuple(recv_req)
         return ()
 
-    def _gather_vmm_materialization_errors(
+    def _gather_mm_input_errors(
         self, local_error: Optional[str]
     ) -> List[Optional[str]]:
         if not (
@@ -2840,34 +2842,80 @@ class Scheduler(
             except Exception as error:
                 local_error = f"{type(error).__name__}: {error}"
 
-            rank_errors = self._gather_vmm_materialization_errors(local_error)
-            failed_ranks = [
-                rank for rank, error in enumerate(rank_errors) if error is not None
-            ]
-            if failed_ranks:
-                details = "; ".join(
-                    f"rank {rank}: {rank_errors[rank]}" for rank in failed_ranks
+            request_errors.append(
+                self._agree_on_mm_input_error(
+                    tokenized_req=tokenized_req,
+                    local_error=local_error,
+                    failure="Multimodal feature reconstruction failed",
                 )
-                error_msg = f"Multimodal feature reconstruction failed ({details})"
-                logger.error(error_msg)
-                if isinstance(
-                    tokenized_req.mm_inputs,
-                    (MultimodalInputs, MultimodalProcessorOutput),
-                ):
-                    for item in tokenized_req.mm_inputs.mm_items:
-                        item.release_transport_proxies()
-                tokenized_req.mm_inputs = None
-                request_errors.append(error_msg)
-            else:
-                request_errors.append(None)
+            )
         return request_errors
+
+    def _confirm_cuda_ipc_inputs_published(
+        self, recv_req
+    ) -> Optional[List[Optional[str]]]:
+        """Agree across TP ranks on requests whose CUDA IPC features never arrive."""
+        tokenized_reqs = self._tokenized_requests(recv_req)
+        if not tokenized_reqs:
+            return None
+
+        request_errors = []
+        for tokenized_req in tokenized_reqs:
+            mm_inputs = tokenized_req.mm_inputs
+            # The request broadcast makes this skip consistent across ranks.
+            if not isinstance(mm_inputs, MultimodalProcessorOutput) or not any(
+                item.has_cuda_ipc_proxy() for item in mm_inputs.mm_items
+            ):
+                request_errors.append(None)
+                continue
+
+            local_error = None
+            try:
+                device_id = torch.cuda.current_device()
+                for item in mm_inputs.mm_items:
+                    item.confirm_cuda_ipc_proxies_published(device_id)
+            except Exception as error:
+                local_error = f"{type(error).__name__}: {error}"
+
+            request_errors.append(
+                self._agree_on_mm_input_error(
+                    tokenized_req=tokenized_req,
+                    local_error=local_error,
+                    failure="Multimodal feature was not published",
+                )
+            )
+        return request_errors
+
+    def _agree_on_mm_input_error(
+        self, *, tokenized_req, local_error: Optional[str], failure: str
+    ) -> Optional[str]:
+        """Fail the request on every rank if any rank failed; release its features."""
+        rank_errors = self._gather_mm_input_errors(local_error)
+        failed_ranks = [
+            rank for rank, error in enumerate(rank_errors) if error is not None
+        ]
+        if not failed_ranks:
+            return None
+        details = "; ".join(
+            f"rank {rank}: {rank_errors[rank]}" for rank in failed_ranks
+        )
+        error_msg = f"{failure} ({details})"
+        logger.error(error_msg)
+        if isinstance(
+            tokenized_req.mm_inputs,
+            (MultimodalInputs, MultimodalProcessorOutput),
+        ):
+            for item in tokenized_req.mm_inputs.mm_items:
+                item.release_transport_proxies()
+        tokenized_req.mm_inputs = None
+        return error_msg
 
     def _dispatch_tokenized_mm_requests(
         self, recv_req, errors: List[Optional[str]]
     ) -> None:
         tokenized_reqs = self._tokenized_requests(recv_req)
         if len(tokenized_reqs) != len(errors):
-            raise RuntimeError("VMM materialization results do not match requests")
+            raise RuntimeError("Multimodal input results do not match requests")
         for tokenized_req, error in zip(tokenized_reqs, errors, strict=True):
             if isinstance(tokenized_req, TokenizedGenerateReqInput):
                 self.handle_generate_request(tokenized_req, mm_input_error=error)

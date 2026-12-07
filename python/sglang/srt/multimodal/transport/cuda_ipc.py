@@ -314,18 +314,24 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
     def acknowledge_consumption(
         self, consumer_count: int = 1, consumer_rank: Optional[int] = None
     ) -> None:
-        """Stream-order pool release when a cache hit needs no tensor copy."""
+        """Release a slice this consumer will not read, without waiting for it."""
         if self._consumer_acknowledged:
             return
         device_id = torch.cuda.current_device()
         with torch.cuda.device(device_id):
             _, storage = self._open_pool_slice(device_id)
-            base_address = storage.data_ptr()
-            self._wait_until_ready(base_address, device_id)
+            # No ready wait: the recycler reclaims a slot only once its ready
+            # word also matches, so a late or missing publication stays safe.
             self._acknowledge_on_stream(
-                base_address, device_id, consumer_count, consumer_rank
+                storage.data_ptr(), device_id, consumer_count, consumer_rank
             )
         self._retain_storage_until_stream_completes(storage, device_id)
+
+    def confirm_published(self, device_id: int) -> None:
+        """Raise TimeoutError if the producer never publishes this slice."""
+        with torch.cuda.device(device_id):
+            _, storage = self._open_pool_slice(device_id)
+            self._confirm_published(storage.data_ptr(), device_id)
 
     def borrow_on_target_device(
         self, rebuild_device_idx: int

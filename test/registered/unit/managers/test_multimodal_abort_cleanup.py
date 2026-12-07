@@ -219,7 +219,7 @@ def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
             stream=False,
         )
         scheduler = _queued_scheduler(None)
-        scheduler._gather_vmm_materialization_errors = lambda error: [
+        scheduler._gather_mm_input_errors = lambda error: [
             None,
             "copy failed",
         ]
@@ -247,7 +247,7 @@ def test_materialization_errors_gather_only_across_peers(world_size):
             torch.distributed, "all_gather_object", side_effect=gather
         ) as all_gather,
     ):
-        errors = scheduler._gather_vmm_materialization_errors(None)
+        errors = scheduler._gather_mm_input_errors(None)
     assert errors == [None] + ["peer copy failed"] * (world_size - 1)
     assert all_gather.called == (world_size > 1)
 

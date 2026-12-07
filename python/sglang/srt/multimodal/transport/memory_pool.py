@@ -157,29 +157,27 @@ class StreamOrderedPoolConsumerMixin:
         self.total_consumer_count = total_consumer_count
         self.transport_name = transport_name
         self._consumer_acknowledged = False
-        self._ready_timed_out = False
+        self._publish_confirmed = False
+        self._publish_timed_out = False
 
-    def _wait_until_ready(self, base_address: int, device_id: int) -> None:
-        ready_address = base_address + self.ready_byte_offset
-        if self._ready_timed_out:
-            # Never acknowledge an unpublished slice: a late producer copy
-            # would overwrite the slice after the pool reuses it.
+    def _confirm_published(self, base_address: int, device_id: int) -> None:
+        """Bound the wait for the producer on the host; raise TimeoutError."""
+        if self._publish_confirmed:
+            return
+        if self._publish_timed_out:
             raise TimeoutError(
-                f"{self.transport_name} multimodal feature was never published; "
-                "leaking its pool slice"
+                f"{self.transport_name} multimodal feature was never published"
             )
         try:
-            # cuStreamWaitValue32 has no timeout, so bound the wait on the host
-            # before enqueueing it on the compute stream.
             wait_value32_on_host(
                 device_id=device_id,
-                address=ready_address,
+                address=base_address + self.ready_byte_offset,
                 value=self.generation,
                 timeout_sec=envs.SGLANG_MM_FEATURE_READY_TIMEOUT_SEC.get(),
                 transport_name=self.transport_name,
             )
         except TimeoutError:
-            self._ready_timed_out = True
+            self._publish_timed_out = True
             logger.error(
                 "%s multimodal feature slice (ready offset %d, generation %d) "
                 "was never published; failing its request",
@@ -188,9 +186,15 @@ class StreamOrderedPoolConsumerMixin:
                 self.generation,
             )
             raise
+        self._publish_confirmed = True
+
+    def _wait_until_ready(self, base_address: int, device_id: int) -> None:
+        # cuStreamWaitValue32 has no timeout, so confirm publication on the host
+        # before enqueueing it on the compute stream.
+        self._confirm_published(base_address, device_id)
         stream_wait_value32(
             device_id,
-            ready_address,
+            base_address + self.ready_byte_offset,
             self.generation,
             self.transport_name,
         )

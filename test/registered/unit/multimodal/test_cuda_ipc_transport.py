@@ -170,12 +170,14 @@ class TestCudaIpcTransport(CustomTestCase):
 
             # Hangs if an unbounded stream wait was enqueued.
             torch.cuda.synchronize()
-            self.assertFalse(proxy._consumer_acknowledged)
+            # Cleanup acked the never-published generation without waiting.
+            self.assertTrue(proxy._consumer_acknowledged)
 
-            # Release the real lease so the producer tears down cleanly.
+            # Ack the real lease the same way; the producer's pool must then
+            # reclaim it once its ready word matches.
             proxy.generation = published_generation
-            proxy._ready_timed_out = False
-            proxy.acknowledge_consumption()
+            proxy._consumer_acknowledged = False
+            proxy.release_without_reconstruction()
             torch.cuda.synchronize()
         finally:
             del proxy
