@@ -2,10 +2,12 @@
 
 from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import gemma_add_rmsnorm_fp8
 from sglang.srt.layers.quantization.fp8_utils import (
-    _use_aiter_bpreshuffle_gfx95,
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
 )
+from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
+
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 
 
 def gemma_norm_fp8(
