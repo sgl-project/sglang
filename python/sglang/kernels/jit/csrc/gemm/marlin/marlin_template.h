@@ -868,10 +868,13 @@ __global__ void Marlin(
         }
       } else if constexpr (group_blocks != -1) {
         if constexpr (group_blocks >= thread_k_blocks) {
+          // A group spanning several K tiles shares one slot, which fetch_to_shared() refills mid-group;
+          // only the tile that starts the group may read it, the registers keep the value after that.
           if (k % b_sh_wr_iters == 0) {
-            int4* sh_s_stage =
-                sh_s + s_sh_stage * ((group_blocks / thread_k_blocks) * (pipe / (group_blocks / thread_k_blocks)));
-            reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
+            if (pipe % (group_blocks / thread_k_blocks) == 0) {
+              int4* sh_s_stage = sh_s + s_sh_stage * pipe;
+              reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
+            }
           } else {
             reinterpret_cast<int4*>(&frag_s[1])[0] = reinterpret_cast<int4*>(&frag_s[0])[0];
           }
@@ -984,9 +987,9 @@ __global__ void Marlin(
         }
 
       } else if constexpr (group_blocks >= thread_k_blocks) {
-        if (k % b_sh_wr_iters == 0) {
-          int4* sh_zp_stage =
-              sh_zp + zp_sh_stage * ((group_blocks / thread_k_blocks) * (pipe / (group_blocks / thread_k_blocks)));
+        // See fetch_scales_to_registers: only the tile that starts a group reads the slot.
+        if (k % b_sh_wr_iters == 0 && pipe % (group_blocks / thread_k_blocks) == 0) {
+          int4* sh_zp_stage = sh_zp + zp_sh_stage * pipe;
 #pragma unroll
           for (int i = 0; i < num_ints_per_thread; i++) {
             frag_qzp[k % 2][i] = (reinterpret_cast<int*>(sh_zp_stage))[zp_sh_rd + i];
@@ -1026,9 +1029,8 @@ __global__ void Marlin(
 
       if constexpr (group_blocks != -1) {
         if constexpr (group_blocks >= thread_k_blocks) {
-          if (k % b_sh_wr_iters == 0) {
-            int4* sh_zp_stage =
-                sh_zp + zp_sh_stage * ((group_blocks / thread_k_blocks) * (pipe / (group_blocks / thread_k_blocks)));
+          if (k % b_sh_wr_iters == 0 && pipe % (group_blocks / thread_k_blocks) == 0) {
+            int4* sh_zp_stage = sh_zp + zp_sh_stage * pipe;
             reinterpret_cast<int4*>(&frag_zpf[k % 2])[0] = sh_zp_stage[zp_sh_rd];
           }
         } else {
