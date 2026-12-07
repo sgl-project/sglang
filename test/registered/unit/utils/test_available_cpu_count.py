@@ -24,7 +24,14 @@ class TestAvailableCpuCount(CustomTestCase):
         with open(path, "w") as f:
             f.write(content)
 
-    def _quota(self, proc_cgroup: str, *, v2_root: str = "/", v1_root: str = "/"):
+    def _quota(
+        self,
+        proc_cgroup: str,
+        *,
+        v2_root: str = "/",
+        v1_root: str = "/",
+        extra_mounts: str = "",
+    ):
         """Mount the v2 hierarchy's `v2_root` at fs and the v1 cpu one's at fs/cpu."""
         fs = os.path.join(self.root, "fs")
         self._write("proc_self_cgroup", proc_cgroup)
@@ -32,7 +39,7 @@ class TestAvailableCpuCount(CustomTestCase):
             "proc_self_mountinfo",
             f"30 25 0:26 {v2_root} {fs} rw,nosuid shared:4 - cgroup2 cgroup2 rw\n"
             f"31 25 0:27 {v1_root} {fs}/cpu rw,nosuid shared:5 - cgroup cgroup rw,cpu,cpuacct\n"
-            "32 25 0:28 / /proc rw - proc proc rw\n",
+            "32 25 0:28 / /proc rw - proc proc rw\n" + extra_mounts,
         )
         return process._cgroup_cpu_quota(
             proc_cgroup=os.path.join(self.root, "proc_self_cgroup"),
@@ -60,6 +67,20 @@ class TestAvailableCpuCount(CustomTestCase):
         self._write("fs/cpu.max", "max 100000\n")
         self._write("fs/worker/cpu.max", "100000 100000\n")
         self.assertEqual(self._quota("0::/host/pod/worker\n", v2_root="/host/pod"), 1.0)
+
+    def test_a_subtree_mount_does_not_hide_a_limit_on_a_parent(self):
+        """With the whole hierarchy and the process's own subtree both mounted,
+        the limit on a parent, visible only through the whole one, still binds."""
+        self._write("fs/cpu.max", "max 100000\n")
+        self._write("fs/pod/cpu.max", "100000 100000\n")
+        self._write("fs/pod/worker/cpu.max", "max 100000\n")
+        self._write("worker/cpu.max", "max 100000\n")
+        worker = os.path.join(self.root, "worker")
+        own_subtree = (
+            f"33 25 0:26 /pod/worker {worker} rw,nosuid shared:4 - cgroup2 cgroup2 rw\n"
+        )
+        quota = self._quota("0::/pod/worker\n", extra_mounts=own_subtree)
+        self.assertEqual(quota, 1.0)
 
     def test_unlimited_cgroups_have_no_quota(self):
         self._write("fs/cpu.max", "max 100000\n")

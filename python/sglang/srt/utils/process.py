@@ -216,7 +216,7 @@ def _cgroup_cpu_quota(
     """The tightest CPU quota, in CPUs, on this process's visible cgroup path.
 
     None if unlimited. A cgroup mount can expose a subtree of the hierarchy, so
-    the process's path is taken relative to the mounted root.
+    the process's path is taken relative to each mounted root that contains it.
     """
     try:
         with open(proc_cgroup) as f:
@@ -234,17 +234,16 @@ def _cgroup_cpu_quota(
             fstype, controller, read = "cgroup", "cpu", _read_cgroup1_quota
         else:
             continue
-        directory = _cgroup_directory(
+        directories = _cgroup_directories(
             mounts, path=path, fstype=fstype, controller=controller
         )
-        if directory is None:
-            continue
-        mount_point, parts = directory
-        # Every visible ancestor may also limit the process.
-        for depth in range(len(parts), -1, -1):
-            quota = read(os.path.join(mount_point, *parts[:depth]))
-            if quota is not None:
-                quotas.append(quota)
+        # Every ancestor visible through any mount may also limit the process;
+        # a mount of a subtree hides the ancestors above its root.
+        for mount_point, parts in directories:
+            for depth in range(len(parts), -1, -1):
+                quota = read(os.path.join(mount_point, *parts[:depth]))
+                if quota is not None:
+                    quotas.append(quota)
     return min(quotas, default=None)
 
 
@@ -265,26 +264,24 @@ def _unescape_mount_path(value: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
 
 
-def _cgroup_directory(
+def _cgroup_directories(
     mounts: list[tuple[str, str, str, set[str]]],
     *,
     path: str,
     fstype: str,
     controller: Optional[str],
-) -> Optional[tuple[str, list[str]]]:
-    """The mount point showing `path`, and `path`'s parts below the mounted root."""
-    best = None
+) -> list[tuple[str, list[str]]]:
+    """Each mount point showing `path`, with `path`'s parts below that mount's root."""
+    directories = []
     for root, mount_point, mount_fstype, options in mounts:
         if mount_fstype != fstype or (controller and controller not in options):
             continue
         relative = os.path.relpath(path, root)
         if relative == ".." or relative.startswith("../"):
             continue
-        if best is None or len(root) > len(best[0]):
-            best = (root, mount_point, relative)
-    if best is None:
-        return None
-    return best[1], [part for part in best[2].split("/") if part not in ("", ".")]
+        parts = [part for part in relative.split("/") if part not in ("", ".")]
+        directories.append((mount_point, parts))
+    return directories
 
 
 def _read_cgroup2_quota(directory: str) -> Optional[float]:
