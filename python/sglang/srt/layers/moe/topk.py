@@ -274,7 +274,10 @@ if _use_aiter:
         from aiter.fused_moe import fused_topk as aiter_fused_topk
     except ImportError:
         raise ImportError("aiter is required when SGLANG_USE_AITER is set to True")
-    from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_reduce_partials
+    from sglang.kernels.ops.gemm.router_gemv_hip import (
+        ROCM_GLM_ROUTER_MAX_TOKENS,
+        rocm_router_reduce_partials,
+    )
     from sglang.kernels.ops.moe.rocm_router_gate import rocm_router_gate
 if _is_musa:
     try:
@@ -2061,16 +2064,19 @@ def _biased_grouped_topk_postprocess(
 
 
 def _aiter_uses_jit_router(
+    num_tokens: int,
     num_expert_group: Optional[int],
     topk_group: Optional[int],
     dynamic_bias: bool,
     num_fused_shared_experts: int,
 ) -> bool:
     """Single-group biased routing with fused shared experts on aiter gfx95 goes
-    through the Triton router, which also writes the shared-expert columns."""
+    through the Triton router, which also writes the shared-expert columns, at the
+    decode row counts it was measured at; larger batches keep aiter biased_grouped_topk."""
     return (
         _use_aiter
         and _is_gfx95
+        and 0 < num_tokens <= ROCM_GLM_ROUTER_MAX_TOKENS
         and not dynamic_bias
         and num_fused_shared_experts > 0
         and (num_expert_group or 1) == 1
@@ -2106,15 +2112,16 @@ def biased_grouped_topk_gpu(
     assert (
         router_logits_partials is None and num_token_non_padded is None
     ) or _aiter_uses_jit_router(
-        num_expert_group, topk_group, dynamic_bias, num_fused_shared_experts
+        num_tokens, num_expert_group, topk_group, dynamic_bias, num_fused_shared_experts
     )
 
     # topk for routed experts only (shared experts are appended separately below)
     topk_routed = topk - num_fused_shared_experts
     # The JIT router accepts one shared bias vector, not per-token bias rows.
-    # On ROCm it is the default for single-group routing: one launch replaces the
-    # fp32 cast, aiter biased_grouped_topk and the shared-expert append (GLM-5.3-Flash,
-    # 288 experts top-8 + 1 shared: 9.2-9.5 -> 4.7 us at 6-96 rows on MI355X).
+    # On ROCm it is the default for single-group decode batches: one launch replaces
+    # the fp32 cast, aiter biased_grouped_topk and the shared-expert append
+    # (GLM-5.3-Flash, 288 experts top-8 + 1 shared: 9.2-9.5 -> 4.7 us at 6-96 rows on
+    # MI355X).
     if not dynamic_bias and (
         (
             (
@@ -2125,7 +2132,11 @@ def biased_grouped_topk_gpu(
             and envs.SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK.get()
         )
         or _aiter_uses_jit_router(
-            num_expert_group, topk_group, dynamic_bias, num_fused_shared_experts
+            num_tokens,
+            num_expert_group,
+            topk_group,
+            dynamic_bias,
+            num_fused_shared_experts,
         )
     ):
         # Opt-in: unified Triton router for DeepSeek-V3 grouped routing. Bit-exact
@@ -3082,20 +3093,22 @@ def select_experts(
     routing_overridden = simulate_uniform_experts or simulate_round_robin_experts
 
     # The aiter Triton router writes the shared columns and padded rows itself.
+    # EPLB remaps every column on ROCm, and the shared id is outside its routed table.
     jit_router_writes_shared = (
         use_grouped_topk
+        and scoring_func == "sigmoid"
         and correction_bias is not None
         and dynamic_expert_bias is None
-        and not has_per_rank_fused_shared_slots(num_shared_topk_slots)
-        and _aiter_uses_jit_router(
-            num_expert_group, topk_group, False, num_shared_topk_slots
-        )
-    )
-    partials_to_grouped_router = (
-        jit_router_writes_shared
-        and scoring_func == "sigmoid"
         and expert_location_dispatch_info is None
         and not routing_overridden
+        and not has_per_rank_fused_shared_slots(num_shared_topk_slots)
+        and _aiter_uses_jit_router(
+            router_logits.shape[0],
+            num_expert_group,
+            topk_group,
+            False,
+            num_shared_topk_slots,
+        )
     )
     if (
         router_logits_partials is not None
@@ -3112,7 +3125,7 @@ def select_experts(
                 or not is_expert_remapping_enabled()
             )
         )
-        and not partials_to_grouped_router
+        and not jit_router_writes_shared
     ):
         # only the aiter sqrtsoftplus gate takes the partials; every other route reads router_logits
         rocm_router_reduce_partials(router_logits_partials, router_logits)

@@ -8,7 +8,7 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
-from sglang.srt.runtime_context import get_model
+from sglang.srt.runtime_context import get_exec, get_model
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
@@ -35,9 +35,14 @@ def router_max_tokens(gate, config, is_hash_moe: bool) -> int:
         and (getattr(config, "n_group", None) or 1) == 1
         and (getattr(config, "topk_group", None) or 1) == 1
     ):
-        # without a global shared slot the partials would only be reduced back to logits
+        # without a global shared slot, or with EPLB, the Triton router does not take the
+        # partials and select_experts would only reduce them back to logits
         num_shared_slots = get_model().shared_experts.num_shared_topk_slots
-        if num_shared_slots == 0 or has_per_rank_fused_shared_slots(num_shared_slots):
+        if (
+            num_shared_slots == 0
+            or has_per_rank_fused_shared_slots(num_shared_slots)
+            or get_exec().moe.ep_dispatch_algorithm is not None
+        ):
             return -1
         if (
             rocm_gemv_split_k_max_tokens(

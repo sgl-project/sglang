@@ -115,7 +115,17 @@ _rowmajor_ok = _is_gfx95 or _gfx1250_try_gfx95()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
     from aiter.ops.triton.gemm_a16w16 import gemm_a16w16 as _aiter_triton_a16w16
-    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config, tgemm
+    from aiter.tuned_gemm import tgemm
+
+get_GEMM_A16W16_tuned_config = None
+if _use_aiter and _is_gfx95:
+    try:
+        from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+    except ImportError:
+        logger.warning(
+            "aiter has no get_GEMM_A16W16_tuned_config; small-K BF16 GEMMs stay on "
+            "Triton even where a tuned row exists"
+        )
 
     from sglang.srt.layers.quantization.unquant_hip import (
         a16w16_into,
@@ -193,7 +203,8 @@ def register_gfx950_unquantized_gemm_shapes(
 @functools.lru_cache(maxsize=4096)
 def _has_tuned_a16w16(m: int, n: int, k: int, bias: bool) -> bool:
     return (
-        get_GEMM_A16W16_tuned_config(m, n, k, bias, torch.bfloat16, torch.bfloat16)
+        get_GEMM_A16W16_tuned_config is not None
+        and get_GEMM_A16W16_tuned_config(m, n, k, bias, torch.bfloat16, torch.bfloat16)
         is not None
     )
 
