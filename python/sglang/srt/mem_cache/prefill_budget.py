@@ -20,9 +20,16 @@ realizes the selected reservation before a host transfer pins device rows.
 """
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Dict,
+    Iterable,
+    Iterator,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import msgspec
 
@@ -81,15 +88,14 @@ def estimate_swa_kv_tokens(
     return reserved
 
 
-@dataclass(frozen=True)
-class RunningRelease:
+class RunningRelease(msgspec.Struct, frozen=True):
     """What preempting running requests gives back to a prefill pass: the
     decode and window growth the pass reserved for them, and the state slots
     and request rows their release frees. Their KV rows are not counted:
     another request may still lock them in the prefix tree."""
 
     tokens: float = 0
-    window_tokens: Mapping[str, int] = field(default_factory=dict)
+    window_tokens: Mapping[str, int] = msgspec.field(default_factory=dict)
     state_slots: int = 0
     request_rows: int = 0
 

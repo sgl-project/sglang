@@ -63,6 +63,7 @@ from typing import (
     Union,
 )
 
+import msgspec
 import torch
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
@@ -1106,8 +1107,7 @@ class _PrefillAdmission:
     chunk_limit: Optional[int] = None
 
 
-@dataclass(frozen=True, slots=True)
-class _PrefillPlan:
+class _PrefillPlan(msgspec.Struct, frozen=True):
     """A prefill `add_one_req` would run: the selected shape and what it is
     charged."""
 
@@ -1116,8 +1116,7 @@ class _PrefillPlan:
     admission: _PrefillAdmission
 
 
-@dataclass(frozen=True, slots=True)
-class _IgnoreEosPlan:
+class _IgnoreEosPlan(msgspec.Struct, frozen=True):
     """An ignore-EOS prefill `add_one_req` would run, with the decode states
     its check ran with (`PrefillAdder.req_states` once it is admitted)."""
 
@@ -1126,8 +1125,7 @@ class _IgnoreEosPlan:
     req_states: List[Tuple[float, int]]
 
 
-@dataclass(frozen=True, slots=True)
-class _Refused:
+class _Refused(msgspec.Struct, frozen=True):
     """Why admission refused a request. ``staged_pool`` names the pool that
     was short, for a request whose staged prefetch counts its refusals
     (`_defer_staged`); None when the refusal is not about memory."""
