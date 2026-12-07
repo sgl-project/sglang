@@ -7,6 +7,7 @@ from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
 
+from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.pixtral import (
     PixtralForConditionalGeneration,
@@ -21,6 +22,10 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 class PixtralProcessor(BaseMultimodalProcessor):
     models = [PixtralVisionModel, PixtralForConditionalGeneration]
+    # Native Pixtral masks vision attention between images; its causal decoder
+    # receives their embeddings only at the per-image patch rows. The standalone
+    # encoder and architectures sharing this processor are not decoder opt-ins.
+    causal_media_prefix_models = (PixtralForConditionalGeneration,)
     gpu_image_decode = False  # Pixtral processes loaded image as PIL image explicitly
 
     PAD_TOKEN = "<pad>"
@@ -80,8 +85,16 @@ class PixtralProcessor(BaseMultimodalProcessor):
             image_data=image_data,
             return_text=True,
         )
+        processor_kwargs = {}
+        add_special_tokens = (
+            request_obj.embedding_add_special_tokens
+            if isinstance(request_obj, EmbeddingReqInput)
+            else None
+        )
+        if add_special_tokens is not None:
+            processor_kwargs["add_special_tokens"] = add_special_tokens
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
-            mm_data, self.mm_tokens
+            mm_data, self.mm_tokens, **processor_kwargs
         )
 
         return MultimodalProcessorOutput(
