@@ -287,10 +287,17 @@ class TestCancelledLoadCancelsQueuedInputs(CustomTestCase):
                     image_data=["slow", "bad", "slow", "queued"],
                 )
             )
+
             # Both workers are busy once "bad" has failed and the second "slow"
             # started; the loader then reads the first "slow", still running.
-            while len(loaded) < 2:
-                await asyncio.sleep(0.01)
+            async def both_slow_inputs_started():
+                while len(loaded) < 2 and not task.done():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(both_slow_inputs_started(), timeout=10)
+            if task.done():
+                await task  # Raise the loader's own error.
+                self.fail("The load finished before both slow inputs started")
             await asyncio.sleep(0.05)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
