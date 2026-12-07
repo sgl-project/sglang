@@ -13,9 +13,11 @@ Praxis-1 applies split-half FP32 RoPE *before* per-head RMSNorm and transposes
   and warp shuffle-down 16/8/4/2/1, then ``x.float() * rsqrt(mean + eps)``),
   accepting strided ``to_kv(...).chunk(2, dim=-1)`` views without copying.
 
-Every FP32 product and BF16 rounding boundary matches the eager chain bit for
-bit (``torch.equal``), so callers can mount both fast paths unconditionally
-behind a ``BitExactFusionGate``.
+For finite inputs every FP32 product and BF16 rounding boundary matches the
+eager chain bit for bit (``torch.equal``), so callers can mount both fast paths
+unconditionally behind a ``BitExactFusionGate``. NaN inputs are the exception:
+``round_bf16_to_fp32`` turns NaN into -0.0, so a NaN that eager spreads over its
+head comes out as finite values here.
 """
 
 from __future__ import annotations
@@ -70,8 +72,12 @@ def _praxis_qk_rope_fp32_rmsnorm128_kernel(
     Hkv,
     rope_batch_stride,
     q_hblocks,
+    HEAD_DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # The lane layout below replays ATen's reduction for 128-wide rows only.
+    tl.static_assert(HEAD_DIM == 128)
+    HALF: tl.constexpr = HEAD_DIM // 2
     tok = tl.program_id(0).to(tl.int64)
     hblk = tl.program_id(1)
     b = tok // S
@@ -83,34 +89,34 @@ def _praxis_qk_rope_fp32_rmsnorm128_kernel(
 
     hs = h_start + tl.arange(0, BLOCK_H)
     h_mask = hs < H
-    half_offs = tl.arange(0, 64)
+    half_offs = tl.arange(0, HALF)
     mask = h_mask[:, None]
 
-    # Coalesced load of 128 interleaved (cos, sin) entries per token.
-    rope_base = (b * rope_batch_stride + s) * 128
-    cs = tl.load(Rope + rope_base + tl.arange(0, 128)).to(tl.float32)
-    cos, sin = tl.split(tl.reshape(cs, (64, 2)))
+    # Coalesced load of HEAD_DIM interleaved (cos, sin) entries per token.
+    rope_base = (b * rope_batch_stride + s) * HEAD_DIM
+    cs = tl.load(Rope + rope_base + tl.arange(0, HEAD_DIM)).to(tl.float32)
+    cos, sin = tl.split(tl.reshape(cs, (HALF, 2)))
 
     if is_k:
-        in_base = (tok * Hkv + hs.to(tl.int64)) * 128
+        in_base = (tok * Hkv + hs.to(tl.int64)) * HEAD_DIM
         x0 = tl.load(K_in + in_base[:, None] + half_offs[None, :], mask, 0.0).to(
             tl.float32
         )
-        x1 = tl.load(K_in + in_base[:, None] + 64 + half_offs[None, :], mask, 0.0).to(
+        x1 = tl.load(K_in + in_base[:, None] + HALF + half_offs[None, :], mask, 0.0).to(
             tl.float32
         )
         w0 = 1.0 + tl.load(Kw + half_offs).to(tl.float32)
-        w1 = 1.0 + tl.load(Kw + 64 + half_offs).to(tl.float32)
+        w1 = 1.0 + tl.load(Kw + HALF + half_offs).to(tl.float32)
     else:
-        in_base = (tok * Hq + hs.to(tl.int64)) * 128
+        in_base = (tok * Hq + hs.to(tl.int64)) * HEAD_DIM
         x0 = tl.load(Q_in + in_base[:, None] + half_offs[None, :], mask, 0.0).to(
             tl.float32
         )
-        x1 = tl.load(Q_in + in_base[:, None] + 64 + half_offs[None, :], mask, 0.0).to(
+        x1 = tl.load(Q_in + in_base[:, None] + HALF + half_offs[None, :], mask, 0.0).to(
             tl.float32
         )
         w0 = 1.0 + tl.load(Qw + half_offs).to(tl.float32)
-        w1 = 1.0 + tl.load(Qw + 64 + half_offs).to(tl.float32)
+        w1 = 1.0 + tl.load(Qw + HALF + half_offs).to(tl.float32)
 
     # Keep both FP32 products rounded separately before add/sub, then match the
     # BF16 boundary between apply_rope and Fp32RMSNorm.
@@ -126,19 +132,19 @@ def _praxis_qk_rope_fp32_rmsnorm128_kernel(
     acc = _fold_sum(acc, BLOCK_H, 4)
     acc = _fold_sum(acc, BLOCK_H, 2)
     acc = _fold_sum(acc, BLOCK_H, 1)
-    rstd = cuda_rsqrtf(acc * (1.0 / 128.0) + eps)
+    rstd = cuda_rsqrtf(acc * (1.0 / HEAD_DIM) + eps)
 
     y0 = (r0 * rstd) * w0[None, :]
     y1 = (r1 * rstd) * w1[None, :]
 
     if is_k:
-        out_base = ((b * Hkv + hs.to(tl.int64)) * S + s) * 128
+        out_base = ((b * Hkv + hs.to(tl.int64)) * S + s) * HEAD_DIM
         tl.store(K_out + out_base[:, None] + half_offs[None, :], y0, mask)
-        tl.store(K_out + out_base[:, None] + 64 + half_offs[None, :], y1, mask)
+        tl.store(K_out + out_base[:, None] + HALF + half_offs[None, :], y1, mask)
     else:
-        out_base = ((b * Hq + hs.to(tl.int64)) * S + s) * 128
+        out_base = ((b * Hq + hs.to(tl.int64)) * S + s) * HEAD_DIM
         tl.store(Q_out + out_base[:, None] + half_offs[None, :], y0, mask)
-        tl.store(Q_out + out_base[:, None] + 64 + half_offs[None, :], y1, mask)
+        tl.store(Q_out + out_base[:, None] + HALF + half_offs[None, :], y1, mask)
 
 
 @triton.jit
@@ -152,8 +158,12 @@ def _praxis_rope_action_rmsnorm64_kernel(
     in_b_stride,
     in_s_stride,
     rope_batch_stride,
+    HEAD_DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # The lane layout below replays ATen's reduction for 64-wide rows only.
+    tl.static_assert(HEAD_DIM == 64)
+    HALF: tl.constexpr = HEAD_DIM // 2
     tok = tl.program_id(0).to(tl.int64)
     hblk = tl.program_id(1)
     b = tok // S
@@ -161,16 +171,16 @@ def _praxis_rope_action_rmsnorm64_kernel(
 
     hs = hblk * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = hs < H
-    half_offs = tl.arange(0, 32)
+    half_offs = tl.arange(0, HALF)
     mask = h_mask[:, None]
 
-    rope_base = (b * rope_batch_stride + s) * 64
-    cs = tl.load(Rope + rope_base + tl.arange(0, 64)).to(tl.float32)
-    cos, sin = tl.split(tl.reshape(cs, (32, 2)))
+    rope_base = (b * rope_batch_stride + s) * HEAD_DIM
+    cs = tl.load(Rope + rope_base + tl.arange(0, HEAD_DIM)).to(tl.float32)
+    cos, sin = tl.split(tl.reshape(cs, (HALF, 2)))
 
-    in_base = b * in_b_stride + s * in_s_stride + hs.to(tl.int64) * 64
+    in_base = b * in_b_stride + s * in_s_stride + hs.to(tl.int64) * HEAD_DIM
     x0 = tl.load(X_in + in_base[:, None] + half_offs[None, :], mask, 0.0).to(tl.float32)
-    x1 = tl.load(X_in + in_base[:, None] + 32 + half_offs[None, :], mask, 0.0).to(
+    x1 = tl.load(X_in + in_base[:, None] + HALF + half_offs[None, :], mask, 0.0).to(
         tl.float32
     )
 
@@ -187,11 +197,11 @@ def _praxis_rope_action_rmsnorm64_kernel(
     acc = _fold_sum(acc, BLOCK_H, 4)
     acc = _fold_sum(acc, BLOCK_H, 2)
     acc = _fold_sum(acc, BLOCK_H, 1)
-    rstd = cuda_rsqrtf(acc * (1.0 / 64.0) + eps)
+    rstd = cuda_rsqrtf(acc * (1.0 / HEAD_DIM) + eps)
 
-    out_base = ((b * H + hs.to(tl.int64)) * S + s) * 64
+    out_base = ((b * H + hs.to(tl.int64)) * S + s) * HEAD_DIM
     tl.store(X_out + out_base[:, None] + half_offs[None, :], r0 * rstd, mask)
-    tl.store(X_out + out_base[:, None] + 32 + half_offs[None, :], r1 * rstd, mask)
+    tl.store(X_out + out_base[:, None] + HALF + half_offs[None, :], r1 * rstd, mask)
 
 
 def can_use_praxis_qk_rope_rmsnorm(
@@ -280,7 +290,13 @@ def praxis_qk_rope_rmsnorm(
     k_weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused split-half FP32 RoPE + ``Fp32RMSNorm`` + ``(B, S, H*D) -> (B, H, S, D)``."""
+    """Fused split-half FP32 RoPE + ``Fp32RMSNorm`` + ``(B, S, H*D) -> (B, H, S, D)``.
+
+    Covers CUDA (not ROCm): contiguous bf16 ``q``/``k`` of shape ``(B, S, H * 128)``,
+    ``rope`` of shape ``(1 or B, S, 64, 2)`` in fp32 or bf16, and ``(128,)`` fp32 or
+    bf16 weights. ``can_use_praxis_qk_rope_rmsnorm`` rejects anything else, including
+    inputs that need grad while grad mode is on.
+    """
     if not can_use_praxis_qk_rope_rmsnorm(q, k, rope, q_weight, k_weight):
         raise ValueError(
             "unsupported Praxis GatedAttention QK RoPE + Fp32RMSNorm input"
@@ -308,6 +324,7 @@ def praxis_qk_rope_rmsnorm(
             hkv,
             rope_batch_stride,
             q_hblocks,
+            HEAD_DIM=_GATED_HEAD_DIM,
             BLOCK_H=_BLOCK_H,
             num_warps=2,
             enable_fp_fusion=False,
@@ -361,7 +378,14 @@ def _fake_rope_rmsnorm(
 def praxis_rope_rmsnorm(
     x: torch.Tensor, rope: torch.Tensor, eps: float = 1e-4
 ) -> torch.Tensor:
-    """Fused split-half FP32 RoPE + weightless ``rms_norm`` + ``(B, S, H*D) -> (B, H, S, D)``."""
+    """Fused split-half FP32 RoPE + weightless ``rms_norm`` + ``(B, S, H*D) -> (B, H, S, D)``.
+
+    Covers CUDA (not ROCm): bf16 ``x`` of shape ``(B, S, H * 64)`` with a unit last-dim
+    stride (any batch and token strides, so ``to_kv(...).chunk(2, dim=-1)`` views work)
+    and ``rope`` of shape ``(1 or B, S, 32, 2)`` in fp32 or bf16.
+    ``can_use_praxis_rope_rmsnorm`` rejects anything else, including inputs that need
+    grad while grad mode is on.
+    """
     if not can_use_praxis_rope_rmsnorm(x, rope):
         raise ValueError("unsupported Praxis ActionExpert RoPE + RMSNorm input")
     b, s, dim = x.shape
@@ -379,6 +403,7 @@ def praxis_rope_rmsnorm(
             x.stride(0),
             x.stride(1),
             rope_batch_stride,
+            HEAD_DIM=_EXPERT_HEAD_DIM,
             BLOCK_H=_BLOCK_H,
             num_warps=2,
             enable_fp_fusion=False,

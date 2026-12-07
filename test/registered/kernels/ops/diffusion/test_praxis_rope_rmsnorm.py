@@ -19,49 +19,25 @@ from sglang.multimodal_gen.runtime.models.dits.praxis_layers import (
     ActionExpertBlock,
     Fp32RMSNorm,
     GatedAttention,
-    RotaryEmbedding,
-    apply_rope,
-    rms_norm,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.praxis import (
+    eager_expert_qk,
+    eager_gated_qk,
+    praxis_rope_table,
+)
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
-def _rope_table(b: int, s: int, head_dim: int, device: torch.device) -> torch.Tensor:
-    rope = RotaryEmbedding(
-        dim=head_dim,
-        effective_dim=min(64, head_dim),
-        base=26_000_000,
-        table_size=1_000_000,
-    )
-    positions = torch.arange(s, device=device, dtype=torch.int64)[None].expand(b, -1)
-    if b > 1:
-        positions = positions + torch.arange(b, device=device)[:, None] * 129_600
-    return rope(positions)
-
-
-def _eager_gated_qk(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    rope: torch.Tensor,
-    q_norm: Fp32RMSNorm,
-    k_norm: Fp32RMSNorm,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    b, s, _ = q.shape
-    qh = q.reshape(b, s, -1, 128).permute(0, 2, 1, 3)
-    kh = k.reshape(b, s, -1, 128).permute(0, 2, 1, 3)
-    return q_norm(apply_rope(qh, rope)), k_norm(apply_rope(kh, rope))
-
-
-def _eager_action_qk(
-    x: torch.Tensor, rope: torch.Tensor, num_heads: int, eps: float = 1e-4
-) -> torch.Tensor:
-    b, s, _ = x.shape
-    xh = x.view(b, s, num_heads, 64).transpose(1, 2)
-    return rms_norm(apply_rope(xh, rope), eps=eps)
+@pytest.fixture
+def fresh_gates(monkeypatch):
+    # The gates are module globals shared by every GatedAttention and ActionExpertBlock.
+    for gate in (_GATED_ATTN_QK_GATE, _ACTION_EXPERT_QK_GATE):
+        monkeypatch.setattr(gate, "disabled", False)
+        monkeypatch.setattr(gate, "verified", False)
 
 
 @pytest.mark.parametrize(
@@ -80,7 +56,7 @@ def test_praxis_qk_rope_rmsnorm_matches_eager(b, s, b_rope, hq, hkv, w_dtype, sc
     device = torch.device("cuda")
     q = torch.randn(b, s, hq * 128, device=device, dtype=torch.bfloat16) * scale
     k = torch.randn(b, s, hkv * 128, device=device, dtype=torch.bfloat16) * scale
-    rope = _rope_table(b_rope, s, 128, device)
+    rope = praxis_rope_table(b_rope, s, 128, device)
     q_norm = Fp32RMSNorm(128).to(device=device, dtype=w_dtype)
     k_norm = Fp32RMSNorm(128).to(device=device, dtype=w_dtype)
     q_norm.weight.uniform_(-0.5, 0.5)
@@ -88,7 +64,7 @@ def test_praxis_qk_rope_rmsnorm_matches_eager(b, s, b_rope, hq, hkv, w_dtype, sc
 
     assert can_use_praxis_qk_rope_rmsnorm(q, k, rope, q_norm.weight, k_norm.weight)
     q_got, k_got = praxis_qk_rope_rmsnorm(q, k, rope, q_norm.weight, k_norm.weight)
-    q_ref, k_ref = _eager_gated_qk(q, k, rope, q_norm, k_norm)
+    q_ref, k_ref = eager_gated_qk(q, k, rope, q_norm, k_norm)
     assert q_got.is_contiguous() and k_got.is_contiguous()
     assert torch.equal(q_got, q_ref)
     assert torch.equal(k_got, k_ref)
@@ -116,22 +92,17 @@ def test_praxis_rope_rmsnorm_matches_eager(b, s, b_rope, heads, strided, scale):
         x, _ = kv.chunk(2, dim=-1)
     else:
         x = torch.randn(b, s, heads * 64, device=device, dtype=torch.bfloat16) * scale
-    rope = _rope_table(b_rope, s, 64, device)
+    rope = praxis_rope_table(b_rope, s, 64, device)
 
     assert can_use_praxis_rope_rmsnorm(x, rope)
     got = praxis_rope_rmsnorm(x, rope)
-    ref = _eager_action_qk(x, rope, heads)
+    ref = eager_expert_qk(x, rope, heads)
     assert got.is_contiguous()
     assert torch.equal(got, ref)
 
 
 @torch.inference_mode()
-def test_praxis_gated_attention_and_action_expert_fast_path():
-    _GATED_ATTN_QK_GATE.disabled = False
-    _GATED_ATTN_QK_GATE.verified = False
-    _ACTION_EXPERT_QK_GATE.disabled = False
-    _ACTION_EXPERT_QK_GATE.verified = False
-
+def test_praxis_gated_attention_and_action_expert_fast_path(fresh_gates):
     torch.manual_seed(2)
     device = torch.device("cuda")
 
@@ -144,7 +115,7 @@ def test_praxis_gated_attention_and_action_expert_fast_path():
     for param in attn.parameters():
         param.normal_(std=0.05)
     x = torch.randn(1, 64, 3072, device=device, dtype=torch.bfloat16)
-    rope = _rope_table(1, 64, 128, device)
+    rope = praxis_rope_table(1, 64, 128, device)
     mask = torch.ones(64, 64, device=device, dtype=torch.bool)
     with patch.object(_GATED_ATTN_QK_GATE, "disabled", True):
         eager_out = attn(x, rope=rope, mask=mask)
@@ -171,8 +142,8 @@ def test_praxis_gated_attention_and_action_expert_fast_path():
             if is_cross
             else None
         )
-        q_table = _rope_table(1, q_len, 64, device)
-        k_table = _rope_table(1, kv_len, 64, device) if is_cross else q_table
+        q_table = praxis_rope_table(1, q_len, 64, device)
+        k_table = praxis_rope_table(1, kv_len, 64, device) if is_cross else q_table
         ex_mask = torch.ones(q_len, kv_len, device=device, dtype=torch.bool)
         with patch.object(_ACTION_EXPERT_QK_GATE, "disabled", True):
             ex_eager = block(
@@ -200,7 +171,7 @@ def test_praxis_guards_reject_unsupported_inputs():
     device = torch.device("cuda")
     q = torch.randn(1, 8, 256, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, 8, 128, device=device, dtype=torch.bfloat16)
-    rope128 = _rope_table(1, 8, 128, device)
+    rope128 = praxis_rope_table(1, 8, 128, device)
     w = torch.zeros(128, device=device, dtype=torch.bfloat16)
 
     assert not can_use_praxis_qk_rope_rmsnorm(q.float(), k.float(), rope128, w, w)
@@ -211,7 +182,7 @@ def test_praxis_guards_reject_unsupported_inputs():
     assert not can_use_praxis_qk_rope_rmsnorm(q_grad, k, rope128, w, w)
 
     x64 = torch.randn(1, 8, 128, device=device, dtype=torch.bfloat16)
-    rope64 = _rope_table(1, 8, 64, device)
+    rope64 = praxis_rope_table(1, 8, 64, device)
     assert not can_use_praxis_rope_rmsnorm(x64.float(), rope64)
     assert not can_use_praxis_rope_rmsnorm(x64.transpose(1, 2), rope64)
     assert not can_use_praxis_rope_rmsnorm(x64.clone().requires_grad_(True), rope64)
@@ -225,7 +196,7 @@ def test_praxis_replay_launches_and_cuda_graph(monkeypatch):
 
     q = torch.randn(1, 64, 24 * 128, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, 64, 8 * 128, device=device, dtype=torch.bfloat16)
-    rope128 = _rope_table(1, 64, 128, device)
+    rope128 = praxis_rope_table(1, 64, 128, device)
     q_norm = Fp32RMSNorm(128).to(device=device, dtype=torch.bfloat16)
     k_norm = Fp32RMSNorm(128).to(device=device, dtype=torch.bfloat16)
     q_norm.weight.uniform_(-0.2, 0.2)
@@ -246,19 +217,19 @@ def test_praxis_replay_launches_and_cuda_graph(monkeypatch):
         q_got, k_got = praxis_qk_rope_rmsnorm(
             q2, k2, rope128, q_norm.weight, k_norm.weight
         )
-    q_ref, k_ref = _eager_gated_qk(q2, k2, rope128, q_norm, k_norm)
+    q_ref, k_ref = eager_gated_qk(q2, k2, rope128, q_norm, k_norm)
     assert torch.equal(q_got, q_ref)
     assert torch.equal(k_got, k_ref)
 
     x64 = torch.randn(1, 33, 16 * 64, device=device, dtype=torch.bfloat16)
-    rope64 = _rope_table(1, 33, 64, device)
+    rope64 = praxis_rope_table(1, 33, 64, device)
     praxis_rope_rmsnorm(x64, rope64)
     x64_2 = torch.randn_like(x64)
     with patch.object(
         mod, "can_use_praxis_rope_rmsnorm", side_effect=AssertionError("not replayed")
     ):
         x64_got = praxis_rope_rmsnorm(x64_2, rope64)
-    assert torch.equal(x64_got, _eager_action_qk(x64_2, rope64, 16))
+    assert torch.equal(x64_got, eager_expert_qk(x64_2, rope64, 16))
 
     # CUDA graph capture and replay on new inputs.
     g = torch.cuda.CUDAGraph()
@@ -274,17 +245,20 @@ def test_praxis_replay_launches_and_cuda_graph(monkeypatch):
 
 
 @torch.inference_mode()
-def test_praxis_gate_skips_first_sight_verify_during_graph_capture(monkeypatch):
-    _GATED_ATTN_QK_GATE.disabled = False
-    _GATED_ATTN_QK_GATE.verified = False
+def test_praxis_gate_skips_first_sight_verify_during_graph_capture(
+    monkeypatch, fresh_gates
+):
     device = torch.device("cuda")
     attn = (
         GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
         .to(device=device, dtype=torch.bfloat16)
         .eval()
     )
+    # QKVProjection allocates with torch.empty; garbage NaNs would fail torch.equal.
+    for param in attn.parameters():
+        param.normal_(std=0.05)
     x = torch.randn(1, 16, 3072, device=device, dtype=torch.bfloat16)
-    rope = _rope_table(1, 16, 128, device)
+    rope = praxis_rope_table(1, 16, 128, device)
     q, k, _ = attn.in_proj(x)
     expected = attn._eager_qk(q, k, rope)
 

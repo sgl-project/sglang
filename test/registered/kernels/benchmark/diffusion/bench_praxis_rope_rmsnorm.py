@@ -1,99 +1,108 @@
 """Cold-L2 benchmark for Praxis-1 fused RoPE + RMSNorm + head-transpose."""
 
+import collections
+import math
+
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.ops.diffusion import (
     praxis_qk_rope_rmsnorm,
     praxis_rope_rmsnorm,
 )
-from sglang.multimodal_gen.runtime.models.dits.praxis_layers import (
-    Fp32RMSNorm,
-    RotaryEmbedding,
-    apply_rope,
-    rms_norm,
-)
+from sglang.multimodal_gen.runtime.models.dits.praxis_layers import Fp32RMSNorm
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.praxis import (
+    eager_expert_qk,
+    eager_gated_qk,
+    praxis_rope_table,
+)
 
 register_cuda_ci(
     est_time=15, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
 )
 
+_EXPERT_HEADS = 16
 
-def _rope_table(b: int, s: int, head_dim: int, device: torch.device) -> torch.Tensor:
-    rope = RotaryEmbedding(
-        dim=head_dim,
-        effective_dim=min(64, head_dim),
-        base=26_000_000,
-        table_size=1_000_000,
+
+def _rotate_outputs(fn, out_bytes: int):
+    # marker rotates inputs only, so every captured call would rewrite one L2-resident
+    # output; keeping recent outputs alive spreads the writes over 5x L2 (marker's margin).
+    keep = collections.deque(
+        maxlen=min(100, math.ceil(5 * current_arch().l2_cache_bytes / out_bytes) + 1)
     )
-    positions = torch.arange(s, device=device, dtype=torch.int64)[None].expand(b, -1)
-    return rope(positions)
+
+    def run(*args):
+        out = fn(*args)
+        keep.append(out)
+        return out
+
+    return run
 
 
-def _eager_gated_qk(q, k, rope, q_norm, k_norm):
-    b, s, _ = q.shape
-    qh = q.reshape(b, s, -1, 128).permute(0, 2, 1, 3)
-    kh = k.reshape(b, s, -1, 128).permute(0, 2, 1, 3)
-    return q_norm(apply_rope(qh, rope)), k_norm(apply_rope(kh, rope))
-
-
-def _eager_expert_qk(x, rope, heads):
-    b, s, _ = x.shape
-    xh = x.view(b, s, heads, 64).transpose(1, 2)
-    return rms_norm(apply_rope(xh, rope))
-
-
+# Praxis-1 DROID token counts with a 20-token prompt: the encoder sees 1298 tokens on
+# a session's first call and 3482 later, the decoder 8740, the action expert 30 queries.
 @marker.parametrize(
     "case",
-    ["qk_1024", "qk_2048", "qk_4096", "expert_33", "expert_1024", "expert_2048"],
-    ["qk_1024", "expert_1024"],
+    [
+        "qk_1298",
+        "qk_3482",
+        "qk_8740",
+        "expert_q_30",
+        "expert_kv_1298",
+        "expert_kv_3482",
+    ],
+    ["qk_3482", "expert_kv_3482"],
 )
 @marker.benchmark("provider", ["eager", "fused"], gate=["fused"])
 def benchmark(case: str, provider: str):
-    op, tokens_s = case.split("_")
+    kind, tokens_s = case.rsplit("_", 1)
     tokens = int(tokens_s)
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(20261206)
 
-    if op == "qk":
-        hq, hkv = 24, 8
+    if kind == "qk":
         q = torch.randn(
-            1, tokens, hq * 128, device=device, dtype=torch.bfloat16, generator=gen
+            1, tokens, 24 * 128, device=device, dtype=torch.bfloat16, generator=gen
         )
         k = torch.randn(
-            1, tokens, hkv * 128, device=device, dtype=torch.bfloat16, generator=gen
+            1, tokens, 8 * 128, device=device, dtype=torch.bfloat16, generator=gen
         )
-        rope = _rope_table(1, tokens, 128, device)
-        q_norm = (
+        rope = praxis_rope_table(1, tokens, 128, device)
+        q_norm, k_norm = (
             Fp32RMSNorm(128)
             .to(device=device, dtype=torch.bfloat16)
             .requires_grad_(False)
-        )
-        k_norm = (
-            Fp32RMSNorm(128)
-            .to(device=device, dtype=torch.bfloat16)
-            .requires_grad_(False)
+            for _ in range(2)
         )
         if provider == "eager":
-            fn = lambda q, k, rope: _eager_gated_qk(q, k, rope, q_norm, k_norm)
+            fn = lambda q, k, rope: eager_gated_qk(q, k, rope, q_norm, k_norm)
         else:
             fn = lambda q, k, rope: praxis_qk_rope_rmsnorm(
                 q, k, rope, q_norm.weight, k_norm.weight
             )
-        return marker.do_bench(fn, input_args=(q, k, rope))
+        out_bytes = (q.numel() + k.numel()) * q.element_size()
+        return marker.do_bench(_rotate_outputs(fn, out_bytes), input_args=(q, k, rope))
 
-    heads = 16
-    kv = torch.randn(
-        1, tokens, 2 * heads * 64, device=device, dtype=torch.bfloat16, generator=gen
-    )
-    k_strided, _ = kv.chunk(2, dim=-1)
-    rope = _rope_table(1, tokens, 64, device)
+    width = _EXPERT_HEADS * 64
+    if kind == "expert_q":
+        x = torch.randn(
+            1, tokens, width, device=device, dtype=torch.bfloat16, generator=gen
+        )
+    else:
+        # The K half of to_kv(...).chunk(2, dim=-1), read in place through its strides.
+        kv = torch.randn(
+            1, tokens, 2 * width, device=device, dtype=torch.bfloat16, generator=gen
+        )
+        x, _ = kv.chunk(2, dim=-1)
+    rope = praxis_rope_table(1, tokens, 64, device)
     if provider == "eager":
-        fn = lambda x, rope: _eager_expert_qk(x, rope, heads)
+        fn = lambda x, rope: eager_expert_qk(x, rope, _EXPERT_HEADS)
     else:
         fn = praxis_rope_rmsnorm
-    return marker.do_bench(fn, input_args=(k_strided, rope))
+    out_bytes = x.numel() * x.element_size()
+    return marker.do_bench(_rotate_outputs(fn, out_bytes), input_args=(x, rope))
 
 
 if __name__ == "__main__":
