@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 
@@ -235,6 +235,42 @@ def is_flashinfer_gdn_prefill_available() -> bool:
     return bool(available and prefill_fn is not None)
 
 
+def _adapt_bf16_mtp_fn(mtp_bf16_fn):
+    """Give the bf16-state MTP kernel the fp32 kernel's call signature."""
+
+    def _mtp_bf16_adapted(
+        q,
+        k,
+        v,
+        initial_state,
+        initial_state_indices,
+        A_log,
+        a,
+        dt_bias,
+        b,
+        use_qk_l2norm=True,
+        **kw,
+    ):
+        out = mtp_bf16_fn(
+            A_log=A_log.float(),
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=initial_state,
+            initial_state_indices=initial_state_indices,
+            use_qk_l2norm_in_kernel=use_qk_l2norm,
+            **kw,
+        )
+        return out, None
+
+    return _mtp_bf16_adapted
+
+
 # ---------------------------------------------------------------------------
 # Kernel implementation
 # ---------------------------------------------------------------------------
@@ -256,7 +292,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         (
             available,
             self._prefill_fn,
-            self._mtp_fn,
+            self._mtp_fp32_fn,
             self._decode_fn,
             mtp_bf16_fn,
         ) = _get_flashinfer_gdn_kernels()
@@ -273,9 +309,6 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # extend() runs prefill on a gathered copy of each state: float32 on SM90
         # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
-        # The SM100 verify kernel indexes its intermediate-state workspace by
-        # batch position, so it needs one with exactly B rows.
-        self._verify_needs_exact_batch_workspace = sm_major >= 10
         self.supports_target_verify = flashinfer_gdn_verify_supported(
             torch.cuda.get_device_capability()
         )
@@ -295,43 +328,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
         if sm_major == 9 and self._prefill_fn is None:
             raise RuntimeError("FlashInfer GDN prefill kernel is unavailable.")
-        if self._mtp_fn is None:
+        if self._mtp_fp32_fn is None:
             raise RuntimeError("FlashInfer GDN MTP (verify) kernel is unavailable.")
-
-        if sm_major >= 10 and mtp_bf16_fn is not None:
-            # Adapt the bf16 kernel to the fp32 kernel interface so target_verify
-            # needs no branching.
-            def _mtp_bf16_adapted(
-                q,
-                k,
-                v,
-                initial_state,
-                initial_state_indices,
-                A_log,
-                a,
-                dt_bias,
-                b,
-                use_qk_l2norm=True,
-                **kw,
-            ):
-                out = mtp_bf16_fn(
-                    A_log=A_log.float(),
-                    a=a,
-                    dt_bias=dt_bias,
-                    softplus_beta=1.0,
-                    softplus_threshold=20.0,
-                    q=q,
-                    k=k,
-                    v=v,
-                    b=b,
-                    initial_state_source=initial_state,
-                    initial_state_indices=initial_state_indices,
-                    use_qk_l2norm_in_kernel=use_qk_l2norm,
-                    **kw,
-                )
-                return out, None
-
-            self._mtp_fn = _mtp_bf16_adapted
+        self._mtp_bf16_fn = (
+            None if mtp_bf16_fn is None else _adapt_bf16_mtp_fn(mtp_bf16_fn)
+        )
 
         logger.info("Using FlashInfer GDN kernels")
 
@@ -420,6 +421,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 self._alignment_fallback_warned = True
             return False
         return True
+
+    def _select_mtp_fn(self, state_dtype: torch.dtype) -> Callable:
+        # FlashInfer's fp32 MTP entry point asserts a float32 pool and the
+        # bf16-state kernel a bfloat16 one, on SM90 and SM100 alike.
+        if state_dtype == torch.bfloat16 and self._mtp_bf16_fn is not None:
+            return self._mtp_bf16_fn
+        return self._mtp_fp32_fn
 
     def _prepare_verify_intermediate_buffer(
         self,
@@ -852,12 +860,12 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 **kwargs,
             )
 
+        mtp_fn = self._select_mtp_fn(ssm_states.dtype)
         intermediate_states_buffer_mtp = intermediate_states_buffer
         copy_verify_intermediate_back = False
-        if intermediate_states_buffer is not None and (
-            self._verify_needs_exact_batch_workspace or stable_rows
-        ):
-            # FlashInfer writes rows by batch position; hand it exactly B rows.
+        # FlashInfer writes positional rows; the bf16 kernel asserts an exact-B
+        # workspace and the fp32 one >= B, so a padded batch needs scratch.
+        if intermediate_states_buffer is not None:
             (
                 intermediate_states_buffer_mtp,
                 copy_verify_intermediate_back,
@@ -912,7 +920,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             "verify_cache_indices", cache_indices
         )
 
-        output_fi, _ = self._mtp_fn(
+        output_fi, _ = mtp_fn(
             q=query_mtp,
             k=key_mtp,
             v=value_mtp,
@@ -1032,7 +1040,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # The committed state is read in place; a padded request (-1) is
         # skipped. Per-step scatter needs T >= 2; at T == 1 the final-state
         # writeback goes to step 0 instead of the committed slot.
-        output_fi, _ = self._mtp_fn(
+        output_fi, _ = self._select_mtp_fn(ssm_states.dtype)(
             q=query_mtp,
             k=key_mtp,
             v=value_mtp,
