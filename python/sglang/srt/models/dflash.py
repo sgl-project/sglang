@@ -39,6 +39,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -47,7 +48,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.utils.common import bind_or_assign, set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -56,11 +57,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    bind_or_assign,
-    keeps_no_quant_config,
-)
+from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
@@ -574,6 +571,9 @@ class DFlashAttention(nn.Module):
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
                     )
+                # Q lands in its own contiguous rows too, which the attention backend
+                # would otherwise copy it into.
+                q_out = qkv.new_empty((qkv.shape[0], self.q_size))
                 table_qk_norm_rope_(
                     qkv,
                     positions,
@@ -585,13 +585,14 @@ class DFlashAttention(nn.Module):
                     self.head_dim,
                     self.q_norm.variance_epsilon,
                     kv_out=kv_out,
+                    q_out=q_out,
                 )
+                q = q_out
                 if kv_out is None:
-                    q, k, v = qkv.split(
+                    _, k, v = qkv.split(
                         [self.q_size, self.kv_size, self.kv_size], dim=-1
                     )
                 else:
-                    q = qkv[:, : self.q_size]
                     k, v = kv_out
             else:
                 q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -1277,6 +1278,7 @@ class DFlashDraftModel(nn.Module):
         self.num_context_features = int(num_context_features)
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
+        self._fc_ag_comm = None
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -1298,6 +1300,19 @@ class DFlashDraftModel(nn.Module):
                 end,
                 hidden_size,
             )
+            if _is_cuda:
+                from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+                    muse_workspace,
+                )
+
+                # Declared at construction, before the workspace is allocated; only
+                # on the TP group the fc columns are split over.
+                lease = muse_workspace()
+                if (
+                    lease is not None
+                    and lease.group is get_parallel().tp_group.cpu_group
+                ):
+                    self._fc_ag_comm = lease
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -1417,6 +1432,19 @@ class DFlashDraftModel(nn.Module):
         return parallel.tp_rank * width, (parallel.tp_rank + 1) * width
 
     def _gather_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
+        from sglang.kernels.ops.communication.muse_spark_all_gather import (
+            all_gather,
+            all_gather_supported,
+        )
+
+        hidden_size = int(self.config.hidden_size)
+        if local.dtype == torch.bfloat16 and all_gather_supported(
+            self._fc_ag_comm, local.shape[0], hidden_size
+        ):
+            # One multicast all-gather of the column slices.
+            return all_gather(
+                self._fc_ag_comm, local, local.new_empty(local.shape[0], hidden_size)
+            )
         # Each element is one rank's value plus zeros, so the all-reduce gathers
         # exactly (a -0.0 comes back as +0.0).
         start, end = self.fc_tp_columns
