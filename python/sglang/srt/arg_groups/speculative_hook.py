@@ -1481,6 +1481,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "BailingMoeV2ForCausalLM",
         "BailingMoeV2_5ForCausalLM",
         "MistralLarge3ForCausalLM",
+        "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "HYV3ForCausalLM",
         "Xing4_0ForCausalLM",
@@ -1504,6 +1505,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         else:
             if model_arch not in [
                 "MistralLarge3ForCausalLM",
+                "MistralLarge4ForCausalLM",
                 "PixtralForConditionalGeneration",
             ]:
                 logger.warning(
