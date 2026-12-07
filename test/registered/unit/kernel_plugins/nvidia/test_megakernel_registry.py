@@ -139,7 +139,7 @@ class TestMegakernelRegistry(unittest.TestCase):
         config = SimpleNamespace(architectures=[OTHER_ARCH])
         with (
             patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=3)),
-            patch.object(binding, "device_isa", return_value=CUDA) as device_isa,
+            patch.object(binding, "get_device_target", return_value=CUDA) as get_device_target,
             patch.object(binding, "_gather_tp", side_effect=lambda result: [result]),
             patch.object(
                 registry.importlib,
@@ -150,8 +150,8 @@ class TestMegakernelRegistry(unittest.TestCase):
             self.assertIsNone(
                 binding._find_spec_on_every_rank(hf_config=config, is_draft=True)
             )
-            device_isa.assert_called_once_with(3)
-            device_isa.return_value = OOT
+            get_device_target.assert_called_once_with(3)
+            get_device_target.return_value = OOT
             with self.assertRaisesRegex(ValueError, "provider unavailable"):
                 binding._find_spec_on_every_rank(hf_config=config, is_draft=True)
 
