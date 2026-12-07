@@ -1064,6 +1064,9 @@ class Envs:
     MOONCAKE_TENANT_ID = EnvStr("default")
     MOONCAKE_ENABLE_EGM_STORE_POOL = EnvBool(False)
     MOONCAKE_EGM_NUMA_NODES = EnvStr(None)
+    # HBM each rank lends to the pool when the Mooncake config omits
+    # hbm_segment_size: bytes, "<n>gb", or "auto".
+    MOONCAKE_HBM_SEGMENT_SIZE = EnvStr(None)
 
     # ===================================================================
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache
@@ -1391,6 +1394,9 @@ class Envs:
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
+    # Resident KV tokens per request (0 defaults to max query width * model TopK).
+    SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)
+    SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA = EnvBool(False)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
@@ -1522,6 +1528,9 @@ class Envs:
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
+    # The rest of flashinfer's 4over6 recipe, read by the MoE LoRA NVFP4 quant info.
+    FLASHINFER_NVFP4_4OVER6_ERR_MODE = EnvStr("MAE")
+    FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH = EnvBool(False)
     # Skip-softmax threshold scale factor for TRT-LLM attention (prefill and decode separately).
     # None = standard attention. See https://arxiv.org/abs/2512.12087
     SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
@@ -2058,6 +2067,9 @@ class Envs:
     # Read by the Rust preprocessing extension (rust/sglang-mm), not by Python:
     # its CPU pool's thread count. None = unset = min(8, CPU cores).
     SGLANG_MM_RS_THREADS = EnvInt(None)
+    # Read by rust/sglang-mm: one request's total media bytes, in MiB.
+    # None = unset = 1280; 0 = no total, only the per-source caps.
+    SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     # Use the fully-vectorized ViT position-embedding interpolation (no per-image
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;

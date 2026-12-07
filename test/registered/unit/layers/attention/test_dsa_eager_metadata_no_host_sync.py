@@ -15,7 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
@@ -56,6 +56,7 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
             _transform_table_1_to_real=lambda table: table,
             _build_topk_v2_plan=lambda _: None,
             _dcp_topk_length_buffer=lambda *args: None,
+            _prefill_shard_q_bounds=lambda *args: {},
             init_kernel_metadata=lambda _: None,
             _init_kpool_metadata=lambda metadata, *args, **kwargs: metadata,
             # A static pool: no id translation, so the gather reads the table.
