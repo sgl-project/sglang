@@ -31,7 +31,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
-from sglang.srt.runtime_context import get_context, get_model
+from sglang.srt.runtime_context import get_context, get_model, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -193,7 +193,7 @@ _ML4_SCOPING_CASES = {
 }
 
 
-def _build_single_group_moe(arch_fields: dict, *, topk=None):
+def _build_single_group_moe(arch_fields: dict, *, topk=None, is_sm100: bool = True):
     """A DeepseekV2MoE with ML4's routing shape: one group, no bias, no fused shared."""
     config = SimpleNamespace(
         routed_scaling_factor=1.0,
@@ -227,6 +227,7 @@ def _build_single_group_moe(arch_fields: dict, *, topk=None):
     )
     with (
         get_context().override_server_args(),
+        override_platform(is_sm100=is_sm100),
         envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.override(True),
         patch.object(
             deepseek_v2_mod,
@@ -420,10 +421,13 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                     routed_quant_stream.wait_stream.assert_not_called()
                     self.assertEqual(seen_pre_quant, [None])
 
-    def test_eager_shared_expert_overlap_scoped_to_ml4(self):
-        for is_ml4 in (False, True):
-            with self.subTest(is_ml4=is_ml4):
-                moe, _ = _build_single_group_moe(_ML4_TEXT if is_ml4 else _ML3_TEXT)
+    def test_eager_shared_expert_overlap_scoped_to_ml4_on_sm100(self):
+        for is_ml4, is_sm100 in ((False, True), (True, True), (True, False)):
+            overlap = is_ml4 and is_sm100
+            with self.subTest(is_ml4=is_ml4, is_sm100=is_sm100):
+                moe, _ = _build_single_group_moe(
+                    _ML4_TEXT if is_ml4 else _ML3_TEXT, is_sm100=is_sm100
+                )
                 moe.gate_and_topk = lambda *args, **kwargs: object()
 
                 alt_stream = SimpleNamespace(wait_stream=MagicMock())
@@ -476,9 +480,9 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                 ):
                     out = moe.forward_normal(torch.ones(4, 8), return_moe_output=True)
 
-                self.assertEqual(shared_ran_in_alt, [is_ml4])
-                self.assertEqual(alt_stream.wait_stream.called, is_ml4)
-                self.assertEqual(main_stream.wait_stream.called, is_ml4)
+                self.assertEqual(shared_ran_in_alt, [overlap])
+                self.assertEqual(alt_stream.wait_stream.called, overlap)
+                self.assertEqual(main_stream.wait_stream.called, overlap)
                 self.assertIsNotNone(out.shared)
 
 

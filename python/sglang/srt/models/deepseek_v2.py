@@ -830,6 +830,8 @@ class DeepseekV2MoE(nn.Module):
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
         self.is_mistral_large_4 = is_mistral_large_4(config)
+        # ML4's shared-expert overlap and fused silu+FP8 down are validated on SM100 only.
+        self._ml4_sm100_fast_paths = self.is_mistral_large_4 and get_platform().is_sm100
         n_hash_layers = getattr(config, "num_hash_layers", 0)
         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
 
@@ -1028,7 +1030,7 @@ class DeepseekV2MoE(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
-                enable_silu_fp8_down_fusion=self.is_mistral_large_4,
+                enable_silu_fp8_down_fusion=self._ml4_sm100_fast_paths,
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
@@ -1743,7 +1745,7 @@ class DeepseekV2MoE(nn.Module):
 
     def _can_overlap_deferred_shared(self, hidden_states: torch.Tensor) -> bool:
         return (
-            self.is_mistral_large_4
+            self._ml4_sm100_fast_paths
             and self.alt_stream is not None
             and self.num_fused_shared_experts == 0
             and not self._fuse_shared_experts_inside_sbo
