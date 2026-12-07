@@ -148,11 +148,21 @@ class TestAllocationIntegration(CustomTestCase):
         self.addCleanup(mgr.close_bootstrap_notify_worker)
         return mgr
 
-    def flush(self):
+    def flush(self, timeout: float = 15.0):
+        deadline = time.monotonic() + timeout
         while True:
             futures = list(getattr(self.prefill, "_bootstrap_notify_futures", ()))
             if futures:
-                wait_futures(futures, timeout=5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail(
+                        f"flush() timed out with {len(futures)} pending bootstrap notify futures"
+                    )
+                _, not_done = wait_futures(futures, timeout=min(5.0, remaining))
+                if not_done and time.monotonic() >= deadline:
+                    self.fail(
+                        f"flush() timed out with {len(not_done)} pending bootstrap notify futures"
+                    )
                 continue
             if not self.wire:
                 break
@@ -738,6 +748,50 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
         self.assertNotIn(42, self.decode.failure_records)
 
+    def test_room_expiry_before_enqueue_does_not_fail_reused_room(self):
+        """A failure notification whose room expires before enqueue keeps its snapshot and is dropped."""
+        self.prefill.fail_before_sender(42, status_code=400)
+        old_receiver = self.receiver(room=42)
+        self.assertEqual(len(self.wire), 1)
+        _, bootstrap_msg = self.wire.popleft()
+
+        orig_enqueue = self.prefill._enqueue_bootstrap_notification
+        captured_args = []
+
+        def pause_before_enqueue(*args, **kwargs):
+            captured_args.append((args, kwargs))
+
+        self.prefill._enqueue_bootstrap_notification = pause_before_enqueue
+        try:
+            self.prefill._handle_bootstrap_message(bootstrap_msg)
+        finally:
+            self.prefill._enqueue_bootstrap_notification = orig_enqueue
+
+        self.assertEqual(len(captured_args), 1)
+
+        # Expire and purge the old unowned failed room before the paused enqueue runs.
+        bootstrap = self.prefill.deferred_bootstrap
+        with bootstrap.lock:
+            bootstrap.rooms[42].expires_at = 0.0
+            bootstrap._next_cleanup = 0.0
+            bootstrap._room(999)
+        self.assertNotIn(42, bootstrap.rooms)
+
+        # Decode clears the old receiver and reuses room 42 for a new request.
+        old_receiver.clear()
+        self.wire.clear()
+        self.decode.failure_records.pop(42, None)
+        new_receiver = self.receiver(room=42)
+        self.flush()
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+
+        # Now let the paused old failure enqueue and drain: it must not fail new_receiver.
+        args, kwargs = captured_args[0]
+        orig_enqueue(*args, **kwargs)
+        self.flush()
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        self.assertNotIn(42, self.decode.failure_records)
+
     def test_recovery_scans_skip_decode_canceled_rooms(self):
         """Recovery scans only select endpoints owed a wakeup, skipping Decode-canceled rooms."""
         bootstrap = self.prefill.deferred_bootstrap
@@ -753,7 +807,7 @@ class TestAllocationIntegration(CustomTestCase):
 
         items, has_more = bootstrap.pending_failures_for(DECODE, limit=10)
         self.assertFalse(has_more)
-        self.assertEqual([room for room, _, _ in items], [232])
+        self.assertEqual([room for room, _, _, _ in items], [232])
         self.assertEqual(
             bootstrap.pending_failure_endpoints(active=set(), limit=10), [DECODE]
         )

@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.base.conn import (
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
+    BootstrapRoom,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
@@ -1102,15 +1103,14 @@ class CommonKVManager(BaseKVManager):
         room: int,
         notification: BootstrapNotification,
         status_code: Optional[int] = None,
+        room_state: Optional[BootstrapRoom] = None,
+        endpoint_generations: Optional[Dict[Tuple[str, int], Optional[int]]] = None,
     ) -> None:
         if notification is None:
             return
         endpoints, failed = notification
-        room_state = (
-            self.deferred_bootstrap.room_state_for(room)
-            if failed and self.deferred_bootstrap is not None
-            else None
-        )
+        if room_state is None and failed and self.deferred_bootstrap is not None:
+            room_state = self.deferred_bootstrap.room_state_for(room)
         lock = self._get_bootstrap_notify_lock()
         to_submit = []
         with lock:
@@ -1151,7 +1151,12 @@ class CommonKVManager(BaseKVManager):
                         "Bootstrap notification backlog full for %s", endpoint
                     )
                     continue
-                dq.append((room, failed, status_code, room_state))
+                ep_generation = (
+                    endpoint_generations.get(endpoint)
+                    if endpoint_generations is not None
+                    else None
+                )
+                dq.append((room, failed, status_code, room_state, ep_generation))
             for endpoint in to_submit:
                 fut = executor.submit(self._drain_bootstrap_peer, endpoint)
                 futures.add(fut)
@@ -1173,7 +1178,7 @@ class CommonKVManager(BaseKVManager):
                 dq = self._bootstrap_notify_queues.get(endpoint)
                 if not dq:
                     break
-                room, failed, status_code, room_state = dq.popleft()
+                room, failed, status_code, room_state, generation = dq.popleft()
             if (
                 failed
                 and room_state is not None
@@ -1190,6 +1195,7 @@ class CommonKVManager(BaseKVManager):
                     status_code=status_code,
                     record_retry=True,
                     expected_state=room_state,
+                    generation=generation,
                 ):
                     retry_needed = True
             except Exception as e:
@@ -1222,7 +1228,7 @@ class CommonKVManager(BaseKVManager):
             ):
                 overflow_peers.discard(endpoint)
                 refill_endpoint = True
-                queued_rooms = {room for room, _, _, _ in dq}
+                queued_rooms = {item[0] for item in dq}
 
         if refill_endpoint and self.deferred_bootstrap is not None:
             items, has_more = self.deferred_bootstrap.pending_failures_for(
@@ -1232,14 +1238,14 @@ class CommonKVManager(BaseKVManager):
                 if not self.__dict__.get("_bootstrap_notify_closed", False):
                     dq = self._bootstrap_notify_queues.get(endpoint)
                     if dq is not None and items:
-                        room, sc, room_state = items[0]
-                        if not any(queued_room == room for queued_room, _, _, _ in dq):
+                        room, sc, room_state, ep_generation = items[0]
+                        if not any(item[0] == room for item in dq):
                             # Give a skipped failure the next slot, even if new
                             # arrivals refilled the queue during the scan.
                             if len(dq) == self.BOOTSTRAP_NOTIFY_BACKLOG:
                                 dq.pop()
                                 has_more = True
-                            dq.appendleft((room, True, sc, room_state))
+                            dq.appendleft((room, True, sc, room_state, ep_generation))
                     if has_more and overflow_peers is not None:
                         overflow_peers.add(endpoint)
 
@@ -1329,11 +1335,17 @@ class CommonKVManager(BaseKVManager):
     def fail_before_sender(self, room: int, status_code: Optional[int] = None) -> None:
         """Wake decode even if encoder failure precedes its subscription."""
         assert self.deferred_bootstrap is not None
-        notification = self.deferred_bootstrap.fail(
-            room, unowned_only=True, status_code=status_code
+        notification, room_state, endpoint_generations = (
+            self.deferred_bootstrap.fail_with_context(
+                room, unowned_only=True, status_code=status_code
+            )
         )
         self._enqueue_bootstrap_notification(
-            room, notification, status_code=status_code
+            room,
+            notification,
+            status_code=status_code,
+            room_state=room_state,
+            endpoint_generations=endpoint_generations,
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
@@ -1354,17 +1366,22 @@ class CommonKVManager(BaseKVManager):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == BOOTSTRAP_TAG:
-            notification = self.deferred_bootstrap.register(
+            (
+                notification,
+                recorded_failure,
+                status_code,
+                room_state,
+                ep_generation,
+            ) = self.deferred_bootstrap.register_with_context(
                 room, endpoint, fan_in=fan_in, generation=generation
             )
-            if (
-                notification is not None
-                and notification[1]
-                and self.deferred_bootstrap.has_recorded_failure_for(room, endpoint)
-            ):
-                status_code = self.deferred_bootstrap.failure_status_code_for(room)
+            if notification is not None and notification[1] and recorded_failure:
                 self._enqueue_bootstrap_notification(
-                    room, notification, status_code=status_code
+                    room,
+                    notification,
+                    status_code=status_code,
+                    room_state=room_state,
+                    endpoint_generations={endpoint: ep_generation},
                 )
             else:
                 self._notify_bootstrap(room, notification, generation=generation)
