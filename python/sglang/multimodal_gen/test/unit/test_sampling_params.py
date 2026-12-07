@@ -729,6 +729,12 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
         DiffusersGenericPipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+        SanaVideoPipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.sana_video2 import (
+        SanaVideo2PipelineConfig,
+    )
     from sglang.multimodal_gen.configs.pipeline_configs.wan import (
         Wan2_2_T2V_A14B_Config,
         Wan2_2_TI2V_5B_Config,
@@ -737,6 +743,9 @@ def _size_alignment_models():
         WanT2V720PConfig,
     )
     from sglang.multimodal_gen.configs.sample.anima import AnimaSamplingParams
+    from sglang.multimodal_gen.configs.sample.sana_video2 import (
+        SanaVideo2SamplingParams,
+    )
     from sglang.multimodal_gen.configs.sample.wan import (
         Wan2_2_T2V_A14B_SamplingParam,
         Wan2_2_TI2V_5B_SamplingParam,
@@ -821,6 +830,22 @@ def _size_alignment_models():
             16,
             Wan2_2_TI2V_5B_SamplingParam,
             diffusers,
+            unchanged,
+        ),
+        (
+            "sana-video2",
+            "SANA-Video 2.0",
+            32,
+            SanaVideo2SamplingParams,
+            SanaVideo2PipelineConfig(),
+            both(_KEEP_32),
+        ),
+        (
+            "sana-video2-on-sana-video",
+            "SANA-Video 2.0",
+            32,
+            SanaVideo2SamplingParams,
+            SanaVideoPipelineConfig(),
             unchanged,
         ),
     ]

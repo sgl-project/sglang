@@ -11,6 +11,7 @@ from sglang_simulator.compat import (
 )
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_hooks,
+    install_simulator_runtime_hooks,
     run_simulator_detokenizer_process,
     run_simulator_scheduler_process,
 )
@@ -72,6 +73,7 @@ def apply_simulator_defaults(raw_args: argparse.Namespace, argv: list[str]) -> N
 
 
 if __name__ == "__main__":
+    install_simulator_runtime_hooks()
     validate_launch_runtime()
 
     from sglang.srt.entrypoints.http_server import launch_server
