@@ -35,7 +35,7 @@ def is_nemotron_decision(config: PretrainedConfig) -> bool:
 
 def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
     layout = vars(config).get("decision_attention_layout", "state_sees_own_question")
-    if layout not in ("state_sees_own_question", "state_sees_no_questions"):
+    if layout not in ("state_sees_own_question", PACKED_ATTENTION_LAYOUT):
         raise ValueError(
             "Nemotron Decision decision_attention_layout must be "
             "'state_sees_own_question' or 'state_sees_no_questions', "
@@ -44,7 +44,7 @@ def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
     state_end = vars(config).get("state_end_token_id")
     if state_end is not None and (type(state_end) is not int or state_end < 0):
         raise ValueError("state_end_token_id must be a nonnegative integer")
-    if layout == "state_sees_no_questions" and state_end is None:
+    if layout == PACKED_ATTENTION_LAYOUT and state_end is None:
         raise ValueError("state_sees_no_questions requires state_end_token_id")
     return layout
 

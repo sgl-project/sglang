@@ -5,6 +5,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.nemotron_decision import (
+    PACKED_ATTENTION_LAYOUT,
     is_nemotron_decision,
     nemotron_decision_attention_layout,
 )
@@ -66,7 +67,7 @@ def nemotron_decision_activation_reserve_mb(
 @register_model_override("NemotronForDecision")
 def _nemotron_decision_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
-    if nemotron_decision_attention_layout(hf_config) == "state_sees_no_questions":
+    if nemotron_decision_attention_layout(hf_config) == PACKED_ATTENTION_LAYOUT:
         raise ValueError(
             "Nemotron Decision state_sees_no_questions requires shared-state packing support"
         )
@@ -80,9 +81,11 @@ def _nemotron_decision_overrides(server_args: Any, hf_config: Any) -> dict:
             "Nemotron Decision scores each question in one bidirectional read; "
             "diffusion generation and speculative decoding are not supported"
         )
-    if cfg.enable_prefill_cp and cfg.attn_cp_size > 1:
+    if cfg.attn_cp_size > 1 or cfg.dcp_size > 1:
         raise ValueError(
-            "Nemotron Decision does not support prefill context parallelism "
-            "because it requires full bidirectional attention"
+            "Nemotron Decision does not support context parallelism or "
+            "decode context parallelism (attn_cp_size > 1 or dcp_size > 1) "
+            "because it requires full bidirectional attention with KV heads "
+            "sharded across total TP size"
         )
     return {}

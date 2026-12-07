@@ -471,6 +471,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.relu_interleaved_rope_fp64",
+        KernelBackend.JIT,
+        "rope.interleaved_rope_fp64_jit:fused_relu_interleaved_rope_fp64",
+        _CUDA,
+    ),
+    (
         "diffusion.helios_qk_rope",
         KernelBackend.JIT,
         "rope.helios_qk_rope_jit:fused_inplace_helios_qk_rope",
@@ -925,6 +931,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
+    "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
