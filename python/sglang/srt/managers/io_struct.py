@@ -2647,6 +2647,8 @@ class AbortReq(BaseReq, kw_only=True):
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
     prefill_weight_versions: Optional[WeightVersionSpans] = None
+    # The sending tokenizer worker does not hold this rid; read only by the router.
+    from_non_owner: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code

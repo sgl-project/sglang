@@ -152,6 +152,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
     get_request_return_hidden_states_mode,
@@ -943,6 +944,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        # Used with a single tokenizer worker; with several, the router's table.
+        self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -1209,6 +1212,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rid: self.rid_to_state[rid]
             for rid in ([obj.rid] if obj.is_single else obj.rid)
         }
+        for rid, state in request_states.items():
+            if self.pending_aborts.consume(rid):
+                # Aborted before it registered: finished without dispatch.
+                state.abort_sent = True
         for state in request_states.values():
             state.waiting_at_pause_gate = True
         try:
@@ -3281,8 +3288,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     return
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
+                # Not registered yet: the request may still be in the HTTP backlog.
+                self.pending_aborts.record(rid)
                 return
-        req = AbortReq(rid=rid, abort_all=abort_all)
+        req = AbortReq(
+            rid=rid,
+            abort_all=abort_all,
+            from_non_owner=not abort_all and state is None,
+        )
         try:
             self._dispatch_to_scheduler(req)
         except BaseException:
