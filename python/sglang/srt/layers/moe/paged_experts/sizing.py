@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -343,3 +344,142 @@ class ExpertSlotSizing:
                 floor.minimum,
                 kv_tokens,
             )
+
+
+def _paged_layers(model) -> list:
+    from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
+
+    return [
+        m
+        for m in model.modules()
+        if isinstance(getattr(m, "quant_method", None), PagedExpertsMoEMethod)
+    ]
+
+
+def _try_prefill_step(runner, tokens: int, vocab_size: int = 1) -> Optional[int]:
+    """Run one eager ``tokens``-token prefill step (one request, paged experts as in serving)
+    and return its peak GPU memory beyond what was in use before it (PyTorch's peak plus
+    what kernels took outside it), or None if it ran out of memory. The prompt's token ids
+    are distinct (up to ``vocab_size``): memory that grows with distinct ids (staged
+    embedding rows) is what a real prompt of that size needs at most."""
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    dm = torch.get_device_module(runner.model_runner.device)
+    gc.collect()
+    dm.empty_cache()
+    free = dm.mem_get_info()[0]
+    allocated, reserved = dm.memory_allocated(), dm.memory_reserved()
+    dm.reset_peak_memory_stats()
+    buffers = None
+    try:
+        buffers = runner._alloc_dummy_decode_buffers(
+            1, num_tokens_per_req=tokens, allocate_logits_buffer=False
+        )
+        ids = buffers.input_ids[:tokens]
+        torch.remainder(
+            torch.arange(1, tokens + 1, device=ids.device), vocab_size, out=ids
+        )
+        canary = runner.model_runner.canary_manager
+        with runner.model_context(), torch.no_grad():
+            runner._dummy_run(
+                1,
+                run_ctx=(
+                    canary.with_active_single_forward_manager(0)
+                    if canary is not None
+                    else None
+                ),
+                forward_mode_override=ForwardMode.EXTEND,
+                buffers=buffers,
+                extend_num_tokens_per_req=tokens,
+            )
+        dm.synchronize()
+    except torch.OutOfMemoryError:
+        return None
+    finally:
+        del buffers
+    outside = free - dm.mem_get_info()[0] - (dm.memory_reserved() - reserved)
+    return dm.max_memory_allocated() - allocated + max(0, outside)
+
+
+# The steps measured at startup, after one unmeasured step that pays first-use costs; the
+# larger reaches paths that start at 2048 tokens (Qwen3.8 stages a prompt's PLE rows on the
+# GPU from 2048 rows). None is larger than the configured chunk.
+_PROBE_STEPS = (1024, 2048)
+# What PyTorch's caching allocator holds but cannot hand to a step (fragments of its segments,
+# blocks cached by other streams): ~0.4 GiB at an out-of-memory error on Qwen3.8 / 16 GB.
+_ALLOCATOR_MARGIN = 512 << 20
+_MIN_CHUNK = 512
+_CHUNK_ALIGN = 64
+
+
+def fit_prefill_chunk(model_runner, chunk: Optional[int]) -> Optional[int]:
+    """Paged experts: the prefill chunk to serve with, ``chunk`` or smaller.
+
+    Auto K gives the expert slots what the KV cache leaves of the static budget; a prefill
+    step's activations get what is free after startup. Once every startup allocation is made
+    (slots, KV cache, graphs, sampling buffers), eager prefill steps of two sizes (paged
+    experts as in serving) give the line a step's memory follows; a chunk that would not fit
+    next to the allocator's margin is lowered to one that does, with a warning. A free memory
+    too small for even ``_MIN_CHUNK`` tokens stops the server, naming the flags that make
+    room. Small steps only: a step that runs out of memory can leave model state
+    half-updated, so none is retried."""
+    layers = _paged_layers(model_runner.model)
+    if not layers or not chunk or chunk <= 0:
+        return chunk
+    context_len = model_runner.model_config.context_len
+    sizes = sorted({min(n, chunk, context_len) for n in _PROBE_STEPS})
+    vocab_size = model_runner.model_config.vocab_size
+    dm = torch.get_device_module(model_runner.device)
+    k = min(layer.quant_method.num_resident for layer in layers)
+    advice = (
+        f"next to K={k} expert slots and the KV cache; "
+        "set a smaller --paged-experts-num-resident or --max-total-tokens"
+    )
+
+    def measure(tokens):
+        peak = _try_prefill_step(model_runner.eager_runner, tokens, vocab_size)
+        if peak is None:
+            raise RuntimeError(
+                f"Paged experts: a {tokens}-token prefill step does not fit in GPU memory "
+                f"{advice}"
+            )
+        return peak
+
+    # The first step pays first-use costs (kernel loads, lazy buffers): not measured.
+    measure(sizes[0])
+    peaks = [measure(n) for n in sizes]
+    dm.empty_cache()
+    free = dm.mem_get_info()[0]
+    if len(sizes) == 2 and peaks[1] > peaks[0]:
+        per_token = (peaks[1] - peaks[0]) / (sizes[1] - sizes[0])
+        base = max(0.0, peaks[0] - per_token * sizes[0])
+    else:
+        per_token, base = max(peaks[-1] / sizes[-1], 1.0), 0.0
+    fits = int((free - _ALLOCATOR_MARGIN - base) // per_token)
+    if fits >= chunk:
+        logger.info(
+            "Paged experts: a %d-token prefill step fits in GPU memory (%.2f GiB free after "
+            "startup)",
+            chunk,
+            free / _GIB,
+        )
+        return chunk
+    alignment = math.lcm(_CHUNK_ALIGN, model_runner.page_size)
+    fits = fits // alignment * alignment
+    min_chunk = max(_MIN_CHUNK, alignment)
+    if fits < min_chunk:
+        raise RuntimeError(
+            f"Paged experts: a {min_chunk}-token prefill step does not fit in GPU memory "
+            f"{advice}"
+        )
+    logger.warning(
+        "Paged experts: --chunked-prefill-size %d lowered to %d: a %d-token prefill step "
+        "would not fit in GPU memory next to K=%d expert slots and the KV cache (%.2f GiB "
+        "free after startup)",
+        chunk,
+        fits,
+        chunk,
+        k,
+        free / _GIB,
+    )
+    return fits
