@@ -44,6 +44,16 @@ def test_activation(m, n, dtype):
     )
 
 
+@pytest.mark.parametrize(
+    "op_name", ["silu_and_mul_cpu", "gelu_and_mul_cpu", "gelu_tanh_and_mul_cpu"]
+)
+def test_activation_zero_size_last_dim(op_name):
+    """A zero-size last dim returns an empty output instead of killing the process."""
+    x = torch.randn([8, 0], dtype=torch.bfloat16)
+    out = getattr(torch.ops.sgl_kernel, op_name)(x)
+    assert out.shape == x.shape and out.dtype == x.dtype
+
+
 @pytest.mark.parametrize("gate_3d", [False, True])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("head_dim", [256])
