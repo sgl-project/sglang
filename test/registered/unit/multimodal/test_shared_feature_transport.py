@@ -143,7 +143,7 @@ class TestSharedFeatureTransport(CustomTestCase):
             [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
         )
         child.stdout.readline()
-        prefix = f"sgl_shm_mmcache_{child.pid}_"
+        prefix = f"sgl_shm_{shared_feature._cache_kind()}_{child.pid}_"
         named = lambda: [n for n in os.listdir("/dev/shm") if n.startswith(prefix)]
         self.assertEqual(len(named()), 1)
 
@@ -152,6 +152,44 @@ class TestSharedFeatureTransport(CustomTestCase):
         deadline = time.monotonic() + 30
         while named() and time.monotonic() < deadline:
             time.sleep(0.1)
+        self.assertEqual(named(), [])
+
+    def test_files_left_by_a_crashed_process_tree_go_with_the_next_share(self):
+        """A crash kills the server's processes and its resource tracker together,
+        which leaves the cache's files in /dev/shm; the next process that shares
+        a feature must remove them so they do not fill the mount."""
+        if not shared_feature._pid_namespace():
+            self.skipTest("the pid namespace is not readable")
+        code = (
+            "import time, torch\n"
+            "from multiprocessing import resource_tracker\n"
+            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+            "kept = share_feature(torch.zeros(1024))\n"
+            "print(resource_tracker._resource_tracker._pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        crashed = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+        )
+        tracker = int(crashed.stdout.readline())
+        os.kill(tracker, signal.SIGKILL)
+        crashed.kill()
+        crashed.wait()
+        prefix = f"sgl_shm_{shared_feature._cache_kind()}_{crashed.pid}_"
+        named = lambda: [n for n in os.listdir("/dev/shm") if n.startswith(prefix)]
+        self.assertEqual(len(named()), 1)
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import torch\n"
+                "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+                "share_feature(torch.zeros(16))\n",
+            ],
+            check=True,
+            timeout=120,
+        )
         self.assertEqual(named(), [])
 
     def test_exiting_after_shutdown_killed_the_tracker_stays_quiet(self):
@@ -170,7 +208,7 @@ class TestSharedFeatureTransport(CustomTestCase):
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
         )
         self.assertEqual(child.returncode, 0, child.stderr)
-        prefix = f"sgl_shm_mmcache_{child.stdout.strip()}_"
+        prefix = f"sgl_shm_{shared_feature._cache_kind()}_{child.stdout.strip()}_"
         self.assertEqual(
             [n for n in os.listdir("/dev/shm") if n.startswith(prefix)], []
         )

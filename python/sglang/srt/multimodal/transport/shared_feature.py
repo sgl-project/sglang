@@ -12,7 +12,9 @@ receivers map it copy-on-write. The kernel frees it only when the cache has
 dropped the feature and every name is unlinked, so a reader never sees another
 feature's bytes. The cache's name is registered with multiprocessing's resource
 tracker, which unlinks it if this process is killed, as it does the names of
-per-request segments.
+per-request segments. A crash that tears down the whole process tree kills the
+tracker too, so the first feature a later process shares first removes the
+files of dead processes in its pid namespace.
 
 Shared features take at most half of /dev/shm, split across the processes that
 share into it, and a quarter of this process's file descriptors. Beyond that the
@@ -61,6 +63,7 @@ def share_feature(
     """
     if tensor.device.type != "cpu" or tensor.numel() == 0 or not _linking_works():
         return None
+    _remove_files_of_dead_processes()
     nbytes = tensor.numel() * tensor.element_size()
     charged = _whole_pages(nbytes)
     if not _reserve(charged, processes=processes):
@@ -70,7 +73,7 @@ def share_feature(
             "hits copy them per request."
         )
         return None
-    name = make_shm_name("mmcache")
+    name = make_shm_name(_cache_kind())
     try:
         mapping = _create_file(name, tensor)
     except OSError as error:
@@ -135,6 +138,56 @@ def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
     finally:
         # The mapping keeps its own descriptor.
         os.close(fd)
+
+
+@functools.cache
+def _pid_namespace() -> int:
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return 0
+
+
+def _cache_kind() -> str:
+    # The pid namespace in the name keeps a process from judging the pids of
+    # another container that shares /dev/shm.
+    return f"mmcache_{_pid_namespace()}"
+
+
+@functools.cache
+def _remove_files_of_dead_processes() -> None:
+    """Unlink cache files whose process died along with its resource tracker."""
+    if not _pid_namespace():
+        return
+    prefix = f"sgl_shm_{_cache_kind()}_"
+    try:
+        names = os.listdir(_SHM_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        try:
+            pid = int(name[len(prefix) :].split("_", 1)[0])
+        except ValueError:
+            continue
+        # A reused pid reads as alive: that leaks a file but never removes a live one.
+        if pid <= 0 or pid == os.getpid() or _pid_alive(pid):
+            continue
+        try:
+            os.unlink(name, dir_fd=_shm_dir_fd())
+        except OSError:
+            pass
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def _reserve(nbytes: int, *, processes: int) -> bool:
