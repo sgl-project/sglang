@@ -227,6 +227,7 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
                     quant_algo=quant_algo,
                 ):
                     _assert_matches(self, out, ref)
+        return model.experts
 
     def test_moe_matches_the_dequantized_reference(self):
         for quant_algo in QUANT_ALGOS:
@@ -250,11 +251,26 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
         for quant_algo in QUANT_ALGOS:
             self._merged_linear(quant_algo)
 
-    def _merged_linear(self, quant_algo):
+    def test_parameters_stay_dense_for_the_weight_checker(self):
+        """Shards that share one global scale, as ModelOpt exports most
+        qkv_proj, gate_up_proj and w13 layers. Every parameter keeps dense
+        strides, as ModelOpt's do, so raw_checksum can hash it."""
+        from sglang.srt.model_executor.weight_checker import _sha256_tensor
+
+        layers = [self._merged_linear(q, scales=(2e-3, 2e-3)) for q in QUANT_ALGOS]
+        layers += [self._moe("silu", quant_algo=q) for q in QUANT_ALGOS]
+        for layer in layers:
+            for name, param in layer.named_parameters():
+                with self.subTest(layer=type(layer).__name__, name=name):
+                    dense = torch.empty(param.shape, device="meta").stride()
+                    self.assertEqual(param.stride(), dense)
+                    _sha256_tensor(param.data)
+
+    def _merged_linear(self, quant_algo, scales=(1.5e-3, 4e-3)):
         from sglang.srt.layers.linear import MergedColumnParallelLinear
 
         gen = torch.Generator(device=DEVICE).manual_seed(1)
-        sizes, scales = (768, 512), (1.5e-3, 4e-3)
+        sizes = (768, 512)
         shards = [
             _random_shard(rows, H, scale, gen, quant_algo)
             for rows, scale in zip(sizes, scales)
@@ -283,8 +299,9 @@ class TestModelOptNvfp4Sm90Humming(CustomTestCase):
                 torch.manual_seed(m)
                 x = torch.randn(m, H, dtype=torch.bfloat16)
                 out, _ = layer(x)
-                with self.subTest(num_tokens=m, quant_algo=quant_algo):
+                with self.subTest(num_tokens=m, quant_algo=quant_algo, scales=scales):
                     _assert_matches(self, out, x.float() @ weight.T)
+        return layer
 
 
 if __name__ == "__main__":
