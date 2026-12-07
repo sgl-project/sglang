@@ -178,11 +178,16 @@ def _get_guarded_toggle_default(
                 # The captured value binds here; the capture body has its own scope.
                 continue
         pending.extend(node.iter_child_nodes())
-    # Only unconditional, top-level guards establish a template-wide default.
-    for node in tree.body:
+    # Chat generation takes add_generation_prompt, but unrelated conditions
+    # cannot establish a default for every request.
+    guards = list(tree.body)
+    for node in guards:
         if not isinstance(node, jinja2.nodes.If):
             continue
         test = node.test
+        if isinstance(test, jinja2.nodes.Name) and test.name == "add_generation_prompt":
+            guards.extend(node.body)
+            continue
         negated = isinstance(test, jinja2.nodes.Not)
         if negated:
             test = test.node
@@ -571,9 +576,11 @@ def _is_qwen3_coder(ctx):
 
 
 def _is_qwen3(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=True
-    ) or _is_qwen_json_tool_call(ctx)
+    return (
+        ctx.reasoning_config is not None
+        and ctx.reasoning_config.toggle_param == "enable_thinking"
+        and ctx.reasoning_config.default_enabled is not None
+    )
 
 
 def _is_qwen_json_tool_call(ctx):
@@ -702,7 +709,11 @@ TOOL_CALL_PARSER_RULES = (
         predicate=lambda ctx: _is_granite_thinking_parser(ctx) and _is_qwen3_coder(ctx),
     ),
     DetectionRule(name="qwen3_coder", value="qwen3_coder", predicate=_is_qwen3_coder),
-    DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
+    DetectionRule(
+        name="qwen",
+        value="qwen",
+        predicate=lambda ctx: _is_qwen3(ctx) or _is_qwen_json_tool_call(ctx),
+    ),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
     DetectionRule(name="deepseek_r1", value="deepseekv3", predicate=_is_deepseek_r1),
 )

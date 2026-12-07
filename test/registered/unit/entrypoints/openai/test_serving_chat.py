@@ -71,6 +71,7 @@ from sglang.srt.parser.response_template import (
 )
 from sglang.srt.parser.template_detection import (
     ReasoningToggleConfig,
+    detect_reasoning_parser,
     detect_reasoning_pattern,
 )
 from sglang.srt.runtime_context import get_context, publish, reset_context
@@ -4396,19 +4397,30 @@ class ServingChatTestCase(CustomTestCase):
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
     def test_guarded_thinking_default_streaming(self):
-        for default, override, stream_reasoning in itertools.product(
-            (False, True), (None, False, True), (False, True)
+        for default, override, stream_reasoning, parser_case in itertools.product(
+            (False, True),
+            (None, False, True),
+            (False, True),
+            (("ling3", False), ("qwen3", True)),
         ):
             with self.subTest(
-                default=default, override=override, stream_reasoning=stream_reasoning
+                default=default,
+                override=override,
+                stream_reasoning=stream_reasoning,
+                parser_case=parser_case,
             ):
-                self._setup_fallback("ling3")
+                parser_name, generation_prompt = parser_case
+                self._setup_fallback(parser_name)
                 template = (
                     "{%- if enable_thinking is not defined %}"
                     "{%- set enable_thinking = " + str(default).lower() + " %}"
                     "{%- endif %}"
                     "{{ '<think>' if enable_thinking else '<think></think>' }}"
                 )
+                if generation_prompt:
+                    template = (
+                        "{% if add_generation_prompt %}" + template + "{% endif %}"
+                    )
                 force, config = detect_reasoning_pattern(template)
                 self.template_manager.force_reasoning = force
                 self.template_manager.reasoning_config = config
@@ -4425,7 +4437,9 @@ class ServingChatTestCase(CustomTestCase):
                     self.chat._get_reasoning_from_request(request), enabled
                 )
                 self.assertEqual(
-                    _compile_jinja_template(template).render(**(kwargs or {})),
+                    _compile_jinja_template(template).render(
+                        add_generation_prompt=True, **(kwargs or {})
+                    ),
                     "<think>" if enabled else "<think></think>",
                 )
                 chunks = ["The answer ", "is 42."]
@@ -4448,6 +4462,30 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(
                     "".join(reasoning_parts), "Let me think." if enabled else ""
                 )
+
+    def test_json_tool_instructions_stream_plain_content(self):
+        template = (
+            '<tool_call>\n{"name":"lookup","arguments":{}}\n</tool_call>'
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        )
+        force, config = detect_reasoning_pattern(template)
+        self.template_manager.force_reasoning = force
+        self.template_manager.reasoning_config = config
+        self.chat.reasoning_parser = detect_reasoning_parser(
+            template, None, config, force
+        )
+        self.assertIsNone(self.chat.reasoning_parser)
+        self.assertFalse(self.chat._get_reasoning_from_request(self.stream_req))
+        content = _spec_result(0)
+        content["text"] = "The answer is 42."
+        chunks = get_or_create_event_loop().run_until_complete(
+            self._collect_stream_content(content, None, self.stream_req)
+        )
+        deltas = [chunk["choices"][0]["delta"] for chunk in self._parse_chunks(chunks)]
+        self.assertEqual(
+            "".join(delta.get("content") or "" for delta in deltas), "The answer is 42."
+        )
+        self.assertFalse(any(delta.get("reasoning_content") for delta in deltas))
 
     # --- fallback path tests (config=None, uses reasoning_default) ---
 

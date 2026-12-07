@@ -147,6 +147,52 @@ def test_guarded_thinking_default_requires_unambiguous_assignment(template):
 
 
 @pytest.mark.parametrize(
+    "suffix,expected",
+    [
+        ("", False),
+        ("{% macro history() %}{% set enable_thinking = true %}{% endmacro %}", False),
+        (
+            "{% if tools %}{% set enable_thinking, other = true, true %}{% endif %}",
+            None,
+        ),
+    ],
+)
+def test_generation_prompt_guarded_default(suffix, expected):
+    """Generation-only defaults retain local-scope and competing-write checks."""
+    template = (
+        "{% if add_generation_prompt %}"
+        "{% if not enable_thinking is defined %}"
+        "{% set enable_thinking = false %}{% endif %}"
+        "{% endif %}" + suffix
+    )
+    _, config = detect_reasoning_pattern(template)
+    if expected is None:
+        assert config is None
+    else:
+        assert config == ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=expected
+        )
+        rendered = jinja2.Template(template + "{{ enable_thinking }}")
+        assert rendered.render(add_generation_prompt=True) == "False"
+        assert (
+            rendered.render(add_generation_prompt=True, enable_thinking=True) == "True"
+        )
+
+
+def test_json_tool_example_does_not_imply_reasoning():
+    """An instruct template's tool instructions do not open a reasoning channel."""
+    template = (
+        '<tool_call>\n{"name":"lookup","arguments":{}}\n</tool_call>'
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+    force, config = detect_reasoning_pattern(template)
+    assert config is None
+    tokenizer = _DummyTokenizer([])
+    assert detect_reasoning_parser(template, tokenizer, config, force) is None
+    assert detect_tool_call_parser(template, tokenizer, config, force) == "qwen"
+
+
+@pytest.mark.parametrize(
     "local_scope",
     [
         "{% macro history() %}SET{% endmacro %}{{ history() }}",
