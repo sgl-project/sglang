@@ -1072,6 +1072,7 @@ _AUX_SCALE_SUFFIXES = (
 DEFAULT_PACKED_MODULES_MAPPING: Dict[str, Tuple[str, ...]] = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
     "gate_up_proj": ("gate_proj", "up_proj"),
+    "fused_qkv_a_proj_with_mqa": ("q_a_proj", "kv_a_proj_with_mqa"),
 }
 
 

@@ -668,6 +668,85 @@ class TestPhase3AuditR1Regressions(unittest.TestCase):
                     ckpt, requested_keys=("nonexistent.weight",), strict=True
                 )
 
+    def test_tier0_unix_socket_dp1_daemon_serves_dp4_client_lookup(self):
+        """End-to-end Tier 0 wire test: DP=1 daemon serves DP=4 CacheDaemonLoader
+        via tier0_tag/tier0_group_tag and stamps tier0_content_digest on manifest."""
+        import threading
+        import time
+
+        from sglang.srt.configs.device_config import DeviceConfig
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.weight_cache.daemon import WeightCacheDaemon
+        from sglang.srt.weight_cache.daemon_loader import CacheDaemonLoader
+        from sglang.srt.weight_cache.transport import VMM_FD_BACKEND, VmmAllocationPool
+
+        s_dp1 = _make_spec(tp_size=1, tp_rank=0, ep_size=1, moe_ep_rank=0, dp_size=1)
+        s_dp4 = _make_spec(tp_size=1, tp_rank=0, ep_size=1, moe_ep_rank=0, dp_size=4)
+        man = SnapshotManifest(
+            version="v0_dp1",
+            spec_digest=s_dp1.digest(),
+            policy_digest=b"pol",
+            source={"kind": VMM_FD_BACKEND},
+            storages={},
+            load_diff=b"",
+            attestation=b"",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "daemon.sock")
+            ready_path = os.path.join(tmpdir, "daemon.ready")
+            d = WeightCacheDaemon.__new__(WeightCacheDaemon)
+            d.gpu_id = 0
+            d.tp_rank = 0
+            d.socket_path = sock_path
+            d.ready_path = ready_path
+            d.config = {}
+            d.transport_name = VMM_FD_BACKEND
+            d.registry = DaemonRegistry()
+            d.packings = {}
+            d._packings_by_tag = {}
+            d.preloaded_weights_bytes = 4096
+            d._preloaded_bytes_by_tag = {s_dp1.digest(): 4096}
+            d.allocation_pool = VmmAllocationPool(release_fn=lambda h: None)
+            d._selector = None
+            d._ingest_worker = None
+            d._ingest_futures = {}
+            d._reload_fn = None
+            d._running = False
+            d.registry.stage(s_dp1.digest(), man, object())
+            d.registry.show(s_dp1.digest(include_rank=False), "v0_dp1")
+            d.registry.register_tier0_alias(
+                tier0_tag=s_dp1.content_digest(include_rank=True),
+                tier0_group_tag=s_dp1.content_digest(include_rank=False),
+                primary_tag=s_dp1.digest(),
+                primary_group_tag=s_dp1.digest(include_rank=False),
+            )
+
+            th = threading.Thread(target=d.serve, daemon=True)
+            th.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while not os.path.exists(ready_path) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                lc = LoadConfig(
+                    weight_cache_mode="client",
+                    weight_cache_socket=sock_path,
+                    weight_cache_transport=VMM_FD_BACKEND,
+                )
+                loader = CacheDaemonLoader(lc, owner=False)
+                found_man = loader.lookup(
+                    spec=s_dp4, device_config=DeviceConfig(device="cpu")
+                )
+                self.assertIsNotNone(found_man)
+                self.assertEqual(found_man.version, "v0_dp1")
+                self.assertEqual(
+                    found_man.source.get("tier0_content_digest"),
+                    s_dp4.content_digest(include_rank=True),
+                )
+            finally:
+                d._running = False
+                th.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

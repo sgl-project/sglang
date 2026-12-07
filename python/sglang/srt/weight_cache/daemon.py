@@ -757,6 +757,22 @@ class WeightCacheDaemon:
                 f"(transport={self.transport_name}, "
                 f"preloaded_weights_bytes={self._preloaded_bytes_by_tag[draft_tag]})."
             )
+        if self.registry is not None and target_spec is not None:
+            from .snapshot_loader import _group_tag, _shares_marker
+
+            if (
+                target_spec.attn_dp_size == 1
+                and target_spec.moe_dp_size == 1
+                and not target_spec.enable_dp_lm_head
+            ):
+                self.registry.register_tier0_alias(
+                    tier0_tag=target_spec.content_digest(include_rank=True),
+                    tier0_group_tag=target_spec.content_digest(include_rank=False),
+                    primary_tag=target_tag,
+                    primary_group_tag=_group_tag(
+                        target_spec, shared=_shares_marker(group)
+                    ),
+                )
         if self.transport_name == VMM_FD_BACKEND:
             # Wire production reload_from_path / streaming-ingest contexts for
             # both target and optional draft roles (handles were already
@@ -2199,11 +2215,26 @@ class WeightCacheDaemon:
 
         if req_type == "lookup":
             # The version published for the engine's LoadSpec (its digest is
-            # the tag), or the daemon's own LoadSpec so the engine can say
-            # which fields differ.
+            # the tag), or via Phase 3 Tier 0 content_digest alias for pure-
+            # replica DP scaling (DP=1 <-> DP=2/4/8), or the daemon's own
+            # LoadSpec so the engine can say which fields differ.
+            tier0_hit_digest = None
             manifest = self.registry and self.registry.find(
                 req.get("tag"), req.get("group_tag"), version=req.get("version")
             )
+            if (
+                manifest is None
+                and self.registry is not None
+                and isinstance(req.get("tier0_tag"), str)
+                and isinstance(req.get("tier0_group_tag"), str)
+            ):
+                manifest = self.registry.find(
+                    req["tier0_tag"],
+                    req["tier0_group_tag"],
+                    version=req.get("version"),
+                )
+                if manifest is not None:
+                    tier0_hit_digest = req["tier0_tag"]
             if manifest is None:
                 role = req.get("role")
                 configs_by_role = getattr(self, "_configs_by_role", None) or {}
@@ -2221,7 +2252,11 @@ class WeightCacheDaemon:
                     },
                 )
             else:
-                send_msg(conn, self._lookup_answer(manifest))
+                ans = self._lookup_answer(manifest)
+                if tier0_hit_digest is not None:
+                    ans["tier0_matched_tag"] = manifest.spec_digest
+                    ans["tier0_content_digest"] = tier0_hit_digest
+                send_msg(conn, ans)
 
         elif req_type in ("fetch", "fetch_delta"):
             tag = req.get("tag")

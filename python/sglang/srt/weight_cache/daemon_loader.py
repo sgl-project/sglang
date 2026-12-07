@@ -487,6 +487,14 @@ class CacheDaemonLoader(SnapshotLoader):
         role = getattr(self._spec, "role", None)
         if role is not None:
             req["role"] = role
+        if (
+            self._spec is not None
+            and self._spec.attn_dp_size == 1
+            and self._spec.moe_dp_size == 1
+            and not self._spec.enable_dp_lm_head
+        ):
+            req["tier0_tag"] = self._spec.content_digest(include_rank=True)
+            req["tier0_group_tag"] = self._spec.content_digest(include_rank=False)
         reply = self._ask(path, req)
         if reply is None:
             if self.load_config.weight_cache_mode == "daemon":
@@ -527,7 +535,17 @@ class CacheDaemonLoader(SnapshotLoader):
         ):
             raise RuntimeError(f"[weight_cache] The daemon at {path} sent {reply!r}")
         manifest = msgspec.msgpack.decode(reply["manifest"], type=SnapshotManifest)
-        request = functools.partial(self._open_fetch, path, tag, manifest.version)
+        fetch_tag = tag
+        if isinstance(reply.get("tier0_matched_tag"), str):
+            fetch_tag = reply["tier0_matched_tag"]
+            manifest = msgspec.structs.replace(
+                manifest,
+                source={
+                    **manifest.source,
+                    "tier0_content_digest": reply.get("tier0_content_digest"),
+                },
+            )
+        request = functools.partial(self._open_fetch, path, fetch_tag, manifest.version)
         if served == TORCH_IPC_BACKEND:
             transport: WeightTransport = TorchIpcTransport(request)
         elif served == VMM_FD_BACKEND:

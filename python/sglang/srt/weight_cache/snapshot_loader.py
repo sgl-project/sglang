@@ -610,7 +610,14 @@ def pre_load_check(
             if isinstance(loader, SnapshotLoader):
                 loader._check_raw_fallback(spec=spec, device_config=device_config)
         if manifest is not None:
-            if manifest.spec_digest != spec.digest():
+            tier0_ok = (
+                spec.attn_dp_size == 1
+                and spec.moe_dp_size == 1
+                and not spec.enable_dp_lm_head
+                and manifest.source.get("tier0_content_digest")
+                == spec.content_digest(include_rank=True)
+            )
+            if manifest.spec_digest != spec.digest() and not tier0_ok:
                 raise ValueError(
                     f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
                     f"expected {spec.digest()}"
