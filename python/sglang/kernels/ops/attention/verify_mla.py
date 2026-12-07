@@ -707,8 +707,8 @@ def can_handle(
     if sinks is not None:
         return False
     has_window = sliding_window_size is not None and sliding_window_size > 0
-    # the windowed combine serves the DSpark draft's non-causal block only
-    if has_window and (not allow_sliding_window or is_causal):
+    # windowed verify runs only for callers that opt in (M3.1 draft, CUDA sliding layers)
+    if has_window and not allow_sliding_window:
         return False
     if logit_cap and logit_cap > 0:
         return False
@@ -850,7 +850,8 @@ def verify_shared_kv_fwd(
     if max_bs is None or max_bs < bs:
         max_bs = bs
     windowed = sliding_window_size is not None and sliding_window_size > 0
-    if windowed:
+    # a causal draft chain lies inside the window, so only stage 1 applies it
+    if windowed and not is_causal:
         # verify_mla_window subclasses VerifyMLA, so it imports this module
         from sglang.kernels.ops.attention.verify_mla_window import WindowedVerifyMLA
 

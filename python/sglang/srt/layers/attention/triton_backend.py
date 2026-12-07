@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -316,6 +317,12 @@ class TritonAttnBackend(AttentionBackend):
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dflash()
             and not self.use_mla
+        )
+        # verify_splitkv declines sliding-window layers; at topk == 1 every draft row
+        # lies inside the window, so the grouped-head kernel serves them on CUDA.
+        self.use_verify_window_shared_kv = _is_cuda and self.topk == 1
+        self.verify_window_shared_kv_fwd = torch.compiler.disable(
+            functools.partial(verify_shared_kv_fwd, allow_sliding_window=True)
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
@@ -2226,11 +2233,21 @@ class TritonAttnBackend(AttentionBackend):
         # Route target-verify to the grouped-head kernel when eligible, else the
         # per-head split-KV kernel.
         verify_options = {}
+        grouped_verify = self.use_verify_shared_kv
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
             verify_options = {"bf16_dot": self.draft_bf16_dot}
         elif self.use_verify_shared_kv:
             verify_fwd = self.verify_shared_kv_fwd
+        elif (
+            self.use_verify_window_shared_kv
+            and sliding_window_size > 0
+            and causal
+            # hd512 overflows the 99 KB shared memory of SM86 / SM89 / SM120 at group 4
+            and layer.qk_head_dim <= 256
+        ):
+            verify_fwd = self.verify_window_shared_kv_fwd
+            grouped_verify = True
         elif self.use_verify_splitkv:
             verify_fwd = self.verify_splitkv_fwd
         else:
@@ -2242,8 +2259,8 @@ class TritonAttnBackend(AttentionBackend):
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 # the grouped-head kernel reads the draft rows through their strides
-                k if self.use_verify_shared_kv else k.contiguous(),
-                v if self.use_verify_shared_kv else v.contiguous(),
+                k if grouped_verify else k.contiguous(),
+                v if grouped_verify else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                 self.kv_layers.read(layer.layer_id).key(),
                 self.kv_layers.read(layer.layer_id).value(),
