@@ -1175,6 +1175,49 @@ class ServingChatTestCase(CustomTestCase):
                 params = adapted.sampling_params
                 self.assertEqual((params["temperature"], params["top_k"]), expected)
 
+    def test_convert_to_internal_request_single(self):
+        with (
+            patch(
+                "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
+            ) as conv_mock,
+            patch.object(self.chat, "_process_messages") as proc_mock,
+        ):
+            conv_ins = Mock()
+            conv_ins.get_prompt.return_value = "Test prompt"
+            conv_ins.image_data = conv_ins.audio_data = None
+            conv_ins.modalities = []
+            conv_ins.stop_str = ["</s>"]
+            conv_mock.return_value = conv_ins
+
+            proc_mock.return_value = MessageProcessingResult(
+                "Test prompt",
+                [1, 2, 3],
+                None,
+                None,
+                [],
+                ["</s>"],
+                None,
+            )
+
+            self.basic_req.return_sampling_mask = True
+            self.basic_req.sampling_logprobs_mode = "support"
+            self.basic_req.return_indexer_topk = True
+            self.basic_req.return_outputs_via_store = True
+            self.basic_req.replay_layer_splits = [12, 24]
+            self.basic_req.return_meta_info = True
+            self.basic_req.routed_experts_session_key = "rollout-7"
+            adapted, processed = self.chat._convert_to_internal_request(self.basic_req)
+            self.assertIsInstance(adapted, GenerateReqInput)
+            self.assertFalse(adapted.stream)
+            self.assertTrue(adapted.return_sampling_mask)
+            self.assertEqual(adapted.sampling_logprobs_mode, "support")
+            self.assertTrue(adapted.return_indexer_topk)
+            self.assertTrue(adapted.return_outputs_via_store)
+            self.assertEqual(adapted.replay_layer_splits, [12, 24])
+            self.assertEqual(adapted.routed_experts_session_key, "rollout-7")
+            self.assertEqual(adapted.session_id, "session-1")
+            self.assertEqual(processed, self.basic_req)
+
     def test_response_template_prefix_uses_prompt_token_ids(self):
         class ResponseTemplateAlias(ResponseTemplateToolDetector):
             pass
