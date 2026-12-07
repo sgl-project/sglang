@@ -202,7 +202,7 @@ def should_split_prefill_draft_extend(
             qsa_compress_ratio <= 1
             or all(
                 (p + e - 1) % qsa_compress_ratio == 0
-                for p, e in zip(batch.extend_prefix_lens, batch.extend_lens)
+                for p, e in zip(batch.prefix_lens, batch.extend_lens)
             )
         )
     )

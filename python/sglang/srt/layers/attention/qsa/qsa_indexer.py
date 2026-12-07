@@ -761,18 +761,24 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         selected_rows: torch.Tensor | None = None,
+        *,
+        is_draft_extend: bool | None = None,
+        is_decode_or_spec: bool | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Project index q/k, store k in pending ring, and compress completed groups."""
-        forward_mode = forward_batch.forward_mode
-        is_target_verify = (
-            isinstance(forward_mode, ForwardMode) and forward_mode.is_target_verify()
-        )
-        is_draft_extend = (
-            isinstance(forward_mode, ForwardMode) and forward_mode.is_draft_extend_v2()
-        )
-        is_decode_or_spec = (
-            forward_mode.is_decode() or is_target_verify or is_draft_extend
-        )
+        if is_decode_or_spec is None or is_draft_extend is None:
+            forward_mode = forward_batch.forward_mode
+            is_target_verify = (
+                isinstance(forward_mode, ForwardMode)
+                and forward_mode.is_target_verify()
+            )
+            is_draft_extend = (
+                isinstance(forward_mode, ForwardMode)
+                and forward_mode.is_draft_extend_v2()
+            )
+            is_decode_or_spec = (
+                forward_mode.is_decode() or is_target_verify or is_draft_extend
+            )
         if is_decode_or_spec:
             # EAGLE/MTP may advance the model's RoPE coordinate independently
             # from the physical paged-KV position.  Compression and sparse
@@ -894,9 +900,10 @@ class QSAIndexer(MultiPlatformOp):
         is_draft_extend = (
             isinstance(forward_mode, ForwardMode) and forward_mode.is_draft_extend_v2()
         )
-        if cp_global_rope_positions is not None and not (
+        is_decode_or_spec = (
             forward_mode.is_decode() or is_target_verify or is_draft_extend
-        ):
+        )
+        if cp_global_rope_positions is not None and not is_decode_or_spec:
             return self.forward_cuda_cp(
                 hidden_states,
                 positions,
@@ -911,8 +918,10 @@ class QSAIndexer(MultiPlatformOp):
             forward_batch,
             indexer_metadata,
             selected_rows,
+            is_draft_extend=is_draft_extend,
+            is_decode_or_spec=is_decode_or_spec,
         )
-        if forward_mode.is_decode() or is_target_verify or is_draft_extend:
+        if is_decode_or_spec:
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )

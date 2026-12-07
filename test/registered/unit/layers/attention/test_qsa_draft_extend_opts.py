@@ -316,7 +316,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
                 replace_embeds=None,
                 tbo_split_seq_index=None,
                 reqs=[SimpleNamespace(multimodal_inputs=None) for _ in seq_lens],
-                extend_prefix_lens=[0] * len(seq_lens),
+                prefix_lens=[0] * len(seq_lens),
                 extend_lens=list(seq_lens),
                 extend_num_tokens=sum(seq_lens),
                 seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
