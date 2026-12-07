@@ -16,6 +16,7 @@ from pydantic import (
     NonNegativeInt,
     Tag,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -479,6 +480,13 @@ class AnthropicMessageEndDelta(BaseModel):
         Literal["end_turn", "max_tokens", "stop_sequence", "tool_use"]
     ] = None
     stop_sequence: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        delta = handler(self)
+        # The terminal SSE delta requires this key even without a matched stop.
+        delta.setdefault("stop_sequence", self.stop_sequence)
+        return delta
 
 
 # ---------- Stream events (discriminated by ``type``) ----------
