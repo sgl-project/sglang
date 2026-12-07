@@ -14,7 +14,10 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_indices,
 )
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    PageInterleavePoolAllocator,
+    page_interleave_shard_size,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     EvictParams,
@@ -132,7 +135,12 @@ def free_kv_row_segments(
     if swa_alive:
         if is_cp_sharded_padded():
             swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
-        allocator.free_segments(swa_alive, rotation_base=rotation_base)
+        if rotation_base is not None and isinstance(
+            allocator, PageInterleavePoolAllocator
+        ):
+            allocator.free_segments(swa_alive, rotation_base=rotation_base)
+        else:
+            allocator.free_segments(swa_alive)
 
 
 def _req_radix_key(
