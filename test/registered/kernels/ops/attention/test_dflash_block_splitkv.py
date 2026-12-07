@@ -1,13 +1,18 @@
 """Masks of the DFlash draft-block split-KV attention on gfx95.
 
-``extend_attention_fwd`` sends an 8-row draft block (8 Q heads per KV head, head_dim 128,
-FP8 or BF16 prefix cache) to ``dflash_block_splitkv``. Each row sees the prefix through a
-left window anchored at its own position and, when causal, only the block rows up to its
-own. The cases compare that against an FP32 reference where a mask error moves the output
-well past rounding: empty and short prefixes for the in-block mask, a 16-token window whose
-edge falls inside and across 128-key tiles, and the 2047-token window of a real draft.
-Every case runs at 16 requests and at 8, which take different split-KV launches (one
-64-row tile per request at 2 KV heads from 16 requests).
+``extend_attention_fwd`` sends an 8-row draft block (head_dim 128, 1 or 2 KV heads) to
+``dflash_block_splitkv``: a non-causal block over an FP8 cache with 8 Q heads per KV head
+from any caller, and with ``bf16_dot`` (set only by the gfx95 DFlash-family draft backend)
+causal blocks and BF16 caches with 8, 4 or 2 Q heads per KV head. Each row sees the prefix
+through a left window anchored at its own position and, when causal, only the block rows up
+to its own. The cases compare that against an FP32 reference where a mask error moves the
+output well past rounding: empty and short prefixes for the in-block mask, a 16-token
+window whose edge falls inside and across 128-key tiles, and the 2047-token window of a
+real draft. The prefixes also cover every way a request uses the launched splits: one
+split that writes the output itself, a few of them, and all. Every case runs at 1, 2, 8,
+16 and 64 requests, which take every launch of the split-KV table on gfx950. Three more
+cases must stay on the generic kernel: a target's causal block over a BF16 and an FP8
+cache, and a non-causal FP8 block with 4 Q heads per KV head.
 """
 
 import itertools
@@ -21,7 +26,7 @@ from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_split
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 ROWS, HEAD_DIM = 8, 128
 PREFIX_LENS = [
@@ -42,14 +47,21 @@ PREFIX_LENS = [
     2055,
     5000,
 ]
-# 8 requests spread over the same edges, for the launch below 16 requests.
-FEWER_PREFIX_LENS = PREFIX_LENS[::2]
+# The same edges at the other launches: 8 requests spread over them, 1 request past the
+# window (its first tile is not 0), 2 requests with a short and a full window, and 64.
+BATCHES = (
+    PREFIX_LENS,
+    PREFIX_LENS[::2],
+    [5000],
+    [17, 2055],
+    PREFIX_LENS * 4,
+)
 # Max abs error against the FP32 reference over three seeds on gfx950: 5.0e-3 with a BF16
-# cache (same as the generic kernel), 2.1e-2 with FP8 (the prefix Q.K runs on FP8 Q).
+# cache (same as the generic kernel), 2.1e-2 with FP8 when the prefix Q.K runs on FP8 Q.
 ATOL = {torch.bfloat16: 1.5e-2, torch.float8_e4m3fn: 5e-2}
 
 
-def _problem(prefix_lens, kv_heads, cache_dtype, device):
+def _problem(prefix_lens, kv_heads, group, cache_dtype, device):
     batch = len(prefix_lens)
     total = sum(prefix_lens)
     pool = total + 64
@@ -67,7 +79,7 @@ def _problem(prefix_lens, kv_heads, cache_dtype, device):
     )
     shape = (batch * ROWS, kv_heads, HEAD_DIM)
     q = torch.randn(
-        batch * ROWS, 8 * kv_heads, HEAD_DIM, device=device, dtype=torch.bfloat16
+        batch * ROWS, group * kv_heads, HEAD_DIM, device=device, dtype=torch.bfloat16
     )
     k = torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.5
     v = torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.5
@@ -105,29 +117,49 @@ def _reference(q, k, v, k_cache, v_cache, kv_indptr, kv_indices, causal, window)
 )
 class TestDFlashBlockSplitKV(CustomTestCase):
     def test_masks_match_reference(self):
-        # (KV heads, cache dtype, causal, window): a BF16-cache causal draft (Qwen4
-        # DFlash2), causal without a window, and the non-causal FP8 draft path.
+        # (KV heads, Q heads per KV head, cache dtype, causal, window, bf16_dot, split-KV).
+        fp8 = torch.float8_e4m3fn
         cases = [
-            (2, torch.bfloat16, True, 2047),
-            (2, torch.bfloat16, True, 16),
-            (2, torch.bfloat16, True, -1),
-            (2, torch.float8_e4m3fn, True, 16),
-            (2, torch.float8_e4m3fn, False, 16),
-            (1, torch.float8_e4m3fn, False, 2047),
+            # A causal draft with bf16_dot: Qwen4 DFlash2 at TP1 with its window, a short
+            # window and none, over an FP8 cache, and its shapes at TP2, TP4 and TP8.
+            (2, 8, torch.bfloat16, True, 2047, True, True),
+            (2, 8, torch.bfloat16, True, 16, True, True),
+            (2, 8, torch.bfloat16, True, -1, True, True),
+            (2, 8, fp8, True, 16, True, True),
+            (1, 8, fp8, True, 2047, True, True),
+            (1, 4, torch.bfloat16, True, 16, True, True),
+            (1, 2, torch.bfloat16, True, 2047, True, True),
+            # The non-causal FP8 draft path, with and without bf16_dot.
+            (2, 8, fp8, False, 16, True, True),
+            (1, 8, fp8, False, 2047, False, True),
+            # Blocks that keep the generic kernel: a target's causal extend (no bf16_dot)
+            # over a BF16 and an FP8 cache, and a non-causal FP8 block with 4 Q heads per
+            # KV head.
+            (2, 8, torch.bfloat16, True, -1, False, False),
+            (2, 8, fp8, True, 16, False, False),
+            (1, 4, fp8, False, 16, True, False),
         ]
         torch.manual_seed(0)
-        for (kv_heads, cache_dtype, causal, window), prefix_lens in itertools.product(
-            cases, (PREFIX_LENS, FEWER_PREFIX_LENS)
-        ):
+        for (
+            kv_heads,
+            group,
+            cache_dtype,
+            causal,
+            window,
+            bf16_dot,
+            split_kv,
+        ), prefix_lens in itertools.product(cases, BATCHES):
             with self.subTest(
                 kv_heads=kv_heads,
+                group=group,
                 cache=cache_dtype,
                 causal=causal,
                 window=window,
+                bf16_dot=bf16_dot,
                 requests=len(prefix_lens),
             ):
                 q, k, v, k_cache, v_cache, qo_indptr, kv_indptr, kv_indices = _problem(
-                    prefix_lens, kv_heads, cache_dtype, "cuda"
+                    prefix_lens, kv_heads, group, cache_dtype, "cuda"
                 )
                 out = torch.empty_like(q)
                 with mock.patch.object(
@@ -150,8 +182,9 @@ class TestDFlashBlockSplitKV(CustomTestCase):
                         1.0,
                         1.0,
                         sliding_window_size=window,
+                        bf16_dot=bf16_dot,
                     )
-                self.assertEqual(kernel.call_count, 1)
+                self.assertEqual(kernel.call_count, int(split_kv))
                 expected = _reference(
                     q, k, v, k_cache, v_cache, kv_indptr, kv_indices, causal, window
                 )
