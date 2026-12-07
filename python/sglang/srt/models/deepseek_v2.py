@@ -533,10 +533,7 @@ class DeepseekV2MLP(nn.Module):
             and gate_up.dtype == torch.bfloat16
             and gate_up.is_contiguous()
         ):
-            x, _ = self.down_proj(
-                _silu_and_mul_fp8_quant(gate_up),
-                forward_batch=forward_batch,
-            )
+            x, _ = self.down_proj(_silu_and_mul_fp8_quant(gate_up))
             return x
 
         if self.use_fused_clamp_act_mul and not self._fused_clamp_fp8_checked:
