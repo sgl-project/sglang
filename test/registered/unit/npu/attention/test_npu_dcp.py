@@ -49,7 +49,10 @@ try:
         remap_dcp_sparse_indices,
     )
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
-    from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+    )
 finally:
     _device_utils.is_npu = _real_is_npu
     _utils.is_npu = _real_utils_is_npu
@@ -60,7 +63,9 @@ class TestNpuDcpExtendMetadata(CustomTestCase):
         backend = SimpleNamespace(page_size=128, is_draft_worker=False)
         parallel = SimpleNamespace(attn_dcp_size=2, attn_tp_size=2)
         with (
-            patch.object(mla_npu.runtime_context, "get_parallel", return_value=parallel),
+            patch.object(
+                mla_npu.runtime_context, "get_parallel", return_value=parallel
+            ),
             forward_context(ForwardContext(attn_backend=backend)),
             patch.object(
                 mla_npu,
