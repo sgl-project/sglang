@@ -107,6 +107,9 @@ class _HostAllocation:
 class NpuHostInt8Engram(torch.nn.Module):
     """Registered CPU storage for a TP rank's weights and scales."""
 
+    # Memory saver needs these buffers, but resetting a mapped address breaks lookup.
+    _weight_checker_ignored_buffers = ("weight_bases", "scale_bases")
+
     def __init__(self, rows: int, width: int):
         super().__init__()
         if width < 32 or width & (width - 1) or width > _REGISTER_BYTES:
