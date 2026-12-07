@@ -1127,14 +1127,13 @@ class _CallScanner:
                 pos = newline + 1
             call_end = _CALL_END_RE.search(data, pos)
             if call_end is None:
-                # The call continues: report the body bytes that arrived.
-                start = max(pos, len(data) - len(text))
-                if start < len(data):
-                    events.append(_BlockProgress(self._name_line, data[start:]))
-                    self._reported += len(data) - start
-                # The end of the body may be the start of the closing lines.
+                # The end of the body may be the start of the closing lines:
+                # those bytes are held back from the block and the client.
                 settled = max(pos, len(data) - _CALL_END_OVERLAP)
-                self._parts.append(data[pos:settled])
+                if settled > pos:
+                    events.append(_BlockProgress(self._name_line, data[pos:settled]))
+                    self._parts.append(data[pos:settled])
+                    self._reported += settled - pos
                 self._held = data[settled:]
                 return events
             body = "".join(self._parts) + data[pos : call_end.start()]
@@ -1175,10 +1174,11 @@ class Qwen4Detector(BaseFormatDetector):
     A function name is emitted once one of its parameters closes, and string
     arguments stream as escaped JSON fragments as their text arrives. A block
     that does not become a complete call (the output ends inside it, or its
-    body is not a list of parameters) is dropped,
-    ``parse_error`` describes it, and ``incomplete_tool_call_indices`` holds
-    the index an unfinished call would have had. Serving raises ``parse_error``
-    when the model ended the turn itself, and keeps ``length`` otherwise.
+    body is not a list of parameters) is dropped, and ``parse_error``
+    describes it. ``incomplete_tool_call_indices`` holds the index a cut-off
+    call would have had, and the index of a call the client saw announced but
+    that was dropped. Serving raises ``parse_error`` when the model ended the
+    turn itself, and keeps ``length`` otherwise.
     """
 
     def __init__(self):
@@ -1247,6 +1247,9 @@ class Qwen4Detector(BaseFormatDetector):
                 call, repaired = _decode_block(block, tools)
             except ToolCallParseError as exc:
                 error = exc
+                if announced:
+                    # The client holds this call's name and arguments prefix.
+                    self.incomplete_tool_call_indices.add(tool_index)
             else:
                 self.current_tool_id = tool_index
                 self.current_tool_name_sent = False
@@ -1268,9 +1271,10 @@ class Qwen4Detector(BaseFormatDetector):
                 return item if item.name is not None or item.parameters else None
         # Serving logs the error with its request when it raises it.
         logger.debug("%s; the block is dropped", error)
-        # The index already given to the client is not given again: the call
-        # after a dropped one stays at the index it announced.
-        self.current_tool_id = tool_index
+        # An announced call keeps the index the client was given; a block the
+        # client never saw does not consume one.
+        if announced:
+            self.current_tool_id = tool_index
         self.current_tool_name_sent = False
         self.parse_error = self.parse_error or error
         return None

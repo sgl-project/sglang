@@ -370,7 +370,8 @@ def test_output_parses_the_same_however_it_is_chunked(case):
 
 def test_dropped_call_is_reported_to_serving():
     """Serving learns of a dropped block from the detector: the index an
-    unfinished call would have had, and the error to raise at a natural stop."""
+    unfinished call would have had, and the index of a call the client saw
+    announced before it was dropped, so the response marks both incomplete."""
     parser = FunctionCallParser(TOOLS, "qwen4")
     parser.parse_non_stream(_call("ping") + _TRUNCATED_CALL)
     assert parser.detector.incomplete_tool_call_indices == {1}
@@ -379,7 +380,8 @@ def test_dropped_call_is_reported_to_serving():
     parser = FunctionCallParser(TOOLS, "qwen4")
     parser.parse_stream_chunk(OUTPUTS["text_between_parameters"][0])
     parser.parse_stream_end()
-    assert parser.detector.incomplete_tool_call_indices == set()
+    # test_fn was announced with its s argument before the block was dropped.
+    assert parser.detector.incomplete_tool_call_indices == {0}
     assert parser.detector.parse_error.error_type == MALFORMED
     # Neither the payload nor the markup is in the message a client would see.
     assert "junk" not in str(parser.detector.parse_error)
@@ -992,9 +994,8 @@ def test_repaired_parameter_boundary_is_not_streamed_as_string_content():
 
 
 def test_a_dropped_call_does_not_shift_the_next_call_back():
-    """A dropped call leaves its slot empty: indices only move forward, so the
-    next call is announced under the following index and its arguments line up
-    with it."""
+    """A block the client never saw does not consume an index: the next call is
+    announced under the next index and its arguments line up with it."""
     malformed = (
         "<tool_call>\n<function=write_file>\nnot a parameter\n</function>\n</tool_call>"
     )
@@ -1005,19 +1006,65 @@ def test_a_dropped_call_does_not_shift_the_next_call_back():
     _, calls = parser.parse_stream_chunk(text)
     parser.parse_stream_end()
 
-    assert [call.tool_index for call in calls if call.name] == [0, 2]
+    assert [call.tool_index for call in calls if call.name] == [0, 1]
     assert parser.detector.prev_tool_call_arr == [
         {"name": "write_file", "arguments": {"path": "first"}},
-        {},
         {"name": "write_file", "arguments": {"path": "last"}},
     ]
     assert parser.detector.incomplete_tool_call_indices == set()
     assert parser.detector.streamed_args_for_tool == [
         '{"path": "first"}',
-        "",
         '{"path": "last"}',
     ]
     assert _dropped(parser) == MALFORMED
+
+
+def test_an_announced_dropped_call_keeps_its_index():
+    """A call the client saw announced keeps its index when it is dropped and is
+    reported as incomplete; the next call is announced after it."""
+    malformed = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nabc\n</parameter>\n"
+        "junk\n</function>\n</tool_call>"
+    )
+    text = (
+        _call("write_file", path="first") + malformed + _call("write_file", path="last")
+    )
+    parser = FunctionCallParser(TOOLS, "qwen4")
+    _, calls = parser.parse_stream_chunk(text)
+    parser.parse_stream_end()
+
+    assert [call.tool_index for call in calls if call.name] == [0, 1, 2]
+    assert parser.detector.incomplete_tool_call_indices == {1}
+    assert parser.detector.prev_tool_call_arr == [
+        {"name": "write_file", "arguments": {"path": "first"}},
+        {},
+        {"name": "write_file", "arguments": {"path": "last"}},
+    ]
+    assert parser.detector.streamed_args_for_tool == [
+        '{"path": "first"}',
+        '{"path": "abc"',
+        '{"path": "last"}',
+    ]
+    assert _dropped(parser) == MALFORMED
+
+
+def test_partial_call_terminator_is_not_streamed_as_argument_text():
+    """A value that ends where the closing tag begins does not stream the tag
+    prefix: the arguments a client sees are always a prefix of the call."""
+    parser = FunctionCallParser(TOOLS, "qwen4")
+    head = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\n"
+        "src/\n</parameter>\n<parameter=content>\nabc</fun"
+    )
+    seen = []
+    for chunk in (head, "ction>\n</tool_call>"):
+        _, calls = parser.parse_stream_chunk(chunk)
+        seen.extend(calls)
+
+    parameters = "".join(call.parameters for call in seen)
+    assert "</fun" not in parameters
+    assert _arguments(parameters) == {"path": "src/", "content": "abc"}
+    assert _dropped(parser) is None
 
 
 def test_a_union_typed_value_is_not_streamed_open():
