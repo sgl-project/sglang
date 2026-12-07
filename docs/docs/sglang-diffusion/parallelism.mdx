@@ -257,6 +257,25 @@ through `run_stage_blocks`; Wan2.1 and Wan2.2 do today, and other DiTs refuse
 `--pp-size > 1`. PP does not yet combine with `--dit-layerwise-offload`, FSDP
 inference, breakable CUDA graphs or Cache-DiT.
 
+## MAGI-2 TurboVAE window parallelism
+
+For multi-GPU MAGI-2 generation, opt into distributing the TurboVAE's native
+time windows by adding the following to the JSON passed to
+`--pipeline-config-path`:
+
+```json
+{
+  "turbo_vae_config": {
+    "use_parallel_decode": true
+  }
+}
+```
+
+The VAE decode group assigns each window to one rank and gathers the decoded
+frames in presentation order. The existing window context and cropping apply.
+The decoder uses the serial path on a single rank, with extra VAE tiling
+enabled, or when the clip has fewer windows than decode ranks.
+
 ## Data parallelism
 
 `--dp-size N` runs N full engine replicas on `num_gpus / N` GPUs each, every
