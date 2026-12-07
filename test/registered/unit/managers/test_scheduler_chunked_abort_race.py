@@ -19,14 +19,13 @@ import threading  # noqa: E402
 
 from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
-    AckTarget,
     CommonKVManager,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components import (  # noqa: E402
     request_retirer as retirer_mod,
@@ -35,9 +34,14 @@ from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
 )
 from sglang.srt.managers.scheduler_components.request_list import move  # noqa: E402
-from sglang.test.scheduler_test_utils import FakeReq, empty_request_lists  # noqa: E402
+from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.test.scheduler_test_utils import (  # noqa: E402
+    FakeReq,
+    empty_request_lists,
+    idle_sampling_params_pool,
+)
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _FakeReq(FakeReq):
@@ -56,6 +60,7 @@ class _FakeReq(FakeReq):
         self.to_finish = None
         self._finished = False
         self.discard_output_reason = None
+        self.pp_linker_verdict_pending = False
         self.return_logprob = False
         self.output_ids = []
         self.weight_version_events = []
@@ -69,13 +74,13 @@ class _FakeReq(FakeReq):
 
 def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched = Scheduler.__new__(Scheduler)
+    sched.enable_unified_cache_external_linker = False
     empty_request_lists(sched)
     sched.enable_continuous_input_polling = False
     sched.result_queue = deque()
     if chunked_req is not None:
         move([chunked_req], sched.chunked_reqs)
     sched._pending_chunked_abort_req = pending_req
-    sched.disaggregation_mode = None
     sched.enable_hicache_storage = False
     sched.mm_receiver = None
     sched.rust_server = None
@@ -88,8 +93,25 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.hisparse_coordinator = None
     sched.uocr_runtime = None
     sched.ipc_channels = Mock()
+    sched.sampling_params_pool = idle_sampling_params_pool()
     sched.init_request_retirer()
     return sched
+
+
+_TIMEOUT_MESSAGE = "Request running timeout reached."
+
+
+def _timeout_abort(rid: str) -> AbortReq:
+    """The abort `Scheduler._poll_timeout_aborts` emits for a request."""
+    return AbortReq(
+        rid=rid,
+        abort_message=_TIMEOUT_MESSAGE,
+        finished_reason={
+            "type": "abort",
+            "status_code": 503,
+            "message": _TIMEOUT_MESSAGE,
+        },
+    )
 
 
 class TestPendingChunkedAbortRace(CustomTestCase):
@@ -99,10 +121,15 @@ class TestPendingChunkedAbortRace(CustomTestCase):
     def test_req_left_chunked_slot_is_aborted(self):
         req = _FakeReq("zombie_rid")
         sched = _make_scheduler(req, chunked_req=None, running_reqs=[req])
+        sched._pending_chunked_abort_reason = FINISH_ABORT(
+            message=_TIMEOUT_MESSAGE, status_code=503
+        )
 
         sched.process_pending_chunked_abort()
 
         self.assertIsNotNone(req.to_finish, "recorded abort was never applied")
+        self.assertEqual(req.to_finish.status_code, 503)
+        self.assertEqual(req.to_finish.message, _TIMEOUT_MESSAGE)
         self.assertIsNone(sched._pending_chunked_abort_req)
 
     def test_discarded_chunk_keeps_its_abort_reason(self):
@@ -120,17 +147,78 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
         self.assertEqual(abort_req.finished_reason, req.discard_output_reason.to_json())
 
-    def test_aborted_chunked_beam_leader_retires_its_group(self):
-        req = _FakeReq("beam_leader")
-        sched = _make_scheduler(req, chunked_req=req, running_reqs=[])
+    def test_timeout_abort_of_chunked_req_keeps_its_reason(self):
+        """REGRESSION: a timeout abort of a request in the chunked slot reaches
+        the tokenizer with its 503, as it does for a waiting or a running one."""
+        req = _FakeReq("long_prompt")
+        sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
 
+        sched.abort_request(_timeout_abort(req.rid))
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
         ):
             sched.process_pending_chunked_abort()
 
-        sched.beam_coordinator.retire_group.assert_called_once_with(req)
+        self.assertEqual(req.finished_reason.status_code, 503)
+        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+        self.assertEqual(abort_req.finished_reason, req.finished_reason.to_json())
+        self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
+
+    def test_timeout_abort_of_a_prefix_rid_sends_no_reason(self):
+        """A timeout of `job_1` also matches `job_10` by prefix; `job_10` must not
+        be told it timed out."""
+        req = _FakeReq("job_10")
+        sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
+
+        sched.abort_request(_timeout_abort("job_1"))
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache"),
+        ):
+            sched.process_pending_chunked_abort()
+
+        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+        self.assertIsNone(abort_req.finished_reason)
+
+    def test_prefix_match_keeps_the_chunked_reqs_own_timeout(self):
+        """`job_10` and `job_1` time out together: `job_10` keeps its own 503
+        whichever abort is handled first."""
+        for order in (("job_10", "job_1"), ("job_1", "job_10")):
+            with self.subTest(order=order):
+                req = _FakeReq("job_10")
+                sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
+
+                for rid in order:
+                    sched.abort_request(_timeout_abort(rid))
+                with (
+                    patch.object(sched.request_retirer, "_detach"),
+                    patch.object(retirer_mod, "release_kv_cache"),
+                ):
+                    sched.process_pending_chunked_abort()
+
+                self.assertEqual(req.finished_reason.status_code, 503)
+                (abort_req, _), _ = (
+                    sched.ipc_channels.send_to_tokenizer.send_output.call_args
+                )
+                self.assertEqual(
+                    abort_req.finished_reason, req.finished_reason.to_json()
+                )
+
+    def test_client_abort_of_chunked_req_sends_no_reason(self):
+        """A client abort has no reason; the tokenizer writes its own message."""
+        req = _FakeReq("client_gone")
+        sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
+
+        sched.abort_request(AbortReq(rid=req.rid))
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache"),
+        ):
+            sched.process_pending_chunked_abort()
+
+        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+        self.assertIsNone(abort_req.finished_reason)
 
     def test_aborted_chunked_req_releases_hisparse_before_kv(self):
         # Each chunk's extend allocates HiSparse spec scratch for the row.
@@ -165,17 +253,16 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         req.disagg_kv_sender = None
         req.metadata_buffer_index = -1
         sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
-        sched.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         sched.req_to_metadata_buffer_idx_allocator = Mock()
         sched.init_pp_loop_state = Mock()
         sched.pp_loop_size = 1
         sched.pause_state = PauseState()
-        sched.pp_group = SimpleNamespace(is_last_rank=True)
+        sched.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         sched.mbs = [None]
         sched.running_mbs = [SimpleNamespace(reqs=[])]
         sched.last_mbs = [None]
         sched.process_bootstrapped_queue = Mock()
-        sched._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
         sched._pp_commit_comm_work = Mock()
         sched.process_prefill_chunk = Mock()
         sched._process_hicache_events = Mock()
@@ -275,7 +362,7 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         manager, sender = self._sender_after_first_chunk()
         req = self._req("chunked", sender)
         sched = _make_scheduler(req, chunked_req=req, running_reqs=[])
-        sched.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         sched.req_to_metadata_buffer_idx_allocator = Mock()
 
         with (
