@@ -404,9 +404,9 @@ class GraniteDoclingProcessor(ProcessorMixin):
 
     def _build_input_ids(self, text: str, grids: List[Tuple[int, int]]) -> List[int]:
         parts = text.split(self.image_token)
-        if len(parts) - 1 < len(grids):
+        if len(parts) - 1 != len(grids):
             raise ValueError(
-                f"The prompt has {len(parts) - 1} {self.image_token} placeholders "
+                f"The prompt has {len(parts) - 1} {self.image_token} placeholder(s) "
                 f"but {len(grids)} image(s) were provided"
             )
         ids: List[int] = []

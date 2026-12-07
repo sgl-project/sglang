@@ -101,6 +101,22 @@ class TestGraniteDoclingProcessor(CustomTestCase):
         self.assertEqual(ids[-len(suffix) :], suffix)
         self.assertEqual(ids.count(self.image_token_id), 256)
 
+    def test_rejects_single_prompt_placeholder_image_mismatch(self):
+        # Both directions must raise in the single-prompt path: surplus images
+        # and surplus <image> placeholders.
+        with self.assertRaises(ValueError):
+            self.processor(
+                text=["<image>"],
+                images=[_solid(512, 512), _solid(1024, 512)],
+                return_tensors="pt",
+            )
+        with self.assertRaises(ValueError):
+            self.processor(
+                text=["<image><image>"],
+                images=[_solid(512, 512)],
+                return_tensors="pt",
+            )
+
     def test_rejects_multi_prompt_image_count_mismatch(self):
         # Too few images for the placeholders and extra images both raise
         # instead of leaving a silently dropped group for the batch zip.
