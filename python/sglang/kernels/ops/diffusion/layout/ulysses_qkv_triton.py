@@ -403,15 +403,21 @@ def _pack_qkv_rownorm_rope_kernel(
     q_weight_ptr,
     k_weight_ptr,
     rope_ptr,
+    q_bias_ptr,
+    k_bias_ptr,
+    v_bias_ptr,
     rows,
     local_heads,
     stride_q_row,
     stride_k_row,
     stride_v_row,
+    head_stride,
+    role_stride,
     eps,
     HEADS: tl.constexpr,
     HEADS_PAD: tl.constexpr,
     HEAD_SIZE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     heads = tl.arange(0, HEADS_PAD)
@@ -427,7 +433,7 @@ def _pack_qkv_rownorm_rope_kernel(
 
     destination = heads // local_heads
     local_head = heads % local_heads
-    base = ((destination * rows + row) * local_heads + local_head) * (3 * HEAD_SIZE)
+    base = ((destination * rows + row) * local_heads + local_head) * head_stride
     out = output_ptr + base[:, None] + cols[None, :]
 
     for part in tl.static_range(2):
@@ -435,6 +441,11 @@ def _pack_qkv_rownorm_rope_kernel(
         weight_ptr = q_weight_ptr if part == 0 else k_weight_ptr
         stride = stride_q_row if part == 0 else stride_k_row
         x = tl.load(x_ptr + row * stride + offset, mask=mask, other=0.0).to(tl.float32)
+        if HAS_BIAS:
+            # Rounded to the input dtype as the separate eager bias add does.
+            bias_ptr = q_bias_ptr if part == 0 else k_bias_ptr
+            bias = tl.load(bias_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+            x = (x + bias).to(dtype).to(tl.float32)
         # One RMS over every head of the row, kept in fp32 until the rotated output.
         rstd = tl.rsqrt(
             tl.sum(tl.sum(x * x, axis=1), axis=0) / (HEADS * HEAD_SIZE) + eps
@@ -446,10 +457,13 @@ def _pack_qkv_rownorm_rope_kernel(
             tl.join(x_re * cos - x_im * sin, x_re * sin + x_im * cos),
             (HEADS_PAD, HEAD_SIZE),
         )
-        tl.store(out + part * HEAD_SIZE, x.to(dtype), mask=mask)
+        tl.store(out + part * role_stride, x.to(dtype), mask=mask)
 
     v = tl.load(v_ptr + row * stride_v_row + offset, mask=mask, other=0.0)
-    tl.store(out + 2 * HEAD_SIZE, v, mask=mask)
+    if HAS_BIAS:
+        bias = tl.load(v_bias_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+        v = (v.to(tl.float32) + bias).to(dtype)
+    tl.store(out + 2 * role_stride, v, mask=mask)
 
 
 def can_use_pack_qkv_rownorm_rope(
@@ -538,21 +552,94 @@ def pack_qkv_rownorm_rope_destination_major(
             q_weight,
             k_weight,
             rope,
+            q,
+            q,
+            q,
             rows,
             local_heads,
             q.stride(0),
             k.stride(0),
             v.stride(0),
+            3 * head_size,
+            head_size,
             eps,
             HEADS=heads,
             HEADS_PAD=triton.next_power_of_2(heads),
             HEAD_SIZE=head_size,
+            HAS_BIAS=False,
+            num_warps=8,
+        )
+    return out
+
+
+def rownorm_rope_qkv_planes(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    eps: float,
+    *,
+    q_bias: torch.Tensor | None = None,
+    k_bias: torch.Tensor | None = None,
+    v_bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``pack_qkv_rownorm_rope_destination_major`` for one rank, written as planes.
+
+    Arguments are as there; the optional ``[heads * 128]`` biases are added to
+    Q/K/V first, rounded as a separate add would round. Returns
+    ``[3, rows, heads, 128]``: the normalized and rotated Q and K and V, each
+    plane a contiguous ``[rows, heads, 128]``.
+    """
+    biases = (q_bias, k_bias, v_bias)
+    if any(b is None for b in biases) != all(b is None for b in biases):
+        raise ValueError("pass all three biases or none")
+    if q_bias is not None and not all(
+        b.shape == (q.shape[1] * q.shape[2],)
+        and b.dtype == q.dtype
+        and b.is_contiguous()
+        and b.device == q.device
+        for b in biases
+    ):
+        raise ValueError(
+            "biases must be contiguous [heads * head_size] in the input dtype"
+        )
+    if not can_use_pack_qkv_rownorm_rope(q, k, v, q_weight, k_weight, rope, 1):
+        raise ValueError("invalid input for rownorm_rope_qkv_planes")
+    rows, heads, head_size = q.shape
+    out = torch.empty((3, rows, heads, head_size), dtype=q.dtype, device=q.device)
+    with torch.get_device_module().device(q.device):
+        _pack_qkv_rownorm_rope_kernel[(rows,)](
+            out,
+            q,
+            k,
+            v,
+            q_weight,
+            k_weight,
+            rope,
+            q if q_bias is None else q_bias,
+            q if k_bias is None else k_bias,
+            q if v_bias is None else v_bias,
+            rows,
+            heads,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            head_size,
+            rows * heads * head_size,
+            eps,
+            HEADS=heads,
+            HEADS_PAD=triton.next_power_of_2(heads),
+            HEAD_SIZE=head_size,
+            HAS_BIAS=q_bias is not None,
             num_warps=8,
         )
     return out
 
 
 __all__ = [
+    "rownorm_rope_qkv_planes",
     "can_use_pack_qkv_rownorm_rope",
     "pack_qkv_rownorm_rope_destination_major",
     "can_use_pack_qkv_norm_rope",

@@ -10,6 +10,7 @@ from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
     pack_qkv_destination_major,
     pack_qkv_norm_rope_destination_major,
     pack_qkv_rownorm_rope_destination_major,
+    rownorm_rope_qkv_planes,
 )
 from sglang.multimodal_gen.test.quality_tier_admission import (
     assert_error_no_worse_than_reference,
@@ -271,6 +272,40 @@ def test_rownorm_pack_matches_norm_across_heads_then_rope(rows, heads, world):
         baseline=base[..., :256],
         candidate=actual[..., :256],
     )
+
+
+@pytest.mark.parametrize("rows,heads", [(1890, 40), (6, 4)])
+def test_rownorm_planes_match_pack_and_add_biases_first(rows, heads):
+    torch.manual_seed(0)
+    q, k, v, _, _ = _projection_segment(rows, heads, "randn")
+    q_weight = torch.rand(heads * 128, device="cuda") + 0.5
+    k_weight = torch.rand(heads * 128, device="cuda") + 0.5
+    angle = torch.rand(rows, 64, device="cuda") * 6.28
+    rope = torch.cat([angle.cos(), angle.sin()], -1)
+    eps = 1e-6
+    packed = pack_qkv_rownorm_rope_destination_major(
+        q, k, v, q_weight, k_weight, rope, eps, 1
+    )
+    planes = rownorm_rope_qkv_planes(q, k, v, q_weight, k_weight, rope, eps)
+    assert torch.equal(planes, packed.view(rows, heads, 3, 128).permute(2, 0, 1, 3))
+
+    biases = [torch.randn(heads * 128, device="cuda", dtype=q.dtype) for _ in range(3)]
+    biased = [x + b.view(heads, 128) for x, b in zip((q, k, v), biases)]
+    expected = rownorm_rope_qkv_planes(*biased, q_weight, k_weight, rope, eps)
+    actual = rownorm_rope_qkv_planes(
+        q,
+        k,
+        v,
+        q_weight,
+        k_weight,
+        rope,
+        eps,
+        q_bias=biases[0],
+        k_bias=biases[1],
+        v_bias=biases[2],
+    )
+    # The kernel adds each bias in fp32 and rounds, as the eager bias add does.
+    assert torch.equal(actual, expected)
 
 
 def test_pack_rejects_unsupported_inputs():

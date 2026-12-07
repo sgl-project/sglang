@@ -14,9 +14,11 @@ from sglang.kernels.ops.diffusion import (
     NVFP4_BIAS_GELU,
     BitExactFusionGate,
     can_use_linear_gelu,
+    can_use_pack_qkv_rownorm_rope,
     flashinfer_rmsnorm_diagnostic_hint,
     fused_linear_gelu_tanh,
     fused_temb_table_slices,
+    rownorm_rope_qkv_planes,
     tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.dits import WanVideoConfig
@@ -30,6 +32,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
+    get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
     run_stage_blocks,
@@ -38,6 +41,11 @@ from sglang.multimodal_gen.runtime.layers.attention import (
     MinimalA2AAttnOp,
     UlyssesAttention_VSA,
     USPAttention,
+)
+from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_quant_a2a import (
+    can_exchange_quantized,
+    exchange_attend_quantized,
+    is_quantized_exchange_backend,
 )
 from sglang.multimodal_gen.runtime.layers.elementwise import MulAdd
 from sglang.multimodal_gen.runtime.layers.layernorm import (
@@ -56,18 +64,23 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     rows_of_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.layers.quantization.aiter_packed_mx import (
+    PackedMXLinearMethod,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4LinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp4 import Mxfp4LinearMethod
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     NDRotaryEmbedding,
     RotaryEmbedding,
     apply_flashinfer_rope_qk_inplace,
 )
 from sglang.multimodal_gen.runtime.layers.usp import (
+    _usp_output_all_to_all,
     can_exchange_qkv_rownorm_rope,
     ulysses_exchange_qkv_rownorm_rope,
 )
@@ -112,6 +125,15 @@ if _is_cuda:
 
 if USE_AITER:
     from aiter.ops.rope import rope_cached_2c_fwd_inplace
+
+
+def _adds_bias_after_gemm(layer: nn.Module) -> bool:
+    """Whether ``layer`` adds its bias to the rounded GEMM output, so adding it
+    later rounds the same."""
+    method = layer.quant_method
+    return isinstance(method, Mxfp4LinearMethod) or (
+        isinstance(method, PackedMXLinearMethod) and layer.packed_mx
+    )
 
 
 class _WanGELUMLP(MLP):
@@ -747,9 +769,37 @@ class WanTransformerBlock(nn.Module):
             *self._project_qkv(norm_hidden_states), local_heads, rope_cos_sin_cache
         )
 
-    def _project_qkv(
+    def _project_qkv_unbiased(
         self, norm_hidden_states: torch.Tensor
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None:
+        """Q/K/V projections without their biases, and the biases, when the
+        quantized Ulysses exchange adds them in its norm kernel; else None."""
+        layers = (self.to_q, self.to_k, self.to_v)
+        if not (
+            _is_rocm
+            and get_tp_world_size() == 1
+            and is_quantized_exchange_backend(self.attn1.attn_impl)
+            and all(
+                layer.bias is not None and _adds_bias_after_gemm(layer)
+                for layer in layers
+            )
+        ):
+            return None
+        projected = tuple(
+            layer.quant_method.apply(layer, norm_hidden_states, None)
+            for layer in layers
+        )
+        return projected, tuple(layer.bias for layer in layers)
+
+    def _project_qkv(
+        self,
+        norm_hidden_states: torch.Tensor,
+        unbiased: tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]
+        | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if unbiased is not None:
+            projected, biases = unbiased
+            return tuple(x + bias for x, bias in zip(projected, biases))
         # one GEMM over the packed rows rounds apart from the three projections
         # at some shapes (cuBLAS split-K at small token counts)
         fused = (
@@ -899,6 +949,90 @@ class WanTransformerBlock(nn.Module):
         return tuple(
             x.reshape(batch_size, -1, x.shape[-1]).view(heads_shape)
             for x in (query, key, value)
+        )
+
+    def _can_attend_quantized_exchange(
+        self, projected: tuple[torch.Tensor, ...]
+    ) -> bool:
+        """Whether self-attention exchanges quantized Q/K/V, which the mxfp6
+        aiter_quant backend serves under Ulysses."""
+        return (
+            _is_rocm
+            and type(self.attn1) is USPAttention
+            and self.attn1.sp_attention_mode == "ulysses"
+            and not self.attn1.skip_sequence_parallel
+            and get_ulysses_parallel_world_size() > 1
+            and get_ring_parallel_world_size() == 1
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_in_breakable_cuda_graph()
+            and can_exchange_quantized(
+                self.attn1.attn_impl,
+                projected[0].unflatten(-1, (self.local_num_heads, self.dim_head)),
+            )
+        )
+
+    def _attend_quantized_exchange(
+        self,
+        projected: tuple[torch.Tensor, ...],
+        biases: tuple[torch.Tensor, ...],
+        freqs_cis: tuple[torch.Tensor, torch.Tensor],
+        rope_cos_sin_cache: torch.Tensor | None,
+        complex_freqs: torch.Tensor | None,
+    ) -> torch.Tensor:
+        query, key, value = projected
+        planes = self._rownorm_rope_planes(
+            query, key, value, rope_cos_sin_cache, biases
+        )
+        if planes is None:
+            query, key, value = (x + bias for x, bias in zip(projected, biases))
+            query, key, value = self._norm_rope_qkv(
+                query, key, value, freqs_cis, rope_cos_sin_cache, complex_freqs
+            )
+        else:
+            heads_shape = (query.shape[0], -1, self.local_num_heads, self.dim_head)
+            query, key, value = (plane.view(heads_shape) for plane in planes)
+        attended = exchange_attend_quantized(
+            query, key, value, self.attn1.attn_impl.softmax_scale
+        )
+        return _usp_output_all_to_all(attended, head_dim=2)
+
+    def _rownorm_rope_planes(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        rope_cos_sin_cache: torch.Tensor | None,
+        biases: tuple[torch.Tensor, ...],
+    ) -> torch.Tensor | None:
+        """Q/K/V biases plus Q/K RMSNorm across heads and RoPE in one kernel, as contiguous
+        [3, rows, heads, head_dim] planes; None when the kernel cannot serve the call."""
+        if not (
+            rope_cos_sin_cache is not None
+            and self.qk_norm == "rms_norm_across_heads"
+            and not self.tp_rmsnorm
+            and not self.use_offline_qk_rotation
+            and type(self.norm_q) is RMSNorm
+            and type(self.norm_k) is RMSNorm
+            and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
+        ):
+            return None
+        q, k, v = self._rocm_exchange_inputs(query, key, value)
+        if not can_use_pack_qkv_rownorm_rope(
+            q, k, v, self.norm_q.weight, self.norm_k.weight, rope_cos_sin_cache, 1
+        ):
+            return None
+        return rownorm_rope_qkv_planes(
+            q,
+            k,
+            v,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            rope_cos_sin_cache,
+            self.norm_q.variance_epsilon,
+            q_bias=biases[0],
+            k_bias=biases[1],
+            v_bias=biases[2],
         )
 
     def _can_attend_rocm_exchanged(
@@ -1111,22 +1245,30 @@ class WanTransformerBlock(nn.Module):
             norm_hidden_states, hidden_states = self.ffn_residual_norm1(
                 hidden_states, ff_output, ff_gate, shift_msa, scale_msa
             )
-        query, key, value = self._project_qkv(norm_hidden_states)
-        if self._can_attend_rocm_exchanged(query, key, value, rope_cos_sin_cache):
-            attn_output = self._attend_rocm_exchanged(
-                query, key, value, rope_cos_sin_cache
+        unbiased = self._project_qkv_unbiased(norm_hidden_states)
+        if unbiased is not None and self._can_attend_quantized_exchange(unbiased[0]):
+            attn_output = self._attend_quantized_exchange(
+                *unbiased, freqs_cis, rope_cos_sin_cache, complex_freqs
             )
         else:
-            attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
-            if attn_output is None:
-                attn_output = self._self_attention(
-                    query,
-                    key,
-                    value,
-                    freqs_cis,
-                    rope_cos_sin_cache,
-                    complex_freqs=complex_freqs,
+            query, key, value = self._project_qkv(norm_hidden_states, unbiased)
+            if self._can_attend_rocm_exchanged(query, key, value, rope_cos_sin_cache):
+                attn_output = self._attend_rocm_exchanged(
+                    query, key, value, rope_cos_sin_cache
                 )
+            else:
+                attn_output = self._attend_qk_filled(
+                    query, key, value, rope_cos_sin_cache
+                )
+                if attn_output is None:
+                    attn_output = self._self_attention(
+                        query,
+                        key,
+                        value,
+                        freqs_cis,
+                        rope_cos_sin_cache,
+                        complex_freqs=complex_freqs,
+                    )
         attn_output = attn_output.flatten(2)
         return self._cross_and_ffn(
             hidden_states,
@@ -1141,16 +1283,15 @@ class WanTransformerBlock(nn.Module):
             text_kv,
         )
 
-    def _self_attention(
+    def _norm_rope_qkv(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         rope_cos_sin_cache: torch.Tensor | None,
-        *,
-        complex_freqs: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        complex_freqs: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         query, key, value, roped = self._norm_qk(
             query, key, value, self.local_num_heads, rope_cos_sin_cache
         )
@@ -1187,6 +1328,21 @@ class WanTransformerBlock(nn.Module):
                 sin=sin,
                 cos_sin_cache=rope_cos_sin_cache,
             )
+        return query, key, value
+
+    def _self_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        freqs_cis: tuple[torch.Tensor, torch.Tensor],
+        rope_cos_sin_cache: torch.Tensor | None,
+        *,
+        complex_freqs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        query, key, value = self._norm_rope_qkv(
+            query, key, value, freqs_cis, rope_cos_sin_cache, complex_freqs
+        )
 
         if (
             self.use_offline_qk_rotation
