@@ -154,6 +154,15 @@ ensure_httpx() {
   install_with_retry docker exec "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache --upgrade 'httpx>=0.25.0'
 }
 
+# What this job runs on: the image and its pinned components (commits for the
+# ones built from source), then every pip package. Never fails the job.
+print_env() {
+  docker exec -e CI_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CI_CONTAINER_NAME")" "$CI_CONTAINER_NAME"     python3 /sglang-checkout/python/sglang/test/amd/env_probe.py || true
+  echo "::group::pip list"
+  docker exec "$CI_CONTAINER_NAME" pip list || true
+  echo "::endgroup::"
+}
+
 # shellcheck source=scripts/ci/utils/git_clone_with_retry.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../utils/git_clone_with_retry.sh"
 
@@ -350,6 +359,7 @@ fi
 
 if [[ -n "${SKIP_AITER_BUILD}" ]]; then
   ensure_httpx
+  print_env
   exit 0
 fi
 
@@ -530,12 +540,7 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 # construct its httpx transport (see ensure_httpx definition above).
 ensure_httpx
 
-# What this job runs on: the image and its pinned components (commits for the
-# ones built from source), then every pip package. Never fails the job.
-docker exec -e CI_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CI_CONTAINER_NAME")"     "$CI_CONTAINER_NAME" python3 /sglang-checkout/python/sglang/test/amd/env_probe.py || true
-echo "::group::pip list"
-docker exec "$CI_CONTAINER_NAME" pip list || true
-echo "::endgroup::"
+print_env
 
 
 # # Clear pre-built AITER kernels from Docker image to avoid segfaults
