@@ -308,7 +308,7 @@ class PendingQueueTree:
             deprioritize_threshold=deprioritize_threshold,
             age_alpha=0.0,  # no cache-hit aging
             big_lane_share=1.0 - fairness_share,  # recomputed by the dynamic lane
-            group_major=True,  # each cluster admitted contiguously
+            group_major=True,  # clusters contiguous within the cluster lane
             dynamic_lane=True,
             slo_budget_s=age_budget_s,
             prev_b=fairness_share,

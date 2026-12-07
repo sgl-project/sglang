@@ -1098,16 +1098,20 @@ class TestPeekOrder(CustomTestCase):
         )
 
     def test_unreusable_cached_request_is_not_deferred(self):
-        """A cached request that cannot reuse its hit (logprobs from token one) is
-        sectioned by its raw hit, as lpm does, not deferred as a cold sibling."""
+        """A cached request that cannot reuse its hit (logprobs from token one)
+        stays warm, as lpm does not defer it, but ranks behind a warm request
+        that reuses its hit: lpm sorts by reuse."""
         warm = list(range(300, 360))
         self._insert(warm)
         c = _req("c", warm[:32] + [8000 + j for j in range(40)], 400.0)
         w = _req("w", warm + [7], 500.0)
         w.return_logprob, w.logprob_start_len = True, 0
-        q = self._queue() + [c, w]
-        order = [r.rid for r in self._peek().calc_priority(q)]
-        self.assertEqual(order[0], "w")
+        r = _req("r", warm[:40] + [9], 600.0)
+        sp = self._peek()
+        sp.peek_fairness_share = 0.1
+        order = [x.rid for x in sp.calc_priority(self._queue() + [c, w, r])]
+        self.assertEqual(order[0], "r")
+        self.assertLess(order.index("w"), order.index("s0"))  # warm section
         self.assertEqual(w.num_matched_prefix_tokens, 0)
 
     def test_shared_template_does_not_cluster(self):

@@ -968,6 +968,18 @@ class SchedulePolicy:
         """Sort by PEEK's cluster order (PEEK section 3.2), from the pending tree.
         Hits span device and the HiCache host tier (the walk's)."""
         tok_lens = [len(r.origin_input_ids) + len(r.output_ids) for r in waiting_queue]
+        # The order's hits: the reusable hit, as lpm sorts by. A request whose
+        # raw hit passes the in-batch check but whose reuse does not (e.g.
+        # logprobs from its first token) keeps the warm section, as lpm does not
+        # defer it, at the lowest warm rank: lpm sorts it by its reuse.
+        threshold = IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+        order_hits = []
+        for r, hit, tok_len in zip(waiting_queue, resident_hits, tok_lens):
+            # As peek-lpm's walk: a miss stays 0. Set before any fallback, so
+            # the load snapshot never reads a stale count.
+            reuse = hit and min(hit, r._compute_max_prefix_len(tok_len))
+            r.num_matched_prefix_tokens = reuse
+            order_hits.append(hit if hit <= threshold else max(reuse, threshold + 1))
         if self.peek_rank_invariant:
             # Rank-invariant clock in seconds; +1 so a stamp of 0 is not "unset".
             s_per_token = self.peek_s_per_token
@@ -980,9 +992,7 @@ class SchedulePolicy:
             now = time.perf_counter()
         out = self.pending_tree.cluster_order(
             waiting_queue,
-            # Uncapped, as lpm's in-batch check reads them; capping could mark a
-            # cached request cold.
-            resident_hits,
+            order_hits,
             tok_lens,
             arrival,
             now,
@@ -992,12 +1002,6 @@ class SchedulePolicy:
             age_budget_s=PEEK_AGE_BUDGET_S,
             min_cluster_depth=PEEK_MIN_CLUSTER_DEPTH,
         )
-        for r, hit, tok_len in zip(waiting_queue, resident_hits, tok_lens):
-            # As peek-lpm's walk: a miss stays 0. Set before any fallback, so
-            # the load snapshot never reads a stale count.
-            r.num_matched_prefix_tokens = hit and min(
-                hit, r._compute_max_prefix_len(tok_len)
-            )
         if out is None or not _is_permutation(out[0], len(waiting_queue)):
             # Stale tree tokens or a bad permutation: rank this pass as lpm,
             # including its FCFS fallback above the cutoff.
