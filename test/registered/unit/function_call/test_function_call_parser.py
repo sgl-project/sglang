@@ -2946,6 +2946,14 @@ class TestGptOssDetector(unittest.TestCase):
             [("search", arguments)],
         )
 
+    def test_initial_recipient_prefix_without_channel_is_text_at_eos(self):
+        for text in ("to", " to=functions.search is an example"):
+            with self.subTest(text=text):
+                parser = FunctionCallParser(self.tools, "gpt-oss")
+                normal, calls = parser.parse_stream_chunk(text)
+                tail, final_calls = parser.parse_stream_end()
+                self.assertEqual((normal + tail, calls + final_calls), (text, []))
+
     def test_get_model_structural_tag(self):
         import xgrammar as xgr
 

@@ -1815,6 +1815,49 @@ class ServingChatTestCase(CustomTestCase):
             )
         )
 
+        adapted, _ = self._convert_rendered_as(
+            "<|start|>assistant",
+            tools=[strict_tool],
+            tool_choice="auto",
+            response_format={"type": "json_object"},
+        )
+        self.assertIsNotNone(adapted.sampling_params.get("json_schema"))
+        self.assertFalse(
+            get_request_reasoning_in_grammar(
+                adapted.sampling_params.get("custom_params")
+            )
+        )
+
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            self._convert_rendered_as(
+                "<|start|>assistant",
+                tools=[_WEATHER_TOOL],
+                tool_choice="required",
+                response_format={"type": "json_object"},
+            )
+
+    def test_gpt_oss_custom_tool_parser_defers_suffix_grammar(self):
+        """A configured suffix-only detector must not constrain the analysis channel."""
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        self.chat.is_gpt_oss = True
+        self.chat.reasoning_parser = "gpt-oss"
+        self.chat.tool_call_parser = "ernie55"
+        self.chat._reasoning_detector = ReasoningParser(model_type="gpt-oss").detector
+        adapted, _ = self._convert_rendered_as(
+            "<|start|>assistant", tools=[_WEATHER_TOOL], tool_choice="required"
+        )
+        params = adapted.sampling_params
+        self.assertFalse(get_request_reasoning_in_grammar(params.get("custom_params")))
+        grammar = Grammar.from_structural_tag(params["structural_tag"])
+        self.assertTrue(
+            _is_grammar_accept_string(
+                grammar,
+                '<ernie:tool_call>\n<invoke name="get_weather">\n<parameter name="city">Paris</parameter>\n</invoke>\n</ernie:tool_call>',
+            )
+        )
+
     def test_gpt_oss_harmony_headers_return_tool_calls(self):
         """Grammar-valid abbreviated and recipient-first calls must reach clients,
         with the same arguments, reasoning and finish reason in either mode."""
@@ -1895,6 +1938,71 @@ class ServingChatTestCase(CustomTestCase):
                         ),
                         ([], "", text, ["stop"]),
                     )
+
+    def test_gpt_oss_unlabeled_and_prefilled_recipient_headers(self):
+        """Absent format labels and prefilled assistant prefixes must preserve call identity."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "gpt-oss"
+        arguments = {"city": 'Paris "中央" 🌦\\north\n'}
+        tools = [copy.deepcopy(_WEATHER_TOOL) for _ in range(3)]
+        for tool, name in zip(tools, ("read", "readjson", "get_weather")):
+            tool["function"]["name"] = name
+        for name, header in (
+            ("readjson", "<|channel|>commentary to=functions.readjson"),
+            ("get_weather", "<|channel|>commentary to=functions.get_weather"),
+            ("get_weather", " to=functions.get_weather<|channel|>commentary json"),
+        ):
+            raw = header + "<|message|>" + json.dumps(arguments) + "<|call|>"
+            before_channel = raw.index("<|channel|>")
+            deliveries = [
+                None,
+                [raw[:before_channel], raw[before_channel:]],
+                re.findall(r"<\|[^|]+\|>|.", raw, re.DOTALL),
+            ]
+            for stream, chunks in ((False, None), *((True, x) for x in deliveries)):
+                with self.subTest(
+                    name=name, header=header, stream=stream, chunks=chunks
+                ):
+                    adapted, request = self._convert_rendered_as(
+                        "<|start|>assistant", stream=stream, tools=tools
+                    )
+                    output = _spec_result(0)
+                    output["text"] = raw
+                    calls, thought, content, finishes = self._chat_outcome(
+                        adapted, request, output, chunks=chunks
+                    )
+                    self.assertEqual(
+                        [(n, json.loads(a)) for n, a in calls], [(name, arguments)]
+                    )
+                    self.assertEqual(
+                        (thought, content, finishes), ("", "", ["tool_calls"])
+                    )
+
+    def test_gpt_oss_final_quoted_headers_preserve_content(self):
+        """Final-channel text can quote tool headers without starting a tool event."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "gpt-oss"
+        for quote in (
+            "<|channel|>commentary to=",
+            '<|start|>assistant<|channel|>commentary to=functions.get_weather<|message|>{"city":"Paris"}<|call|>',
+        ):
+            for prefix in ("", "Example: "):
+                text = prefix + quote + " is literal text. Keep this ending."
+                raw = "<|channel|>final<|message|>" + text + "<|return|>"
+                for stream in (False, True):
+                    with self.subTest(text=text, stream=stream):
+                        adapted, request = self._convert_rendered_as(
+                            "<|start|>assistant", stream=stream, tools=[_WEATHER_TOOL]
+                        )
+                        output = _spec_result(0)
+                        output["text"] = raw
+                        self.assertEqual(
+                            self._chat_outcome(
+                                adapted,
+                                request,
+                                output,
+                                chunks=re.findall(r"<\|[^|]+\|>|.", raw, re.DOTALL),
+                            ),
+                            ([], "", text, ["stop"]),
+                        )
 
     def test_default_chat_template_kwargs_overridden_per_request(self):
         self.template_manager.chat_template_name = None

@@ -124,6 +124,7 @@ class CanonicalStrategy:
     """Parses the canonical Harmony format with channel markers."""
 
     def __init__(self):
+        self._in_final = False
         self.guard_tokens = [
             "<|start|>",
             "<|channel|>",
@@ -136,6 +137,15 @@ class CanonicalStrategy:
 
     def parse(self, text: str) -> Tuple[List[Event], str]:
         events = []
+        if self._in_final:
+            content, end, rest = text.partition("<|return|>")
+            if not end:
+                content, hold = prefix_hold(text, ["<|return|>"])
+                return [Event("normal", content)], hold
+            self._in_final = False
+            events.append(Event("normal", content))
+            remaining_events, hold = self.parse(rest)
+            return events + remaining_events, hold
         tokens = list(iter_tokens(text))
 
         if not tokens:
@@ -181,6 +191,10 @@ class CanonicalStrategy:
                     return events, text[remaining_start:]
                 event, new_pos = block_result
                 if event:
+                    if self._in_final:
+                        event.content, hold = prefix_hold(event.content, ["<|return|>"])
+                        events.append(event)
+                        return events, hold
                     events.append(event)
                 pos = new_pos
 
@@ -328,6 +342,7 @@ class CanonicalStrategy:
             # No end token found
             if channel_type == "final":
                 # Final blocks can end at end of input without requiring <|return|>
+                self._in_final = True
                 content = text[content_start:]
                 return Event("normal", content), end_pos
             return None  # Analysis and commentary need proper end tokens
@@ -500,6 +515,8 @@ class HarmonyParser:
     def __init__(self):
         self.strategy = None
         self._buffer = ""
+        self._at_start = True
+        self.has_pending_header = False
         self._should_filter_commentary = (
             False  # Track if we should filter commentary in next chunks
         )
@@ -509,6 +526,19 @@ class HarmonyParser:
 
     def parse(self, chunk: str) -> List[Event]:
         self._buffer += chunk
+
+        if self._at_start:
+            header = self._buffer.lstrip()
+            if "to=".startswith(header):
+                self.has_pending_header = True
+                return []
+            self._at_start = False
+            if header.startswith("to="):
+                # The chat template already supplied the initial assistant prefix.
+                self._buffer = "<|start|>assistant" + self._buffer
+                self.has_pending_header = True
+            else:
+                self.has_pending_header = False
 
         if self.strategy is None:
             if "<|channel|>" in self._buffer or "<|start|>" in self._buffer:
@@ -524,6 +554,8 @@ class HarmonyParser:
                 return []
 
         events, remaining = self.strategy.parse(self._buffer)
+        if events:
+            self.has_pending_header = False
 
         # Check if we should start filtering commentary (after <|call|> token or tool_call event)
         buffer_has_call_token = self._buffer.rstrip().endswith("<|call|>")

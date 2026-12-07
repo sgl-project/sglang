@@ -21,7 +21,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from xgrammar import TokenizerInfo
+from xgrammar import Grammar, GrammarCompiler, GrammarMatcher, TokenizerInfo
 
 from sglang.srt.constrained import reasoner_grammar_backend
 from sglang.srt.constrained.base_grammar_backend import (
@@ -34,7 +34,10 @@ from sglang.srt.constrained.reasoner_grammar_backend import (
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
 )
-from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+from sglang.srt.constrained.xgrammar_backend import (
+    XGrammarGrammar,
+    XGrammarGrammarBackend,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -1077,6 +1080,35 @@ class TestStrictReasoningPaths(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0].grammar, InvalidGrammarObject)
         req.set_finish_with_abort.assert_called_once()
+
+
+class TestXGrammarRollback(unittest.TestCase):
+    def test_keeps_history_and_independent_copies(self):
+        """Speculative verification must undo tokens without copying the entire prefix."""
+        info = TokenizerInfo([chr(i) for i in range(128)], stop_token_ids=[0])
+        ctx = GrammarCompiler(info).compile_grammar(
+            Grammar.from_ebnf('root ::= "a"* "b"')
+        )
+        grammar = XGrammarGrammar(
+            GrammarMatcher(ctx, max_rollback_tokens=32), 128, ctx, [0]
+        )
+        for _ in range(8):
+            grammar.accept_token(ord("a"))
+        history = grammar.accepted_tokens
+        grammar.rollback(0)
+        assert grammar.accepted_tokens == [ord("a")] * 8
+        grammar.rollback(3)
+        assert grammar.accepted_tokens is history
+        assert history == [ord("a")] * 5
+        fresh = grammar.copy()
+        fresh.accept_token(ord("b"))
+        assert grammar.accepted_tokens == [ord("a")] * 5
+        assert fresh.accepted_tokens == [ord("b")]
+        assert not grammar.try_accept_tokens([ord("a"), ord("c")])
+        assert grammar.accepted_tokens == [ord("a")] * 5
+        grammar.rollback(5)
+        assert grammar.accepted_tokens == []
+        grammar.accept_token(ord("b"))
 
 
 if __name__ == "__main__":

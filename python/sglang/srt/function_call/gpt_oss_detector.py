@@ -34,8 +34,9 @@ class GptOssDetector(BaseFormatDetector):
         # JSON format label can be plain text or follow <|constrain|>.
         self.tool_extract_pattern = re.compile(
             r"to=([a-zA-Z_][a-zA-Z0-9_.-]*)"
-            r"(?:\s*<\|channel\|>commentary)?\s*"
-            r"(?:<\|constrain\|>)?json<\|message\|>(.*?)(?:<\|call\|>|$)",
+            r"(?:\s*<\|channel\|>commentary)?"
+            r"(?:(?:\s*<\|constrain\|>|\s+)json)?\s*"
+            r"<\|message\|>(.*?)(?:<\|call\|>|$)",
             re.DOTALL,
         )
 
@@ -44,7 +45,7 @@ class GptOssDetector(BaseFormatDetector):
         return self.bot_token in text or bool(
             re.search(
                 r"<\|channel\|>commentary\s+to="
-                r"|<\|start\|>assistant\s+to=[a-zA-Z_][a-zA-Z0-9_.-]*"
+                r"|(?:^|<\|start\|>assistant)\s+to=[a-zA-Z_][a-zA-Z0-9_.-]*"
                 r"\s*<\|channel\|>commentary",
                 text,
             )
@@ -80,7 +81,7 @@ class GptOssDetector(BaseFormatDetector):
                 normal_parts.append(event.content)
             # Ignore reasoning events in function call context
 
-        normal_text = " ".join(normal_parts).strip()
+        normal_text = "".join(normal_parts)
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
     def parse_streaming_increment(
@@ -109,7 +110,7 @@ class GptOssDetector(BaseFormatDetector):
                     "assistantfinal",
                 )
             )
-            if not has_harmony_markers:
+            if not has_harmony_markers and not self.harmony_parser.has_pending_header:
                 # Plain text with no tool markers — emit as normal content
                 out = self._buffer
                 self._buffer = ""
@@ -172,6 +173,12 @@ class GptOssDetector(BaseFormatDetector):
         self._buffer = ""
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if self.harmony_parser.has_pending_header and "<|" not in self._buffer:
+            text, self._buffer = self._buffer, ""
+            return StreamingParseResult(normal_text=text)
+        return StreamingParseResult()
 
     def _extract_tool_call_from_event(
         self, content: str, tool_indices: dict, tool_index: int
