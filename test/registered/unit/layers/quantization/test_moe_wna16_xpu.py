@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -31,7 +32,7 @@ def _param(tensor):
 
 @unittest.skipUnless(torch.xpu.is_available(), "needs an Intel GPU")
 class TestMoeWNA16XPUKernelSelection(CustomTestCase):
-    def _uses_native_kernel(self, supported=True, **runner_options):
+    def _uses_native_kernel(self, supported=True, group_size=128, **runner_options):
         method = MoeWNA16Method(MoeWNA16Config.from_config(GPTQ_CONFIG))
         method.moe_runner_config = MoeRunnerConfig(**runner_options)
         with (
@@ -42,13 +43,18 @@ class TestMoeWNA16XPUKernelSelection(CustomTestCase):
                 moe_wna16, "_xpu_int4_moe_kernel_supported", return_value=supported
             ),
         ):
-            return method._use_xpu_int4_kernel()
+            return method._use_xpu_int4_kernel(SimpleNamespace(group_size=group_size))
 
     def test_selects_native_kernel_for_gated_silu(self):
         self.assertTrue(self._uses_native_kernel())
 
     def test_falls_back_on_unsupported_device(self):
         self.assertFalse(self._uses_native_kernel(supported=False))
+
+    def test_falls_back_for_unsupported_group_size(self):
+        for group_size in (16, 512):
+            with self.subTest(group_size=group_size):
+                self.assertFalse(self._uses_native_kernel(group_size=group_size))
 
     def test_falls_back_for_unsupported_runner_options(self):
         for options in (
@@ -69,13 +75,14 @@ class TestMoeWNA16XPUKernelSelection(CustomTestCase):
     "needs an Intel GPU supported by the sgl-kernel-xpu int4 MoE kernel",
 )
 class TestMoeWNA16XPUNativeInt4(CustomTestCase):
-    def _run(self, quant_config, group_size, has_zp, drop_slots=False):
+    def _run(self, quant_config, group_size, has_zp, drop_slots=False, tokens=16):
         device = torch.device("xpu")
         torch.manual_seed(0)
         config = MoeWNA16Config.from_config(quant_config)
         method = MoeWNA16Method(config)
 
         layer = torch.nn.Module()
+        layer.group_size = group_size
         dense = {}
         for name, (n, k) in (
             ("w13", (2 * INTERMEDIATE, HIDDEN)),
@@ -117,7 +124,6 @@ class TestMoeWNA16XPUNativeInt4(CustomTestCase):
             )
             method.process_weights_after_loading(layer)
 
-            tokens = 16
             x = torch.randn(tokens, HIDDEN, device=device, dtype=torch.bfloat16) * 0.5
             logits = torch.randn(tokens, EXPERTS, device=device)
             weights, ids = torch.topk(torch.softmax(logits, -1), TOP_K, dim=-1)
@@ -135,6 +141,9 @@ class TestMoeWNA16XPUNativeInt4(CustomTestCase):
                 ),
             ).hidden_states
 
+        if tokens == 0:
+            self.assertEqual(tuple(output.shape), (0, HIDDEN))
+            return
         expected = torch.zeros(tokens, HIDDEN, device=device)
         for t in range(tokens):
             for j in range(TOP_K):
@@ -178,6 +187,9 @@ class TestMoeWNA16XPUNativeInt4(CustomTestCase):
 
     def test_skips_dropped_expert_slots(self):
         self._run(GPTQ_CONFIG, 128, has_zp=False, drop_slots=True)
+
+    def test_empty_batch(self):
+        self._run(GPTQ_CONFIG, 128, has_zp=False, tokens=0)
 
 
 if __name__ == "__main__":

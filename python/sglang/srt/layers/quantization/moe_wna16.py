@@ -413,11 +413,12 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self.moe_runner_config = moe_runner_config
         self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
 
-    def _use_xpu_int4_kernel(self) -> bool:
+    def _use_xpu_int4_kernel(self, layer: torch.nn.Module) -> bool:
         config = self.moe_runner_config
         return (
             is_xpu()
             and self.quant_config.weight_bits == 4
+            and layer.group_size in (32, 64, 128, 256)
             and not get_moe_runner_backend().is_triton()
             and config.is_gated
             and not config.apply_router_weight_on_input
@@ -430,7 +431,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if not self._use_xpu_int4_kernel():
+        if not self._use_xpu_int4_kernel(layer):
             return
         if self.quant_config.has_zp:
             for name, scales in (
@@ -469,10 +470,15 @@ class MoeWNA16Method(FusedMoEMethodBase):
             "Only SiLU activation is supported."
         )
 
-        if self._use_xpu_int4_kernel():
+        if self._use_xpu_int4_kernel(layer):
             from sgl_kernel import fused_experts
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+            if dispatch_output.hidden_states.shape[0] == 0:
+                return StandardCombineInput(
+                    hidden_states=torch.empty_like(dispatch_output.hidden_states)
+                )
             from sglang.srt.layers.moe.utils import route_dropped_experts_to_local
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
