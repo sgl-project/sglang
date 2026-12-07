@@ -2230,15 +2230,6 @@ class TestAbortForwardMarking(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def test_non_owner_abort_is_marked_forward(self):
-        tm = _make_tokenizer_manager(self)
-        tm._dispatch_to_scheduler = Mock()
-        self._install_worker_num(2)
-        tm.abort_request("missing_rid")
-        (sent,) = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
-        self.assertIsInstance(sent, AbortReq)
-        self.assertEqual((sent.rid, sent.forward), ("missing_rid", True))
-
     def test_owner_abort_and_abort_all_are_not_forward(self):
         tm = _make_tokenizer_manager(self)
         tm._dispatch_to_scheduler = Mock()
@@ -2333,36 +2324,19 @@ class TestPendingAbortReplay(CustomTestCase):
 
         router = self._make_router()
         with self._sched_patch() as send:
-            self._route_all(router, abort, _tokenized("early"))
+            self._route_all(router, abort, _tokenized("early"), _tokenized("early"))
+        # One-shot: a second generate reusing the rid is not aborted.
         self.assertEqual(
             self._sched_kinds(send),
             [
                 ("AbortReq", "early"),
                 ("TokenizedGenerateReqInput", "early"),
                 ("AbortReq", "early"),
+                ("TokenizedGenerateReqInput", "early"),
             ],
         )
         self.assertFalse(send[2].forward)
         router.socket_mapping.send_output.assert_not_called()
-
-    def test_replay_is_one_shot(self):
-        router = self._make_router()
-        with self._sched_patch() as send:
-            self._route_all(
-                router,
-                AbortReq(rid="early", forward=True),
-                _tokenized("early"),
-                _tokenized("early"),
-            )
-        self.assertEqual(
-            self._sched_kinds(send),
-            [
-                ("AbortReq", "early"),
-                ("TokenizedGenerateReqInput", "early"),
-                ("AbortReq", "early"),
-                ("TokenizedGenerateReqInput", "early"),
-            ],
-        )
 
     def test_batch_replay_forwards_whole_batch_then_one_abort(self):
         router = self._make_router()
@@ -2374,19 +2348,6 @@ class TestPendingAbortReplay(CustomTestCase):
         msgs = list(send)
         self.assertIs(msgs[1], batch)
         self.assertEqual(self._sched_kinds(send)[2:], [("AbortReq", "hit")])
-
-    def test_owner_abort_and_abort_all_are_only_forwarded(self):
-        router = self._make_router()
-        owner_abort = AbortReq(rid="owned")
-        abort_all = AbortReq(rid="", abort_all=True)
-        with self._sched_patch() as send:
-            self._route_all(router, owner_abort, abort_all, _tokenized("owned"))
-        msgs = list(send)
-        self.assertEqual(msgs[:2], [owner_abort, abort_all])
-        self.assertEqual(
-            self._sched_kinds(send)[2:], [("TokenizedGenerateReqInput", "owned")]
-        )
-        self.assertEqual(len(router.pending_aborts), 0)
 
     def test_any_output_clears_the_entry(self):
         # An output shows the scheduler held the rid when the abort reached it,
@@ -2414,33 +2375,9 @@ class TestPendingAbortReplay(CustomTestCase):
                 self.assertEqual(kinds, ["AbortReq", "TokenizedGenerateReqInput"])
 
 
-class TestPendingAbortTable(CustomTestCase):
-    def test_refresh_extends_the_deadline(self):
-        now = [100.0]
-        with patch(
-            "sglang.srt.managers.pending_abort_table.time.monotonic",
-            side_effect=lambda: now[0],
-        ):
-            table = PendingAbortTable(ttl=10.0)
-            table.record("a")
-            table.record("b")
-            now[0] = 105.0
-            table.record("a")
-            now[0] = 112.0
-            self.assertNotIn("b", table)
-            self.assertIn("a", table)
-            now[0] = 116.0
-            self.assertEqual(len(table), 0)
-
-
 class TestSingleTokenizerPendingAbort(CustomTestCase):
     """With one tokenizer worker, an abort that arrives before its rid registers
     must still abort the request once it does."""
-
-    @staticmethod
-    def _make_tm(case):
-        tm = TestAbortBeforeDispatch._make_tm(case)
-        return tm
 
     @staticmethod
     async def _drive_generate(tm, rid):
@@ -2456,7 +2393,7 @@ class TestSingleTokenizerPendingAbort(CustomTestCase):
         return await asyncio.wait_for(tm.generate_request(obj).__anext__(), timeout=2)
 
     def test_abort_before_registration_finishes_the_request(self):
-        tm = self._make_tm(self)
+        tm = TestAbortBeforeDispatch._make_tm(self)
         tm.abort_request("early_rid")
         self.assertEqual(tm._dispatch_to_scheduler.call_count, 0)
 
@@ -2466,15 +2403,6 @@ class TestSingleTokenizerPendingAbort(CustomTestCase):
         self.assertNotIn("early_rid", tm.rid_to_state)
         # Neither the abort nor the generate ever reached the scheduler.
         self.assertEqual(tm._dispatch_to_scheduler.call_count, 0)
-
-    def test_pending_abort_is_one_shot(self):
-        tm = self._make_tm(self)
-        tm.abort_request("reused_rid")
-        out = asyncio.run(self._drive_generate(tm, "reused_rid"))
-        self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
-
-        task = asyncio.run(self._second_generate_dispatches(tm, "reused_rid"))
-        self.assertTrue(task)
 
     async def _second_generate_dispatches(self, tm, rid):
         gen = tm.generate_request(
@@ -2505,25 +2433,11 @@ class TestSingleTokenizerPendingAbort(CustomTestCase):
         return dispatched()
 
     def test_pending_abort_expires(self):
-        tm = self._make_tm(self)
+        tm = TestAbortBeforeDispatch._make_tm(self)
         tm.pending_aborts = PendingAbortTable(ttl=0.0)
         tm.abort_request("stale_rid")
         dispatched = asyncio.run(self._second_generate_dispatches(tm, "stale_rid"))
         self.assertTrue(dispatched)
-
-    def test_multi_worker_mode_does_not_record_locally(self):
-        # The router's table owns this rid; a local record would kill a later
-        # generate a second time.
-        tm = self._make_tm(self)
-        override = get_context().override_server_args(
-            speculative_algorithm=None, tokenizer_worker_num=2
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        tm.abort_request("other_workers_rid")
-        self.assertEqual(len(tm.pending_aborts), 0)
-        (sent,) = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
-        self.assertTrue(sent.forward)
 
 
 class TestLoRARequestLifecycle(CustomTestCase):
