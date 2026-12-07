@@ -1,0 +1,112 @@
+---
+title: "CLI Guide"
+description: "Launch a model with its Cookbook command by running sglang serve with only the model name."
+---
+
+`sglang serve MODEL_PATH` with no other arguments runs the CLI Guide. It detects your GPUs, picks the command the model's [Cookbook](/cookbook/intro) page recommends for them, prints it, and starts the server with exactly that command.
+
+Use it when you want the recommended deployment without copying flags from the Cookbook by hand.
+
+## Start a server
+
+Install SGLang first (see [Installation](/docs/get-started/install)). Replace `MODEL_PATH` with a Hugging Face model ID, for example `deepseek-ai/DeepSeek-V4-Flash`:
+
+```bash
+sglang serve MODEL_PATH
+```
+
+On a host with 8 NVIDIA H100 GPUs, `sglang serve deepseek-ai/DeepSeek-V4-Flash` prints:
+
+```text
+Modes:
+  1) balanced
+  2) low-latency
+  3) high-throughput
+Mode [balanced]:
+Cookbook recipe: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
+sglang serve \
+  --trust-remote-code \
+  --model-path deepseek-ai/DeepSeek-V4-Flash \
+  --tp 8 \
+  --moe-runner-backend marlin \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 1 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 2 \
+  --host 0.0.0.0 \
+  --port 30000
+Change a flag ("--port 8000"), remove one ("!--port"), edit the whole command in your editor ("e"), or press Enter to launch:
+```
+
+The Guide runs these steps:
+
+1. **Detect the GPUs.** It reads the model and count of the visible GPUs. To use fewer GPUs, set `CUDA_VISIBLE_DEVICES` (`HIP_VISIBLE_DEVICES` on AMD) before you run the command.
+2. **Pick a mode.** Type a number or a mode name, or press Enter for the default. The default is the first available of `balanced`, `low-latency`, `high-throughput`. A model whose Cookbook page has no modes skips this step.
+3. **Print the command.** `Cookbook recipe:` links to the Cookbook page with the same selection, so you can check where the command comes from.
+4. **Let you change it.** See [Change flags](#change-flags).
+5. **Launch.** Press Enter and the server starts with the printed command.
+
+Press `Ctrl+C` at any prompt to cancel. Nothing is launched.
+
+## Preview the command
+
+Add `--dry-run` to print the command without starting a server:
+
+```bash
+sglang serve MODEL_PATH --dry-run
+```
+
+In a terminal, the Guide still asks for the mode. The command goes to standard output and the other messages go to standard error, so you can save the command to a file, edit it, and run it yourself. With the output redirected, the Guide uses the default mode:
+
+```bash
+sglang serve MODEL_PATH --dry-run > launch.sh
+```
+
+## Change flags
+
+At the last prompt you can change the command before it launches. The Guide prints the updated command after each change and asks again.
+
+| You type | Effect |
+| --- | --- |
+| `--port 8000` | Sets `--port`, or adds it when the command does not have it. |
+| `!--port` | Removes `--port` from the command. |
+| `e` | Opens the whole command in your editor (`$VISUAL`, then `$EDITOR`, then `vi`). Save and quit to continue. |
+| Enter | Launches the command as shown. |
+
+Some Cookbook commands set environment variables. If you have already exported one of them, the Guide keeps your value and says so.
+
+## Use it from a script or an agent
+
+When standard input or standard output is not a terminal, the Guide asks no questions. It uses the default mode, prints the command, and launches it unchanged.
+
+To change flags in that case, print the command with `--dry-run`, edit it, and run the full command. A command with explicit arguments launches directly.
+
+## When there is no Cookbook command
+
+The Guide still starts a server. It reports what is missing on standard error and launches the model with the default flags.
+
+| Message | Meaning |
+| --- | --- |
+| `The Cookbook has no command for MODEL yet` | Your SGLang version has no Cookbook command for this model. |
+| `The Cookbook has no command for MODEL on 2x NVIDIA H100 80GB HBM3 (it has 4x h200, 8x h100, ...)` | The model has commands, but none for your GPU model and count. The list shows the combinations that have one. |
+| `Warning: the Cookbook has not verified this command yet` | A command matched, but the Cookbook marks it as unverified or in progress. The Guide still uses it. |
+
+<Note>
+The Cookbook commands ship inside the SGLang package, so an installation only knows the models the Cookbook had when that version was built. SGLang 1.0.0 includes commands for `Qwen3.8-Flash-Next` only. Commands for the other Cookbook models were added after that release.
+</Note>
+
+## What the Guide covers
+
+- **Models:** language and vision-language models that have a Cookbook page, named by Hugging Face model ID. A local directory launches with the default flags. Diffusion models are not covered yet.
+- **GPUs:** NVIDIA GB300, B300, GB200, B200, H200, H100, H800, H20-3E, L20, RTX PRO 6000, RTX 5090, and DGX Spark; AMD MI355X, MI350X, MI325X, and MI300X.
+- **Deployments:** one node. Multi-node and prefill-decode disaggregation commands stay on the Cookbook page.
+
+## Launch with your own flags
+
+Any argument besides the model name skips the Guide, and the server starts with the flags you pass:
+
+```bash
+sglang serve MODEL_PATH --host 0.0.0.0 --port 30000
+```
+
+See [Server Arguments](/docs/advanced_features/server_arguments) for the full list.
