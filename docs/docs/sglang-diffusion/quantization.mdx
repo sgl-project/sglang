@@ -135,7 +135,7 @@ backend.
       <td><code>--component-paths.&lt;component&gt;</code> or <code>--component-weights-paths.&lt;component&gt;</code></td>
       <td>Native DiTs whose linear layers support the selected FP8 method; validate quality per model</td>
       <td>None</td>
-      <td>Component-folder and single-file flows are both supported. On devices whose <code>torch._scaled_mm</code> cannot run an FP8 GEMM (RDNA ROCm, such as <code>gfx1151</code>), per-tensor and per-channel serialized weights are decoded to the compute dtype at load. Block FP8 raises instead.</td>
+      <td>Component-folder and single-file flows are both supported. On devices whose FP8 GEMMs cannot run (RDNA ROCm, such as <code>gfx1151</code>), per-tensor, per-channel, and 128x128 block serialized weights are decoded to the compute dtype at load. Block weights stay quantized on CDNA3/CDNA4 (<code>gfx94x</code>/<code>gfx95x</code>) and <code>gfx1250</code>, which execute the block GEMM.</td>
     </tr>
     <tr>
       <td><code>modelopt-fp8</code></td>
@@ -823,8 +823,10 @@ the merged checkpoint was validated on NVIDIA H200.
 On a device that cannot run an FP8 GEMM, such as an RDNA ROCm part (`gfx1151`),
 the loader probes `torch._scaled_mm` once and decodes these rowwise weights to the
 compute dtype at load. The layers then run BF16 GEMMs and hold twice the weight
-memory. Per-tensor serialized FP8 checkpoints follow the same fallback; block FP8
-does not.
+memory. Per-tensor serialized FP8 checkpoints follow the same fallback. Block FP8
+is gated by architecture instead: the shared Triton kernel feeds FP8 operands to
+`tl.dot`, which CDNA3/CDNA4 run natively and `gfx1250` replaces with an upcasting
+tile, so every other ROCm part decodes its 128x128 blocks the same way.
 
 ## ModelOpt FP8
 
