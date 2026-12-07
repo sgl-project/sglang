@@ -1194,6 +1194,7 @@ class DeepseekSparseAttnBackend(
             device_sm_major=self.device_sm_major,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
             num_heads=self.num_q_heads,
+            has_shared_kv_consumers=self.has_shared_kv_consumers,
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
@@ -3686,10 +3687,18 @@ class DeepseekSparseAttnBackend(
 
     @staticmethod
     def _flashmla_sparse_head_padding(
-        device_sm_major: int, head_dim: int, num_heads: int
+        device_sm_major: int,
+        head_dim: int,
+        num_heads: int,
+        has_shared_kv_consumers: bool = False,
     ) -> int:
-        # TODO: Validate head64 at d_qk=512 before widening this guard.
-        if device_sm_major == 10 and head_dim == 576 and num_heads <= 64:
+        # head64 on SM100 is validated only for shared-KV models at d_qk=576.
+        if (
+            has_shared_kv_consumers
+            and device_sm_major == 10
+            and head_dim == 576
+            and num_heads <= 64
+        ):
             return 64
         return 128 if device_sm_major >= 10 else 64
 

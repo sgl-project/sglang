@@ -451,7 +451,8 @@ Some chats additionally forward the rendered tokens to the engine as
 re-tokenizing. How many depends on the model's renderer. DeepSeek-V4's, V4.1's
 and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's, Qwen3.8's and StepFun's
 templates are fixture-verified against SGLang's request normalization, so they forward every
-chat except multimodal ones and those with caller-provided `input_ids`. Renderers
+chat except multimodal ones, those with caller-provided `input_ids`, and those
+whose assistant history carries a `reasoning` alias or thinking content parts. Renderers
 without that verification (HF Jinja templates)
 forward only plain text chat requests (string `content`, no tools, no template
 kwargs or reasoning controls or historical `reasoning_content` or `reasoning`, no

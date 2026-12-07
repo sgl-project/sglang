@@ -435,7 +435,10 @@ pub fn lower_chat(
         || raw
             .get("messages")
             .and_then(Value::as_array)
-            .is_some_and(|m| m.iter().any(has_tools_or_media))
+            .is_some_and(|m| {
+                m.iter()
+                    .any(|m| has_tools_or_media(m) || has_reasoning_alias(m))
+            })
     {
         return Err(Unsupported("unsupported_chat_feature"));
     }
@@ -748,6 +751,17 @@ fn has_tools_or_media(message: &Value) -> bool {
         || message["content"]
             .as_array()
             .is_some_and(|parts| parts.iter().any(media))
+}
+
+/// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`
+/// reads as `reasoning_content` when that is unset. The renderers read only
+/// `reasoning_content`.
+pub fn has_reasoning_alias(message: &Value) -> bool {
+    message["role"]
+        .as_str()
+        .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        && message["reasoning"].is_string()
+        && message["reasoning_content"].is_null()
 }
 
 fn valid_effort(effort: &Value) -> bool {
@@ -1608,6 +1622,36 @@ mod tests {
                 Some("invalid_request"),
                 "{messages}"
             );
+        }
+    }
+
+    #[test]
+    fn reasoning_alias_goes_to_the_engine() {
+        let message = |fields: Value| {
+            let mut message = json!({"role": "Assistant", "content": "a"});
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            json!([{"role": "user", "content": "hi"}, message, {"role": "user", "content": "next"}])
+        };
+        for alias in [
+            json!({"reasoning": "r"}),
+            json!({"reasoning": "", "reasoning_content": null}),
+        ] {
+            assert_eq!(
+                unsupported(message(alias.clone())),
+                Some("unsupported_chat_feature"),
+                "{alias}"
+            );
+        }
+        for kept in [
+            json!({"reasoning_content": "r"}),
+            json!({"reasoning": "ignored", "reasoning_content": "r"}),
+            json!({"reasoning": null}),
+            json!({"reasoning": {"effort": "high"}}),
+        ] {
+            assert_eq!(unsupported(message(kept.clone())), None, "{kept}");
         }
     }
 

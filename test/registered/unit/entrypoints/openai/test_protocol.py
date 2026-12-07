@@ -343,6 +343,19 @@ class TestChatCompletionRequest(CustomTestCase):
                     ],
                 )
 
+    def test_assistant_reasoning_alias_folds_into_reasoning_content(self):
+        for role, fields, expected in [
+            ("assistant", {"reasoning": "r"}, "r"),
+            ("assistant", {"reasoning": "r", "reasoning_content": "c"}, "c"),
+            ("system", {"reasoning": "r"}, None),
+        ]:
+            with self.subTest(role=role, fields=fields):
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": role, "content": "a", **fields}],
+                )
+                self.assertEqual(request.messages[0].reasoning_content, expected)
+
     def test_chat_completion_json_format(self):
         """Test chat completion json format"""
         transcript = "Good morning! It's 7:00 AM, and I'm just waking up. Today is going to be a busy day, "

@@ -2,6 +2,7 @@ import copy
 import math
 from typing import Any, List, Optional, Tuple, Union
 
+import torch
 from PIL import Image
 from transformers import PreTrainedTokenizerBase
 from transformers.models.pixtral.image_processing_pixtral import (
@@ -203,6 +204,19 @@ class PixtralProcessor(BaseMultimodalProcessor):
 
         image_items = [item for item in mm_items if item.modality == Modality.IMAGE]
         if len(image_items) == len(images):
+            for item in image_items:
+                feature = item.feature
+                image_sizes = item.model_specific_data.get("image_sizes")
+                if (
+                    isinstance(feature, torch.Tensor)
+                    and feature.ndim == 4
+                    and image_sizes is not None
+                    and len(image_sizes) == 1
+                ):
+                    height, width = (int(v) for v in image_sizes[0])
+                    if feature.shape[-2] != height or feature.shape[-1] != width:
+                        item.feature = feature[..., :height, :width].contiguous()
+                        item.clear_identity()
             return mm_items
         if len(image_items) != 1:
             raise ValueError(

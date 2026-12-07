@@ -22,8 +22,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    lower_chat, lower_completion, GenerateRequest, OpenAiHeaders, OpenAiSettings, Responder,
-    ROUTING_KEY_HEADER,
+    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
+    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1361,7 +1361,8 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
 /// Only chats with forwarding enabled that pass the forwarding guard are
 /// eligible; an eligible chat without chat-rendered tokens is a failed offload.
 /// Multimodal chats are reported apart from other guard exclusions;
-/// `AllText` models skip the guard.
+/// `AllText` models skip the guard except for reasoning the engine folds
+/// into `reasoning_content`.
 fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
@@ -1376,7 +1377,9 @@ fn input_ids_forwarding(
     let eligible = request_value.is_some_and(|v| {
         v.get("messages").is_some_and(|m| m.is_array())
             && match scope {
-                ForwardingScope::AllText => !has_caller_input_ids(v),
+                ForwardingScope::AllText => {
+                    !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
+                }
                 _ => can_forward_chat_tokens(v),
             }
     });
@@ -1439,6 +1442,24 @@ fn request_has_reasoning_content(value: &Value) -> bool {
                 ["reasoning_content", "reasoning"]
                     .iter()
                     .any(|key| message.get(key).is_some_and(|v| !v.is_null()))
+            })
+        })
+}
+
+/// Prior-turn reasoning the engine folds into `reasoning_content` and no
+/// renderer does: the assistant `reasoning` alias and thinking content parts.
+fn request_has_reasoning_alias_or_thinking_parts(value: &Value) -> bool {
+    let thinking_part =
+        |part: &Value| matches!(part["type"].as_str(), Some("thinking" | "reasoning"));
+    value
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                has_reasoning_alias(message)
+                    || message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(thinking_part))
             })
         })
 }
@@ -2421,6 +2442,14 @@ mod tests {
         let text_parts =
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]});
         let caller_ids = json!({"messages":[{"role":"user","content":"hi"}], "input_ids":[7]});
+        let history = |assistant: Value| json!({"messages":[{"role":"user","content":"hi"}, assistant, {"role":"user","content":"next"}]});
+        let reasoning_content =
+            history(json!({"role":"assistant","content":"a","reasoning_content":"r"}));
+        let reasoning_alias = history(json!({"role":"assistant","content":"a","reasoning":"r"}));
+        let thinking_part = history(json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"r"},
+            {"type":"text","text":"a"}
+        ]}));
         let (never, guarded, all) = (
             ForwardingScope::Never,
             ForwardingScope::Guarded,
@@ -2441,6 +2470,9 @@ mod tests {
             (all, Some(&text_parts), Some(true), Forwarded),
             (all, Some(&image), None, IneligibleMultimodal),
             (all, Some(&caller_ids), Some(false), Ineligible),
+            (all, Some(&reasoning_content), Some(true), Forwarded),
+            (all, Some(&reasoning_alias), Some(true), Ineligible),
+            (all, Some(&thinking_part), Some(true), Ineligible),
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],

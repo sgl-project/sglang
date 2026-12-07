@@ -604,6 +604,7 @@ def _check_dsa_backend_constraints(
     qk_rope_head_dim: int,
     dcp_size: int = 1,
     disaggregation_mode: str = "null",
+    shared_kv: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
     from sglang.srt.configs.model_config import is_q8_raw_fp8_nope_layout
@@ -613,7 +614,8 @@ def _check_dsa_backend_constraints(
     # A TRTLLM or Prims-TS consumer makes the shared pool store raw FP8 rows, which the
     # other backend's scaled-FP8 / BF16 kernels cannot read.
     if (
-        not hip
+        shared_kv
+        and not hip
         and kv_cache_dtype == "fp8_e4m3"
         and disaggregation_mode == "null"
         and (prefill_backend in ("trtllm", "prims_ts"))
@@ -684,7 +686,11 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     HiSparse settings take precedence when enabled.
     """
-    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+    from sglang.srt.configs.model_config import (
+        dsa_shared_kv_providers,
+        is_deepseek_dsa,
+        is_kimi_k31,
+    )
 
     hf_config = model_config_of(view).hf_config
     kimi_k31 = is_kimi_k31(hf_config)
@@ -692,6 +698,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
+    shared_kv = bool(dsa_shared_kv_providers(hf_config))
     if get_platform().is_npu:
         return {}
     if get_platform().is_xpu:
@@ -781,6 +788,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             hip=get_platform().is_hip,
             dcp_size=getattr(view, "dcp_size", 1) or 1,
             disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+            shared_kv=shared_kv,
             kv_lora_rank=model_config_of(view).kv_lora_rank,
             qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,
         )
@@ -818,6 +826,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         hip=get_platform().is_hip,
         dcp_size=getattr(view, "dcp_size", 1) or 1,
         disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+        shared_kv=shared_kv,
         kv_lora_rank=model_config_of(view).kv_lora_rank,
         qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,
     )
