@@ -183,6 +183,10 @@ class PipelineConfig:
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
+    # SamplingParams.step_precision for quality="high" requests that send none,
+    # once validated for this model; None keeps every step on the server's
+    # precision.
+    high_quality_step_precision: dict | None = None
     vae_tiling: bool = True
     vae_slicing: bool = False
     vae_sp: bool = True
@@ -505,6 +509,11 @@ class PipelineConfig:
         """Return whether multi-service disaggregated deployment is supported."""
 
         return True
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args: Any) -> bool:
+        """Return whether the DiT's Ulysses exchanges run over CUDA IPC between
+        the group's GPUs, so that each worker enables peer access at its start."""
+        return False
 
     def supports_native_grouped_requests(self):
         """Return whether dynamic batches should run as grouped Req lists."""
