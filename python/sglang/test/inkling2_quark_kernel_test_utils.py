@@ -92,19 +92,15 @@ def synth_mxfp4(
     seed: int = 0,
     scale_lo: int = 100,
     scale_hi: int = 140,
-    scale_byte: int | None = None,
     device="cpu",
 ) -> dict:
-    """Random codes and E8M0 bytes in [scale_lo, scale_hi) (or all scale_byte): weight,
+    """Random codes and E8M0 bytes in [scale_lo, scale_hi): weight,
     weight_scale and `expected`, the dequantized BF16 weights [E, N, K]."""
     g = torch.Generator().manual_seed(seed)
     weight = torch.randint(0, 256, (experts, n, k // 2), generator=g, dtype=torch.uint8)
-    if scale_byte is None:
-        scale = torch.randint(
-            scale_lo, scale_hi, (experts, n, k // 32), generator=g, dtype=torch.uint8
-        )
-    else:
-        scale = torch.full((experts, n, k // 32), scale_byte, dtype=torch.uint8)
+    scale = torch.randint(
+        scale_lo, scale_hi, (experts, n, k // 32), generator=g, dtype=torch.uint8
+    )
     weight, scale = weight.to(device), scale.to(device)
     return {
         "weight": weight,
@@ -146,86 +142,10 @@ def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a - b).norm() / b.norm())
 
 
-def triton_gap(*features: str) -> str:
-    """The skip reason if triton.language lacks one of `features`, else ""."""
-    import triton
-    import triton.language as tl
-
-    missing = [f"tl.{name}" for name in features if not hasattr(tl, name)]
-    if not missing:
-        return ""
-    return (
-        f"Triton {triton.__version__} lacks {', '.join(missing)}: the MXFP4 tile needs "
-        "dot_scaled and the UINT4 tile join (validated with Triton 3.8.0)"
-    )
-
-
 def make_routing(tokens, num_experts, top_k=TOP_K, seed=0, device="cuda"):
     g = torch.Generator(device=device).manual_seed(seed)
     scores = torch.rand(tokens, num_experts, generator=g, device=device)
     return scores.topk(top_k, dim=1).indices.to(torch.int32)
-
-
-def _kernel():
-    from sglang.kernels.ops.moe import inkling2_quark_gemm_hip
-
-    return inkling2_quark_gemm_hip
-
-
-def build_route(routing, ids, start, num_local, num_experts, block_m):
-    """'product': the route with the schedule of block_m; 'launcher': without one."""
-    from sglang.kernels.ops.moe import inkling2_experts_hip
-
-    return inkling2_experts_hip.route(
-        ids,
-        start,
-        num_local,
-        num_experts,
-        block_m=block_m if routing == "product" else None,
-    )
-
-
-def run_gemm(
-    fmt, data, x, route, n, gather_div, out_dtype, rows, *, num_experts, config=None
-):
-    return _kernel().expert_gemm_quark(
-        x,
-        data["weight"],
-        data["weight_scale"],
-        data.get("weight_zero_point"),
-        route,
-        n,
-        gather_div,
-        out_dtype,
-        rows,
-        fmt=fmt,
-        num_experts=num_experts,
-        config=config,
-    )
-
-
-def onehot_check(
-    fmt, data, k, n, config, experts=(0,), reps=1, routing="product", device="cuda"
-):
-    """The one-hot probe: x = identity makes every output element one dequantized
-    weight, which must equal the oracle's BF16 value (-0 equals +0)."""
-    num_local = data["weight"].shape[0]
-    x = torch.eye(k, dtype=torch.bfloat16, device=device)
-    for e in experts:
-        ids = torch.full((k, 1), e, dtype=torch.int32, device=device)
-        route = build_route(routing, ids, 0, num_local, num_local, config.bm)
-        expected = data["expected"][e]
-        for _ in range(reps):
-            y = run_gemm(
-                fmt, data, x, route, n, 1, torch.float32, k,
-                num_experts=num_local, config=config,
-            )  # fmt: skip
-            got = y.sum(0).t().to(torch.bfloat16)
-            bad = int((got != expected).sum())
-            assert bad == 0, (
-                f"{bad} of {expected.numel()} dequantized weights differ from the "
-                f"oracle: format {fmt}, expert {e}, K {k}, config {tuple(config)}"
-            )
 
 
 def reference_grouped(x, expected, ids, gather_div, start=0):
@@ -240,73 +160,6 @@ def reference_grouped(x, expected, ids, gather_div, start=0):
         r = (flat == e).nonzero(as_tuple=True)[0]
         ref[r] = x[r // gather_div].double() @ expected[e - start].double().t()
     return ref, local
-
-
-def routed_case(
-    fmt,
-    data,
-    kind,
-    tokens,
-    *,
-    num_experts,
-    start=0,
-    config=None,
-    seed=0,
-    routing="product",
-    out_dtype=torch.float32,
-    ids=None,
-    route_block_m=None,
-    device="cuda",
-):
-    """One routed grouped GEMM against float64 on the dequantized weights. kind "w13"
-    reads one input row per token, "w2" one per routed row. Split-K slabs are summed
-    in float64."""
-    gemm = _kernel()
-    num_local, n, k = data["expected"].shape
-    if ids is None:
-        ids = make_routing(tokens, num_experts, seed=seed, device=device)
-    tokens = ids.shape[0]
-    rows = ids.numel()
-    gather_div = TOP_K if kind == "w13" else 1
-    g = torch.Generator(device=device).manual_seed(1000 + seed)
-    x = torch.randn(
-        tokens if kind == "w13" else rows, k, generator=g, device=device
-    ).mul_(0.5)
-    x = x.to(torch.bfloat16)
-    if config is None:
-        block_m = gemm.default_config_quark(fmt, rows, num_experts).bm
-    else:
-        block_m = config.bm
-    route = build_route(
-        routing, ids, start, num_local, num_experts, route_block_m or block_m
-    )
-    y = run_gemm(
-        fmt, data, x, route, n, gather_div, out_dtype, rows,
-        num_experts=num_experts, config=config,
-    )  # fmt: skip
-    ref, local = reference_grouped(x, data["expected"], ids, gather_div, start)
-    diff = y.double().sum(0)[local] - ref[local]
-    result = {
-        "rel_l2": float(diff.norm() / ref[local].norm()),
-        "max_abs": float(diff.abs().max()),
-        "splits": y.shape[0],
-        "rows": rows,
-        "local_rows": int(local.sum()),
-        "dtype": y.dtype,
-    }
-    if y.shape[0] > 1:  # slab s holds the partial sums over its own K range
-        width = k // y.shape[0]
-        result["slab_rel_l2"] = []
-        for s in range(y.shape[0]):
-            part = slice(s * width, (s + 1) * width)
-            slab_ref, _ = reference_grouped(
-                x[:, part], data["expected"][:, :, part], ids, gather_div, start
-            )
-            slab_diff = y[s].double()[local] - slab_ref[local]
-            result["slab_rel_l2"].append(
-                float(slab_diff.norm() / slab_ref[local].norm())
-            )
-    return result
 
 
 @contextlib.contextmanager
@@ -325,26 +178,6 @@ def ep_group(ep_size=1, ep_rank=0, all_reduce=None):
         moe_ep_group=group,
     ):
         yield
-
-
-@contextlib.contextmanager
-def poison_foreign_rows(foreign):
-    """expert_gemm_quark leaves the rows of other ranks' experts (mask `foreign`, one
-    entry per routed row) unset; fill them with NaN so that a forward that reads one
-    of them cannot pass."""
-    gemm = _kernel()
-    real = gemm.expert_gemm_quark
-
-    def poisoned(*args, **kwargs):
-        out = real(*args, **kwargs)  # [slabs, rows, N]
-        out[:, foreign] = float("nan")
-        return out
-
-    gemm.expert_gemm_quark = poisoned
-    try:
-        yield
-    finally:
-        gemm.expert_gemm_quark = real
 
 
 def experts_slice(experts):

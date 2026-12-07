@@ -8,7 +8,6 @@ from functools import partialmethod
 import torch
 from torch import nn
 
-from sglang.kernels.ops.moe.inkling2_quark_gemm_hip import expert_gemm_quark
 from sglang.srt.layers.quantization.inkling2_quark import (
     MXFP4_BLOCK_SIZE,
     UINT4_GROUP_SIZE,
@@ -40,8 +39,6 @@ def packed_parameter_specs(
             "w2_weight": ((experts, h, i // 2), torch.uint8),
             "w2_scale": ((experts, h, i // MXFP4_BLOCK_SIZE), torch.uint8),
         }
-    if expert_format != "uint4_awq":
-        raise ValueError(f"Unknown Inkling2 Quark expert format: {expert_format}")
     if h % UINT4_GROUP_SIZE or i % UINT4_GROUP_SIZE:
         raise ValueError(
             "Quark UINT4 experts need hidden and intermediate sizes divisible by the "
@@ -155,7 +152,7 @@ class Inkling2QuarkExperts(nn.Module):
             sum(module.packed_bytes() for module in experts) / (1 << 30),
             "aiter.fused_moe"
             if experts[0].expert_format == "mxfp4"
-            else expert_gemm_quark.__module__,
+            else "triton.fused_moe_int4",
         )
 
     def finish_forward(self, sums, combine, out_dtype):
