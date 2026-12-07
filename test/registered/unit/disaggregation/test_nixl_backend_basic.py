@@ -871,6 +871,96 @@ class TestNixlTransferWorker(CustomTestCase):
         with self.assertRaises(SystemExit):
             mgr.transfer_worker(queue, staging_buffer=object())
 
+    def test_staged_peer_truncation_is_local(self):
+        mgr = self._make_staging_manager(27)
+        first = mgr.transfer_infos[27]["agent"]
+        other = TransferInfo(**{**vars(first), "agent_name": "other"})
+        mgr.transfer_infos[27]["other"] = other
+        mgr.decode_kv_args_table["other"] = mgr.decode_kv_args_table["agent"]
+        first.dst_kv_indices = first.dst_kv_indices[:1]
+        chunk = self._make_chunk(27, [7, 9], is_last_chunk=True)
+        sent = []
+
+        def stage(_strategy, _chunk, indices, req, _target, _queue):
+            sent.append((req.agent_name, indices.tolist()))
+            return [req.agent_name], False, 0
+
+        mgr._do_staging_transfer = stage
+        self._run_staging_worker(mgr, [chunk])
+        self.assertEqual(sent, [("agent", [7]), ("other", [7, 9])])
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [7, 9])
+        self.assertEqual(
+            [call.kwargs["num_pages"] for call in mgr.send_chunk_ready.call_args_list],
+            [1, 2],
+        )
+
+    def test_deferred_peer_does_not_rewrite_a_reassigned_slot(self):
+        mgr = self._make_staging_manager(27)
+        first = mgr.transfer_infos[27]["agent"]
+        other = TransferInfo(**{**vars(first), "agent_name": "other"})
+        mgr.transfer_infos[27]["other"] = other
+        dst = mgr.decode_kv_args_table["agent"]
+        dst.staging_total_size, dst.dst_kv_item_len, dst.decode_tp_rank = 64, 4, 0
+        mgr.decode_kv_args_table["other"] = dst
+        chunk = self._make_chunk(27, [7], is_last_chunk=True)
+        other_ready = iter([False, True])
+        strategy = MagicMock()
+
+        def reserve(req, *args, **kwargs):
+            ready = req is first or next(other_ready)
+            return ready, 0, 0 if ready else -1, 0, 4
+
+        strategy.check_ready.side_effect = reserve
+        mgr._try_create_staging_strategy.return_value = strategy
+        slot = bytearray(4)
+        notifications = []
+
+        def write(peer, *args, **kwargs):
+            if peer == "agent":
+                slot[:] = b"old!"
+            return [peer]
+
+        def chunk_ready(*, writer_id, **kwargs):
+            if writer_id == "agent" and not notifications:
+                # Decode scattered A and reused its slot for another room.
+                slot[:] = b"new!"
+            notifications.append(writer_id)
+
+        mgr.send_kvcache_staged = MagicMock(side_effect=write)
+        mgr.send_chunk_ready.side_effect = chunk_ready
+        self._run_staging_worker(mgr, [chunk])
+        self.assertEqual(bytes(slot), b"new!")
+        self.assertEqual(notifications, ["agent", "other"])
+        self.assertEqual(
+            [c.args[0] for c in mgr.send_aux.call_args_list], notifications
+        )
+        self.assertEqual(
+            [c.args[0] for c in mgr.send_kvcache_staged.call_args_list], notifications
+        )
+
+    def test_transfer_is_bounded_by_one_reservation(self):
+        mgr = self._make_staging_manager(27)
+        req = mgr.transfer_infos[27]["agent"]
+        dst = mgr.decode_kv_args_table["agent"]
+        dst.staging_total_size = 512
+        dst.decode_tp_rank = 0
+        dst.dst_kv_item_len = 64
+        chunk = self._make_chunk(27, [7, 9], is_last_chunk=True)
+        strategy = MagicMock()
+        mgr.send_kvcache_staged = MagicMock(return_value=["kv"])
+        for end in (128, 513):
+            strategy.check_ready.return_value = (True, 0, 128, 0, end)
+            with self.assertRaisesRegex(ValueError, "reservation"):
+                mgr._do_staging_transfer(
+                    strategy, chunk, chunk.prefill_kv_indices, req, dst, None
+                )
+        mgr.send_kvcache_staged.assert_not_called()
+        strategy.check_ready.return_value = (True, 0, 128, 0, 160)
+        mgr._do_staging_transfer(
+            strategy, chunk, chunk.prefill_kv_indices, req, dst, None
+        )
+        self.assertEqual(mgr.send_kvcache_staged.call_args.args[2:4], (128, 32))
+
     def test_deferred_staging_chunk_still_transfers_after_last_chunk_success(self):
         room = 27
         mgr = self._make_staging_manager(room)

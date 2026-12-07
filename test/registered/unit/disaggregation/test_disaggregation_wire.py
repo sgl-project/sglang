@@ -2,6 +2,7 @@ import concurrent.futures
 import ctypes
 import dataclasses
 import os
+import sys
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -15,13 +16,17 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.messages import (
     StagingReq,
+    StagingRsp,
 )
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     DecodeStagingHandler,
+    PrefillStagingContext,
+    PrefillStagingStrategy,
     handle_staging_req,
+    handle_staging_rsp,
 )
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
@@ -115,6 +120,72 @@ class TestRequestWindowRetention(CustomTestCase):
 
 
 class TestDisaggregationWire(unittest.TestCase):
+    def test_worker_sees_only_complete_staging_replies(self):
+        peer = SimpleNamespace(staging=None, mooncake_session_id="peer")
+        strategy = object.__new__(PrefillStagingStrategy)
+        strategy.full_chunk_pages = 1
+        strategy.kv_manager = object.__new__(NixlKVManager)
+        strategy.kv_manager._staging_ctx = PrefillStagingContext()
+        replies = [(64, 0, 96), (128, 1, 160)]
+        observed = set()
+
+        # Let the worker check after each bootstrap-handler line. This exercises
+        # publication and replacement deterministically, without thread sleeps.
+        def observe(frame, _event, _arg):
+            if frame.f_globals is handle_staging_rsp.__globals__:
+                observed.add(strategy.check_ready(peer, 2, 1))
+                return observe
+
+        previous_trace = sys.gettrace()
+        try:
+            sys.settrace(observe)
+            for offset, round_, end in (*replies, replies[-1]):
+                handle_staging_rsp(
+                    StagingRsp(
+                        room=7,
+                        chunk_idx=2,
+                        offset=offset,
+                        round=round_,
+                        end=end,
+                        session_id="peer",
+                    ),
+                    {7: {"peer": peer}},
+                )
+        finally:
+            sys.settrace(previous_trace)
+
+        self.assertEqual(
+            observed,
+            {(False, 2, -1, 0, -1), (True, 2, 64, 0, 96), (False, 2, 128, 1, 160)},
+        )
+        self.assertEqual(strategy.check_ready(peer, 0, 1), (False, 0, -1, 0, -1))
+        strategy.kv_manager._staging_ctx.remote_watermarks["peer"] = (0, 160)
+        self.assertEqual(
+            strategy.check_ready(peer, 2, 1, "peer"), (True, 2, 128, 1, 160)
+        )
+
+    def test_mooncake_staged_write_uses_the_chunk_reservation(self):
+        manager = object.__new__(MooncakeKVManager)
+        req = SimpleNamespace(
+            room=7, mooncake_session_id="peer", endpoint="peer", dst_port=1
+        )
+        dst = SimpleNamespace(staging_base_ptr=4096, staging_total_size=512)
+        chunk = SimpleNamespace(room=7, index_slice=slice(0, 1))
+        strategy = Mock()
+        manager.send_chunk_ready = Mock()
+        for end in (128, 513):
+            strategy.check_ready.return_value = (True, 0, 128, 0, end)
+            with self.assertRaisesRegex(ValueError, "Room 7 chunk 0"):
+                manager._do_staging_transfer(strategy, chunk, req, dst, [0], None)
+        strategy.transfer.assert_not_called()
+        strategy.check_ready.return_value = (True, 0, 128, 0, 160)
+        strategy.transfer.return_value = 0
+        self.assertEqual(
+            manager._do_staging_transfer(strategy, chunk, req, dst, [0], None),
+            (0, False),
+        )
+        strategy.transfer.assert_called_once_with("peer", [0], 4224, 32, dst)
+
     def test_mooncake_stride_mismatch_only_fails_affected_request(self):
         for layer_ids in ([], [7]):
             for outcome in ("mismatch", "cleared", "transport_failure"):

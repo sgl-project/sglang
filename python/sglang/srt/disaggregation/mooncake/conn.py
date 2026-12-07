@@ -143,6 +143,10 @@ FAILED_SESSION_RECOVERIES = Counter(
 )
 
 
+class _StagingReservationError(ValueError):
+    """The staged write was rejected before posting to the transport."""
+
+
 @dataclasses.dataclass
 class FailedSessionProbe:
     """Probe schedule of one blacklisted session, in time.monotonic()."""
@@ -583,34 +587,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         kv_chunk,
         req,
         target_info,
-        chunked_dst_kv_indice,
-        executor,
+        src_prefill_kv_indices,
         queue,
     ):
         """Execute staging transfer for one chunk. Returns (ret, deferred).
 
-        Handles readiness check, transfer, and CHUNK_READY notification; a chunk
-        that cannot fit returns -1 (the caller fails only this room) instead of
-        falling back to the slice path, which would leak the decode-side
-        allocation. deferred=True means caller should re-enqueue and break.
+        An invalid reservation fails this room before any WRITE is posted.
         """
-        ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
+        ready, chunk_idx, c_offset, _, c_end = staging_strategy.check_ready(
             req,
             kv_chunk.index_slice.start,
-            len(kv_chunk.prefill_kv_indices),
+            len(src_prefill_kv_indices),
         )
         if not ready:
             from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
             if c_offset == StagingAllocator.ALLOC_OVERSIZED:
-                # Fail this room, not the worker thread: the same prefill still
-                # serves other (same-TP, non-staging) decode instances.
-                logger.warning_once(
-                    "[Staging] a chunk exceeds the staging ring; failing affected "
-                    "requests. Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB or "
-                    "reduce chunked_prefill_size."
+                raise _StagingReservationError(
+                    f"Room {kv_chunk.room} chunk {chunk_idx} exceeds the decode staging pool"
                 )
-                return (-1, False)
             # Not ready yet: wait (bounded) for a watermark advance, then
             # re-enqueue to retry. A plain block-until-ready would head-of-line
             # block other rooms on this single worker thread.
@@ -619,28 +614,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             queue.put(kv_chunk)
             return (-1, True)
 
+        if not 0 <= c_offset < c_end <= target_info.staging_total_size:
+            raise _StagingReservationError(
+                f"Room {kv_chunk.room} chunk {chunk_idx} has invalid staging reservation "
+                f"[{c_offset}, {c_end}) for pool size {target_info.staging_total_size}"
+            )
         ret = staging_strategy.transfer(
             req.mooncake_session_id,
-            kv_chunk.prefill_kv_indices,
+            src_prefill_kv_indices,
             target_info.staging_base_ptr + c_offset,
-            target_info.staging_total_size - c_offset,
+            c_end - c_offset,
             target_info,
         )
         if ret == -1:
-            # Doesn't fit the ring: fail this room (caller's ret != 0 path), do
-            # not fall back to the slice path (leaks the decode-side allocation).
-            logger.warning_once(
-                "[Staging] a chunk does not fit the staging ring; failing affected "
-                "requests. Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB or "
-                "reduce chunked_prefill_size."
+            raise _StagingReservationError(
+                f"Room {kv_chunk.room} chunk {chunk_idx} cannot fit the staging buffers"
             )
-            return (-1, False)
         if ret == 0:
             self.send_chunk_ready(
                 room=req.room,
                 chunk_idx=chunk_idx,
                 page_start=kv_chunk.index_slice.start,
-                num_pages=len(kv_chunk.prefill_kv_indices),
+                num_pages=len(src_prefill_kv_indices),
                 writer_id=req.mooncake_session_id,
                 targets=[(req.endpoint, req.dst_port)],
             )
@@ -3297,6 +3292,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 bootstrap_room=kv_chunk.room, failure_reason=str(exc)
                             )
                             break
+                        src_prefill_kv_indices = kv_chunk.prefill_kv_indices
                         is_dcp_transfer = (
                             target_rank_registration_info.requires_dcp_relayout
                         )
@@ -3319,21 +3315,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
                             # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
-                            if len(chunked_dst_kv_indice) < len(
-                                kv_chunk.prefill_kv_indices
-                            ):
+                            if len(chunked_dst_kv_indice) < len(src_prefill_kv_indices):
                                 logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                    "Truncating %d prefill pages to %d destination pages for %s",
+                                    len(src_prefill_kv_indices),
+                                    len(chunked_dst_kv_indice),
+                                    req.mooncake_session_id,
                                 )
-                                kv_chunk.prefill_kv_indices = (
-                                    kv_chunk.prefill_kv_indices[
-                                        : len(chunked_dst_kv_indice)
-                                    ]
-                                )
+                                src_prefill_kv_indices = src_prefill_kv_indices[
+                                    : len(chunked_dst_kv_indice)
+                                ]
                             if chunked_dst_device_kv_indice is not None:
                                 chunked_dst_device_kv_indice = (
                                     chunked_dst_device_kv_indice[
-                                        : len(kv_chunk.prefill_kv_indices)
+                                        : len(src_prefill_kv_indices)
                                     ]
                                 )
 
@@ -3341,7 +3336,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             target_rank_registration_info
                         )
                         if (
-                            len(kv_chunk.prefill_kv_indices) == 0
+                            len(src_prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
                         ):
@@ -3371,7 +3366,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             for pages, src_page_offset, num_kv_tokens in windows:
                                 ret = self.send_kvcache_dcp(
                                     req.mooncake_session_id,
-                                    kv_chunk.prefill_kv_indices[pages],
+                                    src_prefill_kv_indices[pages],
                                     target_rank_registration_info.dst_kv_ptrs,
                                     chunked_dst_kv_indice,
                                     dcp_token_item_lens=dcp_token_item_lens,
@@ -3403,7 +3398,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         ):
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
-                                kv_chunk.prefill_kv_indices,
+                                src_prefill_kv_indices,
                                 target_rank_registration_info.dst_kv_ptrs,
                                 chunked_dst_kv_indice,
                                 executor,
@@ -3416,7 +3411,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
                                 mooncake_session_id=req.mooncake_session_id,
-                                prefill_kv_indices=kv_chunk.prefill_kv_indices,
+                                prefill_kv_indices=src_prefill_kv_indices,
                                 dst_kv_ptrs=target_rank_registration_info.dst_kv_ptrs,
                                 dst_kv_indices=chunked_dst_kv_indice,
                                 dst_tp_rank=target_rank_registration_info.dst_tp_rank,
@@ -3448,15 +3443,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 or target_rank_registration_info.staging_total_size != 0
                             )
                         ):
-                            ret, deferred = self._do_staging_transfer(
-                                staging_strategy,
-                                kv_chunk,
-                                req,
-                                target_rank_registration_info,
-                                chunked_dst_kv_indice,
-                                executor,
-                                queue,
-                            )
+                            try:
+                                ret, deferred = self._do_staging_transfer(
+                                    staging_strategy,
+                                    kv_chunk,
+                                    req,
+                                    target_rank_registration_info,
+                                    src_prefill_kv_indices,
+                                    queue,
+                                )
+                            except _StagingReservationError as exc:
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=str(exc),
+                                )
+                                break
                             if deferred:
                                 staging_deferred = True
                                 # Chunk re-enqueued; stop processing remaining reqs for this chunk
@@ -3464,7 +3465,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         else:
                             ret = self.send_kvcache_slice(
                                 req.mooncake_session_id,
-                                kv_chunk.prefill_kv_indices,
+                                src_prefill_kv_indices,
                                 target_rank_registration_info.dst_kv_ptrs,
                                 chunked_dst_kv_indice,
                                 target_rank_registration_info.dst_tp_rank,

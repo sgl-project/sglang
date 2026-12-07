@@ -1802,6 +1802,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
 
                 reqs_to_be_processed = list(room_transfer_infos.values())
+                if kv_chunk.pending_staging_peers is not None:
+                    reqs_to_be_processed = [
+                        req
+                        for req in reqs_to_be_processed
+                        if req.agent_name in kv_chunk.pending_staging_peers
+                    ]
                 # Sent after the loop, one pack-buffer window at a time.
                 dcp_reqs = []
 
@@ -1811,7 +1817,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # touching room status -- the next pop will retry.
                 staging_deferred = False
 
-                for req in reqs_to_be_processed:
+                for peer_idx, req in enumerate(reqs_to_be_processed):
                     assert room == req.room
                     if req.is_dummy:
                         continue
@@ -1834,35 +1840,26 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if kv_shard_mismatch is not None:
                             raise RuntimeError(kv_shard_mismatch)
 
-                    # Skip KV RDMA transfer when there are no pages to send
-                    # (e.g., decode-side radix cache matched the entire prefix).
-                    # Aux data is still sent below when is_last_chunk=True.
-                    if (
-                        len(kv_chunk.prefill_kv_indices) > 0
-                        and self.kv_args.kv_data_ptrs
-                    ):
+                    src_prefill_kv_indices = kv_chunk.prefill_kv_indices
+                    if len(src_prefill_kv_indices) and self.kv_args.kv_data_ptrs:
                         is_dcp_transfer = dst_info.requires_dcp_relayout
                         if not is_dcp_transfer:
                             chunked_dst_kv_indice = req.dst_kv_indices[
                                 kv_chunk.index_slice
                             ]
-
-                            # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
-                            # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
-                            if len(chunked_dst_kv_indice) < len(
-                                kv_chunk.prefill_kv_indices
-                            ):
+                            if len(chunked_dst_kv_indice) < len(src_prefill_kv_indices):
                                 logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                    "Truncating %d prefill pages to %d destination pages for %s",
+                                    len(src_prefill_kv_indices),
+                                    len(chunked_dst_kv_indice),
+                                    req.agent_name,
                                 )
-                                kv_chunk.prefill_kv_indices = (
-                                    kv_chunk.prefill_kv_indices[
-                                        : len(chunked_dst_kv_indice)
-                                    ]
-                                )
+                                src_prefill_kv_indices = src_prefill_kv_indices[
+                                    : len(chunked_dst_kv_indice)
+                                ]
 
-                        src_prefill_kv_indices = kv_chunk.prefill_kv_indices
-
+                    # An empty prefix still needs the last chunk's state and aux.
+                    if len(src_prefill_kv_indices) and self.kv_args.kv_data_ptrs:
                         # Decide which kv send path to use:
                         #   1. Staging (heterogeneous TP, both sides have
                         #      registered staging, watermark/alloc ready)
@@ -1894,9 +1891,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                             )
                             if deferred:
-                                # Chunk re-enqueued; stop processing remaining
-                                # reqs for this chunk and let the worker loop
-                                # pick it up again on the next pop.
+                                # Earlier peers may have already scattered and freed
+                                # their slots. Never post their KV or aux again.
+                                kv_chunk.pending_staging_peers = {
+                                    peer.agent_name
+                                    for peer in reqs_to_be_processed[peer_idx:]
+                                }
                                 staging_deferred = True
                                 break
 
@@ -1977,7 +1977,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     room=room,
                                     chunk_idx=staging_chunk_idx,
                                     page_start=kv_chunk.index_slice.start,
-                                    num_pages=len(kv_chunk.prefill_kv_indices),
+                                    num_pages=len(src_prefill_kv_indices),
                                     writer_id=req.agent_name,
                                     targets=[(req.endpoint, req.dst_port)],
                                 )
@@ -2023,7 +2023,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                             )
 
-                if dcp_reqs and not staging_deferred:
+                if dcp_reqs:
                     if not self._send_kvcache_dcp_windows(
                         kv_chunk, dcp_reqs, worker_index, handles
                     ):
@@ -3014,9 +3014,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             instead of falling back to the slice path.
         """
         page_start = kv_chunk.index_slice.start
-        num_pages = len(kv_chunk.prefill_kv_indices)
+        num_pages = len(src_prefill_kv_indices)
 
-        ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
+        ready, chunk_idx, c_offset, _, c_end = staging_strategy.check_ready(
             req, page_start, num_pages, session_id=req.agent_name
         )
         if not ready:
@@ -3039,11 +3039,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             queue.put(kv_chunk)
             return (None, True, chunk_idx)
 
+        if not 0 <= c_offset < c_end <= dst_info.staging_total_size:
+            raise ValueError(
+                f"Invalid decode staging reservation [{c_offset}, {c_end}) "
+                f"for room {kv_chunk.room}, pool size {dst_info.staging_total_size}"
+            )
         handles = self.send_kvcache_staged(
             req.agent_name,
             src_prefill_kv_indices,
             c_offset,
-            dst_info.staging_total_size - c_offset,
+            c_end - c_offset,
             dst_info.decode_tp_rank,
             dst_info.decode_tp_size,
             dst_info.dst_kv_item_len,
@@ -3763,9 +3768,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return True
         room_to_be_aborted = notification.room
 
-        room_active = (
-            room_to_be_aborted in self.request_status
-            and self.check_status(room_to_be_aborted) != KVPoll.Success
+        # Success can precede a deferred staging chunk. Decode may still
+        # abort that chunk before its reservation becomes writable.
+        room_active = room_to_be_aborted in self.request_status and (
+            self.check_status(room_to_be_aborted) != KVPoll.Success
+            or (
+                self._staging_outstanding.get(room_to_be_aborted, 0) > 0
+                and self.enable_staging
+            )
         )
         if room_active:
             self._mark_aborted_by_decode(room_to_be_aborted)
