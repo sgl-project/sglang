@@ -92,6 +92,7 @@ def _qsa_fp4_split_kernel(
     CHUNK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     FP4: tl.constexpr,
+    PAGE: tl.constexpr,
 ):
     row = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -122,7 +123,11 @@ def _qsa_fp4_split_kernel(
             mask=valid,
             other=0,
         ).to(tl.int64)
-        kv_row = slot * HEADS_KV + kvh
+        if PAGE == 0:
+            kv_row = slot * HEADS_KV + kvh
+        else:
+            # HND pool [pages, heads_kv, PAGE, D]: a page holds each head's rows together.
+            kv_row = ((slot // PAGE) * HEADS_KV + kvh) * PAGE + slot % PAGE
         if FP4:
             k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid, HALF)
         else:
@@ -197,14 +202,18 @@ def qsa_fp4_sparse_decode(
 ) -> torch.Tensor:
     """q [rows, heads_q, D] BF16; an FP4 pool as codes [slots, heads_kv, D/2] uint8
     with scales [slots, heads_kv, D/16] E4M3 bytes, or a BF16 pool [slots, heads_kv,
-    D] with scales None; topk_indices [rows, topk] int32 logical positions.
+    D] or HND [pages, heads_kv, page, D] with scales None; topk_indices [rows, topk] int32 logical positions.
     Returns [rows, heads_q, D] in q's dtype. batch_invariant fixes the split size
     so a row's result does not depend on how many rows share the launch."""
     if q.dtype != torch.bfloat16:
         raise ValueError(f"qsa_fp4_sparse_decode needs BF16 queries, got {q.dtype}")
     fp4 = k_scales is not None
     rows, heads_q, dim = q.shape
+    hnd = k_codes.dim() == 4
+    if hnd and fp4:
+        raise ValueError("an FP4 pool must be [slots, heads_kv, D/2]")
     heads_kv = k_codes.shape[1]
+    page = k_codes.shape[2] if hnd else 0
     group = heads_q // heads_kv
     topk = topk_indices.shape[1]
     chunk, block_n = _tiling(rows, fp4, batch_invariant)
@@ -245,6 +254,7 @@ def qsa_fp4_sparse_decode(
         CHUNK=chunk,
         BLOCK_N=block_n,
         FP4=fp4,
+        PAGE=page,
         num_warps=4,
     )
     _qsa_fp4_merge_kernel[(rows * heads_q,)](

@@ -316,24 +316,17 @@ def test_fused_block_expansion_writes_only_visible_pages(width):
             assert torch.isnan(actual[row, visible:]).all()
 
 
-# The SM120 in-place sparse decode reads token-major pools only; an HND pool
-# ([pages, heads, page, D]) must take the fallback even with it enabled.
-@pytest.mark.parametrize(
-    "cache_shape,sm120_decode", [((16, 1, 256), False), ((4, 1, 4, 256), True)]
-)
-def test_block_indices_expand_on_attention_fallback(
-    monkeypatch, cache_shape, sm120_decode
-):
+def test_block_indices_expand_on_attention_fallback(monkeypatch):
     from types import SimpleNamespace
 
     from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
     from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
 
-    monkeypatch.setattr(module, "_sm120_fp4_sparse_decode", lambda: sm120_decode)
+    monkeypatch.setattr(module, "_sm120_fp4_sparse_decode", lambda: False)
     backend = module.QwenSparseAttnBackend.__new__(module.QwenSparseAttnBackend)
     backend.qsa_profile = SimpleNamespace(block_topk=512, budget=2048)
     backend.compress_ratio = 4
-    cache = torch.zeros(*cache_shape, device="cuda", dtype=torch.bfloat16)
+    cache = torch.zeros(16, 1, 256, device="cuda", dtype=torch.bfloat16)
     backend.token_to_kv_pool = routed(
         SimpleNamespace(
             get_key_buffer=lambda _: cache, get_value_buffer=lambda _: cache

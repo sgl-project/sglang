@@ -2377,8 +2377,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             _sm120_fp4_sparse_decode()
             and q.dtype == torch.bfloat16
-            # Token-major [slots, heads_kv, D]; HND pools are [pages, heads, page, D].
-            and k_buffer.dim() == 3
+            # FP4 pools are token-major; a BF16 pool may also be HND [pages, heads, page, D].
+            and (k_buffer.dim() == 3 or (kv_scales is None and k_buffer.dim() == 4))
             and (
                 kv_scales is not None
                 or (k_buffer.dtype == torch.bfloat16 and k_buffer.shape[-1] == 256)

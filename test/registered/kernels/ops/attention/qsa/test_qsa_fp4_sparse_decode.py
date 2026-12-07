@@ -63,6 +63,12 @@ def _setup(rows, seed):
     return q, codes, scales, req_to_token, row_req, seq, idx
 
 
+def _to_hnd(pool, page=64):
+    # SGLANG_USE_HND_KVCACHE layout [pages, heads_kv, page, D] of a token-major pool.
+    slots, heads, dim = pool.shape
+    return pool.view(slots // page, page, heads, dim).transpose(1, 2).contiguous()
+
+
 def _reference(q, k, v, req_to_token, seq, idx):
     rows = q.shape[0]
     out = torch.empty(rows, HQ, D, device="cuda")
@@ -78,7 +84,7 @@ def _reference(q, k, v, req_to_token, seq, idx):
 
 # FP4 and BF16 pools at the NEXTN (4) and DFlash (8) verify widths; the gather +
 # FlashInfer XQA path it replaces is 0.42-0.45% off the same reference.
-@pytest.mark.parametrize("pool", ["fp4", "bf16"])
+@pytest.mark.parametrize("pool", ["fp4", "bf16", "bf16_hnd"])
 @pytest.mark.parametrize("rows", [1, 4, 8])
 @torch.inference_mode()
 def test_qsa_sparse_decode_matches_reference(pool, rows):
@@ -87,7 +93,8 @@ def test_qsa_sparse_decode_matches_reference(pool, rows):
     if pool == "fp4":
         args = (q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5)
     else:
-        args = (q, kb, vb, None, None, req_to_token, row_req, idx, seq, D**-0.5)
+        kp, vp = (_to_hnd(kb), _to_hnd(vb)) if pool == "bf16_hnd" else (kb, vb)
+        args = (q, kp, vp, None, None, req_to_token, row_req, idx, seq, D**-0.5)
     out = qsa_fp4_sparse_decode(*args)
     ref = _reference(q, kb, vb, req_to_token, seq, idx)
     assert (out.float() - ref).abs().max() <= 6e-3 * ref.abs().max()
