@@ -229,7 +229,9 @@ def _reference_video(path, size, limit, source_size=None, device=None):
     """
     width, height = size
     if source_size is None:
-        source_width, source_height, _ = _editing_source_metadata(path, limit, reference=True)
+        source_width, source_height, _ = _editing_source_metadata(
+            path, limit, reference=True
+        )
     else:
         source_width, source_height = source_size
     frame_bytes = source_width * source_height * 3
