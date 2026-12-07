@@ -90,6 +90,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -106,7 +107,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -712,6 +713,9 @@ class TopK(BaseFusedOp):
       by the router (``TopKConfig.num_shared_topk_slots``), or appended by Waterfill.
     --layer_id: global index of the owning layer. Required: routed-experts capture and
       per-layer EPLB state are keyed by it.
+    --shared_experts: the layout of the layer that owns this router; defaults to the
+      model's (``current_shared_experts``). A layer passes the view it read
+      (``SharedExpertsConfig.for_layer``).
     --routed_scaling_factor: the scaling factor for routed experts in topk_weights.
     --fused_shared_experts_scaling_factor: absolute appended weight on the global AITER
       path; otherwise multiplies the router's existing shared weight under standard EP.
@@ -740,6 +744,7 @@ class TopK(BaseFusedOp):
         allow_routed_experts_capture: bool = True,
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
+        shared_experts: Optional[SharedExpertsConfig] = None,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -752,7 +757,8 @@ class TopK(BaseFusedOp):
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
 
-        shared_experts = current_shared_experts()
+        if shared_experts is None:
+            shared_experts = current_shared_experts()
         self.enable_waterfill = shared_experts.use_waterfill
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots
