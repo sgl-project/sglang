@@ -708,6 +708,7 @@ class TestTotalRequestsScheduler(CustomTestCase):
             "DPBudget must record the dispatch by incrementing the counter",
         )
 
+
 class TestPrefillSessionTokens(CustomTestCase):
     def make_controller(self, **options):
         ctl = _make_controller(2)
@@ -798,7 +799,6 @@ class TestPrefillSessionTokens(CustomTestCase):
         ctl._active_workers = []
         with self.assertRaisesRegex(RuntimeError, "No active DP"):
             self.dispatch(ctl, "a", 8)
-
 
 
 class TestUpdateActiveRanks(CustomTestCase):
