@@ -2393,6 +2393,13 @@ def get_lm_head_vp_group() -> Optional[GroupCoordinator]:
     return _LM_HEAD_VP
 
 
+def lm_head_vp_spans_dp() -> bool:
+    if _LM_HEAD_VP is None:
+        return False
+    parallel = get_parallel()
+    return parallel.attn_dp_size > 1 and _LM_HEAD_VP.world_size > parallel.attn_tp_size
+
+
 _MOE_DP: Optional[GroupCoordinator] = None
 _MOE_EP: Optional[GroupCoordinator] = None
 _MOE_TP: Optional[GroupCoordinator] = None
@@ -3036,14 +3043,11 @@ def initialize_model_parallel(
 
                 init_lm_head_vp_gather(_LM_HEAD_VP)
         else:
-            logger.warning(
-                "Ignoring SGLANG_LM_HEAD_VP_SIZE=%d: requires tp_size (%d) >= vp_size, "
-                "both tp_size and world_size (%d) divisible by vp_size, and "
-                "vp_size aligned with attn_tp_size (%d).",
-                vp_size,
-                tensor_model_parallel_size,
-                world_size,
-                attn_tp_size,
+            raise ValueError(
+                f"Invalid SGLANG_LM_HEAD_VP_SIZE={vp_size}: requires tp_size "
+                f"({tensor_model_parallel_size}) >= vp_size, both tp_size and "
+                f"world_size ({world_size}) divisible by vp_size, and vp_size "
+                f"aligned with attn_tp_size ({attn_tp_size})."
             )
 
     global _SHARED_EXPERTS_TP
