@@ -229,6 +229,16 @@ class TestRouterGeometry(unittest.TestCase):
 
 
 class TestSubBlockMetadataCache(unittest.TestCase):
+    def test_cache_hit_on_cpu_skips_cuda_stream_sync(self):
+        device = torch.device("cpu")
+        expected = torch.tensor([64, 64, 2], dtype=torch.int32, device=device)
+        _block_sizes_cache_entry.cache_clear()
+        self.addCleanup(_block_sizes_cache_entry.cache_clear)
+        first = _cached_block_sizes(130, device)
+        second = _cached_block_sizes(130, device)
+        self.assertIs(first, second)
+        torch.testing.assert_close(second, expected, rtol=0, atol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
     def test_cache_hit_waits_for_producer(self):
         device = torch.device("cuda", torch.cuda.current_device())
