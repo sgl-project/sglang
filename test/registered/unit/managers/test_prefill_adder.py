@@ -1541,8 +1541,10 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_shared_req("new")
         for enough, min_victims in itertools.product(range(1, 7), range(0, 7)):
             with self.subTest(enough=enough, min_victims=min_victims):
-                adder._admits_with_or_without_load = lambda req, **_: (
-                    len(adder._leaving) >= enough
+                adder._plans_with_or_without_load = lambda req, **_: (
+                    (len(adder._leaving), None)
+                    if len(adder._leaving) >= enough
+                    else None
                 )
                 expected = max(enough, min_victims)
                 self.assertEqual(
@@ -1555,6 +1557,40 @@ class TestPrefillAdder(CustomTestCase):
                     ),
                     victims[:expected] if expected <= len(victims) else [],
                 )
+                if expected <= len(victims):
+                    # The plan kept is the one for the count returned.
+                    self.assertEqual(adder._approved_plan, expected)
+
+    def test_preemption_commits_the_chunk_approved_before_the_release(self):
+        """Extra room the release leaves must not make add_one_req choose a
+        larger chunk that the compute gate then refuses."""
+        running = [self.create_mock_req("low", priority=0, max_new_tokens=16)]
+        adder, _ = self._shared_preemption_adder(
+            running, total_bytes=1 << 20, windows=False
+        )
+        adder.rem_chunk_tokens = 384
+        new_req = self.create_shared_req("new")
+        new_req.priority = 5
+        new_req.origin_input_ids = list(range(448))
+        new_req.full_untruncated_fill_ids = list(range(448))
+        release = adder._release_victims
+
+        def release_and_offer_a_larger_chunk(victims, retirer):
+            release(victims, retirer)
+            adder.rem_chunk_tokens = 448
+
+        adder._release_victims = release_and_offer_a_larger_chunk
+        with patch.object(
+            adder,
+            "_check_prefill_tile_budget",
+            side_effect=lambda tokens: AddReqResult.OTHER if tokens > 384 else None,
+        ):
+            self.assertTrue(adder.preempt_to_schedule(new_req, MagicMock()))
+            adder.add_one_req(new_req, False, None)
+
+        self.assertEqual(adder.can_run_list, [new_req])
+        self.assertEqual(new_req.extend_end, 384)
+        self.assertIs(adder.new_chunked_req, new_req)
 
     def _host_hit_req(self, adder, prompt, *, host_hit):
         """A request whose first ``host_hit`` tokens are a FULL host hit."""

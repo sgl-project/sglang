@@ -1274,6 +1274,10 @@ class PrefillAdder:
         # The request preemption released memory for: admitted in this pass
         # even when its host hit does not load back (`add_one_req`).
         self._preempted_for: Optional[Req] = None
+        # The plans admission approved for it before the release: with the host
+        # hit loaded, and recomputed (None without a host hit).
+        self._approved_plan = None
+        self._approved_recompute_plan = None
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
@@ -2288,12 +2292,18 @@ class PrefillAdder:
     ):
         # Selection's pin on the prefix stays until the request is committed.
         with ExitStack() as held_locks:
-            plan = self._plan_admission(
-                req,
-                has_chunked_req=has_chunked_req,
-                truncation_align_size=truncation_align_size,
-                held_locks=held_locks,
-            )
+            if req is self._preempted_for:
+                # Planning again, with whatever else the release freed, could
+                # pick a larger chunk that the tile budget refuses.
+                held_locks.enter_context(self._lock_node(req.last_node))
+                plan = self._approved_plan
+            else:
+                plan = self._plan_admission(
+                    req,
+                    has_chunked_req=has_chunked_req,
+                    truncation_align_size=truncation_align_size,
+                    held_locks=held_locks,
+                )
             if isinstance(plan, _Refused):
                 self._defer_staged(req, plan)
                 return plan.result
@@ -2415,17 +2425,20 @@ class PrefillAdder:
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
-                    admission = self._select_prefill_admission(
-                        req,
-                        total_tokens=total_tokens,
-                        state_slots=state_slots,
-                        host_hit_length=0,
-                        window_host_hit_lengths={},
-                        truncation_align_size=truncation_align_size,
-                        has_chunked_req=has_chunked_req,
-                    )
-                    if isinstance(admission, AddReqResult):
-                        return admission
+                    if recomputes_on_failure:
+                        admission = self._approved_recompute_plan.admission
+                    else:
+                        admission = self._select_prefill_admission(
+                            req,
+                            total_tokens=total_tokens,
+                            state_slots=state_slots,
+                            host_hit_length=0,
+                            window_host_hit_lengths={},
+                            truncation_align_size=truncation_align_size,
+                            has_chunked_req=has_chunked_req,
+                        )
+                        if isinstance(admission, AddReqResult):
+                            return admission
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
@@ -2820,7 +2833,7 @@ class PrefillAdder:
         their decodes out."""
         budget = self.memory_budget
         with budget.crediting_release(budget.released_by(leaving)):
-            self._leaving = leaving
+            self._leaving = set(leaving)
             try:
                 yield
             finally:
@@ -2966,32 +2979,46 @@ class PrefillAdder:
         """The fewest leading ``candidates``, at least ``min_victims``, that,
         given back, let admission take ``req``; empty when all of them do not."""
 
+        plans = {}
+
         def admits_after_releasing(count: int) -> bool:
             with self._as_if_released(candidates[:count]):
-                return self._admits_with_or_without_load(
+                plans[count] = self._plans_with_or_without_load(
                     req,
                     has_chunked_req=has_chunked_req,
                     truncation_align_size=truncation_align_size,
                 )
+            return plans[count] is not None
 
         counts = range(max(min_victims, 1), len(candidates) + 1)
         if self._prices_ignore_eos_decodes(req):
             # A decode that stays is credited with the KV it frees on finishing,
             # so releasing more can admit less.
             count = next(filter(admits_after_releasing, counts), None)
-            return [] if count is None else candidates[:count]
-        # Releasing more never admits less, so search for the first count that admits.
-        index = bisect.bisect_left(counts, True, key=admits_after_releasing)
-        return candidates[: counts[index]] if index < len(counts) else []
+        else:
+            # Releasing more frees more, so search for the first count that
+            # admits. A larger chunk can exceed the tile budget, so this may
+            # pass over a count; the one it returns was itself approved.
+            index = bisect.bisect_left(counts, True, key=admits_after_releasing)
+            count = counts[index] if index < len(counts) else None
+        if count is None:
+            return []
+        self._approved_plan, self._approved_recompute_plan = plans[count]
+        return candidates[:count]
 
-    def _admits_with_or_without_load(self, req: Req, **plan_args) -> bool:
-        """Whether admission takes ``req`` whether or not its host hit loads
-        back: its plan, and the recompute `add_one_req` falls back to."""
-        if isinstance(self._plan_admission(req, **plan_args), _Refused):
-            return False
-        return not req.needs_host_load_back() or not isinstance(
-            self._plan_admission(req, recompute=True, **plan_args), _Refused
-        )
+    def _plans_with_or_without_load(self, req: Req, **plan_args) -> Optional[tuple]:
+        """Admission's plan for ``req`` and the recompute `add_one_req` falls
+        back to when its host hit does not load back (None without one); None
+        unless admission takes both."""
+        plan = self._plan_admission(req, **plan_args)
+        if isinstance(plan, _Refused):
+            return None
+        recompute_plan = None
+        if req.needs_host_load_back():
+            recompute_plan = self._plan_admission(req, recompute=True, **plan_args)
+            if isinstance(recompute_plan, _Refused):
+                return None
+        return plan, recompute_plan
 
     def _release_victims(
         self, victims: Sequence[Req], request_retirer: RequestRetirer
