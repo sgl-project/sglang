@@ -30,10 +30,7 @@ from sglang.srt.multimodal.transport import shared_feature
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
 )
-from sglang.srt.multimodal.transport.shared_feature import (
-    link_shared_feature,
-    share_feature,
-)
+from sglang.srt.multimodal.transport.shared_feature import share_feature
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -223,6 +220,48 @@ class TestSharedFeatureTransport(CustomTestCase):
         self.assertIn(live_file, remaining)
         self.assertIn(dead_looking_live, remaining)
 
+    def test_a_name_in_use_is_skipped_without_untracking_its_file(self):
+        """Random cache names can repeat. A share that draws a name in use must
+        take another without dropping the tracker entry of the file holding it;
+        otherwise freeing that file fails, and a kill leaves it behind."""
+        code = (
+            "import fcntl, gc, os, time, torch\n"
+            "from sglang.srt.multimodal.transport import shared_feature\n"
+            "a, b, c = (f'sgl_shm_mmcache_{os.getpid()}_{x * 8}' for x in 'abc')\n"
+            "# A file under this pid that the cache did not create, held by its owner.\n"
+            "held = os.open(f'/dev/shm/{b}', os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(held, fcntl.LOCK_SH)\n"
+            "names, draw = iter([a, a, b, c]), shared_feature.make_shm_name\n"
+            "shared_feature.make_shm_name = (\n"
+            "    lambda kind: next(names) if kind == 'mmcache' else draw(kind)\n"
+            ")\n"
+            "first = shared_feature.share_feature(torch.zeros(16))\n"
+            "second = shared_feature.share_feature(torch.ones(16))\n"
+            "assert first is not None and second is not None\n"
+            "del first\n"
+            "gc.collect()\n"
+            "print(b, c, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        names = child.stdout.readline().split()
+        child.kill()
+        _, stderr = child.communicate(timeout=60)
+        self.assertEqual(len(names), 2, stderr[-2000:])
+        other, second = names
+        self.addCleanup(os.unlink, f"/dev/shm/{other}")
+        deadline = time.monotonic() + 30
+        while os.path.exists(f"/dev/shm/{second}") and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(os.path.exists(f"/dev/shm/{second}"))
+        self.assertTrue(os.path.exists(f"/dev/shm/{other}"))
+        self.assertNotIn("KeyError", stderr)
+
     def test_exiting_after_shutdown_killed_the_tracker_stays_quiet(self):
         """Server shutdown kills the resource tracker before the cache frees its
         features; freeing them must still remove the files without starting a
@@ -232,6 +271,9 @@ class TestSharedFeatureTransport(CustomTestCase):
             "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
             "from sglang.srt.utils.process import kill_process_tree\n"
             "kept = [share_feature(torch.zeros(1024)) for _ in range(3)]\n"
+            "prefix = f'sgl_shm_mmcache_{os.getpid()}_'\n"
+            "named = [n for n in os.listdir('/dev/shm') if n.startswith(prefix)]\n"
+            "assert all(k is not None for k in kept) and len(named) == 3, named\n"
             "kill_process_tree(os.getpid(), include_parent=False)\n"
             "print(os.getpid(), flush=True)\n"
         )
@@ -305,8 +347,11 @@ class TestSharedFeatureTransport(CustomTestCase):
         """Sharing on an I/O thread must not start an OpenMP pool there; one pool
         per I/O thread grew the tokenizer to thousands of threads."""
         threads = lambda: len(os.listdir("/proc/self/task"))
-        # Large enough for torch to copy it in parallel.
-        feature = torch.zeros(1 << 22)
+        # 1 MiB: torch copies it in parallel, and a 16 MiB /dev/shm has room for it.
+        feature = torch.zeros(1 << 18)
+        room = shared_feature._share_limit(1) - shared_feature._shared_bytes
+        if feature.nbytes > room:
+            self.skipTest("/dev/shm has no room for the feature")
         with ThreadPoolExecutor(max_workers=1) as worker:
             before = worker.submit(threads).result()
             shared = worker.submit(share_feature, feature).result()
@@ -331,6 +376,9 @@ class TestSharedFeatureTransport(CustomTestCase):
     def test_shared_features_leave_file_descriptors_free(self):
         """Each shared feature holds one descriptor, and sharing stops at its
         share of the descriptor limit rather than starving request handling."""
+        # The first share in a process also starts the resource tracker and opens
+        # /dev/shm, which hold descriptors of their own.
+        share_feature(torch.zeros(16))
         gc.collect()
         opened = _open_files()
         first = share_feature(torch.zeros(16))
@@ -350,7 +398,7 @@ class TestSharedFeatureTransport(CustomTestCase):
         shared, which also fill /dev/shm, must not keep later ones unshared.
         """
         gc.collect()
-        feature_bytes = 1024 * 4
+        feature_bytes = shared_feature._whole_pages(torch.zeros(1024).nbytes)
         limit = shared_feature._shared_bytes + 2 * feature_bytes
         with (
             patch.object(shared_feature, "_share_limit", return_value=limit),
@@ -383,9 +431,13 @@ class TestSharedFeatureTransport(CustomTestCase):
             processor.io_executor.shutdown()
 
         self.assertIs(hit, miss)
-        name = link_shared_feature(hit.feature)
-        self.assertIsNotNone(name)
-        os.unlink(f"/dev/shm/{name}")
+        pointer = ShmPointerMMData(hit.feature)
+        cache_name = shared_feature._shared_files[id(hit.feature)][1]
+        self.assertEqual(
+            os.stat(f"/dev/shm/{pointer.shm_name}").st_ino,
+            os.stat(f"/dev/shm/{cache_name}").st_ino,
+        )
+        self.assertTrue(torch.equal(_receive(pointer), hit.feature))
 
     def test_only_the_shm_transport_shares(self):
         """Sharing for a transport that never links the file only pins /dev/shm."""

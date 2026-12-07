@@ -51,6 +51,9 @@ _warnings_lock = threading.Lock()
 # The /dev/shm pages and the files of the shared features this process holds.
 _shared_bytes = 0
 _shared_count = 0
+# The cache names this process holds. Two files drawn under one name would
+# share one resource-tracker entry, and dropping either would drop both.
+_cache_names: set[str] = set()
 _shared_lock = threading.Lock()
 
 
@@ -77,9 +80,8 @@ def share_feature(
             "hits copy them per request."
         )
         return None
-    name = make_shm_name(_CACHE_KIND)
     try:
-        mapping = _create_file(name, tensor)
+        name, mapping = _create_file(tensor)
     except OSError as error:
         _release(charged)
         print_warning_once(
@@ -115,12 +117,11 @@ def link_shared_feature(tensor: torch.Tensor) -> Optional[str]:
     return name
 
 
-def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
-    """Write ``tensor`` into a new tmpfs file named ``name`` and map it read-only."""
+def _create_file(tensor: torch.Tensor) -> tuple[str, mmap.mmap]:
+    """Write ``tensor`` into a new named tmpfs file and map it read-only."""
     nbytes = tensor.numel() * tensor.element_size()
     fd = os.open(_SHM_DIR, os.O_TMPFILE | os.O_RDWR, 0o600)
     mapping = None
-    registered = False
     try:
         os.ftruncate(fd, nbytes)
         _write(fd, tensor)
@@ -128,23 +129,50 @@ def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
         # the lock until the mapping closes or this process dies.
         fcntl.flock(fd, fcntl.LOCK_SH)
         mapping = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
-        # Registered before the name exists, so a kill right after the link
-        # still leaves the tracker a name to remove.
-        resource_tracker.register(f"/{name}", "shared_memory")
-        registered = True
-        # Named before any dispatch: a file whose last name is unlinked cannot
-        # be linked again (linkat fails with ENOENT), so the cache keeps one.
-        _link(fd, name)
-        return mapping
+        return _name_file(fd), mapping
     except BaseException:
         if mapping is not None:
             mapping.close()
-        if registered:
-            resource_tracker.unregister(f"/{name}", "shared_memory")
         raise
     finally:
         # The mapping keeps its own descriptor.
         os.close(fd)
+
+
+def _name_file(fd: int) -> str:
+    """Link the file under a cache name of its own, registered with the tracker."""
+    # Arbitrary: a random name rarely meets another process's file even once.
+    for _ in range(4):
+        name = _claim_cache_name()
+        # Registered before the name exists, so a kill right after the link
+        # still leaves the tracker a name to remove.
+        resource_tracker.register(f"/{name}", "shared_memory")
+        try:
+            # Named before any dispatch: a file whose last name is unlinked cannot
+            # be linked again (linkat fails with ENOENT), so the cache keeps one.
+            _link(fd, name)
+            return name
+        except FileExistsError:
+            # Another process's file that carries this pid; the entry is this call's.
+            _drop_cache_name(name)
+        except BaseException:
+            _drop_cache_name(name)
+            raise
+    raise FileExistsError("no free cache name in /dev/shm")
+
+
+def _claim_cache_name() -> str:
+    with _shared_lock:
+        while (name := make_shm_name(_CACHE_KIND)) in _cache_names:
+            pass
+        _cache_names.add(name)
+    return name
+
+
+def _drop_cache_name(name: str) -> None:
+    resource_tracker.unregister(f"/{name}", "shared_memory")
+    with _shared_lock:
+        _cache_names.discard(name)
 
 
 @functools.cache
@@ -255,6 +283,9 @@ def _close_file(key: int, name: str, nbytes: int) -> None:
     # frees its features; unregistering would start a tracker that never saw them.
     if resource_tracker._resource_tracker._check_alive():
         resource_tracker.unregister(f"/{name}", "shared_memory")
+    # Released only now: a name drawn again earlier would share the tracker entry.
+    with _shared_lock:
+        _cache_names.discard(name)
     _release(nbytes)
 
 
