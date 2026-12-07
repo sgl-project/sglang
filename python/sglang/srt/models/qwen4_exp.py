@@ -64,6 +64,14 @@ from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_num_fused_shared_experts,
 )
+from sglang.srt.layers.ple_host_table import (
+    PLE_FILE_PREFETCH_MIN_ROWS,
+    advise_rows_willneed,
+    allocate_ple_host_table,
+    device_faults_pageable_pages,
+    make_ple_file_prefetcher,
+    make_ple_file_rss_trimmer,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
@@ -99,14 +107,6 @@ from sglang.srt.models.qwen3_5 import (
     _qwen3_5_is_moe,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.qwen4_exp_ple_table import (
-    PLE_FILE_PREFETCH_MIN_ROWS,
-    advise_rows_willneed,
-    allocate_ple_host_table,
-    device_faults_pageable_pages,
-    make_ple_file_prefetcher,
-    make_ple_file_rss_trimmer,
-)
 from sglang.srt.runtime_context import (
     get_forward,
     get_memory,

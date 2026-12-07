@@ -775,6 +775,10 @@ class Qwen3Model(Qwen2Model):
 
 
 class Qwen3ForCausalLM(nn.Module):
+    # Startup weight-loading overlap reads this from the class itself, so a
+    # subclass does not inherit it.
+    supports_startup_weight_overlap = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",

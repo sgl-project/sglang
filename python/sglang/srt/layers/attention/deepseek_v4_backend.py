@@ -3,7 +3,7 @@ from __future__ import annotations
 import enum
 import functools
 import logging
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -1017,6 +1017,24 @@ class DSV4AttnMetadata:
                 self.c2_topk_lengths_clamp1, self.index_topk, is_prefill
             )
             self.c2_flashmla_metadata = _create_flashmla_metadata()
+
+
+_in_replay_tail = False
+
+
+def in_replay_tail_graph() -> bool:
+    """True while the tail layers capture or replay a decoder tail graph."""
+    return _in_replay_tail
+
+
+@contextmanager
+def replay_tail_scope():
+    global _in_replay_tail
+    _in_replay_tail = True
+    try:
+        yield
+    finally:
+        _in_replay_tail = False
 
 
 class LateLayerTail(msgspec.Struct, frozen=True):
@@ -3845,7 +3863,6 @@ class DeepseekV4AttnBackend(
         from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
             is_in_breakable_cuda_graph,
         )
-        from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
 
         # Decoder tail graphs run the low-ratio sources as an eager break.
         return (
