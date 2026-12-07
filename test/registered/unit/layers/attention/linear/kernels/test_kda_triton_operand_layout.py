@@ -90,6 +90,19 @@ class TestKDATritonOperandLayout(CustomTestCase):
         sliced = torch.zeros(2, 3, 8)[..., :4]
         self.assertIs(_launch_storage(sliced), sliced)
 
+    def test_launch_storage_reads_no_layout_that_depends_on_the_token_count(self):
+        """Whether a decode input sliced from a wider projection is contiguous
+        depends on the token count, which capture leaves unbacked."""
+        projection = torch.randn(5, 12)
+        torch._dynamo.decorators.mark_unbacked(projection, 0)
+        launched = torch.compile(
+            lambda p: _launch_storage(p[:, :8].unsqueeze(-1)),
+            backend="eager",
+            fullgraph=True,
+        )(projection)
+        self.assertEqual(launched.shape, (5, 8, 1))
+        self.assertEqual(launched.stride(), (12, 1, 1))
+
     def _launch_update(self, compiling, x, conv_state, window=None):
         dim = x.shape[1]
         indices = torch.arange(x.shape[0], dtype=torch.int32)

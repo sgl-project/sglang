@@ -11,6 +11,7 @@ from typing import Callable, List, Optional, Union
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -468,6 +469,19 @@ def _token_major_conv_operands(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return x_tokens, torch.empty_like(x_tokens)
 
 
+def _is_dense(t: torch.Tensor) -> bool:
+    """Whether ``t`` is provably contiguous; a layout that depends on an unbacked
+    size is not."""
+    expected_stride = 1
+    for size, stride in zip(t.shape[::-1], t.stride()[::-1]):
+        if guard_or_false(size == 1):
+            continue
+        if not guard_or_false(stride == expected_stride):
+            return False
+        expected_stride = expected_stride * size
+    return True
+
+
 def _launch_storage(t: torch.Tensor) -> torch.Tensor:
     """The contiguous tensor that ``t``'s strides describe, or ``t`` if there is none.
 
@@ -476,9 +490,9 @@ def _launch_storage(t: torch.Tensor) -> torch.Tensor:
     GDN and Mamba pass verify inputs, as views that swap the last two dims of a
     contiguous tensor; the kernels launch on that tensor instead.
     """
-    if not t.is_contiguous():
+    if not _is_dense(t):
         storage = t.transpose(-1, -2)
-        if storage.is_contiguous():
+        if _is_dense(storage):
             return storage
     return t
 
@@ -1416,7 +1430,7 @@ def causal_conv1d_update(
     x_storage = x
     if compiling:
         x_storage = _launch_storage(x)
-        if not x_storage.is_contiguous():
+        if not _is_dense(x_storage):
             x = x_storage = x.contiguous()
     batch, dim, seqlen = x.shape
     _, width = weight.shape

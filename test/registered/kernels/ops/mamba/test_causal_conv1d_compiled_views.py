@@ -58,6 +58,26 @@ def test_kda_decode_writes_the_conv_state_pool(conv):
     _assert_compiled_matches_eager(step, pool)
 
 
+def test_kda_decode_reads_a_projection_slice_with_an_unbacked_token_count(conv):
+    """Whether the decode input, a slice of a wider projection, is contiguous
+    depends on the token count, which capture leaves unbacked."""
+    projection = _randn(BATCH, DIM + 64)
+    torch._dynamo.decorators.mark_unbacked(projection, 0)
+    pool = _randn(SLOTS, WIDTH - 1, DIM)
+
+    def step(projection, pool):
+        return causal_conv1d_update(
+            projection[:, :DIM],
+            pool.transpose(-1, -2),
+            conv["weight"],
+            conv["bias"],
+            "silu",
+            conv_state_indices=conv["indices"],
+        )
+
+    _assert_compiled_matches_eager(step, projection, pool)
+
+
 def test_gdn_verify_output_is_viewed_as_tokens(conv):
     mixed_qkv = _randn(BATCH * DRAFT, DIM)
     pool = _randn(SLOTS, DIM, WIDTH - 1)
