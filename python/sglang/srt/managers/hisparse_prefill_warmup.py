@@ -167,6 +167,7 @@ class HiSparsePrefillWarmup:
         seq_lens: Sequence[int],
         layer_id: int,
         topk_indices: torch.Tensor,
+        already_compressed: bool = False,
     ) -> None:
         """Record trailing prefill Top-k selections for each request in a batch."""
         if not self.enabled or topk_indices.numel() == 0:
@@ -197,7 +198,7 @@ class HiSparsePrefillWarmup:
                 # Short prompts already fit entirely in device_buffer_size.
                 continue
 
-            if self.compress_ratio > 1:
+            if self.compress_ratio > 1 and not already_compressed:
                 tail_slice = torch.where(
                     tail_slice >= 0, tail_slice // self.compress_ratio, tail_slice
                 )

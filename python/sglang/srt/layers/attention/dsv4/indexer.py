@@ -877,10 +877,15 @@ class C4IndexerBackendMixin:
             hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
         )
 
+        hisparse_prefill_warmup = (
+            hisparse_coordinator is not None
+            and hisparse_coordinator.prefill_warmup_enabled
+            and not hisparse_decode
+        )
         raw_indices = None
         if core_metadata.c4_sparse_raw_indices is not None:
             raw_indices = core_metadata.c4_sparse_raw_indices
-        elif capture_enabled:
+        elif capture_enabled or hisparse_prefill_warmup:
             raw_indices = torch.empty_like(c4_sparse_page_indices)
         elif hisparse_decode:
             raw_indices = hisparse_coordinator.raw_indices_buffer[
@@ -1081,6 +1086,23 @@ class C4IndexerBackendMixin:
                     )
                 )
             else:
+                if (
+                    hisparse_prefill_warmup
+                    and raw_indices is not None
+                    and forward_batch.extend_seq_lens_cpu is not None
+                    and forward_batch.seq_lens_cpu is not None
+                ):
+                    compress_layer_id = token_to_kv_pool.layer_mapping[
+                        c4_indexer.layer_id
+                    ].compress_layer_id
+                    hisparse_coordinator.record_prefill_tail_topk(
+                        req_pool_indices=forward_batch.req_pool_indices,
+                        extend_seq_lens=forward_batch.extend_seq_lens_cpu,
+                        seq_lens=forward_batch.seq_lens_cpu.tolist(),
+                        layer_id=compress_layer_id,
+                        topk_indices=raw_indices,
+                        already_compressed=True,
+                    )
                 # flash_mla C4 attention requires int32 page indices.
                 core_metadata.c4_sparse_page_indices = (
                     token_to_kv_pool.c4_kv_pool.translate_loc_to_hisparse_device(

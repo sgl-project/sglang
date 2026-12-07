@@ -885,6 +885,7 @@ class HiSparseCoordinator:
         seq_lens: Sequence[int],
         layer_id: int,
         topk_indices: torch.Tensor,
+        already_compressed: bool = False,
     ) -> None:
         self.prefill_warmup.record_extend_topk(
             req_pool_indices=req_pool_indices,
@@ -892,6 +893,7 @@ class HiSparseCoordinator:
             seq_lens=seq_lens,
             layer_id=layer_id,
             topk_indices=topk_indices,
+            already_compressed=already_compressed,
         )
 
     def _init_shared_index_prefetch(

@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.hisparse_prefill_warmup import (
+    HiSparsePrefillWarmup,
     select_tail_topk_union,
 )
 from sglang.srt.managers.req import ReqKvInfo
@@ -87,6 +88,27 @@ class TestHiSparsePrefillWarmupUnit(CustomTestCase):
         )
         self.assertEqual(toks2.tolist(), [60, 30, 50, 10])
         self.assertEqual(ranks2.tolist(), [4, 4, 3, 3])
+
+    def test_compressed_c4_coordinates_record_extend_topk(self):
+        # DeepSeek-V4 C4: compress_ratio=4, device_buffer_size=8, seq_len=64 -> 16 C4 slots.
+        warmup = HiSparsePrefillWarmup(
+            warmup_tokens=4,
+            device_buffer_size=8,
+            layer_num=2,
+            compress_ratio=4,
+        )
+        # Raw C4 indices in [0..15]; slot 15 == host_seq_len - 1 is excluded.
+        c4_topk = torch.tensor([[1, 5, 10, 15], [5, 11, 14, -1]], dtype=torch.int32)
+        warmup.record_extend_topk(
+            req_pool_indices=torch.tensor([0]),
+            extend_seq_lens=[2],
+            seq_lens=[64],
+            layer_id=0,
+            topk_indices=c4_topk,
+            already_compressed=True,
+        )
+        exported = warmup.export_warm_tokens(0)
+        self.assertEqual(exported[0].tolist(), [14, 11, 5, 10, 1])
 
     def test_parse_hisparse_config_prefill_warmup_tokens(self):
         reset_context()
