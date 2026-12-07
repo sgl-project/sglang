@@ -29,7 +29,6 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
 from sglang.test.test_utils import (
-    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     dump_metric,
     popen_launch_server,
@@ -162,6 +161,9 @@ GLM_5_1_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.1-w
 GLM_5_2_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.2-w4a8"
 GLM_5_2_W8A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.2-w8a8"
 GLM_5_3_W8A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.3-w8a8"
+GLM_5_3_FLASH_W8A8_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.3-Flash-w8a8"
+)
 MINIMAX_M2_5_W8A8_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Eco-Tech/MiniMax-M2.5-w8a8-QuaRot"
 )
@@ -673,6 +675,7 @@ def run_aisbench(
     request_rate=None,
     repeat_rate=None,
     dp=None,
+    prefix_num=None,
     generation_kwargs=None,
 ):
 
@@ -777,6 +780,8 @@ def run_aisbench(
         cmd += f" --repeat_rate {repeat_rate}"
     if dp is not None:
         cmd += f" --dp {dp}"
+    if prefix_num is not None:
+        cmd += f" --prefix_num {prefix_num}"
     if generation_kwargs:
         cmd += f" --generation-kwargs '{generation_kwargs}'"
 
@@ -1570,6 +1575,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
     request_throughput = None
 
     dp = None
+    prefix_num = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
 
@@ -1592,6 +1598,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
                 request_rate=self.request_rate,
                 repeat_rate=self.repeat_rate,
                 dp=self.dp,
+                prefix_num=self.prefix_num,
                 generation_kwargs=self.generation_kwargs,
             )
             assert_metrics(self, metrics)
