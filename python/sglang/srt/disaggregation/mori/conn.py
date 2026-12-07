@@ -17,15 +17,15 @@ import zmq
 from mori.io import EngineDesc, MemoryDesc
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_TAG,
-    AbortNotification,
-    AckTarget,
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
@@ -870,7 +870,7 @@ class MoriKVManager(CommonKVManager):
 
     def _handle_abort_message(self, msg: List[bytes]) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
-        notification = AbortNotification.from_zmq(msg)
+        notification = legacy.parse_abort(msg)
         if notification is None:
             return
         bootstrap_room = notification.room
@@ -955,22 +955,20 @@ class MoriKVManager(CommonKVManager):
                     if msg and msg[0] == MoriKVManager.AUX_DATA_HEADER:
                         self._handle_aux_data(msg)
                         continue
-                    if self.handle_abort_ack_message(msg):
+                    if msg and msg[0] == ABORT_ACK_TAG:
+                        if self.enable_deferred_decode_kv_release:
+                            ack = legacy.parse_abort_ack(msg)
+                            if ack is not None:
+                                self.on_abort_ack(ack)
                         continue
 
-                    parsed = self.parse_kv_status_message(msg)
-                    if parsed is None:
+                    status = self.parse_legacy_kv_status(msg)
+                    if status is None:
                         logger.warning(
                             "Received malformed status message on decode worker"
                         )
                         continue
-                    room, status, prefill_rank, reason = parsed
-                    self.apply_prefill_status(
-                        bootstrap_room=room,
-                        status=status,
-                        prefill_rank=prefill_rank,
-                        failure_reason=reason,
-                    )
+                    self.apply_kv_status(status)
                 except Exception:
                     if self._stopped:
                         break
@@ -1941,6 +1939,22 @@ class MoriKVManager(CommonKVManager):
 
         return statuses
 
+    def _handle_aux_data(self, msg: List[bytes]):
+        """Handle AUX_DATA messages received by the decode thread (legacy TCP path)."""
+        room = int(msg[1].decode("ascii"))
+        buffer_index = int(msg[2].decode("ascii"))
+        aux_index = int(msg[3].decode("ascii"))
+        data_length = struct.unpack(">I", msg[4])[0]
+        data = msg[5]
+
+        if len(data) != data_length:
+            logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
+            return
+
+        self._store_aux_row(
+            room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
+        )
+
     def _submit_kv_transfer(
         self,
         bootstrap_room: int,
@@ -2023,6 +2037,11 @@ class MoriKVManager(CommonKVManager):
                 and aux_index is not None
                 and info.dst_aux_index >= 0
                 and self.pp_group.is_last_rank
+                # One rank per decode slot writes the aux row.
+                and self._is_aux_writer(
+                    dst_tp_rank=peer_info.decode_tp_rank,
+                    dst_attn_tp_size=peer_info.decode_tp_size,
+                )
             ):
                 result_statuses.extend(
                     self.send_aux(
