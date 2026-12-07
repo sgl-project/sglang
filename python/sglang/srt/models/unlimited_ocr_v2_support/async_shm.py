@@ -17,8 +17,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.mm_utils import ShmPointerMMData
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
-from sglang.srt.managers.schedule_batch import MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 
 # Received values (SHM-backed or not) queued for in-order publication.
@@ -111,11 +110,6 @@ class AsyncShmMaterializer:
                 return False
             self.receive_reservation = reservation
             return True
-
-    def receive_reserved(self) -> bool:
-        """Return whether a receive reservation is active."""
-        with self.lock:
-            return self.receive_reservation > 0
 
     def has_pending(self) -> bool:
         """Return whether received values are still queued for publication."""
