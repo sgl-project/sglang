@@ -430,6 +430,10 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
     def test_hybrid_glue_checks_only_the_selected_replay_backend(self):
         from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
         from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
         from sglang.srt.model_executor.runner.metadata_glue_graph import (
             MetadataGlueGraph,
         )
@@ -441,6 +445,19 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
         hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
         hybrid.prefill_backend, hybrid.decode_backend = prefill, decode
         hybrid.forward_metadata = None
+        linear = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        linear.full_attn_backend = hybrid
+        tbo = TboAttnBackend.__new__(TboAttnBackend)
+        tbo.primary = linear
+        for wrapper in (hybrid, linear, tbo):
+            self.assertIs(wrapper.resolve(ForwardMode.DECODE), decode)
+            self.assertIs(wrapper.resolve(ForwardMode.EXTEND), prefill)
+            for spec_decode in (True, False):
+                hybrid.spec_attn_is_decode = spec_decode
+                self.assertIs(
+                    wrapper.resolve(ForwardMode.TARGET_VERIFY),
+                    decode if spec_decode else prefill,
+                )
         glue = MetadataGlueGraph("cpu")
         with (
             get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0),

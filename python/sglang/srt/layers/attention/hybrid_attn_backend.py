@@ -62,6 +62,9 @@ class HybridAttnBackend(AttentionBackend):
             forward_mode
         )
 
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        return self._select_backend(forward_mode).resolve(forward_mode)
+
     @property
     def supports_ragged_verify_graph(self) -> bool:
         # Ragged verify is TARGET_VERIFY-only; delegate to its executor.
