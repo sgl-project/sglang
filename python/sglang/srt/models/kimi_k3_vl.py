@@ -50,7 +50,6 @@ _SM103_TRITON_MAX_SEQLEN = 1536
 _SM103_FA4_MIN_ATTENTION_WORK = 3_000_000
 
 GridTHW = Tuple[int, int, int]
-SegmentBounds = Tuple[Tuple[int, int], ...]
 
 
 def _resolve_grid_thw_list(
@@ -121,25 +120,19 @@ def sdpa_varlen_attention(
     v: torch.Tensor,
     cu_seqlens: torch.Tensor,
     *,
-    segment_bounds: Optional[SegmentBounds] = None,
+    segment_lengths: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
-    is_single_segment = (
-        len(segment_bounds) == 1
-        if segment_bounds is not None
-        else cu_seqlens.numel() == 2
-    )
-    if is_single_segment:
+    if segment_lengths is None and cu_seqlens.numel() > 2:
+        bounds = cu_seqlens.tolist()
+        segment_lengths = [end - start for start, end in zip(bounds[:-1], bounds[1:])]
+    if segment_lengths is None or len(segment_lengths) == 1:
         out = F.scaled_dot_product_attention(
             q.transpose(0, 1).unsqueeze(0),
             k.transpose(0, 1).unsqueeze(0),
             v.transpose(0, 1).unsqueeze(0),
         )
         return out.squeeze(0).transpose(0, 1).flatten(start_dim=-2)
-    if segment_bounds is None:
-        bounds = cu_seqlens.tolist()
-    else:
-        bounds = (segment_bounds[0][0], *(end for _, end in segment_bounds))
-    return sdpa_packed_segments(q, k, v, bounds).flatten(start_dim=-2)
+    return sdpa_packed_segments(q, k, v, segment_lengths).flatten(start_dim=-2)
 
 
 def get_1d_sincos_pos_embed_from_grid(embed_dim: int, pos: np.ndarray) -> np.ndarray:
@@ -433,7 +426,7 @@ class MoonViTEncoderLayer(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        segment_bounds: SegmentBounds,
+        segment_lengths: Tuple[int, ...],
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
@@ -459,7 +452,7 @@ class MoonViTEncoderLayer(nn.Module):
                 xk,
                 xv,
                 cu_seqlens,
-                segment_bounds=segment_bounds,
+                segment_lengths=segment_lengths,
             )
         else:
             if selected_attention_backend == "flashinfer_cudnn":
@@ -479,7 +472,7 @@ class MoonViTEncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        segment_bounds: SegmentBounds,
+        segment_lengths: Tuple[int, ...],
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
@@ -490,7 +483,7 @@ class MoonViTEncoderLayer(nn.Module):
         hidden_states = self._attention(
             hidden_states,
             cu_seqlens,
-            segment_bounds,
+            segment_lengths,
             rope_freqs_cis,
             forward_metadata,
             use_fused_rope,
@@ -507,7 +500,7 @@ class MoonViTEncoderLayer(nn.Module):
 @dataclass(frozen=True)
 class KimiK3VisionForwardMetadata:
     grid_thw_list: Tuple[GridTHW, ...]
-    segment_bounds: SegmentBounds
+    segment_lengths: Tuple[int, ...]
     rope_freqs_cis: torch.Tensor
     attention: VisionAttentionMetadata
     use_fused_rope: bool
@@ -647,7 +640,7 @@ class MoonViT3dEncoder(nn.Module):
         )
         return KimiK3VisionForwardMetadata(
             grid_thw_list=shapes,
-            segment_bounds=tuple(zip(cumulative_lengths[:-1], cumulative_lengths[1:])),
+            segment_lengths=tuple(t * h * w for t, h, w in shapes),
             rope_freqs_cis=rope_freqs_cis,
             attention=attention,
             use_fused_rope=can_use_fused_qk_complex_rope(
@@ -682,7 +675,7 @@ class MoonViT3dEncoder(nn.Module):
             hidden_states = block(
                 hidden_states,
                 cu_seqlens,
-                forward_metadata.segment_bounds,
+                forward_metadata.segment_lengths,
                 rope_freqs_cis,
                 attention,
                 forward_metadata.use_fused_rope,

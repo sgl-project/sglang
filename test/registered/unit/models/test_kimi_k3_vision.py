@@ -17,22 +17,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
-def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
+def test_kimi_k3_sdpa_reuses_prepared_segment_lengths():
     class SeqlensThatMustNotSync:
         def tolist(self):
-            raise AssertionError("prepared segment bounds must avoid tensor.tolist()")
+            raise AssertionError("prepared segment lengths must avoid tensor.tolist()")
 
     q = torch.randn(4, 1, 8)
     k = torch.randn(4, 1, 8)
     v = torch.randn(4, 1, 8)
-    bounds = ((0, 2), (2, 4))
     expected = sdpa_varlen_attention(q, k, v, torch.tensor([0, 2, 4]))
     actual = sdpa_varlen_attention(
         q,
         k,
         v,
         SeqlensThatMustNotSync(),
-        segment_bounds=bounds,
+        segment_lengths=(2, 2),
     )
 
     assert torch.equal(actual, expected)
