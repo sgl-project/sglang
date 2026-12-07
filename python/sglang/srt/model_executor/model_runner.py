@@ -1281,18 +1281,18 @@ class ModelRunner:
 
             pool = self.token_to_kv_pool
             manager_type = FusedSparseKVCacheManager
-            if pool.sparse_kv_budget_plan.packed_c8:
-                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.c8_manager import (
-                    C8SparseKVCacheManager,
+            if pool.sparse_kv_budget_plan.uses_fp8_kv:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+                    FP8SparseKVCacheManager,
                 )
 
-                manager_type = C8SparseKVCacheManager
+                manager_type = FP8SparseKVCacheManager
             manager = manager_type(
                 self.req_to_token_pool, sparse_topk, index_k_pool=pool
             )
             pool.pd_host_pool = manager.host_pool
-            if pool.sparse_kv_budget_plan.packed_c8:
-                pool.invalidate_packed_request = (
+            if pool.sparse_kv_budget_plan.uses_fp8_kv:
+                pool.invalidate_fp8_kv_request = (
                     manager.resident_pool.invalidate_request
                 )
             self.fused_sparse_kv_manager = manager

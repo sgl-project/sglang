@@ -347,7 +347,7 @@ class DSANPUIndexerMixin:
             and not (self.num_init_tokens or self.num_local_tokens)
             and getattr(backend, "use_fused_sparse_kv", False)
         )
-        use_packed_lim = use_fused_lim and backend.sparse_kv_manager.budget.packed_c8
+        use_fp8_lim = use_fused_lim and backend.sparse_kv_manager.budget.uses_fp8_kv
 
         bs = q_lora.shape[0]
 
@@ -738,7 +738,7 @@ class DSANPUIndexerMixin:
                 metadata = backend.forward_metadata
                 layer_index = layer_id - manager.start_layer
                 scales = {}
-                if use_packed_lim:
+                if use_fp8_lim:
                     query, query_scale = _quantize_npu_indexer_activation(
                         query,
                         pool.indexer_hadamard_128,

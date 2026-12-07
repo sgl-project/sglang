@@ -1,15 +1,15 @@
-"""Packed C8 prefill attention for colocated and mixed A5 serving."""
+"""FP8 KV prefill attention for colocated and mixed serving."""
 
 from __future__ import annotations
 
 import torch
 import torch_npu
 
-from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.c8_manager import (
-    _copy_packed,
+from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+    _copy_fp8_kv_rows,
 )
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-    C8_ROW_BYTES,
+    FP8_KV_ROW_BYTES,
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
@@ -18,7 +18,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
 )
 
 
-def forward_packed_prefill(backend, q, q_rope, layer, batch, topk_indices):
+def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices):
     manager = backend.sparse_kv_manager
     page = manager.page_size
     batch_size = batch.batch_size
@@ -31,7 +31,7 @@ def forward_packed_prefill(backend, q, q_rope, layer, batch, topk_indices):
     starts = counts.cumsum(0) - counts
     row_sizes = counts * page
     packed = torch.zeros(
-        (max(1, total_pages), page, 1, C8_ROW_BYTES),
+        (max(1, total_pages), page, 1, FP8_KV_ROW_BYTES),
         dtype=torch.int8,
         device=q.device,
     )
@@ -43,7 +43,7 @@ def forward_packed_prefill(backend, q, q_rope, layer, batch, topk_indices):
     rows = torch.repeat_interleave(requests, row_sizes, output_size=total_pages * page)
     limits = torch.repeat_interleave(lengths, row_sizes, output_size=total_pages * page)
     if total_pages:
-        _copy_packed(
+        _copy_fp8_kv_rows(
             manager.host_kv_buffer[layer.layer_id - manager.start_layer],
             packed,
             manager.host_source_indices(rows, positions),

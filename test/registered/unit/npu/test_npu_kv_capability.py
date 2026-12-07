@@ -556,8 +556,8 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
                 # An unpacked pool keeps the offload.
                 self._build_kwargs(torch.bfloat16, is_dsa_model=True)
 
-    def test_fused_offload_builds_the_arch35_packed_c8_pool(self):
-        """The real pool builder admits packed C8 only after the fused-mode
+    def test_fused_offload_builds_the_arch35_fp8_kv_pool(self):
+        """The real pool builder admits FP8 KV only after the fused-mode
         predicate validates the model, backend, role and parallel topology."""
         self._use_npu(arch35=True)
         with (
@@ -569,9 +569,9 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
         self.assertTrue(kwargs["kv_capability"].main_kv_packed)
 
-    def test_fused_prefill_and_draft_roles_keep_the_full_packed_c8_pool(self):
+    def test_fused_prefill_and_draft_roles_keep_the_full_fp8_kv_pool(self):
         """Fused offload is target-only: PD-prefill and draft roles resolve no
-        offload mode and retain their full packed C8 token pool."""
+        offload mode and retain their full FP8 KV token pool."""
         self._use_npu(arch35=True)
         with (
             envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
@@ -609,13 +609,13 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             )
 
     def test_fused_offload_still_rejects_the_arch22_int8_record(self):
-        """The new fused packed path is C8/FP8-only; arch22 INT8 remains a
+        """Fused sparse offload uses FP8 KV; arch22 INT8 remains a
         valid full pool but is not a supported sparse-offload payload."""
         self._use_npu(arch35=False)
         with (
             envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
             envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
-            self.assertRaisesRegex(ValueError, "arch35 fp8_e4m3 C8"),
+            self.assertRaisesRegex(ValueError, "arch35 fp8_e4m3 KV"),
         ):
             self._build_kwargs(INT8, is_dsa_model=True, requested="int8")
 
@@ -1141,12 +1141,15 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
             )
 
     def test_fused_lim_keeps_all_requests_on_each_tp_rank(self):
-        for dtype, packed in ((torch.bfloat16, False), (torch.float8_e4m3fn, True)):
+        for dtype, uses_fp8_kv in (
+            (torch.bfloat16, False),
+            (torch.float8_e4m3fn, True),
+        ):
             with self.subTest(dtype=dtype):
                 manager = MagicMock()
-                manager.budget.packed_c8 = packed
+                manager.budget.uses_fp8_kv = uses_fp8_kv
                 manager.start_layer = 0
-                pool = _build_pool(dtype, arch35=packed)
+                pool = _build_pool(dtype, arch35=uses_fp8_kv)
                 result = self._run_indexer(pool, fused_manager=manager)
                 plan = manager.lim_adapter.select.return_value
                 manager.prepare_copy_sfa_plan.assert_called_once_with(plan)
@@ -1154,8 +1157,8 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
                 args = manager.lim_adapter.select.call_args.kwargs
                 self.assertEqual(args["query"].shape[0], 2)
                 self.assertEqual(args["block_table"].shape[0], 2)
-                self.assertEqual("query_scale" in args, packed)
-                self.assertEqual("key_scale" in args, packed)
+                self.assertEqual("query_scale" in args, uses_fp8_kv)
+                self.assertEqual("key_scale" in args, uses_fp8_kv)
 
     def test_indexer_writes_and_reads_bf16_without_quantization(self):
         """A BF16 main KV without an indexer recipe uses the BF16 indexer."""

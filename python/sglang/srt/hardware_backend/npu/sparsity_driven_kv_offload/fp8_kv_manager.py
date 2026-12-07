@@ -1,4 +1,4 @@
-"""Ascend950 packed-C8 payload and quantized LIM adapters."""
+"""FP8 KV offload with quantized LIM and CopySFA on arch35."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import torch
 from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
 
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-    C8_ROW_BYTES,
+    FP8_KV_ROW_BYTES,
 )
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
     LIMDecodeAdapter,
@@ -20,11 +20,11 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import
 from sglang.srt.runtime_context import get_parallel
 
 
-def _copy_packed(source, destination, src, dst, valid):
-    """Copy opaque 656-byte C8 records without interpreting their fields."""
+def _copy_fp8_kv_rows(source, destination, src, dst, valid):
+    """Copy opaque 656-byte FP8 KV records without interpreting their fields."""
     unidex_copy_inplace(
-        source.view(-1, C8_ROW_BYTES),
-        destination.view(-1, C8_ROW_BYTES),
+        source.view(-1, FP8_KV_ROW_BYTES),
+        destination.view(-1, FP8_KV_ROW_BYTES),
         src.reshape(-1).long(),
         dst.reshape(-1).long(),
         valid.reshape(-1),
@@ -36,14 +36,14 @@ def _copy_packed(source, destination, src, dst, valid):
     )
 
 
-class PackedMemFabricKVPool(HostKVPool):
+class FP8MemFabricKVPool(HostKVPool):
     def copy_rows(self, sources, destinations, source_rows, destination_rows, valid):
         (source,), (destination,) = sources, destinations
         if source_rows.numel():
-            _copy_packed(source, destination, source_rows, destination_rows, valid)
+            _copy_fp8_kv_rows(source, destination, source_rows, destination_rows, valid)
 
 
-class C8DecodeAdapter(LIMDecodeAdapter):
+class FP8DecodeAdapter(LIMDecodeAdapter):
     @staticmethod
     def _load_operator():
         try:
@@ -54,7 +54,7 @@ class C8DecodeAdapter(LIMDecodeAdapter):
             torch.ops.npu.fused_quant_lightning_indexer_manage_full_visible.default
         except (ImportError, AttributeError) as error:
             raise RuntimeError(
-                "A5 C8 requires the paired fully visible LIM wheel."
+                "FP8 KV offload on arch35 requires the paired fully visible LIM wheel."
             ) from error
         return operator
 
@@ -93,15 +93,15 @@ class C8DecodeAdapter(LIMDecodeAdapter):
         )
 
 
-class C8SparseKVCacheManager(FusedSparseKVCacheManager):
-    packed_c8 = True
+class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
+    uses_fp8_kv = True
 
     @staticmethod
     def _load_copy_sfa_operator():
         capabilities = getattr(torch.ops.npu, "a5_copy_sfa_capabilities", None)
         if capabilities is None or capabilities().get("resident_source_gather") != 1:
             raise RuntimeError(
-                "A5 C8 requires the paired native-LIM source-gather CopySFA wheel."
+                "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
             )
         try:
             from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
@@ -111,12 +111,12 @@ class C8SparseKVCacheManager(FusedSparseKVCacheManager):
             torch.ops.npu.fused_quant_scatter_copy_sparse_flash_attention_v2.default
         except (ImportError, AttributeError) as error:
             raise RuntimeError(
-                "A5 C8 requires the paired native-LIM source-gather CopySFA wheel."
+                "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
             ) from error
         return operator
 
     def _make_decode_adapter(self):
-        return C8DecodeAdapter(
+        return FP8DecodeAdapter(
             self.budget,
             device=self.device,
             last_prefix=self.resident_pool.last_prefix,
@@ -124,12 +124,12 @@ class C8SparseKVCacheManager(FusedSparseKVCacheManager):
         )
 
     def _init_host_pool(self) -> None:
-        self.host_pool = PackedMemFabricKVPool(
+        self.host_pool = FP8MemFabricKVPool(
             tokens=self.host_token_capacity,
             layers=self.layer_num,
             page_size=self.page_size,
             head_num=1,
-            widths=(C8_ROW_BYTES,),
+            widths=(FP8_KV_ROW_BYTES,),
             dtype=torch.int8,
             device=self.device,
             group=get_parallel().attn_tp_group,
@@ -159,7 +159,9 @@ class C8SparseKVCacheManager(FusedSparseKVCacheManager):
             offload_rows = self.prepare_offload_rows(k.shape[0], forward_batch)
         src, dst, positions, valid = offload_rows
         if self.host_pool.rank == 0:
-            _copy_packed(current, self.host_kv_buffer[layer_index], src, dst, valid)
+            _copy_fp8_kv_rows(
+                current, self.host_kv_buffer[layer_index], src, dst, valid
+            )
         self.host_pool.publish()
 
         if forward_batch.forward_mode.is_extend_without_speculative():
@@ -195,7 +197,7 @@ class C8SparseKVCacheManager(FusedSparseKVCacheManager):
             query_nope.contiguous(),
             query_rope.contiguous(),
             resident_pool.device_k_buffer[layer_index].view(
-                -1, self.page_size, 1, C8_ROW_BYTES
+                -1, self.page_size, 1, FP8_KV_ROW_BYTES
             ),
             self.host_kv_buffer[layer_index],
             self.dev_ptr_list[layer_index],

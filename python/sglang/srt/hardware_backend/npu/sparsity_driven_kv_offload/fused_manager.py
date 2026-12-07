@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 class FusedSparseKVCacheManager:
     host_pool: HostKVPool
-    packed_c8 = False
+    uses_fp8_kv = False
 
     def __init__(
         self,

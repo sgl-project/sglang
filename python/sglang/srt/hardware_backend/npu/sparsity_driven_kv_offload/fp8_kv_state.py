@@ -1,11 +1,11 @@
-"""Move and retract packed C8 payload alongside the rank-local indexer cache."""
+"""Move, snapshot, and restore FP8 KV rows and rank-local indexer state."""
 
 import torch
 
-from .fused_budget import C8_ROW_BYTES
+from .fused_budget import FP8_KV_ROW_BYTES
 
 
-def move_packed_kv(pool, target, source):
+def move_fp8_kv(pool, target, source):
     """Read all sources for a layer before writing overlapping destinations."""
     if source.numel() == 0:
         return
@@ -14,7 +14,7 @@ def move_packed_kv(pool, target, source):
         rows = torch.arange(source.numel(), device=pool.device)
         valid = torch.ones_like(rows, dtype=torch.bool)
         scratch = torch.empty(
-            (source.numel(), 1, C8_ROW_BYTES), dtype=torch.int8, device=pool.device
+            (source.numel(), 1, FP8_KV_ROW_BYTES), dtype=torch.int8, device=pool.device
         )
         for host in host_pool.buffers[0]:
             host_pool.copy_rows((host,), (scratch,), source, rows, valid)
@@ -25,7 +25,7 @@ def move_packed_kv(pool, target, source):
             state[target] = state[source]
 
 
-def snapshot_packed_kv(pool, indices):
+def snapshot_fp8_kv(pool, indices):
     """Include the local index keys and scales only for layers that own them."""
     torch.npu.synchronize()
     host_pool = pool.pd_host_pool
@@ -39,7 +39,9 @@ def snapshot_packed_kv(pool, indices):
             )
             rows = torch.arange(len(selected), device=pool.device)
             packed = torch.empty(
-                (len(selected), 1, C8_ROW_BYTES), dtype=torch.int8, device=pool.device
+                (len(selected), 1, FP8_KV_ROW_BYTES),
+                dtype=torch.int8,
+                device=pool.device,
             )
             host_pool.copy_rows(
                 (host,),
@@ -54,7 +56,7 @@ def snapshot_packed_kv(pool, indices):
     return result
 
 
-def restore_packed_kv(pool, snapshot, indices):
+def restore_fp8_kv(pool, snapshot, indices):
     """Publish the shared payload once and restore indexer state on each rank."""
     torch.npu.synchronize()
     host_pool = pool.pd_host_pool
@@ -69,7 +71,7 @@ def restore_packed_kv(pool, snapshot, indices):
             packed, *saved_states = chunks[start // pool.cpu_offloading_chunk_size]
             if len(saved_states) != len(states):
                 raise ValueError(
-                    "A5 retraction snapshot has unexpected indexer components"
+                    "FP8 KV retraction snapshot has unexpected indexer components"
                 )
             if host_pool.rank == 0:
                 rows = torch.arange(len(selected), device=pool.device)

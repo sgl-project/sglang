@@ -474,13 +474,13 @@ def forward_dsa_prepare_npu(
             if q_event is not None:
                 forward_stream = torch.npu.current_stream()
                 forward_stream.wait_event(q_event)
-                use_packed_copy_sfa = (
+                use_fp8_copy_sfa = (
                     not forward_batch.forward_mode.is_extend_without_speculative()
                     and getattr(backend, "use_fused_sparse_kv", False)
-                    and backend.sparse_kv_manager.budget.packed_c8
+                    and backend.sparse_kv_manager.budget.uses_fp8_kv
                 )
                 # The split and projection below read the auxiliary-stream query.
-                q.record_stream(forward_stream if use_packed_copy_sfa else m.alt_stream)
+                q.record_stream(forward_stream if use_fp8_copy_sfa else m.alt_stream)
         else:
             if (
                 fused_qkv_a_proj_out.shape[0] < 65535

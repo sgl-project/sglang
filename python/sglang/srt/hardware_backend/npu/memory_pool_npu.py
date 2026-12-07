@@ -759,7 +759,7 @@ class NPUMiniMaxSparseKVPool(MiniMaxSparseKVPool):
 class NPUMLATokenToKVPool(MLATokenToKVPool):
     rows_are_dcp_collapsed = False
     pd_host_pool: Optional["HostKVPool"] = None
-    invalidate_packed_request: Callable[[int], None]
+    invalidate_fp8_kv_request: Callable[[int], None]
 
     # Quantization tile of the packed one-byte DSA record, under the name the
     # CUDA DSATokenToKVPool exposes (pool wrappers forward it). The packer,
@@ -858,9 +858,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     128,
                     128,
                 ):
-                    raise ValueError(
-                        "Invalid packed C8 geometry for Ascend PD sparse KV."
-                    )
+                    raise ValueError("Invalid FP8 KV geometry for Ascend PD sparse KV.")
             else:
                 from sgl_kernel_npu.operators.attention.fused_scatter_copy_sparse_flash_attention_split import (
                     validate_pd_split_copy_sfa_layout,
@@ -1214,14 +1212,14 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.pd_host_pool is None or not self.dsa_kv_cache_store_c8:
             return super().move_kv_cache(tgt_loc, src_loc)
 
-        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.a5_pd import (
-            move_packed_kv,
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_state import (
+            move_fp8_kv,
         )
 
         size_limit = self.size + self.page_size
         maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
         maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
-        move_packed_kv(self, tgt_loc.view(-1).long(), src_loc.view(-1).long())
+        move_fp8_kv(self, tgt_loc.view(-1).long(), src_loc.view(-1).long())
 
     def _raise_if_native_kv_cache_disabled(self):
         if (
@@ -1806,11 +1804,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         if self.pd_host_pool is not None and self.dsa_kv_cache_store_c8:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.a5_pd import (
-                snapshot_packed_kv,
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_state import (
+                snapshot_fp8_kv,
             )
 
-            return snapshot_packed_kv(self, indices)
+            return snapshot_fp8_kv(self, indices)
         torch.npu.synchronize()
         snapshot = {
             "kv": self._get_kv_cache_cpu_copy(indices),
@@ -1825,13 +1823,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         if self.pd_host_pool is not None and self.dsa_kv_cache_store_c8:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.a5_pd import (
-                restore_packed_kv,
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_state import (
+                restore_fp8_kv,
             )
 
-            restore_packed_kv(self, kv_cache_cpu, indices)
+            restore_fp8_kv(self, kv_cache_cpu, indices)
             if req_pool_index is not None:
-                self.invalidate_packed_request(int(req_pool_index))
+                self.invalidate_fp8_kv_request(int(req_pool_index))
             return
         torch.npu.synchronize()
         self._load_kv_cache_cpu_copy(kv_cache_cpu["kv"], indices)

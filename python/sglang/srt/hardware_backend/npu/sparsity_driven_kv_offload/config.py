@@ -14,7 +14,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-    C8_ROW_BYTES,
+    FP8_KV_ROW_BYTES,
     MLA_KV_HEAD_NUM,
     BudgetPlan,
     fit_sparse_running_requests,
@@ -253,7 +253,7 @@ def build_sparse_kv_budget_options(
             model_config=model_config
         ),
         kv_bytes_per_token=(
-            C8_ROW_BYTES
+            FP8_KV_ROW_BYTES
             if kv_dtype == torch.float8_e4m3fn
             else MLA_KV_HEAD_NUM
             * (model_config.kv_lora_rank + model_config.qk_rope_head_dim)

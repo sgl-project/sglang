@@ -2528,22 +2528,22 @@ class KVCacheConfigurator:
                 use_mla_backend=self.use_mla_backend,
                 is_draft_worker=self.is_draft_worker,
             )
-            # Fused LIM/Copy-SFA supports only the arch35 FP8 C8 record. Its
+            # Fused LIM/Copy-SFA supports only the arch35 FP8 KV record. Its
             # PD-prefill and draft workers intentionally keep a full KV pool,
             # so their resolved offload mode is None rather than "fused".
             keeps_full_kv = (
                 self.is_draft_worker or get_disagg().disaggregation_mode == "prefill"
             )
-            packed_c8_supported = self.kv_cache_dtype == torch.float8_e4m3fn and (
+            fp8_sparse_kv_supported = self.kv_cache_dtype == torch.float8_e4m3fn and (
                 sparse_kv_offload_mode == "fused"
                 or (sparse_kv_offload_mode is None and keeps_full_kv)
             )
-            if not packed_c8_supported:
+            if not fp8_sparse_kv_supported:
                 requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
                 raise ValueError(
                     f"--kv-cache-dtype {requested} stores the DSA MLA KV as a "
                     "packed quantized record. SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
-                    "supports only the arch35 fp8_e4m3 C8 record with fused "
+                    "supports only the arch35 fp8_e4m3 KV record with fused "
                     "LIM/Copy-SFA; disable sparse KV offload or use "
                     "--kv-cache-dtype bf16."
                 )

@@ -1,4 +1,4 @@
-"""CPU contracts for A5 C8 LIM scale and owner-plan reuse."""
+"""CPU tests for FP8 KV LIM scales and owner-plan reuse."""
 
 import importlib.util
 import sys
@@ -16,7 +16,7 @@ register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
 
 @contextmanager
-def _load_c8_classes(prepare_metadata):
+def _load_fp8_classes(prepare_metadata):
     path = (
         Path(__file__).parents[4]
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
@@ -35,7 +35,7 @@ def _load_c8_classes(prepare_metadata):
             load_fused_lim_operator=Mock(),
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget": SimpleNamespace(
-            C8_ROW_BYTES=656
+            FP8_KV_ROW_BYTES=656
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool": SimpleNamespace(
             HostKVPool=object
@@ -61,7 +61,7 @@ def _load_c8_classes(prepare_metadata):
     loaded = []
     with patch.dict(sys.modules, dependencies):
         try:
-            for name in ("fused_lim", "fused_manager", "c8_manager"):
+            for name in ("fused_lim", "fused_manager", "fp8_kv_manager"):
                 full_name = f"{package}.{name}"
                 spec = importlib.util.spec_from_file_location(
                     full_name, path / f"{name}.py"
@@ -70,7 +70,7 @@ def _load_c8_classes(prepare_metadata):
                 sys.modules[full_name] = module
                 loaded.append(full_name)
                 spec.loader.exec_module(module)
-            yield module.C8DecodeAdapter, module.C8SparseKVCacheManager
+            yield module.FP8DecodeAdapter, module.FP8SparseKVCacheManager
         finally:
             for name in reversed(loaded):
                 sys.modules.pop(name, None)
@@ -106,14 +106,14 @@ def _adapter(adapter_type, batch, width, topk, capacity):
     return adapter
 
 
-def test_c8_lim_reuses_base_metadata_but_consumes_per_layer_scales():
+def test_fp8_lim_reuses_base_metadata_but_consumes_per_layer_scales():
     metadata_calls = []
 
     def prepare_metadata(**kwargs):
         metadata_calls.append(kwargs)
         kwargs["actual_seq_lengths_kv"].copy_(torch.tensor([11, 0]))
 
-    with _load_c8_classes(prepare_metadata) as (adapter_type, manager_type):
+    with _load_fp8_classes(prepare_metadata) as (adapter_type, manager_type):
         batch, width, topk, capacity = 2, 4, 3, 8
         rows = batch * width
         adapter = _adapter(adapter_type, batch, width, topk, capacity)
@@ -160,8 +160,8 @@ def test_c8_lim_reuses_base_metadata_but_consumes_per_layer_scales():
         assert adapter.actual_seq_lengths_kv.tolist() == [11, 0]
 
 
-def test_c8_copy_sfa_consumes_the_explicitly_prepared_plan():
-    with _load_c8_classes(Mock()) as (_, manager_type):
+def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan():
+    with _load_fp8_classes(Mock()) as (_, manager_type):
         batch, width, capacity = 2, 4, 8
         rows = batch * width
         manager = object.__new__(manager_type)
@@ -223,8 +223,8 @@ def test_c8_copy_sfa_consumes_the_explicitly_prepared_plan():
         assert manager._copy_sfa_operator.call_args.kwargs["native_lim_plan"] is True
 
 
-def test_c8_mixed_prefill_invalidates_identity_lim_state_on_the_last_layer():
-    with _load_c8_classes(Mock()) as (_, manager_type):
+def test_fp8_mixed_prefill_invalidates_identity_lim_state_on_the_last_layer():
+    with _load_fp8_classes(Mock()) as (_, manager_type):
         manager = object.__new__(manager_type)
         manager.start_layer = 0
         manager.layer_num = 2

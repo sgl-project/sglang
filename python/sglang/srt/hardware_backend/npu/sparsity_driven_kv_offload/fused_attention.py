@@ -55,12 +55,12 @@ def forward_fused_sparse_kv_offload(
             return torch.nn.functional.pad(result, (0, 0, 0, q.shape[0] - rows))
         return result
 
-    if manager.packed_c8:
-        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.c8_prefill import (
-            forward_packed_prefill,
+    if manager.uses_fp8_kv:
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_prefill_attention import (
+            forward_fp8_prefill_attention,
         )
 
-        return forward_packed_prefill(
+        return forward_fp8_prefill_attention(
             backend, q, q_rope, layer, forward_batch, topk_indices
         )
     actual_q = backend.forward_metadata.actual_seq_lengths_q

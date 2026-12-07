@@ -1,4 +1,4 @@
-"""CPU contracts for A5 publication and mixed-prefill metadata reuse."""
+"""CPU tests for FP8 KV publication and mixed-prefill metadata reuse."""
 
 import importlib.util
 import sys
@@ -39,7 +39,7 @@ def _load_fused_attention(*, cp_enabled=False):
     )
     stubs["sglang.srt.model_executor.forward_mode"].ForwardMode = object
     spec = importlib.util.spec_from_file_location(
-        "a5_fused_attention_test", module_path
+        "fp8_fused_attention_test", module_path
     )
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, stubs):
@@ -111,11 +111,11 @@ def test_publication_rows_are_built_once_per_target_forward():
     manager.lim_adapter.commit_forward.assert_called_once()
 
 
-def test_packed_prefill_dispatches_before_the_generic_cp_path():
+def test_fp8_prefill_dispatches_before_the_generic_cp_path():
     module = _load_fused_attention(cp_enabled=True)
-    packed_prefill = Mock(return_value=torch.empty((2, 1, 512)))
+    fp8_prefill = Mock(return_value=torch.empty((2, 1, 512)))
     manager = SimpleNamespace(
-        packed_c8=True,
+        uses_fp8_kv=True,
         start_layer=0,
         layer_num=1,
         prepare_offload_rows=Mock(
@@ -142,11 +142,11 @@ def test_packed_prefill_dispatches_before_the_generic_cp_path():
         forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
         attn_cp_metadata=object(),
     )
-    c8_prefill = SimpleNamespace(forward_packed_prefill=packed_prefill)
+    fp8_prefill_attention = SimpleNamespace(forward_fp8_prefill_attention=fp8_prefill)
     with patch.dict(
         sys.modules,
         {
-            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.c8_prefill": c8_prefill
+            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_prefill_attention": fp8_prefill_attention
         },
     ):
         result = module.forward_fused_sparse_kv_offload(
@@ -162,18 +162,18 @@ def test_packed_prefill_dispatches_before_the_generic_cp_path():
         )
 
     assert result.shape == (2, 1, 512)
-    packed_prefill.assert_called_once()
+    fp8_prefill.assert_called_once()
     backend.do_cp_balance_attn.assert_not_called()
 
 
 @pytest.fixture
-def packed_prefill():
+def fp8_prefill():
     module_path = (
         Path(__file__).parents[4]
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
-        / "c8_prefill.py"
+        / "fp8_prefill_attention.py"
     )
-    copy_packed = Mock()
+    copy_fp8_kv_rows = Mock()
     quant_attention = Mock(
         side_effect=lambda **kwargs: torch.zeros(
             (kwargs["query"].shape[0], kwargs["query"].shape[1], 512)
@@ -189,14 +189,16 @@ def packed_prefill():
         "torch_npu": SimpleNamespace(
             npu_kv_quant_sparse_flash_attention=quant_attention
         ),
-        "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.c8_manager": SimpleNamespace(
-            _copy_packed=copy_packed
+        "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager": SimpleNamespace(
+            _copy_fp8_kv_rows=copy_fp8_kv_rows
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget": SimpleNamespace(
-            C8_ROW_BYTES=656
+            FP8_KV_ROW_BYTES=656
         ),
     }
-    spec = importlib.util.spec_from_file_location("a5_c8_prefill_test", module_path)
+    spec = importlib.util.spec_from_file_location(
+        "fp8_prefill_attention_test", module_path
+    )
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(module)
@@ -217,13 +219,13 @@ def packed_prefill():
             actual_seq_lengths_q=torch.tensor([1, 2, 999])
         ),
     )
-    return module, backend, quant_attention, copy_packed, shard
+    return module, backend, quant_attention, copy_fp8_kv_rows, shard
 
 
-def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows(
-    packed_prefill,
+def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
+    fp8_prefill,
 ):
-    module, backend, quant_attention, copy_packed, _ = packed_prefill
+    module, backend, quant_attention, copy_fp8_kv_rows, _ = fp8_prefill
     batch = SimpleNamespace(
         batch_size=2,
         req_pool_indices=torch.tensor([1, 2, -1]),
@@ -231,7 +233,7 @@ def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows(
         seq_lens_cpu=torch.tensor([1, 129, 0]),
         extend_seq_lens=torch.tensor([1, 1, 0]),
     )
-    result = module.forward_packed_prefill(
+    result = module.forward_fp8_prefill_attention(
         backend,
         torch.zeros((2, 1, 512)),
         torch.zeros((2, 1, 64)),
@@ -241,17 +243,17 @@ def test_mixed_packed_prefill_builds_one_page_table_for_short_and_long_rows(
     )
 
     assert result.shape == (2, 1, 512)
-    copy_packed.assert_called_once()
+    copy_fp8_kv_rows.assert_called_once()
     kwargs = quant_attention.call_args.kwargs
     assert kwargs["actual_seq_lengths_query"].tolist() == [1, 2]
     assert kwargs["actual_seq_lengths_kv"].tolist() == [1, 129]
     assert kwargs["block_table"].tolist() == [[0, 0], [1, 2]]
 
 
-def test_packed_prefill_uses_rank_local_lengths_for_token_sharded_queries(
-    packed_prefill,
+def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
+    fp8_prefill,
 ):
-    module, backend, quant_attention, _, shard = packed_prefill
+    module, backend, quant_attention, _, shard = fp8_prefill
     # Rank 6 of TP8 owns token 6 of an eight-token prefill and all its heads.
     batch = SimpleNamespace(
         batch_size=1,
@@ -264,7 +266,7 @@ def test_packed_prefill_uses_rank_local_lengths_for_token_sharded_queries(
     shard.dsa_token_shard_cumulative_query_lens.return_value = torch.tensor([1])
     shard.dsa_token_shard_key_lens.return_value = torch.tensor([7])
     indices = torch.tensor([[6, 5, 4]], dtype=torch.int32)
-    result = module.forward_packed_prefill(
+    result = module.forward_fp8_prefill_attention(
         backend,
         torch.zeros((1, 64, 512)),
         torch.zeros((1, 64, 64)),

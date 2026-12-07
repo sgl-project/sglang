@@ -368,10 +368,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             use_mla_backend=kvc.use_mla_backend,
             is_draft_worker=kvc.is_draft_worker,
         )
-        packed_c8_sparse_kv = (
+        fp8_sparse_kv = (
             self._fused_sparse_kv and kvc.kv_cache_dtype == torch.float8_e4m3fn
         )
-        if packed_c8_sparse_kv:
+        if fp8_sparse_kv:
             from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
                 get_sparsity_driven_kv_offload_indexer_layer_count,
             )

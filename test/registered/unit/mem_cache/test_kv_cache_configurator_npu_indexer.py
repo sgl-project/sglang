@@ -39,20 +39,20 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
         ):
             for role in ("prefill", "decode"):
                 disagg.return_value = SimpleNamespace(disaggregation_mode=role)
-                for a5, pp, dcp in (
+                for is_arch35, pp, dcp in (
                     (True, 1, 1),
                     (True, 2, 1),
                     (True, 1, 2),
                     (False, 1, 1),
                 ):
-                    with self.subTest(role=role, a5=a5, pp=pp, dcp=dcp):
-                        arch35.return_value = a5
+                    with self.subTest(role=role, is_arch35=is_arch35, pp=pp, dcp=dcp):
+                        arch35.return_value = is_arch35
                         parallel.return_value = SimpleNamespace(
                             pp_size=pp, attn_dcp_size=dcp
                         )
                         self.assertEqual(
                             kcc._should_elide_dsa_index_k(is_draft_worker=False),
-                            a5 and pp == dcp == 1,
+                            is_arch35 and pp == dcp == 1,
                         )
                         self.assertFalse(
                             kcc._should_elide_dsa_index_k(is_draft_worker=True)
