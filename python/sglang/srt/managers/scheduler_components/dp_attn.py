@@ -506,10 +506,14 @@ def _local_prefill_cuda_graph_vote(
         num_tokens = local_batch.batch_size()
         input_embeds = None
         replace_embeds = None
-        # Every converted row carries its context as prefix; a runner that
-        # replays only prefix-free batches must vote eager here, not split from
-        # its peers at forward time.
-        prefix_lens = local_batch.decode_to_extend_prefix_lens()
+        # Converted rows carry their context as prefix. A runner whose captured
+        # MHA companion refuses prefixes must vote eager here, not split from
+        # its peers at forward time; no other check reads them on this path.
+        prefix_lens = (
+            local_batch.decode_to_extend_prefix_lens()
+            if prefill_graph_runner.captured_mha_companion
+            else None
+        )
         return_logprob = False
     else:
         return False

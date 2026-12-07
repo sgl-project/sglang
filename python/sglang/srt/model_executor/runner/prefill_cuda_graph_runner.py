@@ -42,9 +42,10 @@ import dataclasses
 import inspect
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -170,9 +171,9 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
-    PrefillAttentionState,
     prefill_graph_scope,
     record_prefill_attention_breaks,
+    replay_prefill_attention_breaks,
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
@@ -415,15 +416,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
-    # Distinct states BCG capture saw at its eager attention breaks.
-    _captured_attn_states: frozenset[PrefillAttentionState] = frozenset()
+    # The eager attention breaks BCG capture saw, per graph.
+    _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
+    # Graphs where one layer broke in different states; they stay eager.
+    _ambiguous_attention_shapes: frozenset[ShapeKey] = frozenset()
     _captured_mha_companion = False
     dllm_attention = None
 
     @property
-    def _breakable_attn_state(self) -> Optional[PrefillAttentionState]:
-        states = self._captured_attn_states
-        return next(iter(states)) if len(states) == 1 else None
+    def captured_mha_companion(self) -> bool:
+        """Whether BCG capture took the MHA companion, whose prefix pass is
+        per-batch Python that a replay skips: prefix batches then run eagerly."""
+        return self._captured_mha_companion
 
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
@@ -1599,11 +1603,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if has_bidir_blocks:
             return False
-        # One replay restore cannot serve breaks captured in different states.
-        if len(self._captured_attn_states) > 1:
-            return False
-        # A captured MHA companion break is prefix-free; the prefix pass is
-        # per-batch Python that a replay skips.
+        # Per runner, not per graph: this reads the rank's own prefix, and
+        # under a captured DP gather every rank replays the peers' max bucket,
+        # which this rank's vote cannot see.
         if (
             self._captured_mha_companion
             and prefix_lens is not None
@@ -1631,7 +1633,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ):
                 return False
         if num_tokens is None:
-            return True
+            return not self._ambiguous_attention_shapes
         if num_tokens > self.max_num_tokens:
             return False
         # No exact-shape check: load_batch bucket-pads; only reject
@@ -1641,6 +1643,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if (
             not is_below_minimum_capture
             and padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
+        ):
+            return False
+        # CP picks its own replay bucket, so there every graph counts.
+        if self._ambiguous_attention_shapes and (
+            getattr(self, "enable_cp_bcg_capture", False)
+            or ShapeKey(size=padded_num_tokens) in self._ambiguous_attention_shapes
         ):
             return False
         return True
@@ -1943,6 +1951,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
+        self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
         try:
@@ -1951,34 +1960,48 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
                     self.stream = graph_capture_context.stream
-                    with (
-                        self.backend.capture_session(self.stream),
-                        record_prefill_attention_breaks() as attn_breaks,
-                    ):
+                    with self.backend.capture_session(self.stream):
                         self._capture_one_stream()
         finally:
             dp_flags.capturing_prefill_graph = False
         if self._is_breakable_backend:
-            self._publish_attention_breaks(attn_breaks)
+            self._publish_attention_breaks()
         if dp_flags.prefill_graph_has_dp_gather:
             logger.info(
                 "Prefill CUDA graph captured a DP gather/scatter; "
                 "DP ranks will replay a shared MAX_LEN bucket."
             )
 
-    def _publish_attention_breaks(self, breaks: PrefillAttentionBreaks) -> None:
-        self._captured_attn_states = frozenset(breaks.states)
-        self._captured_mha_companion = any(
-            layer in breaks.layers
+    def _publish_attention_breaks(self) -> None:
+        all_breaks = list(self._attention_breaks.values())
+        self._ambiguous_attention_shapes = frozenset(
+            shape_key
+            for shape_key, breaks in self._attention_breaks.items()
+            if breaks.ambiguous_layers
+        )
+        companion_layers = [
+            layer
             for layer in self.mha_companion_layers
             if layer is not None
-        )
-        if len(breaks.states) > 1:
+            and any(layer in breaks.states for breaks in all_breaks)
+        ]
+        self._captured_mha_companion = bool(companion_layers)
+        if self._ambiguous_attention_shapes:
             logger.warning(
-                "Breakable prefill graph captured attention breaks in %d different "
-                "batch states, so prefill runs eagerly: %s",
-                len(breaks.states),
-                list(breaks.states),
+                "Breakable prefill graphs of token shapes %s had an attention "
+                "layer break in different batch states, so those shapes run "
+                "eagerly.",
+                sorted(
+                    shape_key.size for shape_key in self._ambiguous_attention_shapes
+                ),
+            )
+        if companion_layers:
+            logger.info(
+                "Breakable prefill capture took the MHA companion at %d attention "
+                "layers (%s); batches with a cached prefix run eagerly, because "
+                "the companion's prefix pass is not captured.",
+                len(companion_layers),
+                type(self.model_runner.attn_backend).__name__,
             )
 
     def _capture_one_stream(self) -> None:
@@ -2181,18 +2204,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 post_warmup_hook()
         else:
             post_warmup_hook = getattr(attn_backend, "on_after_cuda_graph_warmup", None)
-        self.backend.capture_one(
-            shape_key,
-            run_once,
-            # DP padding can install capture-only tensors on this dummy batch;
-            # BCG retains it so their recorded addresses remain valid.
-            capture_inputs=(
-                forward_batch
-                if forward_batch.global_num_tokens_gpu is not None
-                else None
-            ),
-            post_warmup_hook=post_warmup_hook,
-        )
+        with (
+            record_prefill_attention_breaks()
+            if self._is_breakable_backend
+            else nullcontext()
+        ) as attn_breaks:
+            self.backend.capture_one(
+                shape_key,
+                run_once,
+                # DP padding can install capture-only tensors on this dummy batch;
+                # BCG retains it so their recorded addresses remain valid.
+                capture_inputs=(
+                    forward_batch
+                    if forward_batch.global_num_tokens_gpu is not None
+                    else None
+                ),
+                post_warmup_hook=post_warmup_hook,
+            )
+        if attn_breaks is not None:
+            self._attention_breaks = {**self._attention_breaks, shape_key: attn_breaks}
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
@@ -2421,10 +2451,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch.next_token_logits_buffer
             )
 
-        attn_state = self._breakable_attn_state
-        if attn_state is not None:
-            attn_state.apply(static_forward_batch)
-
         # Under Breakable / Full, copy serving-time values into the static
         # buffers so the addresses captured segments hold stay live with
         # current data.
@@ -2584,7 +2610,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            with replay_prefill_attention_breaks(self._attention_breaks.get(shape_key)):
+                hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 

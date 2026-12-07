@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,6 +37,8 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
     PrefillAttentionState,
+    note_prefill_attention_break,
+    restore_prefill_attention_state,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
@@ -408,36 +411,148 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertIs(static_batch.input_candidate_selectors, selectors)
         self.assertEqual(static_batch.token_ids_logprobs, [[7]])
 
-    def test_breakable_capture_detects_mha_companion_breaks(self):
-        """Prefix gating follows the layers that broke, not the fields they set."""
-        mla, mha = object(), object()
-        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
-        runner.mha_companion_layers = [None, mha]
-        for broken_layers, expected in (({mla}, False), ({mla, mha}, True)):
-            runner._publish_attention_breaks(
-                PrefillAttentionBreaks(
-                    states={PrefillAttentionState()}, layers=broken_layers
-                )
-            )
-            self.assertIs(runner._captured_mha_companion, expected)
-            self.assertEqual(runner._breakable_attn_state, PrefillAttentionState())
+    @staticmethod
+    def _state_batch(state):
+        batch = SimpleNamespace(
+            mha_one_shot=state.mha_one_shot,
+            mha_return_lse=state.mha_return_lse,
+            attn_attend_prefix_cache=state.attn_attend_prefix_cache,
+        )
+        batch.set_attn_attend_prefix_cache = lambda value: setattr(
+            batch, "attn_attend_prefix_cache", value
+        )
+        return batch
 
-    def test_breakable_replay_restores_the_captured_attention_state(self):
-        """Replay sees exactly the captured state: none for MLA, MHA's for MHA."""
+    def test_breakable_capture_records_attention_breaks_per_graph(self):
+        """Each graph keeps the state its own breaks saw, so graphs captured in
+        different states all stay replayable."""
+        layer = object()
         mha = PrefillAttentionState(
             mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
         )
-        for captured, expected in (
-            ((), PrefillAttentionState()),
-            ({PrefillAttentionState()}, PrefillAttentionState()),
-            ({mha}, mha),
-        ):
-            runner = _load_batch_runner(SimpleNamespace())
-            runner._captured_attn_states = frozenset(captured)
+        state_by_size = {8: mha, 16: PrefillAttentionState()}
 
-            static_batch, _ = runner.load_batch(_three_token_extend(runner))
+        def capture_one(shape_key, run_once, **_kwargs):
+            batch = self._state_batch(state_by_size[shape_key.size])
+            # The warmup forward and the capture pass both break here.
+            for _ in range(2):
+                note_prefill_attention_break(layer, batch)
 
-            self.assertEqual(PrefillAttentionState.of(static_batch), expected)
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.capture_prepare = lambda _num_tokens: (
+            SimpleNamespace(lora_ids=None, global_num_tokens_gpu=None),
+            None,
+        )
+        runner._prepare_model_for_capture_batch = lambda _batch: None
+        runner._init_forward_metadata_for_capture = lambda *_args: None
+        runner.enable_cp_bcg_capture = False
+        runner._is_full_backend = False
+        runner._is_breakable_backend = True
+        runner.model_runner = SimpleNamespace(
+            req_to_token_pool=None,
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(part_view=lambda _part: None)
+            ),
+        )
+        runner.backend = SimpleNamespace(capture_one=capture_one)
+        runner.mha_companion_layers = []
+
+        for size in state_by_size:
+            runner.capture_one_shape(size)
+        runner._publish_attention_breaks()
+
+        self.assertEqual(
+            {
+                key.size: breaks.states
+                for key, breaks in runner._attention_breaks.items()
+            },
+            {size: {layer: state} for size, state in state_by_size.items()},
+        )
+        self.assertEqual(runner._ambiguous_attention_shapes, frozenset())
+
+    def test_breakable_capture_flags_only_ambiguous_graphs_and_the_companion(self):
+        """A graph where one layer broke in two states stays eager alone; a
+        captured MHA companion break, in any graph, refuses prefix replays and
+        says so once."""
+        mla_layer, mha_layer = object(), object()
+        mla, mha = PrefillAttentionState(), PrefillAttentionState(mha_one_shot=True)
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.mha_companion_layers = [None, mha_layer]
+        runner.model_runner = SimpleNamespace(attn_backend=_FakeAttentionBackend())
+        runner._attention_breaks = {
+            ShapeKey(size=8): PrefillAttentionBreaks(states={mla_layer: mla}),
+            ShapeKey(size=16): PrefillAttentionBreaks(
+                states={mla_layer: mla}, ambiguous_layers={mla_layer}
+            ),
+        }
+        with self.assertLogs(runner_module.logger, "WARNING") as logs:
+            runner._publish_attention_breaks()
+        self.assertEqual(runner._ambiguous_attention_shapes, {ShapeKey(size=16)})
+        self.assertFalse(runner.captured_mha_companion)
+        self.assertIn("[16]", logs.output[0])
+
+        runner._attention_breaks = {
+            ShapeKey(size=8): PrefillAttentionBreaks(states={mla_layer: mla}),
+            ShapeKey(size=16): PrefillAttentionBreaks(
+                states={mla_layer: mla, mha_layer: mha}
+            ),
+        }
+        with self.assertLogs(runner_module.logger, "INFO") as logs:
+            runner._publish_attention_breaks()
+        self.assertEqual(runner._ambiguous_attention_shapes, frozenset())
+        self.assertTrue(runner.captured_mha_companion)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("MHA companion at 1 attention layers", logs.output[0])
+        self.assertIn("_FakeAttentionBackend", logs.output[0])
+
+    def test_breakable_replay_restores_its_own_graph_state_at_each_break(self):
+        """load_batch no longer writes the attention fields; each replayed break
+        restores the state its graph captured, so graphs with different states
+        share one static batch."""
+        layer = object()
+        mha = PrefillAttentionState(
+            mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
+        )
+        seen = []
+
+        def replay(shape_key, static_batch, **_kwargs):
+            restore_prefill_attention_state(layer, static_batch)
+            seen.append(PrefillAttentionState.of(static_batch))
+
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._is_full_backend = False
+        runner.is_dsv41_model = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._use_draft_input_embeds = False
+        runner._input_embeds_arg_idx = None
+        runner.buffer_registry = SimpleNamespace(has_slot=lambda _name: False)
+        runner.backend = SimpleNamespace(replay=replay)
+        runner.layer_model = SimpleNamespace(forward=None)
+        runner.model_runner = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=True),
+            model=SimpleNamespace(
+                forward=lambda *_args, **_kwargs: runner.layer_model.forward()
+            ),
+        )
+        runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
+        runner._attention_breaks = {
+            ShapeKey(size=8): PrefillAttentionBreaks(states={layer: mha}),
+            ShapeKey(size=16): PrefillAttentionBreaks(
+                states={layer: PrefillAttentionState()}
+            ),
+        }
+        static_batch = self._state_batch(PrefillAttentionState())
+        static_batch.input_ids = static_batch.positions = None
+        static_batch.mm_input_embeds = None
+        for size in (8, 16, 8):
+            runner._execute_body_capture(
+                static_batch,
+                static_batch,
+                static_num_tokens=size,
+                raw_num_tokens=size,
+                shape_key=ShapeKey(size=size),
+            )
+        self.assertEqual(seen, [mha, PrefillAttentionState(), mha])
 
     def test_prefix_chunk_capacity_is_aggregate_and_can_be_overridden(self):
         graph_config = SimpleNamespace(

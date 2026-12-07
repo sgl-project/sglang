@@ -412,7 +412,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._captured_attn_metadata_max_bs = 2
         runner.prefer_eager_mixed_prefill = False
         runner.prefill_backend_name = Backend.BREAKABLE
-        runner._captured_attn_states = frozenset()
+        runner._ambiguous_attention_shapes = frozenset()
         runner._captured_mha_companion = False
         runner._has_uncapturable_chunked_prefix.return_value = False
         runner.max_num_tokens = 64
@@ -456,7 +456,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         replays only prefix-free batches. The vote used to judge a decode batch
         with no prefix, so this rank voted to replay and, once converted to a
         prefix-carrying extend, ran eager at forward time while its peers
-        replayed."""
+        replayed. Other runners never read the prefix, so the vote does not
+        build it on their scheduler hot path."""
         runner_cls = dp_attn.PrefillCudaGraphRunner
         runner = Mock(spec=runner_cls)
         runner.enable_lora = False
@@ -467,7 +468,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._is_full_backend = False
         runner._captured_attn_metadata_max_bs = None
         runner.prefer_eager_mixed_prefill = False
-        runner._captured_attn_states = frozenset({object()})
+        runner._ambiguous_attention_shapes = frozenset()
         runner._has_uncapturable_chunked_prefix.return_value = False
         runner.capture_hidden_mode = None
         runner.max_num_tokens = 64
@@ -483,11 +484,12 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             has_grammar=False,
             multimodal_inputs=None,
             reqs=[SimpleNamespace(beam_group=None), SimpleNamespace(beam_group=None)],
-            decode_to_extend_prefix_lens=lambda: [4, 6],
+            decode_to_extend_prefix_lens=Mock(return_value=[4, 6]),
         )
 
         def vote(companion):
             runner._captured_mha_companion = companion
+            runner.captured_mha_companion = companion
             with (
                 patch.object(
                     dp_attn,
@@ -520,10 +522,13 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                 )
 
         self.assertFalse(vote(companion=True))
-        self.assertTrue(vote(companion=False))
         self.assertEqual(
             runner.can_replay_locally.call_args.kwargs["prefix_lens"], [4, 6]
         )
+        batch.decode_to_extend_prefix_lens.reset_mock()
+        self.assertTrue(vote(companion=False))
+        batch.decode_to_extend_prefix_lens.assert_not_called()
+        self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
 
 
 # The ring path (2), primes, an even non-power-of-two, and two powers of two

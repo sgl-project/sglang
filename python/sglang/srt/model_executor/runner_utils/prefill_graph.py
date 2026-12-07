@@ -93,29 +93,64 @@ class PrefillAttentionState(msgspec.Struct, frozen=True):
 
 
 class PrefillAttentionBreaks(msgspec.Struct):
-    """Distinct batch states and attention layers seen at eager breaks."""
+    """The state each attention layer's eager break saw while one prefill graph
+    was captured; replaying that graph restores it at the layer's break."""
 
-    states: set[PrefillAttentionState] = set()
-    layers: set[object] = set()
+    states: dict[object, PrefillAttentionState] = {}
+    # Layers whose breaks saw more than one state. A replay cannot tell which
+    # one a break needs, so the graph does not replay.
+    ambiguous_layers: set[object] = set()
+
+    def note(self, layer: object, state: PrefillAttentionState) -> None:
+        if self.states.setdefault(layer, state) != state:
+            self.ambiguous_layers.add(layer)
 
 
-_attention_breaks: ContextVar[PrefillAttentionBreaks | None] = ContextVar(
-    "prefill_attention_breaks", default=None
+_recorded_breaks: ContextVar[PrefillAttentionBreaks | None] = ContextVar(
+    "recorded_prefill_attention_breaks", default=None
+)
+_replayed_breaks: ContextVar[PrefillAttentionBreaks | None] = ContextVar(
+    "replayed_prefill_attention_breaks", default=None
 )
 
 
 @contextmanager
 def record_prefill_attention_breaks() -> Iterator[PrefillAttentionBreaks]:
+    """Record the attention breaks of one prefill graph's capture."""
     breaks = PrefillAttentionBreaks()
-    reset_token = _attention_breaks.set(breaks)
+    reset_token = _recorded_breaks.set(breaks)
     try:
         yield breaks
     finally:
-        _attention_breaks.reset(reset_token)
+        _recorded_breaks.reset(reset_token)
+
+
+@contextmanager
+def replay_prefill_attention_breaks(
+    breaks: PrefillAttentionBreaks | None,
+) -> Iterator[None]:
+    """Let each attention break of this replay restore its captured state."""
+    reset_token = _replayed_breaks.set(breaks)
+    try:
+        yield
+    finally:
+        _replayed_breaks.reset(reset_token)
 
 
 def note_prefill_attention_break(layer: object, forward_batch: "ForwardBatch") -> None:
-    breaks = _attention_breaks.get()
+    """Capture side: runs in the layer's forward, which a replay skips."""
+    breaks = _recorded_breaks.get()
     if breaks is not None:
-        breaks.states.add(PrefillAttentionState.of(forward_batch))
-        breaks.layers.add(layer)
+        breaks.note(layer, PrefillAttentionState.of(forward_batch))
+
+
+def restore_prefill_attention_state(
+    layer: object, forward_batch: "ForwardBatch"
+) -> None:
+    """Replay side: runs first in the eager break body, which a replay reruns."""
+    breaks = _replayed_breaks.get()
+    if breaks is None:
+        return
+    state = breaks.states.get(layer)
+    if state is not None and state != PrefillAttentionState.of(forward_batch):
+        state.apply(forward_batch)
