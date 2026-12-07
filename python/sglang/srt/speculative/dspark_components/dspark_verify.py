@@ -37,7 +37,10 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
+from sglang.srt.distributed.parallel_state import (
+    get_lm_head_vp_group,
+    lm_head_vp_spans_dp,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.nvlink_vocab_gather import (
@@ -52,7 +55,6 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -324,10 +326,7 @@ class TargetVerifyExecutor:
             is_verify=True,
         )
         vp_group = get_lm_head_vp_group()
-        parallel = get_parallel()
-        if vp_group is None or not (
-            parallel.attn_dp_size > 1 and vp_group.world_size > parallel.attn_tp_size
-        ):
+        if vp_group is None or not lm_head_vp_spans_dp():
             return
         vp_size = vp_group.world_size
         logits_output = target_out.logits_output if target_out is not None else None

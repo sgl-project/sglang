@@ -9,7 +9,10 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
+from sglang.srt.distributed.parallel_state import (
+    get_lm_head_vp_group,
+    lm_head_vp_spans_dp,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -447,27 +450,26 @@ class DSparkWorkerV2(BaseSpecWorker):
             and draft_lm_head.tp_group is vp_group
         )
         self._lm_head_vp_group = vp_group if uses_vp_lm_head else None
-        parallel = get_parallel()
-        self._vp_spans_dp = (
-            self._lm_head_vp_group is not None
-            and parallel.attn_dp_size > 1
-            and self._lm_head_vp_group.world_size > parallel.attn_tp_size
-        )
+        self._vp_spans_dp = self._lm_head_vp_group is not None and lm_head_vp_spans_dp()
         if self._vp_spans_dp:
+            disagg_mode = get_disagg().disaggregation_mode
             if (
-                parallel.attn_tp_size != 1
+                get_parallel().attn_tp_size != 1
                 or not self._draft_is_moe
                 or not self._decode_graph_allowed
                 or not envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
                 or self._acceptance_estimator is not None
                 or markov_head is None
                 or markov_head.vocab_shard is None
+                or (
+                    self.enable_dp_spec_prefill_coordination and disagg_mode != "decode"
+                )
             ):
                 raise ValueError(
                     "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark requires "
                     "attn_tp_size == 1, an MoE draft model with vocab-sharded markov_head, "
-                    "decode CUDA graphs, SGLANG_DSPARK_FOLDED_PROPOSAL=1, and no online "
-                    "acceptance estimator."
+                    "decode CUDA graphs, SGLANG_DSPARK_FOLDED_PROPOSAL=1, no online "
+                    "acceptance estimator, and no colocated DP spec prefill coordination."
                 )
         self._sharded_accept = (
             (is_hip() or self._lm_head_vp_group is not None)
@@ -1100,6 +1102,113 @@ class DSparkWorkerV2(BaseSpecWorker):
             after=self._verify_inputs_ready,
         )
 
+    def _vp_verify_needs_full_logits(
+        self,
+        *,
+        batch: ScheduleBatch,
+        sampling_info: SamplingBatchInfo,
+        run_compact: bool,
+    ) -> bool:
+        facts = sampling_info.facts
+        return (
+            not self._sharded_accept
+            or batch.sampling_info.facts.edits_logits
+            or facts.edits_logits
+            or facts.all_greedy
+            or facts.any_greedy
+            or facts.truncates
+            or self._verify_executor._block_verification
+            or batch.return_logprob
+            or sampling_info.sampling_mask_batch_indices is not None
+            or run_compact
+        )
+
+    def _resolve_vp_verify_logits(
+        self,
+        *,
+        batch: ScheduleBatch,
+        bs: int,
+        sampling_info: SamplingBatchInfo,
+        run_compact: bool,
+        proposal,
+        draft_block: DraftBlockResult,
+        logits_output,
+    ) -> tuple[bool, DraftBlockResult]:
+        vp_group = self._lm_head_vp_group
+        if vp_group is None:
+            return False, draft_block
+        shard = logits_output.next_token_logits_vocab_shard
+        needs_full = self._vp_verify_needs_full_logits(
+            batch=batch, sampling_info=sampling_info, run_compact=run_compact
+        )
+        if not self._vp_spans_dp:
+            if shard is not None and needs_full:
+                logits_output.next_token_logits = vp_group.all_gather(
+                    logits_output.next_token_logits, dim=-1
+                )[:, : shard.vocab_size].float()
+                logits_output.next_token_logits_vocab_shard = None
+            return False, draft_block
+
+        has_draft_vp = (
+            draft_block.vp_stacked_bsg > 0 and draft_block.corrected_logits is not None
+        )
+        if shard is None and not has_draft_vp:
+            return False, draft_block
+
+        bsg = (
+            logits_output.next_token_logits.shape[0]
+            // (vp_group.world_size * self.verify_num_draft_tokens)
+            if shard is not None
+            else 0
+        )
+        local_can_vp_sharded = (
+            shard is not None
+            and proposal.folded
+            and draft_block.vp_stacked_bsg == bsg
+            and not needs_full
+        )
+        use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
+            vp_group,
+            can_vp_sharded=local_can_vp_sharded,
+            need_draft_fallback=has_draft_vp and not sampling_info.facts.all_greedy,
+        )
+        if not use_vp_sharded and shard is not None:
+            logits_output.next_token_logits = vp_all_to_all_logits(
+                vp_group,
+                logits_output.next_token_logits,
+                local_num_tokens=bs * self.verify_num_draft_tokens,
+                max_num_tokens=bsg * self.verify_num_draft_tokens,
+                vocab_size=shard.vocab_size,
+            ).float()
+            logits_output.next_token_logits_vocab_shard = None
+        if gather_draft_fallback and has_draft_vp:
+            draft_bsg = draft_block.vp_stacked_bsg
+            draft_vocab = (
+                shard.vocab_size
+                if shard is not None
+                else int(self.draft_model.lm_head.org_vocab_size)
+            )
+            draft_full = vp_all_to_all_logits(
+                vp_group,
+                draft_block.corrected_logits.reshape(
+                    vp_group.world_size * draft_bsg * self.gamma, -1
+                ),
+                local_num_tokens=bs * self.gamma,
+                max_num_tokens=draft_bsg * self.gamma,
+                vocab_size=draft_vocab,
+            ).view(bs, self.gamma, draft_vocab)
+            draft_block = DraftBlockResult(
+                draft_tokens=draft_block.draft_tokens,
+                corrected_logits=draft_full,
+                greedy_mask=draft_block.greedy_mask,
+                temperatures=draft_block.temperatures,
+                greedy_draft=draft_block.greedy_draft,
+                vocab_shard=None,
+                noise=None,
+                vp_stacked_bsg=0,
+            )
+        return use_vp_sharded, draft_block
+
     def _forward_decode(
         self,
         batch: ScheduleBatch,
@@ -1332,94 +1441,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
-        use_vp_sharded = False
-        if self._lm_head_vp_group is not None:
-            vp_group = self._lm_head_vp_group
-            shard = logits_output.next_token_logits_vocab_shard
-            if self._vp_spans_dp:
-                has_draft_vp = (
-                    draft_block.vp_stacked_bsg > 0
-                    and draft_block.corrected_logits is not None
-                )
-                if shard is not None or has_draft_vp:
-                    bsg = (
-                        logits_output.next_token_logits.shape[0]
-                        // (vp_group.world_size * self.verify_num_draft_tokens)
-                        if shard is not None
-                        else 0
-                    )
-                    local_can_vp_sharded = (
-                        shard is not None
-                        and self._sharded_accept
-                        and proposal.folded
-                        and draft_block.vp_stacked_bsg == bsg
-                        and not facts.edits_logits
-                        and not sampling_info.facts.all_greedy
-                        and not sampling_info.facts.any_greedy
-                        and not sampling_info.facts.truncates
-                        and not self._verify_executor._block_verification
-                        and not batch.return_logprob
-                        and sampling_info.sampling_mask_batch_indices is None
-                        and not run_compact
-                    )
-                    local_need_draft_fallback = (
-                        has_draft_vp and not sampling_info.facts.all_greedy
-                    )
-                    use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
-                        vp_group,
-                        can_vp_sharded=local_can_vp_sharded,
-                        need_draft_fallback=local_need_draft_fallback,
-                    )
-                    if not use_vp_sharded and shard is not None:
-                        logits_output.next_token_logits = vp_all_to_all_logits(
-                            vp_group,
-                            logits_output.next_token_logits,
-                            local_num_tokens=bs * self.verify_num_draft_tokens,
-                            max_num_tokens=bsg * self.verify_num_draft_tokens,
-                            vocab_size=shard.vocab_size,
-                        ).float()
-                        logits_output.next_token_logits_vocab_shard = None
-                    if gather_draft_fallback and has_draft_vp:
-                        draft_bsg = draft_block.vp_stacked_bsg
-                        draft_vocab = (
-                            shard.vocab_size
-                            if shard is not None
-                            else int(self.draft_model.lm_head.org_vocab_size)
-                        )
-                        draft_full = vp_all_to_all_logits(
-                            vp_group,
-                            draft_block.corrected_logits.reshape(
-                                vp_group.world_size * draft_bsg * self.gamma, -1
-                            ),
-                            local_num_tokens=bs * self.gamma,
-                            max_num_tokens=draft_bsg * self.gamma,
-                            vocab_size=draft_vocab,
-                        ).view(bs, self.gamma, draft_vocab)
-                        draft_block = DraftBlockResult(
-                            draft_tokens=draft_block.draft_tokens,
-                            corrected_logits=draft_full,
-                            greedy_mask=draft_block.greedy_mask,
-                            temperatures=draft_block.temperatures,
-                            greedy_draft=draft_block.greedy_draft,
-                            vocab_shard=None,
-                            noise=None,
-                            vp_stacked_bsg=0,
-                        )
-            elif shard is not None and (
-                not self._sharded_accept
-                or facts.edits_logits
-                or sampling_info.facts.all_greedy
-                or sampling_info.facts.any_greedy
-                or sampling_info.facts.truncates
-                or self._verify_executor._block_verification
-                or batch.return_logprob
-                or sampling_info.sampling_mask_batch_indices is not None
-                or run_compact
-            ):
-                logits_output.next_token_logits = vp_group.all_gather(
-                    logits_output.next_token_logits, dim=-1
-                )[:, : shard.vocab_size].float()
-                logits_output.next_token_logits_vocab_shard = None
+        use_vp_sharded, draft_block = self._resolve_vp_verify_logits(
+            batch=batch,
+            bs=bs,
+            sampling_info=sampling_info,
+            run_compact=run_compact,
+            proposal=proposal,
+            draft_block=draft_block,
+            logits_output=logits_output,
+        )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(

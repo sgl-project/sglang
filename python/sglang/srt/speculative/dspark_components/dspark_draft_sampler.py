@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
+from sglang.srt.distributed.parallel_state import (
+    get_lm_head_vp_group,
+    lm_head_vp_spans_dp,
+)
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
@@ -18,7 +21,6 @@ from sglang.srt.layers.nvlink_vocab_gather import (
     vp_hidden_all_gather,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -111,14 +113,12 @@ class DsparkDraftSampler:
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
         vp_group = get_lm_head_vp_group()
-        parallel = get_parallel()
         lm_head = self.model.lm_head
         self._vp_group = (
             vp_group
             if (
                 vp_group is not None
-                and parallel.attn_dp_size > 1
-                and vp_group.world_size > parallel.attn_tp_size
+                and lm_head_vp_spans_dp()
                 and isinstance(lm_head, VocabParallelEmbedding)
                 and lm_head.tp_group is vp_group
                 and self.markov_head is not None

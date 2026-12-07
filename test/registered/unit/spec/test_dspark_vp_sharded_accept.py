@@ -1,5 +1,6 @@
 import threading
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -63,27 +64,35 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
 
     def test_vp_group_verify_plan(self):
         class _FakeGroup:
-            def __init__(self, rows: list[list[int]]):
-                self.world_size, self.cpu_group, self._rows = len(rows), None, rows
+            def __init__(self, world_size: int):
+                self.world_size = world_size
+                self.cpu_group = object()
 
-            def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
-                return torch.tensor(self._rows, dtype=x.dtype, device=x.device)
-
-        # Row encoding: [cannot_vp_sharded, need_draft_fallback].
+        # Peer rows: [cannot_vp_sharded, need_draft_fallback].
         cases = [
-            ([[0, 1], [0, 0]], True, True, (True, False)),
+            ([[0, 0]], True, True, (True, False)),
+            ([[1, 0]], False, False, (False, False)),
+            ([[0, 1], [1, 0]], True, True, (False, True)),
             ([[1, 0], [0, 0]], False, False, (False, False)),
-            ([[1, 0], [0, 1]], False, False, (False, True)),
         ]
-        for rows, can_vp, need_draft, expected in cases:
-            self.assertEqual(
-                vp_group_verify_plan(
-                    _FakeGroup(rows),
-                    can_vp_sharded=can_vp,
-                    need_draft_fallback=need_draft,
-                ),
-                expected,
-            )
+        for peer_rows, can_vp, need_draft, expected in cases:
+            group = _FakeGroup(len(peer_rows) + 1)
+
+            def _fake_all_reduce(buf, op, group):
+                self.assertEqual(op, torch.distributed.ReduceOp.SUM)
+                for row in peer_rows:
+                    buf[0] += row[0]
+                    buf[1] += row[1]
+
+            with patch("torch.distributed.all_reduce", side_effect=_fake_all_reduce):
+                self.assertEqual(
+                    vp_group_verify_plan(
+                        group,
+                        can_vp_sharded=can_vp,
+                        need_draft_fallback=need_draft,
+                    ),
+                    expected,
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton kernel")
     def test_accept_sampling_sharded_target_sharded_parity(self):
