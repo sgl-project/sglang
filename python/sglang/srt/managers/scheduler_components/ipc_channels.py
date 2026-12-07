@@ -20,6 +20,10 @@ class SchedulerIpcChannels:
     send_to_tokenizer: SenderWrapper
     send_to_detokenizer: SenderWrapper
     send_metrics_from_scheduler: Optional[zmq.Socket]
+    # Every raw socket this rank connected to a peer, before any wrapper takes
+    # it. Lets callers that move a live scheduler process to a new host (e.g.
+    # checkpoint/restore) disconnect and reconnect them to new endpoints.
+    connected_sockets: tuple[zmq.Socket, ...] = ()
 
     @classmethod
     def create(
@@ -32,11 +36,13 @@ class SchedulerIpcChannels:
         enable_scripted_runtime: bool,
     ) -> "SchedulerIpcChannels":
         context = zmq.Context(2)
+        connected = []
 
         if is_rank_zero:
             recv_from_tokenizer = get_zmq_socket(
                 context, zmq.PULL, port_args.scheduler_input_ipc_name, False
             )
+            connected.append(recv_from_tokenizer)
             if enable_scripted_runtime:
                 from sglang.test.scripted_runtime.tokenizer_recv_proxy import (
                     ScriptedTokenizerRecvProxy,
@@ -64,6 +70,7 @@ class SchedulerIpcChannels:
                     context, zmq.PUSH, port_args.detokenizer_ipc_name, False
                 )
 
+            connected += [send_to_tokenizer_raw, send_to_detokenizer_raw]
             send_to_tokenizer = SenderWrapper(send_to_tokenizer_raw)
             send_to_detokenizer = SenderWrapper(send_to_detokenizer_raw)
         else:
@@ -76,6 +83,7 @@ class SchedulerIpcChannels:
             send_metrics_from_scheduler = get_zmq_socket(
                 context, zmq.PUSH, port_args.metrics_ipc_name, False
             )
+            connected.append(send_metrics_from_scheduler)
         else:
             send_metrics_from_scheduler = None
 
@@ -85,4 +93,5 @@ class SchedulerIpcChannels:
             send_to_tokenizer=send_to_tokenizer,
             send_to_detokenizer=send_to_detokenizer,
             send_metrics_from_scheduler=send_metrics_from_scheduler,
+            connected_sockets=tuple(connected),
         )
