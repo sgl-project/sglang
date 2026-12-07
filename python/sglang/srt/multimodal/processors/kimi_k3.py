@@ -498,11 +498,16 @@ class KimiK3ImageProcessor(
     SGLangBaseProcessor,
 ):
     models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
+    causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
     artifact_modality = Modality.IMAGE
+    # Preserve alpha for checkpoint-configured compositing after resize.
+    artifact_discard_alpha_channel = False
     # K3 accuracy is sensitive to the chroma upsampling used for common 4:2:0
     # JPEG inputs. This mode uses interpolated nvJPEG upsampling when the K3
     # image dependency is installed and otherwise falls back to PIL.
     gpu_image_decode = "nvjpeg_fancy"
+    # nvImageCodec decoding ignores EXIF orientation; the PIL path must match.
+    apply_exif_orientation = False
     prefer_tokenized_input = True
     precompute_hash_before_cpu_transfer = True
     auto_mm_processor_worker_num = 2
