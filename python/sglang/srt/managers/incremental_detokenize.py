@@ -211,6 +211,7 @@ class DetokenizeState(msgspec.Struct):
         surr_text: str,
         finished_reason: Optional[Dict],
         trim_matched_stop: Callable,
+        answer_start: int = 0,
     ) -> str:
         """Advance by one row's decoded texts; return the text to send."""
         new_text = read_text[len(surr_text) :]
@@ -240,10 +241,23 @@ class DetokenizeState(msgspec.Struct):
             self.get_decoded_text() + new_text,
             finished_reason,
             self.header.no_stop_trim,
+            answer_start,
         )
         incremental_output = output_str[self.sent_offset :]
         self.sent_offset = len(output_str)
         return incremental_output
+
+    def output_text_len(self, tokenizer, num_ids: int) -> int:
+        """Length of the decoded text of the first num_ids output ids, in the
+        same prompt-tail context as the incremental decode."""
+        kwargs = dict(
+            skip_special_tokens=self.header.skip_special_tokens,
+            spaces_between_special_tokens=self.header.spaces_between_special_tokens,
+        )
+        prompt_len = len(self.header.prompt_tail_ids)
+        prefix = tokenizer.decode(self.decode_ids[:prompt_len], **kwargs)
+        text = tokenizer.decode(self.decode_ids[: prompt_len + num_ids], **kwargs)
+        return len(text) - len(prefix)
 
     def append_decoded_text(self, text: str):
         if text:

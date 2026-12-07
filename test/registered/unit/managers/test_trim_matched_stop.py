@@ -17,13 +17,15 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 GPT_OSS_CALL_TOKEN = 200012
 
 
-def _trim(output, matched, no_stop_trim, *, gpt_oss=False, tool_close=()):
+def _trim(
+    output, matched, no_stop_trim, *, gpt_oss=False, tool_close=(), answer_start=0
+):
     stub = SimpleNamespace(
         is_tool_call_parser_gpt_oss=gpt_oss, tool_close_token_ids=frozenset(tool_close)
     )
     finished_reason = None if matched is None else {"matched": matched}
     return DetokenizerManager.trim_matched_stop(
-        stub, output, finished_reason, no_stop_trim
+        stub, output, finished_reason, no_stop_trim, answer_start
     )
 
 
@@ -45,13 +47,29 @@ class TestTrimMatchedStop(unittest.TestCase):
             _trim("ans\n\nQuestion: A", "Question", True), "ans\n\nQuestion"
         )
 
-    def test_str_quoted_earlier_trims_at_actual_hit(self):
+    def test_str_quoted_in_reasoning_trims_at_answer_hit(self):
         # The reasoning section quotes the stop string; the hit that ended the
-        # request is the last occurrence, so the answer survives.
+        # request is the first occurrence in the answer, so the answer survives.
+        text = 'think "Question" </think>ans\n\nQuestion: A'
         self.assertEqual(
-            _trim('think "Question" </think>ans\n\nQuestion: A', "Question", False),
+            _trim(text, "Question", False, answer_start=text.index("ans")),
             'think "Question" </think>ans\n\n',
         )
+
+    def test_str_repeated_in_final_token_trims_at_first(self):
+        # Qwen token ".\n\n" (id 382) holds stop "\n" twice; trim at the first.
+        self.assertEqual(_trim("Hello.\n\n", "\n", False), "Hello.")
+        self.assertEqual(_trim("Hello.\n\n", "\n", True), "Hello.\n")
+        # Qwen tokens "\n\n\n\n" (1022) and "\n\n\n" (1406) hold stop "\n\n".
+        for tail in ("\n\n\n\n", "\n\n\n"):
+            self.assertEqual(
+                _trim("The answer is 42" + tail, "\n\n", False), "The answer is 42"
+            )
+
+    def test_str_hit_inside_self_opened_reasoning_falls_back(self):
+        # Self-opened reasoning has no stop exemption: answer_start can sit past
+        # the hit, so search the whole text.
+        self.assertEqual(_trim("abSTOP", "STOP", False, answer_start=6), "ab")
 
     # --- stop token ---
     def test_token_trim_drops_last(self):
