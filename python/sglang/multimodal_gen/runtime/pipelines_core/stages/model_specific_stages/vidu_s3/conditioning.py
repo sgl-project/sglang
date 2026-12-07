@@ -214,10 +214,15 @@ class ViduS3VisualEncodingStage(PipelineStage):
             with self.use_declared_component(component_name="vae", module=self.vae):
                 return self.vae.encode(pixels, image=image)
 
+        cache_inputs = (pixels, image)
+        if pixels.is_contiguous(memory_format=torch.channels_last_3d):
+            # Hash the interleaved RGB storage directly. Keep the encoder's
+            # original strides in the key and pass its original view to the VAE.
+            cache_inputs = (pixels.permute(0, 2, 3, 4, 1), pixels.stride(), image)
         return cached_vae_call(
             self.vae,
             "vidu_s3_encode",
-            (pixels, image),
+            cache_inputs,
             compute,
             group=get_replica_group(),
         )

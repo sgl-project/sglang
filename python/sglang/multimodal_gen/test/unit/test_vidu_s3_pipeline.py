@@ -493,6 +493,58 @@ def test_concurrent_avatar_audio_encoders_keep_serial_bits():
     assert torch.equal(serial, concurrent)
 
 
+@pytest.mark.parametrize("frames,image", [(1, True), (9, False)])
+def test_vae_cache_hashes_interleaved_pixels_without_copy(monkeypatch, frames, image):
+    from sglang.multimodal_gen.runtime.cache import conditioning as cache_module
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3 import (
+        conditioning,
+    )
+
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+        SimpleNamespace,
+    )
+    monkeypatch.setattr(conditioning, "get_replica_group", lambda: None)
+    cache = cache_module.ConditioningCache(1024 * 1024)
+    calls = []
+    hashed_storage = []
+    digest = cache_module._tensor_digest
+
+    def record_digest(tensor):
+        hashed_storage.append(tensor.data_ptr())
+        return digest(tensor)
+
+    monkeypatch.setattr(cache_module, "_tensor_digest", record_digest)
+
+    class Encoder(torch.nn.Module):
+        def encode(self, pixels, *, image):
+            calls.append((pixels.shape, pixels.stride(), image))
+            return pixels.sum().reshape(1)
+
+    stage = conditioning.ViduS3VisualEncodingStage(Encoder().eval(), image)
+    rgb = torch.arange(frames * 4 * 8 * 3, dtype=torch.uint8).reshape(frames, 4, 8, 3)
+
+    def lookup(pixels, image=image):
+        with torch.inference_mode(), cache.scope():
+            return stage._encode(pixels, image=image)
+
+    first = rgb.permute(3, 0, 1, 2)[None]
+    other = rgb.clone().permute(3, 0, 1, 2)[None]
+    assert torch.equal(lookup(first), lookup(other))
+    assert calls == [(first.shape, first.stride(), image)]
+    assert hashed_storage == [first.data_ptr(), other.data_ptr()]
+
+    other[0, -1, -1, -1, -1] ^= 1
+    assert not torch.equal(lookup(other), lookup(first))
+    lookup(first, image=not image)
+    lookup(first.contiguous())
+    # Equal pixels can come from a view with a different singleton stride.
+    strides = (first.numel(), *first.stride()[1:])
+    lookup(first.as_strided(first.shape, strides))
+    assert len(calls) == 5
+    assert cache.hits == 2
+
+
 def test_avatar_audio_cache_tracks_waveform_and_both_encoders(tmp_path, monkeypatch):
     import soundfile as sf
 
