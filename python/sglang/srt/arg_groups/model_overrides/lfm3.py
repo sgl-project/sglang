@@ -3,7 +3,12 @@
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import _register_for, resolving_view
+from sglang.srt.arg_groups.model_override_base import (
+    _register_for,
+    build_attention_backend_request,
+    resolve_platform_attention_backend,
+    resolving_view,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
@@ -26,7 +31,15 @@ def _lfm3_overrides(server_args: Any, hf_config: Any) -> dict:
     updates = {}
     backend = cfg.attention_backend
     if backend is None:
-        backend = "aiter" if get_platform().is_hip else "flashinfer"
+        platform_backend = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, has_sliding_window=True
+            )
+        )
+        if platform_backend is not None:
+            backend = platform_backend
+        else:
+            backend = "aiter" if get_platform().is_hip else "flashinfer"
         updates["attention_backend"] = backend
         logger.info(f"Use {backend} as attention backend for LFM3")
 

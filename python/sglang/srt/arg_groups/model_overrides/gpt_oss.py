@@ -6,6 +6,7 @@ from typing import Any, Dict
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     is_attention_backend_not_set,
+    resolve_platform_attention_overrides,
     resolving_view,
 )
 from sglang.srt.environ import envs
@@ -23,7 +24,15 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     # Set attention backend for GPT-OSS
     if is_attention_backend_not_set(cfg):
-        if get_platform().is_sm100:
+        platform_overrides = resolve_platform_attention_overrides(
+            server_args,
+            hf_config,
+            has_sliding_window=True,
+            has_attention_sinks=True,
+        )
+        if platform_overrides:
+            overrides.update(platform_overrides)
+        elif get_platform().is_sm100:
             overrides["attention_backend"] = "trtllm_mha"
         elif get_platform().is_sm90 or is_sail():
             overrides["attention_backend"] = "fa3"

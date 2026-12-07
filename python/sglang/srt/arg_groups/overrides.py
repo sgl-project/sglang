@@ -36,18 +36,24 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.model_override_base import (
     ResolvedView,
     ResolvingConfig,
+    _active_platform,
     _declaration_overlay,
     _invoke_provider,
     _register_for,
     attention_backends_of,
+    build_attention_backend_request,
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
+    format_unsupported_attention_backend_error,
     get_default_attn_backend,
     is_attention_backend_not_set,
+    is_attention_backend_supported,
+    is_out_of_tree_platform,
     mamba_extra_buffer_of,
     model_config_of,
     record_of,
     register_model_override_predicate,
+    resolve_platform_attention_overrides,
     resolved_view,
     resolving_view,
     use_mla_backend,
@@ -520,7 +526,7 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
-    if get_platform().is_npu:
+    if get_platform().is_npu or is_out_of_tree_platform():
         return {}
     if get_platform().is_xpu:
         if view.kv_cache_dtype == "auto":
@@ -665,7 +671,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
-    if get_platform().is_npu:
+    if get_platform().is_npu or is_out_of_tree_platform():
         return {}
     if get_platform().is_xpu:
         declared: Dict[str, Any] = {}
@@ -1061,7 +1067,7 @@ def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
     result. The NPU split-backend writes stay in the hook."""
     hf_config = model_config_of(view).hf_config
     model_arch = hf_config.architectures[0]
-    if model_arch != "DeepseekV4ForCausalLM":
+    if model_arch != "DeepseekV4ForCausalLM" or is_out_of_tree_platform():
         return {}
 
     kv_cache_dtype = view.kv_cache_dtype
@@ -1334,29 +1340,66 @@ def _deterministic_attention_backend(view: Any) -> dict:
 
     # A per-phase backend overrides --attention-backend for its phase. Unset (None)
     # means the phase uses --attention-backend, which is checked below.
-    for flag, backend, choices, note in (
+    for phase_name, flag, backend, choices, note in (
         (
+            "prefill",
             "--prefill-attention-backend",
             prefill_backend,
             prefill_choices,
             prefill_note,
         ),
         (
+            "decode",
             "--decode-attention-backend",
             decode_backend,
             decode_choices,
             decode_note,
         ),
     ):
-        if backend is not None and backend not in choices:
-            raise ValueError(
-                f"Currently only {choices} attention backends are supported for deterministic inference, "
-                f"but {flag} is '{backend}'{note}."
+        if backend is not None:
+            phase_req = build_attention_backend_request(
+                view, phase=phase_name, is_deterministic=True
             )
+            if not is_attention_backend_supported(backend, phase_req, choices):
+                raise ValueError(
+                    format_unsupported_attention_backend_error(
+                        f"Deterministic inference ({flag})",
+                        choices,
+                        request=phase_req,
+                        attention_backend=backend,
+                        builtin_message=(
+                            f"Currently only {choices} attention backends are supported for deterministic inference, "
+                            f"but {flag} is '{backend}'{note}."
+                        ),
+                    )
+                )
 
+    det_req = build_attention_backend_request(view, phase="both", is_deterministic=True)
     if view.attention_backend is None:
-        # User didn't specify attention backend, fallback based on GPU architecture
-        if get_platform().is_xpu:
+        if is_out_of_tree_platform():
+            if prefill_backend is not None and decode_backend is not None:
+                return {}
+            oot_overrides = resolve_platform_attention_overrides(
+                view, is_deterministic=True
+            )
+            if oot_overrides:
+                logger.warning(
+                    "Attention backend not specified. Using platform deterministic defaults: %s.",
+                    oot_overrides,
+                )
+                return oot_overrides
+            active_platform = _active_platform()
+            if active_platform.capabilities.supports_triton:
+                backend = "triton"
+            else:
+                from sglang.srt.platforms.interface import require_out_of_tree_impl
+
+                require_out_of_tree_impl(
+                    active_platform,
+                    hook="resolve_attention_backend",
+                    subsystem="deterministic attention backend",
+                )
+        elif get_platform().is_xpu:
             # fa3 and flashinfer have no XPU kernels.
             backend = "intel_xpu"
         elif get_platform().is_hip:
@@ -1381,11 +1424,21 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
         return {"attention_backend": backend}
-    elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
+    elif not is_attention_backend_supported(
+        view.attention_backend, det_req, DETERMINISTIC_ATTENTION_BACKEND_CHOICES
+    ):
         # User explicitly specified an incompatible attention backend
         raise ValueError(
-            f"Currently only {DETERMINISTIC_ATTENTION_BACKEND_CHOICES} attention backends are supported for deterministic inference, "
-            f"but you explicitly specified '{view.attention_backend}'."
+            format_unsupported_attention_backend_error(
+                "Deterministic inference",
+                DETERMINISTIC_ATTENTION_BACKEND_CHOICES,
+                request=det_req,
+                attention_backend=view.attention_backend,
+                builtin_message=(
+                    f"Currently only {DETERMINISTIC_ATTENTION_BACKEND_CHOICES} attention backends are supported for deterministic inference, "
+                    f"but you explicitly specified '{view.attention_backend}'."
+                ),
+            )
         )
     return {}
 
@@ -1397,6 +1450,23 @@ def _attention_backend_default(view: Any) -> dict:
     ):  # override the default attention backend
         return {"attention_backend": view.prefill_attention_backend}
     if view.attention_backend is None:
+        if (
+            is_out_of_tree_platform()
+            and view.prefill_attention_backend is not None
+            and view.decode_attention_backend is not None
+        ):
+            return {}
+        if is_out_of_tree_platform() and is_attention_backend_not_set(view):
+            mc = model_config_of(view)
+            oot_overrides = resolve_platform_attention_overrides(
+                view, model_config=mc, is_mla=use_mla_backend(view)
+            )
+            if oot_overrides:
+                logger.info(
+                    "Attention backend not specified. Resolved platform defaults: %s.",
+                    oot_overrides,
+                )
+                return oot_overrides
         backend = get_default_attn_backend(
             view, use_mla_backend(view), model_config_of(view)
         )

@@ -5,6 +5,9 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    active_platform_device_name,
+    build_attention_backend_request,
+    resolve_platform_attention_backend,
     resolving_view,
 )
 from sglang.srt.runtime_context import get_platform
@@ -21,7 +24,12 @@ def _llama4_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     # Auto-select attention backend for Llama4 if not specified
     if cfg.attention_backend is None:
-        if get_platform().is_sm100:
+        platform_backend = resolve_platform_attention_backend(
+            build_attention_backend_request(server_args, hf_config)
+        )
+        if platform_backend is not None:
+            backend, platform = platform_backend, active_platform_device_name()
+        elif get_platform().is_sm100:
             backend, platform = "trtllm_mha", "sm100"
         elif get_platform().is_sm90:
             backend, platform = "fa3", "sm90"

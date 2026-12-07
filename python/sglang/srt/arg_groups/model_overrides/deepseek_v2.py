@@ -5,8 +5,11 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    build_attention_backend_request,
     is_attention_backend_not_set,
+    is_out_of_tree_platform,
     reject_dp_size_under_context_parallel,
+    resolve_platform_attention_backend,
     resolving_view,
     use_mla_backend,
 )
@@ -27,9 +30,9 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
-    # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
+    # NPU and OOT platforms own their DSA DCP attention path; these split backends are CUDA/ROCm.
     overrides = {}
-    if not platform.is_npu:
+    if not platform.is_npu and not is_out_of_tree_platform():
         backend = "triton" if platform.is_hip else "trtllm"
         overrides.update(
             {
@@ -139,9 +142,19 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides.update(_dsa_dcp_overrides(cfg))
         # Set attention backend for DeepSeek
         if is_attention_backend_not_set(cfg):
-            overrides["attention_backend"] = "dsa"
-            logger.info("Use dsa attention backend for DeepSeek with DSA.")
-        if not get_platform().is_npu and not get_platform().is_xpu:  # CUDA or ROCm GPU
+            platform_backend = resolve_platform_attention_backend(
+                build_attention_backend_request(
+                    server_args, hf_config, is_mla=True, is_dsa=True
+                )
+            )
+            dsa_backend = platform_backend if platform_backend is not None else "dsa"
+            overrides["attention_backend"] = dsa_backend
+            logger.info(f"Use {dsa_backend} attention backend for DeepSeek with DSA.")
+        if (
+            not get_platform().is_npu
+            and not get_platform().is_xpu
+            and not is_out_of_tree_platform()
+        ):  # CUDA or ROCm GPU
             if cfg.enable_prefill_cp:
                 logger.warning(
                     "Context parallel feature is still under experiment. It has only been verified on Hopper platform."

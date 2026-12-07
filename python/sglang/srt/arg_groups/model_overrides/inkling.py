@@ -5,8 +5,10 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    build_attention_backend_request,
     is_attention_backend_not_set,
     model_config_of,
+    resolve_platform_attention_backend,
     resolving_view,
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
@@ -148,8 +150,18 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # (mirrors the MiniMax-M3 SM100 fa4-default above); an explicit
     # --attention-backend / --prefill/decode-attention-backend still wins.
     if is_attention_backend_not_set(cfg):
+        platform_backend = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args,
+                hf_config,
+                has_sliding_window=True,
+                is_hybrid_linear=True,
+            )
+        )
         # Inkling2 attention asserts fa4, which SM120 runs on its FA4 forward host.
-        if (
+        if platform_backend is not None:
+            inkling_attn_backend = platform_backend
+        elif (
             get_platform().is_sm90
             or get_platform().is_sm100
             or (inkling2 and get_platform().is_sm120)
@@ -158,8 +170,13 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         else:
             inkling_attn_backend = "triton"
         overrides["attention_backend"] = inkling_attn_backend
-        logger.info(
-            f"Use {inkling_attn_backend} as the attention backend for Inkling "
-            "(requires fa4 or triton)."
-        )
+        if platform_backend is not None:
+            logger.info(
+                f"Use {inkling_attn_backend} as the attention backend for Inkling."
+            )
+        else:
+            logger.info(
+                f"Use {inkling_attn_backend} as the attention backend for Inkling "
+                "(requires fa4 or triton)."
+            )
     return overrides
