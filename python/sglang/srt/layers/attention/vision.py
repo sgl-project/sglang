@@ -16,7 +16,7 @@ from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
-from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -76,6 +76,12 @@ if _is_cpu and _is_cpu_amx_available:
 
 if _is_musa:
     from flash_attn_interface import flash_attn_varlen_func
+
+    def flash_attn_func(*args, ver: int = 3, **kwargs):
+        # flash_attn_interface ships only the fa3-style varlen entry; the
+        # ver=4 caller (VisionFlash4Attention) is gated to CUDA.
+        return flash_attn_varlen_func(*args, **kwargs)
+
 
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
