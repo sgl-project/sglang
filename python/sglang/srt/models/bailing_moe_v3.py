@@ -92,12 +92,6 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
-from sglang.srt.models.deepseek_common.utils import (
-    _is_cpu,
-    _is_cpu_amx_available,
-    _is_cuda,
-    _is_hip,
-)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.models.utils import apply_qk_norm, bind_or_assign
@@ -108,9 +102,17 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     BumpAllocator,
+    cpu_has_amx_support,
+    is_cpu,
+    is_cuda,
+    is_hip,
     log_info_on_rank0,
 )
 
+_is_cpu = is_cpu()
+_is_cpu_amx_available = cpu_has_amx_support()
+_is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 

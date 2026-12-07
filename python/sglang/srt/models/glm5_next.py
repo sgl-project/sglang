@@ -107,11 +107,6 @@ from sglang.srt.models.deepseek_common.cp_moe_fp8_transport import (
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
-from sglang.srt.models.deepseek_common.utils import (
-    _device_sm,
-    _is_cuda,
-    _use_aiter_gfx95,
-)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
@@ -139,9 +134,19 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import (
+    get_device_sm,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+)
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.log_utils import log_info_on_rank0
+
+_is_cuda = is_cuda()
+_device_sm = get_device_sm()
+_use_aiter_gfx95 = envs.SGLANG_USE_AITER.get() and is_hip() and is_gfx95_supported()
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
