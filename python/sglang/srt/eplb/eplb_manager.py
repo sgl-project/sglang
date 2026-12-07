@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Callable, List
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 import torch.cuda
 import torch.distributed as dist
@@ -26,6 +26,10 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
+
+# In step, ranks reach a deferred vote within one forward of each other. A rank
+# waiting longer is one a peer ran a forward without, which only the abort frees.
+_DEFERRED_VOTE_TIMEOUT_S = 5.0
 
 
 class ExpertLayoutDivergence(ElasticLayoutFatal):
@@ -74,17 +78,23 @@ class EPLBManager:
         )
 
         self._main_generator = self._entrypoint()
+        self._deferred_scale_reshuffle_armed = False
 
     def on_forward_pass_end(self):
         next(self._main_generator)
 
     def reset_generator(self):
+        self._deferred_scale_reshuffle_armed = False
         self._main_generator = self._entrypoint()
 
     def disable_rebalance(self, reason: str):
         self._rebalance_disabled_reason = reason
         self._rebalance_disabled_logged = False
-        self.reset_generator()
+        # A scale request reaches each rank on its own schedule; dropping an armed
+        # reshuffle here would leave peers waiting in its next vote. It stops itself
+        # cohort-wide there instead, once this rank sees the pending scale.
+        if not self._deferred_scale_reshuffle_armed:
+            self.reset_generator()
 
     def enable_rebalance(self):
         self._rebalance_disabled_reason = None
@@ -216,14 +226,49 @@ class EPLBManager:
             return None
 
     def reshuffle_for_scale(self, cohort_size: int, logical_count=None) -> bool:
-        """Rebalance onto the post-scale cohort; ``logical_count`` should be the
-        pre-truncation snapshot. Pre-checks abort by cohort vote: a per-rank bail
-        strands peers in the P2P wait."""
+        """Rebalance onto the post-scale cohort in place; ``logical_count`` should be
+        the pre-truncation snapshot."""
+        steps = self._scale_reshuffle(cohort_size, logical_count, deferred=False)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+
+    def defer_reshuffle_for_scale(self, cohort_size: int, logical_count=None) -> None:
+        """Run the same rebalance from ``on_forward_pass_end``, one chunk of layers per
+        forward pass, once the cohort serves. The repaired map is complete, so serving
+        on it meanwhile only costs balance. Call after ``enable_rebalance``, which
+        would otherwise discard it."""
+        self._main_generator = self._deferred_entrypoint(cohort_size, logical_count)
+        self._deferred_scale_reshuffle_armed = True
+
+    def _deferred_entrypoint(self, cohort_size: int, logical_count):
+        # The first forward on the new width runs before any reshuffle work.
+        yield
+        try:
+            yield from self._scale_reshuffle(cohort_size, logical_count, deferred=True)
+        except ExpertLayoutDivergence:
+            raise
+        except Exception as exc:
+            logger.warning("[EPLBManager] deferred scale reshuffle failed: %s", exc)
+        finally:
+            self._deferred_scale_reshuffle_armed = False
+        yield from self._entrypoint()
+
+    def _scale_reshuffle(self, cohort_size: int, logical_count, *, deferred: bool):
+        """Yields between chunks when ``deferred``; returns whether it installed. Aborts
+        are cohort votes, since a per-rank bail strands peers in the P2P wait."""
         metadata = get_global_expert_location_metadata()
         if metadata is None:
             return False
+        if deferred:
+            # The forward this follows may still be inside its a2a on the device; P2P
+            # issued alongside can starve those kernels until their receive timeout.
+            torch.get_device_module().synchronize()
+        time_start = time.perf_counter()
         # num_local_physical_experts asserts unless ep_size divides the width, and an
-        # offset joiner pins ep_size, so a shrink can leave one rank indivisible: vote.
+        # offset joiner pins ep_size, so a shrink can leave one rank indivisible.
         healthy = metadata.num_physical_experts % metadata.ep_size == 0
         if not healthy:
             logger.warning(
@@ -231,8 +276,10 @@ class EPLBManager:
                 metadata.num_physical_experts,
                 metadata.ep_size,
             )
-        if not self._cohort_accepts(healthy, cohort_size, "dims"):
-            return False
+        # A later scale may have been requested while this one waited to run.
+        healthy = healthy and not (
+            deferred and ElasticEPStateManager.is_scale_pending()
+        )
 
         from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
             init_lplb_solvers,
@@ -247,35 +294,64 @@ class EPLBManager:
         is_owner = dist.get_rank() == 0
         current_p2l = metadata.physical_to_logical_map
         proposed = None
-        if is_owner:
+        if is_owner and healthy:
             try:
                 proposed = self._scaled_p2l(metadata, logical_count)
             except Exception:
                 logger.warning(
                     "[EPLBManager] scale reshuffle layout failed", exc_info=True
                 )
-        # Only the owner holds a verdict; peers abstain as yes so unanimity is its own.
-        if not self._cohort_accepts(
-            proposed is not None or not is_owner, cohort_size, "layout"
-        ):
-            return False
-
-        p2l = proposed if is_owner else torch.empty_like(current_p2l)
+        # Always share, the current map when there is no proposal: peers block on it.
+        if is_owner:
+            p2l = (proposed if proposed is not None else current_p2l).contiguous()
+        else:
+            p2l = torch.empty_like(current_p2l)
         # A scale cohort is dense (top slots retire or fill), so ids are range(size).
         self._share_p2l(p2l, is_owner=is_owner, cohort_ranks=range(cohort_size))
         new_metadata = None
-        try:
-            new_metadata = ExpertLocationMetadata.init_by_mapping(
-                self._model_config, p2l, moe_ep_rank=self._elastic_global_rank()
-            )
-        except Exception:
-            logger.warning(
-                "[EPLBManager] scale reshuffle metadata failed", exc_info=True
-            )
-        if not self._cohort_accepts(new_metadata is not None, cohort_size, "metadata"):
+        if healthy:
+            try:
+                new_metadata = ExpertLocationMetadata.init_by_mapping(
+                    self._model_config, p2l, moe_ep_rank=self._elastic_global_rank()
+                )
+            except Exception:
+                logger.warning(
+                    "[EPLBManager] scale reshuffle metadata failed", exc_info=True
+                )
+        # One vote for every pre-check: nothing is installed before it.
+        ready = new_metadata is not None and (proposed is not None or not is_owner)
+        vote_timeout_s = _DEFERRED_VOTE_TIMEOUT_S if deferred else 60.0
+        accepted, round_key = self._cohort_prepare(ready, cohort_size, vote_timeout_s)
+        if not accepted:
             return False
+        time_prepared = time.perf_counter()
+        moved = int((p2l != current_p2l).sum().item())
 
-        for chunk_layer_ids in self._compute_update_layer_ids_chunks():
+        if deferred:
+            chunk_size = max(
+                1, envs.SGLANG_ELASTIC_SCALE_REBALANCE_LAYERS_PER_CHUNK.get()
+            )
+            chunks = list(_chunk_list(self._update_layer_ids(), chunk_size))
+        else:
+            chunks = self._compute_update_layer_ids_chunks()
+        for index, chunk_layer_ids in enumerate(chunks):
+            if deferred and index > 0:
+                yield
+                torch.get_device_module().synchronize()
+                # Clean stop between chunks: installed layers hold a complete map.
+                if not self._cohort_accepts(
+                    not ElasticEPStateManager.is_scale_pending(),
+                    cohort_size,
+                    f"go{index}",
+                    round_key=round_key,
+                    timeout_s=vote_timeout_s,
+                ):
+                    logger.info(
+                        "[EPLBManager] scale reshuffle stopped after %d/%d chunks",
+                        index,
+                        len(chunks),
+                    )
+                    return False
             failed = False
             try:
                 self._update_chunk(
@@ -288,11 +364,24 @@ class EPLBManager:
                 failed = True
             # Per chunk, before the next chunk's p2p ops go out to a rank that gave up;
             # also the rendezvous where ranks with no moves install the chunk.
-            if not self._cohort_accepts(not failed, cohort_size, "chunk"):
+            if not self._cohort_accepts(
+                not failed, cohort_size, f"chunk{index}", round_key=round_key
+            ):
                 # Not a clean abort, even on chunk 0: passing ranks installed it.
                 raise ExpertLayoutDivergence(
                     "scale reshuffle stopped on a failed chunk vote; layout may diverge"
                 )
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "[EPLBManager] scale reshuffle done: deferred=%s chunks=%d "
+                "moved_slots=%d/%d prepare=%.3fs total=%.3fs",
+                deferred,
+                len(chunks),
+                moved,
+                p2l.numel(),
+                time_prepared - time_start,
+                time.perf_counter() - time_start,
+            )
         return True
 
     def _update_chunk(self, metadata, layer_ids, init_lplb_solvers, *, flat: bool):
@@ -329,12 +418,59 @@ class EPLBManager:
             dist.broadcast(p2l, src=0)
 
     @staticmethod
-    def _cohort_accepts(ok: bool, cohort_size: int, tag: str) -> bool:
-        """Make a local verdict cohort-wide so aborts stay collective."""
-        from sglang.srt.elastic_ep.elastic_ep import cohort_vote_via_store
+    def _cohort_prepare(
+        ok: bool, cohort_size: int, timeout_s: float
+    ) -> Tuple[bool, Optional[str]]:
+        """The opening vote, and its round key for naming the votes that follow."""
+        from sglang.srt.elastic_ep.elastic_ep import cohort_vote_round_via_store
 
         try:
-            if cohort_vote_via_store(ok, cohort_size, tag=f"reshuffle_{tag}"):
+            accepted, round_key = cohort_vote_round_via_store(
+                ok, cohort_size, tag="reshuffle_prepare", timeout_s=timeout_s
+            )
+        except RuntimeError as exc:
+            logger.warning("[EPLBManager] scale reshuffle vote failed: %s", exc)
+            accepted, round_key = False, None
+        if not accepted:
+            logger.warning(
+                "[EPLBManager] scale reshuffle aborted cohort-wide (prepare)"
+            )
+        return accepted, round_key
+
+    @staticmethod
+    def _cohort_accepts(
+        ok: bool,
+        cohort_size: int,
+        tag: str,
+        *,
+        round_key: Optional[str] = None,
+        timeout_s: float = 60.0,
+    ) -> bool:
+        """Make a local verdict cohort-wide so aborts stay collective. Named after the
+        prepare round, a vote a peer gave up on still reads as aborted to late ranks."""
+        from sglang.srt.elastic_ep.elastic_ep import (
+            cohort_vote_keyed_via_store,
+            cohort_vote_via_store,
+        )
+
+        try:
+            if round_key is None:
+                accepted = cohort_vote_via_store(
+                    ok, cohort_size, tag=f"reshuffle_{tag}", timeout_s=timeout_s
+                )
+            else:
+                accepted = cohort_vote_keyed_via_store(
+                    ok, cohort_size, key=f"{round_key}_{tag}", timeout_s=timeout_s
+                )
+                if accepted is None:
+                    logger.warning(
+                        "[EPLBManager] scale reshuffle vote %s: a rank waited %.0fs "
+                        "for the cohort, which is not stepping forward passes together",
+                        tag,
+                        timeout_s,
+                    )
+                    accepted = False
+            if accepted:
                 return True
         except RuntimeError as exc:
             # A timed-out round raises on every rank, so this is still cohort-wide.
@@ -346,6 +482,9 @@ class EPLBManager:
         """Propose a layout sized from the installed metadata, not init_by_eplb, which
         can size to the pre-shrink launch cohort."""
         from sglang.srt.eplb import eplb_algorithms
+        from sglang.srt.eplb.eplb_algorithms.relabel import (
+            relabel_to_current_placement,
+        )
 
         current_p2l = metadata.physical_to_logical_map
         num_groups = ModelConfigForExpertLocation.from_model_config(
@@ -366,6 +505,20 @@ class EPLBManager:
         )[0].to(current_p2l.device)
         if p2l.shape != current_p2l.shape:
             raise ValueError(f"layout {tuple(p2l.shape)} != {tuple(current_p2l.shape)}")
+        # The algorithm ignores where experts sit; same balance, far fewer transfers.
+        num_ranks = metadata.num_physical_experts // metadata.num_local_physical_experts
+        elastic_state = ElasticEPStateManager.instance()
+        if elastic_state is not None and elastic_state.active_ranks_cpu is not None:
+            active = elastic_state.active_ranks_cpu.tolist()[:num_ranks]
+            movable = [rank for rank, alive in enumerate(active) if alive]
+        else:
+            movable = None
+        p2l = relabel_to_current_placement(
+            p2l,
+            current_p2l,
+            metadata.num_local_physical_experts,
+            movable_ranks=movable,
+        )
         return p2l.contiguous()
 
     def _compute_expert_location_metadata(
@@ -424,12 +577,12 @@ class EPLBManager:
 
         return True
 
+    def _update_layer_ids(self) -> List[int]:
+        return sorted(self._get_model().routed_experts_weights_of_layer.keys())
+
     def _compute_update_layer_ids_chunks(self) -> List[List[int]]:
-        all_layer_ids = sorted(
-            list(self._get_model().routed_experts_weights_of_layer.keys())
-        )
         chunk_size = self._rebalance_layers_per_chunk or 1000000
-        return list(_chunk_list(all_layer_ids, chunk_size=chunk_size))
+        return list(_chunk_list(self._update_layer_ids(), chunk_size=chunk_size))
 
     def _should_log_expert_location_metadata(self) -> bool:
         return (

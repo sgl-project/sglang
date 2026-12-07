@@ -1648,6 +1648,10 @@ class Envs:
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
+    # Run that reshuffle between forward passes once the shrunk cohort serves, in
+    # chunks of this many layers, rather than inside the shrink's serving pause.
+    SGLANG_ELASTIC_SCALE_REBALANCE_DEFERRED = EnvBool(True)
+    SGLANG_ELASTIC_SCALE_REBALANCE_LAYERS_PER_CHUNK = EnvInt(1)
 
     # ===================================================================
     # DeepGEMM
