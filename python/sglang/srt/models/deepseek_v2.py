@@ -44,6 +44,7 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
 )
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
@@ -128,6 +129,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import (
     TopK,
+    TopKOutput,
     TopKOutputFormat,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
@@ -211,12 +213,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_musa,
     _is_npu,
     _is_xpu,
-    _use_aiter,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
     is_wint4afp8_or_wint4a16_config,
-    quant_blocks_shared_experts_fusion,
-    tiny_router_gemm_max_tokens,
 )
 from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
@@ -236,11 +233,20 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
     LazyValue,
+    is_sail,
     is_sm90_supported,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
@@ -284,6 +290,7 @@ logger = logging.getLogger(__name__)
 
 # One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
 _moe_quant_once_logged = False
+_is_sail = is_sail()
 
 _enable_pcg_dsv2_dual_stream = (
     _is_cuda and envs.SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM.get()
@@ -400,6 +407,16 @@ class DeepseekV2MLP(nn.Module):
                 x = (x, None, y)
 
             gate_up, _ = self.gate_up_proj(x)
+
+        if _is_sail and self.allow_fused_down:
+            # Imported here so that no other platform loads the SAIL package.
+            from sglang.srt.hardware_backend.sail.quantization.fp8_fused_down import (
+                can_fuse_fp8_down_proj,
+                fused_fp8_down_proj,
+            )
+
+            if can_fuse_fp8_down_proj(self.down_proj, gate_up):
+                return fused_fp8_down_proj(self.down_proj, gate_up, self.swiglu_limit)
         # Fast path: fused silu+clamp+fp8_quant+deepgemm when conditions met.
         # Only valid when down_proj does NOT need an all-reduce and its weights
         # are fp8 (uint8 storage with weight_scale_inv).
@@ -681,10 +698,12 @@ class DeepseekV2MoE(nn.Module):
         reduce_results: bool = True,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         # False when a stage boundary completes this output's sum.
         self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
         self.moe_ep_size = get_parallel().moe_ep_size
+        self.moe_runner_backend = get_moe_runner_backend()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_shared_experts = config.n_shared_experts
         self._deferred_finalize_max_tokens = (
@@ -1062,7 +1081,7 @@ class DeepseekV2MoE(nn.Module):
         return (
             _enable_pcg_dsv2_dual_stream
             and (is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph())
-            and get_moe_runner_backend().is_flashinfer_trtllm()
+            and self.moe_runner_backend.is_flashinfer_trtllm()
             and self.alt_stream is not None
             and self.num_fused_shared_experts == 0
             and hidden_states.shape[0] > 0
@@ -1211,6 +1230,34 @@ class DeepseekV2MoE(nn.Module):
                 shared_is_replicated=self._shared_expert_tp1,
             )
         return self._finalize_normal_output(final_hidden_states, None)
+
+    def forward_gathered_prequant(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+        pre_quant_input: Tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Shared and routed experts on rows routed and FP8-quantized before a
+        gather. ``hidden_states`` gives only the rows' shape and dtype; its
+        values are never read. ``pre_quant_input`` holds row-major scales."""
+        q, scale = pre_quant_input
+        # The shared expert's FP8 linears take column-major scales.
+        shared_scale = (
+            scale.t().contiguous().t() if self.shared_experts is not None else scale
+        )
+        shared_output = self._forward_shared_experts(
+            hidden_states, pre_quant_input=(q, shared_scale)
+        )
+        final_hidden_states = self.experts(
+            hidden_states, topk_output, pre_quant_input=pre_quant_input
+        )
+        final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+            self.experts,
+            final_hidden_states,
+            None if self._shared_expert_tp1 else shared_output,
+            self.routed_scaling_factor,
+        )
+        return self._finalize_normal_output(final_hidden_states, shared_output)
 
     def forward_normal_dual_stream(
         self,
@@ -1387,7 +1434,7 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
-    def _gate_and_topk(
+    def gate_and_topk(
         self,
         hidden_states: torch.Tensor,
         gemm_output_zero_allocator: BumpAllocator,
@@ -1473,7 +1520,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             )
             if topk_output is None:
-                topk_output = self._gate_and_topk(
+                topk_output = self.gate_and_topk(
                     hidden_states,
                     gemm_output_zero_allocator,
                     input_ids_global,
@@ -1687,7 +1734,9 @@ class DeepseekV2MoE(nn.Module):
                 dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
             ):
                 combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
+                    compute_overlap_args(
+                        dispatch_output, self.alt_stream, self.moe_runner_backend
+                    )
                 )
                 dispatcher.set_overlap_args(
                     combine_overlap_args=combine_overlap_args,
@@ -1726,7 +1775,9 @@ class DeepseekV2MoE(nn.Module):
                 dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
             ):
                 combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
+                    compute_overlap_args(
+                        dispatch_output, self.alt_stream, self.moe_runner_backend
+                    )
                 )
                 dispatcher.set_overlap_args(
                     combine_overlap_args=combine_overlap_args,
@@ -1780,7 +1831,9 @@ class DeepseekV2MoE(nn.Module):
                 dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
             ):
                 combine_overlap_args, down_gemm_overlap_args, meta_overlap_args = (
-                    compute_overlap_args(dispatch_output, self.alt_stream)
+                    compute_overlap_args(
+                        dispatch_output, self.alt_stream, self.moe_runner_backend
+                    )
                 )
                 dispatcher.set_overlap_args(
                     combine_overlap_args=combine_overlap_args,
@@ -1884,19 +1937,29 @@ class DeepseekV2MoE(nn.Module):
 
     def _compute_moe_quant_once_enabled(self) -> Tuple[bool, str]:
         """Returns (eligible, reason); reason names the first failing check."""
-        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
-        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod, Fp8MoEMethod
+        if not envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
+            return False, "env off"
+        eligible, reason = self.compute_routed_moe_prequant_eligible()
+        if not eligible:
+            return eligible, reason
+        eligible, reason = self.compute_shared_moe_prequant_eligible()
+        if not eligible:
+            return eligible, reason
+        runner = self.experts.quant_method.runner
+        if not runner.runner_backend.is_triton():
+            return False, "quantize-once requires the triton MoE runner"
+        if runner.fused_func is None:
+            return False, "triton fused func unavailable"
+        return True, "ok"
+
+    def compute_shared_moe_prequant_eligible(self) -> Tuple[bool, str]:
+        """Whether the separate shared expert can consume group-128 FP8."""
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
         from sglang.srt.layers.quantization.fp8_utils import (
             cutlass_w8a8_block_fp8_linear_with_fallback,
             deepgemm_w8a8_block_fp8_linear_with_fallback,
         )
 
-        if not envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
-            return False, "env off"
-        if not _is_cuda:
-            return False, "not CUDA"
-        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
-            return False, "a2a MoE or SBO shared-expert fusion"
         # Shared-expert side: fp8 block-128 weights served by a w8a8 linear
         # backend taught to accept a pre-quantized (q, scale) tuple: cutlass
         # or deepgemm (fp32 scales only, i.e. not UE8M0/Blackwell).
@@ -1923,8 +1986,17 @@ class DeepseekV2MoE(nn.Module):
         else:
             backend_name = getattr(linear_fn, "__name__", type(linear_fn).__name__)
             return False, f"w8a8 linear backend {backend_name} unsupported"
-        # Routed side: standard dispatcher + triton fused func with dynamic
-        # per-token-group-128 fp8 activation quant.
+        return True, "ok"
+
+    def compute_routed_moe_prequant_eligible(self) -> Tuple[bool, str]:
+        """Whether the routed experts can consume group-128 FP8."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        if not _is_cuda:
+            return False, "not CUDA"
+        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+            return False, "a2a MoE or SBO shared-expert fusion"
         experts = self.experts
         if not isinstance(experts, FusedMoE):
             return False, "experts not FusedMoE"
@@ -1937,10 +2009,10 @@ class DeepseekV2MoE(nn.Module):
             return False, "experts weight block size != [128, 128]"
         # Fp8MoEMethod only sets .runner for runner backends it drives itself.
         runner = getattr(quant_method, "runner", None)
-        if runner is None or not runner.runner_backend.is_triton():
-            return False, "MoE runner backend not triton"
-        if runner.fused_func is None or runner.lora_enabled:
-            return False, "triton fused func unavailable (or LoRA enabled)"
+        if runner is None:
+            return False, "quantization method has no prequantized MoE runner"
+        if runner.lora_enabled:
+            return False, "MoE LoRA enabled"
         if not isinstance(experts.dispatcher, StandardDispatcher):
             return False, "dispatcher not StandardDispatcher"
         if experts.moe_runner_config.apply_router_weight_on_input:
@@ -1989,7 +2061,7 @@ class DeepseekV2MoE(nn.Module):
             return False, "no routed_quant_stream"
         if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
             return False, "a2a MoE or SBO shared-expert fusion"
-        if not get_moe_runner_backend().is_flashinfer_mxfp4():
+        if not self.moe_runner_backend.is_flashinfer_mxfp4():
             return False, "MoE runner backend not flashinfer_mxfp4"
         experts = self.experts
         if not isinstance(experts, FusedMoE):
@@ -2099,7 +2171,7 @@ class DeepseekV2MoE(nn.Module):
     def op_output(self, state):
         final_hidden_states = state.pop("hidden_states_after_combine")
 
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             num_tokens = state.pop("num_tokens")
             final_hidden_states = final_hidden_states[:num_tokens]
 
@@ -2752,6 +2824,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         build_stages: bool = True,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.hidden_size = config.hidden_size
         self.config = config
         if hasattr(config, "rope_parameters"):
@@ -3067,7 +3140,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         state.hidden_states_after_comm_pre_attn = self.attn_boundary.prepare(
             hidden_states, forward_batch
         )
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(
             dict(
@@ -3524,13 +3597,14 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None.
 
-        Evaluated by the loader once per runner, before any layer is built (see
-        ``resolve_shared_experts_config``), so it takes the config and
-        quantization it is asked about rather than reading an instance.
+        Evaluated once per model role, before the model is built (see
+        ``resolve_shared_experts_config``), under the MoE choices that role's
+        layers are built with, so it takes the config and quantization it is
+        asked about rather than reading an instance.
         """
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "

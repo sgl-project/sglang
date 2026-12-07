@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import struct
 import threading
 import time
 from collections import deque
@@ -18,6 +17,12 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common.messages import (
+    StagingReq,
+    StagingRsp,
+    Watermark,
+)
 from sglang.srt.runtime_context import (
     get_schedule,
 )
@@ -618,14 +623,14 @@ class DecodeStagingHandler:
     def _send_watermark(receiver, session_id: str, watermark) -> None:
         """Send one allocator watermark to a registered prefill session."""
         wm_round, wm_tail = watermark
-        wm_round_b = str(wm_round).encode("ascii")
-        wm_tail_b = str(wm_tail).encode("ascii")
-        sid_b = session_id.encode("ascii")
+        frames = legacy.encode(
+            Watermark(round=wm_round, tail=wm_tail, session_id=session_id)
+        )
         for bootstrap_info in receiver.bootstrap_infos:
             try:
                 sock, lock = receiver._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
-                    sock.send_multipart([b"WATERMARK", wm_round_b, wm_tail_b, sid_b])
+                    sock.send_multipart(frames)
             except Exception:
                 pass
 
@@ -641,41 +646,31 @@ def is_watermark_ready(
     return prev_round < wm_round or (prev_round == wm_round and alloc_end <= wm_tail)
 
 
-def handle_watermark_msg(staging_ctx, msg_parts) -> None:
-    """Process a WATERMARK message and update remote watermark tracking."""
-    wm_round = int(msg_parts[1].decode("ascii"))
-    wm_tail = int(msg_parts[2].decode("ascii"))
-    wm_session = msg_parts[3].decode("ascii") if len(msg_parts) > 3 else ""
+def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
+    """Update remote watermark tracking from a WATERMARK message."""
     with staging_ctx.watermark_cv:
-        prev = staging_ctx.remote_watermarks.get(wm_session, (0, 0))
-        if (wm_round, wm_tail) > prev:
-            staging_ctx.remote_watermarks[wm_session] = (
-                wm_round,
-                wm_tail,
+        prev = staging_ctx.remote_watermarks.get(watermark.session_id, (0, 0))
+        if (watermark.round, watermark.tail) > prev:
+            staging_ctx.remote_watermarks[watermark.session_id] = (
+                watermark.round,
+                watermark.tail,
             )
         staging_ctx.watermark_cv.notify_all()
 
 
-def handle_staging_rsp(msg_parts, transfer_infos: dict) -> None:
-    """Process a STAGING_RSP message and update transfer info with allocation."""
-    stg_room = int(msg_parts[1].decode("ascii"))
-    stg_chunk_idx = int(msg_parts[2].decode("ascii"))
-    stg_offset = int(msg_parts[3].decode("ascii"))
-    stg_round = int(msg_parts[4].decode("ascii"))
-    stg_end = int(msg_parts[5].decode("ascii"))
-    stg_session = msg_parts[6].decode("ascii")
-    room_infos = transfer_infos.get(stg_room, {})
-    tinfo = room_infos.get(stg_session)
+def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
+    """Update transfer info with a STAGING_RSP allocation."""
+    tinfo = transfer_infos.get(rsp.room, {}).get(rsp.session_id)
     if tinfo is not None:
         if tinfo.staging is None:
             tinfo.staging = StagingTransferInfo()
-        tinfo.staging.set_chunk(stg_chunk_idx, stg_offset, stg_round, stg_end)
+        tinfo.staging.set_chunk(rsp.chunk_idx, rsp.offset, rsp.round, rsp.end)
     else:
         logger.warning(
             "STAGING_RSP RECV but tinfo=None room=%s chunk=%d session=%s",
-            stg_room,
-            stg_chunk_idx,
-            stg_session,
+            rsp.room,
+            rsp.chunk_idx,
+            rsp.session_id,
         )
 
 
@@ -711,33 +706,6 @@ class StagingRegisterInfo:
     # Staging slots stay [all K, all V] after draft buffers alter kv_data_ptrs order;
     # older peers leave this empty and callers fall back to kv_layer_ids.
     slot_layer_ids: List[int] = dataclasses.field(default_factory=list)
-
-    @classmethod
-    def from_zmq_fields(
-        cls, msg: list, msg_start_offset: int, slot_ids_index: Optional[int] = None
-    ) -> Optional[StagingRegisterInfo]:
-        i = msg_start_offset
-        base_ptr = (
-            struct.unpack("Q", msg[i])[0] if len(msg) > i and len(msg[i]) == 8 else 0
-        )
-        total_size = (
-            int(msg[i + 1].decode("ascii"))
-            if len(msg) > i + 1 and len(msg[i + 1]) > 0
-            else 0
-        )
-        if base_ptr == 0 and total_size == 0:
-            return None
-        slot_layer_ids: List[int] = []
-        if (
-            slot_ids_index is not None
-            and len(msg) > slot_ids_index
-            and len(msg[slot_ids_index]) > 0
-        ):
-            raw = msg[slot_ids_index]
-            slot_layer_ids = list(struct.unpack(f"{len(raw) // 8}Q", raw))
-        return cls(
-            base_ptr=base_ptr, total_size=total_size, slot_layer_ids=slot_layer_ids
-        )
 
 
 class PrefillStagingStrategy:
@@ -924,7 +892,7 @@ def init_staging_allocator(register_fn, kv_args, *, device_type: str):
 
 
 def handle_staging_req(
-    msg,
+    req: StagingReq,
     staging_allocator,
     kv_args,
     attn_tp_size: int,
@@ -939,11 +907,11 @@ def handle_staging_req(
     """
     from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
-    room = int(msg[1].decode("ascii"))
-    chunk_idx = int(msg[2].decode("ascii"))
-    chunk_num_pages = int(msg[3].decode("ascii"))
-    session_id = msg[4].decode("ascii")
-    requester_pp_rank = int(msg[5].decode("ascii")) if len(msg) > 5 else None
+    room = req.room
+    chunk_idx = req.chunk_idx
+    chunk_num_pages = req.num_pages
+    session_id = req.session_id
+    requester_pp_rank = req.pp_rank
 
     if staging_allocator is None:
         logger.warning(
@@ -1033,23 +1001,23 @@ def handle_staging_req(
 
     bootstrap_infos = room_bootstrap.get(room)
     if bootstrap_infos:
+        frames = legacy.encode(
+            StagingRsp(
+                room=room,
+                chunk_idx=chunk_idx,
+                offset=offset,
+                round=rnd,
+                end=end,
+                session_id=session_id,
+            )
+        )
         for bi in bootstrap_infos:
             if requester_pp_rank is not None and bi["pp_rank"] != requester_pp_rank:
                 continue
             try:
                 sock, lock = receiver._connect_to_bootstrap_server(bi)
                 with lock:
-                    sock.send_multipart(
-                        [
-                            b"STAGING_RSP",
-                            str(room).encode("ascii"),
-                            str(chunk_idx).encode("ascii"),
-                            str(offset).encode("ascii"),
-                            str(rnd).encode("ascii"),
-                            str(end).encode("ascii"),
-                            session_id.encode("ascii"),
-                        ]
-                    )
+                    sock.send_multipart(frames)
             except Exception:
                 pass
 
@@ -1083,9 +1051,9 @@ class StagingManagerMixin:
     ) -> bool:
         return is_watermark_ready(self._staging_ctx, session_id, alloc_round, alloc_end)
 
-    def _handle_staging_req(self, msg):
-        room = int(msg[1].decode("ascii"))
-        session_id = msg[4].decode("ascii")
+    def _handle_staging_req(self, req: StagingReq):
+        room = req.room
+        session_id = req.session_id
         handler = self._staging_handler
         assert handler is not None, (
             "STAGING_REQ received before staging handler initialized"
@@ -1099,7 +1067,7 @@ class StagingManagerMixin:
             return
         prefill_tp = decode_req.kv_receiver.prefill_info.attn_tp_size
         handle_staging_req(
-            msg,
+            req,
             self._staging_ctx.allocator,
             self.kv_args,
             self.attn_tp_size,
@@ -1169,15 +1137,13 @@ def prefetch_staging_reqs(
                         sock.setsockopt(zmq.IPV6, 1)
                     sock.connect(ep)
                     prefetch_sockets[ep] = sock
-                request = [
-                    b"STAGING_REQ",
-                    str(room).encode("ascii"),
-                    str(chunk_idx).encode("ascii"),
-                    str(chunk_pages).encode("ascii"),
-                    session_id.encode("ascii"),
-                ]
-                if requester_pp_rank is not None:
-                    request.append(str(requester_pp_rank).encode("ascii"))
-                prefetch_sockets[ep].send_multipart(request)
+                request = StagingReq(
+                    room=room,
+                    chunk_idx=chunk_idx,
+                    num_pages=chunk_pages,
+                    session_id=session_id,
+                    pp_rank=requester_pp_rank,
+                )
+                prefetch_sockets[ep].send_multipart(legacy.encode(request))
             except Exception:
                 staging_requested.discard(stg_key)
