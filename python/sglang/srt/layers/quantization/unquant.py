@@ -1804,20 +1804,25 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 sail_deepgemm_moe_unsupported_reason,
             )
 
-            reason = sail_deepgemm_moe_unsupported_reason(moe_runner_config)
+            reason = (
+                "expert biases are not supported"
+                if self.with_bias
+                else sail_deepgemm_moe_unsupported_reason(moe_runner_config)
+            )
             if reason is None:
                 use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
                 use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
             else:
                 message = f"SAIL DeepGEMM MoE cannot run this layer: {reason}"
                 if (
-                    get_moe_runner_backend().is_deep_gemm()
+                    self.use_deep_gemm
+                    or get_moe_runner_backend().is_deep_gemm()
                     or get_moe_a2a_backend().is_deepep()
                     or get_moe_a2a_backend().is_mooncake()
                 ):
                     raise ValueError(
-                        f"{message}; use --moe-runner-backend triton or a gated "
-                        "SiLU/SiTU checkpoint."
+                        f"{message}; use --moe-runner-backend triton or a "
+                        "bias-free gated SiLU/SiTU checkpoint."
                     )
                 logger.warning_once(f"{message}; using the triton MoE runner.")
         if use_sail_deepgemm_for_a2a:

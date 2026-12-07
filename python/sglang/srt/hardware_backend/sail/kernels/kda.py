@@ -238,7 +238,6 @@ def packed_decode(
     _, fused_packed = _load_decode()
 
     B = mixed_qkv.shape[0]
-    K = initial_state.shape[-1]
     out = fused_packed(
         mixed_qkv,
         a,
@@ -247,7 +246,7 @@ def packed_decode(
         dt_bias,
         PLA_SOFT_BETA,
         PLA_SOFT_THRESHOLD,
-        K**-0.5,
+        scale,
         initial_state,
         ssm_state_indices,
         out,

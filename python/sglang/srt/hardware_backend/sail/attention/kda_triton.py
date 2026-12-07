@@ -13,9 +13,9 @@ from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKerne
 class SailTritonKDAKernel(TritonKDAKernel):
     """Triton KDA kernel slots served by PLA.
 
-    ``SGLANG_SAIL_PLA`` selects between the two implementations; everything the
-    operator does not accept (a non-fp32 state pool, the ReplaySSM ring write)
-    keeps the community Triton kernel.
+    ``SGLANG_SAIL_PLA`` selects between the two implementations. Packed decode
+    stays on Triton because the PLA packed ABI cannot express the KDA lower
+    bound. Unsupported recurrent state and ReplaySSM rings also keep Triton.
     """
 
     def packed_decode(
@@ -34,36 +34,22 @@ class SailTritonKDAKernel(TritonKDAKernel):
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
-        if not sail_kda.pla_enabled() or kwargs.get("replayssm_d") is not None:
-            return super().packed_decode(
-                mixed_qkv,
-                a,
-                b,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                scale=scale,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-                num_v_heads=num_v_heads,
-                head_v_dim=head_v_dim,
-                lower_bound=lower_bound,
-                **kwargs,
-            )
-        B = mixed_qkv.shape[0]
-        out = mixed_qkv.new_empty(B, 1, num_v_heads, head_v_dim)
-        out, _ = sail_kda.packed_decode(
-            mixed_qkv=mixed_qkv,
-            a=a,
-            b=b,
-            A_log=A_log.reshape(-1),
-            dt_bias=dt_bias.reshape(-1),
+        # PLA's packed operator lacks lower_bound; never substitute the GDN
+        # gate for KDA, including batches rejected by fused decode.
+        return super().packed_decode(
+            mixed_qkv,
+            a,
+            b,
+            A_log=A_log,
+            dt_bias=dt_bias,
             scale=scale,
-            initial_state=ssm_states,
-            out=out,
-            ssm_state_indices=cache_indices,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            num_v_heads=num_v_heads,
+            head_v_dim=head_v_dim,
+            lower_bound=lower_bound,
+            **kwargs,
         )
-        # [B, 1, HV, V] -> [1, B, HV, V] view, the decode output layout.
-        return out.transpose(0, 1)
 
     def decode(
         self,

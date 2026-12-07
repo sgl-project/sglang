@@ -379,14 +379,12 @@ class TestPLAKDADispatch(CustomTestCase):
 
         # The operator fills the caller's [B, 1, HV, V] buffer in place.
         def fused_packed(*args):
+            self.assertEqual(args[7], 0.25)
             out = args[10]
             out.fill_(0.5)
             return out
 
-        for kernel_class in (
-            sail_kda_backend.SailTritonKDAKernel,
-            sail_gdn_triton.SailTritonGDNKernel,
-        ):
+        for kernel_class in (sail_gdn_triton.SailTritonGDNKernel,):
             with self.subTest(kernel=kernel_class.__name__):
                 with (
                     envs.SGLANG_SAIL_PLA.override(True),
@@ -398,7 +396,7 @@ class TestPLAKDADispatch(CustomTestCase):
                         torch.zeros(batch_size, num_heads, dtype=torch.bfloat16),
                         A_log=torch.zeros(1, num_heads, dtype=torch.float32),
                         dt_bias=torch.zeros(seg, dtype=torch.float32),
-                        scale=head_v_dim**-0.5,
+                        scale=0.25,
                         ssm_states=torch.zeros(
                             2, num_heads, head_v_dim, head_v_dim, dtype=torch.float32
                         ),

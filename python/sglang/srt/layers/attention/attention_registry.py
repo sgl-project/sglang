@@ -118,7 +118,7 @@ def _create_linear_attention_backend(runner, fallback):
 
         factory = get_linear_attention_backend(fallback)
     if current_platform.is_out_of_tree():
-        backend_class_name = f"{factory.__module__}.{factory.__qualname__}"
+        backend_class_name = f"{fallback.__module__}.{fallback.__qualname__}"
         factory = OOT_LINEAR_ATTENTION_BACKENDS.get(
             current_platform.get_dispatch_key_name(), {}
         ).get(backend_class_name, factory)

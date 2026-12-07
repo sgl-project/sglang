@@ -3401,15 +3401,17 @@ def apply_fp8_linear(
         and get_device_sm() >= 89
         and weight_scale.numel() == weight.shape[1]
         and bias is None
+        and x_scale.numel() == qinput.shape[0]
+        and qinput.shape[0] == input_2d.shape[0]
     ):
         out = torch.empty(
-            output_shape,
+            (input_2d.shape[0], weight.shape[1]),
             dtype=torch.bfloat16,
             device=qinput.device,
         )
         gemm_nt_f8f8bf16(
             qinput,
-            x_scale,
+            x_scale.reshape(-1, 1),
             weight.t(),
             weight_scale,
             out,
