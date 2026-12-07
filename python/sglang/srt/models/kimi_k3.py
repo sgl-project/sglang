@@ -105,7 +105,7 @@ from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -137,7 +137,7 @@ from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
 )
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.models.utils import WeightsMapper, bind_or_assign
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
@@ -159,7 +159,8 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
@@ -174,6 +175,7 @@ _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 _is_npu = is_npu()
+_is_sail = is_sail()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
@@ -210,6 +212,21 @@ _K3_GB300_TGV_M_RANGES = {
 _K3_GB300_BFA_SIDE_TGV_M_RANGES = {
     (144, 7168): ((72, 128, 21), (129, 256, 23), (257, 288, 24)),
 }
+
+
+def _register_k3_tgv_m_ranges() -> None:
+    """Register K3's measured CuTe DSL GEMM tactics.
+
+    The CuTe DSL GEMM module imports cuda.bindings and cutlass at module level,
+    which only CUDA builds ship.
+    """
+    if not get_platform().is_cuda:
+        return
+    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import register_tgv_m_ranges
+
+    register_tgv_m_ranges(_K3_TGV_M_RANGES)
+    if get_platform().device_sm == 103:
+        register_tgv_m_ranges(_K3_GB300_TGV_M_RANGES)
 
 
 def _k3_side_stream_max_tokens() -> int:
@@ -600,6 +617,7 @@ class KimiK3MoE(nn.Module):
         kda_dwdp: Optional[KdaDwdp] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         # K3 allocates one weight slot per logical expert, so EPLB relocates
         # experts but cannot add replicas.
         if get_exec().moe.ep_num_redundant_experts:
@@ -902,7 +920,7 @@ class KimiK3MoE(nn.Module):
         # control of weight layout.
         if not (get_platform().is_cuda or get_platform().is_hip):
             return
-        if self.shared_experts is not None and get_moe_a2a_backend().is_none():
+        if self.shared_experts is not None and self.moe_a2a_backend.is_none():
             mods = [
                 self.shared_experts.gate_up_proj,
                 self.gate,
@@ -950,7 +968,7 @@ class KimiK3MoE(nn.Module):
 
     @cached_property
     def _routed_needs_reduce(self):
-        return self.tp_size > 1 and get_moe_a2a_backend().is_none()
+        return self.tp_size > 1 and self.moe_a2a_backend.is_none()
 
     @cached_property
     def _eligible_for_fused_front(self) -> bool:
@@ -964,7 +982,7 @@ class KimiK3MoE(nn.Module):
             and self.shared_experts is not None
             and self._front_w is not None
             and not self._front_is_ep_pair
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and self.shared_experts.down_proj.weight.dtype
             in (torch.bfloat16, torch.float16)
         )
@@ -978,7 +996,7 @@ class KimiK3MoE(nn.Module):
         bf16 in _forward_fused, which is bit-identical to the bf16 front."""
         return (
             # gfx950 AITER: a bf16 front would also round the fp32 correction bias
-            (not _is_hip or (_is_gfx95 and get_bool_env_var("SGLANG_USE_AITER")))
+            (not _is_hip or (_is_gfx95 and use_aiter()))
             and self._eligible_for_fused_front
             and self._front_w.dtype == torch.bfloat16
         )
@@ -1344,7 +1362,7 @@ class KimiK3MoE(nn.Module):
             and self._shared_experts_tp_comm
             and self.use_latent_moe
             and hidden_states.shape[0] > 0
-            and get_moe_a2a_backend().is_deepep()
+            and self.moe_a2a_backend.is_deepep()
         ):
             return False
 
@@ -3086,6 +3104,18 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
+def _fuses_attn_res_all_reduce(config: KimiLinearConfig) -> bool:
+    """Whether the attention-residual bank's FFN read takes o_proj's
+    all-reduce into its fused Lamport kernel."""
+    attn_tp_size = get_parallel().attn_tp_size
+    return (
+        attn_tp_size > 1
+        and attn_tp_size == get_parallel().tp_size
+        and config.hidden_size == 7168
+        and k3_ar_fusion.attn_res_lamport_enabled()
+    )
+
+
 def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
@@ -3338,6 +3368,9 @@ class KimiK3DecoderLayer(nn.Module):
                 fuses_slice_collectives=self._sp_moe
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
+                fuses_all_reduce=not self._sp_moe
+                and not sp_collective
+                and _fuses_attn_res_all_reduce(config),
                 reads_slices=_carries_bank_slices(config),
                 **row,
             ).residual_ops()
@@ -3827,16 +3860,7 @@ class KimiK3LinearForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
-        if not (_is_hip or _is_npu):
-            # The CuTe DSL GEMM module imports cuda.bindings and cutlass at
-            # module level; neither ships on ROCm or Ascend NPU.
-            from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
-                register_tgv_m_ranges,
-            )
-
-            register_tgv_m_ranges(_K3_TGV_M_RANGES)
-            if get_platform().device_sm == 103:
-                register_tgv_m_ranges(_K3_GB300_TGV_M_RANGES)
+        _register_k3_tgv_m_ranges()
         if quant_config is not None:
             if isinstance(quant_config, ModelSlimConfig):
                 model_mapping = {
@@ -4058,6 +4082,20 @@ class KimiK3LinearForCausalLM(nn.Module):
             _EXPERT_WEIGHT_NAME.fullmatch(key) for key in expert_params_lookup
         ), "ckpt expert names diverged from _EXPERT_WEIGHT_NAME; no expert would load"
 
+        # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
+        # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).
+        remap_weight_packed = not _is_npu
+        if _is_sail:
+            # SAIL also serves WNA16, which keeps weight_packed, so only MXFP4 is
+            # remapped. compressed-tensors reports its own name, so ask it to
+            # detect MXFP4 from the format or the resolved target scheme -- a
+            # mixed-precision checkpoint puts neither in quant_format.
+            detect_mxfp4 = getattr(self.quant_config, "_is_mxfp4_moe", None)
+            remap_weight_packed = self.quant_config is not None and (
+                self.quant_config.get_name() == "mxfp4"
+                or (detect_mxfp4 is not None and detect_mxfp4(layer_name=""))
+            )
+
         num_hidden_layers = self.config.num_hidden_layers
         for args in weights:
             name, loaded_weight = args[:2]
@@ -4079,9 +4117,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 if _lid.isdigit() and int(_lid) >= num_hidden_layers:
                     continue
 
-            # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
-            # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).
-            if "weight_packed" in name and not _is_npu:
+            if "weight_packed" in name and remap_weight_packed:
                 name = name.replace("weight_packed", "weight")
 
             # MLA: fuse q_a_proj + kv_a_proj_with_mqa → fused_qkv_a_proj_with_mqa
