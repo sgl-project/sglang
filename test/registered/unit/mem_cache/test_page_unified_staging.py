@@ -59,6 +59,7 @@ def _worker(pool, drafts=()):
 @contextmanager
 def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
     memory = SimpleNamespace(
+        hicache_io_backend="kernel",
         hicache_mem_layout="page_unified",
         hicache_ratio=2.0,
         hicache_size=0,
@@ -215,7 +216,9 @@ def _mha_page_first_environment(**memory_overrides):
     with ExitStack() as stack:
         memory = stack.enter_context(
             _cpu_staging_environment(
-                hicache_mem_layout="page_first", **memory_overrides
+                hicache_io_backend="kernel",
+                hicache_mem_layout="page_first",
+                **memory_overrides,
             )
         )
         stack.enter_context(mock.patch.object(mha, "_is_cuda", True))
