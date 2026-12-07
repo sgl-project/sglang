@@ -3541,9 +3541,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             yield ev
         for ev in _close_message_item():
             yield ev
-        # Most detectors do not mark a call cut off by the token limit, so a
-        # call still open when generation stops early is unfinished.
-        cut_off = self._status_from_finish_reason(finish_reason) != "completed"
+        # Detectors that do not track call completion cannot tell a call cut off
+        # by the token limit from a finished one, so fall back to the finish reason.
+        detector = getattr(tool_parser, "detector", tool_parser)
+        cut_off = (
+            not hasattr(detector, "incomplete_tool_call_indices")
+            and self._status_from_finish_reason(finish_reason) != "completed"
+        )
         for tool_index in list(tool_call_states):
             for ev in _close_tool_call_state(tool_index, cut_off=cut_off):
                 yield ev

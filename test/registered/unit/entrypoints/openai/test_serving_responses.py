@@ -220,6 +220,33 @@ class InputMessageConstructionTestCase(CustomTestCase):
                         response = asyncio.run(serving.create_responses(replay))
                         self.assertEqual(response.status_code, 400)
 
+    def test_streamed_call_closed_before_length_stays_completed(self):
+        text = (
+            '<|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|>'
+            '<|open|>argument key="city" type="string"<|sep|>Beijing'
+            "<|close|>argument<|sep|><|close|>call<|sep|>"
+        )
+        serving = make_serving()
+        serving.reasoning_parser = None
+        serving.tool_call_parser = "kimi_k3"
+        request = ResponsesRequest(
+            model="x",
+            input="weather?",
+            tools=[{"type": "function", "name": "weather"}],
+            stream=True,
+        )
+        last = engine_chunk(text, finish=True)
+        last["meta_info"]["finish_reason"] = {"type": "length"}
+        events = StreamFixture(serving, request).run_seq([last])
+        (call,) = [
+            payload["item"]
+            for kind, payload in events
+            if kind == "response.output_item.done"
+            and payload["item"]["type"] == "function_call"
+        ]
+        self.assertEqual(call["arguments"], '{"city": "Beijing"}')
+        self.assertEqual(call["status"], "completed")
+
     def test_stored_invalid_arguments_keep_legacy_fallback(self):
         for arguments in ('{"city": "Beij', "[]", "null", [], False):
             with self.subTest(arguments=arguments):
