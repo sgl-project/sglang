@@ -1,14 +1,32 @@
 """Regression tests for Pixtral multimodal item processing."""
 
 import unittest
+from array import array
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import torch
 from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from transformers import PixtralImageProcessor
+from transformers import PixtralProcessor as HFPixtralProcessor
+from transformers import PreTrainedTokenizerFast
 
-from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, pad_mm_tokens
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalInputs,
+    MultimodalProcessorOutput,
+)
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.processors.nemotron35_reranker import (
+    Nemotron35RerankerProcessor,
+)
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -16,7 +34,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestPixtralProcessor(CustomTestCase):
@@ -30,6 +48,61 @@ class TestPixtralProcessor(CustomTestCase):
         processor._effective_patch_size = 28
         processor._precompute_hashes_before_cpu_transfer = MagicMock()
         return processor
+
+    def test_reranker_removes_padding_without_changing_other_pixtral_models(self):
+        """Masked tokens must not enter reranker attention or mean pooling."""
+        backend = Tokenizer(
+            WordLevel(
+                {
+                    "[UNK]": 0,
+                    "<pad>": 1,
+                    "[IMG]": 2,
+                    "[IMG_BREAK]": 3,
+                    "[IMG_END]": 4,
+                    "q": 5,
+                },
+                unk_token="[UNK]",
+            )
+        )
+        backend.pre_tokenizer = WhitespaceSplit()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            unk_token="[UNK]",
+            pad_token="<pad>",
+            additional_special_tokens=["[IMG]", "[IMG_BREAK]", "[IMG_END]"],
+            pad_to_multiple_of=8,
+        )
+        hf_processor = HFPixtralProcessor(
+            tokenizer=tokenizer,
+            image_processor=PixtralImageProcessor(size={"longest_edge": 28}),
+        )
+        image = Image.new("RGB", (28, 28))
+        expected = hf_processor(
+            text=["[IMG] q"], images=[image], padding=False, return_tensors="pt"
+        )
+        for processor_cls in (PixtralProcessor, Nemotron35RerankerProcessor):
+            with self.subTest(processor=processor_cls.__name__):
+                processor = object.__new__(processor_cls)
+                processor._feature_transport = MultimodalFeatureTransport(
+                    "cpu", base_gpu_id=0, skip_mm_pool=True
+                )
+                processor.FEATURE_NAMES = ["pixel_values"]
+                result = processor._call_processor(
+                    hf_processor, "[IMG] q", None, {"images": [image]}
+                )
+                if processor_cls is Nemotron35RerankerProcessor:
+                    torch.testing.assert_close(
+                        result["input_ids"], expected["input_ids"]
+                    )
+                    self.assertTrue(result["attention_mask"].bool().all())
+                else:
+                    self.assertGreater(
+                        result["input_ids"].numel(), expected["input_ids"].numel()
+                    )
+                    self.assertTrue((result["attention_mask"] == 0).any())
+                torch.testing.assert_close(
+                    result["pixel_values"][0], expected["pixel_values"][0]
+                )
 
     def test_multi_image_features_are_split_before_transport(self):
         """CUDA IPC dispatch must receive per-image tensors, not a bundled proxy."""
@@ -118,6 +191,61 @@ class TestPixtralProcessor(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "patch rows"):
             processor._finalize_mm_items([item], images=images)
+
+    def test_short_rows_bind_each_image_from_its_first_patch(self):
+        processor = self._make_processor()
+        processor.hf_config = SimpleNamespace(
+            architectures=["PixtralForConditionalGeneration"]
+        )
+        processor._feature_transport = MultimodalFeatureTransport(
+            "cpu", base_gpu_id=0, skip_mm_pool=True
+        )
+        # Stand-ins for the tokenizer's [IMG], [IMG_BREAK] and [IMG_END] IDs.
+        patch, row_break, image_end = 10, 11, 12
+        row_pair = [patch, row_break, patch, image_end]
+
+        def key_for(pixels):
+            ids = array("q", [7] + (row_pair + [8]) * len(pixels))
+            images = [Image.new("RGB", (28, 56), color) for color in pixels]
+            feature = torch.stack(
+                [torch.from_numpy(np.array(image)).permute(2, 0, 1) for image in images]
+            )
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                format=MultimodalInputFormat.PROCESSOR_OUTPUT,
+                feature=feature,
+                model_specific_data={
+                    "image_sizes": torch.tensor([[56, 28]] * len(images))
+                },
+                offsets=processor.get_mm_items_offset(torch.tensor(ids), patch),
+            )
+            items = processor._finalize_mm_items([item], images=images)
+            output = MultimodalProcessorOutput(
+                mm_items=items, input_ids=list(ids), im_token_id=patch
+            )
+            processor.finalize_cache_identities(output)
+            inputs = MultimodalInputs.from_processor_output(output)
+            self.assertTrue(inputs.causal_media_prefix)
+            padded = pad_mm_tokens(ids, inputs)
+            self.assertEqual(
+                [padded[i] for i, token in enumerate(ids) if token != patch],
+                [token for token in ids if token != patch],
+            )
+            identity = media_prefix_for_prompt(padded, inputs.mm_items)
+            self.assertEqual(
+                [start for start, _ in identity.boundaries],
+                [i for i, token in enumerate(ids) if token == patch],
+            )
+            return RadixKey(padded, media_identity=identity)
+
+        first = key_for(["red"])
+        appended = key_for(["red", "blue"])
+        self.assertEqual(first.match(appended), len(first))
+        self.assertEqual(appended.match(key_for(["red", "green"])), len(first))
+        # One intervening text token is reusable even when the first image changes.
+        self.assertEqual(appended.match(key_for(["green", "blue"])), 1)
+        processor.hf_config.architectures = ["PixtralVisionModel"]
+        self.assertFalse(processor.supports_causal_media_prefix)
 
 
 if __name__ == "__main__":

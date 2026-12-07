@@ -14,9 +14,10 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+_use_aiter = use_aiter()
 _is_npu = is_npu()
 
 
