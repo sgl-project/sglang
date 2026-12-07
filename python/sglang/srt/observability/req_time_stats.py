@@ -181,6 +181,10 @@ class RequestStage:
         # equal to "observe_queue_time"
         metrics_is_observed=False,
     )
+    HICACHE_STORAGE_ADMISSION = RequestStageConfig(
+        "hicache_storage_admission",
+        level=1,
+    )
     DECODE_FORWARD = RequestStageConfig(
         "decode_forward",
         level=1,

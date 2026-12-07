@@ -87,6 +87,7 @@ from sglang.srt.mem_cache.common import (
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.observability.req_time_stats import RequestStage
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
@@ -1553,9 +1554,10 @@ class PrefillAdder:
             reason=reason,
         )
         if storage_hit > 0 and req.time_stats.trace_ctx.tracing_enable:
+            event = RequestStage.HICACHE_STORAGE_ADMISSION
             req.time_stats.trace_ctx.trace_event(
-                "hicache_storage_admission",
-                level=1,
+                event.stage_name,
+                level=event.level,
                 attrs={
                     "storage_hit_tokens": storage_hit,
                     "admitted_storage_tokens": fulfilled_storage_hit,

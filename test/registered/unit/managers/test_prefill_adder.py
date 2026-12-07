@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.observability.req_time_stats import RequestStage
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -2419,9 +2420,10 @@ class TestPrefillAdder(CustomTestCase):
                 self.mock_tree_cache.finish_storage_prefetch_admission.assert_called_with(
                     req.cache_request_handle, fulfilled_tokens=used, reason=reason
                 )
+                event = RequestStage.HICACHE_STORAGE_ADMISSION
                 trace.trace_event.assert_called_once_with(
-                    "hicache_storage_admission",
-                    level=1,
+                    event.stage_name,
+                    level=event.level,
                     attrs={
                         "storage_hit_tokens": 8,
                         "admitted_storage_tokens": used,
