@@ -34,6 +34,7 @@ register_amd_ci(
     est_time=5400,
     suite="nightly-perf-test-4-gpu-amd-mi35x-minimax-m3",
     nightly=True,
+    disabled="Covered by the MI35x fixed-length bench in nightly-benchmark-amd.yml",
 )
 
 MINIMAX_M3_MODEL_PATH = os.environ.get(
