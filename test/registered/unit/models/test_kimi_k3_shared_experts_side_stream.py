@@ -1,6 +1,7 @@
 """Kimi-K3 attention-TP shared experts on a side stream: which layers and
 batches take the path (SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM)."""
 
+import logging
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -40,12 +41,13 @@ class _Gate(torch.nn.Module):
         self.e_score_correction_bias = None
 
 
-def _build_moe(*, ep_a2a=True, alt_stream=True, width=16):
-    """A real KimiK3MoE with stub routed experts; its shared MLP is real."""
+def _build_moe(*, ep_a2a=True, mega=True, alt_stream=True, width=16):
+    """A real latent KimiK3MoE with stub routed experts; its shared MLP is real.
+    The EP a2a backend is MegaMoE, or DeepEP when ``mega`` is False."""
     backend = SimpleNamespace(
-        is_megamoe=lambda: False,
+        is_megamoe=lambda: ep_a2a and mega,
         is_flashinfer_megamoe=lambda: False,
-        is_deepep=lambda: ep_a2a,
+        is_deepep=lambda: ep_a2a and not mega,
         is_ascend_ops=lambda: False,
         is_mooncake=lambda: False,
         is_ascend_fuseep=lambda: False,
@@ -57,12 +59,14 @@ def _build_moe(*, ep_a2a=True, alt_stream=True, width=16):
         moe_renormalize=True,
         routed_scaling_factor=1.0,
         num_shared_experts=1,
-        routed_expert_hidden_size=None,
+        routed_expert_hidden_size=width // 2,
+        latent_moe_use_norm=True,
+        rms_norm_eps=1e-6,
         num_experts=4,
         num_experts_per_token=1,
-        hidden_act="silu",
-        activation_situ_beta=None,
-        activation_situ_linear_beta=None,
+        hidden_act="situ",
+        activation_situ_beta=4.0,
+        activation_situ_linear_beta=25.0,
         num_expert_group=1,
         topk_group=1,
         moe_router_activation_func="sigmoid",
@@ -80,7 +84,8 @@ def _build_moe(*, ep_a2a=True, alt_stream=True, width=16):
 
 
 class TestSideStreamLayerFlag(CustomTestCase):
-    """The flag is set only for attention-TP-sharded shared experts under SBO."""
+    """The flag is set only for MegaMoE layers with attention-TP-sharded shared
+    experts under SBO; a request the layer cannot honor is reported."""
 
     def setUp(self):
         reset_context()
@@ -100,12 +105,22 @@ class TestSideStreamLayerFlag(CustomTestCase):
                 shared_experts_tp_group=self.shared,
                 attn_tp_group=self.attn,
             ),
+            patch.object(kimi_k3, "_SE_LOGGED", set()),
+            patch.object(kimi_k3.logger, "log") as log,
         ):
             module, side_stream = _build_moe(**build)
         if module._se_on_side_stream:
             self.assertIs(module._se_stream, side_stream)
         else:
             self.assertIsNone(module._se_stream)
+        self.warnings = [
+            call.args[1]
+            for call in log.call_args_list
+            if call.args[0] == logging.WARNING
+            and "SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM" in call.args[1]
+        ]
+        expect_warning = env and not module._se_on_side_stream
+        self.assertEqual(len(self.warnings), int(expect_warning), self.warnings)
         return module._se_on_side_stream
 
     def test_enabled_for_attention_tp_shared_experts(self):
@@ -127,6 +142,12 @@ class TestSideStreamLayerFlag(CustomTestCase):
         self.assertFalse(self._flag(env=True, ep_a2a=False))
         self.assertFalse(self._flag(env=True, alt_stream=False))
 
+    def test_needs_megamoe(self):
+        # Under DeepEP no batch can take the path: no stream, and the request
+        # is reported rather than silently ignored.
+        self.assertFalse(self._flag(env=True, mega=False))
+        self.assertIn("megamoe", self.warnings[0])
+
 
 class TestSideStreamBatchCovers(CustomTestCase):
     """Per-batch choice: dense BF16 rows whose K3 SP collectives both push."""
@@ -134,10 +155,7 @@ class TestSideStreamBatchCovers(CustomTestCase):
     def setUp(self):
         self.group = SimpleNamespace(world_size=8)
         self.owner = SimpleNamespace(
-            _se_on_side_stream=True,
-            use_latent_moe=True,
-            _use_mega_moe=True,
-            _shared_experts_tp_group=self.group,
+            _se_on_side_stream=True, _shared_experts_tp_group=self.group
         )
 
     def _covers(self, x, *, push=True):
@@ -154,15 +172,11 @@ class TestSideStreamBatchCovers(CustomTestCase):
         # Both collectives run on the gathered row count.
         push_covers.assert_called_once_with(120 * 8, x.device, self.group)
 
-    def test_layer_facts(self):
-        x = torch.zeros(120, _H, dtype=torch.bfloat16)
-        for name in ("_se_on_side_stream", "use_latent_moe", "_use_mega_moe"):
-            with self.subTest(name=name):
-                setattr(self.owner, name, False)
-                covered, push_covers = self._covers(x)
-                self.assertFalse(covered)
-                push_covers.assert_not_called()
-                setattr(self.owner, name, True)
+    def test_layer_flag(self):
+        self.owner._se_on_side_stream = False
+        covered, push_covers = self._covers(torch.zeros(120, _H, dtype=torch.bfloat16))
+        self.assertFalse(covered)
+        push_covers.assert_not_called()
 
     def test_batch_shape_and_dtype(self):
         for x in (

@@ -2793,12 +2793,8 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
-    # Kimi-K3 shared experts sharded over the attention-TP group under an
-    # EP a2a MoE backend with SBO (--enable-shared-experts-attn-tp): run
-    # their K3 SP all-gather / reduce-scatter (k3_sp_collective) and GEMMs on
-    # a side stream, off the MegaMoE critical path
-    # (KimiK3MoE._forward_unfused_se_side_stream). Off by default (the
-    # main-stream gather / reduce-scatter).
+    # Kimi-K3 MegaMoE with --enable-shared-experts-attn-tp: run the shared experts'
+    # K3 SP all-gather / reduce-scatter and their GEMMs on a side stream.
     SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of

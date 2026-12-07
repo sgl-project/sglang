@@ -165,14 +165,8 @@ def _symm_buffer(
 
 
 def push_covers(num_tokens: int, device: torch.device, group=None) -> bool:
-    """Whether both the K3 SP all-gather to ``num_tokens`` rows and the K3 SP
-    reduce-scatter from ``num_tokens`` rows run the push strategy on ``group``
-    (the attention-TP group the collective is bound to).
-
-    Push output lives in regular (stream-ordered) memory, so a caller may run
-    either collective outside the SP stage boundary -- e.g. on a side stream --
-    without aliasing the persistent direct-AG / pull-RS symmetric buffers the
-    boundary itself uses."""
+    """Whether both K3 SP collectives over ``num_tokens`` rows on ``group`` push:
+    push output is stream-ordered and never aliases the SP stage boundary's buffers."""
     state = _init_state()
     if state is None or (group is not None and group is not state.group):
         return False

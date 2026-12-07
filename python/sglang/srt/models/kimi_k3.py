@@ -183,10 +183,10 @@ def _shared_tp_side_stream() -> torch.cuda.Stream:
     return _SE_SIDE_STREAM
 
 
-def _se_log_once(key: str, msg: str, *args) -> None:
+def _se_log_once(key: str, msg: str, *args, level: int = logging.INFO) -> None:
     if key not in _SE_LOGGED:
         _SE_LOGGED.add(key)
-        logger.info("SE shard: " + msg, *args)
+        logger.log(level, "SE shard: " + msg, *args)
 
 
 # `experts.<expert_id>.<w1|w2|w3>.` fragment of a checkpoint tensor name, the
@@ -850,20 +850,27 @@ class KimiK3MoE(nn.Module):
             and self.shared_experts is not None
             and self.alt_stream is not None
         )
-        # Shared experts sharded over the attention-TP group under SBO on CUDA:
-        # take both shared-expert collectives off the main stream (see
-        # _forward_unfused_se_side_stream). Opt in with
-        # SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM=1; unset keeps the main-stream
-        # gather / reduce-scatter.
+        se_side_stream_requested = envs.SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM.get()
         self._se_on_side_stream = (
-            self._sbo_shared_overlap
+            se_side_stream_requested
+            and self._sbo_shared_overlap
+            and self.use_latent_moe
+            and self._use_mega_moe
             and self._shared_experts_tp_comm
+            # The K3 SP collectives are bound to the attention-TP group.
             and self._shared_experts_tp_group is parallel.attn_tp_group
             and not _is_npu
             and not _is_hip
             and torch.cuda.is_available()
-            and envs.SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM.get()
         )
+        if se_side_stream_requested and not self._se_on_side_stream:
+            _se_log_once(
+                "ineligible",
+                "SGLANG_K3_SHARED_EXPERTS_SIDE_STREAM=1 has no effect: it needs "
+                "--moe-a2a-backend megamoe with --enable-shared-experts-attn-tp "
+                "on CUDA",
+                level=logging.WARNING,
+            )
         self._se_stream = _shared_tp_side_stream() if self._se_on_side_stream else None
 
         if self.use_latent_moe:
@@ -1418,11 +1425,9 @@ class KimiK3MoE(nn.Module):
         )
 
     def _se_side_stream_covers(self, hidden_states: torch.Tensor) -> bool:
-        """Whether this batch takes the off-critical-path shared-expert TP.
-
-        Depends only on the row count (uniform across the attention-TP group,
-        which the collectives require) and static layer facts."""
-        if not (self._se_on_side_stream and self.use_latent_moe and self._use_mega_moe):
+        """Whether this batch takes the side-stream shared-expert path; every input
+        is uniform across the attention-TP group, so all its ranks agree."""
+        if not self._se_on_side_stream:
             return False
         rows = hidden_states.shape[0]
         if rows == 0:
@@ -1451,21 +1456,13 @@ class KimiK3MoE(nn.Module):
         prefix_sum: Optional[torch.Tensor],
         valid_token_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """SP-MoE layer with the BF16 shared experts sharded over attention TP,
-        their collectives off the critical path.
+        """SP-MoE layer with the attention-TP-sharded shared experts on a side stream.
 
           main: front ------ wait(AG) -- MegaMoE -- latent norm, up-proj -- wait(RS) -- add3
           side: K3 SP AG(T/n->T) -- shared gate_up/act/down (1/n weights, T rows) -- wait(MegaMoE) -- K3 SP RS(T->T/n)
 
-        * The AG of this rank's token shard runs beside the fused front; the main
-          stream joins it before MegaMoE so no collective of this layer is in
-          flight when MegaMoE's whole-grid launch takes the SMs (a side-stream
-          collective co-running with it could deadlock on SM residency).
-        * The shared GEMMs (no cross-rank dependency) overlap MegaMoE, reading
-          1/n of the replicated weights.
-        * The RS of the shared partial sums starts once MegaMoE is done and
-          overlaps the latent RMSNorm + up-projection; the tail add joins it.
-        Both collectives are K3's symmetric-memory push kernels (BF16)."""
+        The AG is joined before MegaMoE and the RS waits for it: a collective
+        co-running with MegaMoE's whole-grid launch could deadlock on SM residency."""
         current = torch.cuda.current_stream()
         se = self._se_stream
         group = self._shared_experts_tp_group
