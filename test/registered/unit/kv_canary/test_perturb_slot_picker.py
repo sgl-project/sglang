@@ -91,9 +91,7 @@ class TestPerturbSlotPickerAndSwaTranslation(CustomTestCase):
             [],
         )
         self.assertEqual(
-            _translate_full_slots_to_swa_slots(
-                slots=[], full_to_swa_index_mapping=lut
-            ),
+            _translate_full_slots_to_swa_slots(slots=[], full_to_swa_index_mapping=lut),
             [],
         )
 

@@ -152,9 +152,7 @@ def _translate_full_slots_to_swa_slots(
         return []
 
     lut_list = (
-        full_to_swa_index_mapping.detach()
-        .to(device="cpu", dtype=torch.int64)
-        .tolist()
+        full_to_swa_index_mapping.detach().to(device="cpu", dtype=torch.int64).tolist()
     )
     lut_len = len(lut_list)
     return [
