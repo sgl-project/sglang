@@ -172,6 +172,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.model_loader.deepseek_v4_names import (
+    remap_weight_name_to_dpsk_hf_format,
+)
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
@@ -4594,15 +4597,23 @@ class DeepseekV4Model(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         from sglang.srt.batch_overlap.operations import execute_overlapped_operations
-        from sglang.srt.batch_overlap.operations_strategy import OperationsStrategy
+        from sglang.srt.batch_overlap.operations_strategy import (
+            OperationsStrategy,
+            compute_moe_deepseek_v4_layer_operations_strategy_tbo,
+        )
         from sglang.srt.batch_overlap.two_batch_overlap import (
             _model_forward_filter_inputs,
             _model_forward_tbo_merge_key,
         )
 
         layers = [self.layers[i] for i in range(self.start_layer, self.end_layer)]
-        operations_strategy = OperationsStrategy.init_new_tbo(
-            layers, forward_batch.global_forward_mode
+        operations_strategy = OperationsStrategy.concat(
+            [
+                compute_moe_deepseek_v4_layer_operations_strategy_tbo(
+                    layer, forward_batch.global_forward_mode
+                )
+                for layer in layers
+            ]
         )
 
         # Split the per-rank batch into the 2 ubatches (token-range slice + pad
@@ -5576,77 +5587,6 @@ class DeepseekV4ForCausalLM(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
 
-    @staticmethod
-    def remap_weight_name_to_dpsk_hf_format(
-        name: str,
-        is_nextn: bool = False,
-        num_hidden_layers: Optional[int] = None,
-    ) -> str:
-        if name.startswith("vision."):
-            return name.replace(".attn.wqkv.", ".attn.qkv_proj.").replace(
-                ".attn.wo.", ".attn.proj."
-            )
-        if name.startswith(("aligner.", "image_")):
-            return name
-        if name.startswith("embed."):
-            return "model.embed_tokens." + name.removeprefix("embed.")
-        if name.startswith("head."):
-            return "lm_head." + name.removeprefix("head.")
-        if name == "norm.weight":
-            return "model.norm.weight"
-        if name.startswith("hc_head_"):
-            return "model." + name
-
-        if is_nextn and name.startswith("mtp."):
-            parts = name.split(".", 2)
-            if len(parts) >= 3:
-                rest = parts[2]
-                nextn_spec_prefixes = [
-                    "e_proj",
-                    "h_proj",
-                    "emb",
-                    "enorm",
-                    "hnorm",
-                    "norm",
-                    "head",
-                    "hc_head",
-                ]
-                is_nextn_spec = any(rest.startswith(p) for p in nextn_spec_prefixes)
-                if is_nextn_spec:
-                    if rest.startswith("emb.tok_emb"):
-                        rest = rest.replace("emb.tok_emb", "embed_tokens")
-                    elif rest == "norm.weight":
-                        rest = "shared_head.norm.weight"
-                    elif rest.startswith("head."):
-                        rest = "shared_head.head.weight"
-                    elif rest == "e_proj.scale":
-                        rest = "e_proj.weight_scale_inv"
-                    elif rest == "h_proj.scale":
-                        rest = "h_proj.weight_scale_inv"
-                name = f"model.layers.{num_hidden_layers}." + rest
-
-        if name.startswith("layers."):
-            name = "model." + name
-        name = name.replace(".attn.", ".self_attn.")
-        name = name.replace(".ffn.", ".mlp.")
-        name = name.replace(".attn_norm.", ".input_layernorm.")
-        name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
-
-        if "self_attn" in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-        if ".engram.wkv." in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-
-        name = name.replace(".gate.tid2eid", ".topk.tid2eid")
-        name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-        name = name.replace(".w1.", ".gate_proj.")
-        name = name.replace(".w2.", ".down_proj.")
-        name = name.replace(".w3.", ".up_proj.")
-        if "mlp" in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-
-        return name
-
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
 
@@ -5799,7 +5739,7 @@ class DeepseekV4ForCausalLM(
                 try:
                     use_async_loading = should_async_load(loaded_weight)
 
-                    name = self.remap_weight_name_to_dpsk_hf_format(
+                    name = remap_weight_name_to_dpsk_hf_format(
                         name,
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
