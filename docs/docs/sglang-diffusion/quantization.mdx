@@ -135,7 +135,7 @@ backend.
       <td><code>--component-paths.&lt;component&gt;</code> or <code>--component-weights-paths.&lt;component&gt;</code></td>
       <td>Native DiTs whose linear layers support the selected FP8 method; validate quality per model</td>
       <td>None</td>
-      <td>Component-folder and single-file flows are both supported</td>
+      <td>Component-folder and single-file flows are both supported. On devices whose <code>torch._scaled_mm</code> cannot run an FP8 GEMM (RDNA ROCm, such as <code>gfx1151</code>), per-tensor and per-channel serialized weights are decoded to the compute dtype at load. Block FP8 raises instead.</td>
     </tr>
     <tr>
       <td><code>modelopt-fp8</code></td>
@@ -819,6 +819,12 @@ Request eight inference steps for this checkpoint. Its Lightning adapter is
 already merged: do not apply the same LoRA again or add an online
 `--quantization fp8` override. The format uses the existing rowwise FP8 backend;
 the merged checkpoint was validated on NVIDIA H200.
+
+On a device that cannot run an FP8 GEMM, such as an RDNA ROCm part (`gfx1151`),
+the loader probes `torch._scaled_mm` once and decodes these rowwise weights to the
+compute dtype at load. The layers then run BF16 GEMMs and hold twice the weight
+memory. Per-tensor serialized FP8 checkpoints follow the same fallback; block FP8
+does not.
 
 ## ModelOpt FP8
 
