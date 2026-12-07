@@ -294,11 +294,13 @@ class PrefillBudget:
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        commit_unfinished: bool = False,
     ) -> None:
         """Charge one admitted chunk or request. ``unfinished_input_len`` and
         ``deferred_max_new_tokens`` describe the rest of a request this chunk
-        does not finish; a budget that commits whole requests charges them,
-        at the chunk limit admission chose (``admitted_chunk_limit``)."""
+        does not finish; a budget that commits whole requests always charges
+        them, at the chunk limit admission chose (``admitted_chunk_limit``),
+        and this one charges them only with ``commit_unfinished``."""
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
         immediate = (
             extend_input_len
@@ -308,6 +310,16 @@ class PrefillBudget:
         )
         self.total_offset += immediate + max_new_tokens
         self.current_offset += immediate
+        if commit_unfinished:
+            # Later passes allocate the rest, so only the total carries it.
+            self.total_offset += (
+                self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
+            )
+
+    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        """Commit the window rows the running requests ``reqs`` may still add
+        as they decode ``max_new_tokens`` more each; pools of their own commit
+        only their token rows, which `total_offset` charges."""
 
 
 class SWAPrefillBudget(PrefillBudget):
@@ -522,14 +534,20 @@ class SWAPrefillBudget(PrefillBudget):
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        commit_unfinished: bool = False,
     ) -> None:
         # Charges only this chunk, already cut to the admitted limit; the
         # static estimate keeps ``chunk_limit`` (see `can_allocate_prefill`).
+        # A committed rest goes whole to the FULL pool; a window pool, and the
+        # total of a pure-SWA pool, take one more chunk's peak (`swa_tokens`).
         super().reserve(
             extend_input_len,
             max_new_tokens,
             extra_tokens=extra_tokens,
             state_slots=state_slots,
+            unfinished_input_len=unfinished_input_len,
+            deferred_max_new_tokens=deferred_max_new_tokens,
+            commit_unfinished=commit_unfinished and not self.all_swa,
         )
         # A continuation already owns its ring slot.
         if not (self.req_ring and is_chunked_continuation):
@@ -538,6 +556,15 @@ class SWAPrefillBudget(PrefillBudget):
                 max_new_tokens,
                 chunk_limit=chunk_limit,
             )
+        if commit_unfinished and not self.req_ring:
+            window_rest = self.swa_tokens(
+                self.ceil_paged_tokens(unfinished_input_len),
+                deferred_max_new_tokens,
+                chunk_limit=chunk_limit,
+            )
+            self.swa_offset += window_rest
+            if self.all_swa:
+                self.total_offset += window_rest
 
 
 class ChainPrefillBudget(PrefillBudget):
@@ -611,6 +638,7 @@ class ChainPrefillBudget(PrefillBudget):
         request_rows=0,
         extra_tokens=0,
         cached_tokens=0,
+        held_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> KVDemand:
         """What one request still needs over this pool's windows, built for
         ``purpose`` as every site builds it (`demand.demand_inputs`).
@@ -630,6 +658,7 @@ class ChainPrefillBudget(PrefillBudget):
             request_rows if self.has_request_rows else 0,
             extra_tokens,
             cached_tokens,
+            tuple(sorted(held_window_tokens.items())) if held_window_tokens else (),
         )
         demand = self._demands.get(key)
         if demand is None:
@@ -649,6 +678,7 @@ class ChainPrefillBudget(PrefillBudget):
                 cached_tokens=cached_tokens,
                 host_hit_lengths=host_hit_lengths,
                 extra_tokens=extra_tokens,
+                held_window_tokens=held_window_tokens,
             ).demand()
             demand = msgspec.structs.replace(
                 demand, window_tokens=MappingProxyType(demand.window_tokens)
@@ -1164,9 +1194,11 @@ class ChainPrefillBudget(PrefillBudget):
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        commit_unfinished: bool = False,
     ) -> None:
         """Charge an admitted chunk now and commit its whole request (the rest of
-        the prompt and its decode stay pending), priced as admission priced it."""
+        the prompt and its decode stay pending), priced as admission priced it;
+        ``commit_unfinished`` changes nothing here."""
         if admitted_chunk_limit is not None:
             chunk_limit = admitted_chunk_limit
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
@@ -1190,6 +1222,46 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        """Commit to each window what the running requests ``reqs`` may still
+        add to it, decoding ``max_new_tokens`` more each (`DemandPurpose.RUNNING`);
+        this pass's forward rows are unchanged."""
+        if not self.windows:
+            return
+        for req, new_tokens in zip(reqs, max_new_tokens):
+            growth = self.request_demand(
+                0,
+                new_tokens,
+                purpose=DemandPurpose.RUNNING,
+                held_window_tokens=self._retiring_window_rows(req),
+            )
+            # With mixed chunked prefill, `__init__` already counts the row this
+            # request decodes in this pass (`num_mixed_decode_tokens`), and the
+            # growth counts it again: one row per mixed decode in each window.
+            # Accepted, as the token sub-pool counts it twice alike: `total_offset`
+            # takes both the mixed decode tokens and each running request's
+            # estimated decode.
+            for name, tokens in growth.window_tokens.items():
+                self.window_offsets[name] += tokens
+
+    def _retiring_window_rows(self, req) -> Dict[str, int]:
+        """The rows running request ``req`` holds in each window that its
+        decode's retirement slides over: past those it may not free
+        (`window_dead_lo`) and those the window retired (its own cursor)."""
+        # None before its first decode step, which retires nothing
+        # (`ScheduleBatch.maybe_evict_swa`); under overlap its prefill may still
+        # run, and a prefix-sharing tree takes that prompt once it is done.
+        if req.decode_batch_idx == 0:
+            return {}
+        kv = req.kv
+        dead_lo = kv.window_dead_lo(self.page_size)
+        return {
+            name: max(
+                0, kv.kv_allocated_len - max(dead_lo, kv.get_evicted_seqlen(name))
+            )
+            for name, _ in self.windows
+        }
 
     def _load_back_demand(
         self,

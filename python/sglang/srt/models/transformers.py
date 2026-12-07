@@ -1142,6 +1142,11 @@ class MoEMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+    def release_moe_layer_registry(self) -> None:
+        """Empty the module-level MoE layer registry, which keeps every layer and
+        its expert weights alive."""
+        _TRANSFORMERS_MOE_LAYERS.clear()
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config
@@ -1217,8 +1222,6 @@ class MoEMixin:
             0,
         )
         reduce_results = num_shared_experts == 0
-
-        renormalize = getattr(text_config, "norm_topk_prob", top_k > 1)
 
         # Activation function
         activation = "silu"

@@ -36,9 +36,9 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     FlashinferA2ADispatchType,
     get_flashinfer_a2a_dispatch_type,
+    uses_speculative_a2a_workspace,
 )
 from sglang.srt.runtime_context import (
-    get_flags,
     get_forward,
     get_parallel,
     max_prefill_buffer_tokens,
@@ -217,7 +217,7 @@ class FlashinferDispatcher(BaseDispatcher):
         a2a_config = NVLinkOneSidedConfig(
             comm_backend=TorchDistributedCommBackend(group)
         )
-        is_speculative_model = get_flags().moe.speculative_context
+        is_speculative_model = uses_speculative_a2a_workspace()
 
         def make_moe_a2a(namespace: _WorkspaceNamespace) -> NVLinkOneSidedAlltoAll:
             params = MoEEpCommParams(
@@ -273,6 +273,13 @@ class FlashinferDispatcher(BaseDispatcher):
     def set_quant_config(self, quant_config: dict) -> None:
         super().set_quant_config(quant_config)
         self.prefill_dispatcher.set_quant_config(quant_config)
+
+    @property
+    def prebuild_pending(self) -> bool:
+        return self.prefill_dispatcher.prebuild_pending
+
+    def prebuild(self) -> None:
+        self.prefill_dispatcher.prebuild()
 
     def _dispatch_prefill_allgather(
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
