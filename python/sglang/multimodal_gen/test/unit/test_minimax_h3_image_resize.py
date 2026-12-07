@@ -15,10 +15,13 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-# mm.resize_rgb reproduces Pillow 12, which python/pyproject.toml pins.
-requires_pillow12_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available() or not PIL.__version__.startswith("12."),
-    reason="needs CUDA and Pillow 12",
+# mm.resize_rgb runs on NVIDIA CUDA only (it rejects HIP) and reproduces Pillow 12,
+# which python/pyproject.toml pins.
+requires_pillow12_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or not PIL.__version__.startswith("12."),
+    reason="needs NVIDIA CUDA and Pillow 12",
 )
 
 # (input h, input w, output h, output w): the production tier (2.02x down), an
@@ -69,7 +72,7 @@ def _pillow_chw(q: torch.Tensor, width: int, height: int) -> torch.Tensor:
     return torch.from_numpy(_pillow(array, width, height)).permute(2, 0, 1)
 
 
-@requires_pillow12_cuda
+@requires_pillow12_nvidia
 @pytest.mark.parametrize("geometry", GEOMETRIES)
 @pytest.mark.parametrize("kind", ["noise", "natural"])
 def test_device_resize_equals_pillow(geometry, kind):
@@ -84,7 +87,7 @@ def test_device_resize_equals_pillow(geometry, kind):
     )
 
 
-@requires_pillow12_cuda
+@requires_pillow12_nvidia
 @pytest.mark.parametrize("geometry", GEOMETRIES[:3])
 def test_self_check_accepts_exact_resize_and_caches_verdict(geometry):
     in_h, in_w, out_h, out_w = geometry

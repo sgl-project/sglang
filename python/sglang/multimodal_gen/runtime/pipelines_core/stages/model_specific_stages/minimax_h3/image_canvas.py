@@ -8,9 +8,9 @@ multiple (one 2x2 patch of 16px VAE cells). A request at or above the area is
 only aligned to the 32px grid. After decoding, the canvas image is resized back
 to the requested width x height with PIL LANCZOS on the 8-bit image.
 
-The resize runs on the accelerator with ``mm.resize_rgb`` when it reproduces the
-installed Pillow byte for byte (see ``_gpu_resize_is_exact``); otherwise it is the
-Pillow call itself.
+On NVIDIA CUDA the resize runs on the device with ``mm.resize_rgb`` when it
+reproduces the installed Pillow byte for byte (see ``_gpu_resize_is_exact``);
+otherwise, ROCm included, it is the Pillow call itself.
 """
 
 from __future__ import annotations
@@ -170,10 +170,11 @@ def minimax_h3_resize_image_output(
 
     ``pixels`` may live on a CUDA/ROCm device: quantization (IEEE fp32 multiply,
     clamp, truncate) is bit-identical there, so only uint8 bytes cross to the
-    host; and the resize runs on the device when it is verified byte-identical
-    to Pillow for this geometry (``SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU=0``
-    disables that), else in Pillow on ``SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS``
-    threads. Tensors on other backends are quantized on the host as before.
+    host. On NVIDIA CUDA the resize runs on the device when it is verified
+    byte-identical to Pillow for this geometry
+    (``SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU=0`` disables that), else in Pillow
+    on ``SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS`` threads. Tensors on other
+    backends are quantized on the host as before.
     """
     if pixels.ndim != 4 or pixels.shape[1] != 3:
         raise ValueError(
@@ -183,6 +184,8 @@ def minimax_h3_resize_image_output(
         pixels = pixels.cpu()
     use_device = (
         pixels.is_cuda
+        # mm.resize_rgb is registered for NVIDIA CUDA only and rejects HIP.
+        and torch.version.hip is None
         and envs.SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU
         and _gpu_resize_is_exact(
             int(pixels.shape[2]), int(pixels.shape[3]), height, width, pixels.device
