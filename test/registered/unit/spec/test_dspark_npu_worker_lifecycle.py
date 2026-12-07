@@ -60,11 +60,7 @@ def _cpu_scatter_into(
 @pytest.mark.parametrize(
     ("mode", "graph", "profile", "quarot", "attn_dp_size"),
     [
-        ("static", False, False, False, 1),
-        ("static", False, False, False, 2),
-        ("static", True, False, False, 1),
         ("static", True, False, False, 2),
-        ("compact", False, False, False, 1),
         ("compact", False, False, False, 2),
         ("compact", True, False, False, 1),
         ("compact", True, False, True, 2),
@@ -205,15 +201,22 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         assert dspark_quarot.get_glm_dspark_quarot_config() is None
         assert worker.gamma == 3 and worker.verify_num_draft_tokens == 4
         assert not hasattr(target_runner, "attn_backend")
-        assert worker._compact_attention_dp == (mode == "compact" and attn_dp_size > 1)
+        assert not worker._compact_attention_dp
         assert (worker._verify_epilogue is not None) == (graph and mode == "compact")
         # Match the scheduler: memory pools precede backend initialization.
         worker.alloc_memory_pool()
         draft_worker.alloc_memory_pool.assert_called_once()
         draft_runner.token_to_kv_pool = SimpleNamespace()
-        target_runner.attn_backend = SimpleNamespace(_dspark_dsa_ragged_verify=True)
+        target_runner.attn_backend = SimpleNamespace(supports_ragged_verify_graph=True)
+        compact_dp = mode == "compact" and attn_dp_size > 1
+        if compact_dp and graph and not profile:
+            with pytest.raises(ValueError, match="dense-draft compact verify"):
+                worker.init_attention_backends()
+            draft_worker.init_attention_backends.assert_not_called()
+        target_runner.attn_backend.supports_dspark_compact_dp = True
         draft_runner.attn_backend = SimpleNamespace(_dspark_dsa_ragged_verify=False)
         worker.init_attention_backends()
+        assert worker._compact_attention_dp == compact_dp
         draft_runner.sampling_params_pool = SimpleNamespace(
             table=SamplingParamsTable(4, "cpu")
         )

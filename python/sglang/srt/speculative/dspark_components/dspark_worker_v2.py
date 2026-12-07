@@ -386,13 +386,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._target_hidden_projection_enabled = False
 
         self._acceptance_estimator = self._build_acceptance_estimator()
-        self._uses_ascend_glm_dsa = False
-        if _is_npu:
-            from sglang.srt.configs.model_config import is_glm_moe_dsa
-
-            self._uses_ascend_glm_dsa = is_glm_moe_dsa(
-                self.model_runner.model_config.hf_config
-            )
         self._verify_planner = DSparkVerifyPlanner(
             draft_model=self.draft_model,
             gamma=self.gamma,
@@ -403,17 +396,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             online_confidence=self._acceptance_estimator is not None,
         )
-        self._compact_attention_dp = (
-            self._uses_ascend_glm_dsa
-            and self._verify_planner.is_compact_mode
-            and get_parallel().attn_dp_enabled
-        )
+        self._compact_attention_dp = False
+        # NPU validates once the target backend can declare its capability.
         if (
-            get_parallel().attn_dp_enabled
+            not _is_npu
+            and get_parallel().attn_dp_enabled
             and not self._draft_is_moe
             and self._verify_planner.is_compact_mode
             and self._decode_graph_allowed
-            and not self._compact_attention_dp
         ):
             raise ValueError(
                 "DSpark dense-draft compact verify under attention DP does not "
@@ -723,22 +713,19 @@ class DSparkWorkerV2(BaseSpecWorker):
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
-        if self._uses_ascend_glm_dsa and self._verify_planner.mode_value != "static":
-            # Scheduler initializes the target backend before the draft worker.
-            # Fail before capture/serving if it cannot honor the selected path,
-            # instead of coordinating tiers while silently skipping packed inputs.
-            if not getattr(
-                self.model_runner.attn_backend, "_dspark_dsa_ragged_verify", False
+        if self._verify_planner.is_compact_mode and get_parallel().attn_dp_enabled:
+            self._compact_attention_dp = getattr(
+                self.model_runner.attn_backend, "supports_dspark_compact_dp", False
+            )
+            if (
+                not self._compact_attention_dp
+                and not self._draft_is_moe
+                and self._decode_graph_allowed
             ):
                 raise ValueError(
-                    "GLM NPU DSpark ragged verify requires an attention backend "
-                    "with GLM DSA ragged metadata support."
-                )
-            if self._compact_attention_dp and get_parallel().tp_rank == 0:
-                logger.info(
-                    "GLM DSpark compact attention DP enabled (attn_dp=%d, attn_tp=%d).",
-                    get_parallel().attn_dp_size,
-                    get_parallel().attn_tp_size,
+                    "DSpark dense-draft compact verify under attention DP requires "
+                    "a target attention backend with compact DP graph support. "
+                    "Use SGLANG_RAGGED_VERIFY_MODE=static or disable decode graphs."
                 )
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()

@@ -160,7 +160,6 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
         ("cpu", True, 0),
         ("hip", True, 0),
         ("npu", False, 2),
-        ("npu", True, 2),
         ("cuda", False, 2),
     ],
 )

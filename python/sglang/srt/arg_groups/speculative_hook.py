@@ -821,32 +821,6 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
         )
 
 
-def _validate_npu_glm_dspark_compact(cfg, *, index_kpool: int) -> None:
-    """Fail before model loading for execution paths not covered by this port."""
-    if index_kpool > 1:
-        raise ValueError(
-            f"NPU GLM DSpark compact does not support index_kpool={index_kpool}. "
-            "Use SGLANG_RAGGED_VERIFY_MODE=static."
-        )
-
-    unsupported = []
-    if cfg.cuda_graph_config.decode.backend not in ("disabled", "full"):
-        unsupported.append("decode graph backend full or disabled")
-    if cfg.attn_dp_size > 1:
-        if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
-            unsupported.append(
-                "DP MLP synchronization and scheduler all-gather enabled"
-            )
-        if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
-            unsupported.append("DP speculative prefill coordination disabled")
-    if cfg.attn_cp_size != 1:
-        unsupported.append("attention CP size 1")
-    if cfg.dcp_size != 1:
-        unsupported.append("decode context parallel size 1")
-    if unsupported:
-        raise ValueError("NPU DSpark compact requires " + ", ".join(unsupported) + ".")
-
-
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
@@ -1059,17 +1033,6 @@ def _handle_dspark(server_args: ServerArgs) -> None:
     )
 
     ragged_mode = read_ragged_verify_mode()
-    if _is_npu and ragged_mode is RaggedVerifyMode.COMPACT:
-        from sglang.srt.configs.model_config import (
-            get_dsa_index_kpool,
-            is_glm_moe_dsa,
-        )
-
-        hf_config = model_config_of(server_args).hf_config
-        if is_glm_moe_dsa(hf_config):
-            _validate_npu_glm_dspark_compact(
-                cfg, index_kpool=get_dsa_index_kpool(hf_config)
-            )
     if (
         cfg.speculative_dspark_align_verify_tokens_to_graph_tier
         and ragged_mode is not RaggedVerifyMode.COMPACT

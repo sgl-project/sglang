@@ -21,6 +21,7 @@ from sgl_kernel_npu.operators.attention import (
 
 from sglang.srt.configs.model_config import (
     AttentionArch,
+    get_dsa_index_kpool,
     is_deepseek_dsa,
     is_glm_moe_dsa,
 )
@@ -69,13 +70,16 @@ from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_exec,
     get_flags,
     get_parallel,
     get_spec,
 )
+from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -367,13 +371,7 @@ class AscendAttnBackend(AttentionBackend):
             speculative_step_id + 1, device="npu"
         )
         self.page_size = model_runner.page_size
-        self._dspark_dsa_ragged_verify = (
-            is_glm_moe_dsa(model_runner.model_config.hf_config)
-            and model_runner.spec_algorithm.is_dspark()
-            and not model_runner.is_draft_worker
-        )
-        if self._dspark_dsa_ragged_verify:
-            self.supports_ragged_verify_graph = True
+        self._init_dspark_ragged_verify(model_runner)
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
@@ -583,6 +581,48 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+
+    def _init_dspark_ragged_verify(self, model_runner: ModelRunner) -> None:
+        hf_config = model_runner.model_config.hf_config
+        self._dspark_dsa_ragged_verify = (
+            is_glm_moe_dsa(hf_config)
+            and model_runner.spec_algorithm.is_dspark()
+            and not model_runner.is_draft_worker
+        )
+        if not self._dspark_dsa_ragged_verify:
+            return
+        if ragged_verify_compact_enabled():
+            index_kpool = get_dsa_index_kpool(hf_config)
+            if index_kpool > 1:
+                raise ValueError(
+                    f"NPU GLM DSpark compact does not support index_kpool={index_kpool}. "
+                    "Use SGLANG_RAGGED_VERIFY_MODE=static."
+                )
+
+            unsupported = []
+            decode_backend = get_exec().graph.cuda_graph_config.decode.backend
+            if decode_backend not in (Backend.DISABLED, Backend.FULL):
+                unsupported.append("decode graph backend full or disabled")
+            parallel = get_parallel()
+            if (
+                parallel.attn_dp_size > 1
+                and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+            ):
+                unsupported.append(
+                    "DP MLP synchronization and scheduler all-gather enabled"
+                )
+            if parallel.attn_dcp_size != 1:
+                unsupported.append("decode context parallel size 1")
+            if unsupported:
+                raise ValueError(
+                    "NPU DSpark compact requires " + ", ".join(unsupported) + "."
+                )
+        self.supports_ragged_verify_graph = True
+
+    @property
+    def supports_dspark_compact_dp(self) -> bool:
+        """Whether idle DP groups may replay with a zero-query slot."""
+        return self._dspark_dsa_ragged_verify
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (

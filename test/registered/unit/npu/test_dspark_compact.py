@@ -14,9 +14,16 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildRaggedVerifyWindow,
     scatter_compact_to_strided,
 )
+from sglang.srt.environ import envs
+from sglang.srt.managers.overlap_utils import (
+    CONFIDENCE_RELAY_RING_DEPTH,
+    CONFIDENCE_RELAY_RING_LAG,
+    FutureMap,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.dspark_components.dspark_planner import DSparkScheduleConfig
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=10, suite="extra-b-test-1-npu-a3")
@@ -173,6 +180,56 @@ def test_graph_metadata_refresh_reads_new_lengths_and_idle_rows():
         assert not metadata.block_tables[-1].cpu().any()
         if lengths == [0, 0]:
             assert not metadata.block_tables.cpu().any()
+
+
+@pytest.mark.parametrize(
+    "spec_algo", [SpeculativeAlgorithm.DSPARK, SpeculativeAlgorithm.EAGLE]
+)
+def test_npu_future_map_reads_published_lengths_and_confidence(spec_algo):
+    pool = SimpleNamespace(
+        req_to_token=torch.empty((3, 1), dtype=torch.int64, device="npu"),
+        req_generation=torch.tensor([0, 7, 9], dtype=torch.int64),
+    )
+    needs_confidence = spec_algo.is_dspark()
+    with envs.SGLANG_OPT_SPEC_RELAY_IN_PLACE.override(False):
+        future_map = FutureMap(
+            "npu", spec_algo, pool, needs_confidence_relay=needs_confidence
+        )
+    indices_cpu = torch.tensor([1, 2], dtype=torch.int64)
+    indices = indices_cpu.to("npu")
+    batch = SimpleNamespace(
+        spec_info=SimpleNamespace(future_indices=indices),
+        req_pool_indices=indices,
+        req_pool_indices_cpu=indices_cpu,
+    )
+    assert future_map.new_seq_lens_cpu_pinned is not None
+    assert future_map.fwd_prepare_d2h_stream is not None
+    producer = torch.npu.Stream()
+
+    for step in range(CONFIDENCE_RELAY_RING_DEPTH + 1):
+        producer.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(producer):
+            seq_lens = torch.arange(2, device="npu", dtype=torch.int64) + step + 7
+            confidence = (
+                torch.full((2, 3), float(step + 1), device="npu")
+                if needs_confidence
+                else None
+            )
+            future_map.publish(indices, seq_lens, confidence)
+
+        future_map.resolve_seq_lens_cpu(batch)
+        assert batch.seq_lens_cpu.tolist() == [step + 7, step + 8]
+        assert batch.seq_lens_sum == 2 * step + 15
+
+        resolved = future_map.resolve_confidence_cpu(batch)
+        if not needs_confidence or step + 1 < CONFIDENCE_RELAY_RING_LAG:
+            assert resolved is None
+        else:
+            assert resolved is not None
+            assert resolved.generation.tolist() == [7, 9]
+            expected = torch.full((2, 3), float(step + 2 - CONFIDENCE_RELAY_RING_LAG))
+            torch.testing.assert_close(resolved.confidence, expected, rtol=0, atol=0)
+    torch.npu.synchronize()
 
 
 if __name__ == "__main__":

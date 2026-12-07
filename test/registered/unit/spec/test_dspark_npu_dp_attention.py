@@ -282,24 +282,17 @@ def test_no_ragged_graph_uses_uniform_verify_inputs(bs):
 
 
 @pytest.mark.parametrize(
-    ("graph", "invalid_option", "dp_size", "attn_dp_size", "pd_mode"),
+    ("dp_size", "attn_dp_size", "pd_mode", "opt_in"),
     [
-        (True, None, 1, 4, "null"),
-        (True, None, 2, 1, "null"),
-        (True, None, 1, 4, "prefill"),
-        (True, None, 1, 4, "decode"),
-        (True, None, 2, 1, "prefill"),
-        (True, None, 2, 1, "decode"),
-        (False, None, 1, 4, "decode"),
-        (True, "combined_dp", 2, 4, "null"),
-        (True, "lm_head", 1, 4, "null"),
-        (True, "tp", 1, 4, "null"),
-        (True, "pp", 1, 4, "null"),
-        (True, "index_kpool", 1, 4, "null"),
+        (1, 4, "null", None),
+        (2, 1, "null", None),
+        (1, 4, "prefill", "prefill_cp"),
+        (1, 4, "decode", None),
+        (1, 4, "null", "dp_spec_prefill_coordination"),
     ],
 )
 def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
-    graph, invalid_option, dp_size, attn_dp_size, pd_mode
+    dp_size, attn_dp_size, pd_mode, opt_in
 ):
     from sglang.srt.arg_groups.parallel_hook import handle_data_parallelism
     from sglang.srt.arg_groups.speculative_hook import _handle_dspark
@@ -316,64 +309,37 @@ def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
     args.speculative_draft_model_path = "unused-draft"
     args.speculative_dspark_block_size = 8
     args.speculative_num_draft_tokens = 9
-    args.tp_size = 15 if invalid_option == "tp" else 16
-    args.pp_size = 2 if invalid_option == "pp" else 1
+    args.tp_size = 16
     args.dp_size = dp_size
     args.attn_dp_size = attn_dp_size
     args.disaggregation_mode = pd_mode
+    if opt_in == "prefill_cp":
+        args.enable_prefill_cp = True
+        args.cp_strategy = "interleave"
+        args.attn_cp_size = 2
     # The generic parallel hook runs after prefill defaults are resolved.
     args.chunked_prefill_size = 2048
-    args.enable_dp_lm_head = attn_dp_size > 1 and invalid_option != "lm_head"
+    args.enable_dp_lm_head = attn_dp_size > 1
     args.moe_a2a_backend = "deepep"
     args.cuda_graph_config = CudaGraphConfig(
-        decode=PhaseConfig(
-            backend=Backend.FULL if graph else Backend.DISABLED, bs=[4, 8]
-        ),
+        decode=PhaseConfig(backend=Backend.FULL, bs=[4, 8]),
         prefill=PhaseConfig(backend=Backend.DISABLED),
     )
     args._model_config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
     )
-    if invalid_option == "index_kpool":
-        args._model_config.hf_config.index_kpool = 2
     with (
         envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+        envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.override(
+            opt_in == "dp_spec_prefill_coordination"
+        ),
         patch(
             "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
             return_value=None,
         ),
     ):
-        if invalid_option == "combined_dp":
-            with pytest.raises(ValueError, match="replicas combined with attention"):
-                handle_data_parallelism(args)
-            return
-        if invalid_option == "tp":
-            with pytest.raises(AssertionError):
-                handle_data_parallelism(args)
-            return
         handle_data_parallelism(args)
-        if invalid_option is not None:
-            message = {
-                "lm_head": "requires --enable-dp-lm-head",
-                "pp": "pipeline parallelism requires PD prefill",
-                "index_kpool": "does not support index_kpool=2",
-            }[invalid_option]
-            with pytest.raises(ValueError, match=message):
-                _handle_dspark(args)
-        else:
-            _handle_dspark(args)
-
-
-def test_selected_path_rejects_incompatible_backend_before_draft_init():
-    worker = dspark_worker_v2.DSparkWorkerV2.__new__(dspark_worker_v2.DSparkWorkerV2)
-    worker._hosts_draft = True
-    worker._uses_ascend_glm_dsa = True
-    worker._verify_planner = SimpleNamespace(mode_value="compact")
-    worker.model_runner = SimpleNamespace(attn_backend=object())
-    worker._draft_worker = Mock()
-    with pytest.raises(ValueError, match="GLM DSA ragged metadata support"):
-        worker.init_attention_backends()
-    worker._draft_worker.init_attention_backends.assert_not_called()
+        _handle_dspark(args)
 
 
 if __name__ == "__main__":

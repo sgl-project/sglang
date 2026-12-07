@@ -13,11 +13,17 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     scatter_compact_to_strided,
 )
+from sglang.srt.configs.model_config import get_dsa_index_kpool, is_glm_moe_dsa
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components import dspark_verify
-from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.ragged_verify import (
+    RaggedVerifyLayout,
+    ragged_verify_compact_enabled,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import next_power_of_2
 from sglang.test.ci.ci_register import register_npu_ci
@@ -115,6 +121,51 @@ def _bind_metadata_methods(backend):
 
 
 class TestNpuCompactMetadata(CustomTestCase):
+    def test_glm_compact_backend_configuration(self):
+        hf_config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=hf_config),
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            is_draft_worker=False,
+        )
+        decode = SimpleNamespace()
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        parallel = SimpleNamespace(attn_dp_size=2)
+        init = _backend_method(
+            "_init_dspark_ragged_verify",
+            Backend=Backend,
+            envs=envs,
+            get_dsa_index_kpool=get_dsa_index_kpool,
+            get_exec=lambda: SimpleNamespace(graph=graph),
+            get_parallel=lambda: parallel,
+            is_glm_moe_dsa=is_glm_moe_dsa,
+            ragged_verify_compact_enabled=ragged_verify_compact_enabled,
+        )
+        for mode, kpool, graph_backend, skip_gather, dcp_size, error in (
+            ("static", 2, Backend.FULL, False, 1, None),
+            ("compact", 1, Backend.FULL, False, 1, None),
+            ("compact", 1, Backend.DISABLED, False, 1, None),
+            ("compact", 2, Backend.FULL, False, 1, "index_kpool=2"),
+            ("compact", 1, Backend.BREAKABLE, False, 1, "decode graph backend"),
+            ("compact", 1, Backend.FULL, True, 1, "scheduler all-gather"),
+            ("compact", 1, Backend.FULL, False, 2, "decode context parallel"),
+        ):
+            hf_config.index_kpool = kpool
+            decode.backend = graph_backend
+            parallel.attn_dcp_size = dcp_size
+            backend = SimpleNamespace(supports_ragged_verify_graph=False)
+            with (
+                self.subTest(mode=mode, error=error),
+                envs.SGLANG_RAGGED_VERIFY_MODE.override(mode),
+                envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
+            ):
+                if error is None:
+                    init(backend, runner)
+                    self.assertTrue(backend.supports_ragged_verify_graph)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        init(backend, runner)
+
     def test_dp_eager_backend_uses_sink_metadata_for_idle_and_busy(self):
         backend = SimpleNamespace(
             graph_metadata={},
