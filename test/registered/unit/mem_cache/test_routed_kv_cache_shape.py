@@ -5,7 +5,7 @@ forward). The routed cache answers with the owner view's buffer shape."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import types
 import unittest
@@ -31,7 +31,7 @@ class TestRoutedKVCacheShape(CustomTestCase):
         )
         # Layers 0-2 of the stage are recurrent; full attention is layer 3.
         cache = RoutedKVCache(
-            arena=types.SimpleNamespace(device="cpu"),
+            arena=types.SimpleNamespace(device="cpu", custom_mem_pool=None),
             owner="full",
             layer_maps=[("full", mla, {3: 0})],
             page_size=1,
