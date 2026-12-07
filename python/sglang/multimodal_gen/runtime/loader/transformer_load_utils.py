@@ -567,10 +567,10 @@ def _validate_gguf_runtime_support(
             "--transformer-weights-path at either an SVDQuant checkpoint or a "
             ".gguf, not one while requesting the other."
         )
-    if not current_platform.is_cuda():
+    if not (current_platform.is_cuda() or current_platform.is_mps()):
         raise ValueError(
-            "GGUF diffusion checkpoints require CUDA; the GGML kernels have no "
-            f"{current_platform.device_type} implementation."
+            "GGUF diffusion checkpoints require CUDA or Apple MPS; the GGML "
+            f"dequantization path has no {current_platform.device_type} implementation."
         )
     uses_fsdp = (
         server_args.should_use_fsdp_for_component(component_name)
@@ -848,6 +848,7 @@ def _resolve_gguf_quant_load_spec(
         dequantize_prefixes=vars(model_cls).get("gguf_dequantize_prefixes", ()),
     )
     quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=layout.tensor_meta)
+    quant_config.validate_supported_types(current_platform)
     packed = getattr(model_cls, "packed_modules_mapping", None)
     if packed:
         quant_config.packed_modules_mapping = packed
