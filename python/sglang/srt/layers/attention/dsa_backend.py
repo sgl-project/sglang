@@ -122,7 +122,6 @@ from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dcp.comm import (
     direct_dcp_q_gather,
-    init_direct_dcp_kv_gather,
     init_direct_dcp_q_gather,
 )
 from sglang.srt.layers.dcp.layout import (
@@ -902,7 +901,6 @@ class DeepseekSparseAttnBackend(
                 self.speculative_num_draft_tokens or 1, 1
             )
             init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
-            init_direct_dcp_kv_gather(1048576, self.kv_cache_dim)
             init_direct_dcp_q_gather(
                 16384,
                 self.local_num_q_heads,
@@ -1596,9 +1594,9 @@ class DeepseekSparseAttnBackend(
                         )
                     ]
                 )
-                assert page_table_1_flattened.shape[0] == sum(indexer_seq_lens_cpu), (
-                    f"{page_table_1_flattened.shape[0] = } must be the same as {sum(indexer_seq_lens_cpu) = }"
-                )
+                assert page_table_1_flattened.shape[0] == sum(
+                    indexer_seq_lens_cpu
+                ), f"{page_table_1_flattened.shape[0] = } must be the same as {sum(indexer_seq_lens_cpu) = }"
 
                 # Validate indices when logical tokens exceed physical capacity
                 # This is likely to be triggered by PP with high kv reuse & parallelism
@@ -2615,9 +2613,9 @@ class DeepseekSparseAttnBackend(
         if self.use_mha:
             assert k is not None and v is not None
             assert q_rope is None, "MHA_ONE_SHOT path should not pass q_rope"
-            assert layer.tp_k_head_num == layer.tp_q_head_num > 1, (
-                "MHA_ONE_SHOT requires dense multi-head config"
-            )
+            assert (
+                layer.tp_k_head_num == layer.tp_q_head_num > 1
+            ), "MHA_ONE_SHOT requires dense multi-head config"
             return self._forward_standard_mha(
                 q=q,
                 k=k,
@@ -4027,9 +4025,9 @@ class DeepseekSparseAttnBackend(
         TOPK = page_table_1.shape[1]
         D_ckv = kv_cache.shape[-1]
         GATHER_PAGE_SIZE = 16
-        assert TOPK % GATHER_PAGE_SIZE == 0, (
-            f"TOPK {TOPK} must be a multiple of GATHER_PAGE_SIZE {GATHER_PAGE_SIZE}"
-        )
+        assert (
+            TOPK % GATHER_PAGE_SIZE == 0
+        ), f"TOPK {TOPK} must be a multiple of GATHER_PAGE_SIZE {GATHER_PAGE_SIZE}"
         NUM_PAGES = TOPK // GATHER_PAGE_SIZE
 
         # Count valid tokens per batch (non -1 entries)
@@ -4379,7 +4377,10 @@ class DeepseekSparseAttnBackend(
             # One fused concat-cast into the (head-padded) fp8 q. The pool casts
             # k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts and not direct_q_prefill
+                q,
+                q_rope,
+                layer.tp_q_head_num,
+                pad_heads=not use_prims_ts and not direct_q_prefill,
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -4436,9 +4437,9 @@ class DeepseekSparseAttnBackend(
 
             # Save KV cache if requested
         if save_kv_cache:
-            assert k is not None and k_rope is not None, (
-                "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
-            )
+            assert (
+                k is not None and k_rope is not None
+            ), "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             cache_loc = (
                 forward_batch.out_cache_loc
                 if not layer.is_cross_attention
@@ -4685,9 +4686,9 @@ class DeepseekSparseAttnBackend(
             # buffer keeps its address; larger eager batches use their own.
             buf = self._trtllm_q_pad_graph
             if buf is None or buf.shape[0] < rows or buf.shape[1] != target:
-                assert not torch.cuda.is_current_stream_capturing(), (
-                    "trtllm q pad buffer is smaller than the captured batch"
-                )
+                assert (
+                    not torch.cuda.is_current_stream_capturing()
+                ), "trtllm q pad buffer is smaller than the captured batch"
                 buf = self._trtllm_q_bufs.get(target)
                 if buf is None or buf.shape[0] < rows:
                     buf = torch.zeros(

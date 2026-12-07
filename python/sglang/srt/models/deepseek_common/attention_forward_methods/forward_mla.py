@@ -118,7 +118,8 @@ def bcg_dcp_extend_kv_gather(
     k_pe: torch.Tensor,
 ) -> None:
     """Assemble the DCP extend KV buffer; an eager break under breakable graphs.
-    Under a prefill graph, read the live batch: replay re-supplies the capture-time arg."""
+    Under a prefill graph, read the live batch: replay re-supplies the capture-time arg.
+    """
     if is_in_prefill_graph_scope():
         forward_batch = get_forward_batch()
     metadata = forward_batch.attn_dcp_metadata
@@ -170,9 +171,11 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
     gate_rows = (
         attention_output_gate.shape[0]
         if attention_output_gate is not None
-        else gate_hidden.shape[0]
-        if isinstance(gate_hidden, torch.Tensor)
-        else attn_bmm_output.shape[0]
+        else (
+            gate_hidden.shape[0]
+            if isinstance(gate_hidden, torch.Tensor)
+            else attn_bmm_output.shape[0]
+        )
     )
     if (
         os.environ.get("SGLANG_DCP_DIRECT_Q_GATHER") == "1"
@@ -180,7 +183,10 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
     ):
         pad_rows = gate_rows - attn_bmm_output.shape[0]
         attn_bmm_output = torch.cat(
-            [attn_bmm_output, attn_bmm_output.new_zeros(pad_rows, *attn_bmm_output.shape[1:])]
+            [
+                attn_bmm_output,
+                attn_bmm_output.new_zeros(pad_rows, *attn_bmm_output.shape[1:]),
+            ]
         )
     if attention_output_gate is not None:
         attn_bmm_output = _apply_attention_output_gate(
