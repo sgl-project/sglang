@@ -456,6 +456,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             return [sum(item) for item in sizes]
 
         linker = object.__new__(MooncakeDirectLinker)
+        linker.staging = None
         linker.num_layers = group.num_layers
         linker.load_layer_group, linker.load_threads = 3, 1
         linker.load_io_executor = ThreadPoolExecutor(1)
