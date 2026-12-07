@@ -1626,7 +1626,6 @@ def test_complete_checkpoint_load_and_offload_dtype_roundtrip(checkpoint, direct
     [
         ("cpu", (8, 9), None),
         ("cuda:0", (8, 0), None),
-        ("cuda:0", (9, 0), "6.4"),
     ],
 )
 def test_fp8_rejects_unsupported_execution_device_before_model_creation(
@@ -1641,6 +1640,24 @@ def test_fp8_rejects_unsupported_execution_device_before_model_creation(
             checkpoint.load(
                 runtime_device=runtime_device, capability=capability, hip=hip
             )
+
+
+def test_fp8_loads_in_bf16_where_the_block_gemm_is_missing(checkpoint):
+    """A ROCm part without FP8 matrix cores decodes instead of failing."""
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.loader.nomas_weights.block_fp8_gemm_supported",
+            return_value=False,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.fp8.block_fp8_gemm_supported",
+            return_value=False,
+        ),
+    ):
+        model = checkpoint.load(runtime_device="cuda:0", capability=(9, 0), hip="6.4")
+    layers = [m for m in model.modules() if isinstance(m, Fp8Linear)]
+    assert len(layers) == 5
+    assert all(m.quant_method.use_dequantized_weight for m in layers)
 
 
 def test_rejects_missing_scale_and_invalid_scale_values(checkpoint):

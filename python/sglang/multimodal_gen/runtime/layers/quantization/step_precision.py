@@ -33,6 +33,10 @@ def _covered(method, layer) -> bool:
     if type(method) is Fp8LinearMethod:
         if method.use_marlin or method.use_gfx1250_triton_fp8:
             return False
+        if method.use_dequantized_weight:
+            # A device without an FP8 GEMM already runs every step in 16 bits,
+            # and its weight carries the decoded layout.
+            return False
         return not (
             method.block_quant
             and getattr(layer.weight_scale_inv, "format_ue8m0", False)

@@ -10,6 +10,9 @@ import torch
 # Smallest square the probe needs; torch._scaled_mm requires 16-element rows.
 _PROBE_EXTENT = 16
 
+# ROCm architectures that feed FP8 operands straight into a block GEMM.
+_BLOCK_FP8_ARCHES = ("gfx94", "gfx95", "gfx1250")
+
 
 @functools.lru_cache(maxsize=1)
 def scaled_mm_fp8_supported() -> bool:
@@ -55,3 +58,23 @@ def fp8_linear_gemm_supported() -> bool:
     if torch.version.hip is None:
         return True
     return scaled_mm_fp8_supported()
+
+
+@functools.lru_cache(maxsize=1)
+def block_fp8_gemm_supported() -> bool:
+    """Whether the serialized 128x128 block FP8 GEMM runs on this device.
+
+    Non-ROCm keeps its existing dispatch (SM89+ Triton/CUTLASS, AMX on CPU) and
+    its own capability checks. On ROCm the shared Triton block kernel feeds FP8
+    operands into ``tl.dot``, which only the CDNA3/CDNA4 parts execute; RDNA
+    parts either lack the matrix core (gfx11xx) or miscompile it and carry a
+    separate upcasting tile (gfx1250). The gate is the architecture rather than
+    a trial launch because the failure mode there is a GPU fault, not a Python
+    exception, and a probe would take the loading process down with it.
+    """
+    if torch.version.hip is None:
+        return True
+    if not torch.cuda.is_available():
+        return False
+    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    return arch.split(":")[0].startswith(_BLOCK_FP8_ARCHES)

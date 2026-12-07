@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizeMethodBase,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8_capability import (
+    block_fp8_gemm_supported,
     fp8_linear_gemm_supported,
 )
 from sglang.multimodal_gen.runtime.models.parameter import (
@@ -152,6 +153,33 @@ def _dequantize_serialized_weight(
     return torch.cat(decoded, dim=0).to(dtype)
 
 
+def _dequantize_block_weight(
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    block_size: tuple[int, int],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Decode an ``[N, K]`` FP8 weight whose scales are shared per block.
+
+    Each block of ``block_size`` elements carries one scale, so broadcasting it
+    over the block avoids materialising a full-size fp32 scale tensor. The
+    product is formed in fp32 because the checkpoint stores fp32 scales.
+    """
+    rows, columns = weight.shape
+    block_n, block_k = block_size
+    scale = weight_scale_inv.float()
+    if rows % block_n or columns % block_k:
+        # A padded checkpoint keeps ceil-sized scales; expand and trim instead.
+        expanded = scale.repeat_interleave(block_n, 0)[:rows]
+        expanded = expanded.repeat_interleave(block_k, 1)[:, :columns]
+        return (weight.float() * expanded).to(dtype)
+    decoded = (
+        weight.float().view(rows // block_n, block_n, columns // block_k, block_k)
+        * scale[:, None, :, None]
+    )
+    return decoded.reshape(rows, columns).to(dtype)
+
+
 def _apply_dequantized_linear(
     layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
@@ -173,23 +201,34 @@ def _log_dequantized_weight_once(dtype: torch.dtype) -> None:
     if _dequantized_weight_logged:
         return
     logger.warning(
-        "torch._scaled_mm cannot run FP8 GEMMs on this device; FP8 linear "
-        "layers run in %s instead and their weights take twice the memory.",
+        "This device cannot run an FP8 GEMM; FP8 linear layers run in %s "
+        "instead and their weights take twice the memory.",
         dtype,
     )
     _dequantized_weight_logged = True
 
 
 def validate_fp8_block_device(device):
-    """Serialized e4m3fn block GEMM requires NVIDIA SM89+ tensor cores."""
+    """Raise unless this device runs the serialized block FP8 GEMM.
+
+    Only reached while the weights are still quantized: a ROCm device without
+    that GEMM decodes them to the compute dtype and never calls this.
+    """
     device = torch.device(device)
     if (
         device.type != "cuda"
-        or torch.version.hip is not None
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability(device) < (8, 9)
+        or (
+            torch.version.hip is None
+            and torch.cuda.get_device_capability(device) < (8, 9)
+        )
     ):
         raise RuntimeError("Block FP8 requires an NVIDIA CUDA GPU with SM89 or newer")
+    if not block_fp8_gemm_supported():
+        raise RuntimeError(
+            "Block FP8 GEMM needs an FP8 matrix core (CDNA3/CDNA4 or gfx1250); "
+            "this ROCm device has to decode the weights to the compute dtype"
+        )
 
 
 def _quantize_block_fp8_activation(x, block_size=(128, 128), scale_min=1e-4):
@@ -325,11 +364,14 @@ class Fp8LinearMethod(LinearMethodBase):
         # decodes them to the compute dtype and apply() runs a plain GEMM. The
         # gfx1250 Triton tile is exempt: it upcasts internally and needs no
         # torch._scaled_mm.
-        self.use_dequantized_weight = (
-            not self.block_quant
-            and not self.use_gfx1250_triton_fp8
-            and not fp8_linear_gemm_supported()
-        )
+        if self.block_quant:
+            # The block GEMM feeds FP8 operands to tl.dot instead of
+            # torch._scaled_mm, so it needs its own gate.
+            self.use_dequantized_weight = not block_fp8_gemm_supported()
+        else:
+            self.use_dequantized_weight = (
+                not self.use_gfx1250_triton_fp8 and not fp8_linear_gemm_supported()
+            )
 
         self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
 
@@ -478,6 +520,22 @@ class Fp8LinearMethod(LinearMethodBase):
             return
 
         if self.block_quant:
+            if self.use_dequantized_weight:
+                # No block FP8 GEMM on this device: decode the checkpoint as
+                # loaded. The fnuz normalization and ue8m0 requantize below
+                # only exist to feed that GEMM.
+                layer.weight = Parameter(
+                    _dequantize_block_weight(
+                        layer.weight.data,
+                        layer.weight_scale_inv.data,
+                        self.quant_config.weight_block_size,
+                        layer.orig_dtype,
+                    ).t(),
+                    requires_grad=False,
+                )
+                _log_dequantized_weight_once(layer.orig_dtype)
+                return
+
             # If ROCm, normalize the weights and scales to e4m3fnuz
             if _is_fp8_fnuz:
                 # activation_scheme: dynamic
@@ -751,6 +809,7 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
         self.activation_block_size = quant_config.activation_block_size
         self.block_quant = True
         self.per_channel_serialized = False
+        self.use_dequantized_weight = not block_fp8_gemm_supported()
 
     def create_weights(
         self,
@@ -781,8 +840,23 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
         scales = layer.weight_scale_inv
         if not torch.isfinite(scales).all() or not (scales > 0).all():
             raise ValueError("FP8 scales must be finite and positive")
+        if self.use_dequantized_weight:
+            layer.weight = Parameter(
+                _dequantize_block_weight(
+                    layer.weight.data,
+                    scales.data,
+                    self.quant_config.weight_block_size,
+                    layer.orig_dtype,
+                ).t(),
+                requires_grad=False,
+            )
+            _log_dequantized_weight_once(layer.orig_dtype)
 
     def prepare_input(self, layer, x):
+        if self.use_dequantized_weight:
+            # The decoded weight runs a 16-bit GEMM, so neither the activation
+            # scales nor the block kernel gate apply.
+            return None
         if layer.training or torch.is_grad_enabled():
             raise RuntimeError("Block FP8 requires eval and no_grad inference")
         if x.shape[-1] != layer.input_size_per_partition:
@@ -811,6 +885,10 @@ class BlockActivationFp8LinearMethod(Fp8LinearMethod):
     def apply_prepared(self, layer, x, prepared, bias=None):
         from sglang.kernels import KernelBackend, get_kernel
 
+        if self.use_dequantized_weight:
+            # Also covers the fused two-projection callers, which pass the
+            # shared activation scales of the quantized path.
+            return _apply_dequantized_linear(layer, x, bias)
         if prepared is None:
             return x.new_empty(
                 (*x.shape[:-1], layer.output_size_per_partition), dtype=layer.orig_dtype
