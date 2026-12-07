@@ -2,6 +2,7 @@
 title: Kimi-K3.1-Pro
 description: "Deploy Moonshot AI's Kimi K3.1 Pro with SGLang: 2.8T parameters (104B active) and a 1M context, on NVIDIA Vera Rubin, Blackwell and Hopper, AMD Instinct, PPU, Ascend NPUs and Google TPU."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

@@ -47,7 +47,7 @@ from sglang.test.unified_allocator_fixtures import (
     stand_in_views,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 
 PAGE_SIZE = 8
@@ -215,7 +215,7 @@ class TestIndependentWindowFree(unittest.TestCase):
         """Unequal window cursors must not force a device count read during cleanup."""
         from kv.test_declared_parts import _build
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
