@@ -18,6 +18,11 @@ import numpy as np
 import torch
 
 from sglang.multimodal_gen.runtime.utils.vision import open_video_source
+from sglang.srt.multimodal.media_budget import (
+    MAX_DECODED_BYTES,
+    ByteBudget,
+    check_decoded_bytes,
+)
 
 __all__ = [
     "LetterboxInfo",
@@ -271,6 +276,7 @@ def _read_frames_from_stream(source: BinaryIO, fps_target: int) -> np.ndarray:
         num_frames_source = len(video_reader)
         fps_source = video_reader.get_avg_fps()
         num_frames_target = int(num_frames_source / fps_source * fps_target)
+        check_decoded_bytes(num_frames_target * int(np.prod(video_reader[0].shape)))
         indices = get_frame_indices(
             num_frames_source, fps_source, num_frames_target, fps_target
         )
@@ -282,11 +288,15 @@ def _read_frames_from_stream(source: BinaryIO, fps_target: int) -> np.ndarray:
     with av.open(source, options={"protocol_whitelist": "data"}) as container:
         stream = container.streams.video[0]
         fps_source = float(stream.average_rate)
-        frames_source = [
-            frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)
-        ]
+        frames_source = []
+        budget = ByteBudget(MAX_DECODED_BYTES)
+        for frame in container.decode(video=0):
+            budget.charge(frame.width * frame.height * 3)
+            frames_source.append(frame.to_ndarray(format="rgb24"))
     num_frames_source = len(frames_source)
     num_frames_target = int(num_frames_source / fps_source * fps_target)
+    if frames_source:
+        check_decoded_bytes(num_frames_target * frames_source[0].nbytes)
     indices = get_frame_indices(
         num_frames_source, fps_source, num_frames_target, fps_target
     )
