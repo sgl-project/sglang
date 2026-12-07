@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek-V4.1-Flash"
 metatags:
-  description: "Deploy DeepSeek-V4.1-Flash on Ascend A3 Series and 950PR/DT Series NPUs with SGLang using a unified, non-PD service."
+  description: "Deploy DeepSeek-V4.1-Flash on Ascend A3 Series and 950PR/DT Series NPUs with SGLang."
 tag: NEW
 ---
 
@@ -14,7 +14,7 @@ so image inputs are not enabled. For more model details, see the
 [DeepSeek-V4.1-Flash technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
 
 This guide covers DeepSeek-V4.1-Flash deployment on A3 Series and 950PR/DT Series (A5) NPUs with SGLang.
-Prefill and decode run in one service; Prefill-Decode (PD) disaggregation is not configured.
+This guide includes a unified service setup and an optional Mooncake Prefill-Decode (PD) setup.
 
 ## Configuration summary
 
@@ -409,13 +409,12 @@ python3 -m sglang.launch_server \
 
 Before running the script for your hardware, fill in these values:
 
-- Set `MODEL_PATH` to the directory containing the model checkpoint.
+- Set `MODEL_PATH` to the directory where you downloaded and extracted the model weights listed in the table below.
 - Set `P_IPS` and `D_IPS` to the Prefill and Decode node IPs. Set `P_IFS` and `D_IFS` to the matching HCCL interface names on those nodes.
-- In `memfabric_tent.json`, set `rpc_server_hostname` to the MemFabric RPC service IP. For A5, use the Prefill node IP; the shared environment and Prefill process use this file. Create `memfabric_tent_d.json` with the Decode node IP for `rpc_server_hostname`; the A5 Decode process uses this second file. A3 uses only `memfabric_tent.json`.
 - For A5, set `CANNBOTDSL_CACHE_DIR` to a writable cache directory. Replace the Prefill IP in `ASCEND_MF_STORE_URL` with the same address used in `P_IPS`; change port `31001` only if your MemFabric service uses a different port.
 - Use the following container images for Mooncake PD:
 
-  <table>
+<table>
     <thead>
       <tr>
         <th>Hardware</th>
@@ -435,7 +434,7 @@ Before running the script for your hardware, fill in these values:
         <td><a href="https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017">DeepSeek-V4.1-Flash-1017</a></td>
       </tr>
     </tbody>
-  </table>
+</table>
 
 <Tabs>
   <Tab title="A3 Series">
@@ -521,8 +520,8 @@ for i in "${!P_IPS[@]}"; do
     export HCCL_SOCKET_IFNAME="${P_IFS[$i]}"
     export DEEPEP_HCCL_BUFFSIZE=384
 
-	export SGLANG_ENABLE_WAR_BARRIER=1
-	export SGLANG_FORCE_COARSE_WAR_BARRIER=1
+    export SGLANG_ENABLE_WAR_BARRIER=1
+    export SGLANG_FORCE_COARSE_WAR_BARRIER=1
     python3 -m sglang.launch_server \
       --model-path ${MODEL_PATH} \
       --served-model-name "${SERVED_MODEL_NAME}" \
@@ -599,7 +598,6 @@ for i in "${!D_IPS[@]}"; do
       --speculative-draft-model-path "${MODEL_PATH}" \
       --speculative-draft-model-quantization modelslim \
       --speculative-dspark-block-size 3
-
 
     exit 1
   fi
@@ -705,8 +703,8 @@ for i in "${!P_IPS[@]}"; do
   if [[ "$LOCAL_HOST1" == "${P_IPS[$i]}" || "$LOCAL_HOST2" == "${P_IPS[$i]}" ]]; then
     export HCCL_SOCKET_IFNAME="${P_IFS[$i]}"
     export DEEPEP_HCCL_BUFFSIZE=1500
-	export SGLANG_ENABLE_WAR_BARRIER=1
-	export SGLANG_FORCE_COARSE_WAR_BARRIER=1
+    export SGLANG_ENABLE_WAR_BARRIER=1
+    export SGLANG_FORCE_COARSE_WAR_BARRIER=1
     python3 -m sglang.launch_server \
       --model-path ${MODEL_PATH} \
       --served-model-name "${SERVED_MODEL_NAME}" \
@@ -794,12 +792,12 @@ exit 1
   </Tab>
 </Tabs>
 
-Save the following JSON as `$ROOT/memfabric_tent.json` beside the scripts. For A5, set `<MEMFABRIC_RPC_IP>` to the Prefill node IP: the shared environment and Prefill process use this file. Create a second copy named `$ROOT/memfabric_tent_d.json`, set its `rpc_server_hostname` to the Decode node IP, and use it for the Decode process. The A3 script uses only `memfabric_tent.json`; set its `rpc_server_hostname` to the MemFabric RPC service IP reachable by the deployment.
+Place each configuration file in the same directory as the Mooncake PD launch script on the corresponding machine. Both PD machines need the launch script and their configuration file. For A3, save the configuration as `memfabric_tent.json` on both machines and set `rpc_server_hostname` to that machine's IP. For A5, save `memfabric_tent.json` on the Prefill machine with its IP, and save `memfabric_tent_d.json` on the Decode machine with its IP. The scripts load these files from their own directory.
 
 ```json
 {
   "metadata_type": "p2p",
-  "rpc_server_hostname": "<MEMFABRIC_RPC_IP>",
+  "rpc_server_hostname": "<PREFILL_OR_DECODE_NODE_IP>",
   "rpc_server_port": 0,
   "log_level": "info",
   "transports": {
@@ -819,6 +817,78 @@ Save the following JSON as `$ROOT/memfabric_tent.json` beside the scripts. For A
     "segment_type": "memory",
     "transports": ["memfabric"]
   }]
+}
+```
+
+### Start the Router
+
+Run the Router on a host that can reach both workers. Replace `<PREFILL_IP>` and `<DECODE_IP>` with the addresses in `P_IPS` and `D_IPS`. The Router listens on localhost at port `6688`, so send client requests from the same host to the Router endpoint.
+
+```bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+export NO_PROXY=127.0.0.1,localhost
+export no_proxy=127.0.0.1,localhost
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://<PREFILL_IP>:30000 http://<DECODE_IP>:30000 \
+    --host 127.0.0.1 \
+    --port 6688
+```
+
+### Mooncake PD request example
+
+After the Router starts, open another terminal on the same host and send this example request to its endpoint. The model name matches the A3 script. For A5, use the `SERVED_MODEL_NAME` value configured in its script.
+
+```bash
+curl http://127.0.0.1:6688/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv41","messages":[{"role":"user","content":"你好"}],"max_tokens":64}'
+```
+
+This is an example request for checking the PD service. A successful request returns an OpenAI-compatible Chat Completions response like the one shown below. The response fields and values are illustrative. The response ID, creation time, generated content, and token counts vary between requests.
+
+```json
+{
+  "id": "chatcmpl-example",
+  "object": "chat.completion",
+  "created": 1796355593,
+  "model": "dsv41",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "你好！有什么我可以帮忙的吗？",
+        "reasoning_content": null
+      },
+      "logprobs": null,
+      "finish_reason": "stop",
+      "matched_stop": 1
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 5,
+    "total_tokens": 17,
+    "completion_tokens": 12,
+    "prompt_tokens_details": null,
+    "reasoning_tokens": 0,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  },
+  "metadata": {
+    "weight_version": "default",
+    "weight_versions": [
+      {
+        "version": "default",
+        "start": 0,
+        "end": 12
+      }
+    ]
+  }
 }
 ```
 
