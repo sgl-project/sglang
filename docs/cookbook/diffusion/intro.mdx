@@ -232,6 +232,11 @@ Action policies return a chunk of continuous robot actions for each observation,
     href="/cookbook/diffusion/OpenPI/Pi0.5"
   />
   <Card
+    title="LingBot-VLA-2.0"
+    mode="card"
+    href="/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0"
+  />
+  <Card
     title="FLUX 3 Action"
     mode="card"
     href="/cookbook/diffusion/FLUX/FLUX-3-Action"
