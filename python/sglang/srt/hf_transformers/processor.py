@@ -406,6 +406,16 @@ def _get_processor(
     try:
         if config.model_type == "minimax_m3_vl":
             processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
+        elif config.model_type == "granite_docling":
+            from sglang.srt.multimodal.processors.granite_docling_processor import (
+                GraniteDoclingProcessor,
+            )
+
+            processor = GraniteDoclingProcessor.from_pretrained(
+                tokenizer_name,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+            )
         elif "InternVL3_5" in tokenizer_name:
             processor = AutoTokenizer.from_pretrained(
                 tokenizer_name,
