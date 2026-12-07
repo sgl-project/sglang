@@ -114,7 +114,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
     HOST_COPY_RESERVE_BYTES,
     host_memory_available_bytes,
-    shared_pool_available_bytes,
+    physical_host_memory_available_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseUsageTracker,
@@ -2379,7 +2379,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # layers the current layout streams: evicting those turns every
             # denoise step into a disk read, so they stay committed.
             budget_bytes = (
-                shared_pool_available_bytes() + reserved_bytes - streamed_mapped_bytes
+                physical_host_memory_available_bytes()
+                + reserved_bytes
+                - streamed_mapped_bytes
             )
         else:
             free_bytes, _ = torch.get_device_module().mem_get_info()
@@ -2415,7 +2417,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 (estimated_peak_bytes or 0)
                 - int(torch.get_device_module().memory_allocated()),
             )
-            cache_capacity = shared_pool_available_bytes() - device_growth
+            cache_capacity = physical_host_memory_available_bytes() - device_growth
             mapped_total = layerwise_mapped_bytes(modules)
             if mapped_total > cache_capacity:
                 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
