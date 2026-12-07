@@ -15,6 +15,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma.configuration_gemma import GemmaConfig
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
@@ -43,6 +44,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
@@ -50,6 +52,21 @@ from sglang.srt.layers.rotary_embedding import (
     apply_rotary_pos_emb as native_apply_rotary_pos_emb,
 )
 from sglang.srt.models.siglip import SiglipVisionModel
+
+logger = init_logger(__name__)
+
+_PI05_ADARMS_GATE = BitExactFusionGate(
+    "Pi0.5 AdaRMS norm+modulate",
+    per_signature=True,
+)
+_PI05_GATED_ADARMS_GATE = BitExactFusionGate(
+    "Pi0.5 gated-residual+AdaRMS norm+modulate",
+    per_signature=True,
+)
+
+
+def _has_forward_hooks(module: nn.Module) -> bool:
+    return bool(module._forward_hooks or module._forward_pre_hooks)
 
 
 def config_compute_dtype(config: GemmaConfig) -> torch.dtype | None:
@@ -134,29 +151,117 @@ class PiGemmaRMSNorm(nn.Module):
             self.dense = nn.Linear(cond_dim, dim * 3, bias=True)
             nn.init.zeros_(self.dense.weight)
 
+    def _eager_adarms_modulate(
+        self,
+        x: torch.Tensor,
+        modulation: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dtype = x.dtype
+        variance = torch.mean(torch.square(x.float()), dim=-1, keepdim=True)
+        normed = x * torch.rsqrt(variance + self.eps)
+        scale, shift, gate = modulation.chunk(3, dim=-1)
+        normed = normed * (1.0 + scale.float()) + shift.float()
+        return normed.to(dtype), gate.to(dtype)
+
+    def _apply_adarms_modulation(
+        self,
+        x: torch.Tensor,
+        modulation: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not _PI05_ADARMS_GATE.disabled and x.is_cuda:
+            sig = (tuple(x.shape), x.dtype, modulation.dtype)
+            if _PI05_ADARMS_GATE.can_attempt(sig):
+                from sglang.kernels.ops.diffusion import (
+                    can_use_pi05_adarms_norm,
+                    fused_adarms_norm_modulate,
+                )
+
+                if can_use_pi05_adarms_norm(x, modulation):
+                    return _PI05_ADARMS_GATE.run(
+                        lambda: fused_adarms_norm_modulate(x, modulation, self.eps),
+                        lambda: self._eager_adarms_modulate(x, modulation),
+                        sig=sig,
+                        equal=tensors_equal,
+                        logger=logger,
+                    )
+        return self._eager_adarms_modulate(x, modulation)
+
+    def forward_with_gated_residual(
+        self,
+        residual: torch.Tensor,
+        update: torch.Tensor,
+        prev_gate: torch.Tensor | None,
+        cond: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if (
+            cond is None
+            or self.dense is None
+            or prev_gate is None
+            or _has_forward_hooks(self)
+        ):
+            residual_out = gated_residual(residual, update, prev_gate)
+            normed, gate = self.forward(residual_out, cond=cond)
+            return residual_out, normed, gate
+
+        modulation = self.dense(cond.to(dtype=self.dense.weight.dtype))
+        if residual.ndim == 3:
+            modulation = modulation.unsqueeze(1)
+        if not _PI05_GATED_ADARMS_GATE.disabled and residual.is_cuda:
+            sig = (
+                tuple(residual.shape),
+                residual.dtype,
+                tuple(prev_gate.shape),
+                prev_gate.stride(),
+                modulation.dtype,
+            )
+            if _PI05_GATED_ADARMS_GATE.can_attempt(sig):
+                from sglang.kernels.ops.diffusion import (
+                    can_use_pi05_gated_residual_adarms_norm,
+                    fused_gated_residual_adarms_norm,
+                )
+
+                if can_use_pi05_gated_residual_adarms_norm(
+                    residual, update, prev_gate, modulation
+                ):
+
+                    def _ref() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                        res_ref = gated_residual(residual, update, prev_gate)
+                        norm_ref, gate_ref = self._eager_adarms_modulate(
+                            res_ref, modulation
+                        )
+                        return res_ref, norm_ref, gate_ref
+
+                    return _PI05_GATED_ADARMS_GATE.run(
+                        lambda: fused_gated_residual_adarms_norm(
+                            residual, update, prev_gate, modulation, self.eps
+                        ),
+                        _ref,
+                        sig=sig,
+                        equal=tensors_equal,
+                        logger=logger,
+                    )
+
+        residual_out = gated_residual(residual, update, prev_gate)
+        normed, gate = self._apply_adarms_modulation(residual_out, modulation)
+        return residual_out, normed, gate
+
     def forward(
         self,
         x: torch.Tensor,
         cond: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        dtype = x.dtype
-        variance = torch.mean(torch.square(x.float()), dim=-1, keepdim=True)
-        normed = x * torch.rsqrt(variance + self.eps)
-        if cond is None:
-            if self.dense is not None:
+        if cond is None or self.dense is None:
+            variance = torch.mean(torch.square(x.float()), dim=-1, keepdim=True)
+            normed = x * torch.rsqrt(variance + self.eps)
+            if cond is None and self.dense is not None:
                 return normed.type_as(x), None
-            normed = normed * (1.0 + self.weight.float())
-            return normed.type_as(x), None
-        if self.dense is None:
             normed = normed * (1.0 + self.weight.float())
             return normed.type_as(x), None
 
         modulation = self.dense(cond.to(dtype=self.dense.weight.dtype))
         if x.ndim == 3:
             modulation = modulation.unsqueeze(1)
-        scale, shift, gate = modulation.chunk(3, dim=-1)
-        normed = normed * (1.0 + scale.float()) + shift.float()
-        return normed.to(dtype), gate.to(dtype)
+        return self._apply_adarms_modulation(x, modulation)
 
 
 class PiGemmaMLP(nn.Module):
@@ -524,6 +629,44 @@ class PiGemmaDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, cond_dim=cond_dim
         )
 
+    def _forward_pending_residual(
+        self,
+        hidden_states: torch.Tensor | None,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values=None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        adarms_cond: torch.Tensor | None = None,
+        pending_residual: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None
+        ) = None,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if pending_residual is not None:
+            prev_res, prev_upd, prev_gate = pending_residual
+            residual, hidden_states, gate = (
+                self.input_layernorm.forward_with_gated_residual(
+                    prev_res, prev_upd, prev_gate, cond=adarms_cond
+                )
+            )
+        else:
+            residual = hidden_states
+            hidden_states, gate = self.input_layernorm(hidden_states, cond=adarms_cond)
+        attn_out, _ = self.self_attn(
+            hidden_states,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        residual, hidden_states, gate = (
+            self.post_attention_layernorm.forward_with_gated_residual(
+                residual, attn_out, gate, cond=adarms_cond
+            )
+        )
+        mlp_out = self.mlp(hidden_states)
+        return residual, mlp_out, gate
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -533,24 +676,15 @@ class PiGemmaDecoderLayer(nn.Module):
         adarms_cond: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states, gate = self.input_layernorm(hidden_states, cond=adarms_cond)
-        hidden_states, _ = self.self_attn(
+        residual, mlp_out, gate = self._forward_pending_residual(
             hidden_states,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             position_embeddings=position_embeddings,
+            adarms_cond=adarms_cond,
             **kwargs,
         )
-        hidden_states = gated_residual(residual, hidden_states, gate)
-
-        residual = hidden_states
-        hidden_states, gate = self.post_attention_layernorm(
-            hidden_states, cond=adarms_cond
-        )
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = gated_residual(residual, hidden_states, gate)
-        return hidden_states
+        return gated_residual(residual, mlp_out, gate)
 
     def cache_kv(
         self,
@@ -747,7 +881,38 @@ class PiGemmaModel(nn.Module):
         all_self_attns = () if output_attentions else None
 
         layers = self.layers[: self.config.num_hidden_layers]
+        can_bridge = (
+            adarms_cond is not None
+            and not output_hidden_states
+            and not output_attentions
+            and not self.layerwise_cpu_offload_enabled
+            and not kv_cache_only
+        )
+        pending_residual: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None
+        ) = None
         for layer_index, decoder_layer in enumerate(layers):
+            if (
+                can_bridge
+                and isinstance(decoder_layer, PiGemmaDecoderLayer)
+                and not _has_forward_hooks(decoder_layer)
+                and not _has_forward_hooks(decoder_layer.input_layernorm)
+                and not _has_forward_hooks(decoder_layer.post_attention_layernorm)
+            ):
+                pending_residual = decoder_layer._forward_pending_residual(
+                    None if pending_residual is not None else hidden_states,
+                    attention_mask=causal_mask,
+                    past_key_values=past_key_values,
+                    output_attentions=output_attentions,
+                    position_embeddings=position_embeddings,
+                    adarms_cond=adarms_cond,
+                    pending_residual=pending_residual,
+                    **kwargs,
+                )
+                continue
+            if pending_residual is not None:
+                hidden_states = gated_residual(*pending_residual)
+                pending_residual = None
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
             self._layer_to_compute_device(decoder_layer)
@@ -777,7 +942,18 @@ class PiGemmaModel(nn.Module):
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
 
-        hidden_states, _ = self.norm(hidden_states, adarms_cond)
+        if pending_residual is not None:
+            if isinstance(self.norm, PiGemmaRMSNorm) and not _has_forward_hooks(
+                self.norm
+            ):
+                _, hidden_states, _ = self.norm.forward_with_gated_residual(
+                    *pending_residual, cond=adarms_cond
+                )
+            else:
+                hidden_states = gated_residual(*pending_residual)
+                hidden_states, _ = self.norm(hidden_states, adarms_cond)
+        else:
+            hidden_states, _ = self.norm(hidden_states, adarms_cond)
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
