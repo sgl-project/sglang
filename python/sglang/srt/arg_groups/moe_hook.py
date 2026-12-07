@@ -784,13 +784,17 @@ def validate_ascend_deepgemm(server_args: Any) -> None:
             "EPLB, nontrivial expert placement, LoRA, or prefill context parallelism."
         )
     graph = cfg.cuda_graph_config
-    if graph is None or any(
+    if graph.prefill.backend == Backend.FULL:
+        raise ValueError(f"{backend} requires breakable or disabled prefill graph.")
+    if graph.prefill.backend == Backend.BREAKABLE and cfg.dcp_size > 1:
+        raise ValueError(
+            f"{backend} with DCP requires --disable-prefill-cuda-graph; "
+            "decode graph remains available."
+        )
+    if cfg.enable_torch_compile and any(
         getattr(graph, phase).backend != Backend.DISABLED for phase in Phase.ALL
     ):
-        raise ValueError(
-            f"{backend} requires --disable-prefill-cuda-graph "
-            "and --disable-decode-cuda-graph."
-        )
+        raise ValueError(f"{backend} graph capture requires torch.compile disabled.")
     if not cfg.chunked_prefill_size or cfg.chunked_prefill_size < 0:
         raise ValueError(f"{backend} requires a positive --chunked-prefill-size.")
 
@@ -805,7 +809,10 @@ def validate_ascend_deepgemm(server_args: Any) -> None:
         if cfg.enable_mixed_chunk
         else max(prefill_rows, decode_rows)
     )
-    required = ceil_align(rows, attn_tp_size_of(cfg))
+    if graph.prefill.backend == Backend.BREAKABLE:
+        rows = max(rows, max(graph.prefill.bs or [graph.prefill.max_bs or 0]))
+    # The decode runner caps its capture buckets at the aligned request-pool size.
+    required = ceil_align(rows, attn_tp_size_of(cfg) * cfg.attn_cp_size)
     if capacity < required:
         raise ValueError(
             f"{backend} requires at least {required} padded rows per EP rank, "

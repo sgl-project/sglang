@@ -50,8 +50,8 @@ class TestAscendDeepGemm(unittest.TestCase):
         quant = ModuleType("sgl_kernel_npu.operators.quant")
         quant.dynamic_mx_quant = Mock(
             return_value=(
-                torch.ones(1, 64).to(torch.float8_e4m3fn),
-                torch.tensor([[[123, 129]]], dtype=torch.uint8),
+                torch.ones(2, 64).to(torch.float8_e4m3fn),
+                torch.tensor([[[123, 129]], [[124, 130]]], dtype=torch.uint8),
             )
         )
         kernel = Mock(side_effect=lambda out, *_: out.fill_(7))
@@ -65,35 +65,47 @@ class TestAscendDeepGemm(unittest.TestCase):
                 return_value=SimpleNamespace(fp8_fp4_mega_moe=kernel),
             ),
         ):
-            x = torch.ones((1, 64), dtype=torch.bfloat16)
+            x = torch.ones((2, 64), dtype=torch.bfloat16)
             routes = StandardTopKOutput(
-                torch.tensor([[0.5, 0.0]]), torch.tensor([[5, -1]]), None
+                torch.tensor([[0.5, 0.5], [0.25, 0.75]]),
+                torch.tensor([[5, 1], [6, 7]]),
+                None,
             )
             result = fused(dispatcher.dispatch(x, routes), weights, config)
             self.assertIsNone(dispatcher.local_expert_mapping)
-            self.assertEqual(buffer.topk_idx[0].tolist(), [5, -1])
-            self.assertEqual(buffer.topk_weights[0].tolist(), [0.5, 0.0])
+            self.assertEqual(buffer.topk_idx.tolist(), [[5, 1], [6, 7]])
+            self.assertEqual(buffer.topk_weights[0].tolist(), [0.5, 0.5])
             self.assertEqual(buffer.x_sf[0].view(torch.uint8).tolist(), [123, 129])
             self.assertTrue(
                 torch.equal(dispatcher.combine(result), torch.full_like(x, 7))
             )
+
+            # Replay can reuse the same bucket and IDs with fewer live rows.
+            routes.topk_weights[1].zero_()
+            fused(dispatcher.dispatch(x, routes), weights, config)
+            self.assertEqual(buffer.topk_idx.tolist(), [[5, 1], [-1, -1]])
+            self.assertEqual(routes.topk_ids[1].tolist(), [6, 7])
+            self.assertEqual(kernel.call_args.args[0].shape, (2, 64))
 
             empty_routes = StandardTopKOutput(
                 routes.topk_weights[:0], routes.topk_ids[:0], None
             )
             result = fused(dispatcher.dispatch(x[:0], empty_routes), weights, config)
             self.assertEqual(dispatcher.combine(result).shape, (0, 64))
-            self.assertEqual(kernel.call_count, 2)
+            self.assertEqual(kernel.call_count, 3)
             self.assertEqual(kernel.call_args.args[0].shape, (1, 64))
             self.assertEqual(buffer.topk_idx[0].tolist(), [-1, -1])
             self.assertEqual(buffer.topk_weights[0].tolist(), [0.0, 0.0])
-            quant.dynamic_mx_quant.assert_called_once()
+            self.assertEqual(quant.dynamic_mx_quant.call_count, 2)
 
-    def test_startup_rejects_graphs_and_insufficient_padded_capacity(self):
+    def test_startup_accepts_decode_graph_and_bounds_prefill_capture(self):
         eager = SimpleNamespace(backend=Backend.DISABLED)
         cfg = SimpleNamespace(
             moe_a2a_backend="ascend_deepgemm",
             ep_size=8,
+            dcp_size=2,
+            attn_cp_size=1,
+            enable_torch_compile=False,
             moe_runner_backend="ascend",
             speculative_algorithm=None,
             enable_two_batch_overlap=False,
@@ -128,6 +140,24 @@ class TestAscendDeepGemm(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "16 padded rows"):
                 moe_hook.validate_ascend_deepgemm(cfg)
+            capacity = (
+                moe_hook.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+            )
             cfg.cuda_graph_config.decode = SimpleNamespace(backend=Backend.FULL)
-            with self.assertRaisesRegex(ValueError, "disable-decode-cuda-graph"):
+            with capacity.override(16):
                 moe_hook.validate_ascend_deepgemm(cfg)
+                cfg.cuda_graph_config.prefill = SimpleNamespace(
+                    backend=Backend.BREAKABLE, bs=[8, 24], max_bs=24
+                )
+                with self.assertRaisesRegex(ValueError, "DCP requires"):
+                    moe_hook.validate_ascend_deepgemm(cfg)
+                cfg.dcp_size = 1
+                with self.assertRaisesRegex(ValueError, "24 padded rows"):
+                    moe_hook.validate_ascend_deepgemm(cfg)
+            with capacity.override(24):
+                moe_hook.validate_ascend_deepgemm(cfg)
+                cfg.enable_torch_compile = True
+                with self.assertRaisesRegex(
+                    ValueError, "requires torch.compile disabled"
+                ):
+                    moe_hook.validate_ascend_deepgemm(cfg)

@@ -207,8 +207,11 @@ def _stage_inputs(x, topk, buffer) -> None:
     buffer.x[:rows].copy_(quantized)
     packed_scale = scale.contiguous().view(torch.int16).reshape(rows, -1)
     buffer.x_sf[:rows].copy_(packed_scale)
-    buffer.topk_idx[:rows].copy_(topk.topk_ids)
-    buffer.topk_weights[:rows].copy_(topk.topk_weights)
+    # The NPU router zeros padding weights using the replay-updated token count.
+    # DeepGEMM counts routes by ID, so zero-weight rows must also drop their IDs.
+    routing_weights = topk.topk_weights
+    buffer.topk_idx[:rows].copy_(topk.topk_ids.masked_fill(routing_weights == 0, -1))
+    buffer.topk_weights[:rows].copy_(routing_weights)
 
 
 @register_fused_func("ascend_deepgemm", "ascend")
