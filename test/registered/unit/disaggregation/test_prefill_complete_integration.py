@@ -823,6 +823,49 @@ class TestAllocationIntegration(CustomTestCase):
         bootstrap.mark_failed_notified(room, DECODE, generation=2, expected_state=state)
         self.assertEqual(bootstrap.pending_failures_for(DECODE, 1), ([], False))
 
+    def test_overflow_recovers_new_generation_behind_stale_wakeup(self):
+        prefill = self.prefill
+        prefill.BOOTSTRAP_NOTIFY_BACKLOG = 1
+        prefill.BOOTSTRAP_NOTIFY_DRAIN_SLICE = 1
+        bootstrap = prefill.deferred_bootstrap
+        blocker_room, room = 100, 42
+        bootstrap.register(blocker_room, DECODE, generation=1)
+        bootstrap.register(room, DECODE, generation=1)
+        entered = threading.Event()
+        release = threading.Event()
+        sent = []
+
+        def send(*, bootstrap_room, generation, failure_reason, **kwargs):
+            if bootstrap_room == blocker_room:
+                entered.set()
+                release.wait(5)
+            sent.append((bootstrap_room, generation, failure_reason))
+            return False
+
+        with patch.object(prefill, "send_kv_status_message", side_effect=send):
+            try:
+                prefill.fail_before_sender(blocker_room, status_code=400)
+                self.assertTrue(entered.wait(2))
+                prefill.fail_before_sender(room, status_code=400)
+                self.assertFalse(
+                    prefill._handle_bootstrap_message(
+                        [b"ABORT", b"42", b"decode", b"2"]
+                    )
+                )
+                self.assertTrue(
+                    prefill._handle_bootstrap_message(
+                        [b"BOOTSTRAP", b"42", b"decode", b"2", b"1", b"2"]
+                    )
+                )
+            finally:
+                release.set()
+            self.flush()
+
+        self.assertEqual(
+            [item for item in sent if item[0] == room and item[1] == 2],
+            [(room, 2, "HTTP_STATUS:400:Prefill bootstrap failed")],
+        )
+
     def test_rejected_receiver_abort_preserves_registered_failure_wakeup(self):
         room = 42
         bootstrap = self.prefill.deferred_bootstrap

@@ -1221,18 +1221,35 @@ class CommonKVManager(BaseKVManager):
             ):
                 overflow_peers.discard(endpoint)
                 refill_endpoint = True
-                queued_rooms = {item[0] for item in dq}
+                # A queued wakeup covers only its room instance and generation.
+                queued_wakeups = {
+                    (room, id(state), generation)
+                    for room, failed, _, state, generation in dq
+                    if failed
+                }
 
         if refill_endpoint and self.deferred_bootstrap is not None:
             items, has_more = self.deferred_bootstrap.pending_failures_for(
-                endpoint, 1, exclude_rooms=queued_rooms
+                endpoint, 1, exclude_wakeups=queued_wakeups
             )
             with lock:
                 if not self.__dict__.get("_bootstrap_notify_closed", False):
                     dq = self._bootstrap_notify_queues.get(endpoint)
                     if dq is not None and items:
                         room, sc, room_state, ep_generation = items[0]
-                        if not any(item[0] == room for item in dq):
+                        if not any(
+                            queued_failed
+                            and queued_room == room
+                            and queued_state is room_state
+                            and queued_generation == ep_generation
+                            for (
+                                queued_room,
+                                queued_failed,
+                                _,
+                                queued_state,
+                                queued_generation,
+                            ) in dq
+                        ):
                             # Give a skipped failure the next slot, even if new
                             # arrivals refilled the queue during the scan.
                             if len(dq) == self.BOOTSTRAP_NOTIFY_BACKLOG:

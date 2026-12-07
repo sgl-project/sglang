@@ -268,7 +268,7 @@ class DeferredBootstrap:
         endpoint: Endpoint,
         limit: int,
         *,
-        exclude_rooms: set[int] | None = None,
+        exclude_wakeups: set[tuple[int, int, int | None]] | None = None,
     ) -> tuple[list[tuple[int, int | None, BootstrapRoom, int | None]], bool]:
         """Return up to `limit` un-notified failed rooms subscribed by `endpoint`,
         plus whether more remain."""
@@ -277,8 +277,6 @@ class DeferredBootstrap:
             items: list[tuple[int, int | None, BootstrapRoom, int | None]] = []
             has_more = False
             for room, state in self.rooms.items():
-                if exclude_rooms is not None and room in exclude_rooms:
-                    continue
                 if (
                     state.failed
                     and (state.owner is not None or state.expires_at > now)
@@ -287,17 +285,16 @@ class DeferredBootstrap:
                     and state.failed_retry_counts.get(endpoint, 0)
                     < self.max_failed_notify_retries
                 ):
+                    generation = state.endpoint_generations.get(endpoint)
+                    if (
+                        exclude_wakeups is not None
+                        and (room, id(state), generation) in exclude_wakeups
+                    ):
+                        continue
                     if len(items) >= limit:
                         has_more = True
                         break
-                    items.append(
-                        (
-                            room,
-                            state.failure_status_code,
-                            state,
-                            state.endpoint_generations.get(endpoint),
-                        )
-                    )
+                    items.append((room, state.failure_status_code, state, generation))
             return items, has_more
 
     def pending_failure_endpoints(
