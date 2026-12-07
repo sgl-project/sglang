@@ -54,13 +54,15 @@ def _fp8_lengths_split_pipe_stages() -> int:
     apart. That is checked in the generated assembly, not guaranteed.
 
     The real fix is in the compiler (llvm/llvm-project#218363), which Triton
-    3.9.0 does not include; remove this once the Triton we build has it.
-    Triton 3.8.0 keeps three stages, because there two stages hit the same bug.
+    3.9.0 does not include. Two stages are used only on Triton 3.9.x, where
+    they were checked. Other versions keep three stages: on 3.8.0 two stages
+    hit the same bug, and later versions are expected to have the fix
+    (test_dcp_owned_asm_gfx95.py covers this launch).
     """
     if not is_gfx95_supported():
         return 3
     triton_version = Version(Version(triton.__version__).base_version)
-    return 2 if triton_version >= Version("3.9") else 3
+    return 2 if Version("3.9") <= triton_version < Version("3.10") else 3
 
 
 def _gfx950_sparse_mla_decode_tile_config(
