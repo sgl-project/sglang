@@ -165,10 +165,9 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
                 latent, _ = attn.kv_a_proj_with_mqa(context)
             k_nope = attn.kv_a_layernorm(latent[..., : attn.kv_lora_rank]).unsqueeze(1)
             k_rope = latent[..., attn.kv_lora_rank :].unsqueeze(1)
-            dummy_q = k_rope.new_empty(
-                k_rope.shape[0], attn.num_local_heads, attn.qk_rope_head_dim
-            )
-            _, k_rope = attn.rotary_emb(positions, dummy_q, k_rope)
+            # Q and K use identical rotary math. Rotate just the key as Q;
+            # the empty K view has no heads to load, rotate, or store.
+            k_rope, _ = attn.rotary_emb(positions, k_rope, k_rope[:, :0])
             if cache_loc_2d is None:
                 pool.set_mla_kv_buffer(
                     attn.attn_mqa, KVWriteLoc(cache_loc, physical=True), k_nope, k_rope

@@ -64,6 +64,79 @@ def rotary_runtime(monkeypatch):
         yield
 
 
+@pytest.mark.parametrize("mode", ["DECODE", "TARGET_VERIFY"])
+def test_bailing_fp8_trtllm_applies_rotary_before_quantization(mode):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
+
+    attention = DsV3MLA.__new__(DsV3MLA)
+    torch.nn.Module.__init__(attention)
+    attention.current_attention_backend = "trtllm_mla"
+    batch = SimpleNamespace(forward_mode=getattr(ForwardMode, mode))
+    with patch.object(
+        forward_mla,
+        "get_attn_backend",
+        return_value=SimpleNamespace(data_type=torch.float8_e4m3fn),
+    ):
+        # Ordinary text RoPE retains the FP8 fused path.
+        attention.rotary_emb = DeepseekScalingRotaryEmbedding(
+            8, 8, 32, THETA, False, 1.0, DTYPE, device="cpu"
+        )
+        assert attention._fuse_rope_for_trtllm_mla(batch)
+        for rope in (
+            BailingMRotaryEmbedding(
+                8, 8, 32, THETA, False, DTYPE, mrope_section=[2, 1, 1], video_rope=True
+            ),
+            YaRNScalingBailingMRotaryEmbedding(
+                8,
+                8,
+                32,
+                THETA,
+                False,
+                2.0,
+                DTYPE,
+                mrope_section=[2, 1, 1],
+                video_rope=True,
+            ),
+        ):
+            attention.rotary_emb = rope
+            assert rope.position_start < 0
+            assert not attention._fuse_rope_for_trtllm_mla(batch)
+
+
+def test_key_only_rotary_launch_masks_the_empty_head_dimension():
+    from sglang.kernels.ops.attention import rotary_triton
+
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((grid, args, kwargs))
+
+            return launch
+
+    key = torch.zeros(3, 64)
+    with patch.object(rotary_triton, "_triton_ernie45_rope_qk_fused", Kernel()):
+        rotary_triton.triton_ernie45_rope_fused_inplace(
+            key,
+            key[:, :0],
+            torch.zeros(32, 64),
+            torch.zeros(3, 3, dtype=torch.int64),
+            [12, 12, 8],
+            64,
+            64,
+            False,
+            match_cuda_rope=True,
+        )
+    grid, args, kwargs = launches[0]
+    assert grid == (3,)
+    assert args[0] is key and args[1].numel() == 0
+    assert kwargs["n_qh"] == kwargs["pad_n_qh"] == 1
+    assert kwargs["n_kh"] == 0 and kwargs["pad_n_kh"] == 1
+    assert kwargs["match_cuda_rope"]
+
+
 def _run_dsv3_mla(params, skip_rope=False):
     seen = {}
     parent_init = DeepseekV2AttentionMLA.__init__

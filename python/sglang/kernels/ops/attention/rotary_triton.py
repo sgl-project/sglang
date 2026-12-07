@@ -263,8 +263,9 @@ def triton_ernie45_rope_fused_inplace(
     assert section_h + section_w + section_t == rd // 2
     if cos_sin_cache.device != q.device:
         cos_sin_cache = cos_sin_cache.to(device=q.device)
-    pad_n_qh = triton.next_power_of_2(n_qh)
-    pad_n_kh = triton.next_power_of_2(n_kh)
+    # Empty Q/K views enable key-only rotation; Triton still needs a nonzero tile.
+    pad_n_qh = max(1, triton.next_power_of_2(n_qh))
+    pad_n_kh = max(1, triton.next_power_of_2(n_kh))
     pad_hd = triton.next_power_of_2(head_size)
     num_warps = 4 if (pad_n_qh * pad_hd) <= 8192 else 8
     _triton_ernie45_rope_qk_fused[(num_tokens,)](

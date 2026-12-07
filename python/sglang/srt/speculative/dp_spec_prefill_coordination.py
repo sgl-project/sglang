@@ -1,6 +1,6 @@
 """Plan token counts for prefill and speculative decoding across DP ranks."""
 
-from typing import List
+from typing import List, Optional
 
 import msgspec
 import torch
@@ -13,6 +13,20 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
     prefills: torch.Tensor
     draft_width: int
     verify_width: int
+    dspark_prefill_mask: Optional[List[bool]] = None
+    dspark_draft_mask: Optional[List[bool]] = None
+
+    @classmethod
+    def for_dspark(cls, counts, logprob_counts, prefills, draft_width, verify_width):
+        return cls(
+            counts,
+            logprob_counts,
+            prefills,
+            draft_width,
+            verify_width,
+            dspark_prefill_mask=prefills.bool().tolist(),
+            dspark_draft_mask=[False] * len(counts),
+        )
 
     @property
     def heterogeneous(self):
@@ -43,14 +57,13 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
     def apply(self, batch, phase, rank, *, local_only):
         tokens, logprobs = self.phase_counts(phase)
         prefill_mask = (
-            [False] * len(self.prefills)
-            if phase == "draft"
-            else [bool(p) for p in self.prefills]
+            self.dspark_draft_mask if phase == "draft" else self.dspark_prefill_mask
         )
         # Local drafts and EP-only batches retain only this rank's counts.
         if local_only:
             tokens, logprobs = [tokens[rank]], [logprobs[rank]]
-            prefill_mask = [prefill_mask[rank]]
+            if prefill_mask is not None:
+                prefill_mask = [prefill_mask[rank]]
         batch.global_num_tokens = tokens
         batch.global_num_tokens_for_logprob = logprobs
         batch.dp_spec_prefill_coordination_applied = True

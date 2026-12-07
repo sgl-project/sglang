@@ -57,7 +57,7 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
         for width in (6, 7):
             for rank, local_tokens in ((0, 0), (1, 3 * width), (2, 0)):
                 with self.subTest(width=width, rank=rank):
-                    plan = DPSpecPrefillCoordinationPlan(
+                    plan = DPSpecPrefillCoordinationPlan.for_dspark(
                         [8192, 3, 0], [1, 3, 0], torch.tensor([1, 0, 0]), width, 7
                     )
                     batch = SimpleNamespace()
@@ -191,7 +191,7 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
             with self.subTest(
                 case="coordinated_target", attn_tp_size=attn_tp_size, width=width
             ):
-                plan = DPSpecPrefillCoordinationPlan(
+                plan = DPSpecPrefillCoordinationPlan.for_dspark(
                     req_counts,
                     req_counts,
                     torch.tensor([1, 0, 0]),
@@ -230,7 +230,7 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
                         self.assertEqual(fb.batch_size, expected_verify_bs)
 
         # 2. Coordinated draft step with attn_tp=4, draft_width=6 -> lcm(4, 6) = 12.
-        draft_plan = DPSpecPrefillCoordinationPlan(
+        draft_plan = DPSpecPrefillCoordinationPlan.for_dspark(
             [13, 1, 0],
             [13, 1, 0],
             torch.tensor([1, 0, 0]),
@@ -362,11 +362,25 @@ class TestDSparkDPDraftContracts(CustomTestCase):
         positions = torch.tensor([[1, 4, 7, 9], [-2, 3, -1, 2], [5, -4, 2, 6]])
         hidden = torch.arange(36, dtype=torch.float32).reshape(4, 9) / 10
         slots = torch.tensor([7, 3, 8, 2])
-        storage = torch.full((12, 8), -123.0)
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        pool = MLATokenToKVPool(
+            size=11,
+            page_size=1,
+            dtype=torch.float32,
+            kv_lora_rank=2,
+            qk_rope_head_dim=6,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        storage = pool.kv_buffer[0].squeeze(1)
 
         def rotary(pos, query, key):
             angles = pos.T.float().unsqueeze(1)
-            even, odd = key[..., ::2], key[..., 1::2]
+            self.assertEqual(query.shape[1], 1)
+            self.assertEqual(key.shape[1], 0)
+            even, odd = query[..., ::2], query[..., 1::2]
             rotated = torch.stack(
                 (
                     even * angles.cos() - odd * angles.sin(),
@@ -374,25 +388,14 @@ class TestDSparkDPDraftContracts(CustomTestCase):
                 ),
                 dim=-1,
             )
-            return query, rotated.flatten(-2)
-
-        def write(layer, loc, nope, rope):
-            self.assertIs(layer, attention.attn_mqa)
-            self.assertTrue(loc.physical)
-            storage[loc.loc] = torch.cat((nope, rope), dim=-1).squeeze(1)
-
-        def write_prefix(layer, loc, lens, nope, rope):
-            self.assertIs(layer, attention.attn_mqa)
-            values = torch.cat((nope, rope), dim=-1).reshape(*loc.shape, -1)
-            for row, length in enumerate(lens.tolist()):
-                storage[loc[row, :length]] = values[row, :length]
+            return rotated.flatten(-2), key
 
         attention = SimpleNamespace(
             q_lora_rank=1,
             kv_lora_rank=2,
             num_local_heads=1,
             qk_rope_head_dim=6,
-            attn_mqa=object(),
+            attn_mqa=SimpleNamespace(layer_id=0),
             fused_qkv_a_proj_with_mqa=lambda x: (x * 2 + 1, None),
             kv_a_layernorm=lambda x: x / 2,
             rotary_emb=rotary,
@@ -400,9 +403,6 @@ class TestDSparkDPDraftContracts(CustomTestCase):
         model = object.__new__(LingV3ForCausalLMDSparkMLA)
         model.layers = [SimpleNamespace(attention=attention)]
         model.project_target_hidden = lambda x: x + 3
-        pool = SimpleNamespace(
-            set_mla_kv_buffer=write, set_mla_kv_buffer_prefix_valid=write_prefix
-        )
         fused = (hidden + 3) * 2 + 1
         reference = torch.empty(4, 8)
         reference[:, :2] = fused[:, 1:3] / 2
@@ -414,7 +414,10 @@ class TestDSparkDPDraftContracts(CustomTestCase):
                 reference[row, 3 + 2 * axis] = x * math.sin(angle) + y * math.cos(angle)
 
         for prefix in (False, True):
-            with self.subTest(prefix=prefix):
+            with (
+                self.subTest(prefix=prefix),
+                get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0),
+            ):
                 storage.fill_(-123)
                 model.write_target_hidden_kv(
                     target_hidden=hidden,

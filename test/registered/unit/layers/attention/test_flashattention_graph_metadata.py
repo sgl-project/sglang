@@ -354,7 +354,55 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
                     [0] + torch.tensor(local_lens).cumsum(0).tolist(),
                 )
                 self.assertEqual(metadata.cu_seqlens_q.tolist(), list(range(bs + 1)))
-                self.assertIs(fills[-1][0], metadata.page_table)
+                self.assertEqual(
+                    fills[-1][0].data_ptr(), metadata.page_table.data_ptr()
+                )
+                self.assertEqual(fills[-1][0].stride(0), metadata.page_table.stride(0))
+                self.assertEqual(
+                    fills[-1][0].shape[1], max(1, (max(seq_lens) + 1) // 2)
+                )
+
+    def test_graph_dcp_fill_grid_uses_host_bound_and_preserves_capture(self):
+        backend = self._backend()
+        backend.max_kv_len = 1048576
+        # No actual kernel stores: a broadcast view models the large allocation.
+        backend.decode_cuda_graph_metadata["page_table"] = torch.empty(
+            1, dtype=torch.int32
+        ).expand(4, 1048576)
+        backend.req_to_token = torch.empty(1, dtype=torch.int32).expand(4, 1048576)
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        launches = []
+
+        class Kernel:
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    launches.append((grid, args[3], args[6]))
+
+                return launch
+
+        with (
+            get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=1),
+            patch.object(
+                flashattention_module, "create_mla_kv_page_table_for_dcp", Kernel()
+            ),
+        ):
+            batch = self._decode_batch([128] * 4)
+            backend._init_mla_dcp_metadata(batch, in_graph=True)
+            captured = backend.forward_metadata
+            self.assertEqual(launches[-1][0], (4, 1))
+            self.assertEqual(captured.page_table.shape, (4, 524288))
+            for length, blocks in ((1024, 4), (16, 1)):
+                batch = self._decode_batch([length] * 4)
+                backend._init_mla_dcp_metadata(batch, in_graph=True)
+                self.assertIs(backend.forward_metadata, captured)
+                self.assertEqual(launches[-1][0], (4, blocks))
+                self.assertEqual(
+                    launches[-1][1].data_ptr(), captured.page_table.data_ptr()
+                )
+                self.assertEqual(launches[-1][2], captured.page_table.stride(0))
+            batch.seq_lens_cpu = None
+            backend._init_mla_dcp_metadata(batch, in_graph=True)
+            self.assertEqual(launches[-1][0], (4, 4096))
 
     def test_eager_dcp_reuses_active_page_table_without_clearing(self):
         backend = self._backend()

@@ -343,6 +343,8 @@ class FlashAttentionBackend(AttentionBackend):
 
         # Select version
         self.fa_impl_ver = fa_impl_ver
+        if self._use_mla_dcp():
+            self.needs_cpu_seq_lens = True
         # FA3 kernels stop at head_dim 256; wider MHA layers (Gemma-4 full
         # attention, 512) run FA4 while the rest of the model stays on FA3.
         # Absorbed MLA is wider too but is a native FA3 path. _ver_for routes
@@ -1238,11 +1240,15 @@ class FlashAttentionBackend(AttentionBackend):
         device = lengths.device
         metadata = FlashAttentionMetadata()
         if forward_batch.forward_mode.is_decode_or_idle():
-            if in_graph:
-                max_seq_len = self.max_kv_len
-            else:
-                # Use the scheduler's host lengths, without synchronizing the device.
-                max_seq_len = int(forward_batch.seq_lens_cpu[:bs].max()) if bs else 0
+            host_lengths = forward_batch.seq_lens_cpu
+            active_max_seq_len = (
+                (int(host_lengths[:bs].max()) if bs else 0)
+                if host_lengths is not None
+                else self.max_kv_len
+            )
+            # Graph readers retain the captured allocation and strides, while the
+            # out-of-graph fill only visits columns this batch can read.
+            max_seq_len = self.max_kv_len if in_graph else active_max_seq_len
             max_local = max(
                 1,
                 (max_seq_len + parallel.attn_dcp_size - 1) // parallel.attn_dcp_size,
@@ -1288,8 +1294,14 @@ class FlashAttentionBackend(AttentionBackend):
                 torch.cumsum(metadata.cache_seqlens_int32, dim=0)
             )
             if bs:
+                active_local = (
+                    active_max_seq_len + parallel.attn_dcp_size - 1
+                ) // parallel.attn_dcp_size
+                active_pages = max(
+                    1, (active_local + self.page_size - 1) // self.page_size
+                )
                 self._fill_mla_dcp_decode_page_table(
-                    metadata.page_table,
+                    metadata.page_table[:, :active_pages],
                     forward_batch.req_pool_indices[:bs],
                     metadata.cache_seqlens_int32,
                 )

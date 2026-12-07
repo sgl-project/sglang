@@ -83,6 +83,7 @@ from sglang.srt.layers.quantization.int8_utils import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.utils.layer_list import make_pp_layers
@@ -268,6 +269,12 @@ class DsV3MLA(DeepseekV2AttentionMLA):
                 rope_scaling=rope_scaling,
                 is_neox_style=not getattr(config, "rope_interleave", True),
             )
+
+    def _fuse_rope_for_trtllm_mla(self, forward_batch: ForwardBatch) -> bool:
+        # The fused backend only knows linear positions, not media axes or cache origin.
+        if isinstance(self.rotary_emb, BailingMRotaryEmbedding):
+            return False
+        return super()._fuse_rope_for_trtllm_mla(forward_batch)
 
     def forward(
         self,

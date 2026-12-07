@@ -868,7 +868,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             return batch_output
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination:
-                plan = DPSpecPrefillCoordinationPlan(
+                plan = DPSpecPrefillCoordinationPlan.for_dspark(
                     *batch.dp_spec_prefill_coordination_metadata,
                     draft_width=self._proposer.query_token_num,
                     verify_width=self.verify_num_draft_tokens,

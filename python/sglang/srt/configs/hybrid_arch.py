@@ -34,12 +34,22 @@ def _get_linear_attn_registry_result(model_config: ModelConfig) -> Any:
     return model_config.linear_attn_registry_result
 
 
+def _bailing_has_linear_layers(model_config: ModelConfig) -> bool:
+    # Lightweight config views need the same cache without ModelConfig's descriptor.
+    result = getattr(model_config, "bailing_has_linear_layers", None)
+    if result is None:
+        config = get_hf_text_config(model_config.hf_config)
+        result = bool(config.linear_layer_ids)
+        model_config.bailing_has_linear_layers = result
+    return result
+
+
 def hybrid_lightning_config(model_config: ModelConfig):
     config = model_config.hf_config
     if (
         isinstance(config, BailingHybridConfig)
         and not config.use_kda
-        and model_config.bailing_has_linear_layers
+        and _bailing_has_linear_layers(model_config)
     ):
         return config
     if isinstance(config, MiniCPMHybridConfig) and config.has_lightning_layers:
@@ -117,14 +127,14 @@ def kimi_linear_config(model_config: ModelConfig):
     if (
         isinstance(config, BailingHybridConfig)
         and config.use_kda
-        and model_config.bailing_has_linear_layers
+        and _bailing_has_linear_layers(model_config)
     ):
         return config
     text_config = get_hf_text_config(config)
     if (
         isinstance(text_config, BailingHybridConfig)
         and text_config.use_kda
-        and model_config.bailing_has_linear_layers
+        and _bailing_has_linear_layers(model_config)
     ):
         return text_config
     text_config = getattr(config, "text_config", None)

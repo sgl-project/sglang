@@ -862,9 +862,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
     if cfg.attn_dp_size > 1:
         if not cfg.enable_dp_lm_head:
             raise ValueError("DSpark with dp attention requires --enable-dp-lm-head.")
-        allowed_a2a_backends = dspark_dp_a2a_backends(
-            model_config_of(server_args).hf_config.architectures[0]
-        )
+        architecture = model_config_of(server_args).hf_config.architectures[0]
+        allowed_a2a_backends = dspark_dp_a2a_backends(architecture)
         # DeepEP under dp attention is only wired through the SAIL DeepGEMM MoE
         # stack; every other platform keeps the per-model upstream allowlist.
         if get_platform().is_sail and "deepep" not in allowed_a2a_backends:
@@ -880,7 +879,11 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             and not get_platform().is_sail
             and cfg.moe_a2a_backend == "deepep"
         )
-        if cuda_deepep and not get_platform().is_sm90:
+        bailing_deepep = cuda_deepep and architecture in (
+            "BailingMoeV3ForCausalLM",
+            "BailingMoeV3VLForConditionalGeneration",
+        )
+        if bailing_deepep and not get_platform().is_sm90:
             raise ValueError(
                 "DSpark with dp attention and moe_a2a_backend 'deepep' is only "
                 "validated on Hopper (SM90); use 'none', 'megamoe', or 'mori'."
@@ -899,7 +902,7 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                     "DSpark DP MoE or prefill coordination requires "
                     "SGLANG_RAGGED_VERIFY_MODE=static."
                 )
-        if cuda_deepep and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
+        if bailing_deepep and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
             raise ValueError(
                 "DSpark DP with CUDA DeepEP requires "
                 "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION to remain disabled."
