@@ -8,7 +8,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import torch
@@ -28,6 +30,9 @@ class _ThreadStartFails:
         self.queued.append((fn, args))
         raise RuntimeError("can't start new thread")
 
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        pass
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestCopyToHost(CustomTestCase):
@@ -46,6 +51,13 @@ class TestCopyToHost(CustomTestCase):
     def _reset():
         host_copy._staging.buffer = None
         host_copy._copy_pool.cache_clear()
+        host_copy._workers_unavailable.clear()
+
+    @staticmethod
+    def _pageable_staging():
+        # The staging path, even on hosts where pinned memory is unavailable.
+        staging = torch.empty(host_copy._STAGING_BYTES, dtype=torch.uint8)
+        return patch.object(host_copy, "_pinned_staging", return_value=staging)
 
     def _assert_same_bytes(self, out: torch.Tensor, expected: torch.Tensor):
         self.assertEqual(out.device.type, "cpu")
@@ -74,7 +86,10 @@ class TestCopyToHost(CustomTestCase):
         pool = _ThreadStartFails()
         first = (torch.arange(3000) % 251).to(torch.uint8).cuda()
         second = first.flip(0)
-        with patch.object(host_copy, "_copy_pool", return_value=(pool, 3)):
+        with (
+            patch.object(host_copy, "_copy_pool", return_value=(pool, 3)),
+            self._pageable_staging(),
+        ):
             first_out = copy_to_host(first)
             # The next copy refills the staging buffer the stranded jobs point at.
             second_out = copy_to_host(second)
@@ -83,6 +98,28 @@ class TestCopyToHost(CustomTestCase):
             fn(*args)
         self._assert_same_bytes(first_out, first.cpu())
         self._assert_same_bytes(second_out, second.cpu())
+
+    def test_workers_that_never_start_leave_no_queued_jobs(self):
+        """submit queues each job before its thread fails to start; with no worker
+        to drain the queue, repeated copies must not keep adding to it."""
+        pool = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
+        gpu = (torch.arange(3000) % 251).to(torch.uint8).cuda()
+        with (
+            patch.object(host_copy, "_copy_pool", return_value=(pool, 3)),
+            self._pageable_staging(),
+            patch.object(
+                threading.Thread,
+                "start",
+                side_effect=RuntimeError("can't start new thread"),
+            ),
+        ):
+            for _ in range(3):
+                self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
+        queued = []
+        while not pool._work_queue.empty():
+            queued.append(pool._work_queue.get_nowait())
+        self.assertEqual([item for item in queued if item is not None], [])
 
     def test_falls_back_to_pageable_copy_without_pinned_memory(self):
         """No pinned staging buffer must mean a plain copy, not a failed request."""
@@ -139,19 +176,25 @@ class TestAvailableCpus(CustomTestCase):
         )
 
     def test_cgroup_quota_in_whole_cpus(self):
-        """A quota rounds up, the tightest ancestor wins, and v1 and v2 both count."""
+        """A quota on the process's own cgroup rounds up, and v1 and v2 both count.
+
+        Stacked mounts showing the path may resolve into another cgroup, so they
+        give no quota rather than a sibling's.
+        """
         v2 = [("/", "", "cgroup2 cgroup2 rw,nsdelegate")]
         v1_cpu = "cgroup cgroup rw,cpu,cpuacct"
         cases = {
-            "v2, quota on an ancestor": (
+            "v2, quota on its own cgroup": (
                 "0::/outer/inner\n",
                 v2,
-                {
-                    "cpu.max": "max 100000",
-                    "outer/cpu.max": "250000 100000",
-                    "outer/inner/cpu.max": "max 100000",
-                },
+                {"cpu.max": "max 100000", "outer/inner/cpu.max": "250000 100000"},
                 3,
+            ),
+            "v2, a subtree mounted over the whole hierarchy": (
+                "0::/jobs/tenant/server\n",
+                [*v2, ("/jobs/tenant", "", "cgroup2 cgroup2 rw,nsdelegate")],
+                {"server/cpu.max": "max 100000", "jobs/cpu.max": "100000 100000"},
+                None,
             ),
             "v2, no quota": ("0::/\n", v2, {"cpu.max": "max 100000"}, None),
             "v1, host path inside a container": (

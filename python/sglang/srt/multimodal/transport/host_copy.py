@@ -2,6 +2,7 @@
 
 import ctypes
 import functools
+import logging
 import math
 import os
 import re
@@ -13,6 +14,8 @@ from typing import Optional
 import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
+
+logger = logging.getLogger(__name__)
 
 # Above glibc's 32 MiB mmap threshold every pageable copy target is fresh memory,
 # which the driver faults in on one thread; above it, stage through pinned memory.
@@ -30,6 +33,8 @@ class _PinnedStaging(threading.local):
 
 
 _staging = _PinnedStaging()
+# Set once a copy worker fails to start; later copies stay on the calling thread.
+_workers_unavailable = threading.Event()
 
 
 def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
@@ -64,7 +69,7 @@ def _pinned_staging() -> Optional[torch.Tensor]:
 def _copy_from_staging(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     # torch's copy_ would spread this over every intra-op thread, which spin
     # when the process has fewer cores than that pool. memmove releases the GIL.
-    pool, threads = _copy_pool()
+    pool, threads = (None, 1) if _workers_unavailable.is_set() else _copy_pool()
     step = -(-dst.numel() // threads)
     copies = [
         _RangeCopy(dst=dst[start : start + step], src=src[start : start + step])
@@ -74,9 +79,12 @@ def _copy_from_staging(*, dst: torch.Tensor, src: torch.Tensor) -> None:
         for copy in copies[1:]:
             pool.submit(copy.run)
     except RuntimeError:
-        # submit queues a job before starting its thread, so it can fail with the
-        # job still queued; finish() below runs or waits out every copy either way.
-        pass
+        # submit queues a job before starting its thread, so a failed start leaves
+        # it queued; cancel the queue and stop submitting. finish() runs the rest.
+        if not _workers_unavailable.is_set():
+            _workers_unavailable.set()
+            logger.warning("Host copy workers cannot start; copying on one thread.")
+        pool.shutdown(wait=False, cancel_futures=True)
     for copy in copies:
         copy.finish()
 
@@ -121,7 +129,7 @@ if sys.platform == "linux":
 
 
 def _available_cpus() -> int:
-    """CPUs this process may run on: its affinity, capped by any cgroup CPU quota."""
+    """CPUs this process may run on: its affinity, capped by its own cgroup's CPU quota."""
     if sys.platform != "linux":
         return os.cpu_count() or 1
     cpus = len(os.sched_getaffinity(0))
@@ -130,7 +138,10 @@ def _available_cpus() -> int:
 
 
 def _cgroup_cpu_quota() -> Optional[int]:
-    """The tightest CPU quota on this process's cgroup or its ancestors, in whole CPUs."""
+    """The CPU quota set on this process's own cgroup, in whole CPUs.
+
+    None if unlimited or unknown. Quotas on parent cgroups are deliberately not read.
+    """
     try:
         with open(_PROC_CGROUP) as f:
             entries = [line.split(":", 2) for line in f.read().splitlines()]
@@ -146,14 +157,16 @@ def _cgroup_cpu_quota() -> Optional[int]:
             fstype, controller, read = "cgroup", "cpu", _read_cgroup_v1_quota
         else:
             continue
-        for mount_point, parts in _cgroup_directories(
+        directories = _cgroup_directories(
             mounts, path=path, fstype=fstype, controller=controller
-        ):
-            # Every ancestor visible through this mount may also limit the process.
-            for depth in range(len(parts), -1, -1):
-                quota = read(os.path.join(mount_point, *parts[:depth]))
-                if quota is not None:
-                    quotas.append(quota)
+        )
+        # Several mounts showing the path may cover one another, so none is trusted.
+        if len(directories) != 1:
+            continue
+        mount_point, parts = directories[0]
+        quota = read(os.path.join(mount_point, *parts))
+        if quota is not None:
+            quotas.append(quota)
     return min(quotas, default=None)
 
 
