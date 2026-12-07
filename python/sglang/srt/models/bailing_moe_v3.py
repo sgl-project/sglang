@@ -22,7 +22,6 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -53,7 +52,10 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
-from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+from sglang.srt.layers.moe.utils import (
+    current_shared_experts,
+    get_num_fused_shared_experts,
+)
 from sglang.srt.layers.multi_gate import (
     create_multi_gate_mm_indices,
     multi_gate_triton_kernel,
@@ -90,12 +92,6 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
-from sglang.srt.models.deepseek_common.utils import (
-    _is_cpu,
-    _is_cpu_amx_available,
-    _is_cuda,
-    _is_hip,
-)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.models.utils import apply_qk_norm, bind_or_assign
@@ -106,9 +102,17 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     BumpAllocator,
+    cpu_has_amx_support,
+    is_cpu,
+    is_cuda,
+    is_hip,
     log_info_on_rank0,
 )
 
+_is_cpu = is_cpu()
+_is_cpu_amx_available = cpu_has_amx_support()
+_is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 
@@ -797,25 +801,18 @@ class BailingMoE(nn.Module):
         return limit_list[layer_num] or None
 
     @classmethod
-    def _resolve_num_fused_shared_experts(
-        cls,
-        config: PretrainedConfig,
-        layer_id: int,
-        requested_num_fused_shared_experts: int,
-    ) -> int:
-        if requested_num_fused_shared_experts <= 0:
-            return 0
-        # The fused MoE applies one GEMM1 clamp to routed and shared experts alike,
-        # so a layer whose two limits differ keeps its shared expert standalone.
-        expert_limit = cls._get_swiglu_limit(
-            getattr(config, "expert_swiglu_limit_list", None), layer_id
-        )
-        shared_limit = cls._get_swiglu_limit(
-            getattr(config, "share_expert_swiglu_limit_list", None), layer_id
-        )
-        if expert_limit != shared_limit:
-            return 0
-        return requested_num_fused_shared_experts
+    def layers_with_differing_swiglu_limits(cls, config: PretrainedConfig):
+        """Layers whose routed and shared SwiGLU limits differ.
+        A fused MoE clamps both alike, so these keep a standalone shared expert."""
+        routed = getattr(config, "expert_swiglu_limit_list", None)
+        shared = getattr(config, "share_expert_swiglu_limit_list", None)
+        num_entries = max(len(routed or ()), len(shared or ()))
+        return [
+            index
+            for index in range(num_entries)
+            if cls._get_swiglu_limit(routed, index)
+            != cls._get_swiglu_limit(shared, index)
+        ]
 
     def __init__(
         self,
@@ -850,7 +847,8 @@ class BailingMoE(nn.Module):
         self.score_function = getattr(config, "score_function", None)
         self.multi_gate = is_bailing_multi_gate_enabled(config)
 
-        requested_num_fused_shared_experts = get_num_fused_shared_experts()
+        model_shared_experts = current_shared_experts()
+        shared_experts = model_shared_experts.for_layer(swiglu_limit_layer_id)
         expert_swiglu_limit_list = getattr(config, "expert_swiglu_limit_list", None)
         share_expert_swiglu_limit_list = getattr(
             config, "share_expert_swiglu_limit_list", None
@@ -861,11 +859,9 @@ class BailingMoE(nn.Module):
         self.share_expert_swiglu_limit = self._get_swiglu_limit(
             share_expert_swiglu_limit_list, swiglu_limit_layer_id
         )
-        self.num_fused_shared_experts = self._resolve_num_fused_shared_experts(
-            config, swiglu_limit_layer_id, requested_num_fused_shared_experts
-        )
+        self.num_fused_shared_experts = shared_experts.num_fused_shared_experts
         if (
-            requested_num_fused_shared_experts > 0
+            model_shared_experts.num_fused_shared_experts > 0
             and self.num_fused_shared_experts == 0
         ):
             log_info_on_rank0(
@@ -995,14 +991,7 @@ class BailingMoE(nn.Module):
                 quant_config is not None
                 and getattr(quant_config, "is_fp4_experts", False)
             ),
-        )
-        self.topk.topk_config.shared_experts = SharedExpertsConfig(
-            fusion_disabled=self.num_fused_shared_experts == 0,
-            num_fused_shared_experts=self.num_fused_shared_experts,
-            use_waterfill=self.topk.topk_config.shared_experts.use_waterfill,
-        )
-        self.topk.topk_config.top_k = (
-            self.top_k + self.topk.topk_config.shared_experts.num_shared_topk_slots
+            shared_experts=shared_experts,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -2276,6 +2265,10 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         "--disable-shared-experts-fusion to use padding solution instead."
                     )
         return None
+
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        return BailingMoE.layers_with_differing_swiglu_limits(hf_config)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:

@@ -342,17 +342,18 @@ class GDNKernelDispatcher:
         self,
         decode_backend: LinearAttnKernelBackend,
         prefill_backend: LinearAttnKernelBackend,
-        verify_backend: Optional[LinearAttnKernelBackend] = None,
+        verify_backend: LinearAttnKernelBackend,
         *,
         round_beta_to_input_dtype: bool = False,
     ):
+        """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
             round_beta_to_input_dtype=round_beta_to_input_dtype
         )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
-            backend is not None and backend.is_intel_xpu()
+            backend.is_intel_xpu()
             for backend in (decode_backend, prefill_backend, verify_backend)
         ):
             if not is_xpu():
@@ -362,6 +363,7 @@ class GDNKernelDispatcher:
             xpu_kernel = XpuGDNKernel()
 
         cutedsl_kernel = None
+        flashinfer_kernel = None
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
         elif decode_backend.is_intel_xpu():
@@ -405,30 +407,23 @@ class GDNKernelDispatcher:
                 )
 
                 cutedsl_kernel = CuteDSLGDNKernel()
-            # The CuteDSL prefill kernel only exists on SM10x. Elsewhere
-            # (SM90, SM120) fall back to Triton so users can pick
-            # `cutedsl` uniformly across hardware.
-            if cutedsl_kernel.supports_prefill:
-                self.extend_kernel = cutedsl_kernel
-            else:
-                rank0_log(
-                    "CuTe DSL GDN prefill is not supported on this GPU "
-                    "(requires SM10x). Falling back to Triton for prefill."
+            if not cutedsl_kernel.supports_prefill:
+                raise ValueError(
+                    "CuTe DSL GDN prefill requires SM10x; the resolved prefill "
+                    "backend should have been triton on this GPU."
                 )
-                self.extend_kernel = triton_kernel
+            self.extend_kernel = cutedsl_kernel
         elif prefill_backend.is_flashinfer():
             if not is_cuda():
                 raise ValueError("FlashInfer GDN backend requires CUDA")
             # Reuse the FlashInfer kernel if already created for decode
-            if decode_backend.is_flashinfer():
-                self.extend_kernel = flashinfer_kernel
-            else:
+            if flashinfer_kernel is None:
                 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
                     FlashInferGDNKernel,
                 )
 
                 flashinfer_kernel = FlashInferGDNKernel()
-                self.extend_kernel = flashinfer_kernel
+            self.extend_kernel = flashinfer_kernel
         elif prefill_backend.is_flydsl():
             if not _use_aiter or not is_gfx95_supported():
                 raise ValueError(
@@ -443,21 +438,16 @@ class GDNKernelDispatcher:
         else:
             raise ValueError(f"Unsupported GDN prefill backend: {prefill_backend}")
 
-        # Verify kernel. An explicitly configured verify backend wins; the
-        # historical auto rule (FlashInfer when the selected FlashInfer kernel
-        # supports MTP verify) only applies when no explicit choice was made.
-        # SM90 FlashInfer verify requires a fp32 SSM state, so e.g.
-        # --mamba-ssm-dtype bfloat16 setups must be able to force Triton here.
         self.verify_kernel_is_aiter = False
         self.verify_conv_update = causal_conv1d_update
-        if verify_backend is not None and verify_backend.is_triton():
+        if verify_backend.is_triton():
             self.verify_kernel = triton_kernel
             self.verify_kernel_is_flashinfer = False
-        elif verify_backend is not None and verify_backend.is_intel_xpu():
+        elif verify_backend.is_intel_xpu():
             self.verify_kernel = xpu_kernel
             self.tree_verify_kernel = xpu_kernel
             self.verify_kernel_is_flashinfer = False
-        elif verify_backend is not None and verify_backend.is_aiter():
+        elif verify_backend.is_aiter():
             if not (is_hip() and envs.SGLANG_USE_AITER.get()):
                 raise ValueError(
                     "--linear-attn-verify-backend aiter requires ROCm with "
@@ -475,14 +465,21 @@ class GDNKernelDispatcher:
             self.verify_kernel_is_flashinfer = False
             self.verify_kernel_is_aiter = True
             self.verify_conv_update = causal_conv1d_update_sglang_flydsl
-        elif (
-            decode_backend.is_flashinfer() or prefill_backend.is_flashinfer()
-        ) and flashinfer_kernel.supports_target_verify:
+        elif verify_backend.is_flashinfer():
+            # Verify reuses the decode or prefill FlashInfer kernel.
+            if (
+                flashinfer_kernel is None
+                or not flashinfer_kernel.supports_target_verify
+            ):
+                raise ValueError(
+                    "FlashInfer GDN verify needs a FlashInfer GDN decode or "
+                    "prefill kernel on SM90 or SM100; the resolved verify "
+                    "backend should have been triton here."
+                )
             self.verify_kernel = flashinfer_kernel
             self.verify_kernel_is_flashinfer = True
         else:
-            self.verify_kernel = triton_kernel
-            self.verify_kernel_is_flashinfer = False
+            raise ValueError(f"Unsupported GDN verify backend: {verify_backend}")
 
         self.supports_packed_decode = getattr(
             self.decode_kernel, "supports_packed_decode", False
