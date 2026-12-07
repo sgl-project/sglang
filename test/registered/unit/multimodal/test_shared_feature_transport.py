@@ -45,6 +45,25 @@ def _segments(kind: str = "mm") -> set[str]:
     return {name for name in os.listdir("/dev/shm") if name.startswith(prefix)}
 
 
+def _cache_files_of(pid: int) -> list[str]:
+    return [
+        name
+        for name in os.listdir("/dev/shm")
+        if name.startswith("sgl_shm_mmcache_") and f"_{pid}_" in name
+    ]
+
+
+# Shares one feature, prints the pid of its resource tracker and waits.
+_SHARE_AND_WAIT = (
+    "import time, torch\n"
+    "from multiprocessing import resource_tracker\n"
+    "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
+    "kept = share_feature(torch.zeros(1024))\n"
+    "print(resource_tracker._resource_tracker._pid, flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
 def _open_files() -> int:
     return len(os.listdir("/proc/self/fd"))
 
@@ -143,7 +162,7 @@ class TestSharedFeatureTransport(CustomTestCase):
             [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
         )
         child.stdout.readline()
-        prefix = f"sgl_shm_{shared_feature._cache_kind()}_{child.pid}_"
+        prefix = f"sgl_shm_mmcache_{child.pid}_"
         named = lambda: [n for n in os.listdir("/dev/shm") if n.startswith(prefix)]
         self.assertEqual(len(named()), 1)
 
@@ -154,30 +173,39 @@ class TestSharedFeatureTransport(CustomTestCase):
             time.sleep(0.1)
         self.assertEqual(named(), [])
 
-    def test_files_left_by_a_crashed_process_tree_go_with_the_next_share(self):
+    def test_the_next_share_removes_files_of_a_crashed_tree_but_keeps_live_ones(self):
         """A crash kills the server's processes and its resource tracker together,
         which leaves the cache's files in /dev/shm; the next process that shares
-        a feature must remove them so they do not fill the mount."""
-        if not shared_feature._pid_namespace():
-            self.skipTest("the pid namespace is not readable")
-        code = (
-            "import time, torch\n"
-            "from multiprocessing import resource_tracker\n"
-            "from sglang.srt.multimodal.transport.shared_feature import share_feature\n"
-            "kept = share_feature(torch.zeros(1024))\n"
-            "print(resource_tracker._resource_tracker._pid, flush=True)\n"
-            "time.sleep(60)\n"
+        a feature must remove them so they do not fill the mount.
+
+        The pid in a file's name does not tell whether its owner is alive: a
+        container restarted in the same pod keeps /dev/shm and numbers its
+        processes from 1 again, and a container sharing /dev/shm has pids this
+        one cannot see.
+        """
+        live = subprocess.Popen(
+            [sys.executable, "-c", _SHARE_AND_WAIT], stdout=subprocess.PIPE, text=True
         )
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        live.stdout.readline()
         crashed = subprocess.Popen(
-            [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+            [sys.executable, "-c", _SHARE_AND_WAIT], stdout=subprocess.PIPE, text=True
         )
-        tracker = int(crashed.stdout.readline())
-        os.kill(tracker, signal.SIGKILL)
+        os.kill(int(crashed.stdout.readline()), signal.SIGKILL)
         crashed.kill()
         crashed.wait()
-        prefix = f"sgl_shm_{shared_feature._cache_kind()}_{crashed.pid}_"
-        named = lambda: [n for n in os.listdir("/dev/shm") if n.startswith(prefix)]
-        self.assertEqual(len(named()), 1)
+        [crashed_file] = _cache_files_of(crashed.pid)
+        [live_file] = _cache_files_of(live.pid)
+        # The crashed file now carries a pid alive here, and a second name of
+        # the live file carries a dead one.
+        dead_looking_live = live_file.replace(f"_{live.pid}_", f"_{crashed.pid}_")
+        os.link(f"/dev/shm/{live_file}", f"/dev/shm/{dead_looking_live}")
+        self.addCleanup(os.unlink, f"/dev/shm/{dead_looking_live}")
+        alive_looking_crashed = crashed_file.replace(
+            f"_{crashed.pid}_", f"_{os.getpid()}_"
+        )
+        os.rename(f"/dev/shm/{crashed_file}", f"/dev/shm/{alive_looking_crashed}")
 
         subprocess.run(
             [
@@ -190,7 +218,10 @@ class TestSharedFeatureTransport(CustomTestCase):
             check=True,
             timeout=120,
         )
-        self.assertEqual(named(), [])
+        remaining = set(os.listdir("/dev/shm"))
+        self.assertNotIn(alive_looking_crashed, remaining)
+        self.assertIn(live_file, remaining)
+        self.assertIn(dead_looking_live, remaining)
 
     def test_exiting_after_shutdown_killed_the_tracker_stays_quiet(self):
         """Server shutdown kills the resource tracker before the cache frees its
@@ -208,7 +239,7 @@ class TestSharedFeatureTransport(CustomTestCase):
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
         )
         self.assertEqual(child.returncode, 0, child.stderr)
-        prefix = f"sgl_shm_{shared_feature._cache_kind()}_{child.stdout.strip()}_"
+        prefix = f"sgl_shm_mmcache_{child.stdout.strip()}_"
         self.assertEqual(
             [n for n in os.listdir("/dev/shm") if n.startswith(prefix)], []
         )

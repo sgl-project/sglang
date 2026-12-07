@@ -13,8 +13,10 @@ dropped the feature and every name is unlinked, so a reader never sees another
 feature's bytes. The cache's name is registered with multiprocessing's resource
 tracker, which unlinks it if this process is killed, as it does the names of
 per-request segments. A crash that tears down the whole process tree kills the
-tracker too, so the first feature a later process shares first removes the
-files of dead processes in its pid namespace.
+tracker too. Each process therefore holds a shared lock on its files, which the
+kernel drops when the process dies, and the first feature a later process
+shares first removes every cache file that no process holds. Locks work across
+containers that share /dev/shm, where pids do not.
 
 Shared features take at most half of /dev/shm, split across the processes that
 share into it, and a quarter of this process's file descriptors. Beyond that the
@@ -22,6 +24,7 @@ cache keeps features in process memory and a hit copies them into a segment as
 before.
 """
 
+import fcntl
 import functools
 import mmap
 import os
@@ -40,6 +43,7 @@ from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 # The tmpfs mount where glibc's shm_open resolves segment names.
 _SHM_DIR = "/dev/shm"
+_CACHE_KIND = "mmcache"
 
 # id(tensor) -> (the tensor, weakly; the name the cache keeps for its file)
 _shared_files: dict[int, tuple[weakref.ref, str]] = {}
@@ -73,7 +77,7 @@ def share_feature(
             "hits copy them per request."
         )
         return None
-    name = make_shm_name(_cache_kind())
+    name = make_shm_name(_CACHE_KIND)
     try:
         mapping = _create_file(name, tensor)
     except OSError as error:
@@ -120,6 +124,9 @@ def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
     try:
         os.ftruncate(fd, nbytes)
         _write(fd, tensor)
+        # Taken before the file has a name. The mapping's duplicate of fd keeps
+        # the lock until the mapping closes or this process dies.
+        fcntl.flock(fd, fcntl.LOCK_SH)
         mapping = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
         # Registered before the name exists, so a kill right after the link
         # still leaves the tracker a name to remove.
@@ -141,53 +148,35 @@ def _create_file(name: str, tensor: torch.Tensor) -> mmap.mmap:
 
 
 @functools.cache
-def _pid_namespace() -> int:
-    try:
-        return os.stat("/proc/self/ns/pid").st_ino
-    except OSError:
-        return 0
-
-
-def _cache_kind() -> str:
-    # The pid namespace in the name keeps a process from judging the pids of
-    # another container that shares /dev/shm.
-    return f"mmcache_{_pid_namespace()}"
-
-
-@functools.cache
 def _remove_files_of_dead_processes() -> None:
-    """Unlink cache files whose process died along with its resource tracker."""
-    if not _pid_namespace():
-        return
-    prefix = f"sgl_shm_{_cache_kind()}_"
+    """Unlink cache files that no live process holds, left by a crashed process tree."""
+    prefix = f"sgl_shm_{_CACHE_KIND}_"
     try:
         names = os.listdir(_SHM_DIR)
     except OSError:
         return
     for name in names:
-        if not name.startswith(prefix):
-            continue
-        try:
-            pid = int(name[len(prefix) :].split("_", 1)[0])
-        except ValueError:
-            continue
-        # A reused pid reads as alive: that leaks a file but never removes a live one.
-        if pid <= 0 or pid == os.getpid() or _pid_alive(pid):
-            continue
-        try:
-            os.unlink(name, dir_fd=_shm_dir_fd())
-        except OSError:
-            pass
+        if name.startswith(prefix):
+            _remove_if_unheld(name)
 
 
-def _pid_alive(pid: int) -> bool:
+def _remove_if_unheld(name: str) -> None:
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=_shm_dir_fd(),
+        )
+    except OSError:
+        return
+    try:
+        # Fails while any process, in any pid namespace, still holds the file.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.unlink(name, dir_fd=_shm_dir_fd())
+    except OSError:
         pass
-    return True
+    finally:
+        os.close(fd)
 
 
 def _reserve(nbytes: int, *, processes: int) -> bool:
