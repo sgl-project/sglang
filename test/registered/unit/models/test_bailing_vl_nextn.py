@@ -258,15 +258,20 @@ def test_deep_gemm_limit_only_clamp_matches_triton():
 
 
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("limit", [None, 4.0])
-def test_bf16_deep_gemm_dispatch_preserves_swiglu_clamp(masked, limit):
+@pytest.mark.parametrize(
+    "activation,alpha,limit",
+    [("silu", None, None), ("silu", None, 4.0), ("situ", 4.0, 25.0)],
+)
+def test_bf16_deep_gemm_activation_dispatch(masked, activation, alpha, limit):
     from triton.runtime.interpreter import InterpretedFunction
 
+    from sglang.kernels.ops.activation import kimi_k3_situ_and_mul as situ_ops
     from sglang.kernels.ops.moe import ep_moe_kernels
+    from sglang.srt.layers.activation import SituAndMul
 
     gateup = torch.tensor(
         [
-            [8, -8, 9, -9],
+            [32, -8, 1, -9],
             [0.5, 6, -7, 2],
             [12, -0.5, -3, 10],
             [-16, 16, 8, -8],
@@ -292,7 +297,10 @@ def test_bf16_deep_gemm_dispatch_preserves_swiglu_clamp(masked, limit):
         m_indices=torch.zeros(6, dtype=torch.int32),
     )
     core = deep_gemm.DeepGemmRunnerCore.__new__(deep_gemm.DeepGemmRunnerCore)
-    core.config = MoeRunnerConfig(gemm1_clamp_limit=limit)
+    core.config = MoeRunnerConfig(
+        activation=activation, gemm1_alpha=alpha, gemm1_clamp_limit=limit, top_k=2
+    )
+    core.swiglu_limit = core.config.swiglu_limit
 
     def gemm(inputs, weights, output, *args):
         if weights is quant.w13_weight:
@@ -305,10 +313,34 @@ def test_bf16_deep_gemm_dispatch_preserves_swiglu_clamp(masked, limit):
             output.copy_(inputs)
 
     def plain_silu(inputs, output):
+        assert activation == "silu"
         gate, up = inputs.float().chunk(2, dim=-1)
         output.copy_(torch.nn.functional.silu(gate) * up)
 
+    def situ_kernel(inputs, output, beta, linear_beta, has_linear_beta):
+        assert activation == "situ"
+        assert (beta, linear_beta, has_linear_beta) == (alpha, limit, True)
+        params = SimpleNamespace(beta=beta, linear_beta=linear_beta)
+        output.copy_(SituAndMul.forward_native(params, inputs))
+
+    def masked_situ_kernel(inputs, output, mask, topk, expected_m, *params):
+        assert mask is counts
+        assert (topk, expected_m) == (2, 2)
+        for expert, count in enumerate(mask.tolist()):
+            situ_kernel(inputs[expert, :count], output[expert, :count], *params)
+
     with (
+        # Keep the production SiTU wrappers; replace only the CUDA JIT launches.
+        patch.object(
+            situ_ops,
+            "_jit_situ_and_mul_module",
+            return_value=SimpleNamespace(run=situ_kernel),
+        ),
+        patch.object(
+            situ_ops,
+            "_jit_situ_masked_module",
+            return_value=SimpleNamespace(run=masked_situ_kernel),
+        ),
         patch.object(
             deep_gemm_wrapper, "grouped_gemm_nt_bf16_contig", side_effect=gemm
         ),
@@ -339,9 +371,14 @@ def test_bf16_deep_gemm_dispatch_preserves_swiglu_clamp(masked, limit):
             },
         ).hidden_states
     gate, up = gateup.float().chunk(2, dim=-1)
-    gate = torch.nn.functional.silu(gate)
-    if limit is not None:
-        gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    if activation == "situ":
+        gate = alpha * torch.tanh(gate / alpha) * torch.sigmoid(gate)
+        up = limit * torch.tanh(up / limit)
+        assert result.reshape(-1, 2)[0, 0].item() == pytest.approx(4.0, abs=0.01)
+    else:
+        gate = torch.nn.functional.silu(gate)
+        if limit is not None:
+            gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
     expected = (gate * up).to(torch.bfloat16)
     if masked:
         for expert, count in enumerate(counts.tolist()):

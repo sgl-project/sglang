@@ -424,8 +424,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             raise ValueError(
                 "silu_mul_keep_fp32 requires gated SiLU without gemm1_alpha"
             )
-        # SiTU (Kimi K3) is applied outside the GEMMs in python, so it only
-        # needs the masked-gemm activation site to branch (see _run_masked_gemm).
+        # SiTU is applied outside the GEMMs in each activation path.
         assert self.config.activation in ("silu", "situ")
         assert self.config.is_gated
         self.swiglu_limit = self.config.swiglu_limit
@@ -791,7 +790,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
 
         # Act: (M, N) -> (M, N/2)
-        if not _is_musa or self.config.gemm1_clamp_limit is not None:
+        if (
+            not _is_musa
+            or self.config.activation == "situ"
+            or self.config.gemm1_clamp_limit is not None
+        ):
             down_input = torch.empty(
                 (
                     all_tokens,
@@ -800,7 +803,21 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=gateup_output.device,
                 dtype=torch.bfloat16,
             )
-            if self.config.gemm1_clamp_limit is not None:
+            if self.config.activation == "situ":
+                from sglang.kernels.ops.activation import situ_and_mul
+
+                situ_and_mul(
+                    gateup_output,
+                    down_input,
+                    beta=self.config.gemm1_alpha,
+                    linear_beta=self.config.gemm1_clamp_limit,
+                )
+            elif (
+                self.config.activation == "silu"
+                and self.config.gemm1_alpha is None
+                and self.config.gemm1_clamp_limit is not None
+                and self.swiglu_limit is None
+            ):
                 _silu_and_mul_clamp(
                     gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
                 )
@@ -1083,12 +1100,33 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
 
         # Act
-        silu_and_mul_masked_fwd(
-            gateup_output,
-            down_input,
-            masked_m,
-            gemm1_clamp_limit=self.config.gemm1_clamp_limit,
-        )
+        if self.config.activation == "situ":
+            from sglang.kernels.ops.activation import situ_and_mul_masked
+
+            situ_and_mul_masked(
+                gateup_output,
+                down_input,
+                masked_m,
+                beta=self.config.gemm1_alpha,
+                linear_beta=self.config.gemm1_clamp_limit,
+                topk=self.config.top_k,
+                expected_m=expected_m,
+            )
+        else:
+            limit_only = (
+                self.config.activation == "silu"
+                and self.config.gemm1_alpha is None
+                and self.config.gemm1_clamp_limit is not None
+                and self.swiglu_limit is None
+            )
+            silu_and_mul_masked_fwd(
+                gateup_output,
+                down_input,
+                masked_m,
+                gemm1_clamp_limit=(
+                    self.config.gemm1_clamp_limit if limit_only else None
+                ),
+            )
         del gateup_output
 
         # GroupGemm-1
