@@ -4,6 +4,7 @@ Regression: io pool threads start on cuda:0 and processors read video frames on
 other threads, so nvJPEG and GPU video decode opened a context on GPU 0.
 """
 
+import asyncio
 import io
 import threading
 import unittest
@@ -196,12 +197,61 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
                 cuda.record("cuda")
                 return images
 
-        processor = object.__new__(KimiK3ImageProcessor)
-        processor.server_args = self.server_args
-        processor._processor = Wrapper()
+        processor = self._kimi_k3(Wrapper())
         processor._prepare_image_features([torch.zeros((3, 2, 2), dtype=torch.uint8)])
 
         self.assertEqual(cuda.used, [1])
+
+    def _kimi_k3(self, wrapper):
+        processor = object.__new__(KimiK3ImageProcessor)
+        processor.server_args = self.server_args
+        processor._processor = wrapper
+        processor.mm_tokens = MultimodalSpecialTokens(image_token="<|media_pad|>")
+        return processor
+
+    def test_kimi_k3_image_paths_share_one_gpu_without_a_worker(self):
+        """Kimi-K3 keeps its normalization tensors on the GPU of its first image
+        call. Without a processor worker, an image-only request and a later
+        request with video must preprocess images on the same GPU."""
+        cuda = self.cuda
+
+        class Wrapper:
+            preprocess_config = None
+            norm_device = None
+
+            def prepare_image_features(self, images):
+                if self.norm_device is None:
+                    self.norm_device = cuda.current_device()
+                if cuda.current_device() != self.norm_device:
+                    raise RuntimeError("normalization tensors are on another GPU")
+                count = len(images)
+                return images, [(2, 2)] * count, [{}] * count, [(1, 1, 1)] * count
+
+        processor = self._kimi_k3(Wrapper())
+        processor._should_defer_gpu_preprocessing = lambda images: False
+        processor._make_artifact = lambda **fields: fields
+        image = torch.zeros((3, 2, 2), dtype=torch.uint8)
+        entry = SimpleNamespace(media=image, content_digest="d", artifact_key="k")
+
+        processor.prepare_artifact_batch([entry])
+        processor._prepare_image_features([image])
+
+        self.assertEqual(processor._processor.norm_device, 1)
+
+    def test_inline_preprocessing_runs_on_base_gpu(self):
+        """Without a processor worker, preprocessing runs on the event-loop
+        thread. Step3-VL moves a PNG to a bare "cuda" there and concatenates it
+        with JPEGs the io threads decoded on the base GPU, so it must use that GPU."""
+
+        def process_and_combine_mm_data(base_output, mm_tokens, **kwargs):
+            self.cuda.record("cuda")
+            return [], torch.zeros(0), {}
+
+        self.processor.mm_processor_executor = None
+        self.processor.process_and_combine_mm_data = process_and_combine_mm_data
+        asyncio.run(self.processor.process_and_combine_mm_data_async(None, None))
+
+        self.assertEqual(self.cuda.used, [1])
 
 
 if __name__ == "__main__":

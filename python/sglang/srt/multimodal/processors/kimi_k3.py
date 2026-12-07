@@ -717,9 +717,11 @@ class KimiK3ImageProcessor(
 
         # 2. preprocess CPU eager inputs as one batch
         if eager_images:
-            features, sizes, configs, grids = processor.prepare_image_features(
-                eager_images
-            )
+            # Both image paths must cache the normalization tensors on one GPU.
+            with self._on_base_gpu():
+                features, sizes, configs, grids = processor.prepare_image_features(
+                    eager_images
+                )
             for index, feature, size, resize_config, grid in zip(
                 eager_entry_indices, features, sizes, configs, grids
             ):

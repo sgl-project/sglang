@@ -446,8 +446,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         )
 
     def _on_base_gpu(self):
-        """Make the base GPU current for GPU code that uses a bare "cuda"."""
-        if not torch.cuda.is_available():
+        """Run media work on the GPU this processor's worker threads use."""
+        if not is_cuda_alike() or not self._decodes_media_on_gpu():
             return nullcontext()
         return torch.cuda.device(self.server_args.base_gpu_id)
 
@@ -1657,7 +1657,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     ) -> Tuple[List[MultimodalDataItem], torch.Tensor, dict]:
         """Run multimodal preprocessing without blocking the event loop."""
         if self.mm_processor_executor is None:
-            return self.process_and_combine_mm_data(base_output, mm_tokens, **kwargs)
+            # Inline, this runs on the event-loop thread, which stays on cuda:0.
+            with self._on_base_gpu():
+                return self.process_and_combine_mm_data(
+                    base_output, mm_tokens, **kwargs
+                )
 
         return await self.mm_processor_executor.run(
             self.process_and_combine_mm_data,
