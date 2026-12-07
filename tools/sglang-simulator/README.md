@@ -492,8 +492,8 @@ send on the deployment you simulate; a send takes as long as its slowest rank.
 3. Set `later_wave_exc_scale` to the mean excursion of later waves divided by
    that of first waves.
 
-For a DeepSeek-V4 model, the KV bytes per token are measured from the KV pool,
-whose padded c4, c128 and indexer sub-pools the model config cannot describe.
+For a DeepSeek-V4 model, the simulator sums the registered PD KV bytes per page
+on the prefill rank and divides by its page size in tokens.
 Other models keep the size derived from the model config.
 
 The `ml` predictor makes two independent choices. By instance role, a prefill

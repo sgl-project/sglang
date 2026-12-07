@@ -15,7 +15,6 @@ from sglang_simulator.hook import (
 )
 from sglang_simulator.hook.utils import get_obj_from_args
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
-from sglang_simulator.simulation.sglang.model_runner import record_kv_cache_geometry
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 from sglang_simulator.simulation.types import (
     RequestStats,
@@ -289,13 +288,12 @@ class C_SchedulerHook(BaseHook):
                 )
 
             if self.server_args.disaggregation_mode == "prefill":
-                record_kv_cache_geometry(
-                    self.token_to_kv_pool_allocator.get_kvcache(),
-                    self.server_args.pp_size,
-                )
+                kv_args = self.disagg_prefill_bootstrap_queue.kv_manager.kv_args
                 C_SchedulerHook.KV_LAYOUT = {
-                    "page_size": self.server_args.page_size,
-                    "bytes_per_token": ConfigManager.get_kv_cache_bytes(),
+                    "page_size": kv_args.page_size,
+                    "bytes_per_token": ConfigManager.get_pd_kv_bytes_per_token(
+                        kv_args, self.server_args.pp_size
+                    ),
                     "chunked_prefill_size": self.chunked_prefill_size,
                 }
 

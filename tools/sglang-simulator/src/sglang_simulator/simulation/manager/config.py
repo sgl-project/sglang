@@ -20,7 +20,6 @@ class ConfigManager:
     _scheduler_config: Optional[SchedulerConfig] = None
     _raw_config: Optional[dict] = None
     _ignore_cpu_overhead: Optional[bool] = None
-    _measured_kv_cache_bytes_per_token: Optional[float] = None
 
     @classmethod
     def _get_raw_config(cls) -> dict:
@@ -55,7 +54,6 @@ class ConfigManager:
         cls._platform_config = None
         cls._scheduler_config = None
         cls._ignore_cpu_overhead = None
-        cls._measured_kv_cache_bytes_per_token = None
 
     @classmethod
     def set_model_info(cls, model: ModelInfo):
@@ -144,32 +142,23 @@ class ConfigManager:
         cls._scheduler_config = config
 
     @classmethod
-    def set_measured_kv_cache_bytes_per_token(cls, bytes_per_token: float):
-        """Override the config-derived size with a modelled rank's measured bytes."""
-        cls._measured_kv_cache_bytes_per_token = bytes_per_token
-
-    @classmethod
-    def get_kv_cache_bytes(cls) -> float:
-        if cls._measured_kv_cache_bytes_per_token is not None:
-            return cls._measured_kv_cache_bytes_per_token
+    def get_pd_kv_bytes_per_token(cls, kv_args, runtime_pp_size: int) -> float:
         model = cls._model_info
         scheduler_config = cls._scheduler_config
+        if model.is_dsv4():
+            bytes_per_token = sum(kv_args.kv_item_lens) / kv_args.page_size
+            # Native PP registers only its stage. A predictor-only PP setting
+            # models a stage on a runtime that registered the entire model.
+            if runtime_pp_size == 1:
+                bytes_per_token /= scheduler_config.pp_size
+            return bytes_per_token
         layers = model.num_hidden_layers // scheduler_config.pp_size
-        return layers * cls.get_kv_cache_bytes_per_layer()
-
-    @classmethod
-    def get_kv_cache_bytes_per_layer(cls) -> float:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        if cls._measured_kv_cache_bytes_per_token is not None:
-            layers = model.num_hidden_layers // scheduler_config.pp_size
-            return cls._measured_kv_cache_bytes_per_token / max(layers, 1)
         if model.is_mla():
             elements = model.kv_lora_rank + model.qk_rope_head_dim
         else:
             heads = max(model.num_key_value_heads // scheduler_config.tp_size, 1)
             elements = heads * model.head_dim * 2
-        return elements * scheduler_config.kv_cache_data_type.bytes
+        return layers * elements * scheduler_config.kv_cache_data_type.bytes
 
     @classmethod
     def get_scheduler_config(cls):
