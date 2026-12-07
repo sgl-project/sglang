@@ -30,6 +30,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     swiglu_oai_mxfp8,
     swiglu_oai_mxfp8_deepgemm,
 )
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.configs.model_config import (
     get_minimax_sparse_disable_value_layer_ids,
@@ -75,6 +76,7 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     accepts_mxfp8_deepgemm_input,
@@ -103,13 +105,12 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
-)
-from sglang.srt.models.deepseek_common.utils import (
-    quant_blocks_shared_experts_fusion,
-    tiny_router_gemm_max_tokens,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
@@ -132,6 +133,7 @@ from sglang.srt.utils import (
     is_npu,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -181,9 +183,7 @@ if _is_hip:
     from sglang.srt.models.minimax_common.amd import minimax_m3_hip as _hip
 
 if _is_npu:
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope_pos_cache_half_npu import (
-        split_qkv_rmsnorm_rope_pos_cache_half_npu,
-    )
+    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope_pos_cache_half_npu
 
     from sglang.srt.hardware_backend.npu.utils import (
         process_shared_expert,
@@ -192,7 +192,7 @@ if _is_npu:
 
 _aiter = None
 _has_aiter_fused_qknorm = False
-if _is_hip and envs.SGLANG_USE_AITER.get():
+if use_aiter():
     try:
         import aiter as _aiter
 
@@ -302,7 +302,7 @@ class MiniMaxM3MLP(nn.Module):
     @staticmethod
     def _swigluoai_fused(x: torch.Tensor, alpha: float, limit: float) -> torch.Tensor:
         """swiglu_oai using fused Triton kernel (sgl_kernel_npu), no quant."""
-        from sgl_kernel_npu.activation.swiglu_oai_quant import swiglu_oai_quant
+        from sgl_kernel_npu.operators.activation import swiglu_oai_quant
 
         out, _ = swiglu_oai_quant(x, alpha, limit, need_quant=False)
         return out
@@ -394,6 +394,9 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
+_SHARED_OVERLAP_RESERVED_SMS = 16
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
 
@@ -406,6 +409,7 @@ class MiniMaxM3MoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         self.config = config
         self.alt_stream = alt_stream
@@ -466,7 +470,9 @@ class MiniMaxM3MoE(nn.Module):
             # DeepEP all-gathers (not all-reduces) the layer output, so a TP-sharded
             # shared MLP would leave an unreduced partial; replicate (tp_size=1), like GLM4 / DSV2.
             shared_experts_tp1 = (
-                get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_megamoe()
+                get_moe_a2a_backend().is_deepep()
+                or get_moe_a2a_backend().is_ascend_ops()
+                or get_moe_a2a_backend().is_megamoe()
             )
             self.shared_experts = MiniMaxM3MLP(
                 config=config,
@@ -506,8 +512,17 @@ class MiniMaxM3MoE(nn.Module):
                 "M3.1 hybrid MoE requires matching attention TP and MoE EP groups"
             )
 
-        if get_moe_a2a_backend().is_deepep():
-            self.top_k = config.num_experts_per_tok
+        # Under graph capture, quantize the routed input on the main stream while
+        # the router runs on the alt stream. Gate on the layer's actual scheme so
+        # skipped layers (quant_config.ignored_layers) never receive an NVFP4
+        # pre-quant tuple.
+        experts_scheme = getattr(self.experts, "scheme", None)
+        self.router_quant_overlap = (
+            isinstance(experts_scheme, MiniMaxM3Nvfp4MoE)
+            and experts_scheme.use_flashinfer_trtllm
+            and get_platform().is_blackwell
+            and get_moe_a2a_backend().is_none()
+        )
 
         # The finalize kernels never rescale: the routed scaling factor is already
         # in the top-k weights (apply_routed_scaling_factor_on_output).
@@ -529,9 +544,9 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if get_moe_a2a_backend().is_megamoe():
+        if self.moe_a2a_backend.is_megamoe():
             return self.forward_mega_moe(hidden_states, forward_batch)
-        if get_moe_a2a_backend().is_deepep():
+        if self.moe_a2a_backend.is_deepep() or self.moe_a2a_backend.is_ascend_ops():
             return self.forward_deepep(hidden_states, forward_batch)
         else:
             return self.forward_normal(hidden_states)
@@ -549,7 +564,23 @@ class MiniMaxM3MoE(nn.Module):
                 "M3.1 NVFP4 MegaMoE weights are not ready on this device"
             )
         num_tokens = hidden_states.shape[0]
-        shared = self._forward_shared_experts(hidden_states) if num_tokens else None
+        # Overlap with the router and MegaMoE in any capture. Breakable capture
+        # joins forked streams before each segment ends, so a break stays correct.
+        capture_overlap = (
+            self.alt_stream is not None
+            and self.shared_experts is not None
+            and get_is_capture_mode()
+        )
+        fork_shared = capture_overlap and num_tokens > 0
+        # Decode graphs only. Independent of num_tokens so all EP ranks launch the
+        # collective MegaMoE kernel with the same SM budget even if one rank is idle.
+        reserve_shared_sms = capture_overlap and not is_in_breakable_cuda_graph()
+        if fork_shared:
+            self.alt_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.alt_stream):
+                shared = self._forward_shared_experts(hidden_states)
+        else:
+            shared = self._forward_shared_experts(hidden_states) if num_tokens else None
         topk_ids = topk_weights = None
         if num_tokens:
             output = self.topk(
@@ -567,7 +598,7 @@ class MiniMaxM3MoE(nn.Module):
             if not num_tokens:
                 return hidden_states
             output = self._forward_trtllm_decode(hidden_states, topk_ids, topk_weights)
-            return output + shared if shared is not None else output
+            return self._add_shared(output, shared, fork_shared)
         output = run_mega_routed_experts(
             self.experts,
             hidden_states,
@@ -579,7 +610,20 @@ class MiniMaxM3MoE(nn.Module):
             num_tokens=num_tokens,
             activation=self.experts._minimax_activation,
             activation_clamp=self.config.swiglu_limit,
+            min_reserved_num_sms=(
+                _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
+            ),
         )
+        return self._add_shared(output, shared, fork_shared)
+
+    def _add_shared(
+        self,
+        output: torch.Tensor,
+        shared: Optional[torch.Tensor],
+        forked: bool,
+    ) -> torch.Tensor:
+        if forked:
+            torch.cuda.current_stream().wait_stream(self.alt_stream)
         return output + shared if shared is not None else output
 
     def _forward_trtllm_decode(
@@ -627,10 +671,21 @@ class MiniMaxM3MoE(nn.Module):
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
+                pre_quant = None
+                if self.router_quant_overlap and not is_in_tc_piecewise_cuda_graph():
+                    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                        quantize_nvfp4_per_token_input,
+                    )
+
+                    pre_quant = quantize_nvfp4_per_token_input(hidden_states)._replace(
+                        ready=current_stream.record_event()
+                    )
                 shared_output = self._forward_shared_experts(hidden_states)
                 with torch.cuda.stream(self.alt_stream):
                     final_hidden_states = self._forward_router_experts(
-                        hidden_states, defer_finalize=defer_finalize
+                        hidden_states,
+                        defer_finalize=defer_finalize,
+                        pre_quant=pre_quant,
                     )
                 current_stream.wait_stream(self.alt_stream)
             else:
@@ -657,13 +712,19 @@ class MiniMaxM3MoE(nn.Module):
         return final_hidden_states
 
     def _forward_router_experts(
-        self, hidden_states: torch.Tensor, *, defer_finalize: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        defer_finalize: bool = False,
+        pre_quant: Optional[Tuple] = None,
     ):
         router_logits = self._compute_router_logits(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
-            return self.experts.forward_deferred_finalize(hidden_states, topk_output)
-        return self.experts(hidden_states, topk_output)
+            return self.experts.forward_deferred_finalize(
+                hidden_states, topk_output, pre_quant_input=pre_quant
+            )
+        return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
 
     def forward_deepep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -2062,7 +2123,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                 "Shared and routed experts may use different quantization formats "
                 "in mixed-precision checkpoints."
             )
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "
@@ -2119,9 +2180,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             )
 
             # Decode and verify batches up to 341 rows at hidden 6144.
-            register_fused_all_reduce_comm(
-                max_push_size=4 * 1024 * 1024, max_push_blocks=512
-            )
+            register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
 
     @torch.no_grad()
     def forward(
