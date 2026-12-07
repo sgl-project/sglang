@@ -169,9 +169,8 @@ jobs:
   # from that Dockerfile: the nightly image predates the change, so testing on
   # it would pass while the next nightly image breaks. The tag hashes the
   # Dockerfile and the context file it copies into AITER, so pushes that leave
-  # both alone reuse the images. They go to the test repo lmsysorg/sglang-staging,
-  # not the release repo rocm/sgl-dev; nightly-72-gpu-gb200.yml prunes old tags
-  # there, and a pruned image is simply rebuilt.
+  # both alone reuse the images. They go to a test repo, not the release repo
+  # rocm/sgl-dev; a deleted image is simply rebuilt.
   pr-image:
     needs: [call-gate]
     # PR runs only: pull_request, or a dispatch for a PR's head commit.
@@ -212,7 +211,7 @@ jobs:
             exit 1
           fi
           key=$(echo "${pr_blob} $(blob "$CO_FILE" "$REF")" | sha256sum | cut -c1-12)
-          image="lmsysorg/sglang-staging:rocm-dockerfile-${key}-rocm10"
+          image="bingxche/sgl-test:rocm-dockerfile-${key}-rocm10"
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           if docker manifest inspect "${image}-mi30x" >/dev/null 2>&1 \
              && docker manifest inspect "${image}-mi35x" >/dev/null 2>&1; then
@@ -258,11 +257,11 @@ jobs:
             -t "${IMAGE}" \
             --no-cache
 
-      - name: Login to Docker Hub (lmsys)
+      - name: Login to Docker Hub (test repo)
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: bingxche
+          password: ${{ secrets.DOCKERHUB_AMD_TEST_TOKEN_BX }}
 
       - name: Push
         run: docker push "${IMAGE}"
