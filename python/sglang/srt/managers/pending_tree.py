@@ -130,8 +130,8 @@ class PendingQueueTree:
     # The walk equals per-request matching only where the mirror models the
     # cache exactly. Checked:
     #   once (attach_cache): UnifiedRadixCache on the Python UnifiedTreeCore,
-    #     page_size 1, FULL attention only, no EAGLE, no session cache.
-    #     Otherwise peek-lpm is lpm.
+    #     page_size 1, FULL attention only, no EAGLE, no session cache, no
+    #     cache linker probing the store per match. Otherwise peek-lpm is lpm.
     #   each pass (walkable): mirror intact, no cache linker probing the store
     #     per match (one can attach at runtime), SGLANG_RADIX_FORCE_MISS off,
     #     and no waiting request with extra_key,
@@ -172,6 +172,9 @@ class PendingQueueTree:
         # ranking's match never reads storage directly. A cache linker that
         # probes the store per match extends a request's hit past the tree, so
         # walkable makes such passes lpm's.
+        if tree_cache.probes_external_store():
+            # Every pass would be lpm's (walkable); keep no tree to sync.
+            return "a cache linker probes the store per match"
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
         if core.structure_observer is not None:

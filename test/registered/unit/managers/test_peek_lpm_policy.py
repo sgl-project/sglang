@@ -719,6 +719,19 @@ class TestPeekLpmWithHiCache(UnifiedRadixCacheFixtures, CustomTestCase):
         cache.linker = SimpleNamespace(load_mode="prefetch", match=match)
         self.assertTrue(peek_sp.pending_tree.walkable())
 
+    def test_probing_linker_at_startup_keeps_no_tree(self):
+        # A deployment started with a probing linker never walks: keep no tree
+        # to sync. One in prefetch mode attaches.
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        cache, _, _ = build_fixture(self.cfg, tree_core_backend="python")
+        cache.linker = SimpleNamespace(load_mode="layer_wise", match=None)
+        why = pending_tree_mod.PendingQueueTree().attach_cache(cache)
+        self.assertIn("linker", why or "")
+        cache.linker = SimpleNamespace(load_mode="prefetch", match=None)
+        self.addCleanup(setattr, cache, "linker", None)
+        self.assertIsNone(pending_tree_mod.PendingQueueTree().attach_cache(cache))
+
     def test_device_prefix_read_once_per_head(self):
         # Under a host tier, the in-batch check's device prefix is read with
         # one tree walk per distinct 33-token head per pass, not per request.
@@ -1306,6 +1319,55 @@ class TestPeekLpmWithL3Storage(UnifiedRadixCacheStorageFixtures, CustomTestCase)
             self.assertTrue(any(r.host_hit_length > 0 for r in lpm_q))
         self.assertEqual(len(walks), 2, "a pass fell back to lpm")
         self.assertTrue(reads, "the device-prefix check never ran")
+
+
+class TestPeekLpmTreeCoreSelection(CustomTestCase):
+    """peek-lpm asks for the Python tree core only where its walk can run."""
+
+    def _select(
+        self, policy="peek-lpm", explicit=False, linker=False, config=None, mode="null"
+    ):
+        from sglang.srt.mem_cache import kv_cache_builder as kcb
+
+        memory = SimpleNamespace(
+            enable_unified_cache_external_linker=linker,
+            unified_cache_external_linker_config=config,
+        )
+        env = SimpleNamespace(
+            SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=SimpleNamespace(
+                is_set=lambda: explicit
+            )
+        )
+        with (
+            patch.object(
+                kcb, "get_schedule", lambda: SimpleNamespace(schedule_policy=policy)
+            ),
+            patch.object(kcb, "get_memory", lambda: memory),
+            patch.object(
+                kcb, "get_disagg", lambda: SimpleNamespace(disaggregation_mode=mode)
+            ),
+            patch.object(kcb, "envs", env),
+        ):
+            return kcb._peek_lpm_tree_core_backend()
+
+    def test_walkable_deployments_use_python(self):
+        self.assertEqual(self._select(), "python")
+        self.assertEqual(
+            self._select(linker=True, config={"load_mode": "prefetch"}), "python"
+        )
+        self.assertEqual(self._select(linker=True, mode="decode"), "python")
+
+    def test_probing_linker_keeps_default_core(self):
+        self.assertIsNone(self._select(linker=True))
+        self.assertIsNone(self._select(linker=True, config={"load_mode": "layer_wise"}))
+
+    def test_peek_uses_the_same_rule(self):
+        self.assertEqual(self._select(policy="peek"), "python")
+        self.assertIsNone(self._select(policy="peek", linker=True))
+
+    def test_other_policies_and_explicit_backend_keep_default(self):
+        self.assertIsNone(self._select(policy="lpm"))
+        self.assertIsNone(self._select(explicit=True))
 
 
 if __name__ == "__main__":
