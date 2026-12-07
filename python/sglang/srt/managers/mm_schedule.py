@@ -196,6 +196,10 @@ class PrefetchedEmbeddingFunc(ABC):
     ) -> Optional[torch.Tensor]:
         """The held ``[token_count, hidden]`` embedding of an item, or None."""
 
+    @abstractmethod
+    def holds_for(self, rid: Optional[str], item_key: Optional[bytes]) -> bool:
+        """Whether the item is held for request ``rid`` until that request finishes."""
+
 
 def _prefetched_source(
     data_embedding_func: DataEmbeddingFunc,
@@ -417,10 +421,18 @@ def _keep_prefill_rows(
 
 
 def _item_rows_key(
-    owner: Optional[str], item: MultimodalDataItem, chunk_start: int, chunk_end: int
+    owner: Optional[str],
+    item: MultimodalDataItem,
+    chunk_start: int,
+    chunk_end: int,
+    prefetched: Optional[PrefetchedEmbeddingFunc],
 ) -> Optional[tuple]:
     # Only an item that a chunk boundary cuts has rows to find or keep.
     if item.offsets[0][0] >= chunk_start and item.offsets[-1][1] < chunk_end:
+        return None
+    # A page held for this request is read from the prefetch in every chunk;
+    # one held for another request can be released before the next chunk.
+    if prefetched is not None and prefetched.holds_for(owner, item.cache_key):
         return None
     return _rows_key(owner=owner, kind="item", items=[item], offsets=item.offsets)
 
@@ -568,9 +580,10 @@ class PerImageRequestInfo:
     extend_prefix_len: int
     extend_seq_len: int
     owner: Optional[str]
-    overlapping: List[Tuple[int, MultimodalDataItem, int]] = field(default_factory=list)
-    kept_rows: Dict[int, _PrefillRows] = field(default_factory=dict)
-    row_keys: Dict[int, Optional[tuple]] = field(default_factory=dict)
+    # (item, token count, rows key, kept rows) for each item the chunk overlaps.
+    overlapping: List[
+        Tuple[MultimodalDataItem, int, Optional[tuple], Optional[_PrefillRows]]
+    ] = field(default_factory=list)
 
 
 def _batch_encode_per_image_misses(
@@ -598,23 +611,22 @@ def _batch_encode_per_image_misses(
         chunk_end = chunk_start + req_info.extend_seq_len  # exclusive
         overlapping = []
         if req_info.extend_seq_len > 0:
-            for idx, item in enumerate(req_info.items):
+            for item in req_info.items:
                 token_count = _item_overlap(item, chunk_start, chunk_end)
                 if token_count is not None:
-                    overlapping.append((idx, item, token_count))
+                    key = _item_rows_key(
+                        owner=req_info.owner,
+                        item=item,
+                        chunk_start=chunk_start,
+                        chunk_end=chunk_end,
+                        prefetched=prefetched,
+                    )
+                    kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
+                    overlapping.append((item, token_count, key, kept))
         req_info.overlapping = overlapping
 
-        for idx, item, expected_token_count in overlapping:
-            key = _item_rows_key(
-                owner=req_info.owner,
-                item=item,
-                chunk_start=chunk_start,
-                chunk_end=chunk_end,
-            )
-            req_info.row_keys[idx] = key
-            kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
+        for item, expected_token_count, _key, kept in overlapping:
             if kept is not None:
-                req_info.kept_rows[idx] = kept
                 continue
             cache_key = (item.cache_key, expected_token_count)
             if cache_key in hash_to_embedding:
@@ -623,8 +635,6 @@ def _batch_encode_per_image_misses(
                 early = prefetched.prefetched(item.cache_key, expected_token_count)
                 if early is not None:
                     hash_to_embedding[cache_key] = early
-                    # The prefetch holds it until the request finishes; keep nothing.
-                    req_info.row_keys[idx] = None
                     continue
             cached = embedding_cache.get_single(item.cache_key)
             if cached is not None:
@@ -702,35 +712,33 @@ def _get_chunked_embedding_by_item(
     if extend_seq_len <= 0:
         return []
 
+    prefetched = _prefetched_source(data_embedding_func)
     overlapping = []
     for idx, item in enumerate(embedding_items_per_req):
         token_count = _item_overlap(item, chunk_start, chunk_end)
         if token_count is not None:
-            overlapping.append((idx, item, token_count))
+            key = _item_rows_key(
+                owner=owner,
+                item=item,
+                chunk_start=chunk_start,
+                chunk_end=chunk_end,
+                prefetched=prefetched,
+            )
+            kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
+            overlapping.append((idx, item, token_count, key, kept))
 
     if not overlapping:
         return []
 
     cached_embeddings = {}
-    kept_rows = {}
-    row_keys = {}
     miss_items = []
-    prefetched = _prefetched_source(data_embedding_func)
-    for idx, item, expected_token_count in overlapping:
-        key = _item_rows_key(
-            owner=owner, item=item, chunk_start=chunk_start, chunk_end=chunk_end
-        )
-        row_keys[idx] = key
-        kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
+    for idx, item, expected_token_count, _key, kept in overlapping:
         if kept is not None:
-            kept_rows[idx] = kept
             continue
         if prefetched is not None:
             early = prefetched.prefetched(item.cache_key, expected_token_count)
             if early is not None:
                 cached_embeddings[idx] = early
-                # The prefetch holds it until the request finishes; keep nothing.
-                row_keys[idx] = None
                 continue
         cached = embedding_cache.get_single(item.cache_key)
         if cached is not None:
@@ -780,13 +788,13 @@ def _get_chunked_embedding_by_item(
     return [
         _item_prefill_chunk(
             item=item,
-            key=row_keys[idx],
-            kept=kept_rows.get(idx),
+            key=key,
+            kept=kept,
             emb=cached_embeddings.get(idx),
             chunk_start=chunk_start,
             chunk_len=extend_seq_len,
         )
-        for idx, item, _ in overlapping
+        for idx, item, _, key, kept in overlapping
     ]
 
 
@@ -796,18 +804,18 @@ def _assemble_per_image_chunk(
 ) -> List[torch.Tensor]:
     """
     Return ordered item slices for one request from pre-computed embeddings.
-    All overlapping items must already be in hash_to_embedding or req_info.kept_rows.
+    All overlapping items must already be in hash_to_embedding or have kept rows.
     """
     return [
         _item_prefill_chunk(
             item=item,
-            key=req_info.row_keys[idx],
-            kept=req_info.kept_rows.get(idx),
+            key=key,
+            kept=kept,
             emb=hash_to_embedding.get((item.cache_key, token_count)),
             chunk_start=req_info.extend_prefix_len,
             chunk_len=req_info.extend_seq_len,
         )
-        for idx, item, token_count in req_info.overlapping
+        for item, token_count, key, kept in req_info.overlapping
     ]
 
 

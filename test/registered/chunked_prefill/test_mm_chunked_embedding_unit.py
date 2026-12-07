@@ -600,17 +600,21 @@ def test_rows_in_a_buffer_the_encoder_reuses_are_copied():
 
 
 class _Prefetch(mm_schedule.PrefetchedEmbeddingFunc):
-    def __init__(self, items):
+    def __init__(self, items, rid="req"):
         self.held = {item.cache_key: _video_embedding(item) for item in items}
+        self.rid = rid
 
     def __call__(self, items):
         raise AssertionError("encoded an item the prefetch holds")
 
     def has_prefetched(self):
-        return True
+        return bool(self.held)
 
     def prefetched(self, item_key, token_count):
         return self.held.get(item_key)
+
+    def holds_for(self, rid, item_key):
+        return rid == self.rid and item_key in self.held
 
 
 @pytest.mark.parametrize("path", ["batched", "per_request"])
@@ -626,6 +630,50 @@ def test_rows_the_prefetch_holds_are_not_copied(monkeypatch, path):
         assert not mm_schedule._prefill_rows
 
     assert torch.equal(torch.cat(chunks), _video_embedding(item))
+
+
+@pytest.mark.parametrize("path", ["batched", "per_request"])
+def test_page_held_for_another_request_survives_its_release(monkeypatch, path):
+    # Another request's prefetched page can be released between chunks;
+    # the later chunks must not encode it again.
+    mm_schedule.init_mm_embedding_cache(0)
+    item = _path_item(monkeypatch, path)
+    prefetch = _Prefetch([item], rid="other")
+
+    chunks = [_prefill_chunk(prefetch, item, *VIDEO_CHUNKS[0])]
+    prefetch.held.clear()
+    chunks += [
+        _prefill_chunk(prefetch, item, prefix_len, extend_len)
+        for prefix_len, extend_len in VIDEO_CHUNKS[1:]
+    ]
+
+    assert torch.equal(torch.cat(chunks), _video_embedding(item))
+    assert not mm_schedule._prefill_rows
+
+
+def test_page_held_for_the_request_twice_keeps_no_rows():
+    # The second copy of the request's own prefetched page keeps no rows either.
+    mm_schedule.init_mm_embedding_cache(0)
+    first, second = _run_item(), _run_item(offsets=((22, 37),))
+    prefetch = _Prefetch([first])
+
+    chunks = []
+    for prefix_len, extend_len in ((0, 30), (30, 10)):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            prefetch,
+            [first, second],
+            [0, 2],
+            [prefix_len],
+            [extend_len],
+            [first.offsets + second.offsets],
+            torch.zeros(1, dtype=torch.long),
+            rids=["req"],
+        )
+        chunks.append(chunk)
+        assert not mm_schedule._prefill_rows
+
+    expected = _video_embedding(first)
+    assert torch.equal(torch.cat(chunks), torch.cat([expected, expected]))
 
 
 def test_request_that_starts_over_is_encoded_again():
