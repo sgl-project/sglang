@@ -310,8 +310,9 @@ unit_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
         tcgen05::fence_after_thread_sync();
 #pragma unroll
         for (int block = 3; block > 0; --block) {
+          if (block < 3 && r == 0) break;
           float t[kCols];
-          if (block == 3 || r > 0) tcgen05::ld_32x32b<kCols>(t_d + block * kCols, t);
+          tcgen05::ld_32x32b<kCols>(t_d + block * kCols, t);
           tcgen05::wait_ld();
 #pragma unroll
           for (int m = 0; m < 2 * kS; ++m) {
@@ -321,7 +322,7 @@ unit_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
             } else if (block == 2) {
               sc[m] = sum;
             } else {
-              sc[m] = r > 0 ? sc[m] + sum : 0.f;
+              sc[m] += sum;
             }
           }
         }
@@ -687,8 +688,9 @@ sets_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
         tcgen05::fence_after_thread_sync();
 #pragma unroll
         for (int block = 3; block > 0; --block) {
+          if (block < 3 && r == 0) break;
           float t[kCols];
-          if (block == 3 || r > 0) tcgen05::ld_32x32b<kCols>(t_small + (block - 1) * kCols, t);
+          tcgen05::ld_32x32b<kCols>(t_small + (block - 1) * kCols, t);
           tcgen05::wait_ld();
 #pragma unroll
           for (int m = 0; m < 2 * kS; ++m) {
@@ -698,7 +700,7 @@ sets_body(const Params& p, uint8_t* const smem, const uint32_t t_base, const int
             } else if (block == 2) {
               sc[m] = sum;
             } else {
-              sc[m] = r > 0 ? sc[m] + sum : 0.f;
+              sc[m] += sum;
             }
           }
         }
