@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
+from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -34,7 +35,6 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
-    get_spec,
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
@@ -106,19 +106,15 @@ def _kernels_take_flashinfer_tactics(
 ) -> bool:
     mr = model_runner
     if for_speculative_draft:
-        backend_str = (
-            get_spec().speculative_moe_runner_backend
-            or get_exec().moe.moe_runner_backend
-        )
-        a2a_backend_str = (
-            get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend
-        )
+        from sglang.srt.configs.model_execution import draft_moe_backend_names
+
+        backend_str, a2a_backend_str = draft_moe_backend_names()
     else:
         backend_str = get_exec().moe.moe_runner_backend
         a2a_backend_str = get_exec().moe.moe_a2a_backend
 
     # Autotune can run before the MoE backend globals are initialized, so read
-    # the configured backends -- the draft leaves (`get_spec()`) or the target
+    # the configured backends -- the draft's resolved entry or the target
     # leaves (`get_exec().moe`) above. CuteDSL v1 bypasses MoeRunner, and its
     # dummy dispatch can exceed DeepEP low-latency's token limit.
     if backend_str == "flashinfer_cutedsl" and a2a_backend_str == "deepep":
@@ -208,7 +204,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     model_key_parts = [
         str(get_model().model_path),
         str(mr.dtype),
-        str(get_model().quantization),
+        # The served model's method: a draft adds its own below.
+        str(target_model_quantization()),
         str(get_exec().moe.moe_runner_backend),
         str(get_parallel().tp_size),
         str(get_parallel().pp_size),
@@ -304,7 +301,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
             # rank of a multi-rank deployment gets its own (below).
             str(get_model().model_path),
             str(get_model().dtype),
-            str(get_model().quantization),
+            str(target_model_quantization()),
             str(get_exec().moe.moe_runner_backend),
             str(get_parallel().tp_size),
             str(get_parallel().pp_size),
