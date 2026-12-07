@@ -639,6 +639,14 @@ def assert_shrink_supported() -> None:
     --max-ep-size > tp_size."""
     from sglang.srt.runtime_context import get_disagg, get_serving
 
+    if get_exec().moe.moe_a2a_backend == "mooncake":
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        if EPBuffer.is_elastic_ep_enabled():
+            raise RuntimeError(
+                "Elastic Mooncake EP Buffer does not support scale-down."
+            )
+
     parallel = get_parallel()
     disagg = get_disagg()
     # Only the base event loops tick the FSM; the others drop a scale silently.

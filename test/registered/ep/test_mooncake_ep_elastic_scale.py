@@ -16,6 +16,8 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     get_rdma_devices_args,
 )
 from sglang.test.test_utils import (
+    ADMIN_HEADERS_FOR_TEST,
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     CustomTestCase,
@@ -171,6 +173,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
             cohort_offset=0,
             ib_devices=get_rdma_devices_args([0, 1]),
         )
+        primary_args.extend(ADMIN_LAUNCH_ARGS_FOR_TEST)
         cls.primary_process = popen_launch_server(
             cls.model,
             cls.base_url,
@@ -186,7 +189,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         cleanup_errors = []
         all_processes_stopped = True
         # The primary broadcasts ShutdownReq before the joiners shut down.
-        for _, process in getattr(cls, "_owned_processes", []):
+        for _, process in cls._owned_processes:
             try:
                 terminate_and_kill_process_tree(process)
             except Exception as exc:
@@ -198,7 +201,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
                 )
                 all_processes_stopped = False
         if all_processes_stopped:
-            prometheus_tempdir = getattr(cls, "_prometheus_tempdir", None)
+            prometheus_tempdir = cls._prometheus_tempdir
             if prometheus_tempdir is not None:
                 try:
                     prometheus_tempdir.cleanup()
@@ -336,6 +339,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         response = requests.post(
             f"{self.base_url}/scale_elastic_ep",
             json={"new_ep_size": new_ep_size},
+            headers=ADMIN_HEADERS_FOR_TEST,
             timeout=60,
         )
         self.assertEqual(response.status_code, 200, response.text)
@@ -348,7 +352,9 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         while time.monotonic() < deadline:
             self._assert_owned_processes_alive()
             state_response = requests.get(
-                f"{self.base_url}/is_scaling_elastic_ep", timeout=15
+                f"{self.base_url}/is_scaling_elastic_ep",
+                headers=ADMIN_HEADERS_FOR_TEST,
+                timeout=15,
             )
             self.assertEqual(state_response.status_code, 200, state_response.text)
             last_state = state_response.json()

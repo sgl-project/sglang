@@ -81,6 +81,7 @@ class EPBuffer:
                 num_experts=None,
                 num_local_experts=None,
                 connected_ep_size=None,
+                elastic_ep=None,
                 scale_to=None,
                 dispatch_ep_size=None,
             )
@@ -104,6 +105,8 @@ class EPBuffer:
     @classmethod
     def on_scale(cls, from_ep_size: int, to_ep_size: int) -> None:
         """Record the scale target; connections are opened lazily on use."""
+        if to_ep_size < from_ep_size:
+            raise RuntimeError("Mooncake EP Buffer does not support scale-down.")
         state = cls._state()
         state.scale_to = to_ep_size
         state.dispatch_ep_size = to_ep_size
@@ -145,11 +148,12 @@ class EPBuffer:
         num_local_experts: int = -1,
     ):
         state = cls._state()
-        elastic_ep = cls.is_elastic_ep_enabled()
         if state.buffer is not None:
-            if elastic_ep and state.scale_to is not None:
+            if state.elastic_ep and state.scale_to is not None:
                 cls._connect_new_ranks(state, state.scale_to)
             return state.buffer
+        elastic_ep = cls.is_elastic_ep_enabled()
+        state.elastic_ep = elastic_ep
 
         # Lazy import Buffer to avoid creating CUDA context at module import time
         from mooncake.mooncake_ep_buffer import Buffer

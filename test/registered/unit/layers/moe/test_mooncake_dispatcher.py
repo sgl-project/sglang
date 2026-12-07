@@ -3,7 +3,7 @@
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import torch
 
@@ -21,6 +21,99 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+class TestMooncakeEPBuffer(CustomTestCase):
+    def _buffer_args(self):
+        return dict(
+            group=SimpleNamespace(size=lambda: 2),
+            hidden_size=16,
+            param_bytes=2,
+            deepep_mode=DeepEPMode.LOW_LATENCY,
+            num_max_dispatch_tokens_per_rank=4,
+            num_experts=4,
+            num_local_experts=2,
+        )
+
+    def test_legacy_buffer_reuse_does_not_read_parallel(self):
+        """Legacy buffer reuse must not read the parallel configuration."""
+        buffer = MagicMock()
+        factory = MagicMock(return_value=buffer)
+        resources = SimpleNamespace(buffers={})
+        parallel = SimpleNamespace(
+            max_ep_size=None, elastic_ep_initial_size=None, tp_size=2
+        )
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=factory),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_resources",
+                return_value=resources,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_parallel",
+                return_value=parallel,
+            ) as get_parallel,
+        ):
+            self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
+            EPBuffer.on_scale(2, 4)
+            get_parallel.reset_mock()
+            self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
+            get_parallel.assert_not_called()
+            buffer.connect_ranks.assert_not_called()
+
+    def test_elastic_buffer_connects_new_ranks_and_rejects_shrink(self):
+        """Growing connects new ranks; a rejected shrink preserves the target."""
+        buffer = MagicMock()
+        factory = MagicMock()
+        factory.create_elastic.return_value = buffer
+        resources = SimpleNamespace(buffers={})
+        parallel = SimpleNamespace(max_ep_size=4, elastic_ep_initial_size=2, tp_size=2)
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=factory),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_resources",
+                return_value=resources,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.dist.get_rank",
+                return_value=0,
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.dist.get_world_size",
+                return_value=2,
+            ),
+            patch.object(
+                ElasticEPStateManager, "get_ep_join_rank_offset", return_value=0
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_global_tcp_store",
+                return_value=object(),
+            ),
+        ):
+            self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
+            EPBuffer.on_scale(2, 4)
+            self.assertIs(EPBuffer.get_ep_buffer(**self._buffer_args()), buffer)
+            state = resources.buffers["mooncake_ep_state"]
+            self.assertEqual(state.connected_ep_size, 4)
+            self.assertEqual(
+                buffer.connect_ranks.call_args_list, [call([0, 1]), call([2, 3])]
+            )
+            with self.assertRaisesRegex(RuntimeError, "does not support scale-down"):
+                EPBuffer.on_scale(4, 2)
+            self.assertEqual(state.scale_to, 4)
+            self.assertEqual(state.dispatch_ep_size, 4)
 
 
 class _FakeEPLBManager:
