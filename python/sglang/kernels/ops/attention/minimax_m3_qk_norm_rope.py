@@ -1065,7 +1065,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_kernel(
 
 
 # num_tokens and positions/loc only feed masks and row loads; specializing on
-# them recompiles mid-serving for new batch sizes and odd TBO slice offsets.
+# them recompiles mid-serving for new batch sizes and unaligned slice offsets.
 @triton.jit(
     do_not_specialize=["num_tokens"],
     do_not_specialize_on_alignment=["positions_ptr", "loc_ptr"],

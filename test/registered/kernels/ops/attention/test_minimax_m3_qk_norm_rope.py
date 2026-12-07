@@ -514,7 +514,7 @@ def test_sparse_cache_kernel_compiles_once_across_batch_shapes():
     kernel = _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel
     kernel_cache = kernel.device_caches[torch.cuda.current_device()][0]
     variants = len(kernel_cache)
-    for num_tokens, offset in ((17, 1), (272, 0), (272, 1)):
+    for num_tokens, offset in ((1, 0), (17, 1), (272, 0), (272, 1)):
         launch(num_tokens, offset)
     assert len(kernel_cache) == variants
 
