@@ -1121,6 +1121,7 @@ def run_comparison(
     output_data = {
         "timestamp": timestamp,
         "commit_sha": commit_sha,
+        "benchmark_ref": os.environ.get("SGLANG_BENCHMARK_REF"),
         "run_id": run_id,
         "methodology": METHODOLOGY,
         "measurement_repeats": repeats,
