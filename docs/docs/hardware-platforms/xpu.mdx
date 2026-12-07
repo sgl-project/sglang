@@ -581,3 +581,180 @@ curl http://127.0.0.1:8000/v1/completions \
 ```
 
 > **Note:** If UCX's shared-memory transport fails to attach a peer's segment (it opens `/proc/<pid>/fd/<fd>`, which needs ptrace rights), set `UCX_POSIX_USE_PROC_LINK=n` to have it open the segment by its `/dev/shm` path instead.
+
+## Weight Cache Daemon on Intel XPU [Experimental]
+
+The weight cache daemon loads and shards a checkpoint once, keeps it in device
+memory, and hands it to engines over a Unix socket keyed by the physical GPU
+UUID. An engine started as a client builds its model on `meta` and points each
+parameter at the daemon's memory, so a restart costs no checkpoint read and no
+second copy of the weights.
+
+### Transport: `vmm_fd`
+
+Two transports exist. `torch_ipc` passes CUDA/ROCm IPC handles; `vmm_fd` passes
+the daemon's VMM allocations as POSIX file descriptors, which the engine maps at
+addresses it reserves itself.
+
+**On Intel XPU only `vmm_fd` is available.** PyTorch's `reduce_tensor` has no
+XPU branch (there is no `_share_xpu_`), so an XPU tensor cannot be put in a
+`torch.multiprocessing` handle at all
+([pytorch/pytorch#191725](https://github.com/pytorch/pytorch/issues/191725)).
+`--weight-cache-transport auto` therefore resolves to `vmm_fd` on XPU, and
+asking for `torch_ipc` is refused with that reason rather than failing later.
+
+`vmm_fd` on XPU is Level Zero VMM, driven directly through `libze_loader`:
+`zeVirtualMemReserve` for the address range, `zePhysicalMemCreate` with
+`ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF` for exportable physical memory,
+`zeVirtualMemMap` to commit it, and `zePhysicalMemGetProperties` with the
+external-memory export-fd extension to get the dma-buf descriptor that crosses
+the socket (`SCM_RIGHTS`). The importing side rebuilds a physical handle from
+that fd with `zePhysicalMemCreate` and the import extension, then maps it into
+its own reservation. Because the exported object is a dma-buf, the engine keeps
+its weights when the daemon exits — the mapping holds the memory, not the daemon
+process.
+
+> One Level Zero detail differs from CUDA and HIP and is worth knowing if you
+> read the code: `zeVirtualMemMap` does not take its own reference on the
+> physical handle, so an imported handle must be retained until the mapping is
+> torn down. Drivers advertise this as `mapping_holds_reference`, which is
+> `True` on CUDA and HIP and `False` on XPU.
+
+### Requirements
+
+| Requirement | Notes |
+| --- | --- |
+| Level Zero VMM | `zeVirtualMemReserve` / `zePhysicalMemCreate` / dma-buf export. Checked at startup; the daemon says which call is missing rather than crashing. |
+| `torch` with XPU support | Validated on `torch 2.14.0+xpu`. |
+| Quantization | Only what the XPU platform declares supported for the weight cache; other methods are refused up front. |
+
+Validated on 8× Intel Arc Pro B60 Graphics (23.9 GiB each, Level Zero page size
+2 MiB).
+
+### Use it
+
+Run a standalone daemon per rank so it outlives the engine, then start the
+engine as a client:
+
+```bash
+# One command launches a daemon for every local TP rank.
+python -m sglang.srt.weight_cache.daemon \
+    --model-path Qwen/Qwen3-0.6B --trust-remote-code --device xpu \
+    --tp-size 1 --weight-cache-transport vmm_fd
+```
+
+```bash
+# Engine that maps the daemon's weights instead of reading the checkpoint.
+python -m sglang.launch_server \
+    --model-path Qwen/Qwen3-0.6B --trust-remote-code --device xpu \
+    --tp-size 1 --weight-cache-mode client --weight-cache-transport auto
+```
+
+The socket is derived from the physical GPU UUID, so a daemon and the engine
+that consumes it have to be looking at the same card; if you pin one with
+`ZE_AFFINITY_MASK`, pin the other the same way.
+
+`--weight-cache-mode daemon` on `launch_server` spawns a daemon co-terminal with
+the engine, which does not speed up a restart; the standalone daemon above is
+what does.
+
+### Daemon-to-daemon transfer
+
+A daemon can serve its weights to *another daemon*, not only to engines, so a
+new node can be populated from a running one instead of from storage. Two
+request types extend the daemon protocol (`peer_identity`, `peer_fetch_shard`,
+protocol version 1), and what crosses the socket is access rather than a copy:
+the source exports the allocation holding the requested tensor as a dma-buf, the
+destination maps it, copies out the region it wants, and drops the mapping.
+Sub-region selection is then ordinary tensor indexing on the mapped view, so no
+wire format of its own was needed.
+
+A peer is identified by daemon ID, host, device UUID, device type, layout
+version, transport, TP/PP/EP sizes and ranks, and a checkpoint fingerprint over
+model path, architecture, revision, dtype and quantization — deliberately *not*
+over TP degree or rank, since serving across layouts is the point. Global rank
+alone is never a cache identity. A mismatch is refused before any descriptor is
+exported.
+
+`torch_ipc` daemons refuse to serve a peer: a CUDA IPC handle is bound to the
+exporting process and is not a descriptor another process can map.
+
+On the B60s this works because a dma-buf exported by one card is importable on
+another, computable by a kernel there, and writes through the second card are
+visible to the first — the two cards share one physical allocation. This was
+measured on this hardware, not assumed; the import path still handles failure
+rather than assuming peer access, because it does not generalise to every part.
+
+### TP resharding
+
+A pair of daemons running at one TP degree can populate workers running at
+another. Planning uses Mooncake's `mooncake.reshard.weight` placement planner —
+an **optional** dependency; everything else in the weight cache works without
+it — and the bytes move over the daemon-to-daemon path above, so there is no
+second data plane.
+
+The planner is pure Python and lives in Mooncake's `mooncake-reshard`
+component, which ships no distribution of its own — the `mooncake` package uses
+`pkgutil.extend_path`, so putting that component's `python/` directory on
+`PYTHONPATH` is how it is picked up, alongside any other `mooncake` install. The
+`mooncake_transfer_engine` wheel alone does **not** contain it:
+
+```bash
+git clone https://github.com/kvcache-ai/Mooncake.git
+export PYTHONPATH="$PYTHONPATH:$PWD/Mooncake/mooncake-reshard/python"
+python -c "import mooncake.reshard.weight"
+```
+
+Supported today, with every target fragment checked byte-for-byte against a
+shard computed independently from the full tensor:
+
+| Case | Status |
+| --- | --- |
+| Dense row-parallel TP, any source → target degree | Supported; TP2 → TP4 validated on three B60s with one daemon per source rank |
+| Column-parallel tensors (split on dim 1) | Supported |
+| Replicated tensors | Supported; copied to every target rank |
+| Uneven splits (remainder rows to the lowest ranks) | Supported |
+| Multiple tensors in one plan | Supported |
+| Expert parallelism (EP/MoE) | **Not implemented.** `TensorSpec` has no expert axis; a spec needing one is refused, not resharded as if experts were rows |
+| dtype conversion | Refused |
+| Packed or pre-shuffled quantized layouts | Refused by the layout fingerprint, never silently converted |
+
+This is a Python API (`sglang.srt.weight_cache.reshard`), not yet a server flag:
+there is no option that reshards a checkpoint at engine startup.
+
+### Mooncake Transfer Engine
+
+Mooncake upstream does have a real Intel XPU platform in the Transfer Engine
+(`mooncake-transfer-engine/tent/src/platform/xpu/`, which dlopens Level Zero and
+does not hard-link CUDA), and it builds with `-DUSE_XPU=ON`. It is **not wired
+into the weight cache here**, and no RDMA path has been validated: building it
+needs a set of C++ development packages this host does not have, and the host
+has no RDMA NIC or `rdma-core`, so cross-host transfer could not be exercised at
+all. Only the pure-Python reshard planner above is used. Treat
+Transfer-Engine-backed cross-host weight transfer as unvalidated.
+
+### Status and limitations
+
+**Fully implemented and hardware-validated on Intel XPU**
+
+- `vmm_fd` transport over Level Zero VMM, daemon → engine, with the engine
+  surviving daemon exit.
+- Daemon-to-daemon transfer, including identity and fingerprint refusals.
+- Dense TP resharding, TP2 → TP4 across three cards from two source daemons.
+
+**Implemented, validated only off-hardware**
+
+- TP4 → TP2, TP2 → TP8 round trip, column-parallel, replicated and uneven
+  splits (CPU unit tests against the same byte-for-byte references).
+
+**Not supported**
+
+- `torch_ipc` on XPU (blocked upstream in PyTorch).
+- EP/MoE resharding.
+- Resharding of quantized or packed layouts, and dtype conversion.
+
+**Not validated here**
+
+- Mooncake Transfer Engine integration and any RDMA or cross-host path.
+- Throughput and latency figures: none are published because none were
+  measured on this hardware.
