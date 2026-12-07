@@ -30,10 +30,6 @@ class PendingAbortTable:
         self._prune()
         return len(self._deadlines)
 
-    def __contains__(self, rid: str) -> bool:
-        self._prune()
-        return rid in self._deadlines
-
     def record(self, rid: str) -> None:
         self._prune()
         self._deadlines.pop(rid, None)
