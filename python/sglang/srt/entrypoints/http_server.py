@@ -84,6 +84,15 @@ from sglang.srt.entrypoints.anthropic.protocol import (
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.cohere.protocol import (
+    CohereEmbedRequest,
+    CohereEmbedResponse,
+    CohereErrorResponse,
+)
+from sglang.srt.entrypoints.cohere.serving_embedding import (
+    CohereServingEmbedding,
+    render_request_errors,
+)
 from sglang.srt.entrypoints.engine import (
     Engine,
     init_tokenizer_manager,
@@ -180,6 +189,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -206,6 +216,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.plugins import load_plugins
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
@@ -260,8 +271,9 @@ async def init_multi_tokenizer() -> ServerArgs:
     Initialization function for multi-process tokenizer mode.
     It read args information from shm and inits tokenizer manager for current process.
     """
-    # Workers do not re-run the launcher module, which applies these filters.
+    # Fresh HTTP workers do not re-run the launcher module.
     suppress_noisy_warnings()
+    load_plugins()
 
     # Read configuration from shared memory
     main_pid = get_main_process_id()
@@ -357,6 +369,9 @@ async def lifespan(fast_api_app: FastAPI):
         )
     )
     fast_api_app.state.openai_serving_embedding = OpenAIServingEmbedding(
+        _global_state.tokenizer_manager, _global_state.template_manager
+    )
+    fast_api_app.state.cohere_serving_embedding = CohereServingEmbedding(
         _global_state.tokenizer_manager, _global_state.template_manager
     )
     fast_api_app.state.openai_serving_classify = OpenAIServingClassify(
@@ -1915,6 +1930,37 @@ async def openai_v1_embeddings(request: EmbeddingRequest, raw_request: Request):
     )
 
 
+class CohereRoute(ORJSONRoute):
+    """Keeps /v2/embed failures in the Cohere error envelope at the route itself,
+    so the app-wide exception handlers need no knowledge of this endpoint."""
+
+    def get_route_handler(self):
+        return render_request_errors(super().get_route_handler())
+
+
+async def cohere_v2_embed(request: CohereEmbedRequest, raw_request: Request):
+    """Cohere-compatible embeddings endpoint."""
+    return await raw_request.app.state.cohere_serving_embedding.handle_request(
+        request, raw_request
+    )
+
+
+app.router.add_api_route(
+    "/v2/embed",
+    cohere_v2_embed,
+    methods=["POST"],
+    route_class_override=CohereRoute,
+    dependencies=[Depends(validate_json_request)],
+    response_model=CohereEmbedResponse,
+    response_model_exclude_none=True,
+    responses={
+        400: {"model": CohereErrorResponse},
+        404: {"model": CohereErrorResponse},
+        500: {"model": CohereErrorResponse},
+    },
+)
+
+
 @app.post(
     "/v1/classify",
     response_class=ORJSONResponse,
@@ -2299,8 +2345,6 @@ async def vertex_generate(
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
         return ORJSONResponse({"predictions": orjson.loads(ret.body)})
     return ret
-
-    return ORJSONResponse({"predictions": ret})
 
 
 def _create_error_response(e):
@@ -3266,6 +3310,7 @@ def _setup_and_run_http_server(
         if get_serving().tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
+            unlink_pushed_counts(port_args.instance_id)
             if _global_state is not None:
                 _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
 
