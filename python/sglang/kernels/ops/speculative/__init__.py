@@ -142,4 +142,21 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         )
     )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.dspark_sparse_accept",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.sparse_accept:dspark_sparse_accept",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="speculative.adjust_top_p_for_top_k_fused",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.softmax_stats:adjust_top_p_for_top_k_fused",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 __all__ = []

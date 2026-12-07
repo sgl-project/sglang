@@ -39,6 +39,9 @@ if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
     )
+    from sglang.kernels.ops.speculative.dspark.softmax_stats import (
+        adjust_top_p_for_top_k_fused,
+    )
 
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
@@ -1222,6 +1225,88 @@ def _adjust_top_p_for_top_k(
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
 
 
+def build_speculative_verify_target_support(
+    *,
+    next_token_logits: torch.Tensor,
+    sampling_info: Any,
+    draft_token_num: int,
+    max_top_k: int,
+    uniform_top_k_value: Optional[int] = None,
+    expanded_temperature: Optional[torch.Tensor] = None,
+    repeated_top_ks: Optional[torch.Tensor] = None,
+    fuse_full_temp_scale: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build compact ``[R, max_top_k]`` target probabilities and token IDs.
+
+    Set ``fuse_full_temp_scale=True`` on unseeded CUDA batches to rescale
+    ``top_p`` via fixed-block split softmax stats instead of building a dense
+    ``[R, V]`` scaled-logits tensor.
+    """
+    device = next_token_logits.device
+    vocab_size = int(next_token_logits.shape[-1])
+    if expanded_temperature is None:
+        expanded_temperature = torch.repeat_interleave(
+            sampling_info.temperatures, draft_token_num, dim=0
+        )
+
+    if next_token_logits.shape[0] == 0:
+        prob_dtype = (
+            torch.float32
+            if fuse_full_temp_scale
+            or (sampling_info.facts.need_top_p and top_p_renorm_prob is not None)
+            else torch.result_type(next_token_logits, expanded_temperature)
+        )
+        return (
+            torch.empty((0, max_top_k), dtype=prob_dtype, device=device),
+            torch.empty((0, max_top_k), dtype=torch.int64, device=device),
+        )
+
+    # A positive temperature keeps the order of the logits, so select on
+    # the raw logits and scale only the selected values.
+    topk_logits, topk_indices = radix_topk(next_token_logits, max_top_k)
+    if fuse_full_temp_scale:
+        temps_f32 = expanded_temperature.to(torch.float32)
+        topk_logits = topk_logits.float() / temps_f32
+    else:
+        topk_logits = topk_logits / expanded_temperature
+    if uniform_top_k_value != max_top_k:
+        if repeated_top_ks is None:
+            repeated_top_ks = (
+                torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0)
+                .to(dtype=torch.int64)
+                .clamp_(min=1, max=vocab_size)
+            )
+        ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[None, :]
+        valid = ranks < repeated_top_ks.unsqueeze(1)
+        topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
+
+    topk_probs = F.softmax(topk_logits, dim=-1)
+    if sampling_info.facts.need_top_p:
+        repeated_top_ps = torch.repeat_interleave(
+            sampling_info.top_ps, draft_token_num, dim=0
+        )
+        if _is_cuda and sampling_info.sampling_seeds is None:
+            if fuse_full_temp_scale:
+                adjusted_top_ps = adjust_top_p_for_top_k_fused(
+                    topk_logits, next_token_logits, repeated_top_ps, temps_f32
+                )
+            else:
+                scaled_logits = next_token_logits / expanded_temperature
+                adjusted_top_ps = _adjust_top_p_for_top_k(
+                    topk_logits, scaled_logits, repeated_top_ps[:, None]
+                ).squeeze(-1)
+        else:
+            # Preserve the existing rounding for seeded sampling and other backends.
+            scaled_logits = next_token_logits / expanded_temperature
+            topk_mass = torch.exp(
+                torch.logsumexp(topk_logits, dim=-1)
+                - torch.logsumexp(scaled_logits, dim=-1)
+            )
+            adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
+        topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+    return topk_probs, topk_indices
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1232,9 +1317,6 @@ def build_speculative_verify_target_probs(
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
 ) -> torch.Tensor:
-    from sglang.srt.utils import is_cuda
-
-    device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
     need_top_p = sampling_info.facts.need_top_p
     expanded_temperature = torch.repeat_interleave(
@@ -1259,36 +1341,15 @@ def build_speculative_verify_target_probs(
 
         # Sparse exact path for joint top-k/top-p filtering, then scatter to dense.
         if 0 < max_top_k < vocab_size:
-            # A positive temperature keeps the order of the logits, so select on
-            # the raw logits and scale only the selected values.
-            topk_logits, topk_indices = radix_topk(next_token_logits, max_top_k)
-            topk_logits = topk_logits / expanded_temperature
-            if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
-                ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[
-                    None, :
-                ]
-                valid = ranks < repeated_top_ks.unsqueeze(1)
-                topk_logits = topk_logits.masked_fill(~valid, float("-inf"))
-
-            topk_probs = F.softmax(topk_logits, dim=-1)
-            if need_top_p:
-                repeated_top_ps = torch.repeat_interleave(
-                    sampling_info.top_ps, draft_token_num, dim=0
-                )
-                scaled_logits = next_token_logits / expanded_temperature
-                if is_cuda() and sampling_info.sampling_seeds is None:
-                    adjusted_top_ps = _adjust_top_p_for_top_k(
-                        topk_logits, scaled_logits, repeated_top_ps[:, None]
-                    ).squeeze(-1)
-                else:
-                    # Preserve the existing rounding for seeded sampling and other backends.
-                    topk_mass = torch.exp(
-                        torch.logsumexp(topk_logits, dim=-1)
-                        - torch.logsumexp(scaled_logits, dim=-1)
-                    )
-                    adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
-
+            topk_probs, topk_indices = build_speculative_verify_target_support(
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                draft_token_num=draft_token_num,
+                max_top_k=max_top_k,
+                uniform_top_k_value=uniform_top_k_value,
+                expanded_temperature=expanded_temperature,
+                repeated_top_ks=repeated_top_ks,
+            )
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True

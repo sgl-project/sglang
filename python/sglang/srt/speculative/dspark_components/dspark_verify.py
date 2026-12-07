@@ -35,6 +35,10 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
     simulated_bonus_sample_graph,
 )
+from sglang.kernels.ops.speculative.dspark.sparse_accept import (
+    SPARSE_ACCEPT_MAX_K,
+    dspark_sparse_accept,
+)
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
@@ -50,7 +54,10 @@ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
+from sglang.srt.speculative.dflash_utils import (
+    build_speculative_verify_target_probs,
+    build_speculative_verify_target_support,
+)
 from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
     DeferredDraftKVStore,
 )
@@ -66,7 +73,7 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 logger = logging.getLogger(__name__)
@@ -1311,6 +1318,28 @@ def _blockwise_rejection_applies(
     )
 
 
+def _sparse_accept_applies(
+    *,
+    draft_block: DraftBlockResult,
+    facts: SamplingFacts,
+    target_logits: torch.Tensor,
+) -> bool:
+    # Unseeded CUDA batches with bounded top-k and whole-vocab draft logits;
+    # vocab_shard needs shard gather, min_p runs on dense probs, and seeded
+    # batches keep the dense logsumexp rounding path.
+    max_k = facts.max_top_k
+    return (
+        is_cuda()
+        and target_logits.is_cuda
+        and draft_block.vocab_shard is None
+        and not facts.need_min_p
+        and not facts.seeded
+        and max_k is not None
+        and max_k <= SPARSE_ACCEPT_MAX_K
+        and max_k < target_logits.shape[-1]
+    )
+
+
 def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
     if draft_block.greedy_draft:
         # An argmax draft is one-hot: rejection accepts at the target probability.
@@ -1385,6 +1414,32 @@ def accept_draft_tokens(
             draft_temperatures=draft_block.temperatures,
             noise=rejection_noise,
             cutoff_verify_lens=cutoff_verify_lens,
+        )
+    elif _sparse_accept_applies(
+        draft_block=draft_block,
+        facts=sampling_info.facts,
+        target_logits=target_logits,
+    ):
+        sup_probs, sup_ids = build_speculative_verify_target_support(
+            next_token_logits=target_logits,
+            sampling_info=sampling_info,
+            draft_token_num=verify_num_draft_tokens,
+            max_top_k=sampling_info.facts.max_top_k,
+            uniform_top_k_value=draft_input.uniform_top_k_value,
+            fuse_full_temp_scale=True,
+        )
+        draft_logits = (
+            None if draft_block.greedy_draft else draft_block.corrected_logits
+        )
+        expect(_VERIFY_DRAFT_PROBS, draft_logits)
+        sampled = dspark_sparse_accept(
+            candidates=candidates,
+            target_probs=sup_probs,
+            target_ids=sup_ids,
+            draft_logits=draft_logits,
+            draft_temperatures=draft_block.temperatures,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
         )
     else:
         sampled = AcceptSampling.execute(

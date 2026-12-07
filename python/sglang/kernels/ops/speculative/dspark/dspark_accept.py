@@ -13,6 +13,12 @@ from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.kernels.ops.speculative.dspark.softmax_stats import (
+    combine_split_stats,
+)
+from sglang.kernels.ops.speculative.dspark.softmax_stats import (
+    softmax_temp_stats_kernel as _softmax_temp_stats_kernel,
+)
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
@@ -448,44 +454,6 @@ def _softmax_temp_kernel(
 
 
 @triton.jit
-def _softmax_temp_stats_kernel(
-    logits_ptr,
-    temp_ptr,
-    stats_ptr,
-    vocab,
-    chunk,
-    rows_per_request,
-    logits_row_stride,
-    num_splits,
-    BLOCK_V: tl.constexpr,
-):
-    # Online max / sum-exp over one vocab chunk of a row; lanes that saw only -inf keep a zero sum.
-    row = tl.program_id(0)
-    split = tl.program_id(1)
-    temp = tl.load(temp_ptr + row // rows_per_request).to(tl.float32)
-    base = logits_ptr + row.to(tl.int64) * logits_row_stride
-    start = split * chunk
-    end = tl.minimum(start + chunk, vocab)
-    m = tl.full([BLOCK_V], -float("inf"), tl.float32)
-    acc = tl.zeros([BLOCK_V], tl.float32)
-    for v0 in range(start, end, BLOCK_V):
-        offs = v0 + tl.arange(0, BLOCK_V)
-        x = tl.load(base + offs, mask=offs < end, other=-float("inf")).to(tl.float32)
-        x = x / temp
-        m_new = tl.maximum(m, x)
-        live = m_new > -float("inf")
-        acc = tl.where(live, acc * tl.exp(m - m_new) + tl.exp(x - m_new), 0.0)
-        m = m_new
-    row_max = tl.max(m, axis=0)
-    sum_exp = tl.sum(
-        tl.where(m > -float("inf"), acc * tl.exp(m - row_max), 0.0), axis=0
-    )
-    out = stats_ptr + (row * num_splits + split) * 2
-    tl.store(out, row_max)
-    tl.store(out + 1, sum_exp)
-
-
-@triton.jit
 def _softmax_temp_write_kernel(
     logits_ptr,
     temp_ptr,
@@ -502,16 +470,7 @@ def _softmax_temp_write_kernel(
     row = tl.program_id(0)
     split = tl.program_id(1)
     temp = tl.load(temp_ptr + row // rows_per_request).to(tl.float32)
-    s = tl.arange(0, BLOCK_S)
-    smask = s < num_splits
-    stats = stats_ptr + (row * num_splits + s) * 2
-    part_max = tl.load(stats, mask=smask, other=-float("inf"))
-    part_sum = tl.load(stats + 1, mask=smask, other=0.0)
-    row_max = tl.max(part_max, axis=0)
-    sum_exp = tl.sum(
-        tl.where(part_max > -float("inf"), part_sum * tl.exp(part_max - row_max), 0.0),
-        axis=0,
-    )
+    _, row_max, sum_exp = combine_split_stats(stats_ptr, row, num_splits, BLOCK_S)
     base = logits_ptr + row.to(tl.int64) * logits_row_stride
     out_base = out_ptr + row.to(tl.int64) * vocab
     start = split * chunk
