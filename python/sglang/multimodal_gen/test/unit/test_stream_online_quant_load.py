@@ -1,0 +1,517 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU/Mock lifecycle and equivalence tests for streaming online quantization."""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+import torch
+from torch import nn
+
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    maybe_init_distributed_environment_and_model_parallel,
+    model_parallel_is_initialized,
+)
+from sglang.multimodal_gen.runtime.layers.linear import (
+    LinearBase,
+    LinearMethodBase,
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+    ConvRotInt8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    PrecisionRule,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelslim import ModelSlimConfig
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp4 import Mxfp4Config
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import NPUMXFP4Config
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+    NVFP4OnlineConfig,
+)
+from sglang.multimodal_gen.runtime.loader import fsdp_load
+from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
+    is_streamable_online_quant_config,
+)
+from sglang.multimodal_gen.runtime.loader.utils import (
+    get_param_names_mapping,
+    hf_to_custom_state_dict,
+    iter_hf_to_custom_state_dict,
+)
+from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
+    ensure_distributed_env_defaults,
+)
+
+
+class _DummyOnlineMethod(LinearMethodBase):
+    """Pure-PyTorch per-row INT8 online quantizer to verify streaming lifecycle."""
+
+    def __init__(self, events: list[tuple[str, dict]] | None = None) -> None:
+        self.events = events
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        weight = nn.Parameter(
+            torch.empty(
+                sum(output_partition_sizes),
+                input_size_per_partition,
+                dtype=params_dtype,
+            ),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
+        set_weight_attrs(weight, extra_weight_attrs)
+        layer.register_parameter("weight", weight)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.events is not None:
+            self.events.append(
+                (
+                    layer.prefix,
+                    {
+                        "weight_dtype": layer.weight.dtype,
+                        "bias_is_meta": (
+                            layer.bias.is_meta if layer.bias is not None else None
+                        ),
+                    },
+                )
+            )
+        weight_f32 = layer.weight.data.float()
+        scales = (weight_f32.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(1e-8)
+        qweight = torch.clamp(torch.round(weight_f32 / scales), -127, 127).to(
+            torch.int8
+        )
+        layer.weight = nn.Parameter(qweight, requires_grad=False)
+        layer.register_parameter(
+            "weight_scale",
+            nn.Parameter(scales.squeeze(1), requires_grad=False),
+        )
+        if layer.bias is not None and not layer.bias.is_meta:
+            layer.bias = nn.Parameter(layer.bias.data.float(), requires_grad=False)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        weight = (layer.weight.float() * layer.weight_scale.unsqueeze(1)).to(x.dtype)
+        return torch.nn.functional.linear(x, weight, bias)
+
+
+class _DummyOnlineQuantConfig(QuantizationConfig):
+    quantize_weights_on_load = True
+
+    def __init__(self, events: list[tuple[str, dict]] | None = None) -> None:
+        super().__init__()
+        self.events = events
+
+    @classmethod
+    def get_name(cls) -> str:
+        return "dummy_online"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        return [torch.bfloat16, torch.float16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @staticmethod
+    def get_config_filenames() -> list[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config: dict) -> _DummyOnlineQuantConfig:
+        return cls()
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if not isinstance(layer, LinearBase):
+            return None
+        if prefix.endswith("unquant"):
+            return UnquantizedLinearMethod()
+        return _DummyOnlineMethod(self.events)
+
+
+class _StreamingBlock(nn.Module):
+    def __init__(self, quant_config: QuantizationConfig, prefix: str) -> None:
+        super().__init__()
+        self.to_qkv = MergedColumnParallelLinear(
+            16,
+            [16, 16, 16],
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.to_qkv",
+        )
+        self.proj = ReplicatedLinear(
+            16,
+            16,
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.proj",
+        )
+        self.unquant = ReplicatedLinear(
+            16,
+            16,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.unquant",
+        )
+
+
+class _StreamingModel(nn.Module):
+    param_names_mapping = {
+        r"^(blocks\.\d+)\.to_q\.(weight|bias)$": (r"\1.to_qkv.\2", 0, 3),
+        r"^(blocks\.\d+)\.to_k\.(weight|bias)$": (r"\1.to_qkv.\2", 1, 3),
+        r"^(blocks\.\d+)\.to_v\.(weight|bias)$": (r"\1.to_qkv.\2", 2, 3),
+    }
+    _fsdp_forward_methods: tuple[str, ...] = ()
+
+    def __init__(self, quant_config: QuantizationConfig) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(
+            [_StreamingBlock(quant_config, f"blocks.{i}") for i in range(3)]
+        )
+        self.norm = nn.LayerNorm(16)
+        self.register_buffer("rope_cache", torch.empty(4), persistent=False)
+
+    def post_load_weights(self) -> None:
+        self.rope_cache = torch.ones(
+            4, device=self.blocks[0].proj.weight.device, dtype=torch.float32
+        )
+
+
+def _make_checkpoint(seed: int = 11) -> list[tuple[str, torch.Tensor]]:
+    gen = torch.Generator().manual_seed(seed)
+    items: list[tuple[str, torch.Tensor]] = []
+    # Put all weights first and biases at the end (out-of-order bias) for block 0
+    # to verify a layer with bias waits until both weight and bias arrive.
+    for idx in range(3):
+        for shard in ("to_q", "to_k", "to_v"):
+            items.append(
+                (
+                    f"blocks.{idx}.{shard}.weight",
+                    torch.randn(16, 16, dtype=torch.bfloat16, generator=gen),
+                )
+            )
+        items.append(
+            (
+                f"blocks.{idx}.proj.weight",
+                torch.randn(16, 16, dtype=torch.bfloat16, generator=gen),
+            )
+        )
+        if idx > 0:
+            items.append(
+                (
+                    f"blocks.{idx}.proj.bias",
+                    torch.randn(16, dtype=torch.bfloat16, generator=gen),
+                )
+            )
+        for shard in ("to_q", "to_k", "to_v"):
+            items.append(
+                (
+                    f"blocks.{idx}.{shard}.bias",
+                    torch.randn(16, dtype=torch.bfloat16, generator=gen),
+                )
+            )
+        items.append(
+            (
+                f"blocks.{idx}.unquant.weight",
+                torch.randn(16, 16, dtype=torch.bfloat16, generator=gen),
+            )
+        )
+    # Deliver blocks.0.proj.bias after blocks.1 and blocks.2 finish.
+    items.append(
+        (
+            "blocks.0.proj.bias",
+            torch.randn(16, dtype=torch.bfloat16, generator=gen),
+        )
+    )
+    items.append(("norm.weight", torch.ones(16, dtype=torch.bfloat16)))
+    items.append(("norm.bias", torch.zeros(16, dtype=torch.bfloat16)))
+    return items
+
+
+class TestStreamOnlineQuantLoad(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not model_parallel_is_initialized():
+            ensure_distributed_env_defaults()
+            maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+
+    def test_iter_hf_to_custom_state_dict_matches_dict_builder(self):
+        items = _make_checkpoint()
+        mapping = get_param_names_mapping(_StreamingModel.param_names_mapping)
+        streamed = [
+            (name, tensor.clone(), rev)
+            for name, tensor, rev in iter_hf_to_custom_state_dict(iter(items), mapping)
+        ]
+        built_sd, built_rev = hf_to_custom_state_dict(iter(items), mapping)
+
+        self.assertEqual([name for name, _, _ in streamed], list(built_sd.keys()))
+        for name, tensor, rev in streamed:
+            torch.testing.assert_close(tensor, built_sd[name], rtol=0, atol=0)
+            self.assertEqual(rev, built_rev[name])
+
+    def test_streaming_quantizes_on_completion_and_preserves_later_meta(self):
+        checkpoint = _make_checkpoint()
+        events: list[tuple[str, dict]] = []
+        observed_snapshots: list[tuple[str, list[bool], list[torch.dtype]]] = []
+
+        original_process = _DummyOnlineMethod.process_weights_after_loading
+
+        def spy_process(method_self, layer: nn.Module) -> None:
+            model_ref = model_holder[0]
+            meta_flags = [b.proj.weight.is_meta for b in model_ref.blocks]
+            dtypes = [b.proj.weight.dtype for b in model_ref.blocks]
+            observed_snapshots.append((layer.prefix, meta_flags, dtypes))
+            original_process(method_self, layer)
+
+        model_holder: list[_StreamingModel] = []
+        original_init = _StreamingModel.__init__
+
+        def capture_init(self_model, quant_config):
+            original_init(self_model, quant_config)
+            model_holder.append(self_model)
+
+        plan = WeightLoadPlan.for_component(
+            checkpoint_load_device=torch.device("cpu"),
+            needs_device_weight_postprocess=False,
+            component_starts_on_cpu=False,
+            stream_online_quant_device=torch.device("cpu"),
+        )
+        self.assertIsNone(plan.weight_postprocess_device)
+        self.assertFalse(plan.defer_cpu_placement)
+
+        with (
+            patch.object(fsdp_load.current_platform, "is_mps", return_value=False),
+            patch.object(_StreamingModel, "__init__", capture_init),
+            patch.object(
+                _DummyOnlineMethod, "process_weights_after_loading", spy_process
+            ),
+        ):
+            model = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_StreamingModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig(events)},
+                weight_dir_list=[],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=plan,
+                weights_iterator=iter(checkpoint),
+            )
+
+        # Every quantized module ran process_weights_after_loading exactly once.
+        seen_prefixes = [prefix for prefix, _ in events]
+        self.assertEqual(len(seen_prefixes), 6)
+        self.assertEqual(len(set(seen_prefixes)), 6)
+
+        # blocks.0.proj waited until its out-of-order bias arrived at the end.
+        self.assertEqual(seen_prefixes[-1], "blocks.0.proj")
+        for _, info in events:
+            self.assertEqual(info["weight_dtype"], torch.bfloat16)
+            self.assertFalse(info["bias_is_meta"])
+
+        # When blocks.0.to_qkv quantized, blocks.1 and blocks.2 were still meta!
+        qkv0_snapshot = next(
+            (meta_flags, dtypes)
+            for prefix, meta_flags, dtypes in observed_snapshots
+            if prefix == "blocks.0.to_qkv"
+        )
+        self.assertEqual(qkv0_snapshot[0], [False, True, True])
+        # When blocks.0.proj finally got its bias, blocks.1 and blocks.2 were already int8.
+        proj0_snapshot = next(
+            (meta_flags, dtypes)
+            for prefix, meta_flags, dtypes in observed_snapshots
+            if prefix == "blocks.0.proj"
+        )
+        self.assertEqual(proj0_snapshot[0], [False, False, False])
+        self.assertEqual(proj0_snapshot[1][1], torch.int8)
+        self.assertEqual(proj0_snapshot[1][2], torch.int8)
+        self.assertFalse(model.rope_cache.is_meta)
+
+        # Compare state_dict bit-for-bit against non-streaming reference load.
+        ref_plan = WeightLoadPlan(checkpoint_load_device=torch.device("cpu"))
+        with patch.object(fsdp_load.current_platform, "is_mps", return_value=False):
+            reference = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_StreamingModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig()},
+                weight_dir_list=[],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=ref_plan,
+                weights_iterator=iter(checkpoint),
+            )
+        ref_sd = reference.state_dict()
+        got_sd = model.state_dict()
+        self.assertEqual(set(got_sd.keys()), set(ref_sd.keys()))
+        for name, expected in ref_sd.items():
+            self.assertEqual(got_sd[name].dtype, expected.dtype)
+            torch.testing.assert_close(got_sd[name], expected, rtol=0, atol=0)
+
+    def test_streaming_handles_missing_optional_bias_via_post_load(self):
+        # Omit blocks.0.proj.bias so unused_keys synthesizes it after the stream.
+        checkpoint = [
+            item for item in _make_checkpoint() if item[0] != "blocks.0.proj.bias"
+        ]
+        events: list[tuple[str, dict]] = []
+        plan = WeightLoadPlan.for_component(
+            checkpoint_load_device=torch.device("cpu"),
+            needs_device_weight_postprocess=False,
+            component_starts_on_cpu=False,
+            stream_online_quant_device=torch.device("cpu"),
+        )
+        with patch.object(fsdp_load.current_platform, "is_mps", return_value=False):
+            model = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_StreamingModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig(events)},
+                weight_dir_list=[],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=plan,
+                weights_iterator=iter(checkpoint),
+            )
+        self.assertEqual(len(events), 6)
+        self.assertEqual(model.blocks[0].proj.weight.dtype, torch.int8)
+        self.assertEqual(model.blocks[0].proj.bias.dtype, torch.float32)
+
+    def test_is_streamable_online_quant_config_matrix(self):
+        self.assertFalse(is_streamable_online_quant_config(None))
+        self.assertTrue(is_streamable_online_quant_config(_DummyOnlineQuantConfig()))
+        self.assertTrue(is_streamable_online_quant_config(Fp8Config()))
+        self.assertFalse(
+            is_streamable_online_quant_config(
+                Fp8Config(is_checkpoint_fp8_serialized=True)
+            )
+        )
+        self.assertTrue(is_streamable_online_quant_config(NVFP4OnlineConfig()))
+        self.assertTrue(is_streamable_online_quant_config(Mxfp4Config()))
+        self.assertFalse(
+            is_streamable_online_quant_config(
+                Mxfp4Config(is_checkpoint_mxfp4_serialized=True)
+            )
+        )
+        self.assertTrue(is_streamable_online_quant_config(NPUMXFP4Config()))
+        self.assertTrue(
+            is_streamable_online_quant_config(
+                MixedPrecisionConfig(
+                    base_format="fp8",
+                    rules=(PrecisionRule(pattern="blocks.0", format="mxfp4"),),
+                )
+            )
+        )
+        self.assertFalse(
+            is_streamable_online_quant_config(ModelSlimConfig({}, "mxfp8"))
+        )
+
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.mxfp8.current_platform.is_mps",
+            return_value=False,
+        ):
+            self.assertTrue(is_streamable_online_quant_config(MXFP8Config()))
+            self.assertFalse(
+                is_streamable_online_quant_config(
+                    MXFP8Config(is_checkpoint_fp8_serialized=True)
+                )
+            )
+
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config._jit_available",
+            return_value=False,
+        ):
+            self.assertTrue(
+                is_streamable_online_quant_config(ConvRotInt8Config(backend="auto"))
+            )
+            self.assertFalse(
+                is_streamable_online_quant_config(
+                    ConvRotInt8Config(
+                        layer_markers={
+                            "blocks.0.proj": {
+                                "format": "int8_tensorwise",
+                                "convrot": True,
+                                "convrot_groupsize": 256,
+                            }
+                        }
+                    )
+                )
+            )
+
+    def test_streaming_cpu_offload_stages_each_completed_module(self):
+        checkpoint = _make_checkpoint()
+        staged_prefixes: list[str] = []
+        plan = WeightLoadPlan.for_component(
+            checkpoint_load_device=torch.device("cpu"),
+            needs_device_weight_postprocess=True,
+            component_starts_on_cpu=True,
+            stream_online_quant_device=torch.device("mps"),
+        )
+        self.assertIsNone(plan.weight_postprocess_device)
+        self.assertFalse(plan.defer_cpu_placement)
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def fake_stage(module, process_device):
+            self.assertEqual(process_device, torch.device("mps"))
+            staged_prefixes.append(module.prefix)
+            yield module
+
+        with (
+            patch.object(fsdp_load.current_platform, "is_mps", return_value=False),
+            patch(
+                "sglang.multimodal_gen.runtime.utils.quantization_utils.stage_module_for_post_load",
+                fake_stage,
+            ),
+        ):
+            model = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_StreamingModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig()},
+                weight_dir_list=[],
+                device=torch.device("mps"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                component_starts_on_cpu=True,
+                weight_load_plan=plan,
+                weights_iterator=iter(checkpoint),
+            )
+        self.assertEqual(len(staged_prefixes), 6)
+        self.assertEqual(len(set(staged_prefixes)), 6)
+        for tensor in (*model.parameters(), *model.buffers()):
+            self.assertEqual(tensor.device.type, "cpu")
+
+
+if __name__ == "__main__":
+    unittest.main()

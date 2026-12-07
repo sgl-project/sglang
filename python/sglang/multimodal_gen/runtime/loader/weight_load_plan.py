@@ -13,6 +13,9 @@ class WeightLoadPlan:
     weight_postprocess_device: torch.device | None = None
     # Stage one module at a time when quantizing CPU-resident weights.
     layerwise_postprocess_device: torch.device | None = None
+    # Stage or quantize each linear module in-place as soon as its logical
+    # checkpoint parameters finish loading, avoiding full-model float peaks.
+    stream_online_quant_device: torch.device | None = None
     # mps layerwise loading retains compatible safetensors tensors as CPU-backed
     # parameters instead of materializing a second unified-memory copy
     mps_layerwise_cpu_staging: bool = False
@@ -31,21 +34,27 @@ class WeightLoadPlan:
         load_full_state_dict_on_device: bool = False,
         mps_layerwise_cpu_staging: bool = False,
         layerwise_postprocess_device: torch.device | None = None,
+        stream_online_quant_device: torch.device | None = None,
     ) -> "WeightLoadPlan":
+        has_per_module_postprocess = (
+            layerwise_postprocess_device is not None
+            or stream_online_quant_device is not None
+        )
         # if on-device weight postprocessing is required, load directly to device to speedup loading
         weight_postprocess_device = (
             checkpoint_load_device
-            if needs_device_weight_postprocess and layerwise_postprocess_device is None
+            if needs_device_weight_postprocess and not has_per_module_postprocess
             else None
         )
         return cls(
             checkpoint_load_device=checkpoint_load_device,
             weight_postprocess_device=weight_postprocess_device,
             layerwise_postprocess_device=layerwise_postprocess_device,
+            stream_online_quant_device=stream_online_quant_device,
             defer_cpu_placement=(
                 needs_device_weight_postprocess
                 and component_starts_on_cpu
-                and layerwise_postprocess_device is None
+                and not has_per_module_postprocess
             ),
             load_full_state_dict_on_device=load_full_state_dict_on_device,
             mps_layerwise_cpu_staging=mps_layerwise_cpu_staging,
