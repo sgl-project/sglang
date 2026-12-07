@@ -80,6 +80,7 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
             attn_mqa_for_dcp_decode=layer,
             kv_lora_rank=512,
             rotary_emb=None,
+            save_kv_cache=True,
             current_attention_backend="dsa",
             is_dcp_mla_decode_phase=lambda batch: True,
             _skip_rope_for_dsa_tilelang_fused=lambda: False,

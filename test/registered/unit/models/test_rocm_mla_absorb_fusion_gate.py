@@ -511,7 +511,12 @@ class TestIndexerFrontMlaRows(CustomTestCase):
             attn = _attn(
                 attn_mqa=SimpleNamespace(is_cross_attention=False),
                 is_dcp_mla_decode_phase=lambda batch: False,
-                **{"rotary_emb": None, "kv_lora_rank": 512, **overrides},
+                **{
+                    "rotary_emb": None,
+                    "kv_lora_rank": 512,
+                    "save_kv_cache": True,
+                    **overrides,
+                },
             )
             batch = _batch(
                 mode, out_cache_loc=torch.arange(4), out_cache_loc_is_physical=False
@@ -527,6 +532,8 @@ class TestIndexerFrontMlaRows(CustomTestCase):
         self.assertFalse(rows.stored)
         self.assertIsNone(offered(rotary_emb=object()))
         self.assertIsNone(offered(mode=ForwardMode.EXTEND))
+        # a layer that reads another layer's KV must not store any
+        self.assertIsNone(offered(save_kv_cache=False))
 
     def test_core_stores_the_rows_unless_the_front_did(self):
         """A front that fell back leaves the store to the backend; a stored row
