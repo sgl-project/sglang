@@ -62,9 +62,20 @@ def finalize_prefill_token_budget(server_args: Any) -> None:
     ) or cfg.dllm_algorithm is not None
     if explicit and not caps_a_request:
         return
-    requested = (
-        server_args.max_prefill_tokens if explicit else DEFAULT_MAX_PREFILL_TOKENS
-    )
+    if explicit:
+        requested = server_args.max_prefill_tokens
+    else:
+        requested = DEFAULT_MAX_PREFILL_TOKENS
+        # Keep model defaults, without reusing this pass's earlier chunk expansion.
+        for source, values in reversed(
+            vars(server_args).get("_resolved_overrides") or ()
+        ):
+            if (
+                source != "finalize_prefill_token_budget"
+                and "max_prefill_tokens" in values
+            ):
+                requested = values["max_prefill_tokens"]
+                break
     chunk = cfg.chunked_prefill_size
     target = requested if chunk is None or chunk <= 0 else max(chunk, requested)
     if target == cfg.max_prefill_tokens:
@@ -121,6 +132,8 @@ def handle_gpu_memory_settings(server_args: Any):
       We use reserved_mem = chunked_prefill_size * 1.5 + max_bs * 2 to estimate the size of activations and cuda graph buffers in GB,
       and set mem_fraction_static = (GPU memory capacity - reserved_mem) / GPU memory capacity.
 
+      Model-specific estimates can replace the generic activation reserve.
+
       The coefficient 1.5 is a heuristic value, in the future, we can do better estimation by looking at the model types, hidden sizes or even do a dummy run.
     """
     from sglang.srt.arg_groups.cuda_graph_hook import (
@@ -155,7 +168,11 @@ def handle_gpu_memory_settings(server_args: Any):
                 decode_cuda_graph_config.max_bs = 8
         elif gpu_mem < 35 * 1024:
             # A10, 4090, 5090
-            # (chunked_prefill_size 4k, max_bs 48 if tp < 4 else 160)
+            # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
+            # Same ceiling as the 35 to 60 GiB tier below (#46132). Measured on
+            # RTX 4090 with Qwen2.5 1.5B (LoRA) and Qwen2.5 7B (base and LoRA):
+            # raising 48 -> 128 adds ~0.14 GB of graph memory with KV capacity
+            # unchanged and removes eager decode fallback above bs=48 (#33483).
             # 32GB Blackwell (RTX 5090) can hold decode cuda graphs well past
             # bs=24; the previous cap forced eager decode at bs>=32 and
             # collapsed high-concurrency throughput vs vLLM.
@@ -167,7 +184,7 @@ def handle_gpu_memory_settings(server_args: Any):
                 )
             if decode_cuda_graph_config.max_bs is None:
                 if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 48
+                    decode_cuda_graph_config.max_bs = 128
                 else:
                     decode_cuda_graph_config.max_bs = 160
         elif gpu_mem < 60 * 1024:
@@ -344,6 +361,14 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if cfg.mem_fraction_static is None:
         model_config = model_config_of(server_args)
+        from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
+            apply_nemotron_decision_prefill_defaults,
+            nemotron_decision_activation_reserve_mb,
+        )
+
+        apply_nemotron_decision_prefill_defaults(
+            server_args, model_config, gpu_mem=gpu_mem
+        )
         is_vlm = (
             model_config.is_multimodal
             and not cfg.language_only
@@ -371,7 +396,14 @@ def handle_gpu_memory_settings(server_args: Any):
                 activation_tokens = max(cfg.max_prefill_tokens, 2048)
             # Constant meta data (e.g., from attention backend) + activation slack.
             reserved_mem = 512
-            reserved_mem += activation_tokens * 1.5
+            decision_reserve = nemotron_decision_activation_reserve_mb(
+                model_config, activation_tokens, gpu_mem
+            )
+            reserved_mem += (
+                activation_tokens * 1.5
+                if decision_reserve is None
+                else decision_reserve
+            )
             # Some adjustments for large parallel size
             reserved_mem += cfg.tp_size * cfg.pp_size / 8 * 1024
             reserved_mem += reserve_for_graph_mb(server_args)

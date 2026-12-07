@@ -56,41 +56,37 @@ def _route(g: torch.Generator, tokens: int, experts: int = _E, top_k: int = _TOP
     return torch.stack(ids).to(device="cuda", dtype=torch.int32)
 
 
-def _quantize(family: str, w: torch.Tensor):
-    """Produce checkpoint weights, Marlin scales, and the FP32 reference."""
-    from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-        marlin_moe_fp8_block_scales,
-        marlin_moe_fp8_channel_scales,
-    )
+_BLOCK_SIZES = {"fp8": [128, 128], "fp8_channel": [1, 128]}
 
+
+def _quantize(family: str, w: torch.Tensor):
+    """Produce checkpoint weights and scales, and the FP32 reference."""
     e, n, k = w.shape
     w = w.float()
     if family == "fp8_channel":
         scale = w.abs().amax(dim=2, keepdim=True).clamp(min=1e-6) / _FP8_MAX
         q = (w / scale).to(torch.float8_e4m3fn)
-        return q, marlin_moe_fp8_channel_scales(scale), q.float() * scale
+        return q, scale, q.float() * scale
     assert family == "fp8"
     nb, kb = n // 128, k // 128
     blocks = w.view(e, nb, 128, kb, 128)
     scale = blocks.abs().amax(dim=(2, 4)).clamp(min=1e-6) / _FP8_MAX
     q = (blocks / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
     deq = (q.float() * scale[:, :, None, :, None]).view(e, n, k)
-    return (
-        q.view(e, n, k),
-        marlin_moe_fp8_block_scales(scale, size_n=n, block_n=128),
-        deq,
-    )
+    return q.view(e, n, k), scale, deq
 
 
-def _bind(w13_q, w2_q, w13_scales, w2_scales):
+def _bind(family, w13_q, w2_q, w13_scales, w2_scales):
     from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-        prepare_moe_fp8_layer_for_lora_marlin,
+        prepare_moe_fp8_layer_for_marlin,
     )
     from sglang.srt.lora.moe.quant_info import MoeLoraFp8MarlinQuantInfo
 
     layer = SimpleNamespace(
         w13_weight=torch.nn.Parameter(w13_q, requires_grad=False),
         w2_weight=torch.nn.Parameter(w2_q, requires_grad=False),
+        w13_weight_scale=torch.nn.Parameter(w13_scales, requires_grad=False),
+        w2_weight_scale=torch.nn.Parameter(w2_scales, requires_grad=False),
         moe_runner_config=SimpleNamespace(
             is_gated=True, activation="silu", apply_router_weight_on_input=False
         ),
@@ -98,8 +94,8 @@ def _bind(w13_q, w2_q, w13_scales, w2_scales):
         intermediate_size_per_partition=w2_q.shape[2],
         hidden_size=w2_q.shape[1],
     )
-    prepare_moe_fp8_layer_for_lora_marlin(
-        layer, w13_scales=w13_scales, w2_scales=w2_scales
+    prepare_moe_fp8_layer_for_marlin(
+        layer, _BLOCK_SIZES[family], torch.bfloat16, scales="weight_scale"
     )
     return MoeLoraFp8MarlinQuantInfo.from_layer(layer)
 
@@ -152,7 +148,7 @@ def _marlin_layer(family: str, w13: torch.Tensor, w2: torch.Tensor):
         return _load_mxfp8_layer(w13, w2)
     w13_q, w13_scales, w13_eff = _quantize(family, w13)
     w2_q, w2_scales, w2_eff = _quantize(family, w2)
-    return _bind(w13_q, w2_q, w13_scales, w2_scales), w13_eff, w2_eff
+    return _bind(family, w13_q, w2_q, w13_scales, w2_scales), w13_eff, w2_eff
 
 
 def _run_gemms(provider, hidden, topk_ids, act_pairs):
@@ -394,31 +390,38 @@ def test_marlin_down_overlap_enqueue_order(
 
 
 @pytest.mark.parametrize(
-    "hidden_size, intermediate, group_size", ((256, 128, 32), (512, 256, 128))
+    "family, hidden_size, intermediate, group_size",
+    (
+        ("fp8_channel", 256, 128, 32),
+        ("fp8_channel", 512, 256, 128),
+        ("fp8", 256, 128, 32),
+    ),
 )
-def test_fp8_marlin_channel_scales_are_applied_before_accumulation(
-    hidden_size: int, intermediate: int, group_size: int
+def test_fp8_marlin_scales_are_applied_before_accumulation(
+    family: str, hidden_size: int, intermediate: int, group_size: int
 ) -> None:
     # The old post-accumulation scale underflows on these inputs.
     _skip_unless_supported()
-    from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-        marlin_moe_fp8_channel_scales,
-    )
     from sglang.srt.lora.moe.base_gemm_provider.marlin import (
         MarlinFp8PairProvider,
     )
 
+    hi_cols = 1 if family == "fp8_channel" else 128
+
     def weight(n, k):
         codes = torch.ones((_E, n, k), device="cuda")
-        scales = torch.ones((_E, n, 1), device="cuda")
+        scale_shape = (
+            (_E, n, 1) if family == "fp8_channel" else (_E, n // 128, k // 128)
+        )
+        scales = torch.ones(scale_shape, device="cuda")
         if group_size == 32:
-            codes[:, 0] = _FP8_MAX
+            codes[:, :hi_cols] = _FP8_MAX
             scales[:, 0] = 255.0
-        return codes.to(torch.float8_e4m3fn), marlin_moe_fp8_channel_scales(scales)
+        return codes.to(torch.float8_e4m3fn), scales
 
     w13, s13 = weight(2 * intermediate, hidden_size)
     w2, s2 = weight(hidden_size, intermediate)
-    quant_info = _bind(w13, w2, s13, s2)
+    quant_info = _bind(family, w13, w2, s13, s2)
     assert quant_info.group_size == group_size
     tokens = 4
     values = torch.full((tokens, 1), 2.0**-60, device="cuda", dtype=torch.bfloat16)
@@ -438,21 +441,18 @@ def test_fp8_marlin_channel_scales_are_applied_before_accumulation(
             expected = pair_values.float() * k
             if group_size == 32:
                 torch.testing.assert_close(
-                    got[:, :1].float(),
-                    expected * _FP8_MAX * 255.0,
+                    got[:, :hi_cols].float(),
+                    (expected * _FP8_MAX * 255.0).expand(-1, hi_cols),
                     rtol=_MARLIN_TOL,
                     atol=0,
                 )
-                got = got[:, 1:]
+                got = got[:, hi_cols:]
             assert torch.equal(got, expected.to(got.dtype).expand_as(got)), atomic
 
 
 def _cancellation_gateup(atomic: bool) -> torch.Tensor:
     """Split-K partials 1 + 2^-9 and -1 + 2^-9 must sum to 2^-8.
     Storing a partial in BF16 leaves 2^-9; BF16 atomic adds leave 0."""
-    from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-        marlin_moe_fp8_block_scales,
-    )
     from sglang.srt.lora.moe.base_gemm_provider.marlin import (
         MarlinFp8PairProvider,
     )
@@ -463,10 +463,10 @@ def _cancellation_gateup(atomic: bool) -> torch.Tensor:
     w2 = torch.zeros(_E, hidden_size, _I, device="cuda")
 
     def unit_scales(n, k):
-        ones = torch.ones(_E, n // 128, k // 128, device="cuda")
-        return marlin_moe_fp8_block_scales(ones, size_n=n, block_n=128)
+        return torch.ones(_E, n // 128, k // 128, device="cuda")
 
     quant_info = _bind(
+        "fp8",
         w13.to(torch.float8_e4m3fn),
         w2.to(torch.float8_e4m3fn),
         unit_scales(2 * _I, hidden_size),
@@ -589,11 +589,13 @@ def test_compressed_tensors_marlin_keeps_separate_gate_and_up_scales():
     info = MoeLoraFp8MarlinQuantInfo.from_layer(layer)
     assert info.group_size == 32
     row_scale = gate_up_scale.repeat_interleave(intermediate, dim=1)
+    # The same scales spelled out per output row.
     expected = _bind(
+        "fp8_channel",
         codes13,
         codes2,
-        row_scale[:, None],
-        down_scale[:, None, None].expand(-1, 1, hidden_size),
+        row_scale[:, :, None],
+        down_scale[:, None, None].expand(-1, hidden_size, 1),
     )
     assert torch.equal(info.w13_qweight, expected.w13_qweight)
     assert torch.equal(
