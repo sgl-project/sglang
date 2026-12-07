@@ -76,6 +76,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     async_d2h,
     is_cpu,
@@ -94,7 +95,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
-_use_aiter_lm_head = is_hip() and envs.SGLANG_USE_AITER.get() and is_gfx1250_supported()
+_use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
 if _use_aiter_lm_head:
     from aiter.tuned_gemm import tgemm
 

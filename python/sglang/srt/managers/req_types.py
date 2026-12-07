@@ -185,7 +185,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         """Adopt a full 32-byte digest and derive four 62-bit pad sentinels.
 
         ``hash`` keeps a compatibility scalar, never the embedding-cache key.
-        The radix key also binds the full identity in the request namespace.
+        The radix key binds the full identity independently of these sentinels.
         """
         if len(identity) != _MM_IDENTITY_BYTES:
             raise ValueError(
@@ -499,6 +499,8 @@ class MultimodalProcessorOutput(
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
     shm_model_specific_data: ClassVar[bool] = False
 
+    causal_media_prefix: bool = False
+
     def map_object_fields(
         self, transform: Callable[[list], list]
     ) -> MultimodalProcessorOutput:
@@ -702,6 +704,7 @@ class MultimodalInputs:
     visible_frame_counts: Optional[torch.Tensor] = None
 
     has_causal_image_positions: bool = True
+    causal_media_prefix: bool = False
 
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
@@ -815,6 +818,7 @@ class MultimodalInputs:
             if val is not None:
                 setattr(mm_inputs, arg, val)
 
+        mm_inputs.causal_media_prefix = obj.causal_media_prefix
         return mm_inputs
 
     def contains_image_inputs(self) -> bool:
@@ -850,6 +854,7 @@ class MultimodalInputs:
 
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
+        self.causal_media_prefix &= other.causal_media_prefix
 
         # args needed to be merged
         optional_args = [
