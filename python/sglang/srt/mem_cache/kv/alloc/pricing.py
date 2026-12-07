@@ -61,16 +61,6 @@ class BandSnapshot(msgspec.Struct, frozen=True, gc=False):
             and self.pending == 0
         )
 
-    @property
-    def index_room(self) -> int:
-        return self.num_pages - self.min_page - self.span
-
-    def pages_in_band(self, *, low_byte: int, high_byte: int) -> int:
-        """Pages of this band's grid inside ``[low_byte, high_byte)``."""
-        lo = max((low_byte + self.page_bytes - 1) // self.page_bytes, self.min_page)
-        hi = min(high_byte // self.page_bytes, self.num_pages)
-        return max(0, hi - lo)
-
 
 class ChainSnapshot(msgspec.Struct, frozen=True, gc=False):
     """Bands in chain order, low byte to high byte. ``held``: sorted, disjoint
@@ -89,31 +79,6 @@ class ChainSnapshot(msgspec.Struct, frozen=True, gc=False):
 
     def band(self, name: str) -> BandSnapshot:
         return self.bands[self.positions[name]]
-
-    def high_frontier_below(self, name: str) -> int:
-        """High byte frontier of the nearest opaque band below; 0 if none."""
-        bands = self.bands
-        for i in range(self.positions[name] - 1, -1, -1):
-            band = bands[i]
-            if not band.transparent:
-                return band.high_byte
-        return 0
-
-    def low_frontier_above(self, name: str) -> int:
-        """Low byte frontier of the nearest opaque band above; the top if none."""
-        bands = self.bands
-        for i in range(self.positions[name] + 1, len(bands)):
-            band = bands[i]
-            if not band.transparent:
-                return band.low_byte
-        return self.total_bytes
-
-    def gap_bytes(self, name: str) -> int:
-        """Free bytes between an end's frontier and the nearest opaque band."""
-        band = self.bands[self.positions[name]]
-        if band.grow == "up":
-            return max(0, self.low_frontier_above(name) - band.high_byte)
-        return max(0, band.low_byte - self.high_frontier_below(name))
 
 
 def snapshot_band(band: Band) -> BandSnapshot:

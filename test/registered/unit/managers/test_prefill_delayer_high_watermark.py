@@ -14,7 +14,7 @@ from sglang.srt.managers.prefill_delayer import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestPrefillDelayerHighWatermark(CustomTestCase):
@@ -36,6 +36,7 @@ class TestPrefillDelayerHighWatermark(CustomTestCase):
         delayer.num_dp_ranks = 1
         delayer._metrics_collector = None
         delayer._debug_log_enabled = False
+        delayer.coalesce = False
         delayer._negotiate_should_allow_prefill.return_value = _NegotiateOutput(
             next_state=None,
             input_estimation="all",
