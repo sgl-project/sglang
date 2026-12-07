@@ -80,6 +80,8 @@ def _waiting_req():
         owner_list=None,
         beam_group=None,
         token_indices_to_pool=None,
+        bidir_prefix_len=-1,
+        input_embeds=None,
         init_next_round_input=Mock(),
         kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
     )
@@ -446,6 +448,7 @@ class TestRunningReqsHooks(CustomTestCase):
         """A release may free more rows than its request takes, so the next
         candidate preempts for a row only if it lacks one itself."""
         asked = []
+        rows = {"free": 0}
 
         class _Adder(PrefillAdder):
             preempts_by_demand = True
@@ -461,10 +464,12 @@ class TestRunningReqsHooks(CustomTestCase):
             def preempt_before_matching(self, req, request_retirer):
                 return True
 
-            def preempt_after_matching(self, req, request_retirer, *, needs_row, **_):
-                asked.append(needs_row)
+            def preempt_after_matching(self, req, request_retirer, *, min_victims, **_):
+                asked.append(min_victims)
                 if len(asked) == 2:
                     raise _PassSeen
+                # The release frees a row more than the request takes.
+                rows["free"] = 2
                 return True
 
             def add_one_req(self, req, **_):
@@ -473,14 +478,16 @@ class TestRunningReqsHooks(CustomTestCase):
 
         s = _scheduler()
         _prepare_preempting_pass(s, _Adder, [_waiting_req(), _waiting_req()])
-        # Before the loop, then none for the first candidate; its release leaves
-        # one spare for the second.
-        s.get_num_allocatable_reqs = Mock(side_effect=[1, 0, 2])
+        s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: (
+            rows["free"] + num_held_rows
+        )
+        running = _req("r")
+        move([running], s.running_reqs)
 
         with self.assertRaises(_PassSeen):
-            s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+            s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
 
-        self.assertEqual(asked, [True, False])
+        self.assertEqual(asked, [1, 0])
 
     def test_a_session_turn_needs_no_free_row_for_its_parked_one(self):
         """With every row taken, a streaming-session turn runs on the row its
@@ -504,9 +511,9 @@ class TestRunningReqsHooks(CustomTestCase):
                         return True
 
                     def preempt_after_matching(
-                        self, req, request_retirer, *, needs_row, **_
+                        self, req, request_retirer, *, min_victims, **_
                     ):
-                        asked.append(needs_row)
+                        asked.append(min_victims)
                         raise _PassSeen
 
                 s = _scheduler()
@@ -534,7 +541,111 @@ class TestRunningReqsHooks(CustomTestCase):
                 ):
                     s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
 
-                self.assertEqual(asked, [not parked])
+                self.assertEqual(asked, [int(not parked)])
+
+    def test_a_fixed_pool_preempts_for_a_full_batch_before_matching(self):
+        """A fixed pool's adder preempts by token counts as soon as the batch
+        is full; the victim is requeued and the pass goes on to the request."""
+        s = _scheduler()
+        victim = _req("v")
+        running_batch = ScheduleBatch(reqs=[victim])
+        move(running_batch.reqs, s.running_reqs)
+        waiting = _waiting_req()
+        seen = []
+
+        class _Adder(PrefillAdder):
+            memory_budget = SimpleNamespace(prices_by_demand=False)
+
+            def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.running_batch = batch
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_to_schedule(self, req, request_retirer, **kwargs):
+                seen.append(("preempt", req.init_next_round_input.called, kwargs))
+                self.preempt_list.append(self.running_batch.reqs.pop(0))
+                return True
+
+            def add_one_req(self, req, **_):
+                seen.append(("add", req.init_next_round_input.called))
+                return AddReqResult.NO_TOKEN
+
+        _prepare_preempting_pass(s, _Adder, [waiting])
+        s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
+
+        s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertEqual(seen, [("preempt", False, {}), ("add", True)])
+        self.assertEqual(list(s.waiting_queue), [waiting, victim])
+
+    def test_a_request_no_release_admits_ends_the_pass(self):
+        """With the batch full and no release that admits the matched request,
+        the pass drops what its match staged and offers no later candidate."""
+        s = _scheduler()
+        running = _req("r")
+        first, second = _waiting_req(), _waiting_req()
+        asked = []
+
+        class _Adder(PrefillAdder):
+            preempts_by_demand = True
+
+            def __init__(self, *_, **__):
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_before_matching(self, req, request_retirer):
+                return True
+
+            def preempt_after_matching(self, req, request_retirer, *, min_victims, **_):
+                asked.append((req, min_victims))
+                return False
+
+            def add_one_req(self, req, **_):
+                raise AssertionError("a refused preemption admits no one")
+
+        _prepare_preempting_pass(s, _Adder, [first, second])
+        s._drop_unadmitted_match = Mock()
+        # No row is free; a leaving request gives one back.
+        s.get_num_allocatable_reqs = lambda *_, num_held_rows=0, **__: num_held_rows
+        move([running], s.running_reqs)
+
+        new_batch, _ = s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[running]))
+
+        self.assertIsNone(new_batch)
+        self.assertEqual(asked, [(first, 1)])
+        s._drop_unadmitted_match.assert_called_once_with(first)
+        self.assertEqual(list(s.waiting_queue), [first, second])
+
+    def test_rows_short_of_the_gate_count_the_requests_that_must_leave(self):
+        """Each leaving request gives one row back, so the count is how far the
+        gate is from letting one more request in; with rows promised to beam
+        members or a beam leader to seat, that is more than one."""
+        s = _scheduler()
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
+        override = get_context().override_server_args(pp_max_micro_batch_size=8)
+        override.install()
+        self.addCleanup(override.restore)
+        for promised, beam_width, admitted, expected in (
+            (0, None, 0, 1),
+            (2, None, 0, 3),
+            (0, 3, 0, 3),
+            (0, None, 1, 2),
+            (9, None, 0, 5),  # more than the four running: no number does
+        ):
+            with self.subTest(promised=promised, beam_width=beam_width):
+                s.beam_coordinator = SimpleNamespace(
+                    pending_member_rows=lambda batch: promised,
+                    pending_member_rows_of=lambda reqs: 0,
+                )
+                self.assertEqual(s.victims_for_a_row(4, admitted, beam_width), expected)
 
     def _assert_preempted_victim_requeued(self, *, free_rows):
         s = _scheduler()
@@ -599,6 +710,29 @@ class TestRequeuePreempted(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology())
+
+    def test_requeues_the_preempted_and_aborts_those_that_cannot_resume(self):
+        s = _scheduler()
+        resumed, lost = _req("resumed"), _req("lost")
+        lost.to_finish = object()
+        s._add_request_to_queue = Mock()
+        s.request_retirer = Mock()
+        s.metrics_reporter.enable_metrics = True
+        collector = s.metrics_reporter.metrics_collector
+
+        s.requeue_preempted(
+            SimpleNamespace(preempt_list=[resumed], preempt_aborted=[lost])
+        )
+
+        s._add_request_to_queue.assert_called_once_with(resumed)
+        collector.increment_retraction_aborts.assert_called_once_with(1)
+        s.request_retirer.abort_retracted.assert_called_once_with(
+            lost, reason=lost.to_finish
+        )
+
+        collector.reset_mock()
+        s.requeue_preempted(SimpleNamespace(preempt_list=[resumed], preempt_aborted=[]))
+        collector.increment_retraction_aborts.assert_not_called()
 
     def test_queue_check_agrees_with_the_queue_limit(self):
         """Preemption releases only requests the queue takes back, so the check

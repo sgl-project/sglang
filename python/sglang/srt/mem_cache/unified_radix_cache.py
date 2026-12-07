@@ -2792,8 +2792,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Skip if there is nothing to load, or if the Full-KV transfer is too
         # small / exceeds memory quota. Aux transfers should still run even
-        # when the Full-KV load is skipped by thresholding.
-        if self._transfers_nothing(kv_xfer, comp_xfers) or (
+        # when the Full-KV load is skipped by thresholding. max(1, ...): an
+        # entirely empty spec (e.g. foreign-pin rejection) must never report
+        # success, even at load_back_threshold <= 0.
+        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
             mem_quota is not None and kv_tokens + result.delta > mem_quota
         ):
             self.dec_lock_ref(node_id, ancestor_lock_params)
@@ -2861,15 +2863,6 @@ class UnifiedRadixCache(BasePrefixCache):
             self.ongoing_load_back[node_id] = receipt
 
         return True
-
-    def _transfers_nothing(
-        self,
-        kv_xfer: PoolTransfer,
-        comp_xfers: dict[ComponentType, list[PoolTransfer]],
-    ) -> bool:
-        # An empty spec (foreign-pin rejection) fails even at a threshold <= 0.
-        min_kv_tokens = max(1, self.load_back_threshold)
-        return len(kv_xfer.host_indices) < min_kv_tokens and not comp_xfers
 
     def _commit_load_back(
         self,
@@ -5146,7 +5139,10 @@ class UnifiedRadixCache(BasePrefixCache):
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
             # request can reach this anchor before the first H->D is acked.
-            if self._anchor_load_in_flight(best_match_node_id):
+            if (
+                self._mamba_host_only_checkpoint()
+                and best_match_node_id in self.ongoing_load_back
+            ):
                 return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
                 new_indices = self.tree_core.collect_full_device_indices(
@@ -5164,37 +5160,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
         return 0, last_best_match_device_node_id
 
-    def _anchor_load_in_flight(self, node_id: NodeId) -> bool:
-        return self._mamba_host_only_checkpoint() and node_id in self.ongoing_load_back
-
     def load_back_unpredictable(self, req: Req) -> bool:
-        """Whether only `init_load_back` itself tells if ``req``'s load runs, as
-        in buffer mode or on an external-linker hit."""
-        return self.buffer_pipeline is not None or (
-            self.linker is not None and self.linker.has_hit(req.rid)
-        )
-
-    def load_back_blocked(self, req: Req) -> bool:
-        """Whether `init_load_back` would load nothing for ``req`` now: an
-        earlier load from its anchor is in flight, or its transfers are empty,
-        as when another anchor's load pins a node it needs."""
-        if self.load_back_unpredictable(req):
-            return False
-        if self._anchor_load_in_flight(req.best_match_node):
-            return True
-        # `load_back` takes a Mamba state slot before it builds the transfers,
-        # and a transfer into that slot lets a short KV suffix load too.
-        state_slot = req.kv.mamba_pool_idx
-        mamba = self.components.get(ComponentType.MAMBA)
-        if mamba is not None and mamba.takes_load_back_slot(
-            req.best_match_node, req=req
-        ):
-            # A stand-in: the spec is only inspected, never run.
-            state_slot = torch.tensor(0, dtype=torch.int64)
-        return self._transfers_nothing(
-            *self.tree_core.build_load_back_spec(
-                req.best_match_node, mamba_pool_idx=state_slot
-            )
+        """Whether only `init_load_back` itself tells if ``req``'s load runs:
+        in buffer mode, on an external-linker hit, or when a host-only state
+        checkpoint's anchor may still have a load in flight."""
+        return (
+            self.buffer_pipeline is not None
+            or (self.linker is not None and self.linker.has_hit(req.rid))
+            or self._mamba_host_only_checkpoint()
         )
 
     def load_back_is_cache_owned(self) -> bool:

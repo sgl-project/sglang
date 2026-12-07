@@ -1,7 +1,6 @@
 import unittest
 from array import array
 from dataclasses import replace
-from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import torch
@@ -941,7 +940,6 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         # First load restores the KV, so only the host mamba hit routes the
         # second request into load-back.
         second.mamba_host_hit_length = 1
-        second.best_match_node = leaf
         with mock.patch.object(
             cache.components[ComponentType.MAMBA],
             "_mamba_host_only_checkpoint",
@@ -953,47 +951,10 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
                 InitLoadBackParams(best_match_node=leaf, host_hit_length=0, req=second)
             )
             self.assertIsNone(loaded)
-            self.assertTrue(cache.load_back_blocked(second))
             self.assertIsNone(second.kv.mamba_pool_idx)
             self.assertEqual(
                 req_to_token_pool.mamba_allocator.available_size(), mamba_avail
             )
-            self._finish_pending_loads(cache)
-            # Its one transfer exists only once a state slot is taken, so an
-            # empty spec before that must not read as a blocked load.
-            self.assertFalse(cache.load_back_blocked(second))
-        self._release_ongoing_load_back_locks(cache)
-
-    @requires_full_mamba_ps1
-    def test_host_only_slot_transfer_unblocks_a_short_kv_load_back(self):
-        """A KV suffix under the load-back threshold still loads beside a
-        host-only Mamba state, so the probe must not call it blocked before the
-        request has a state slot."""
-        cache, allocator, req_to_token_pool = self._build_hicache_fixture(
-            tree_core_backend="python"
-        )
-        chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
-        if len(chain) < 3:
-            self.skipTest("chain too short")
-        leaf = chain[-1]
-        self._backup_node(cache, leaf)
-        cache.evict(EvictParams(num_tokens=node_key_length(cache, leaf)))
-        cache.load_back_threshold = node_key_length(cache, leaf) + 1
-
-        req = self._make_req(req_to_token_pool)
-        req_to_token_pool.mamba_allocator.free(req.kv.mamba_pool_idx.unsqueeze(0))
-        req.kv.mamba_pool_idx = None
-        req.last_node = cache.root_node_handle()
-        req.best_match_node = leaf
-        req.host_hit_length = node_key_length(cache, leaf)
-        with mock.patch.object(
-            cache.components[ComponentType.MAMBA],
-            "_mamba_host_only_checkpoint",
-            return_value=True,
-        ):
-            self.assertFalse(cache.load_back_blocked(req))
-            self.assertIsNone(req.kv.mamba_pool_idx)
-            self.assertTrue(cache.load_back(leaf, req=req))
             self._finish_pending_loads(cache)
         self._release_ongoing_load_back_locks(cache)
 
@@ -1125,7 +1086,6 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         # commit_load_back pins its source nodes only under write-back.
         cache.is_write_back = True
-        cache.load_back_threshold = 1
         chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
         if len(chain) < 3:
             self.skipTest("chain collapsed below the two-node suffix being tested")
@@ -1149,18 +1109,12 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         cache.tree_core.commit_load_back(a, device_indices, kv_xfer, {})
 
         # Anchor `b` rejects its whole spec: its SWA window claims pinned `a`.
-        # Preemption must hear of it before it releases anyone for `b`.
-        req = SimpleNamespace(
-            best_match_node=b, rid="r", kv=SimpleNamespace(mamba_pool_idx=None)
-        )
-        self.assertTrue(cache.load_back_blocked(req))
         kv_xfer, comp_xfers = cache.tree_core.build_load_back_spec(b)
         self.assertEqual(int(kv_xfer.host_indices.numel()), 0)
         self.assertEqual(kv_xfer.nodes_to_load, [])
         self.assertEqual(comp_xfers, {})
 
         cache.tree_core.finish_load_back(a)
-        self.assertFalse(cache.load_back_blocked(req))
         kv_xfer, comp_xfers = cache.tree_core.build_load_back_spec(b)
         self.assertEqual(kv_xfer.nodes_to_load, [b])
         self.assertEqual(comp_xfers[ComponentType.SWA][0].nodes_to_load, [a, b])
@@ -1319,6 +1273,8 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
 
 class TestInflightAnchorStillLoads(CustomTestCase):
     def test_inflight_anchor_still_loads(self):
+        from types import SimpleNamespace
+
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         cache = SimpleNamespace(
@@ -1332,9 +1288,6 @@ class TestInflightAnchorStillLoads(CustomTestCase):
             ),
         )
         cache.load_back = lambda *_a, **_k: True
-        cache._anchor_load_in_flight = MethodType(
-            UnifiedRadixCache._anchor_load_in_flight, cache
-        )
         req = SimpleNamespace(
             last_node=3,
             rid="r",

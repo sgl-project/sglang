@@ -33,7 +33,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
+from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, RunningRelease
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_parallel, mamba_cache_chunk_size
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1005,9 +1005,7 @@ class TestDeclaredParts(CustomTestCase):
         budget = ChainPrefillBudget(allocator, tree_cache)
 
         def largest_demand(released_rows):
-            with budget.crediting_release(
-                tokens=0, state_slots=0, request_rows=released_rows
-            ):
+            with budget.crediting_release(RunningRelease(request_rows=released_rows)):
                 return max(
                     (
                         tokens
@@ -1017,6 +1015,7 @@ class TestDeclaredParts(CustomTestCase):
                     default=-1,
                 )
 
+        self.assertGreater(largest_demand(1), largest_demand(0))
         self.assertGreater(largest_demand(2), largest_demand(1))
 
     def test_reclaim_guard_prices_request_rows(self):
