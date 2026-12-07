@@ -179,6 +179,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
     get_parallel,
+    get_platform,
     get_schedule,
 )
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
@@ -404,6 +405,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     _use_draft_input_embeds = False
     _fa4_prefill = False
+    _fa4_prefill_lacks_qv = False
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
@@ -424,6 +426,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # full-attention backend, and does not depend on _kimi_k31_rocm_bcg.
         backend = self.model_runner.attn_backend.resolve(ForwardMode.EXTEND)
         return isinstance(backend, DeepseekSparseAttnBackend)
+
+    @property
+    def _bcg_runs_mha_companion(self) -> bool:
+        return self.has_mha_companion_layers and (
+            not (is_cuda() or is_mlu()) or self._fa4_prefill_lacks_qv
+        )
 
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
@@ -612,6 +620,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.mha_companion_layers = self.model_runner.mha_companion_layers
         self.has_mha_companion_layers = any(
             layer is not None for layer in self.mha_companion_layers
+        )
+        # fa4 prefill has no absorbed MLA here (qv needs SM100/SM110), so DeepSeek
+        # layers take the MHA companion under BCG; see handle_attention_fa4.
+        self._fa4_prefill_lacks_qv = (
+            model_runner.prefill_attention_backend_str == "fa4"
+            and not get_platform().is_sm100_or_sm110
         )
         self.moe_layers = self.model_runner.moe_layers
         self.moe_fusions = self.model_runner.moe_fusions
@@ -1609,12 +1623,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if has_bidir_blocks:
             return False
-        # Off CUDA and MLU, BCG takes the MHA companion, whose prefix path is
-        # uncapturable. DSA is exempt: it stays on sparse MLA under BCG.
+        # When BCG takes the MHA companion, its prefix path is uncapturable.
+        # DSA is exempt: it stays on sparse MLA under BCG.
         if (
             self.prefill_backend_name == Backend.BREAKABLE
-            and self.has_mha_companion_layers
-            and not (is_cuda() or is_mlu())
+            and self._bcg_runs_mha_companion
             and prefix_lens is not None
             and any(prefix_lens)
             and not self._attn_backend_is_dsa
@@ -2411,11 +2424,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch.next_token_logits_buffer
             )
 
-        if (
-            self._is_breakable_backend
-            and self.has_mha_companion_layers
-            and not (is_cuda() or is_mlu())
-        ):
+        if self._is_breakable_backend and self._bcg_runs_mha_companion:
             self._restore_mha_capture_state(static_forward_batch)
 
         # Under Breakable / Full, copy serving-time values into the static

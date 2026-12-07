@@ -767,6 +767,63 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
 
 
+class TestFa4PrefillMhaCompanionOnCuda(CustomTestCase):
+    """On CUDA, fa4 prefill without absorbed MLA makes DeepSeek layers take the MHA
+    companion under BCG: prefixed batches must stay eager and a replay must restore
+    the companion's no-prefix state."""
+
+    def _runner(self, fa4_prefill_lacks_qv):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.backend = SimpleNamespace()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = True
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner.has_mha_companion_layers = True
+        runner._fa4_prefill_lacks_qv = fa4_prefill_lacks_qv
+        runner._capture_chunked_prefix = False
+        runner.dllm_attention = None
+        runner.model_runner = SimpleNamespace(attn_backend=SimpleNamespace())
+        return runner
+
+    def _batch(self, prefix_len):
+        return ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4 + prefix_len]),
+            out_cache_loc=torch.arange(4),
+            seq_lens_sum=4 + prefix_len,
+            extend_prefix_lens_cpu=[prefix_len],
+        )
+
+    @patch.object(runner_module, "is_mlu", return_value=False)
+    @patch.object(runner_module, "is_cuda", return_value=True)
+    def test_prefix_batch_stays_eager_only_when_fa4_lacks_qv(self, *_):
+        for lacks_qv, prefix_replays in ((True, False), (False, True)):
+            with self.subTest(fa4_prefill_lacks_qv=lacks_qv):
+                runner = self._runner(lacks_qv)
+                self.assertTrue(runner.can_run_graph(self._batch(0)))
+                self.assertEqual(runner.can_run_graph(self._batch(1)), prefix_replays)
+
+    def test_restored_state_selects_the_no_prefix_mha_path(self):
+        batch = self._batch(0)
+        self.assertIsNone(batch.attn_attend_prefix_cache)
+        PrefillCudaGraphRunner._restore_mha_capture_state(batch)
+        self.assertIs(batch.attn_attend_prefix_cache, False)
+        self.assertTrue(batch.mha_one_shot)
+        self.assertFalse(batch.mha_return_lse)
+
+
 class TestExtendForwardKwargs(CustomTestCase):
     def test_input_embeds_take_the_model_dtype(self):
         """A fixed bfloat16 would reach the layers of a model that runs another dtype."""
