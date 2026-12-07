@@ -22,6 +22,23 @@ from typing import Any, Dict, Iterator, Optional, Set, Tuple
 CUSTOM_TOOL_INPUT_KEY = "input"
 
 
+def tool_search_output_tools(item: dict) -> list[dict]:
+    """Read the tool list before merging a client-side search result."""
+    tools = item.get("tools")
+    if not isinstance(tools, list) or not all(
+        isinstance(tool, dict)
+        and tool.get("type") in ("function", "namespace", "custom")
+        and isinstance(tool.get("name"), str)
+        and tool["name"]
+        for tool in tools
+    ):
+        raise ValueError(
+            "tool_search_output tools must be a list of function, namespace "
+            "or custom tools, each with a name"
+        )
+    return tools
+
+
 def response_tool_name(name, names):
     return names.get(name, {"name": name})
 

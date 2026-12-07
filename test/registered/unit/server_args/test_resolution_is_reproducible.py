@@ -50,7 +50,7 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 # Also on a GPU runner: the resolution branches that matter most (backend
 # defaults, DeepSeek handlers, capability gates) go through `is_cuda()` /
 # `is_hip()` / device capability, which inspect the actual hardware -- passing
