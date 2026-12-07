@@ -12,6 +12,15 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.attention.vidu_s3_rope import RotaryPhases, apply_rotary
+from sglang.kernels.ops.diffusion.norm.qkv_head_rmsnorm_bitexact import (
+    can_use_qkv_head_rmsnorm,
+    qkv_head_rmsnorm_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+    can_use_rms_norm_scale,
+    rms_norm_scale_bitexact,
+)
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
     heads_to_sequence,
     sequence_counts,
@@ -19,9 +28,14 @@ from sglang.multimodal_gen.runtime.distributed.vidu_s3 import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 from .layers import AdaLN, GatedMLP, ViduS3BackboneBlock
 from .quantized import Int8Linear
+
+logger = init_logger(__name__)
+_NORM_SCALE = BitExactFusionGate("Vidu S3 RMSNorm + scale", per_signature=True)
+_QKV_NORM = BitExactFusionGate("Vidu S3 QKV head RMSNorm", per_signature=True)
 
 
 class KV(NamedTuple):
@@ -76,6 +90,56 @@ class RMSNorm(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         weight = self.weight.float() if self.weight is not None else None
         return F.rms_norm(x.float(), (x.shape[-1],), weight, eps=1e-6).to(x.dtype)
+
+    def scaled(self, x: Tensor, scale: Tensor, residual: Tensor | None = None):
+        """``self(x) * scale``, plus ``residual`` when given."""
+
+        def eager():
+            out = self(x) * scale
+            return out if residual is None else residual + out
+
+        if (
+            self.weight is None
+            and not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and can_use_rms_norm_scale(x, scale, residual)
+        ):
+            return _NORM_SCALE.run(
+                lambda: rms_norm_scale_bitexact(x, scale, residual),
+                eager,
+                sig=(x.device, x.numel() // x.shape[-1], residual is not None),
+                logger=logger,
+            )
+        return eager()
+
+
+def split_qkv(qkv: Tensor, q_norm: RMSNorm, k_norm: RMSNorm):
+    """Unbind [N, H, 3, D] into normed q, normed k and a contiguous v."""
+
+    def eager():
+        q, k, v = qkv.unbind(-2)
+        return q_norm(q), k_norm(k), v.contiguous()
+
+    weights = (q_norm.weight, k_norm.weight)
+    if (
+        not torch.compiler.is_compiling()
+        and not (
+            torch.is_grad_enabled()
+            and (
+                qkv.requires_grad
+                or any(w.requires_grad for w in weights if w is not None)
+            )
+        )
+        and can_use_qkv_head_rmsnorm(qkv, *weights)
+    ):
+        return _QKV_NORM.run(
+            lambda: qkv_head_rmsnorm_bitexact(qkv, *weights),
+            eager,
+            sig=(qkv.device, qkv.shape[0], qkv.shape[1]),
+            equal=lambda out, ref: all(map(torch.equal, out, ref)),
+            logger=logger,
+        )
+    return eager()
 
 
 class DenseAttention(nn.Module):
@@ -152,8 +216,7 @@ class DenseAttention(nn.Module):
         cqkv = sequence_to_heads(
             self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group
         )
-        cq, ck, cv = cqkv.unbind(-2)
-        cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
+        cq, ck, cv = split_qkv(cqkv, self.c_q_layernorm, self.c_k_layernorm)
         caption_out = None
         if self.c_proj is not None:
             out = self.attn(cq[None], ck[None], cv[None])[0]
@@ -165,8 +228,7 @@ class DenseAttention(nn.Module):
         aqkv = sequence_to_heads(
             self.a_qkv(audio).unflatten(-1, shape), audio_counts, self.cp_group
         )
-        aq, ak, av = aqkv.unbind(-2)
-        aq, ak, av = self.a_q_layernorm(aq), self.a_k_layernorm(ak), av.contiguous()
+        aq, ak, av = split_qkv(aqkv, self.a_q_layernorm, self.a_k_layernorm)
         raw_audio = KV(ak, av)
         aq, ak = apply_rotary(aq, audio_rope), apply_rotary(ak, audio_rope)
         audio_kv = KV(ak, av)
@@ -186,9 +248,8 @@ class DenseAttention(nn.Module):
             rqkv = sequence_to_heads(
                 self.x_qkv(reference).unflatten(-1, shape), ref_counts, self.cp_group
             )
-            rq, rk, rv = rqkv.unbind(-2)
-            rq = apply_rotary(self.q_layernorm(rq), ref_rope)
-            rk, rv = apply_rotary(self.k_layernorm(rk), ref_rope), rv.contiguous()
+            rq, rk, rv = split_qkv(rqkv, self.q_layernorm, self.k_layernorm)
+            rq, rk = apply_rotary(rq, ref_rope), apply_rotary(rk, ref_rope)
             if self.r_embed is not None:
                 identity = self.r_embed(reference_ids).unsqueeze(1)
                 rq, rk = rq + identity, rk + identity
@@ -210,8 +271,11 @@ class DenseAttention(nn.Module):
     ):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
-        q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
-        q, k, v = self.q_layernorm(q), self.k_layernorm(k), v.contiguous()
+        q, k, v = split_qkv(
+            sequence_to_heads(qkv, counts, self.cp_group),
+            self.q_layernorm,
+            self.k_layernorm,
+        )
         current = KV(k, v)
         q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
         identity = None if self.r_embed is None else self.r_embed.weight[0]
@@ -237,14 +301,20 @@ class DenseAttention(nn.Module):
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         shape = (self.heads, 3, self.head_dim)
-        rq, rk, rv = self.x_qkv(reference).unflatten(-1, shape).unbind(-2)
-        rq = apply_rotary(self.q_layernorm(rq), reference_rope)
-        rk = apply_rotary(self.k_layernorm(rk), reference_rope)
+        rq, rk, rv = split_qkv(
+            self.x_qkv(reference).unflatten(-1, shape),
+            self.q_layernorm,
+            self.k_layernorm,
+        )
+        rq = apply_rotary(rq, reference_rope)
+        rk = apply_rotary(rk, reference_rope)
         rq = apply_rotary(rq, reference_segment, low_precision=True)
         rk = apply_rotary(rk, reference_segment, low_precision=True)
-        rv = rv.contiguous()
-        cq, ck, cv = self.c_qkv(caption).unflatten(-1, shape).unbind(-2)
-        cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
+        cq, ck, cv = split_qkv(
+            self.c_qkv(caption).unflatten(-1, shape),
+            self.c_q_layernorm,
+            self.c_k_layernorm,
+        )
         out = self.attn(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])[
             0
         ].flatten(1)
@@ -280,8 +350,7 @@ class DenseAttention(nn.Module):
         xqkv = sequence_to_heads(
             self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group
         )
-        xq, xk, xv = xqkv.unbind(-2)
-        xq, xk, xv = self.q_layernorm(xq), self.k_layernorm(xk), xv.contiguous()
+        xq, xk, xv = split_qkv(xqkv, self.q_layernorm, self.k_layernorm)
         raw_video = KV(xk, xv)
         xq, xk = apply_rotary(xq, pos.video), apply_rotary(xk, pos.video)
 
@@ -289,13 +358,11 @@ class DenseAttention(nn.Module):
             nqkv = sequence_to_heads(
                 self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
             )
-            nq, nk, nv = nqkv.unbind(-2)
-            nq = apply_rotary(self.q_layernorm(nq), pos.video)
-            nk = apply_rotary(self.k_layernorm(nk), pos.video)
+            nq, nk, nv = split_qkv(nqkv, self.q_layernorm, self.k_layernorm)
+            nq, nk = apply_rotary(nq, pos.video), apply_rotary(nk, pos.video)
             # R1 uses a full-head segment rotation in the activation dtype.
             nq = apply_rotary(nq, pos.source_segment, low_precision=True)
             nk = apply_rotary(nk, pos.source_segment, low_precision=True)
-            nv = nv.contiguous()
             source_kv = KV(nk, nv)
             source_out = self.attn(nq[None], nk[None], nv[None])[0]
             source_out = self.x_proj(
@@ -404,10 +471,10 @@ class DenseBlock(ViduS3BackboneBlock):
         reference_input = None
         if reference is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
-            reference_input = self.norm(reference) * rs
+            reference_input = self.norm.scaled(reference, rs)
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
-            self.norm(caption) * cs,
-            self.norm(audio) * audio_attn_scale,
+            self.norm.scaled(caption, cs),
+            self.norm.scaled(audio, audio_attn_scale),
             reference_input,
             history,
             audio_rope,
@@ -417,15 +484,15 @@ class DenseBlock(ViduS3BackboneBlock):
             caption_counts,
         )
         if self.c_mlp is not None:
-            caption = caption + self.norm(cx) * cg
-            caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
-        audio = audio + self.norm(ax) * ag
-        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
+            caption = self.norm.scaled(cx, cg, caption)
+            caption_out = self.c_mlp(self.norm.scaled(caption, cms))
+            caption = self.norm.scaled(caption_out, cmg, caption)
+        audio = self.norm.scaled(ax, ag, audio)
+        audio = self.norm.scaled(self.a_mlp(self.norm.scaled(audio, ams)), amg, audio)
         if reference is not None:
-            reference = reference + self.norm(rx) * rg
-            reference = (
-                reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
-            )
+            reference = self.norm.scaled(rx, rg, reference)
+            reference_out = self.x_mlp(self.norm.scaled(reference, rms))
+            reference = self.norm.scaled(reference_out, rmg, reference)
         return caption, audio, reference, conditions, raw_audio
 
     def forward_avatar(
@@ -433,26 +500,33 @@ class DenseBlock(ViduS3BackboneBlock):
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
         attended, kv = self.self_attention(
-            self.norm(video) * scale, conditions, history, video_rope, history_rope
+            self.norm.scaled(video, scale),
+            conditions,
+            history,
+            video_rope,
+            history_rope,
         )
-        video = video + self.norm(attended) * gate
-        video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
+        video = self.norm.scaled(attended, gate, video)
+        video_out = self.x_mlp(self.norm.scaled(video, mlp_scale))
+        video = self.norm.scaled(video_out, mlp_gate, video)
         return video, kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
         cs, cg, cms, cmg = self.c_modulation.unbind(0)
         rx, cx, conditions = self.self_attention.prefill_editing(
-            self.norm(reference) * rs,
-            self.norm(caption) * cs,
+            self.norm.scaled(reference, rs),
+            self.norm.scaled(caption, cs),
             reference_rope,
             reference_segment,
         )
-        reference = reference + self.norm(rx) * rg
-        reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
+        reference = self.norm.scaled(rx, rg, reference)
+        reference_out = self.x_mlp(self.norm.scaled(reference, rms))
+        reference = self.norm.scaled(reference_out, rmg, reference)
         if self.c_mlp is not None:
-            caption = caption + self.norm(cx) * cg
-            caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
+            caption = self.norm.scaled(cx, cg, caption)
+            caption_out = self.c_mlp(self.norm.scaled(caption, cms))
+            caption = self.norm.scaled(caption_out, cmg, caption)
         return reference, caption, conditions
 
     def forward_editing(
@@ -470,26 +544,26 @@ class DenseBlock(ViduS3BackboneBlock):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
         vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
-            self.norm(target) * xs,
-            self.norm(source) * ns if source is not None else None,
+            self.norm.scaled(target, xs),
+            self.norm.scaled(source, ns) if source is not None else None,
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
             source_kv=source_kv,
         )
-        target = target + self.norm(vx) * xg
-        target_in = self.norm(target) * xms
+        target = self.norm.scaled(vx, xg, target)
+        target_in = self.norm.scaled(target, xms)
         if source is None:
             target_out = self.x_mlp(target_in)
         else:
-            source = source + self.norm(nx) * ng
-            source_in = self.norm(source) * nms
+            source = self.norm.scaled(nx, ng, source)
+            source_in = self.norm.scaled(source, nms)
             target_out, source_out = self.x_mlp(
                 torch.cat((target_in, source_in))
             ).split((len(target), len(source)))
-            source = source + self.norm(source_out) * nmg
-        target = target + self.norm(target_out) * xmg
+            source = self.norm.scaled(source_out, nmg, source)
+        target = self.norm.scaled(target_out, xmg, target)
         return target, source, video_kv, source_kv
 
 
@@ -511,4 +585,4 @@ class FinalLayer(nn.Module):
         self.adaln_modulation = None
 
     def forward(self, video: Tensor, step: int) -> Tensor:
-        return self.linear(self.norm(video) * self.scale[step])
+        return self.linear(self.norm.scaled(video, self.scale[step]))
