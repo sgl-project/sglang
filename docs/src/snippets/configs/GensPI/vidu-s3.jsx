@@ -72,7 +72,7 @@ export const config = {
       ];
       const mini = s.weights.endsWith("-mini");
       const verified = errors.length === 0 && (
-        s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 4)) ||
+        s.hw === "h200" || (s.hw === "b300" && (mini || gpus === 1 || gpus === 4)) ||
         (s.hw === "b200" && mini && gpus === 1)
       );
       const status = errors.length ? "error" : verified ? "verified" : "unverified";

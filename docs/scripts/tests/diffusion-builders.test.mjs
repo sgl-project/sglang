@@ -622,7 +622,7 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
   const config = get("GensPI/Vidu-S3.mdx");
   const measured = {
     h200: { mini: [1, 2, 4], pro: [1, 2, 4] },
-    b300: { mini: [1, 2, 4], pro: [4] },
+    b300: { mini: [1, 2, 4], pro: [1, 4] },
     b200: { mini: [1], pro: [] },
     rtx5090: { mini: [], pro: [] },
   };
