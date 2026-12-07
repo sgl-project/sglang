@@ -565,9 +565,6 @@ class WeightCacheDaemon:
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
             # the model, so release its object graph before moving any bytes.
-            # The Transformers backend registers every MoE layer in a module-level
-            # dict, which would keep the experts' original weights alive next to
-            # their packed copies.
             if hasattr(self.model, "release_moe_layer_registry"):
                 self.model.release_moe_layer_registry()
             self.model = None

@@ -76,9 +76,8 @@ def _project_candidate_logits(
         ):
             return bf16_gemm_dispatch(h, weight[:num_org], None)
         return torch.matmul(h, weight[:num_org].T)
-    # A packed weight can't be row-sliced to the org vocab like the dense path,
-    # and flashinfer's radix top-k only reads dense rows (a crop view would be
-    # copied), so mask the padded tail out of the top-k instead.
+    # A packed weight cannot be row-sliced to the org vocab, and the radix top-k
+    # would copy a crop view, so mask the padded tail out instead.
     logits = lm_head.quant_method.apply(lm_head, hidden, None).contiguous()
     if logits.shape[-1] > num_org:
         logits[:, num_org:] = float("-inf")
@@ -157,14 +156,12 @@ def candidate_topk(
     with_partition: bool = False,
     merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
+    """Global top-k candidates from the target head: hidden [N, H] -> ids, vals [N, K],
+    plus the full-vocabulary lse [N] fp32 under with_partition.
 
-    Under TP (vocab-sharded lm_head): local top-k per shard, all-gather K logits/ids (not
-    the full vocab), then a global top-k -- identical candidates at O(tp*K) instead of
-    O(vocab) gather bandwidth. with_partition also returns the full-vocabulary lse [N] fp32.
-    merged_unary_transform (TP > 1 without the partition, power-of-two TP, gfx950 kernels):
-    ``(multiplier, softcap)``; the local top-k packs values and ids for one FP32 all-gather,
-    one kernel merges them and returns ``tanh(v * multiplier / softcap) * softcap`` as the values.
+    merged_unary_transform ``(multiplier, softcap)`` applies only under TP > 1 without the
+    partition (power-of-two TP, gfx950 kernels): vals become
+    ``tanh(v * multiplier / softcap) * softcap``.
     """
     # The worker screens the head before capture, but the eager fallbacks attach
     # whatever the target has.
