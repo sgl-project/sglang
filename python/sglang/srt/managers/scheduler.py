@@ -158,6 +158,10 @@ from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+from sglang.srt.managers.inflight_prefix_gate import (
+    InflightPrefixGate,
+    order_promoted,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -555,6 +559,7 @@ class Scheduler(
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    inflight_prefix_gate: Optional[InflightPrefixGate] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
@@ -771,6 +776,7 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self.maybe_init_inflight_prefix_gate()
         self.metrics_reporter.shortest_prefill_load_scaling = (
             self.policy.shortest_prefill_load_scaling
         )
@@ -1750,6 +1756,61 @@ class Scheduler(
         )
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+
+    def maybe_init_inflight_prefix_gate(self) -> None:
+        """(Re)create the gate; it belongs to one prefix-cache generation."""
+        if self.inflight_prefix_gate is not None:
+            self.inflight_prefix_gate.reset()
+            self.inflight_prefix_gate = None
+        enabled = (
+            envs.SGLANG_ENABLE_INFLIGHT_PREFIX_GATE.get()
+            and self.tree_cache.supports_prefix_sharing()
+            and not self.tree_cache.supports_mamba()
+            and self.dllm_config is None
+            and self.disaggregation_mode != DisaggregationMode.DECODE
+        )
+        if enabled:
+            self.inflight_prefix_gate = InflightPrefixGate(
+                page_size=self.tree_cache.page_size,
+                is_eagle=self.spec_algorithm.is_eagle(),
+                min_saved_tokens_nonempty=envs.SGLANG_INFLIGHT_GATE_MIN_SAVED_NONEMPTY.get(),
+                min_saved_tokens_empty=envs.SGLANG_INFLIGHT_GATE_MIN_SAVED_EMPTY.get(),
+                min_save_ratio=envs.SGLANG_INFLIGHT_GATE_MIN_SAVE_RATIO.get(),
+                roi_alpha=envs.SGLANG_INFLIGHT_GATE_ROI_ALPHA.get(),
+                max_wait_tokens=envs.SGLANG_INFLIGHT_GATE_MAX_WAIT_TOKENS.get(),
+                max_defer_steps=envs.SGLANG_INFLIGHT_GATE_MAX_DEFER_STEPS.get(),
+                max_defer_rounds=envs.SGLANG_INFLIGHT_GATE_MAX_DEFER_ROUNDS.get(),
+                max_checks_per_step=envs.SGLANG_INFLIGHT_GATE_MAX_CHECKS_PER_STEP.get(),
+            )
+        if self.metrics_reporter.is_stats_logging_rank:
+            if self.inflight_prefix_gate is None:
+                logger.info(
+                    "InflightPrefixGate off: env=%s prefix_sharing=%s mamba=%s "
+                    "dllm=%s disagg=%s",
+                    envs.SGLANG_ENABLE_INFLIGHT_PREFIX_GATE.get(),
+                    self.tree_cache.supports_prefix_sharing(),
+                    self.tree_cache.supports_mamba(),
+                    self.dllm_config is not None,
+                    self.disaggregation_mode,
+                )
+            else:
+                gate = self.inflight_prefix_gate
+                logger.info(
+                    "InflightPrefixGate on: page_size=%d is_eagle=%s "
+                    "min_saved_empty=%d min_saved_nonempty=%d min_save_ratio=%s "
+                    "roi_alpha=%s max_wait_tokens=%d max_defer_steps=%d "
+                    "max_defer_rounds=%d max_checks_per_step=%d",
+                    gate.tree.page_size,
+                    gate.tree.is_eagle,
+                    gate.min_saved_tokens_empty,
+                    gate.min_saved_tokens_nonempty,
+                    gate.min_save_ratio,
+                    gate.roi_alpha,
+                    gate.max_wait_tokens,
+                    gate.max_defer_steps,
+                    gate.max_defer_rounds,
+                    gate.max_checks_per_step,
+                )
 
     def feed_watchdog(self) -> None:
         """Tell the watchdogs the scheduler is alive while it waits on the host
@@ -5168,11 +5229,34 @@ class Scheduler(
             # The next chunk runs ahead of the verdict; a failed load aborts both.
             chunked_req.prefix_len = chunked_req.kv.kv_committed_len
         self.prefill_admission_no_token = False
+        gate = self.inflight_prefix_gate
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
+
+        if gate is not None:
+            # A span whose leader checkpointed unblocks the followers that
+            # deferred on it; order them first within their priority class.
+            published = gate.prune()
+            promotions = 0
+            if published:
+                for req in self.waiting_queue:
+                    if req.inflight_defer_entry_id in published:
+                        req.inflight_resolved_boost = True
+                        req.inflight_defer_entry_id = None
+                        promotions += 1
+            if self.metrics_reporter.enable_metrics:
+                self.metrics_collector.increment_inflight_prefix_gate_published(
+                    len(published)
+                )
+                self.metrics_collector.increment_inflight_prefix_gate_promotions(
+                    promotions
+                )
+                self.metrics_collector.set_inflight_prefix_gate_entries(
+                    gate.entry_count()
+                )
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
@@ -5227,19 +5311,24 @@ class Scheduler(
         self._ack_waiting_health_checks()
         # Get priority queue
         self.policy.poll_storage_prefetches(self.waiting_queue)
-        self.waiting_queue.reorder(
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                processed_tokens=self.processed_tokens_counter,
-                bootstrap_queue=(
-                    self.disagg_prefill_bootstrap_queue.queue
-                    if self.disagg_prefill_bootstrap_queue is not None
-                    else []
-                ),
-                chunked_req=self.chunked_req,
-            )
+        ordered = self.policy.calc_priority(
+            self.waiting_queue,
+            running_batch,
+            processed_tokens=self.processed_tokens_counter,
+            bootstrap_queue=(
+                self.disagg_prefill_bootstrap_queue.queue
+                if self.disagg_prefill_bootstrap_queue is not None
+                else []
+            ),
+            chunked_req=self.chunked_req,
         )
+        if gate is not None:
+            ordered = order_promoted(
+                ordered,
+                priority_sign=self.policy.priority_sign,
+                with_priority=self.enable_priority_scheduling,
+            )
+        self.waiting_queue.reorder(ordered)
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5314,9 +5403,18 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
+            prev_can_run_len = len(adder.can_run_list)
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            if (
+                gate is not None
+                and len(adder.can_run_list) > prev_can_run_len
+                and adder.can_run_list[-1] is resumed_req
+            ):
+                # The continuing chunk registers before any waiting candidate,
+                # so a follower can wait for the chunk it shares.
+                gate.admit(resumed_req)
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5370,7 +5468,7 @@ class Scheduler(
         )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
-        for req in candidates:
+        for check_index, req in enumerate(candidates):
             if bounded_active and not self.policy.allows_admission(req):
                 break
             # A spent pass budget admits no one, even before the first
@@ -5454,6 +5552,27 @@ class Scheduler(
             # queued drops the copy its match staged.
             defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            if gate is not None:
+                # A follower this pass defers on computes no KV, so it takes no
+                # slot, row or budget; the next pass either hits the published
+                # prefix or the bounded wait expires.
+                defer = gate.should_defer(
+                    req,
+                    can_run_count=len(adder.can_run_list),
+                    current_step=self.forward_ct,
+                    check_index=check_index,
+                )
+                if self.metrics_reporter.enable_metrics:
+                    outcome, saved_tokens, wait_tokens = gate.last_decision
+                    self.metrics_collector.observe_inflight_prefix_gate_decision(
+                        outcome, saved_tokens, wait_tokens
+                    )
+                if defer:
+                    if defer_cow_slot:
+                        self._drop_unadmitted_match(req)
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5486,6 +5605,8 @@ class Scheduler(
                     batch_has_bidir = True
                 if req.input_embeds is not None:
                     batch_has_embeds = True
+                if gate is not None:
+                    gate.admit(req)
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -5747,6 +5868,21 @@ class Scheduler(
         carries to `_on_step_processed`."""
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
+        if (
+            self.inflight_prefix_gate is not None
+            and self.forward_ct % 200 == 0
+            and self.metrics_reporter.is_stats_logging_rank
+        ):
+            gate = self.inflight_prefix_gate
+            logger.info(
+                "InflightPrefixGate: step=%d entries=%d decisions=%s "
+                "deferred_tokens=%d wait_tokens=%d",
+                self.forward_ct,
+                gate.entry_count(),
+                gate.stats,
+                gate.deferred_tokens,
+                gate.wait_tokens,
+            )
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
         batch.after_idle_gap = self._sched_idled
@@ -7060,6 +7196,10 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            if self.inflight_prefix_gate is not None:
+                self.inflight_prefix_gate.reset()
+                for req in self.waiting_queue:
+                    req.clear_inflight_defer()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()

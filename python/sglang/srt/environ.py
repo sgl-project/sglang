@@ -749,6 +749,26 @@ class Envs:
     # Scheduler token budgeting and admission
     # ===================================================================
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
+    # Defer a waiting request whose shared prefix a live prefill is already
+    # computing, instead of recomputing that prefix in this batch.
+    SGLANG_ENABLE_INFLIGHT_PREFIX_GATE = EnvBool(False)
+    # A deferred candidate must save at least this many prompt tokens, against a
+    # batch that already has work, or against an empty one (a split batch costs
+    # a scheduler round and launch bubbles, so an empty batch asks for more).
+    SGLANG_INFLIGHT_GATE_MIN_SAVED_NONEMPTY = EnvInt(128)
+    SGLANG_INFLIGHT_GATE_MIN_SAVED_EMPTY = EnvInt(512)
+    # ... and that share of its own uncached prompt (a tiny overlap is not
+    # worth stalling a long request).
+    SGLANG_INFLIGHT_GATE_MIN_SAVE_RATIO = EnvFloat(0.25)
+    # Wait only when saved >= alpha * the leader's remaining prefill tokens.
+    SGLANG_INFLIGHT_GATE_ROI_ALPHA = EnvFloat(0.5)
+    # Upper bound on the leader work a follower waits for, and on the wait
+    # itself: steps since its first defer, and total deferrals (anti-starvation).
+    SGLANG_INFLIGHT_GATE_MAX_WAIT_TOKENS = EnvInt(16384)
+    SGLANG_INFLIGHT_GATE_MAX_DEFER_STEPS = EnvInt(4)
+    SGLANG_INFLIGHT_GATE_MAX_DEFER_ROUNDS = EnvInt(8)
+    # Candidates the gate may inspect in one scheduling pass.
+    SGLANG_INFLIGHT_GATE_MAX_CHECKS_PER_STEP = EnvInt(128)
     # PD prefill: bootstrap-queued requests each refresh also touches; 0 skips them.
     SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX = EnvInt(512)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)

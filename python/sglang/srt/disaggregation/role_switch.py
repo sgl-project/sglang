@@ -144,6 +144,9 @@ def handle_pd_role_switch(
             scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
             scheduler.init_disaggregation()
+            # The prefix-cache generation changed: spans of the old role must
+            # not gate admission in the new one.
+            scheduler.maybe_init_inflight_prefix_gate()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(

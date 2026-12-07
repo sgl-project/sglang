@@ -590,6 +590,12 @@ class Req(ReqDllmMixin):
         # processed yet.
         self.inflight_steps = 0
 
+        # InflightPrefixGate: which in-flight span this request deferred on.
+        self.inflight_defer_start_step: Optional[int] = None
+        self.inflight_defer_entry_id: Optional[int] = None
+        self.inflight_defer_count: int = 0
+        self.inflight_resolved_boost: bool = False
+
         # For retraction
         self.is_retracted = False
         # Indicates if the req has ever been retracted.
@@ -1510,6 +1516,13 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
+    def clear_inflight_defer(self) -> None:
+        """Forget the span this request waited on, and the wait a defer earned."""
+        self.inflight_defer_start_step = None
+        self.inflight_defer_entry_id = None
+        self.inflight_defer_count = 0
+        self.inflight_resolved_boost = False
+
     def reset_for_retract(self):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
@@ -1535,6 +1548,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
         self.already_computed = 0
+        self.clear_inflight_defer()
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
