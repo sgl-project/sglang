@@ -401,9 +401,17 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             device=self.gpu_device,
         )
 
+    def _ascend_device_page_view(self, l: int) -> torch.Tensor:
+        pages = self.device_buffers[l]
+        # A grouped low-ratio index page is an opaque byte row. Present one
+        # native slot per FULL page to the Ascend whole-page copy operator.
+        if pages.ndim == 2:
+            return pages[:, None, None, :]
+        return pages
+
     def _host_page_view(self, l: int) -> torch.Tensor:
         """View a host layer in the layout required by its Ascend copy op."""
-        device_buffer = self.device_buffers[l]
+        device_buffer = self._ascend_device_page_view(l)
         page_shape = (device_buffer.shape[1], 1, device_buffer.shape[-1])
         if self.layout == "layer_first":
             layer_buffer = self.kv_buffer[l]
@@ -588,11 +596,11 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             # HiCache keeps KV-derived pools in the FULL logical coordinate
             # space. Ascend consumes one full page's slots, so translate the
             # already resolved page rows only at this backend boundary.
-            page_slots = int(self.device_buffers[0].shape[1])
+            page_slots = int(self._ascend_device_page_view(0).shape[1])
             page_device_indices = self._to_page_slots(device_indices, page_slots)
             page_host_indices = self._to_page_slots(host_indices, page_slots)
             for l in range(self.layer_num):
-                dev_view = self.device_buffers[l].unsqueeze(0)
+                dev_view = self._ascend_device_page_view(l).unsqueeze(0)
                 # dev_view: [1, dev_pages, page_slots, 1, kv_dim]
                 host_view = self._host_page_view(l)
                 if self.layout == "layer_first":
@@ -691,10 +699,11 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
         elif io_backend == "kernel_ascend":
             # NPU whole-page H2D via Ascend dim-exchange op, for layer_id only.
-            page_slots = int(self.device_buffers[layer_id].shape[1])
+            device_pages = self._ascend_device_page_view(layer_id)
+            page_slots = int(device_pages.shape[1])
             page_device_indices = self._to_page_slots(device_indices, page_slots)
             page_host_indices = self._to_page_slots(host_indices, page_slots)
-            dev_view = self.device_buffers[layer_id].unsqueeze(0)
+            dev_view = device_pages.unsqueeze(0)
             # dev_view: [1, dev_pages, page_slots, 1, kv_dim]
             host_view = self._host_page_view(layer_id)
             if self.layout == "layer_first":

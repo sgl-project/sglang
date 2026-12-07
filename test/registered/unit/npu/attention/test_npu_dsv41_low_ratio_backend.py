@@ -421,7 +421,7 @@ class TestPairStatePool(CustomTestCase):
 class TestIndexerBufferAccessors(CustomTestCase):
     """Index K and its scale live on the per-ratio index pool.
 
-    ``get_index_k``/``get_index_scale`` are defined by ``DSV41NPUIndexerPool``;
+    ``get_index_k``/``get_index_scale`` are provided by the per-ratio pool;
     the token-to-KV pool has to resolve the layer's *ratio* first and then pass
     the per-ratio ``compress_layer_id``. Reading them straight off the
     token-to-KV pool (or passing a ``compress_layer_id`` where a ``layer_id`` is
@@ -471,12 +471,12 @@ class TestPdBufferEnumeration(CustomTestCase):
     V4.1 has no C4 pool, so keying the description off ``c4_kv_pool`` returned
     an empty main component: a PD peer would register no compressed KV and
     transfer nothing. V4.1's main component is the per-ratio compressed KV
-    followed by that ratio's index K then index scale, one item per full page
+    followed by that ratio's index pages, one item per full page
     (the index pools page at ``DSV41_INDEX_PAGE_SIZE``, so their item is the run
     of index pages tiling a full page).
     """
 
-    def _pool(self, *, ratios, page_size, kv_layers=2, index_layers=1):
+    def _pool(self, *, ratios, page_size, arch35=True, kv_layers=2, index_layers=1):
         kv_pools = {}
         index_pools = {}
         for ratio in ratios:
@@ -486,17 +486,18 @@ class TestPdBufferEnumeration(CustomTestCase):
                     for _ in range(kv_layers)
                 ]
             )
-            index_pools[ratio] = SimpleNamespace(
-                index_k_buffer=[
-                    torch.zeros((8, DSV41_INDEX_PAGE_SIZE, 1, 64), dtype=torch.uint8)
-                    for _ in range(index_layers)
-                ],
-                index_scale_buffer=[
-                    torch.zeros((8, DSV41_INDEX_PAGE_SIZE, 1, 4), dtype=torch.uint8)
-                    for _ in range(index_layers)
-                ],
-                page_size=DSV41_INDEX_PAGE_SIZE,
-            )
+            with patch.object(dsv4_memory_pool, "is_npu_arch35", return_value=arch35):
+                index_pools[ratio] = DSV4NPUTokenToKVPool._make_indexer_pool(
+                    SimpleNamespace(_is_v41_model=lambda: True),
+                    size=(4 * page_size) // ratio,
+                    page_size=DSV41_INDEX_PAGE_SIZE,
+                    dtype=torch.bfloat16,
+                    index_head_dim=128,
+                    layer_num=index_layers,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    force_fp4=True,
+                )
         fake = SimpleNamespace(
             c4_kv_pool=None,
             c128_kv_pool=None,
@@ -517,41 +518,54 @@ class TestPdBufferEnumeration(CustomTestCase):
             ([], [], []),
         )
 
-    def test_each_ratio_registers_its_kv_then_index_k_then_index_scale(self):
+    def test_each_ratio_registers_its_kv_then_whole_index_pages(self):
         page_size = 256
-        (ptrs, lens, items), kv_pools, index_pools = self._pool(
-            ratios=(1, 2), page_size=page_size, kv_layers=2, index_layers=1
-        )
-        index_pages = page_size // DSV41_INDEX_PAGE_SIZE
-        # Ratio 1 first (KV, K, scale), then ratio 2 -- the fixed order both PD
-        # peers derive from the shared compression config. Ratio-1 compressed KV
-        # item is one physical page; ratio 2 pages at half the full page.
-        self.assertEqual(
-            items,
-            [
-                page_size * 320,
-                page_size * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * index_pages,
-                DSV41_INDEX_PAGE_SIZE * 4 * index_pages,
-                (page_size // 2) * 320,
-                (page_size // 2) * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2),
-                DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2),
-            ],
-        )
-        for buf, ptr in zip(
-            (
-                *kv_pools[1].kv_buffer,
-                *index_pools[1].index_k_buffer,
-                *index_pools[1].index_scale_buffer,
-                *kv_pools[2].kv_buffer,
-                *index_pools[2].index_k_buffer,
-                *index_pools[2].index_scale_buffer,
-            ),
-            ptrs,
-        ):
-            self.assertEqual(ptr, buf.data_ptr())
-        self.assertEqual(lens[0], kv_pools[1].kv_buffer[0].nbytes)
+        for arch35, index_bytes in ((True, 68), (False, 256)):
+            with self.subTest(arch35=arch35):
+                (ptrs, lens, items), kv, index = self._pool(
+                    ratios=(1, 2), page_size=page_size, arch35=arch35
+                )
+                expected_items = []
+                buffers = []
+                # Both PD peers register ratio 1 first, then ratio 2.
+                # Within each ratio, compressed KV precedes the index pages.
+                for ratio in (1, 2):
+                    slots = page_size // ratio
+                    expected_items.extend(
+                        [slots * 320, slots * 320, slots * index_bytes]
+                    )
+                    region = index[ratio].indexer_buffer_info()
+                    self.assertIsNone(region.scale)
+                    buffers.extend([*kv[ratio].kv_buffer, *region.key.buffers])
+                self.assertEqual(items, expected_items)
+                self.assertEqual(ptrs, [buf.data_ptr() for buf in buffers])
+                self.assertEqual(lens, [buf.nbytes for buf in buffers])
+
+    def test_fp4_operator_views_write_into_transferred_page(self):
+        (_, _, items), _, index = self._pool(ratios=(2,), page_size=256)
+        pool = index[2]
+        p = pool.page_size
+        page = pool.get_index_k_with_scale_buffer(0)
+        keys, scales = pool.get_index_k(0), pool.get_index_scale(0)
+        self.assertEqual(page.shape, (pool.size // p + 1, 68 * p))
+        self.assertEqual(keys.stride(), (68 * p, 64, 64, 1))
+        self.assertEqual(scales.view(-1, p, 1, 2, 2).stride(), (68 * p, 4, 4, 2, 1))
+        self.assertEqual(scales.data_ptr() - keys.data_ptr(), p * 64)
+        # Write the last slot of the first FULL page and the first of the next.
+        # Both operators' writes must be visible to a raw PD page copy.
+        last_page = (256 // 2) // p - 1
+        keys[last_page, -1].fill_(11)
+        scales[last_page, -1].fill_(22)
+        keys[last_page + 1, 0].fill_(33)
+        scales[last_page + 1, 0].fill_(44)
+        raw = page.flatten()
+        boundary = items[-1]
+        expected = torch.zeros_like(raw)
+        expected[boundary - 68 * p + (p - 1) * 64 : boundary - 4 * p] = 11
+        expected[boundary - 4 : boundary] = 22
+        expected[boundary : boundary + 64] = 33
+        expected[boundary + 64 * p : boundary + 64 * p + 4] = 44
+        self.assertTrue(torch.equal(raw, expected))
 
     def test_a_stage_without_low_ratios_describes_nothing(self):
         (ptrs, lens, items), _, _ = self._pool(ratios=(), page_size=128)
