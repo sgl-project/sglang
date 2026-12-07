@@ -319,8 +319,6 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
                 **mooncake_envs,
             },
             "router_args": [
-                "--policy",
-                "round_robin",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",

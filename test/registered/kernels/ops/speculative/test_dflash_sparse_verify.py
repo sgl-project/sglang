@@ -12,6 +12,7 @@ from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
 from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -113,8 +114,11 @@ def _support_on_every_rank(*, raw, world, sampling_info, draft_input):
     sparse_verify = _sparse_verify(world)
     batch = SimpleNamespace(return_logprob=False, sampling_info=sampling_info)
     assert sparse_verify.eligible(
-        verify=SamplingPipeline(sampler=None, watermark=None).plan_verify(
-            batch, watermark_full_mask=False
+        verify=SamplingPipeline(sampler=None, watermark=None).bind_verify(
+            batch,
+            VerifyRows.block(
+                torch.zeros(sampling_info.top_ks.shape[0], BLOCK, dtype=torch.long)
+            ),
         ),
         max_top_k=draft_input.max_top_k,
         shard_width=shards[0].shape[1],

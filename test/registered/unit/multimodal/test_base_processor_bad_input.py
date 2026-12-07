@@ -6,7 +6,7 @@ Media the client supplied but that cannot be fetched or decoded must raise
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import asyncio
 import base64
@@ -149,9 +149,13 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
     def test_encoder_redacts_decoder_details(self):
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
         from sglang.srt.disaggregation.encoder.server import BadRequestError
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
 
         processor = object.__new__(EncoderPreprocessor)
         processor.use_image_processor_gpu = False
+        processor.encoder_media_processor_config = EncoderMediaProcessorConfig()
         with (
             patch(
                 "sglang.srt.disaggregation.encoder.preprocessor.load_image",
