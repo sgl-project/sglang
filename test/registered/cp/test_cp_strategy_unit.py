@@ -6,11 +6,24 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QwenSparseAttnBackend,
+)
 from sglang.srt.layers.cp.base import (
     init_cp_strategy,
 )
 from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
-from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+from sglang.srt.layers.cp.interleave import (
+    DSAInterleaveCPIndexerOverlap,
+    InterleaveContextParallelMetadata,
+    InterleaveCPStrategy,
+)
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
     pad_local_rows,
@@ -577,6 +590,35 @@ class TestCPZigzagStrategy(CustomTestCase):
         ):
             return strategy.can_apply(8, fb), strategy.can_apply(8, fb)
 
+    def test_flashinfer_check_resolves_through_hybrid_linear_wrapper(self):
+        def hybrid_linear_over(leaf):
+            wrapper = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+            wrapper.full_attn_backend = leaf
+            return wrapper
+
+        qsa = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        self.assertEqual(
+            self._can_apply_with_backend("flashinfer", hybrid_linear_over(qsa)),
+            (True, True),
+        )
+        with self.assertRaisesRegex(ValueError, "not validated"):
+            self._can_apply_with_backend(
+                "flashinfer", hybrid_linear_over(AttentionBackend())
+            )
+
+        flashinfer = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
+        with patch.object(
+            FlashInferAttnBackend,
+            "prefill_cp_unsupported_reason",
+            return_value="only dense MHA/GQA attention is supported",
+        ):
+            self.assertEqual(
+                self._can_apply_with_backend(
+                    "flashinfer", hybrid_linear_over(flashinfer)
+                ),
+                (False, False),
+            )
+
 
 class TestCPInterleaveStrategy(CustomTestCase):
     def setUp(self):
@@ -850,6 +892,30 @@ class TestCPInterleaveStrategy(CustomTestCase):
         self.assertIsNone(stream)
         self.assertTrue(torch.equal(full_k_nope, full_latent[:, :3].unsqueeze(1)))
         self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
+
+    def test_indexer_overlap_sees_dsa_under_hybrid_linear_wrapper(self):
+        """KDA + DSA models (Kimi-K3.1, GLM-5.3-Flash) wrap DSA in a hybrid
+        linear backend; the overlap check must still find the DSA backend."""
+        dsa = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        dsa.dsa_prefill_impl = "trtllm"
+        dsa.use_mha = False
+        hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        hybrid.full_attn_backend = dsa
+        attention = SimpleNamespace(
+            indexer=SimpleNamespace(topk_output_width=2048),
+            _fuse_rope_for_trtllm_mla=lambda forward_batch: True,
+        )
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=InterleaveContextParallelMetadata(),
+        )
+        overlap = DSAInterleaveCPIndexerOverlap(attention, forward_batch)
+
+        with (
+            patch("sglang.srt.utils.is_cuda", return_value=True),
+            forward_context(ForwardContext(attn_backend=hybrid)),
+        ):
+            self.assertTrue(overlap._can_overlap())
 
 
 if __name__ == "__main__":

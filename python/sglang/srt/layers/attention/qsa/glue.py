@@ -30,34 +30,11 @@ def build_qsa_indexer(
     )
 
 
-def resolve_qsa_sparse_backend(attn_backend):
-    """Backend owning the QSA MTP sparse-selection hooks;
-    a hybrid wrapper keeps them on its full-attention side.
-    ``set_mtp_shared_sparse_indices`` is the probe, the one hook all owners define."""
-
-    if hasattr(attn_backend, "set_mtp_shared_sparse_indices"):
-        return attn_backend
-    full_attn_backend = getattr(attn_backend, "full_attn_backend", None)
-    if full_attn_backend is not None and hasattr(
-        full_attn_backend, "set_mtp_shared_sparse_indices"
-    ):
-        return full_attn_backend
-    return attn_backend
-
-
 def get_qsa_indexer_metadata(attn_backend, layer_id: int, forward_batch):
-    """Fetch indexer metadata from a (possibly hybrid-wrapped) backend."""
+    """Fetch indexer metadata from the backend serving this forward."""
 
-    metadata = None
-    get_metadata = getattr(attn_backend, "get_indexer_metadata", None)
-    if get_metadata is not None:
-        metadata = get_metadata(layer_id, forward_batch)
-    if metadata is None:
-        full_attn_backend = getattr(attn_backend, "full_attn_backend", None)
-        if full_attn_backend is not None and full_attn_backend is not attn_backend:
-            get_metadata = getattr(full_attn_backend, "get_indexer_metadata", None)
-            if get_metadata is not None:
-                metadata = get_metadata(layer_id, forward_batch)
+    backend = attn_backend.resolve(forward_batch.forward_mode)
+    metadata = backend.get_indexer_metadata(layer_id, forward_batch)
     if metadata is None:
         raise RuntimeError("QSA backend did not provide indexer metadata")
     return metadata
@@ -66,5 +43,4 @@ def get_qsa_indexer_metadata(attn_backend, layer_id: int, forward_batch):
 __all__ = [
     "build_qsa_indexer",
     "get_qsa_indexer_metadata",
-    "resolve_qsa_sparse_backend",
 ]

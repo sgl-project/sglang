@@ -532,8 +532,7 @@ class HYV4Attention(DeepseekV2AttentionMLA):
         return self._apply_attention_output_gate_fallback(attn_out, gate, backend)
 
     def dispatch_attn_forward_method(self, forward_batch):
-        backend = get_attn_backend()
-        backend = getattr(backend, "primary", backend)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if hasattr(backend, "use_mha") and backend.use_mha is not False:
             backend.use_mha = False
         method = super().dispatch_attn_forward_method(forward_batch)
