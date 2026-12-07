@@ -16,18 +16,21 @@ lies past it.
 from __future__ import annotations
 
 import logging
-from typing import Dict, Sequence, Tuple
+from contextlib import nullcontext
+from typing import Dict, Optional, Sequence, Tuple
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.kvcache.copy_pages import copy_pages
-from sglang.kernels.ops.kvcache.zero_pages import zero_pages
+from sglang.kernels.ops.kvcache.zero_pages import bind_zero_pages, zero_pages
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
 from sglang.srt.mem_cache.memory_pool import KvBufferDesc
+from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,7 @@ class KVArena:
         self.backed_after_capture = backed_after_capture
         self._sink = sink_bytes
         self._vmm_owner = None
+        self.custom_mem_pool = None
         self.page_parts = {}
 
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -134,7 +138,23 @@ class KVArena:
                 self._vmm_owner.ensure_prefix(self._sink)
                 self.accessible_bytes = self._sink
             else:
-                self.raw = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+                # Mooncake MNNVL peer writes require cuMemCreate fabric allocations.
+                enable_custom_mem_pool, custom_mem_pool, _ = (
+                    maybe_init_custom_mem_pool(device=device)
+                    if is_cuda()
+                    else (False, None, None)
+                )
+                with (
+                    torch.cuda.use_mem_pool(custom_mem_pool)
+                    if enable_custom_mem_pool
+                    else nullcontext()
+                ):
+                    self.raw = torch.empty(
+                        total_bytes, dtype=torch.uint8, device=device
+                    )
+                self.custom_mem_pool = (
+                    custom_mem_pool if enable_custom_mem_pool else None
+                )
                 self.accessible_bytes = total_bytes
         self._initialize(self.raw[: self.accessible_bytes])
 
@@ -240,6 +260,35 @@ class KVArena:
         )
         if name in self.page_parts:
             self.page_parts[name].reset_rows(units)
+
+    def bind_zero_units(
+        self,
+        name: str,
+        virtual_units: torch.Tensor,
+        v2p: torch.Tensor,
+        p2v: torch.Tensor,
+        *,
+        start: Optional[int] = None,
+        units: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Bind ``virtual_units`` to physical units of one band in its tables
+        ``v2p``/``p2v`` and zero those units as `zero_units` does, the bind
+        and the zeroing in one launch. The physical units are ``units``, or the
+        ascending run from ``start``; returns them."""
+        band = self._by_name[name]
+        units = bind_zero_pages(
+            self.raw,
+            virtual_units,
+            v2p,
+            p2v,
+            num_pages=self._extent[name] // band.unit_entries,
+            page_bytes=band.unit_bytes,
+            start_page=start,
+            pages=units,
+        )
+        if name in self.page_parts:
+            self.page_parts[name].reset_rows(units)
+        return units
 
     # -- backing --
 
