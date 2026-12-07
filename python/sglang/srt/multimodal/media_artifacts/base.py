@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
 import numpy as np
@@ -63,6 +63,7 @@ class MediaArtifact(Protocol):
     content_digest: str
     artifact_key: str
     feature_hash: int
+    feature: Any
 
     @property
     def has_feature(self) -> bool: ...
@@ -111,6 +112,7 @@ class MediaArtifactCacheMixin:
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
     artifact_discard_alpha_channel: bool = True
     smart_rgb_conversion: bool = False
+    apply_exif_orientation: bool = True
 
     def artifact_preprocess_kwargs(
         self, source: Any, modality: Modality
@@ -161,12 +163,13 @@ class MediaArtifactCacheMixin:
             return data
         if isinstance(data, np.ndarray):
             return torch.from_numpy(data)
-        if isinstance(data, Image.Image):
-            data.load()
-            return self._ensure_rgb_image(data)
         try:
             with decoding_admitted_media(data):
-                image, _ = load_image(data, self.gpu_image_decode)
+                image, _ = load_image(
+                    data,
+                    self.gpu_image_decode,
+                    apply_exif_orientation=self.apply_exif_orientation,
+                )
             if isinstance(image, Image.Image):
                 image.load()
         except CLIENT_MEDIA_EXCEPTIONS as e:
@@ -179,8 +182,6 @@ class MediaArtifactCacheMixin:
             image, Image.Image
         ):
             return image
-        # NOTE: smart_to_rgb also applies EXIF orientation, so RGB images take
-        # it too, as in MultimodalProcessorMixin._load_single_item.
         if self.smart_rgb_conversion:
             return smart_to_rgb(image)
         if image.mode == "RGB":
@@ -499,6 +500,24 @@ class MediaArtifactCacheMixin:
             self.validate_artifact(artifact, entry)
         return artifacts
 
+    async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
+        """Copy a retained CPU feature that views a larger storage, such as its batch.
+
+        The cache charges a tensor its whole storage and frees it only when no
+        view is left, so a slice of a batch would cost and keep the whole batch.
+        """
+        feature = artifact.feature
+        if (
+            not isinstance(feature, torch.Tensor)
+            or feature.device.type != "cpu"
+            or feature.untyped_storage().nbytes() == feature.nbytes
+            # The cache would refuse it, so the copy would only be thrown away.
+            or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
+        ):
+            return artifact
+        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
+        return replace(artifact, feature=owned)
+
     async def _compute_cache_misses(
         self,
         misses_to_compute: Sequence[CacheMiss[str, MediaArtifact]],
@@ -558,6 +577,10 @@ class MediaArtifactCacheMixin:
                     )
                 cache_value = artifact.cache_value()
                 self.validate_artifact(cache_value, entry)
+                owned_value = await self._own_feature_storage(cache_value)
+                if cache_value is artifact:
+                    artifact = owned_value
+                cache_value = owned_value
                 # 3. return full artifacts and retain cache-safe copies
                 self.mm_preprocess_cache.complete_miss(
                     missed,
