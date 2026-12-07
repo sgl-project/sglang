@@ -511,8 +511,48 @@ class TestControllerUnifiedKeys(CustomTestCase):
             ],
         )
 
+    def test_native_mamba_checkpoints_match_only_compatible_shards(self):
+        controller = self._hybrid_controller(PoolName.MAMBA)
+        entry = controller.mem_pool_host.entries[-1]
+        device = SimpleNamespace(
+            conv_storage_channels=(),
+            mamba_layer_ids=[1, 3],
+            conv_slice_axis=0,
+            conv_shard_groups=None,
+        )
+        entry.device_pool = device
+        entry.host_pool.get_hybrid_pool_buffer = lambda: [torch.empty(3, 2, 1, 8)]
+        entry.host_pool.slot_state_device_tensors = ()
+
+        def suffix(rank, size):
+            parallel = SimpleNamespace(
+                pp_size=1,
+                tp_rank=rank,
+                tp_size=size,
+                attn_tp_rank=rank,
+                attn_tp_size=size,
+            )
+            with patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ):
+                keys, spans = controller._unified_sidecar_chunks(
+                    entry, model_name="org/model", attn_cp_size=1
+                )
+            self.assertIsNone(spans)
+            return keys
+
+        original = suffix(0, 2)
+        self.assertEqual(original, suffix(0, 2))
+        self.assertNotEqual(original, suffix(1, 2))
+        self.assertNotEqual(original, suffix(0, 1))
+        entry.host_pool.get_hybrid_pool_buffer = lambda: [torch.empty(5, 2, 1, 4, 2)]
+        self.assertNotEqual(original, suffix(0, 2))
+
     def test_hybrid_unified_rejects_unsupported_sidecars_and_pp(self):
-        with self.assertRaisesRegex(NotImplementedError, "SWA sidecar pools only"):
+        with self.assertRaisesRegex(
+            NotImplementedError, "SWA and Mamba sidecar pools only"
+        ):
             self._hybrid_plans(self._hybrid_controller(PoolName.INDEXER))
         with self.assertRaisesRegex(NotImplementedError, "pipeline parallelism"):
             self._hybrid_plans(self._hybrid_controller(), pp_size=2)

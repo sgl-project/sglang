@@ -1978,7 +1978,7 @@ class TestShardedStorageAttach(CustomTestCase):
     def test_attach_rejects_sidecars_before_creating_a_backend(self):
         for backend, error in (
             ("file", "Unified file storage does not support sidecar pools"),
-            ("mooncake", "SWA sidecar pools only"),
+            ("mooncake", "SWA and Mamba sidecar pools only"),
         ):
             with (
                 self.subTest(backend=backend),

@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
+    ConvStorageChunk,
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
@@ -23,6 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
     SidecarPoolSpec,
+    SidecarSpans,
     disabled_l3_layout,
     l3_page_span,
 )
@@ -1035,7 +1037,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         self,
         pool_name: str,
         suffixes: List[str],
-        chunk_spans: List[Tuple[int, int]],
+        chunk_spans: SidecarSpans,
     ) -> None:
         self.unified_sidecar_chunks[str(pool_name)] = (suffixes, chunk_spans)
 
@@ -1582,7 +1584,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 # Mooncake reads a shorter object into a larger buffer and reports
                 # success; the rest of that chunk's span would keep stale bytes.
                 io_results = [
-                    result if result == size else -1
+                    result
+                    if result == (sum(size) if isinstance(size, list) else size)
+                    else -1
                     for result, size in zip(io_results, all_sizes)
                 ]
 
@@ -1602,7 +1606,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         key_strs: List[str],
         key_multiplier: int,
         exist_states: Optional[List[int]],
-        chunk_spans: Optional[List[Tuple[int, int]]] = None,
+        chunk_spans: SidecarSpans = None,
     ) -> Tuple[List[Any], List[Any]]:
         # Only pages the store is missing need per-layer addresses. Zero
         # placeholders keep result and group offsets aligned for the rest.
@@ -1636,7 +1640,24 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         selected_keys = [key_strs[i] for i in object_indices]
         ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
-        if chunk_spans is not None:
+        if chunk_spans and isinstance(chunk_spans[0], ConvStorageChunk):
+            # Each object gathers the same channels from every layer and conv row.
+            # A reader with a different TP split scatters them into its own stride.
+            ptrs, sizes = [], []
+            ncomp = len(host_pool.conv_buffer)
+            for page in range(0, len(ptr_list), ncomp):
+                for chunk in chunk_spans:
+                    index = page + chunk.component
+                    if chunk.width == chunk.row_stride:
+                        ptrs.append(ptr_list[index])
+                        sizes.append(element_size_list[index])
+                        continue
+                    base = ptr_list[index] + chunk.offset
+                    offsets = range(0, element_size_list[index], chunk.row_stride)
+                    ptrs.append([base + offset for offset in offsets])
+                    sizes.append([chunk.width] * len(offsets))
+            ptr_list, element_size_list = ptrs, sizes
+        elif chunk_spans is not None:
             # One run per page block; each unified chunk is a span of it.
             element_size_list = [length for _ in ptr_list for _, length in chunk_spans]
             ptr_list = [

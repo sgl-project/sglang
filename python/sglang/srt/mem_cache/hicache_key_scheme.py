@@ -39,10 +39,12 @@ keyspace even though both store as uint8.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 
 import msgspec
 
+from sglang.srt.mem_cache.hicache_storage import ConvStorageChunk, SidecarSpans
 from sglang.srt.mem_cache.pool_host.page_unified import (
     PAGE_UNIFIED_OBJECT_LAYOUT,
     PageUnifiedLayout,
@@ -392,3 +394,59 @@ def _layer_chunks(
         [f"L{a}-{b}" for a, b in bounds],
         [(a - start_layer, b - start_layer) for a, b in bounds],
     )
+
+
+def plan_unified_mamba(
+    entry, *, model_name, page_size, parallel, attn_cp_size
+) -> tuple[list[str], SidecarSpans]:
+    """Name native state shards or tile conv-only state in global channel order."""
+    pool = entry.host_pool
+    channels = entry.device_pool.conv_storage_channels
+    layers = entry.device_pool.mamba_layer_ids
+    if not channels:
+        # Native checkpoints require matching component boundaries and shards.
+        signature = (
+            model_name,
+            page_size,
+            layers,
+            entry.device_pool.conv_slice_axis,
+            entry.device_pool.conv_shard_groups,
+            [(list(t.shape[1:]), str(t.dtype)) for t in pool.get_hybrid_pool_buffer()],
+            parallel.tp_size,
+            parallel.tp_rank,
+            parallel.attn_tp_size,
+            parallel.attn_tp_rank,
+            attn_cp_size,
+        )
+        digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:16]
+        return [f"mamba1-{digest}"], None
+
+    if pool.temporal_state_elem_size or len(channels) != len(pool.conv_buffer):
+        raise ValueError("Channel-partitioned checkpoints require conv-only state.")
+    signature = (
+        model_name,
+        page_size,
+        layers,
+        str(pool.conv_dtype),
+        channels,
+        [list(shape[:-1]) for shape in pool.conv_state_shapes],
+    )
+    digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:16]
+    suffixes, chunks = [], []
+    itemsize = pool.conv_dtype.itemsize
+    for i, ((total, width), shape) in enumerate(zip(channels, pool.conv_state_shapes)):
+        local = shape[-1]
+        if local % width or total % local or parallel.attn_tp_size % (total // local):
+            raise ValueError(
+                f"Conv component {i} does not tile the storage channel grid."
+            )
+        replicas = parallel.attn_tp_size // (total // local)
+        start = (parallel.attn_tp_rank // replicas) * local
+        for offset in range(0, local, width):
+            suffixes.append(f"mconv1-{digest}_C{i}_D{start + offset}")
+            chunks.append(
+                ConvStorageChunk(
+                    i, offset * itemsize, width * itemsize, local * itemsize
+                )
+            )
+    return suffixes, chunks

@@ -781,6 +781,7 @@ class MambaPool:
         )
         num_mamba_layers = len(mamba_layer_ids)
         self.mamba_layer_ids = list(mamba_layer_ids)
+        self.conv_storage_channels = cache_params.conv_storage_channels
 
         self.size = size
         self.device = device

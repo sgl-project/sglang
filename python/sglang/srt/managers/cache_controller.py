@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     PoolName,
     PoolTransfer,
+    SidecarSpans,
     count_pool_hits,
 )
 
@@ -53,6 +54,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
     namespace_digest,
     normalize_dtype,
     plan_unified_kv,
+    plan_unified_mamba,
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
@@ -87,7 +89,7 @@ def storage_model_name(
 
 
 # Hybrid sidecar pools the unified key scheme can name.
-_UNIFIED_SIDECAR_POOLS = (PoolName.SWA,)
+_UNIFIED_SIDECAR_POOLS = (PoolName.SWA, PoolName.MAMBA)
 
 
 class LayerLoadingEvent:
@@ -1126,15 +1128,30 @@ class HiCacheController:
             )
         if entry.name not in _UNIFIED_SIDECAR_POOLS:
             raise NotImplementedError(
-                "The unified key scheme supports page_unified SWA sidecar pools "
+                "The unified key scheme supports SWA and Mamba sidecar pools "
                 f"only; got {entry.name}."
             )
 
+        if entry.name == PoolName.MAMBA:
+            pool = entry.host_pool
+            if entry.packed_draft_device_pools or pool.slot_state_device_tensors:
+                raise NotImplementedError(
+                    "Unified Mamba checkpoints do not support draft or extra slot state."
+                )
+
     def _unified_sidecar_chunks(
         self, entry, *, model_name: Optional[str], attn_cp_size: int
-    ) -> tuple[list[str], list[tuple[int, int]]]:
+    ) -> tuple[list[str], SidecarSpans]:
         """One sidecar pool's unified suffixes and their byte spans in its page."""
         self._check_unified_sidecar(entry)
+        if entry.name == PoolName.MAMBA:
+            return plan_unified_mamba(
+                entry,
+                model_name=model_name,
+                page_size=self.page_size,
+                parallel=get_parallel(),
+                attn_cp_size=attn_cp_size,
+            )
         plan = self._plan_unified_pool(
             entry.host_pool,
             entry.device_pool,

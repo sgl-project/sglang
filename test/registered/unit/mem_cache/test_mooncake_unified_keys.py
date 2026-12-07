@@ -11,13 +11,14 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
+from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv, plan_unified_mamba
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolName,
     PoolTransfer,
 )
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -75,6 +76,25 @@ def _fake_store_class(cluster):
                     continue
                 ctypes.memmove(ptr, data, len(data))
                 results.append(len(data))
+            return results
+
+        def batch_put_from_multi_buffers(self, keys, ptrs, sizes, *config):
+            for key, parts, lengths in zip(keys, ptrs, sizes):
+                data = b"".join(ctypes.string_at(p, n) for p, n in zip(parts, lengths))
+                cluster.objects.setdefault(key, data)
+            return [0] * len(keys)
+
+        def batch_get_into_multi_buffers(self, keys, ptrs, sizes):
+            results = []
+            for key, parts, lengths in zip(keys, ptrs, sizes):
+                data = cluster.objects.get(key)
+                if data is None or len(data) > sum(lengths):
+                    results.append(-1)
+                    continue
+                results.append(len(data))
+                for ptr, length in zip(parts, lengths):
+                    ctypes.memmove(ptr, data, min(length, len(data)))
+                    data = data[length:]
             return results
 
     return FakeMooncakeDistributedStore
@@ -363,6 +383,64 @@ class TestMooncakeUnifiedKeys(CustomTestCase):
         self.assertEqual(
             rank.store.batch_get_v1(keys, _page_indices([0, 1])), [False, True]
         )
+
+    def test_conv_checkpoint_cross_tp(self):
+        cluster = _FakeCluster()
+        logical = torch.arange(2 * 3 * 8, dtype=torch.int32).reshape(2, 3, 8)
+
+        def state_rank(rank, tp):
+            client = _Rank(
+                cluster, mla=False, tp_rank=rank, tp_size=tp, head_partition=1
+            )
+            pool = object.__new__(MambaPoolHost)
+            pool.layout, pool.page_size, pool.num_mamba_layers = "page_first", 1, 2
+            pool.temporal_dtype = pool.conv_dtype = logical.dtype
+            pool.temporal_buffer, pool.temporal_state_elem_size = torch.empty(0), 0
+            # A sharded KV conv and a replicated output conv, at distinct offsets.
+            pool.conv_state_shapes = [(3, 8 // tp), (3, 8)]
+            pool.conv_state_elem_sizes = [
+                rows * width for rows, width in pool.conv_state_shapes
+            ]
+            pool.conv_buffer = [
+                torch.zeros(2, 2, 1, *s, dtype=logical.dtype)
+                for s in pool.conv_state_shapes
+            ]
+            entry = types.SimpleNamespace(
+                host_pool=pool,
+                device_pool=types.SimpleNamespace(
+                    conv_storage_channels=((8, 2), (8, 2)),
+                    mamba_layer_ids=[1, 3],
+                ),
+            )
+            parallel = types.SimpleNamespace(attn_tp_size=tp, attn_tp_rank=rank)
+            suffixes, spans = plan_unified_mamba(
+                entry,
+                model_name="org/model",
+                page_size=PAGE_SIZE,
+                parallel=parallel,
+                attn_cp_size=1,
+            )
+            client.store.register_unified_sidecar("mamba", suffixes, spans)
+            client.store.register_mem_host_pool_v2(pool, PoolName.MAMBA)
+            return client.store, pool
+
+        def transfer(slot):
+            return PoolTransfer(
+                name=PoolName.MAMBA, keys=["p"], host_indices=torch.tensor([slot])
+            )
+
+        for rank in range(2):
+            store, pool = state_rank(rank, 2)
+            pool.conv_buffer[0][1, :, 0] = logical.chunk(2, dim=-1)[rank]
+            pool.conv_buffer[1][1, :, 0] = logical + 77
+            self.assertEqual(store.batch_set_v2([transfer(1)])[PoolName.MAMBA], [True])
+        store, pool = state_rank(0, 1)
+        self.assertEqual(store.batch_get_v2([transfer(0)])[PoolName.MAMBA], [True])
+        self.assertTrue(torch.equal(pool.conv_buffer[0][0, :, 0], logical))
+        self.assertTrue(torch.equal(pool.conv_buffer[1][0, :, 0], logical + 77))
+        key = next(key for key in cluster.objects if "_C0_D0" in key)
+        cluster.objects[key] = cluster.objects[key][:-4]
+        self.assertEqual(store.batch_get_v2([transfer(0)])[PoolName.MAMBA], [False])
 
     def test_swa_sidecar_chunks_are_shared_across_tp_splits(self):
         cluster = _FakeCluster()

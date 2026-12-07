@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -22,6 +23,18 @@ logger = logging.getLogger(__name__)
 
 # Max pages per batched storage IO call.
 STORAGE_BATCH_SIZE = 128
+
+
+class ConvStorageChunk(msgspec.Struct, frozen=True):
+    """Byte ranges of one channel block in a checkpoint component."""
+
+    component: int
+    offset: int
+    width: int
+    row_stride: int
+
+
+SidecarSpans = list[tuple[int, int]] | list[ConvStorageChunk] | None
 
 
 @dataclass
@@ -496,12 +509,12 @@ class HiCacheStorage(ABC):
         self,
         pool_name: str,
         suffixes: List[str],
-        chunk_spans: List[tuple[int, int]],
+        chunk_spans: SidecarSpans,
     ) -> None:
         """Name a hybrid sidecar pool's objects under the unified key scheme.
 
         ``suffixes`` and ``chunk_spans`` pair like ``unified_suffixes`` and
-        ``unified_chunk_spans``; called before the pool's v2 registration.
+        ``unified_chunk_spans``; a missing span list packs native buffers per object.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support hybrid sidecar pools under "
@@ -824,7 +837,7 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self,
         pool_name: str,
         suffixes: List[str],
-        chunk_spans: List[tuple[int, int]],
+        chunk_spans: SidecarSpans,
     ) -> None:
         self._backend.register_unified_sidecar(pool_name, suffixes, chunk_spans)
 
