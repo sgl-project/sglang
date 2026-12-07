@@ -171,7 +171,7 @@ class RadixAttention(nn.Module):
 
             if (
                 self.fuse_kv_store
-                and self.rotary_emb.can_store_kv(self.head_dim)
+                and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
             ):
                 q, k = self.rotary_emb(

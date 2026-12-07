@@ -127,9 +127,9 @@ class TestHipFusedStoreGate(CustomTestCase):
 
 
 class TestRadixAttentionRopeStore(CustomTestCase):
-    def _forward(self, positions, can_store, enabled):
+    def _forward(self, positions, can_fuse, enabled):
         rope = MagicMock(side_effect=lambda pos, q, k, fused_set_kv_buffer_arg: (q, k))
-        rope.can_store_kv.return_value = can_store
+        rope.can_fuse_kv_store.return_value = can_fuse
         layer = radix_attention.RadixAttention(1, _DIM, 1.0, 1, 0, rotary_emb=rope)
         backend = MagicMock()
         q = k = v = torch.zeros(2, _DIM)
@@ -164,7 +164,7 @@ class TestRadixAttentionRopeStore(CustomTestCase):
         ]
         for args, expected in cases:
             with self.subTest(
-                can_store=args[1], enabled=args[2], rope=args[0] is not None
+                can_fuse=args[1], enabled=args[2], rope=args[0] is not None
             ):
                 self.assertEqual(self._forward(*args), expected)
 

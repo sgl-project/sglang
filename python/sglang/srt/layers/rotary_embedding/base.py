@@ -172,8 +172,8 @@ class RotaryEmbedding(BaseFusedOp):
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None
 
-    def can_store_kv(self, head_dim: int) -> bool:
-        """Whether forward() can also write K/V through `fused_set_kv_buffer_arg`."""
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
         # The fused store covers only the rotated part of each head.
         return self.rotary_dim == head_dim
 
