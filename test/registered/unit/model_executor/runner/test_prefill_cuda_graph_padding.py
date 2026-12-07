@@ -57,6 +57,7 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
             extend_prefix_lens_cpu=[0],
             seq_lens_cpu=torch.tensor([num_tokens], dtype=torch.int64),
             seq_lens=torch.tensor([num_tokens], dtype=torch.int64),
+            bidir_blocks=None,
         )
 
     def test_rejects_more_than_two_x_token_padding(self):
@@ -152,6 +153,8 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                     return_logprob=False,
                     multimodal_inputs=None,
                     seq_lens_cpu=active.seq_lens_cpu,
+                    reqs=[],
+                    has_bidir_reqs=False,
                 )
                 votes = [
                     _local_prefill_cuda_graph_vote(
