@@ -908,30 +908,11 @@ class SchedulerWeightUpdaterManager:
         def _vote(
             phase: str, proposal: Any, local_error: Optional[str]
         ) -> Tuple[bool, List[Any], str]:
-            # Under PP > 1, control_request_all_gather_object() only spans TP;
-            # gather across world_group.cpu_group so ALL TP x PP stages vote together.
-            use_world_group = False
-            world_cpu_group = None
-            world_size = 1
-            try:
-                parallel = get_parallel()
-                if getattr(parallel, "pp_size", 1) > 1:
-                    from sglang.srt.distributed.parallel_state import get_world_group
-
-                    wg = get_world_group()
-                    if wg is not None and wg.world_size > 1:
-                        use_world_group = True
-                        world_cpu_group = wg.cpu_group
-                        world_size = wg.world_size
-            except (ValueError, RuntimeError):
-                pass
-            if use_world_group:
-                gathered = [None] * world_size
-                torch.distributed.all_gather_object(
-                    gathered, (proposal, local_error), group=world_cpu_group
-                )
-            else:
-                gathered = control_request_all_gather_object((proposal, local_error))
+            # Under PP > 1, scheduler_pp_mixin processes control requests stage
+            # by stage (PP0 runs process_input_requests BEFORE forwarding to PP1),
+            # so each PP stage votes across its own TP group via
+            # control_request_all_gather_object() without deadlocking on peers.
+            gathered = control_request_all_gather_object((proposal, local_error))
             errors = list(
                 dict.fromkeys(err for _, err in gathered if err is not None)
             )
