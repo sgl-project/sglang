@@ -16,6 +16,9 @@ from sglang.srt.models.inkling_common.sconv import (
 from sglang.srt.models.inkling_common.sconv import (
     ShortConvolution as InklingShortConvolution,
 )
+from sglang.srt.models.inkling_common.sconv import (
+    fused_gather_scatter_to_sconv_cache,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip
 
@@ -92,9 +95,13 @@ class ShortConvolution(InklingShortConvolution):
         *,
         dynamic_input=None,
         residual=None,
+        sp=None,
     ):
         """residual=(attention, partial) (extend with extend_residual only) returns
-        partial + attention + conv, or attention + conv with partial None."""
+        partial + attention + conv, or attention + conv with partial None. With sp
+        (inkling2_sp_hip.SpStep), hidden_states is this rank's window of the step."""
+        if sp is not None:
+            return self._forward_sp(hidden_states, forward_batch, residual, sp)
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_extend()):
             raise NotImplementedError(
@@ -141,6 +148,39 @@ class ShortConvolution(InklingShortConvolution):
                 has_initial_state=meta.has_initial_state,
                 query_start_loc=meta.query_start_loc,
             )
+        return output
+
+    def _forward_sp(self, window, forward_batch, residual, sp):
+        assert self.extend_residual and not self.is_dynamic
+        meta = self._conv_state(forward_batch)
+        cache = self._sconv_cache()
+        if sp.track_rows is not None:
+            fused_gather_scatter_to_sconv_cache(
+                hidden_states=window,
+                sconv_cache=cache,
+                track_conv_indices=sp.track_rows,
+                mask=forward_batch.mamba_track_mask,
+                dst_indices=meta.track_cache_indices,
+            )
+        attention, partial = residual if residual is not None else (None, None)
+        output = short_convolution(
+            window,
+            self._weight_2d(),
+            cache,
+            sp.conv,
+            attention=attention,
+            partial=partial,
+        )
+        # Right only for the sequences whose last row is in this rank's block;
+        # sp keeps those and synchronizes every rank's cache after the forward.
+        update_sconv_cache(
+            x=window,
+            sconv_cache=cache,
+            cache_indices=meta.cache_indices,
+            has_initial_state=meta.has_initial_state,
+            query_start_loc=sp.query_start_loc,
+        )
+        sp.stage_conv_state(cache)
         return output
 
     def routed_decode_epilogue(self, routed, attention, partial, forward_batch):

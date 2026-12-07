@@ -741,6 +741,36 @@ def test_fused_front_forward_matches_unfused(fmt, tokens):
     assert _rel(fused, unfused) < FRONT_BOUND, _rel(fused, unfused)
 
 
+@_needs_gfx950
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("tokens", [7, 2048])
+def test_prequantized_input_matches_bf16_input(fmt, tokens):
+    """Prefill SP quantizes each rank's rows itself (quantize_input) and hands AITER the gathered MX rows: the
+    output equals the bf16-input forward up to stage 2's atomic accumulation order, and reduce=False returns
+    the unreduced partial sums in bf16."""
+    pytest.importorskip("aiter")
+    from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+    if not inkling2_moe_aiter.takes_quantized_input():
+        pytest.skip("this AITER's fused_moe takes no pre-quantized input")
+    ck = _nvfp4_experts(seed=4) if fmt == "nvfp4" else _mxfp8_experts(seed=4)[0]
+    experts = _stand_in(ck)
+    x, weights, ids = _routing(tokens)
+    ref = inkling2_moe_aiter.forward(experts, x, weights, ids, combine=True)
+    # quantizing row blocks separately gives the bytes of quantizing all rows
+    q, scale = inkling2_moe_aiter.quantize_input(experts, x)
+    half = tokens // 2
+    q0, s0 = inkling2_moe_aiter.quantize_input(experts, x[:half])
+    q1, s1 = inkling2_moe_aiter.quantize_input(experts, x[half:])
+    assert torch.equal(torch.cat([q0, q1]).view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(torch.cat([s0, s1]).view(torch.uint8), scale.view(torch.uint8))
+    sums = inkling2_moe_aiter.forward(
+        experts, None, weights, ids, True, quantized=(q, scale), reduce=False
+    )
+    assert sums.dtype == torch.bfloat16 and sums.shape == ref.shape
+    assert _rel(sums, ref) < FRONT_BOUND, _rel(sums, ref)
+
+
 _ALL_32 = {1: 32, 2: 32, 4: 32, 8: 32, 16: 32}
 
 
