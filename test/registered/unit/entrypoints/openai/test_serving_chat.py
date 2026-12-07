@@ -2769,6 +2769,49 @@ class ServingChatTestCase(CustomTestCase):
             tool_calls = payload["choices"][0]["delta"]["tool_calls"]
             self.assertEqual(tool_calls[0]["id"], "functions.get_weather:1")
 
+    def test_unstreamed_tool_args_skip_a_dropped_parallel_call(self):
+        """With parallel_tool_calls=False, a stream cut off inside a second call
+        (max_tokens) must not leak that call through the end-of-stream flush of
+        unstreamed arguments as {"index": 1, "arguments": "{}"}."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+            )
+        ]
+        parser = FunctionCallParser(tools, "qwen", parallel_tool_calls=False)
+        text = (
+            '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Hanoi"}}\n'
+            '</tool_call>\n<tool_call>\n{"name": "get_weather", "arguments": {"ci'
+        )
+        calls = []
+        for i in range(0, len(text), 5):
+            for _, segment_calls in parser.parse_stream_segments(
+                text[i : i + 5], finished=i + 5 >= len(text)
+            ):
+                calls += segment_calls
+        self.assertEqual({c.tool_index for c in calls}, {0})
+
+        result = self.chat._check_for_unstreamed_tool_args(
+            parser=parser,
+            content={"meta_info": {"id": "chatcmpl-test"}},
+            request=ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Weather?"}],
+                tools=[{"type": "function", "function": {"name": "get_weather"}}],
+                parallel_tool_calls=False,
+            ),
+            index=0,
+            created=0,
+        )
+        self.assertIsNone(result)
+
     def test_parallel_tool_calls_false_reaches_tool_call_parser(self):
         """parallel_tool_calls=False must reach the FunctionCallParser built for
         auto tool choice, else a second tool call in the same turn is returned."""

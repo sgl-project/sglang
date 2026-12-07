@@ -8,6 +8,7 @@ import xgrammar as xgr
 
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
+    LegacyStructuralTagResponseFormat,
     Tool,
     ToolChoice,
     ToolChoiceFuncName,
@@ -6783,6 +6784,22 @@ class TestParallelToolCallsFalse(unittest.TestCase):
 
     def test_non_stream_keeps_only_first_call(self):
         parser = FunctionCallParser(self.tools, "qwen", parallel_tool_calls=False)
+        _, calls = parser.parse_non_stream(self.TEXT)
+        self.assertEqual([json.loads(c.parameters) for c in calls], [{"city": "Hanoi"}])
+
+    def test_required_without_native_tag_keeps_only_first_call(self):
+        """tool_choice=required on a parser with no native structural tag is
+        constrained by the legacy tag, which has no call count limit; so the
+        parsed result is the only place parallel_tool_calls=False holds."""
+        parser = FunctionCallParser(
+            self.tools, "qwen", tool_choice="required", parallel_tool_calls=False
+        )
+        constraint = parser.get_structure_constraint(
+            "required", parallel_tool_calls=False
+        )
+        self.assertIsInstance(constraint[1], LegacyStructuralTagResponseFormat)
+        # Serving parses required output with this parser only if it owns the format.
+        self.assertTrue(parser.owns_tool_format())
         _, calls = parser.parse_non_stream(self.TEXT)
         self.assertEqual([json.loads(c.parameters) for c in calls], [{"city": "Hanoi"}])
 

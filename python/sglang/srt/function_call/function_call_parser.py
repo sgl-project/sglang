@@ -289,6 +289,14 @@ class FunctionCallParser:
             self._single_call_index = calls[0].tool_index
         return [c for c in calls if c.tool_index == self._single_call_index]
 
+    def drops_tool_call(self, tool_index: int) -> bool:
+        """Whether parallel_tool_calls=False drops the call at tool_index."""
+        return (
+            not self.parallel_tool_calls
+            and self._single_call_index is not None
+            and tool_index != self._single_call_index
+        )
+
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.
 

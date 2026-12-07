@@ -3990,6 +3990,10 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
             return None
+        if isinstance(parser, FunctionCallParser) and parser.drops_tool_call(
+            tool_index
+        ):
+            return None
 
         # Get expected vs actual arguments
         expected_args = detector.prev_tool_call_arr[tool_index].get("arguments", {})
