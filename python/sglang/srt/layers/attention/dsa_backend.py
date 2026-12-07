@@ -98,10 +98,15 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
+    refresh_tree_verify_plan,
 )
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
+)
+from sglang.srt.layers.attention.dsa.tree_verify import (
+    dsa_tree_verify,
+    prepare_tree_verify,
 )
 from sglang.srt.layers.attention.dsa.utils import (
     can_dsa_prefill_cp_interleave,
@@ -153,6 +158,21 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 _IS_GFX95 = is_gfx95_supported()
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
+
+
+# Measured crossovers between AITER sparse_mla_fwd and the Triton kernels.
+_GLM53_AITER_DECODE_MIN_TOKENS = 16
+_GLM53_AITER_PREFILL_MAX_TOKENS = 256
+
+
+def _use_aiter_sparse_mla(dsa_impl: str, num_tokens: int, is_decode: bool) -> bool:
+    """aiter_sparse_mla keeps Triton outside the measured AITER-faster batch sizes."""
+    if dsa_impl != "aiter_sparse_mla":
+        return False
+    if is_decode:
+        return num_tokens >= _GLM53_AITER_DECODE_MIN_TOKENS
+    return num_tokens <= _GLM53_AITER_PREFILL_MAX_TOKENS
+
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -529,6 +549,7 @@ _DSA_IMPL_T: TypeAlias = Literal[
     "fa3",
     "tilelang",
     "triton",
+    "aiter_sparse_mla",
     "trtllm",
     "prims_ts",
     "intel_xpu",
@@ -1114,6 +1135,8 @@ class DeepseekSparseAttnBackend(
                 )
 
         # Speculative decoding
+        # Target verify of a draft tree: see dsa/tree_verify.py
+        self.tree_verify = dsa_tree_verify()
         self.topk = get_spec().speculative_eagle_topk or 0
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
@@ -1146,6 +1169,53 @@ class DeepseekSparseAttnBackend(
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._triton_kpool_tail_supported = False
+        if self.dsa_index_kpool > 1 and (
+            self.dsa_prefill_impl in ("triton", "aiter_sparse_mla")
+            or self.dsa_decode_impl in ("triton", "aiter_sparse_mla")
+        ):
+            from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+                can_use_glm53_triton_sparse_attention,
+            )
+
+            topk_width = self.dsa_index_topk + self.dsa_index_kpool - 1
+            self._triton_kpool_tail_supported = can_use_glm53_triton_sparse_attention(
+                q_dtype=model_runner.dtype,
+                kv_dtype=self.kv_cache_dtype,
+                num_tokens=None,
+                num_heads=self.num_q_heads,
+                q_nope_dim=self.kv_lora_rank,
+                q_rope_dim=self.qk_rope_head_dim,
+                kv_dim=self.kv_cache_dim,
+                d_v=self.kv_lora_rank,
+                topk_width=topk_width,
+                dsa_index_topk=self.dsa_index_topk,
+                dsa_index_kpool=self.dsa_index_kpool,
+            )
+            if not self._triton_kpool_tail_supported:
+                raise ValueError(
+                    "Triton with index_kpool > 1 is only validated for GLM-5.3 "
+                    "on gfx950 with BF16 Q/KV, 8 or 16 query heads, zero-width "
+                    "RoPE, 512-wide Q/KV/output, index_topk=2048, "
+                    "and index_kpool=4; got "
+                    f"model_dtype={model_runner.dtype}, "
+                    f"kv_cache_dtype={self.kv_cache_dtype}, "
+                    f"num_q_heads={self.num_q_heads}, "
+                    f"q_nope_dim={self.kv_lora_rank}, "
+                    f"q_rope_dim={self.qk_rope_head_dim}, "
+                    f"kv_dim={self.kv_cache_dim}, "
+                    f"index_topk={self.dsa_index_topk}, "
+                    f"index_kpool={self.dsa_index_kpool}."
+                )
+        if (
+            "aiter_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            and not self._triton_kpool_tail_supported
+        ):
+            raise ValueError(
+                "aiter_sparse_mla is only validated for GLM-5.3 on gfx950 with "
+                "BF16 Q/KV, 8 or 16 query heads, zero-width RoPE, 512-wide "
+                "Q/KV/output, index_topk=2048, and index_kpool=4."
+            )
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -1662,6 +1732,15 @@ class DeepseekSparseAttnBackend(
             out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
             actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
         )
+        if forward_batch.forward_mode.is_target_verify() and self.tree_verify:
+            self._prepare_tree_verify(
+                self.forward_metadata,
+                forward_batch.spec_info,
+                getattr(forward_batch, "out_cache_loc", None),
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                forward_batch.batch_size,
+            )
 
         self.init_kernel_metadata(forward_batch)
 
@@ -2052,6 +2131,15 @@ class DeepseekSparseAttnBackend(
             kpool_inputs=kpool_inputs,
         )
         self.forward_metadata = metadata
+        if forward_batch.forward_mode.is_target_verify() and self.tree_verify:
+            self._prepare_tree_verify(
+                metadata,
+                forward_batch.spec_info,
+                forward_batch.out_cache_loc,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                batch_size,
+            )
         self.init_kernel_metadata(forward_batch)
 
     def init_dcp_prefill_crossover(
@@ -2894,6 +2982,44 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _prepare_tree_verify(
+        self, metadata, spec_info, out_cache_loc, req_pool_indices, seq_lens, bs: int
+    ) -> None:
+        """Target verify of a draft tree, outside any graph and after the chain's
+        metadata is built: give every row its node's context (dsa/tree_verify.py)."""
+        assert self.dsa_index_kpool > 1 and metadata.page_table_1 is not None, (
+            "DSA tree verify is implemented for the k-pool indexer"
+        )
+        n = self.speculative_num_draft_tokens
+        rows = bs * n
+        plan = metadata.kpool_write_plan
+        prepare_tree_verify(
+            spec_info=spec_info,
+            out_cache_loc=out_cache_loc,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            page_table=metadata.page_table_1,
+            row_lens=metadata.dsa_seqlens_expanded,
+            dsa_lens=metadata.dsa_cache_seqlens_int32,
+            plan_lens=plan.seqlens_per_q,
+            plan_pool_lens=plan.pool_seqlens_per_q,
+            bs=bs,
+            num_draft_tokens=n,
+            topk=max(self.topk, 1),
+            max_requests=self.req_to_token.shape[0],
+            kpool=self.dsa_index_kpool,
+            tail_size=self.dsa_index_kpool + n,
+            index_topk=self.dsa_index_topk,
+        )
+        metadata.dsa_cu_seqlens_k[1 : 1 + rows].copy_(
+            torch.cumsum(
+                metadata.dsa_cache_seqlens_int32[:rows], dim=0, dtype=torch.int32
+            )
+        )
+        refresh_tree_verify_plan(
+            metadata, index_page_size=self._kpool_index_page_size()
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -3087,12 +3213,8 @@ class DeepseekSparseAttnBackend(
                 ).to(torch.int32)
 
         if dsa_impl == "tilelang":
-            if q_rope is not None:
-                # Cat-skip, as in forward_decode: q_rope=None means the caller
-                # already handed us the concatenated form and q_all is a
-                # zero-copy view of it. `not _is_hip` keeps CUDA byte-identical.
-                if q_all is None or not _is_hip:
-                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if q_all is None or not _is_hip:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_tilelang(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3100,9 +3222,18 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
             )
-        elif dsa_impl == "triton":
+        elif dsa_impl in ("triton", "aiter_sparse_mla"):
+            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=False):
+                return self._forward_aiter_sparse_mla(
+                    q_nope=q_nope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                )
             if (
-                _is_hip
+                dsa_impl == "triton"
+                and _is_hip
                 and self.attn_dcp_size > 1
                 and not self.dsa_shards_index_k
                 and not dcp_gathered
@@ -3474,10 +3605,6 @@ class DeepseekSparseAttnBackend(
                 dcp_partial=self.dsa_shards_index_k,
             )
         elif dsa_impl == "tilelang":
-            # Cat-skip (HIP-only): when caller passes q_rope=None on HIP, q_all
-            # has already been set to a zero-copy view of q in the else branch
-            # above and we can reuse it directly. The `not _is_hip` clause keeps
-            # CUDA / MUSA paths byte-identical to pre-patch by always re-cat.
             if q_all is None or not _is_hip:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_tilelang(
@@ -3487,10 +3614,23 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
             )
-        elif dsa_impl == "triton":
+        elif dsa_impl in ("triton", "aiter_sparse_mla"):
+            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=True):
+                return self._forward_aiter_sparse_mla(
+                    q_nope=q_nope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                )
             # CUDA keeps upstream's dispatch: #43735 wires DCP to the trtllm
             # backends, and this localized path has only been run on ROCm.
-            if _is_hip and self.attn_dcp_size > 1 and not self.dsa_shards_index_k:
+            if (
+                dsa_impl == "triton"
+                and _is_hip
+                and self.attn_dcp_size > 1
+                and not self.dsa_shards_index_k
+            ):
                 return self._forward_triton_dcp(
                     q_nope=q_nope,
                     q_rope=q_rope,
@@ -4560,6 +4700,36 @@ class DeepseekSparseAttnBackend(
         )
         return out.view(rows, heads, v_head_dim), lse
 
+    def _forward_aiter_sparse_mla(
+        self,
+        q_nope: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+
+        num_tokens, topk = page_table_1.shape
+        kv_indptr = torch.arange(
+            0,
+            (num_tokens + 1) * topk,
+            topk,
+            dtype=torch.int32,
+            device=q_nope.device,
+        )
+        out, _ = sparse_mla_fwd(
+            q_nope,
+            kv_cache.view(-1, kv_cache.shape[-1]),
+            kv_indptr,
+            page_table_1.reshape(-1),
+            sm_scale,
+            kv_lora_rank=v_head_dim,
+            qk_rope_head_dim=0,
+            has_invalid=True,
+        )
+        return out.unsqueeze(0)
+
     def _forward_intel_xpu_sparse_decode(
         self,
         q_nope: torch.Tensor,
@@ -5476,6 +5646,9 @@ class DeepseekSparseAttnMultiStepBackend:
     # Per-step draft decode replays from precomputed GPU metadata; opt out so
     # decide_needs_cpu_seq_lens' OR over the backends stays False.
     needs_cpu_seq_lens: bool = False
+    # A draft step's KV length is seq_lens, the committed prefix: with topk > 1 every
+    # tree row is a decode row of its own over its request's prefix.
+    tree_rows_are_requests: bool = True
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
 
@@ -5501,11 +5674,38 @@ class DeepseekSparseAttnMultiStepBackend:
                 )
             )
 
+    def _tree_rows(self, forward_batch):
+        """The batch as the per-step backends see it: with topk > 1, one decode row
+        per tree row (request-major) over its request's committed prefix."""
+        topk = self.topk
+        if topk <= 1:
+            return forward_batch
+        from types import SimpleNamespace
+
+        rows = SimpleNamespace(**vars(forward_batch))
+        rows.batch_size = forward_batch.batch_size * topk
+        rows.req_pool_indices = forward_batch.req_pool_indices.repeat_interleave(
+            topk, dim=0
+        )
+        rows.seq_lens = forward_batch.seq_lens.repeat_interleave(topk, dim=0)
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if seq_lens_cpu is not None:
+            rows.seq_lens_cpu = seq_lens_cpu.repeat_interleave(topk, dim=0)
+        seq_lens_sum = getattr(forward_batch, "seq_lens_sum", None)
+        if seq_lens_sum is not None:
+            rows.seq_lens_sum = seq_lens_sum * topk
+        num_padding = getattr(forward_batch, "num_padding", None)
+        if num_padding is not None:
+            rows.num_padding = num_padding * topk
+        return rows
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        forward_batch = self._tree_rows(forward_batch)
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        max_bs *= max(self.topk, 1)
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
 
@@ -5516,6 +5716,7 @@ class DeepseekSparseAttnMultiStepBackend:
     ):
         from sglang.srt.model_executor.forward_batch_info import build_inner_fb_view
 
+        forward_batch = self._tree_rows(forward_batch)
         inner_fb = None
         if in_capture or any(
             backend.requires_eager_metadata for backend in self.attn_backends
@@ -5729,5 +5930,6 @@ class DeepseekSparseAttnMultiStepBackend:
                 )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_batch = self._tree_rows(forward_batch)
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata_in_graph(forward_batch)
