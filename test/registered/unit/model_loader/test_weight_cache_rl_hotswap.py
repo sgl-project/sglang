@@ -2003,6 +2003,140 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
         finally:
             os.close(r_fd)
 
+    def test_cutedsl_scales_and_dcp_qrep_inplace_refresh_preserve_pointers(self):
+        """Verifies CuTe-DSL _cutedsl_scales (with _cutedsl_wrapper) and DCP
+        q_b_proj_qrep_weight/w_kc_qrep/w_vc_qrep are admitted by the gate,
+        validated cleanly, and refreshed IN PLACE at identical GPU/CPU addresses."""
+        from sglang.srt.weight_cache.hotswap import refresh_hotswap_derived_caches
+
+        # 1. CuTe-DSL with initialized _cutedsl_wrapper is admitted & refreshed in place
+        m_cute = nn.Module()
+        s0 = torch.tensor([1.0])
+        s1 = torch.tensor([2.0])
+        s2 = torch.tensor([3.0])
+        sin = torch.tensor([4.0])
+        m_cute._cutedsl_wrapper = SimpleNamespace(quant_mode="w4a4")
+        m_cute._cutedsl_scales = (s0, s1, s2)
+        m_cute._cutedsl_input_scale = sin
+        self.assertIsNone(check_hotswap_derived_caches(m_cute))
+
+        def _fake_cutedsl_refresh(mod):
+            mod._cutedsl_scales[0].fill_(10.0)
+            mod._cutedsl_input_scale.fill_(40.0)
+
+        with mock.patch(
+            "sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl.refresh_cutedsl_standard_scales_for_weight_update",
+            side_effect=_fake_cutedsl_refresh,
+        ):
+            counts = refresh_hotswap_derived_caches(m_cute)
+        self.assertEqual(counts["cutedsl"], 1)
+        self.assertEqual(s0.item(), 10.0)
+        self.assertEqual(sin.item(), 40.0)
+
+        # 2. DCP --dcp-replicate-q-proj: validate_post_hotswap allows rebound qp.weight,
+        #    and refresh_hotswap_derived_caches updates q_b_proj_qrep_weight/w_kc_qrep/w_vc_qrep IN PLACE!
+        class _ToyMla(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.has_q_b_proj = True
+                self.q_b_proj = nn.Linear(4, 2, bias=False)
+                self.w_kc = None
+                self.w_vc = None
+                self.w_scale = 1.0
+                self.q_b_proj_qrep_weight = None
+                self.w_kc_qrep = None
+                self.w_vc_qrep = None
+
+        class _Top(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = _ToyMla()
+
+        spec = _make_toy_spec()
+        m_v0 = _Top()
+        c0 = load_diff.record_construction(m_v0)
+        with torch.no_grad():
+            m_v0.attn.q_b_proj.weight.fill_(1.0)
+            m_v0.attn.w_kc = torch.full((2, 4), 2.0, dtype=torch.bfloat16)
+            m_v0.attn.w_vc = torch.full((2, 4), 3.0, dtype=torch.bfloat16)
+        with mock.patch("sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None):
+            st_v0, ld_v0 = load_diff.export(model=m_v0, constructed=c0, spec=spec)
+
+        m_v1 = _Top()
+        c1 = load_diff.record_construction(m_v1)
+        with torch.no_grad():
+            m_v1.attn.q_b_proj.weight.fill_(7.0)
+            m_v1.attn.w_kc = torch.full((2, 4), 8.0, dtype=torch.bfloat16)
+            m_v1.attn.w_vc = torch.full((2, 4), 9.0, dtype=torch.bfloat16)
+        with mock.patch("sglang.srt.weight_cache.load_diff.export_expert_map", return_value=None):
+            st_v1, ld_v1 = load_diff.export(model=m_v1, constructed=c1, spec=spec)
+
+        def _make_man(ver, ld):
+            dec = decode_manifest(ld)
+            metas = {
+                str(sid): StorageMeta(
+                    nbytes=e.nbytes,
+                    device="cpu",
+                    sharing="shared_ro",
+                    digest=f"blake3:{e.digest.hex()}",
+                )
+                for sid, e in enumerate(dec.storages)
+                if e.nbytes > 0
+            }
+            return SnapshotManifest(
+                version=ver,
+                spec_digest=spec.digest(),
+                policy_digest="pol",
+                source={"kind": VMM_FD_BACKEND},
+                storages=metas,
+                load_diff=ld,
+                attestation=b"",
+            )
+
+        man0 = _make_man("v0", ld_v0)
+        man1 = _make_man("v1", ld_v1)
+        # Install v0 onto live model, then simulate ModelRunner._prepare_replicated_q_proj()!
+        live = _Top()
+        live = load_diff.install(skeleton=live, manifest=man0, storages=st_v0, include_expert_map=False)
+        live.attn.q_b_proj_qrep_weight = torch.cat(
+            [live.attn.q_b_proj.weight.data, live.attn.q_b_proj.weight.data], dim=0
+        ).contiguous()
+        live.attn.q_b_proj.weight.data = live.attn.q_b_proj_qrep_weight[:2]
+        live.attn.w_kc_qrep = torch.cat([live.attn.w_kc, live.attn.w_kc], dim=0).contiguous()
+        live.attn.w_vc_qrep = torch.cat([live.attn.w_vc, live.attn.w_vc], dim=0).contiguous()
+
+        qrep_ptr = live.attn.q_b_proj_qrep_weight.data_ptr()
+        wkc_ptr = live.attn.w_kc_qrep.data_ptr()
+        wvc_ptr = live.attn.w_vc_qrep.data_ptr()
+
+        # Gate admits unquantized DCP q_rep!
+        self.assertIsNone(check_hotswap_derived_caches(live))
+
+        # Simulate VMM remap: overwrite st_v0 storage bytes with st_v1 in place!
+        with torch.no_grad():
+            for sid, t in st_v1.items():
+                st_v0[sid].copy_(t)
+
+        # validate_post_hotswap passes despite rebound qp.weight.data!
+        validate_post_hotswap(live, st_v0, man1, include_expert_map=False)
+
+        fake_dcp_group = SimpleNamespace(
+            world_size=2,
+            all_gather=lambda t, dim=0: torch.cat([t, t], dim=dim),
+        )
+        counts_dcp = refresh_hotswap_derived_caches(
+            live, storages=st_v0, manifest=man1, dcp_group=fake_dcp_group
+        )
+        self.assertEqual(counts_dcp["dcp_qrep"], 1)
+        # Exact same GPU/CPU pointers preserved (CUDA Graph safe!) & values refreshed to v1!
+        self.assertEqual(live.attn.q_b_proj_qrep_weight.data_ptr(), qrep_ptr)
+        self.assertEqual(live.attn.w_kc_qrep.data_ptr(), wkc_ptr)
+        self.assertEqual(live.attn.w_vc_qrep.data_ptr(), wvc_ptr)
+        self.assertTrue(torch.allclose(live.attn.q_b_proj_qrep_weight, torch.full((4, 4), 7.0)))
+        self.assertTrue(torch.allclose(live.attn.q_b_proj.weight.data, torch.full((2, 4), 7.0)))
+        self.assertTrue(torch.allclose(live.attn.w_kc_qrep, torch.full((4, 4), 8.0, dtype=torch.bfloat16)))
+        self.assertTrue(torch.allclose(live.attn.w_vc_qrep, torch.full((4, 4), 9.0, dtype=torch.bfloat16)))
+
 
 if __name__ == "__main__":
     unittest.main()

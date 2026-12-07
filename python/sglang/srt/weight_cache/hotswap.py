@@ -485,7 +485,13 @@ def check_hotswap_derived_caches(
         )
 
     # Check actual runtime attributes set by FlashInfer CuTe-DSL MoE and
-    # ModelRunner.dcp_replicate_q_proj().
+    # ModelRunner._prepare_replicated_q_proj().
+    # - CuTe-DSL modules with an initialized _cutedsl_wrapper are refreshed in
+    #   place via refresh_cutedsl_standard_scales_for_weight_update() after Vote 2.
+    # - Unquantized DCP q_rep modules (holding q_b_proj_qrep_weight alongside
+    #   q_b_proj or q_proj) are refreshed in place via dcp_group.all_gather()
+    #   after Vote 2. Block-FP8 q_b_proj_qrep wrappers or standalone unknown
+    #   derived buffers without refresh hooks remain rejected cleanly in Vote 1.
     _DCP_REBOUND_ATTRS = (
         "q_b_proj_qrep_weight",
         "q_b_proj_qrep",
@@ -495,31 +501,218 @@ def check_hotswap_derived_caches(
     for name, module in model.named_modules():
         if callable(getattr(module, "refresh_weights_after_hotswap", None)):
             continue
-        if (
+        has_cutedsl_scales = (
             getattr(module, "_cutedsl_scales", None) is not None
             or getattr(module, "_cutedsl_input_scale", None) is not None
-            or getattr(module, "use_flashinfer_cutedsl_moe", False)
-        ):
-            return (
-                f"module {name!r} holds CuTe-DSL derived weight scales "
-                "(_cutedsl_scales) without an in-place hot-swap refresh hook"
-            )
-        for attr in _DCP_REBOUND_ATTRS:
-            if getattr(module, attr, None) is not None:
+        )
+        if has_cutedsl_scales:
+            if getattr(module, "_cutedsl_wrapper", None) is None:
                 return (
-                    f"module {name!r} holds DCP replicated projection {attr!r}, "
-                    "which is not yet supported for in-place VMM hot-swap"
+                    f"module {name!r} holds CuTe-DSL derived weight scales "
+                    "(_cutedsl_scales) without an initialized _cutedsl_wrapper "
+                    "or refresh hook"
                 )
+        elif getattr(module, "use_flashinfer_cutedsl_moe", False) and (
+            getattr(module, "_cutedsl_wrapper", None) is None
+        ):
+            # Lazy CuTe-DSL wrapper not yet initialized: no derived scales exist yet,
+            # safe to hot-swap because first forward will derive scales from new weights.
+            pass
+
+        if getattr(module, "q_b_proj_qrep", None) is not None:
+            return (
+                f"module {name!r} holds block-FP8 DCP replicated projection "
+                "'q_b_proj_qrep', which is not yet supported for in-place VMM hot-swap"
+            )
+        has_qrep_weight = getattr(module, "q_b_proj_qrep_weight", None) is not None
+        has_q_proj = (
+            getattr(module, "q_b_proj", None) is not None
+            or getattr(module, "q_proj", None) is not None
+        )
+        for attr in _DCP_REBOUND_ATTRS:
+            if attr == "q_b_proj_qrep":
+                continue
+            if getattr(module, attr, None) is not None:
+                if not (has_qrep_weight and has_q_proj):
+                    return (
+                        f"module {name!r} holds DCP replicated projection {attr!r}, "
+                        "which is not yet supported for in-place VMM hot-swap"
+                    )
     return None
 
 
-def refresh_hotswap_derived_caches(model: nn.Module) -> None:
-    """Refresh modules that explicitly implement ``refresh_weights_after_hotswap``
-    AFTER Vote 2 (safe for cross-rank collectives)."""
-    for _, module in model.named_modules():
+def _is_dcp_rebound_q_proj_weight(
+    modules: Dict[str, nn.Module], path: tuple, live_t: torch.Tensor
+) -> bool:
+    """True when ``path`` is ``<parent>.(q_b_proj|q_proj).weight`` whose storage
+    was intentionally aliased onto ``parent.q_b_proj_qrep_weight`` by
+    ``ModelRunner._prepare_replicated_q_proj()``."""
+    if len(path) != 2 or tuple(path[1]) != ("p", "weight"):
+        return False
+    mod_name = path[0]
+    if "." not in mod_name:
+        return False
+    parent_name, leaf = mod_name.rsplit(".", 1)
+    if leaf not in ("q_b_proj", "q_proj"):
+        return False
+    parent = modules.get(parent_name)
+    if parent is None:
+        return False
+    qrep = getattr(parent, "q_b_proj_qrep_weight", None)
+    if not isinstance(qrep, torch.Tensor):
+        return False
+    return live_t.untyped_storage().data_ptr() == qrep.untyped_storage().data_ptr()
+
+
+def refresh_hotswap_derived_caches(
+    model: nn.Module,
+    *,
+    storages: Optional[Dict[str, torch.Tensor]] = None,
+    manifest: Optional[SnapshotManifest] = None,
+    dcp_group: Optional[Any] = None,
+) -> Dict[str, int]:
+    """Refresh derived weight caches IN PLACE after Vote 2 (safe for cross-rank
+    collectives; preserves all captured CUDA Graph tensor pointers):
+
+    1. Custom ``module.refresh_weights_after_hotswap()`` hooks.
+    2. FlashInfer CuTe-DSL MoE ``_cutedsl_scales`` / ``_cutedsl_input_scale``
+       via ``refresh_cutedsl_standard_scales_for_weight_update(module)``.
+    3. DeepSeek MLA DCP ``--dcp-replicate-q-proj`` full-head buffers
+       (``q_b_proj_qrep_weight``, ``w_kc_qrep``, ``w_vc_qrep``) via
+       ``dcp_group.all_gather`` reading fresh rank-local ``qp.weight`` bytes
+       directly from the remapped VMM ``storages`` and copying in place.
+    """
+    counts = {"custom": 0, "cutedsl": 0, "dcp_qrep": 0}
+
+    # 1. Custom module hooks + 2. CuTe-DSL in-place scale refresh
+    cutedsl_modules: List[nn.Module] = []
+    dcp_modules: List[Tuple[str, nn.Module]] = []
+    for name, module in model.named_modules():
         refresh_fn = getattr(module, "refresh_weights_after_hotswap", None)
         if callable(refresh_fn):
             refresh_fn()
+            counts["custom"] += 1
+            continue
+        if (
+            getattr(module, "_cutedsl_scales", None) is not None
+            and getattr(module, "_cutedsl_wrapper", None) is not None
+        ):
+            cutedsl_modules.append(module)
+        if getattr(module, "q_b_proj_qrep_weight", None) is not None and (
+            getattr(module, "q_b_proj", None) is not None
+            or getattr(module, "q_proj", None) is not None
+        ):
+            dcp_modules.append((name, module))
+
+    if cutedsl_modules:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+            refresh_cutedsl_standard_scales_for_weight_update,
+        )
+
+        for mod in cutedsl_modules:
+            refresh_cutedsl_standard_scales_for_weight_update(mod)
+            counts["cutedsl"] += 1
+        logger.info(
+            "[hotswap] refreshed CuTe-DSL derived scales in place for %d MoE layer(s)",
+            counts["cutedsl"],
+        )
+
+    # 3. DCP --dcp-replicate-q-proj cross-rank in-place refresh
+    if dcp_modules:
+        if dcp_group is None:
+            from sglang.srt.runtime_context import get_parallel
+
+            dcp_group = get_parallel().dcp_group
+        if dcp_group is None or getattr(dcp_group, "world_size", 1) <= 1:
+            return counts
+        if storages is None or manifest is None or not manifest.load_diff:
+            raise RuntimeError(
+                "[hotswap] DCP q_rep refresh requires active storages and manifest.load_diff"
+            )
+
+        from .load_diff_format import decode_path, parse_dtype
+
+        decoded = decode_manifest(manifest.load_diff)
+        entry_by_path: Dict[tuple, Any] = {}
+        for entry in decoded.tensors:
+            entry_by_path[decode_path(entry.home)] = entry
+        for reg in decoded.registered:
+            for item in reg.entries:
+                if item.tid is not None:
+                    entry_by_path[(reg.module, ("p", item.name))] = decoded.tensors[
+                        item.tid
+                    ]
+        for place in decoded.places:
+            entry_by_path[decode_path(place.path)] = decoded.tensors[place.tid]
+
+        fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
+        def _absorb_16bit(w: Optional[torch.Tensor], w_scale) -> Optional[torch.Tensor]:
+            if w is None:
+                return None
+            if w.dtype in (torch.bfloat16, torch.float16):
+                return w.contiguous()
+            if w.dtype in fp8_dtypes and (
+                isinstance(w_scale, (int, float))
+                or (isinstance(w_scale, torch.Tensor) and w_scale.numel() == 1)
+            ):
+                return (w.to(torch.bfloat16) * w_scale).contiguous()
+            return None
+
+        with torch.no_grad():
+            for mod_name, m in dcp_modules:
+                q_leaf = (
+                    "q_b_proj"
+                    if getattr(m, "has_q_b_proj", False)
+                    or getattr(m, "q_b_proj", None) is not None
+                    else "q_proj"
+                )
+                q_mod_path = f"{mod_name}.{q_leaf}" if mod_name else q_leaf
+                entry = entry_by_path.get((q_mod_path, ("p", "weight")))
+                if entry is None:
+                    raise RuntimeError(
+                        f"[hotswap] DCP q_rep refresh cannot locate {q_mod_path}.weight "
+                        "in snapshot manifest"
+                    )
+                st_t = storages.get(str(entry.sid))
+                if st_t is None:
+                    raise RuntimeError(
+                        f"[hotswap] DCP q_rep refresh missing remapped storage {entry.sid}"
+                    )
+                dt = parse_dtype(entry.dtype)
+                fresh_local = torch.empty(0, dtype=dt, device=st_t.device).set_(
+                    st_t.untyped_storage(),
+                    entry.offset // dt.itemsize,
+                    list(entry.shape),
+                    list(entry.stride),
+                )
+                gathered_q = dcp_group.all_gather(fresh_local.contiguous(), dim=0)
+                m.q_b_proj_qrep_weight.copy_(gathered_q)
+
+                if getattr(m, "w_kc_qrep", None) is not None:
+                    w_kc = _absorb_16bit(getattr(m, "w_kc", None), getattr(m, "w_scale", 1.0))
+                    if w_kc is None:
+                        raise RuntimeError(
+                            f"[hotswap] DCP q_rep refresh: unsupported w_kc on {mod_name!r}"
+                        )
+                    m.w_kc_qrep.copy_(dcp_group.all_gather(w_kc, dim=0))
+
+                if getattr(m, "w_vc_qrep", None) is not None:
+                    w_vc = _absorb_16bit(getattr(m, "w_vc", None), getattr(m, "w_scale", 1.0))
+                    if w_vc is None:
+                        raise RuntimeError(
+                            f"[hotswap] DCP q_rep refresh: unsupported w_vc on {mod_name!r}"
+                        )
+                    m.w_vc_qrep.copy_(dcp_group.all_gather(w_vc, dim=0))
+
+                counts["dcp_qrep"] += 1
+
+        logger.info(
+            "[hotswap] refreshed DCP q_rep full-head weights in place for %d MLA layer(s)",
+            counts["dcp_qrep"],
+        )
+
+    return counts
 
 
 def _is_runtime_expanded_rotary_buffer(module: nn.Module, buf_name: str) -> bool:
@@ -690,6 +883,8 @@ def validate_post_hotswap(
                 + live_t.storage_offset() * live_t.element_size()
             )
             if actual_ptr != expected_ptr:
+                if _is_dcp_rebound_q_proj_weight(modules, path, live_t):
+                    return
                 mismatches.append(
                     f"{path_str(path)}: pointer/slot mismatch "
                     f"(got 0x{actual_ptr:x}, expected storage {entry.sid}+0x{entry.offset:x} = 0x{expected_ptr:x})"

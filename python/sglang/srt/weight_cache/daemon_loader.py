@@ -913,7 +913,11 @@ class CacheDaemonLoader(SnapshotLoader):
         if active_model is None and self._active_model_ref is not None:
             active_model = self._active_model_ref()
         if active_model is not None:
-            refresh_hotswap_derived_caches(active_model)
+            refresh_hotswap_derived_caches(
+                active_model,
+                storages=self._active_storages,
+                manifest=prepared.manifest,
+            )
 
     def commit_hotswap(self, prepared: PreparedRunnerHotswap) -> None:
         """Finalize after Vote 3: release old lease FD and advance active manifest."""
