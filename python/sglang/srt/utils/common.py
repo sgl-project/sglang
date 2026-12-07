@@ -68,6 +68,16 @@ logger = logging.getLogger(__name__)
 torch_release = pkg_version.parse(torch.__version__).release
 
 
+def configure_torch_cuda_env(*, borrow_graph_pool: bool) -> None:
+    """Set worker defaults before spawning; distributed selects NCCL at import."""
+    # NCCL2 breaks EPLB (#45456) and registers borrowed graph segments twice.
+    os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
+    if borrow_graph_pool:
+        # Prewarm one workspace outside the borrow pool, as on torch 2.14.
+        # Without caching, every chunk GEMM asks the arena for scratch again.
+        os.environ.setdefault("TORCH_CUBLAS_WORKSPACE_CACHE", "1")
+
+
 @lru_cache(maxsize=1)
 def is_mlu() -> bool:
     return hasattr(torch, "mlu") and torch.mlu.is_available()

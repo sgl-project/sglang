@@ -149,6 +149,7 @@ from sglang.srt.utils import (
     SerializedTensorPayload,
     assert_pkg_version,
     configure_logger,
+    configure_torch_cuda_env,
     get_bool_env_var,
     is_cuda,
     is_mnnvl_fabric_device,
@@ -1938,12 +1939,9 @@ def _set_envs_and_config(server_args: ServerArgs):
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
     os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
-    # torch 2.15 defaults torch.distributed's "nccl" backend to the new nccl2
-    # implementation, which breaks EPLB rebalance with "Tensors must be
-    # contiguous" (#45456). Keep the legacy implementation unless the user opts
-    # in with TORCH_DIST_USE_NCCL2=1. Set before the scheduler processes start so
-    # every NCCL process group they create inherits it.
-    os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
+    configure_torch_cuda_env(
+        borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+    )
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
