@@ -532,6 +532,11 @@ class SamplingParams:
     # takes the model's pipeline_config.high_quality_step_precision.
     step_precision: dict[str, Any] | None = None
 
+    # "fp8": carry the Ulysses all-to-alls of dense 16-bit attention in E4M3,
+    # one FP32 scale per token and head (about half the bytes). An explicit
+    # lossy opt-in for PCIe and multi-node groups; not with quality="exact".
+    ulysses_comm_quantization: str | None = None
+
     # Spectrum parameters
     enable_spectrum: bool = False
     spectrum_params: Any = None  # SpectrumParams
@@ -829,6 +834,15 @@ class SamplingParams:
         if resolve_step_precision(self.step_precision) and self.quality != "high":
             raise ValueError(
                 "step_precision changes precision per step and needs quality='high'"
+            )
+        if self.ulysses_comm_quantization not in (None, "fp8"):
+            raise ValueError(
+                "ulysses_comm_quantization must be None or 'fp8', got "
+                f"{self.ulysses_comm_quantization!r}"
+            )
+        if self.ulysses_comm_quantization is not None and self.quality == "exact":
+            raise ValueError(
+                "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
             )
 
         # These are always required to be sane regardless of pipeline.
@@ -1352,6 +1366,11 @@ class SamplingParams:
         add_argument(
             "--step-precision",
             type=json.loads,
+        )
+        add_argument(
+            "--ulysses-comm-quantization",
+            type=str,
+            choices=["fp8"],
         )
         add_argument(
             "--enable-spectrum",

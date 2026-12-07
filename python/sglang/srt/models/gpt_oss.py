@@ -31,6 +31,10 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.layers.attention.fused_set_kv_buffer import (
+    create_fused_set_kv_buffer_arg,
+    enable_fused_set_kv_buffer,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -76,10 +80,6 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
 )
-from sglang.srt.models.utils import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -95,6 +95,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
@@ -180,7 +181,7 @@ def _resolve_moe_input_pad_multiple(
         return 0
     if not envs.SGLANG_AITER_FUSE_RMSNORM_PAD.get():
         return 0
-    if not (_is_hip and envs.SGLANG_USE_AITER.get()):
+    if not use_aiter():
         return 0
     # Only the MXFP4 path needs the 256-multiple pad on hidden_size; other
     # quant methods (or unquantized bf16) consume the unpadded layernorm
