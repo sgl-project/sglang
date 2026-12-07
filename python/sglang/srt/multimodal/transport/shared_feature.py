@@ -141,9 +141,10 @@ def _create_file(tensor: torch.Tensor) -> tuple[str, mmap.mmap]:
 
 def _name_file(fd: int) -> str:
     """Link the file under a cache name of its own, registered with the tracker."""
+    inode = os.fstat(fd).st_ino
     # Arbitrary: a random name rarely meets another process's file even once.
     for _ in range(4):
-        name = _claim_cache_name()
+        name = _claim_cache_name(inode)
         try:
             # Named before any dispatch: a file whose last name is unlinked cannot
             # be linked again (linkat fails with ENOENT), so the cache keeps one.
@@ -167,9 +168,11 @@ def _name_file(fd: int) -> str:
     raise FileExistsError("no free cache name in /dev/shm")
 
 
-def _claim_cache_name() -> str:
+def _claim_cache_name(inode: int) -> str:
+    # sgl_shm_mmcache_<inode>_<pid>_<rand>: while a file exists, no other file
+    # on the mount has its inode number, so none can take its name.
     with _shared_lock:
-        while (name := make_shm_name(_CACHE_KIND)) in _cache_names:
+        while (name := make_shm_name(f"{_CACHE_KIND}_{inode}")) in _cache_names:
             pass
         _cache_names.add(name)
     return name
@@ -205,11 +208,9 @@ def _remove_if_unheld(name: str) -> None:
     try:
         # Fails while any process, in any pid namespace, still holds the file.
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        held = os.fstat(fd)
-        named = os.stat(name, dir_fd=_shm_dir_fd(), follow_symlinks=False)
-        # Another sweeper may have removed this inode, and a new file taken its name.
-        if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
-            os.unlink(name, dir_fd=_shm_dir_fd())
+        # Another sweeper or a surviving resource tracker may remove the name
+        # first; fd keeps the inode, so no new file can take the name meanwhile.
+        os.unlink(name, dir_fd=_shm_dir_fd())
     except OSError:
         pass
     finally:
