@@ -148,11 +148,9 @@ def marlin_moe_generate_valid_test_cases():
     for case in all_combinations:
         if is_valid(*case):
             cases.append(case)
-    # Exercise medium-batch alignment with 128 experts and eight-token blocks.
-    cases.extend(
-        (m, 768, 2048, 128, 8, dtype, 128, False, scalar_types.uint4, True)
-        for m in (16, 32)
-        for dtype in (torch.half, torch.bfloat16)
+    # End-to-end Marlin alignment with the production top-8 router shape.
+    cases.append(
+        (16, 128, 256, 128, 8, torch.bfloat16, 128, False, scalar_types.uint4, True)
     )
     return cases
 

@@ -127,8 +127,8 @@ def _assert_blockwise(got, ref, block_size):
     assert torch.equal(got_blocks, ref_blocks), "sorted_token_ids block contents"
 
 
-# num_experts straddles the CUDA small-batch kernel's 64-bucket limit (the corner
-# this kernel exists to cover) and goes past what the AOT path handles at all.
+# Cross-check the pairwise algorithm across the AOT small-bucket boundary
+# and use the torch oracle beyond the AOT reference's supported range.
 ALIGN_CASES = get_ci_test_range(
     [
         (block_size, num_experts, topk, num_tokens)
@@ -175,14 +175,11 @@ def test_ep_filtered_ids_map_to_expert_minus_one():
     assert -1 in ref[1].tolist(), "filtered pairs must produce an expert_id == -1 block"
 
 
-@pytest.mark.parametrize(
-    "numel", [SMALL_NUMEL_LIMIT - 1, SMALL_NUMEL_LIMIT, SMALL_NUMEL_LIMIT + 1]
-)
+@pytest.mark.parametrize("numel", [16, 17])
 def test_runner_dispatch_boundary(numel):
-    """Both sides of the moe_runner gate must agree with the CUDA reference, so
-    a future change to the limit cannot silently ship an unvalidated path."""
+    """Both sides of the pairwise crossover must agree with the AOT reference."""
     torch.manual_seed(2)
-    num_experts, block_size = 129, 32
+    num_experts, block_size = 255, 32
     topk_ids = torch.randint(
         0, num_experts, (numel, 1), dtype=torch.int32, device="cuda"
     )
@@ -193,14 +190,15 @@ def test_runner_dispatch_boundary(numel):
     )
 
 
-def test_runner_defers_for_ignore_invalid_expert():
-    """ignore_invalid_expert is a different contract than the '+1 offset'
-    convention the triton kernel implements, so the runner must keep producing
-    what the CUDA kernel produces under that flag."""
+@pytest.mark.parametrize("num_experts,rows", [(256, 4), (128, 257)])
+def test_runner_omits_negative_routes(num_experts, rows):
+    """All selected backends drop negative routes when requested."""
     torch.manual_seed(3)
-    num_experts, block_size = 128, 32
-    topk_ids = torch.randint(0, num_experts, (8, 4), dtype=torch.int32, device="cuda")
-    topk_ids[1] = -1
+    block_size = 32
+    topk_ids = torch.randint(
+        0, num_experts, (rows, 4), dtype=torch.int32, device="cuda"
+    )
+    topk_ids[1] = -7
 
     _assert_blockwise(
         runner_moe_align_block_size(

@@ -20,10 +20,6 @@ limitations under the License.
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
 
-#ifndef USE_ROCM
-#include <cub/block/block_scan.cuh>
-#endif
-
 #include <tvm/ffi/container/tensor.h>
 
 #include <algorithm>
@@ -42,50 +38,6 @@ using Vec = int4;
 
 namespace moe {
 
-#ifndef USE_ROCM
-// One CTA keeps the histogram, prefix offsets, and each assignment's rank on
-// chip. This avoids the generic align + scatter launches for medium decode
-// batches with 128 experts and Marlin's eight-token blocks.
-__global__ void moe_align_medium_129_8_kernel(
-    const int32_t* __restrict__ topk_ids,
-    int32_t* __restrict__ sorted_token_ids,
-    int32_t* __restrict__ expert_ids,
-    int32_t* __restrict__ total_tokens_post_pad,
-    int32_t numel,
-    int32_t capacity) {
-  using Scan = cub::BlockScan<int32_t, 256>;
-  __shared__ typename Scan::TempStorage scan;
-  __shared__ int32_t counts[256];
-  __shared__ int32_t offsets[256];
-  const int32_t tid = threadIdx.x;
-  counts[tid] = 0;
-  for (int32_t i = tid; i < capacity; i += 256) {
-    sorted_token_ids[i] = numel;
-  }
-  __syncthreads();
-
-  // Bucket zero is the existing -1 (inactive expert) sentinel.
-  const int32_t bucket = tid < numel ? topk_ids[tid] + 1 : 0;
-  const int32_t rank = tid < numel ? atomicAdd(counts + bucket, 1) : 0;
-  __syncthreads();
-
-  const int32_t padded = (counts[tid] + 7) & ~7;
-  int32_t offset, total;
-  Scan(scan).ExclusiveSum(padded, offset, total);
-  offsets[tid] = offset;
-  if (tid == 0) {
-    *reinterpret_cast<int2*>(total_tokens_post_pad) = make_int2(total, CEILDIV(counts[0], 8));
-  }
-  for (int32_t i = 0; i < padded; i += 8) {
-    expert_ids[(offset + i) / 8] = tid - 1;
-  }
-  __syncthreads();
-  if (tid < numel) {
-    sorted_token_ids[offsets[bucket] + rank] = tid;
-  }
-}
-#endif
-
 template <typename scalar_t>
 __device__ __forceinline__ int32_t sentinel_expert_bucket(scalar_t expert_id, int32_t num_buckets) {
   static_assert(std::is_same_v<scalar_t, int32_t> || std::is_same_v<scalar_t, int64_t>);
@@ -93,6 +45,89 @@ __device__ __forceinline__ int32_t sentinel_expert_bucket(scalar_t expert_id, in
   const unsigned_t shifted = static_cast<unsigned_t>(expert_id) + unsigned_t{1};
   return shifted < static_cast<unsigned_t>(num_buckets) ? static_cast<int32_t>(shifted) : 0;
 }
+
+#ifndef USE_ROCM
+// One lane per assignment and one per bucket (including -1). Keep each
+// assignment's histogram rank in a register until its bucket offset is known.
+template <typename scalar_t, bool kWriteInactivePrefixCount, bool kMapInvalidExpertsToSentinel, bool kPadExpertIds>
+__global__ void moe_align_single_cta_kernel(
+    const scalar_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int32_t numel,
+    int32_t num_buckets,
+    int32_t block_size,
+    uint32_t sorted_capacity,
+    uint32_t expert_capacity,
+    bool pad_sorted_token_ids,
+    bool ignore_invalid_expert) {
+  extern __shared__ int32_t buckets[];
+  int32_t* warp_sums = buckets + blockDim.x;
+  const int tid = threadIdx.x;
+  const unsigned mask = __ballot_sync(device::warp::kFullMask, true);
+  const scalar_t expert = tid < numel ? topk_ids[tid] : scalar_t{};
+  buckets[tid] = 0;
+  __syncthreads();
+
+  int bucket = -1, rank = 0;
+  if (tid < numel && (!ignore_invalid_expert || expert >= 0)) {
+    if constexpr (kMapInvalidExpertsToSentinel) {
+      bucket = sentinel_expert_bucket(expert, num_buckets);
+    } else {
+      bucket = static_cast<int32_t>(expert) + 1;
+    }
+    rank = atomicAdd(&buckets[bucket], 1);
+  }
+  if (pad_sorted_token_ids) {
+    for (uint32_t i = tid; i < sorted_capacity; i += blockDim.x) {
+      sorted_token_ids[i] = numel;
+    }
+  }
+  __syncthreads();
+
+  // Scanning block counts gives both the expert-map index and the token offset.
+  const uint32_t count = buckets[tid];
+  const uint32_t divisor = block_size;
+  const int blocks = (count + divisor - 1) / divisor;
+  const int lane = tid % warpSize;
+  const int warp = tid / warpSize;
+  const int num_warps = CEILDIV(blockDim.x, warpSize);
+  const int inclusive = device::warp::inclusive_sum(blocks, lane, mask);
+  if (lane == warpSize - 1 || tid == blockDim.x - 1) warp_sums[warp] = inclusive;
+  __syncthreads();
+
+  // Warp zero scans the warp totals, including the last partial warp.
+  if (warp == 0) {
+    const int sum = lane < num_warps ? warp_sums[lane] : 0;
+    const int prefix = device::warp::inclusive_sum(sum, lane, mask);
+    if (lane < num_warps) warp_sums[lane] = prefix;
+  }
+  __syncthreads();
+  const int first = (warp == 0 ? 0 : warp_sums[warp - 1]) + inclusive - blocks;
+  const int total = warp_sums[num_warps - 1];
+  buckets[tid] = first * block_size;
+  if (tid == 0) {
+    if constexpr (kWriteInactivePrefixCount) {
+      *reinterpret_cast<int2*>(total_tokens_post_pad) = make_int2(total * block_size, blocks);
+    } else {
+      *total_tokens_post_pad = total * block_size;
+    }
+  }
+  for (int i = 0; i < blocks; ++i) {
+    expert_ids[first + i] = tid - 1;
+  }
+  if constexpr (kPadExpertIds) {
+    for (uint32_t i = total + tid; i < expert_capacity; i += blockDim.x) {
+      expert_ids[i] = -1;
+    }
+  }
+  __syncthreads();
+  if (bucket >= 0) {
+    sorted_token_ids[buckets[bucket] + rank] = tid;
+  }
+}
+#endif
 
 template <typename scalar_t>
 __global__ void count_and_sort_expert_tokens_kernel(
@@ -591,6 +626,47 @@ template <
     bool kMapInvalidExpertsToSentinel = false,
     bool kPadExpertIds = false>
 struct MoeAlignBlockSizeKernel {
+#ifndef USE_ROCM
+  static void run_single_cta(
+      tvm::ffi::TensorView topk_ids,
+      int64_t num_experts,
+      int64_t block_size,
+      tvm::ffi::TensorView sorted_token_ids,
+      tvm::ffi::TensorView expert_ids,
+      tvm::ffi::TensorView num_tokens_post_pad,
+      bool pad_sorted_token_ids,
+      bool ignore_invalid_expert,
+      int32_t threads) {
+    using namespace host;
+    const auto device = topk_ids.device();
+    RuntimeCheck(
+        num_experts > 0 && num_experts <= threads && topk_ids.numel() <= threads && block_size > 0 &&
+            block_size <= INT32_MAX && sorted_token_ids.numel() <= INT32_MAX && expert_ids.numel() <= INT32_MAX,
+        "moe_align_single_cta: invalid bucket count, assignment count, or block size");
+    if constexpr (kWriteInactivePrefixCount) {
+      TensorMatcher({2}).with_dtype<int32_t>().with_device(device).ensure_alignment(8).verify(num_tokens_post_pad);
+    }
+    const size_t smem = (threads + CEILDIV(threads, device::warp::kFullWidth)) * sizeof(int32_t);
+    LaunchKernel(dim3(1), dim3(threads), device, smem)(
+        moe::moe_align_single_cta_kernel<
+            scalar_t,
+            kWriteInactivePrefixCount,
+            kMapInvalidExpertsToSentinel,
+            kPadExpertIds>,
+        static_cast<const scalar_t*>(topk_ids.data_ptr()),
+        static_cast<int32_t*>(sorted_token_ids.data_ptr()),
+        static_cast<int32_t*>(expert_ids.data_ptr()),
+        static_cast<int32_t*>(num_tokens_post_pad.data_ptr()),
+        static_cast<int32_t>(topk_ids.numel()),
+        static_cast<int32_t>(num_experts),
+        static_cast<int32_t>(block_size),
+        static_cast<uint32_t>(sorted_token_ids.numel()),
+        static_cast<uint32_t>(expert_ids.numel()),
+        pad_sorted_token_ids,
+        ignore_invalid_expert);
+  }
+#endif
+
   static void
   run(tvm::ffi::TensorView topk_ids,
       int64_t num_experts,
@@ -629,24 +705,6 @@ struct MoeAlignBlockSizeKernel {
     int32_t* num_tokens_post_pad_ptr = static_cast<int32_t*>(num_tokens_post_pad.data_ptr());
     int32_t* cumsum_buffer_ptr = static_cast<int32_t*>(cumsum_buffer.data_ptr());
     size_t numel = topk_ids.numel();
-
-#ifndef USE_ROCM
-    if constexpr (
-        std::is_same_v<scalar_t, int32_t> && kWriteInactivePrefixCount && !kMapInvalidExpertsToSentinel &&
-        !kPadExpertIds) {
-      if (numel > 64 && numel <= 256 && num_experts == 129 && block_size == 8 && pad_sorted_token_ids) {
-        LaunchKernel(dim3(1), dim3(256), stream)(
-            moe::moe_align_medium_129_8_kernel,
-            topk_ids_ptr,
-            sorted_token_ids_ptr,
-            expert_ids_ptr,
-            num_tokens_post_pad_ptr,
-            static_cast<int32_t>(numel),
-            static_cast<int32_t>(max_num_tokens_padded));
-        return;
-      }
-    }
-#endif
 
     bool small_batch_expert_mode = (numel < 1024) && (num_experts <= 64);
 

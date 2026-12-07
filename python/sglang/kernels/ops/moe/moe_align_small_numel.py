@@ -1,10 +1,7 @@
 """Single-launch moe_align for tiny batches with many experts.
 
-The CUDA small-batch align kernel is gated to ``num_experts <= 64`` (its shared
-memory grows as O(threads x experts)), so bs=1 decode on a MoE with a wider
-expert dimension always paid the generic two-kernel (align + count_and_sort)
-path. This kernel covers that corner in a single launch, at any expert count,
-for ``numel <= SMALL_NUMEL_LIMIT``.
+The pairwise sort works at any expert count for ``numel <= SMALL_NUMEL_LIMIT``.
+The runner uses it for tiny routing tensors when a wide CTA scan would cost more.
 """
 
 import torch
