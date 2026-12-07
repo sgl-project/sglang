@@ -15,6 +15,7 @@ from unittest import mock
 import prometheus_client
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import StorageMetricsCollector
 
 
@@ -209,21 +210,32 @@ class TestStorageMetricsCollectorGauges(MetricTestCase):
         )
 
 
+class CacheMetricsState:
+    """Use the production metrics and lifecycle methods with CPU queue state."""
+
+    enable_storage = UnifiedRadixCache.enable_storage
+    page_size = UnifiedRadixCache.page_size
+    buffer_pipeline = None
+    storage_kv_events_enabled = False
+    _pp_ready_store = None
+    _storage_epoch = 0
+    _hicache_gauge_last_state = None
+    _hicache_gauge_last_ts = 0.0
+    _update_hicache_gauges = UnifiedRadixCache._update_hicache_gauges
+    reset = UnifiedRadixCache.reset
+    _reset_full = UnifiedRadixCache._reset_full
+    _discard_restore_backups = UnifiedRadixCache._discard_restore_backups
+    _restart_storage_totals = UnifiedRadixCache._restart_storage_totals
+    _drain_storage_control_queues_impl = (
+        UnifiedRadixCache._drain_storage_control_queues_impl
+    )
+    _backup_requested_tokens_of = UnifiedRadixCache._backup_requested_tokens_of
+    _finish_backup_ack = UnifiedRadixCache._finish_backup_ack
+
+
 class TestUpdateHicacheGaugesProduction(MetricTestCase):
-    """Test _update_hicache_gauges on a real UnifiedRadixCache instance.
-
-    We create a UnifiedRadixCache via __new__ (bypassing __init__) and stub
-    just enough attributes to call the production _update_hicache_gauges
-    method. This catches regressions if the production method changes.
-    (main-0923 port: HiRadixCache no longer exists; the detach cases live in
-    TestUnifiedCacheDetachClearsGauges.)
-    """
-
     def _make_partial_cache(self):
-        """Create a UnifiedRadixCache instance without __init__."""
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache = CacheMetricsState()
         # enable_storage is a property backed by tree_core.
         cache.tree_core = mock.MagicMock()
         cache.buffer_pipeline = None
@@ -349,6 +361,7 @@ class TestUpdateHicacheGaugesProduction(MetricTestCase):
         # Set up attributes needed by reset()
         cache.linker = None
         cache._pending_restore_backups = []
+        cache._backup_copy_events = []
         cache.session_refs = mock.MagicMock()
         cache.session = mock.MagicMock()
 
@@ -382,9 +395,8 @@ class TestUpdateHicacheGaugesProduction(MetricTestCase):
 
     def test_update_hicache_gauges_when_metrics_disabled(self):
         """_update_hicache_gauges is a no-op when metrics disabled."""
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache = CacheMetricsState()
         cache.enable_storage_metrics = False
 
         # Should not raise even though collector/controller don't exist
@@ -393,7 +405,6 @@ class TestUpdateHicacheGaugesProduction(MetricTestCase):
 
 class TestBackupAckMetrics(CustomTestCase):
     def test_ack_drain_accepts_legacy_and_detailed_failure_outcomes(self):
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         for detailed in (False, True):
             with self.subTest(detailed=detailed):
@@ -420,7 +431,7 @@ class TestBackupAckMetrics(CustomTestCase):
                     backup_skip=False,
                     extra_pool_host_mem_release_queues={},
                 )
-                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache = CacheMetricsState()
                 cache.buffer_pipeline = None
                 cache.host_memory_mode = "cache"
                 cache.cache_controller = controller
@@ -464,10 +475,9 @@ class TestUnifiedCacheDetachClearsGauges(MetricTestCase):
         from sglang.srt.mem_cache.unified_cache.storage_attachment import (
             StorageAttachment,
         )
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         labels = _make_labels()
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache = CacheMetricsState()
         # enable_storage is a property backed by tree_core.
         cache.tree_core = mock.MagicMock()
         cache.enable_storage = True
