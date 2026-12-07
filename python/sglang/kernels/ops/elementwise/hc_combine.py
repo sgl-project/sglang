@@ -92,6 +92,41 @@ def hc_combine(
     return out.reshape(residual.shape)
 
 
+@cache_once
+def _jit_hc_combine_norm_module() -> Module:
+    args = make_cpp_args(4, 2048, is_arch_support_pdl(), torch.bfloat16)
+    return load_jit(
+        "hc_combine_norm",
+        *args,
+        cuda_files=["elementwise/hc_combine.cuh"],
+        cuda_wrappers=[("combine_norm", f"HcCombineKernel<{args}>::run_with_norm")],
+    )
+
+
+def hc_combine_norm_prefill(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SM120 BF16 combine and per-branch Gemma RMSNorm for four 2048-wide branches."""
+    out = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    _jit_hc_combine_norm_module().combine_norm(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        out,
+        norm_weight,
+        normalized,
+        eps,
+    )
+    return out, normalized
+
+
 _SPLIT = 8
 _MAX_ROWS = 32
 _partials_cache = {}
