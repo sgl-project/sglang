@@ -374,12 +374,12 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
         if hasattr(layer, "dispatcher") and get_moe_a2a_backend().is_mori():
-            self._check_mori_config()
+            self._check_mori_config(layer)
             # Settle MORI's wire dtypes now: no MoE numerics reported = BF16
             # dispatch; the combine dtype is BF16 too (checked above).
             layer.dispatcher.set_quant_config({})
 
-    def _check_mori_config(self) -> None:
+    def _check_mori_config(self, layer: torch.nn.Module) -> None:
         """Refuse, at load time, the MORI configurations _apply_gfx1250_mori was
         not validated for (validated: EPv1, normal mode, IntraNode, BF16 both
         ways, expert parallelism)."""
@@ -395,15 +395,13 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 # Dispatch: the experts quantize the received rows with the
                 # static FP8 input scale themselves. Combine: not validated.
                 raise NotImplementedError(f"{what} takes BF16 only; got {name}={value}")
-        from sglang.srt.runtime_context import get_parallel
-
         # MORI EPv1 takes its IntraNode kernels up to 8 EP ranks and the
         # inter-node kernels above that (moriep.py); only IntraNode is validated.
-        if get_parallel().moe_ep_size > 8:
+        ep_size = getattr(layer, "moe_ep_size", 1)
+        if ep_size > 8:
             raise NotImplementedError(
                 f"{what} is validated with MORI's IntraNode kernels only "
-                "(EP size <= 8); got EP size "
-                f"{get_parallel().moe_ep_size}"
+                f"(EP size <= 8); got EP size {ep_size}"
             )
         if get_moe_a2a_backend().is_mori_epv2():
             raise NotImplementedError(

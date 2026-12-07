@@ -141,7 +141,7 @@ def _make_layer(rank, gen_seed=0):
                 ctx = getattr(envs, name).override(value)
             with ctx:
                 try:
-                    scheme._check_mori_config()
+                    scheme._check_mori_config(layer)
                 except NotImplementedError:
                     continue
             raise AssertionError(f"{name}={value} was accepted")
