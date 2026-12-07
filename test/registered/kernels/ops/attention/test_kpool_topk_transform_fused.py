@@ -14,6 +14,7 @@ The overfull-bin rescan is shared by CUDA and ROCm, so the tie and graph-replay
 cases run on both.
 """
 
+import sys
 import unittest
 
 import pytest
@@ -25,9 +26,9 @@ from sglang.kernels.ops.attention.dsa.kpool_topk_transform import (
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: compile the HIP JIT path and exercise wave64 graph replay.
-register_amd_ci(est_time=90, stage="jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "Test requires a GPU")
@@ -97,6 +98,14 @@ class TestKpoolTopkTransformFused(CustomTestCase):
             topk=2048,
         )
         self._assert_pooled_columns(score, out.cpu(), topk=2048)
+
+    def test_group_topk_512_long_rows_match_reference(self):
+        # ROCm scans rows 4 x 1024 elements at a time, then finishes element by element;
+        # 70K tokens is about 17.5K groups. 5000 and 12289 take both loops in one row.
+        for groups in (5000, 12289):
+            with self.subTest(groups=groups):
+                score, out = self._run(rows=2, groups=groups, topk=2048)
+                self._assert_pooled_columns(score, out, topk=2048)
 
     def test_group_topk_128_matches_reference(self):
         score, out = self._run(rows=2, groups=512, topk=512)
@@ -233,4 +242,4 @@ def test_graph_replay_short_rows_page_mapping_and_tail(long_length):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))

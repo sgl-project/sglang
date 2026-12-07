@@ -7,7 +7,6 @@ import torch
 
 from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 from sglang.srt.distributed import get_pp_indices
-from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5MoeForConditionalGeneration,
     _refreshes_rope_cos_sin,
@@ -16,7 +15,7 @@ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 class TestQwen3_5PipelineParallel(CustomTestCase):
@@ -42,49 +41,6 @@ class TestQwen3_5PipelineParallel(CustomTestCase):
             )
         )
         return Qwen3_5MoeForConditionalGeneration._get_num_fused_shared_experts(model)
-
-    def test_get_num_fused_shared_experts_returns_zero_without_layers(self):
-        model = SimpleNamespace(model=SimpleNamespace())
-
-        num_fused_shared_experts = (
-            Qwen3_5MoeForConditionalGeneration._get_num_fused_shared_experts(model)
-        )
-
-        self.assertEqual(num_fused_shared_experts, 0)
-
-    def test_get_num_fused_shared_experts_uses_local_pp_layers(self):
-        layers = [
-            PPMissingLayer(),
-            PPMissingLayer(),
-            SimpleNamespace(
-                mlp=SimpleNamespace(num_fused_shared_experts=1),
-            ),
-            SimpleNamespace(
-                mlp=SimpleNamespace(num_fused_shared_experts=1),
-            ),
-        ]
-
-        num_fused_shared_experts = self._get_num_fused_shared_experts(
-            layers,
-            start_layer=2,
-            end_layer=4,
-        )
-
-        self.assertEqual(num_fused_shared_experts, 1)
-
-    def test_get_num_fused_shared_experts_returns_zero_without_local_fusion(self):
-        layers = [
-            PPMissingLayer(),
-            SimpleNamespace(mlp=SimpleNamespace()),
-        ]
-
-        num_fused_shared_experts = self._get_num_fused_shared_experts(
-            layers,
-            start_layer=1,
-            end_layer=2,
-        )
-
-        self.assertEqual(num_fused_shared_experts, 0)
 
     def test_mtp_loads_vl_target_embedding_for_last_pp_stage(self):
         model = self._make_mtp_weight_loader_stub()

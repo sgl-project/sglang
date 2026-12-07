@@ -48,7 +48,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=1079, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=821, stage="extra-b", runner_config="4-gpu-b200")
 
 _MODEL_PATH = os.environ.get(
     "INKLING_SMALL_TEST_MODEL_PATH", "thinkingmachines/Inkling-Small-NVFP4"
@@ -286,6 +286,9 @@ class TestInklingSmallNvfp4HiCacheDeterministic(CustomTestCase):
                 "flashinfer_trtllm_routed",
                 "--mamba-radix-cache-strategy",
                 "extra_buffer",
+                # Late branches must retain earlier decode checkpoints on host.
+                "--hybrid-cache-checkpoints-level",
+                "3",
                 "--mamba-track-interval",
                 str(KL_HICACHE_TRACK_INTERVAL),
                 "--swa-full-tokens-ratio",

@@ -33,6 +33,8 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
     SetLoraReq,
     ShutdownReq,
+    StartProfileReq,
+    StopProfileReq,
     UnmergeLoraWeightsReq,
 )
 from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
@@ -59,7 +61,15 @@ from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
 )
+from sglang.multimodal_gen.runtime.managers.request_cancel import (
+    init_request_cancel,
+    poll_cancellations,
+)
 from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
+from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+    init_execution_reporter,
+    install_stack_dump_handler,
+)
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
@@ -69,12 +79,16 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     BatchMetricsWindow,
     OutputBatch,
 )
+from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
+    slice_rollout_trajectory_range,
+)
 from sglang.multimodal_gen.runtime.post_training.scheduler_post_training_mixin import (
     SchedulerPostTrainingMixin,
 )
 from sglang.multimodal_gen.runtime.server_args import (
     PortArgs,
     ServerArgs,
+    configure_media_url_policy,
     set_global_server_args,
 )
 from sglang.multimodal_gen.runtime.server_warmup import (
@@ -140,7 +154,6 @@ class Scheduler(
         local_rank: int | None = None,
     ):
         self.server_args = server_args
-        self.port_args = port_args
 
         # local_rank is the physical GPU index for torch.cuda.set_device.
         # In non-disagg mode, it equals gpu_id. In disagg mode, it may differ
@@ -149,6 +162,7 @@ class Scheduler(
             local_rank = gpu_id
 
         set_global_server_args(server_args=server_args)
+        configure_media_url_policy(server_args)
 
         # Each DP replica is a contiguous rank block (dp is the outermost
         # layout axis); its first rank binds the replica's ingress, and the
@@ -172,8 +186,25 @@ class Scheduler(
                 init_progress_reporter(
                     context=self.context, endpoint=server_args.progress_endpoint
                 )
+            reporter = init_execution_reporter(
+                self.context, server_args, self.dp_replica
+            )
+            if reporter is not None:
+                self._dispatch_items = reporter.watch_dispatch(self._dispatch_items)
+                # grouped requests may execute lazily while the results are returned
+                self._return_results_sequentially = reporter.watch_dispatch(
+                    self._return_results_sequentially
+                )
         else:
             self.receiver = None
+        install_stack_dump_handler(server_args)
+        if server_args.cancel_endpoint is not None:
+            # every rank takes part in each stop decision; only the driver
+            # receives the cancelled request ids
+            init_request_cancel(
+                endpoint=server_args.cancel_endpoint,
+                context=self.context if self.receiver is not None else None,
+            )
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
         Exec_worker = CPUWorker if current_platform.is_cpu() else GPUWorker
@@ -194,6 +225,8 @@ class Scheduler(
             SetLoraReq: self._handle_set_lora,
             MergeLoraWeightsReq: self._handle_merge_lora,
             UnmergeLoraWeightsReq: self._handle_unmerge_lora,
+            StartProfileReq: self._handle_start_profile,
+            StopProfileReq: self._handle_stop_profile,
             Req: self._handle_generation,
             ListLorasReq: self._handle_list_loras,
             ShutdownReq: self._handle_shutdown,
@@ -307,6 +340,20 @@ class Scheduler(
         self._running = False
         return OutputBatch()
 
+    def _handle_start_profile(self, reqs: List[Any]) -> OutputBatch:
+        req = reqs[0]
+        return self.worker.start_profile(
+            output_dir=req.output_dir,
+            profile_id=req.profile_id,
+            activities=req.activities,
+            with_stack=req.with_stack,
+            record_shapes=req.record_shapes,
+        )
+
+    def _handle_stop_profile(self, reqs: List[Any]) -> OutputBatch:
+        req = reqs[0]
+        return self.worker.stop_profile(export_trace=req.export_trace)
+
     def _handle_release_realtime_session(self, reqs: List[Any]) -> OutputBatch:
         req = reqs[0]
         return self.worker.release_realtime_session(req.session_id)
@@ -355,6 +402,39 @@ class Scheduler(
     ):
         """Dispatch generation requests, merging compatible requests when allowed."""
         reqs = self._normalize_generation_reqs(reqs)
+        if (
+            allow_dynamic_batching
+            and len(reqs) > 1
+            and any(req.cancellable for req in reqs)
+        ):
+            # filter before merging; a running mixed batch cannot stop just one member
+            errors = [GPUWorker._cancel_error(req) for req in reqs]
+            if any(error is not None for error in errors):
+                live = [req for req, error in zip(reqs, errors) if error is None]
+                outputs = (
+                    self._handle_generation(
+                        live, allow_dynamic_batching=allow_dynamic_batching
+                    )
+                    if live
+                    else []
+                )
+                streaming = isinstance(outputs, _SequentiallyReturnedOutputs)
+                if streaming:
+                    outputs = outputs.outputs
+                elif not isinstance(outputs, list):
+                    outputs = [outputs]
+                live_outputs = iter(outputs)
+                restored = (
+                    OutputBatch(error=str(error), cancelled=True)
+                    if error is not None
+                    else next(live_outputs)
+                    for error in errors
+                )
+                return (
+                    _SequentiallyReturnedOutputs(restored)
+                    if streaming
+                    else list(restored)
+                )
         if self._async_output_save:
             # continuous forward/save overlap must occasionally leave GC enabled
             if request_gc.needs_collection_window() or any(
@@ -413,6 +493,11 @@ class Scheduler(
             batch_size = len(reqs)
             try:
                 output_batch = self.worker.execute_forward([merged_req])
+                if output_batch.cancelled:
+                    # the worker logged the cancel
+                    return self._build_dynamic_batch_error_outputs(
+                        reqs=reqs, error_msg=output_batch.error, cancelled=True
+                    )
                 if output_batch.error:
                     logger.error(
                         "Dynamic batch execution returned error. Skipping sequential fallback and returning errors: %s",
@@ -462,6 +547,11 @@ class Scheduler(
 
         try:
             output_batch = self.worker.execute_forward(reqs)
+            if output_batch.cancelled:
+                # the worker logged the cancel
+                return self._build_dynamic_batch_error_outputs(
+                    reqs=reqs, error_msg=output_batch.error, cancelled=True
+                )
             if output_batch.error:
                 logger.error(
                     "Native grouped execution returned error. Returning per-request errors: %s",
@@ -601,6 +691,8 @@ class Scheduler(
         return tuple(signature_items)
 
     def _get_cached_signature(self, req: Req) -> tuple[Any, ...] | None:
+        if not req.allows_dynamic_batching(self.server_args.batching_mode):
+            return None
         cached = getattr(req, "_dynamic_batch_sig", None)
         if cached is not None:
             return cached
@@ -665,6 +757,12 @@ class Scheduler(
 
         if base_req.is_warmup or candidate_req.is_warmup:
             return "warmup"
+        if any(
+            req.sampling_params is not None
+            and not req.allows_dynamic_batching(self.server_args.batching_mode)
+            for req in (base_req, candidate_req)
+        ):
+            return "request_batching_disabled"
         if self._requires_sequential_multi_output(base_req, candidate_req):
             return "sequential_multi_output"
         if not self._pipeline_supports_dynamic_batching_for_request(
@@ -730,7 +828,6 @@ class Scheduler(
         """Return whether `candidate_req` can be merged into a batch with `base_req`."""
         if base_req.is_warmup or candidate_req.is_warmup:
             return False
-
         if self._requires_sequential_multi_output(base_req, candidate_req):
             return False
 
@@ -846,8 +943,9 @@ class Scheduler(
         self,
         reqs: List[Req],
         error_msg: str,
+        cancelled: bool = False,
     ) -> List[OutputBatch]:
-        return [OutputBatch(error=error_msg) for _ in reqs]
+        return [OutputBatch(error=error_msg, cancelled=cancelled) for _ in reqs]
 
     def _should_return_lightweight_warmup_result(self, processed_req: Any) -> bool:
         req = get_first_generation_req(processed_req)
@@ -1116,6 +1214,13 @@ class Scheduler(
             if req.report_progress and req.request_id is not None
         ]
         merged_req.report_progress = bool(merged_req.merged_request_ids)
+        # The batch stops only when each member is cancelled, so the ids must
+        # name each member. video_api sets report_progress with cancellable,
+        # so each cancellable member is in merged_request_ids; the length check
+        # keeps that true if another caller sets cancellable alone.
+        merged_req.cancellable = all(req.cancellable for req in reqs) and len(
+            merged_req.merged_request_ids
+        ) == len(reqs)
         merged_req.request_id = f"dynamic_batch::{merged_req.request_id}"
 
         return merged_req
@@ -1229,6 +1334,9 @@ class Scheduler(
                 metrics=metrics,
                 noise_pred=self._slice_batched_value(
                     output_batch.noise_pred, start, end, total_items
+                ),
+                rollout_trajectory_data=slice_rollout_trajectory_range(
+                    output_batch.rollout_trajectory_data, start, end
                 ),
                 peak_memory_mb=output_batch.peak_memory_mb,
             )
@@ -1394,10 +1502,11 @@ class Scheduler(
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
-        broadcast_pyobj. ``--comfyui-mode`` multi-rank instead keeps CUDA
+        broadcast_pyobj. ``comfyui_mode`` multi-rank instead keeps CUDA
         tensors on NCCL so per-step latents do not pickle onto the gloo group.
         """
         if self.receiver is not None:
+            poll_cancellations()
             recv_reqs: list[tuple[bytes, Any]] = []
             received: list[list[bytes]] = []
             with self._socket_lock:
@@ -1463,6 +1572,14 @@ class Scheduler(
                     src=self.worker.tp_group.ranks[0],
                 )
 
+            if self.server_args.pp_size > 1:
+                recv_reqs = broadcast_pyobj(
+                    recv_reqs,
+                    self.worker.pp_group.rank,
+                    self.worker.pp_cpu_group,
+                    src=self.worker.pp_group.ranks[0],
+                )
+
         assert recv_reqs is not None
 
         return recv_reqs
@@ -1472,6 +1589,13 @@ class Scheduler(
         The main event loop that listens for ZMQ requests.
         Handles abortion
         """
+        if self.server_args.stage_role:
+            from sglang.multimodal_gen.runtime.disaggregation.deployment.worker import (
+                run_stage_worker,
+            )
+
+            return run_stage_worker(self)
+
         # Pool mode: all roles use the pool event loop
         if self._disagg_role != RoleType.MONOLITHIC:
             self._disagg_event_loop()

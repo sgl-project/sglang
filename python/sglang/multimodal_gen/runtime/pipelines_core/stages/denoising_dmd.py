@@ -110,10 +110,6 @@ class DmdDenoisingStage(DenoisingStage):
         denoising_loop_start_time = time.time()
         with self.progress_bar(total=len(timesteps), batch=batch) as progress_bar:
             for i, t in enumerate(timesteps):
-                # Skip if interrupted
-                if hasattr(self, "interrupt") and self.interrupt:
-                    continue
-
                 with StageProfiler(
                     f"denoising_step_{i}",
                     logger=logger,
@@ -207,6 +203,7 @@ class DmdDenoisingStage(DenoisingStage):
                         else:
                             latents = pred_video
 
+                        self.check_cancelled(batch)
                         # Update progress bar
                         if i == len(timesteps) - 1 or (
                             (i + 1) > num_warmup_steps
