@@ -1047,11 +1047,10 @@ class CommonKVManager(BaseKVManager):
         *,
         record_retry: bool = False,
         expected_state: Optional[object] = None,
-        generation: Optional[int] = None,
     ) -> bool:
         if notification is None:
             return False
-        endpoints, failed = notification
+        endpoint_generations, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         failure_reason = (
@@ -1060,12 +1059,7 @@ class CommonKVManager(BaseKVManager):
             else None
         )
         retry_pending = False
-        for endpoint in endpoints:
-            ep_generation = generation
-            if ep_generation is None and self.deferred_bootstrap is not None:
-                ep_generation = self.deferred_bootstrap.endpoint_generation_for(
-                    room, endpoint, expected_state=expected_state
-                )
+        for endpoint, ep_generation in endpoint_generations.items():
             send_failed = self.send_kv_status_message(
                 targets=[endpoint],
                 bootstrap_room=room,
@@ -1077,12 +1071,18 @@ class CommonKVManager(BaseKVManager):
             if failed and self.deferred_bootstrap is not None:
                 if not send_failed:
                     self.deferred_bootstrap.mark_failed_notified(
-                        room, endpoint, expected_state=expected_state
+                        room,
+                        endpoint,
+                        generation=ep_generation,
+                        expected_state=expected_state,
                     )
                 elif (
                     record_retry
                     and self.deferred_bootstrap.record_failed_notify_failure(
-                        room, endpoint, expected_state=expected_state
+                        room,
+                        endpoint,
+                        generation=ep_generation,
+                        expected_state=expected_state,
                     )
                 ):
                     retry_pending = True
@@ -1104,11 +1104,10 @@ class CommonKVManager(BaseKVManager):
         notification: BootstrapNotification,
         status_code: Optional[int] = None,
         room_state: Optional[BootstrapRoom] = None,
-        endpoint_generations: Optional[Dict[Tuple[str, int], Optional[int]]] = None,
     ) -> None:
         if notification is None:
             return
-        endpoints, failed = notification
+        endpoint_generations, failed = notification
         if room_state is None and failed and self.deferred_bootstrap is not None:
             room_state = self.deferred_bootstrap.room_state_for(room)
         lock = self._get_bootstrap_notify_lock()
@@ -1133,7 +1132,7 @@ class CommonKVManager(BaseKVManager):
             futures = self.__dict__.get("_bootstrap_notify_futures")
             if futures is None:
                 futures = self._bootstrap_notify_futures = set()
-            for endpoint in set(endpoints):
+            for endpoint, generation in endpoint_generations.items():
                 dq = queues.get(endpoint)
                 if dq is None:
                     if len(queues) >= self.BOOTSTRAP_NOTIFY_MAX_PEERS:
@@ -1151,12 +1150,7 @@ class CommonKVManager(BaseKVManager):
                         "Bootstrap notification backlog full for %s", endpoint
                     )
                     continue
-                ep_generation = (
-                    endpoint_generations.get(endpoint)
-                    if endpoint_generations is not None
-                    else None
-                )
-                dq.append((room, failed, status_code, room_state, ep_generation))
+                dq.append((room, failed, status_code, room_state, generation))
             for endpoint in to_submit:
                 fut = executor.submit(self._drain_bootstrap_peer, endpoint)
                 futures.add(fut)
@@ -1191,11 +1185,10 @@ class CommonKVManager(BaseKVManager):
             try:
                 if self._notify_bootstrap(
                     room,
-                    ([endpoint], failed),
+                    ({endpoint: generation}, failed),
                     status_code=status_code,
                     record_retry=True,
                     expected_state=room_state,
-                    generation=generation,
                 ):
                     retry_needed = True
             except Exception as e:
@@ -1204,7 +1197,7 @@ class CommonKVManager(BaseKVManager):
                     failed
                     and self.deferred_bootstrap is not None
                     and self.deferred_bootstrap.record_failed_notify_failure(
-                        room, endpoint, expected_state=room_state
+                        room, endpoint, generation=generation, expected_state=room_state
                     )
                 ):
                     retry_needed = True
@@ -1335,17 +1328,14 @@ class CommonKVManager(BaseKVManager):
     def fail_before_sender(self, room: int, status_code: Optional[int] = None) -> None:
         """Wake decode even if encoder failure precedes its subscription."""
         assert self.deferred_bootstrap is not None
-        notification, room_state, endpoint_generations = (
-            self.deferred_bootstrap.fail_with_context(
-                room, unowned_only=True, status_code=status_code
-            )
+        notification, room_state = self.deferred_bootstrap.fail_with_context(
+            room, unowned_only=True, status_code=status_code
         )
         self._enqueue_bootstrap_notification(
             room,
             notification,
             status_code=status_code,
             room_state=room_state,
-            endpoint_generations=endpoint_generations,
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
@@ -1371,7 +1361,6 @@ class CommonKVManager(BaseKVManager):
                 recorded_failure,
                 status_code,
                 room_state,
-                ep_generation,
             ) = self.deferred_bootstrap.register_with_context(
                 room, endpoint, fan_in=fan_in, generation=generation
             )
@@ -1381,20 +1370,20 @@ class CommonKVManager(BaseKVManager):
                     notification,
                     status_code=status_code,
                     room_state=room_state,
-                    endpoint_generations={endpoint: ep_generation},
                 )
             else:
-                self._notify_bootstrap(room, notification, generation=generation)
+                self._notify_bootstrap(room, notification)
             return True
-        self._fail_bootstrap_room(room)
-        return False
+        return not self._fail_bootstrap_room(room, endpoint)
 
-    def _fail_bootstrap_room(self, room: int) -> None:
+    def _fail_bootstrap_room(self, room: int, endpoint: Tuple[str, int]) -> bool:
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.cancel(room)
+        if not self.deferred_bootstrap.cancel(room, endpoint):
+            return False
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
+        return True
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:

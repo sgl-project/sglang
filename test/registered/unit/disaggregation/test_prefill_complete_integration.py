@@ -341,11 +341,11 @@ class TestAllocationIntegration(CustomTestCase):
         with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
             try:
                 self.prefill._enqueue_bootstrap_notification(
-                    1, ([("stalled", 3)], True)
+                    1, ({("stalled", 3): None}, True)
                 )
                 self.assertTrue(stalled.wait(1))
                 self.prefill._enqueue_bootstrap_notification(
-                    2, ([("stalled", 3), DECODE], True)
+                    2, ({("stalled", 3): None, DECODE: None}, True)
                 )
                 self.assertTrue(healthy.wait(1))
             finally:
@@ -367,17 +367,21 @@ class TestAllocationIntegration(CustomTestCase):
         self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
         with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
             try:
-                self.prefill._enqueue_bootstrap_notification(1, ([DECODE], True))
+                self.prefill._enqueue_bootstrap_notification(1, ({DECODE: None}, True))
                 self.assertTrue(entered.wait(1))
                 for room in range(2, 8):
-                    self.prefill._enqueue_bootstrap_notification(room, ([DECODE], True))
-                self.prefill._enqueue_bootstrap_notification(8, ([("other", 3)], True))
+                    self.prefill._enqueue_bootstrap_notification(
+                        room, ({DECODE: None}, True)
+                    )
+                self.prefill._enqueue_bootstrap_notification(
+                    8, ({("other", 3): None}, True)
+                )
                 queues = self.prefill._bootstrap_notify_queues
                 self.assertEqual(len(queues), 1)
                 self.assertEqual(len(queues[DECODE]), 2)
                 futures = list(self.prefill._bootstrap_notify_futures)
                 self.prefill.close_bootstrap_notify_worker(timeout=0)
-                self.prefill._enqueue_bootstrap_notification(9, ([DECODE], True))
+                self.prefill._enqueue_bootstrap_notification(9, ({DECODE: None}, True))
             finally:
                 release.set()
             wait_futures(futures, timeout=1)
@@ -395,7 +399,7 @@ class TestAllocationIntegration(CustomTestCase):
         with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
             for idx in range(20):
                 peer = ("decode-rotated", 10000 + idx)
-                self.prefill._enqueue_bootstrap_notification(idx, ([peer], True))
+                self.prefill._enqueue_bootstrap_notification(idx, ({peer: None}, True))
                 self.flush()
         self.assertEqual(len(delivered), 20)
         self.assertEqual(self.prefill._bootstrap_notify_queues, {})
@@ -486,7 +490,7 @@ class TestAllocationIntegration(CustomTestCase):
                     bootstrap.fail(room, status_code=400)
                     self.prefill._bootstrap_notify_peer_overflow = True
                     self.prefill._enqueue_bootstrap_notification(
-                        209, ([("trigger", 3)], True)
+                        209, ({("trigger", 3): None}, True)
                     )
                     self.flush()
 
@@ -782,15 +786,81 @@ class TestAllocationIntegration(CustomTestCase):
         self.wire.clear()
         self.decode.failure_records.pop(42, None)
         new_receiver = self.receiver(room=42)
-        self.flush()
-        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        new_registration = self.wire.popleft()
 
-        # Now let the paused old failure enqueue and drain: it must not fail new_receiver.
+        # Decode has reused the room, but Prefill has not seen its registration.
         args, kwargs = captured_args[0]
         orig_enqueue(*args, **kwargs)
         self.flush()
         self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
         self.assertNotIn(42, self.decode.failure_records)
+        self.wire.append(new_registration)
+        self.flush()
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+
+    def test_failed_wakeup_recovery_tracks_receiver_generation(self):
+        bootstrap = self.prefill.deferred_bootstrap
+        room = 42
+        bootstrap.register(room, DECODE, generation=1)
+        _, state = bootstrap.fail_with_context(room, status_code=400)
+        bootstrap.mark_failed_notified(room, DECODE, generation=1, expected_state=state)
+        bootstrap.cancel(room)
+        bootstrap.register(room, DECODE, generation=2)
+
+        # A late send result from generation 1 must not consume the new wakeup
+        # or its retry budget, even though the failed room object is unchanged.
+        bootstrap.mark_failed_notified(room, DECODE, generation=1, expected_state=state)
+        self.assertFalse(
+            bootstrap.record_failed_notify_failure(
+                room, DECODE, generation=1, expected_state=state
+            )
+        )
+        self.assertNotIn(DECODE, state.failed_retry_counts)
+        self.assertEqual(bootstrap.pending_failure_endpoints(set(), 1), [DECODE])
+        self.assertEqual(
+            bootstrap.pending_failures_for(DECODE, 1), ([(room, 400, state, 2)], False)
+        )
+        bootstrap.mark_failed_notified(room, DECODE, generation=2, expected_state=state)
+        self.assertEqual(bootstrap.pending_failures_for(DECODE, 1), ([], False))
+
+    def test_rejected_receiver_abort_preserves_registered_failure_wakeup(self):
+        room = 42
+        bootstrap = self.prefill.deferred_bootstrap
+        bootstrap.register(room, DECODE, generation=1)
+        bootstrap.fail(room, status_code=400)
+
+        with patch.object(self.prefill, "send_kv_status_message", return_value=False):
+            self.prefill._handle_bootstrap_message(
+                [b"BOOTSTRAP", b"42", b"decode", b"4", b"1", b"2"]
+            )
+        self.assertTrue(
+            self.prefill._handle_bootstrap_message([b"ABORT", b"42", b"decode", b"4"])
+        )
+        pending, _ = bootstrap.pending_failures_for(DECODE, limit=1)
+        self.assertEqual(
+            [(room, code, gen) for room, code, _, gen in pending], [(42, 400, 1)]
+        )
+
+    def test_sync_failure_snapshots_all_receiver_generations(self):
+        room = 42
+        bootstrap = self.prefill.deferred_bootstrap
+        second = ("decode", 4)
+        bootstrap.register(room, DECODE, fan_in=2, generation=1)
+        bootstrap.register(room, second, fan_in=2, generation=1)
+        notification = bootstrap.fail(room)
+        sent = []
+
+        def send(*, targets, generation, **kwargs):
+            sent.append((targets[0], generation))
+            if targets == [DECODE]:
+                with bootstrap.lock:
+                    bootstrap.rooms.pop(room)
+                bootstrap.register(room, second, generation=2)
+            return False
+
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            self.prefill._notify_bootstrap(room, notification)
+        self.assertEqual(sent, [(DECODE, 1), (second, 1)])
 
     def test_recovery_scans_skip_decode_canceled_rooms(self):
         """Recovery scans only select endpoints owed a wakeup, skipping Decode-canceled rooms."""
@@ -903,7 +973,9 @@ class TestAllocationIntegration(CustomTestCase):
             result = original_scan(active, limit)
             if not injected:
                 injected = True
-                self.prefill._enqueue_bootstrap_notification(217, ([("new", 3)], True))
+                self.prefill._enqueue_bootstrap_notification(
+                    217, ({("new", 3): None}, True)
+                )
                 self.prefill.fail_before_sender(218)
             return result
 
@@ -917,7 +989,9 @@ class TestAllocationIntegration(CustomTestCase):
             patch.object(self.prefill, "send_kv_status_message", side_effect=send),
         ):
             self.prefill._bootstrap_notify_peer_overflow = True
-            self.prefill._enqueue_bootstrap_notification(216, ([("old", 3)], True))
+            self.prefill._enqueue_bootstrap_notification(
+                216, ({("old", 3): None}, True)
+            )
             self.flush()
 
         self.assertEqual(receiver.poll(), KVPoll.Failed)
@@ -943,15 +1017,15 @@ class TestAllocationIntegration(CustomTestCase):
         with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
             try:
                 self.prefill._enqueue_bootstrap_notification(
-                    300, ([stalled_peer], True)
+                    300, ({stalled_peer: None}, True)
                 )
                 self.assertTrue(entered.wait(1))
                 for room in range(301, 306):
                     self.prefill._enqueue_bootstrap_notification(
-                        room, ([stalled_peer], True)
+                        room, ({stalled_peer: None}, True)
                     )
                 self.prefill._enqueue_bootstrap_notification(
-                    400, ([healthy_peer], True)
+                    400, ({healthy_peer: None}, True)
                 )
             finally:
                 release.set()
