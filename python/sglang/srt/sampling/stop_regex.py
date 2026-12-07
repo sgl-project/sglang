@@ -41,7 +41,7 @@ def compile_stop_regex(pattern: str) -> tuple[re.Pattern, int | None]:
     compiled = re.compile(pattern)
     parsed = sre_parse.parse(pattern)
     width = parsed.getwidth()[1]
-    if width == sre_parse.MAXWIDTH:
+    if width == getattr(sre_parse, "MAXWIDTH", sre_parse.MAXREPEAT):
         return compiled, width
     pending = [parsed]
     while pending:
