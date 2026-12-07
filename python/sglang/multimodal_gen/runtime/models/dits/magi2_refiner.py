@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, create_mask, flex_attention
 
+from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerArchConfig,
     Magi2RefinerConfig,
@@ -222,7 +223,11 @@ class Magi2RefinerMLP(nn.Module):
 
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
         h = self.pre_norm(x, modality_ids)
-        h = swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
+        up_gate = self.up_gate_proj(h, modality_ids)
+        h = try_magi2_swiglu7(up_gate)
+        if h is None:
+            h = swiglu7_interleaved(up_gate)
+        del up_gate
         return self.down_proj(h, modality_ids)
 
 
