@@ -656,7 +656,6 @@ def _fwd_kernel(
                     D_LIMIT=Lq,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=True,
-                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -717,7 +716,6 @@ def _fwd_kernel(
                         D_LIMIT=Lq,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
-                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
@@ -807,7 +805,6 @@ def _fwd_kernel(
                     D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -1678,7 +1675,6 @@ def _fwd_kernel_unified(
                     D_LIMIT=Lq,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=True,
-                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -1739,7 +1735,6 @@ def _fwd_kernel_unified(
                         D_LIMIT=Lq,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
-                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
@@ -1823,7 +1818,6 @@ def _fwd_kernel_unified(
                     D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:

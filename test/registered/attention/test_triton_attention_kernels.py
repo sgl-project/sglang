@@ -22,7 +22,7 @@ from sglang.kernels.ops.attention.prefill_attention import (
 )
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.utils import get_device
+from sglang.srt.utils import get_device, is_hip
 from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.extend_attention import redundant_attention
@@ -1839,6 +1839,9 @@ class TestTritonAttention(CustomTestCase):
                 tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
 
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
     def test_decode_attention_fp4_mx_block16(self):
         from sglang.srt.layers.quantization.kvfp4_tensor import (
             FP4MXBlock16KVQuantizeUtil,
@@ -1945,6 +1948,9 @@ class TestTritonAttention(CustomTestCase):
                 atol, rtol = (5e-3, 1e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
                 torch.testing.assert_close(o_fp4, o_ref, atol=atol, rtol=rtol)
 
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
     def test_extend_attention_fp4_mx_block16(self):
         from sglang.srt.layers.quantization.kvfp4_tensor import (
             FP4MXBlock16KVQuantizeUtil,
@@ -2105,6 +2111,9 @@ class TestTritonAttention(CustomTestCase):
                 )
                 torch.testing.assert_close(o_uni_fp4, o_uni_ref, atol=1e-3, rtol=1e-3)
 
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
     def test_triton_backend_fp4_mx_block16_skips_full_pool_dequant(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -2211,6 +2220,9 @@ class TestTritonAttention(CustomTestCase):
         )
         torch.testing.assert_close(o_fp4, o_ref, atol=5e-3, rtol=1e-2)
 
+    @unittest.skipIf(
+        is_hip(), "fp4_mx_block16 inline Triton path not yet validated on HIP"
+    )
     def test_fp4_mx_block16_fp16_q_65504_no_overflow(self):
         """Regression test for FP16-Q with quantized 65504 -> 65536 dequant values.
 

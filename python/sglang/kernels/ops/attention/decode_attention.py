@@ -327,10 +327,10 @@ def _dequant_fp4_mx_block16(
     scale_u8,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    out_dtype: tl.constexpr,
 ):
     """Dequantize a contiguous ``[BLOCK_N, BLOCK_D // 2]`` packed ``fp4_mx_block16``
-    tile and its ``[BLOCK_N, BLOCK_D // 16]`` E8M0 scale tile into ``[BLOCK_N, BLOCK_D]``.
+    tile and its ``[BLOCK_N, BLOCK_D // 16]`` E8M0 scale tile into a BF16
+    ``[BLOCK_N, BLOCK_D]`` tile.
 
     Matches ``FP4MXBlock16KVQuantizeUtil.batched_dequantize`` bit-for-bit:
     - low nibble -> even head-dim index; high nibble -> odd head-dim index
@@ -342,39 +342,19 @@ def _dequant_fp4_mx_block16(
     n = tl.interleave(lo, hi).to(tl.int32)
     mag = n & 0x07
     scale_i32 = scale_u8.to(tl.int32)
-    if out_dtype == tl.bfloat16:
-        # BF16 shares IEEE-754's exact 8-bit exponent with FP32 and has 7 mantissa bits
-        # (E2M1 needs 1), so constructing BF16 bits directly and multiplying by the exact
-        # BF16 power-of-two scale is bit-identical to FP32 dequant + cast across all
-        # scale_u8 in [0, 255] while avoiding int->fp32->bf16 conversions.
-        sign = (n & 0x08) << 12
-        val_bits = (tl.where(mag >= 2, 0x3F00 + (mag << 6), mag * 0x3F00) | sign).to(
-            tl.uint16
-        )
-        val = val_bits.to(tl.bfloat16, bitcast=True)
-        scale_bits = tl.where(scale_i32 == 0, 0x0040, scale_i32 << 7).to(tl.uint16)
-        scale = scale_bits.to(tl.bfloat16, bitcast=True)
-        out = tl.reshape(val, [BLOCK_N, BLOCK_D // 16, 16]) * scale[:, :, None]
-        return tl.reshape(out, [BLOCK_N, BLOCK_D])
-    else:
-        # FP16 has a narrower 5-bit exponent than E8M0, so dequantize in FP32 before
-        # casting to out_dtype.
-        sign = (n & 0x08) << 28
-        val_bits = (
-            tl.where(
-                mag >= 2,
-                0x3F000000 + (mag << 22),
-                tl.where(mag == 0, 0, 0x3F000000),
-            )
-            | sign
-        ).to(tl.uint32)
-        val = val_bits.to(tl.float32, bitcast=True)
-        scale_bits = tl.where(scale_i32 == 0, 0x00400000, scale_i32 << 23).to(tl.uint32)
-        scale = scale_bits.to(tl.float32, bitcast=True)
-        out = (tl.reshape(val, [BLOCK_N, BLOCK_D // 16, 16]) * scale[:, :, None]).to(
-            out_dtype
-        )
-        return tl.reshape(out, [BLOCK_N, BLOCK_D])
+    # BF16 shares IEEE-754's exact 8-bit exponent with FP32 and has 7 mantissa bits
+    # (E2M1 needs 1), so constructing BF16 bits directly and multiplying by the exact
+    # BF16 power-of-two scale is bit-identical to FP32 dequant + cast across all
+    # scale_u8 in [0, 255] while avoiding int->fp32->bf16 conversions.
+    sign = (n & 0x08) << 12
+    val_bits = (tl.where(mag >= 2, 0x3F00 + (mag << 6), mag * 0x3F00) | sign).to(
+        tl.uint16
+    )
+    val = val_bits.to(tl.bfloat16, bitcast=True)
+    scale_bits = tl.where(scale_i32 == 0, 0x0040, scale_i32 << 7).to(tl.uint16)
+    scale = scale_bits.to(tl.bfloat16, bitcast=True)
+    out = tl.reshape(val, [BLOCK_N, BLOCK_D // 16, 16]) * scale[:, :, None]
+    return tl.reshape(out, [BLOCK_N, BLOCK_D])
 
 
 @triton.jit
@@ -398,12 +378,11 @@ def _load_dequant_fp4_mx_block16(
     D_LIMIT: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     TRANSPOSED: tl.constexpr,
-    out_dtype: tl.constexpr,
     ALIGNED_LOAD: tl.constexpr = False,
 ):
     """Gather one contiguous ``[BLOCK_N, BLOCK_D // 2]`` packed-byte tile and one
-    ``[BLOCK_N, BLOCK_D // 16]`` E8M0 scale tile, dequantize in registers, and
-    transpose in registers when ``TRANSPOSED=True``."""
+    ``[BLOCK_N, BLOCK_D // 16]`` E8M0 scale tile, dequantize to BF16 in registers,
+    and transpose in registers when ``TRANSPOSED=True``."""
     cur_kv_head_i64 = cur_kv_head.to(tl.int64)
     offs_d_byte = (D_START // 2) + tl.arange(0, BLOCK_D // 2)
     offs_d_scale = (D_START // 16) + tl.arange(0, BLOCK_D // 16)
@@ -451,9 +430,7 @@ def _load_dequant_fp4_mx_block16(
         mask=mask_scale,
         other=127,
     )
-    out = _dequant_fp4_mx_block16(
-        packed_u8, scale_u8, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D, out_dtype=out_dtype
-    )
+    out = _dequant_fp4_mx_block16(packed_u8, scale_u8, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D)
     if TRANSPOSED:
         out = tl.trans(out)
     return out
@@ -594,7 +571,6 @@ def _fwd_kernel_stage1(
                     D_LIMIT=Lk,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -671,7 +647,6 @@ def _fwd_kernel_stage1(
                     D_LIMIT=Lv,
                     PAGE_SIZE=PAGE_SIZE,
                     TRANSPOSED=False,
-                    out_dtype=tl.bfloat16,
                     ALIGNED_LOAD=IS_FP4_ALIGNED,
                 )
             else:
@@ -1073,7 +1048,6 @@ def _fwd_grouped_kernel_stage1(
                         D_LIMIT=Lk,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=True,
-                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 else:
@@ -1120,7 +1094,6 @@ def _fwd_grouped_kernel_stage1(
                             D_LIMIT=Lk,
                             PAGE_SIZE=PAGE_SIZE,
                             TRANSPOSED=True,
-                            out_dtype=tl.bfloat16,
                             ALIGNED_LOAD=IS_FP4_ALIGNED,
                         )
                     else:
@@ -1197,7 +1170,6 @@ def _fwd_grouped_kernel_stage1(
                         D_LIMIT=Lv,
                         PAGE_SIZE=PAGE_SIZE,
                         TRANSPOSED=False,
-                        out_dtype=tl.bfloat16,
                         ALIGNED_LOAD=IS_FP4_ALIGNED,
                     )
                 elif V_TOKENS_LAST:

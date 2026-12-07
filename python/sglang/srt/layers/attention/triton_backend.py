@@ -1840,7 +1840,11 @@ class TritonAttnBackend(AttentionBackend):
 
     @staticmethod
     def _is_fp4_mx_block16_layer(kv_layer) -> bool:
-        view = kv_layer.view
+        # Inline fp4_mx_block16 Triton path is not yet validated on HIP; fall back
+        # to the plain dequantized KV buffer path on AMD GPUs.
+        if _is_hip:
+            return False
+        view = getattr(kv_layer, "view", None)
         quant_method = getattr(view, "quant_method", None)
         return (
             quant_method is not None
