@@ -844,6 +844,8 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_sent_rids: frozenset = frozenset()
     # Whether every PP stage runs early send; the PP prefill loop sets it.
     disagg_prefill_early_send_on: bool = False
+    # Counters are created only when the PP prefill loop enables early send.
+    disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
 
