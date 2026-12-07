@@ -2,12 +2,8 @@
 
 import os
 
-# The table ships with the model package.
 K31_BF16_TUNED_GEMM = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "models",
-    "kimi_k3_amd",
-    "kimi_k31_bf16_tuned_gemm.csv",
+    os.path.dirname(os.path.abspath(__file__)), "kimi_k31_bf16_tuned_gemm.csv"
 )
 
 

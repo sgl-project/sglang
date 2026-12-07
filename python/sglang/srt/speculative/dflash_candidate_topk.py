@@ -39,8 +39,8 @@ def _gfx1250_try_gfx95():
         return False
 
 
-_muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
-if _muse_gfx95_like:
+muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
+if muse_gfx95_like:
     from sglang.kernels.ops.speculative.dflash_candidates import (
         merge_candidates,
         topk_packed,
@@ -56,7 +56,7 @@ def _project_candidate_logits(
     if not use_quant_head:
         weight = lm_head.weight
         h = hidden.to(weight.dtype)
-        if _muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
+        if muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
             # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
             # (BF16 out) is bandwidth-bound.
             from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (

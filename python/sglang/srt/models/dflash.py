@@ -53,9 +53,8 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
-    _is_gfx95,
-    _muse_gfx95_like,
     candidate_topk,
+    muse_gfx95_like,
 )
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
@@ -69,6 +68,7 @@ from sglang.srt.utils import (
     BumpAllocator,
     is_cuda,
     is_flashinfer_available,
+    is_gfx95_supported,
     is_hip,
     is_npu,
 )
@@ -78,7 +78,8 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-if _muse_gfx95_like:
+_is_gfx95 = is_hip() and is_gfx95_supported()
+if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
@@ -360,7 +361,7 @@ class DFlashAttention(nn.Module):
                 # ROCm Muse path: K and V land in their own contiguous rows, which the
                 # attention backend would otherwise copy them into.
                 kv_out = None
-                if _muse_gfx95_like:
+                if muse_gfx95_like:
                     kv_out = (
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
@@ -765,7 +766,7 @@ class DFlashGroupedConv(nn.Module):
         )
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
-        self.fused = _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -1020,7 +1021,7 @@ class DFlashDraftModel(nn.Module):
                 prefix=embed_prefix,
             )
 
-        if _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
+        if muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
                 rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
             )
@@ -1209,7 +1210,7 @@ class DFlashDraftModel(nn.Module):
             projected = self._gather_fc_columns(self.fc(target_hidden))
         elif (
             self.shards_context_fc
-            and _muse_gfx95_like
+            and muse_gfx95_like
             and get_parallel().tp_size > 1
             and not get_parallel().attn_dp_enabled
             and self.fc.out_features % get_parallel().tp_size == 0
@@ -1265,7 +1266,7 @@ class DFlashDraftModel(nn.Module):
         parallel = get_parallel()
         rows = weight.shape[0] // parallel.tp_size
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
-        if _muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
+        if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
@@ -1754,7 +1755,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # worker rewrites the block's committed cache rows from the target's hidden states
         # after verify; no later step reads the rest. So the block's K/V never need to reach
         # the cache there. Other backends read the block's K/V from the cache.
-        if _muse_gfx95_like:
+        if muse_gfx95_like:
             for layer in self.layers:
                 layer.self_attn.save_kv_cache = False
         draft_config = self.draft_config
@@ -1775,7 +1776,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
         self.merge_candidates_fused = (
-            _muse_gfx95_like
+            muse_gfx95_like
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )

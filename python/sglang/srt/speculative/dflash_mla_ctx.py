@@ -67,8 +67,7 @@ class MlaContextKV:
         draft = worker.draft_model
         attns = [layer.self_attn for layer in draft.layers]
         # one GEMM serves every layer only when each reads the same projected row
-        supports_stacked = getattr(draft, "supports_stacked_mla_context_kv", None)
-        if supports_stacked is None or not supports_stacked():
+        if not draft.supports_stacked_mla_context_kv():
             blocker = "not low-rank-q MLA layers reading one projected context row"
         else:
             blocker = cls.blocker(attns)

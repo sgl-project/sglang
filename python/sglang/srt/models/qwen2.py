@@ -497,8 +497,7 @@ class Qwen2Model(nn.Module):
 
 
 class Qwen2ForCausalLM(nn.Module):
-    # Startup weight-loading overlap reads this from the class itself, so a
-    # subclass does not inherit it.
+    # Startup weight-loading overlap; a subclass does not inherit it.
     supports_startup_weight_overlap = True
 
     packed_modules_mapping = {
