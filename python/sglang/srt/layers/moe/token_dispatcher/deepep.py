@@ -40,6 +40,7 @@ from sglang.srt.utils import (
     is_sail,
     load_json_config,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_npu = is_npu()
 _use_zbal = _is_npu and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
@@ -74,7 +75,7 @@ import torch.distributed as dist
 
 from sglang.srt.runtime_context import get_resources
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+_use_aiter = use_aiter()
 
 logger = logging.getLogger(__name__)
 
