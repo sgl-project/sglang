@@ -4313,6 +4313,20 @@ class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
         ceilings = [self._resolve_decode(g * 1024, 1).max_bs for g in gib]
         self.assertEqual(ceilings, sorted(ceilings), dict(zip(gib, ceilings)))
 
+    def test_default_ceiling_for_20_to_35_gib(self):
+        cases = (
+            # (reported MiB, tp_size, expected decode max_bs)
+            (20 * 1024, 1, 128),
+            (24 * 1024, 1, 128),  # 4090, A10
+            (35 * 1024 - 1, 1, 128),
+            (24 * 1024, 4, 160),
+            (20 * 1024 - 1, 1, 8),  # 16 GiB tier, unchanged
+        )
+        for gpu_mem_mb, tp_size, expected in cases:
+            with self.subTest(gpu_mem_mb=gpu_mem_mb, tp_size=tp_size):
+                decode = self._resolve_decode(gpu_mem_mb, tp_size)
+                self.assertEqual((decode.max_bs, decode.bs[-1]), (expected, expected))
+
     def test_default_ceiling_for_35_to_60_gib(self):
         cases = (
             # (reported MiB, tp_size, expected decode max_bs)
