@@ -56,7 +56,9 @@ class TestBCGTPGraphCapture(CustomTestCase):
     def test_cuda_custom_allreduce_uses_v2_dispatch_and_diffusion_workspace(self):
         expected = object()
         custom_allreduce_cls = MagicMock(return_value=expected)
-        group = SimpleNamespace(cpu_group=object(), device=torch.device("cuda:0"))
+        group = SimpleNamespace(
+            unique_name="tp", cpu_group=object(), device=torch.device("cuda:0")
+        )
 
         with (
             patch(
@@ -85,11 +87,15 @@ class TestBCGTPGraphCapture(CustomTestCase):
     def test_non_cuda_custom_allreduce_preserves_default_workspace(self):
         expected = object()
         custom_allreduce_cls = MagicMock(return_value=expected)
-        group = SimpleNamespace(cpu_group=object(), device=object())
+        group = SimpleNamespace(unique_name="tp", cpu_group=object(), device=object())
 
         with (
             patch(
                 "sglang.multimodal_gen.runtime.distributed.group_coordinator.current_platform.is_cuda",
+                return_value=False,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.distributed.group_coordinator._requires_custom_all_reduce_v2",
                 return_value=False,
             ),
             patch(
@@ -190,7 +196,6 @@ class TestBCGTPGraphCapture(CustomTestCase):
     def test_tp_graph_capture_reuses_the_runners_capture_stream(self):
         # Handing our own stream in keeps graph_capture() from creating a second
         # one that nothing captures on.
-        events = []
         capture_stream = MagicMock()
         tp_group = MagicMock()
         tp_group.world_size = 2
@@ -275,6 +280,9 @@ class TestBCGTPGraphCapture(CustomTestCase):
         self.assertEqual(
             events,
             [
+                # The warmup forwards take the BCG branches outside the TP context.
+                "enter:bcg_enable",
+                "exit:bcg_enable",
                 "enter:tp",
                 "enter:bcg_enable",
                 "enter:bcg_capture",

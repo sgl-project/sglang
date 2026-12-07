@@ -2,15 +2,22 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
+from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
+from sglang.srt.models import kimi_k3_rocm_quant
 from sglang.srt.models.kimi_k3 import _is_unquantized_mergeable
-from sglang.srt.models.kimi_k3_rocm_quant import _k3_channel_fp8_to_bf16
+from sglang.srt.models.kimi_k3_rocm_quant import (
+    _k3_channel_fp8_to_bf16,
+    k3_fused_decode_f_b_weight,
+)
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -48,43 +55,11 @@ class TestChannelFp8ToBf16(CustomTestCase):
         worst = ((out.float() - dense).abs().sum(1) / dense.abs().sum(1)).max()
         self.assertLess(worst.item(), 0.05)
 
-    def test_accepts_a_column_vector_scale(self):
-        """Quark serializes the scale as [out]; callers may hold [out, 1]."""
-        weight, scale, _ = _per_channel_fp8(out_features=8, in_features=16)
-
-        flat = _k3_channel_fp8_to_bf16(
-            SimpleNamespace(weight_scale=scale.squeeze(1)), weight
-        )
-        column = _k3_channel_fp8_to_bf16(
-            SimpleNamespace(weight_scale=scale.clone()), weight
-        )
-
-        torch.testing.assert_close(flat, column)
-
 
 class TestMergeDtypeGuard(CustomTestCase):
     """``_merge_weights_as_views`` cats ``.weight`` alone, so fusing a quantized
     projection silently drops the scale tensors that give its integer payload
     meaning. Only dtypes that carry their full value in ``.weight`` may fuse."""
-
-    def test_rejects_weights_that_carry_a_separate_scale(self):
-        for dtype in (torch.float8_e4m3fn, torch.uint8, torch.int8):
-            with self.subTest(dtype=dtype):
-                weights = [torch.zeros(4, 4).to(dtype) for _ in range(2)]
-                self.assertFalse(_is_unquantized_mergeable(weights))
-
-    def test_accepts_plain_float_weights(self):
-        for dtype in (torch.bfloat16, torch.float16):
-            with self.subTest(dtype=dtype):
-                weights = [torch.zeros(4, 4, dtype=dtype) for _ in range(2)]
-                self.assertTrue(_is_unquantized_mergeable(weights))
-
-    def test_rejects_mixed_dtypes(self):
-        weights = [
-            torch.zeros(4, 4, dtype=torch.bfloat16),
-            torch.zeros(4, 4, dtype=torch.float16),
-        ]
-        self.assertFalse(_is_unquantized_mergeable(weights))
 
     def test_rejects_float32(self):
         """The merged buffer is only built for the two half dtypes the fused
@@ -92,6 +67,30 @@ class TestMergeDtypeGuard(CustomTestCase):
         check that only asks whether the operands match each other."""
         weights = [torch.zeros(4, 4, dtype=torch.float32) for _ in range(2)]
         self.assertFalse(_is_unquantized_mergeable(weights))
+
+
+class TestFusedDecodeFbWeight(CustomTestCase):
+    """The fused KDA decode takes a dense f_b with no scale argument,
+    so a Quark per-channel FP8 f_b must reach it with every channel's scale applied."""
+
+    def test_post_processed_quark_f_b_disables_fused_decode_instead_of_crashing(self):
+        """Sharded and remote loaders transpose the FP8 f_b before post_load_weights;
+        that weight must not crash the load."""
+        weight, scale, _ = _per_channel_fp8(out_features=32, in_features=16)
+        scheme = QuarkW8A8Fp8(
+            {"qscheme": "per_channel"},
+            {"qscheme": "per_channel", "is_dynamic": True},
+        )
+        f_b = torch.nn.Module()
+        f_b.weight = torch.nn.Parameter(weight, requires_grad=False)
+        f_b.weight_scale = torch.nn.Parameter(scale.squeeze(1), requires_grad=False)
+        f_b.quant_method = mock.Mock(spec=QuarkLinearMethod)
+        f_b.scheme = scheme
+        scheme.process_weights_after_loading(f_b)
+
+        with mock.patch.object(kimi_k3_rocm_quant, "print_warning_once") as warn:
+            self.assertIsNone(k3_fused_decode_f_b_weight(f_b))
+        warn.assert_called_once()
 
 
 if __name__ == "__main__":

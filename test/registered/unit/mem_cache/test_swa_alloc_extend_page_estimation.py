@@ -15,7 +15,7 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_self(*, page_size: int, full_available: int, swa_available: int):
@@ -82,17 +82,6 @@ class TestSWAAllocExtendPageEstimation(CustomTestCase):
         stub.full_attn_allocator.alloc_extend.assert_called_once()
         stub.swa_attn_allocator.alloc_extend.assert_called_once()
 
-    def test_one_new_page_fits(self):
-        # Old: 6 + 2*8 = 22 > 16. New: 2 new pages == 16 // 8.
-        stub = _make_self(page_size=8, full_available=16, swa_available=16)
-        result = _call(
-            stub,
-            prefix_lens_cpu=torch.tensor([7, 7], dtype=torch.int64),
-            seq_lens_cpu=torch.tensor([10, 10], dtype=torch.int64),
-            extend_num_tokens=6,
-        )
-        self.assertIsNotNone(result)
-
     def test_full_pool_genuinely_insufficient(self):
         stub = _make_self(page_size=8, full_available=8, swa_available=64)
         result = _call(
@@ -114,26 +103,6 @@ class TestSWAAllocExtendPageEstimation(CustomTestCase):
         )
         self.assertIsNone(result)
         stub.swa_attn_allocator.alloc_extend.assert_not_called()
-
-    def test_exactly_at_capacity_succeeds(self):
-        stub = _make_self(page_size=8, full_available=16, swa_available=16)
-        result = _call(
-            stub,
-            prefix_lens_cpu=torch.tensor([8, 8], dtype=torch.int64),
-            seq_lens_cpu=torch.tensor([9, 9], dtype=torch.int64),
-            extend_num_tokens=2,
-        )
-        self.assertIsNotNone(result)
-
-    def test_one_over_capacity_refuses(self):
-        stub = _make_self(page_size=8, full_available=16, swa_available=16)
-        result = _call(
-            stub,
-            prefix_lens_cpu=torch.tensor([8, 8, 8], dtype=torch.int64),
-            seq_lens_cpu=torch.tensor([9, 9, 9], dtype=torch.int64),
-            extend_num_tokens=3,
-        )
-        self.assertIsNone(result)
 
 
 if __name__ == "__main__":

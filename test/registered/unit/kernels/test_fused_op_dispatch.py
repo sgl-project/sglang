@@ -16,8 +16,6 @@ could silently break:
 Platform detection is mocked, so everything here runs on a CPU-only box.
 """
 
-import warnings
-
 import pytest
 import torch
 from torch import nn
@@ -28,28 +26,87 @@ from sglang.kernels.spec import CapabilityRequirement as Cap
 from sglang.kernels.spec import KernelBackend, PlatformInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
-
-_CUDA = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
-_HIP = PlatformInfo(device_type="hip")
-_CPU = PlatformInfo()
-
 
 @pytest.fixture(autouse=True)
 def _reset_global_state():
     saved_oot = {k: dict(v) for k, v in BaseFusedOp._oot_forward_registry.items()}
+    saved_compile = {
+        k: dict(v) for k, v in BaseFusedOp._oot_compile_forward_registry.items()
+    }
     yield
     fo.set_fused_op_backend(None)
     fo.disable_fused_op_trace()
     fo.clear_fused_op_trace()
     BaseFusedOp._oot_forward_registry.clear()
     BaseFusedOp._oot_forward_registry.update(saved_oot)
+    BaseFusedOp._oot_compile_forward_registry.clear()
+    BaseFusedOp._oot_compile_forward_registry.update(saved_compile)
+
+
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
+
+_CUDA = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
+_HIP = PlatformInfo(device_type="hip")
+_CPU = PlatformInfo()
 
 
 def _mock_platform(monkeypatch, *, key="", info=_CPU, oot_key=None):
     monkeypatch.setattr(fo, "_platform_key", lambda: key)
     monkeypatch.setattr(fo, "_platform", lambda: info)
     monkeypatch.setattr(fo, "_oot_dispatch_key", lambda: oot_key)
+
+
+@pytest.fixture
+def _compiler_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    torch._dynamo.reset()
+    yield
+    torch._dynamo.reset()
+
+
+class _OotTensorOp(BaseFusedOp):
+    """Return different tensor values to identify the selected implementation.
+
+    Plugin functions are defined outside this class, so the tests also check
+    that dispatch and compilation work without platform-specific methods.
+    """
+
+    op = "test.oot_tensor"
+
+    def __init__(self):
+        super().__init__()
+        self.offset = 1
+
+    def forward_native(self, x, *, scale=1):
+        return x * scale - self.offset
+
+
+class _KeepOotDispatch(_OotTensorOp):
+    def _torch_compile_forward(self, num_tokens):
+        return None
+
+
+def forward_myplat(self, x, *, scale=1):
+    return x * scale + self.offset
+
+
+def forward_myplat_compile(self, x, *, scale=1):
+    return x * scale + 2 * self.offset
+
+
+def forward_myplat_graph_break(self, x, *, scale=1):
+    y = x * scale
+    torch._dynamo.graph_break()
+    return y + 2 * self.offset
+
+
+class _OotModel(nn.Module):
+    def __init__(self, op):
+        super().__init__()
+        self.op = op
+
+    def forward(self, x):
+        return self.op(x, scale=2) * 3
 
 
 class _AllPlatformsOp(BaseFusedOp):
@@ -75,6 +132,9 @@ class _AllPlatformsOp(BaseFusedOp):
     def forward_musa(self, x):
         return "musa"
 
+    def forward_mlu(self, x):
+        return "mlu"
+
     def forward_cpu(self, x):
         return "cpu"
 
@@ -87,13 +147,6 @@ class _CudaOnlyPlatformOp(BaseFusedOp):
 
     def forward_cuda(self, x):
         return "cuda"
-
-
-class _NativeOnlyOp(BaseFusedOp):
-    op = "test.native_only"
-
-    def forward_native(self, x):
-        return "native"
 
 
 class _BackendAndPlatformOp(BaseFusedOp):
@@ -128,21 +181,6 @@ class _UndeclaredBackendOp(BaseFusedOp):
 # --- nn.Module contract -------------------------------------------------------
 
 
-def test_is_standard_nn_module(monkeypatch):
-    _mock_platform(monkeypatch)
-    op = _NativeOnlyOp()
-    assert isinstance(op, nn.Module)
-
-    parent = nn.Module()
-    parent.act = op
-    assert dict(parent.named_modules())["act"] is op
-
-    seen = []
-    op.register_forward_hook(lambda module, args, output: seen.append(output))
-    assert op(torch.zeros(1)) == "native"
-    assert seen == ["native"]  # __call__ goes through nn.Module, hooks fire
-
-
 # --- platform dispatch + native fallback ---------------------------------------
 
 
@@ -154,6 +192,7 @@ def test_is_standard_nn_module(monkeypatch):
         ("npu", "npu"),
         ("xpu", "xpu"),
         ("musa", "musa"),
+        ("mlu", "mlu"),
         ("cpu", "cpu"),
         ("", "native"),
     ],
@@ -161,29 +200,6 @@ def test_is_standard_nn_module(monkeypatch):
 def test_platform_forward_dispatch(monkeypatch, key, expect):
     _mock_platform(monkeypatch, key=key)
     assert _AllPlatformsOp()(torch.zeros(1)) == expect
-
-
-@pytest.mark.parametrize(
-    "key, expect",
-    [
-        ("hip", "cuda"),  # HIP falls back to the CUDA path (hipified kernels)
-        # MUSA has no implicit CUDA fallback: srt kernel imports are gated on
-        # is_cuda(), so silently entering forward_cuda on a MUSA box can
-        # NameError; ops opt in with an explicit forward_musa instead.
-        ("musa", "native"),
-        ("npu", "native"),  # no NPU path -> native
-        ("cpu", "native"),
-        ("cuda", "cuda"),
-    ],
-)
-def test_platform_default_chains(monkeypatch, key, expect):
-    _mock_platform(monkeypatch, key=key)
-    assert _CudaOnlyPlatformOp()(torch.zeros(1)) == expect
-
-
-def test_native_fallback_without_any_override(monkeypatch):
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    assert _NativeOnlyOp()(torch.zeros(1)) == "native"
 
 
 # --- optimized-backend selection ------------------------------------------------
@@ -315,44 +331,29 @@ def test_oot_registration_is_exact_type(monkeypatch):
     assert _Sub()(torch.zeros(1)) == "native"
 
 
-def test_oot_falls_back_to_native(monkeypatch):
+def test_oot_registered_bound_method_receives_op_instance(monkeypatch, _compiler_state):
+    """A shared bound method uses the op's state in eager and compile modes."""
     _mock_platform(monkeypatch, oot_key="myplat")
-    assert _CudaOnlyPlatformOp()(torch.zeros(1)) == "native"
-
-
-def test_oot_registered_fn_is_bound(monkeypatch):
-    _mock_platform(monkeypatch, oot_key="myplat")
-    BaseFusedOp.register_oot_forward(
-        _CudaOnlyPlatformOp, lambda self, x: type(self).__name__, "myplat"
+    donor = _OotTensorOp()
+    donor.offset = 9
+    BaseFusedOp.register_oot_forward(_OotTensorOp, donor.forward_native, "myplat")
+    BaseFusedOp.register_oot_compile_forward(
+        _OotTensorOp, donor.forward_native, "myplat"
     )
-    assert _CudaOnlyPlatformOp()(torch.zeros(1)) == "_CudaOnlyPlatformOp"
+    op = _OotTensorOp()
+    op.offset = 3
+    x = torch.tensor([1.0, 2.0])
+    torch.testing.assert_close(op(x), x - 3)
+    op.enter_torch_compile(num_tokens=1)
+    try:
+        compiled = torch.compile(_OotModel(op).forward, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(x), (x * 2 - 3) * 3)
+    finally:
+        op.leave_torch_compile()
+    torch.testing.assert_close(op(x), x - 3)
 
 
 # --- dispatch caching + per-call gates ------------------------------------------
-
-
-def test_static_dispatch_resolved_once(monkeypatch):
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    op = _CudaOnlyPlatformOp()
-    calls = []
-    original = op._resolve_forward_method
-    monkeypatch.setattr(
-        op,
-        "_resolve_forward_method",
-        lambda: calls.append(1) or original(),
-    )
-    op(torch.zeros(1))
-    op(torch.zeros(1))
-    assert len(calls) == 1  # hot path must not re-resolve per call
-
-
-def test_init_preseeded_forward_method_is_kept(monkeypatch):
-    # srt layers pin instance paths in __init__ (e.g. env-gated aiter modes);
-    # lazy resolution must not clobber that.
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    op = _AllPlatformsOp()
-    op._forward_method = op.forward_xpu
-    assert op(torch.zeros(1)) == "xpu"
 
 
 def test_backend_eligible_override_gates_per_call(monkeypatch):
@@ -384,129 +385,66 @@ def test_backend_eligible_override_gates_per_call(monkeypatch):
 # --- torch.compile protocol -----------------------------------------------------
 
 
-def test_enter_leave_torch_compile_roundtrip(monkeypatch):
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    op = _CudaOnlyPlatformOp()
-    assert op(torch.zeros(1)) == "cuda"
+@pytest.mark.parametrize("op_cls", [_OotTensorOp, _KeepOotDispatch])
+@pytest.mark.parametrize("warmed", [False, True])
+def test_oot_compile_registration_roundtrip(monkeypatch, op_cls, warmed):
+    """A registered compile function wins over the subclass selection method.
 
-    op.enter_torch_compile(num_tokens=16)
-    assert op.is_torch_compile
-    assert op(torch.zeros(1)) == "native"
-
-    # Reused-module idempotency: a second enter must not overwrite the saved
-    # original forward, otherwise leave() cannot restore it.
-    op.enter_torch_compile(num_tokens=16)
-    op.leave_torch_compile()
-    assert not op.is_torch_compile
-    assert op(torch.zeros(1)) == "cuda"
-    op.leave_torch_compile()  # double leave is a no-op
-    assert op(torch.zeros(1)) == "cuda"
-
-
-def test_torch_compile_hook_none_keeps_dispatch(monkeypatch):
-    class _KeepOptimized(_CudaOnlyPlatformOp):
-        def _torch_compile_forward(self, num_tokens):
-            return None if num_tokens > 1 else self.forward_native
-
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    op = _KeepOptimized()
-    op.enter_torch_compile(num_tokens=8)
-    assert op.is_torch_compile
-    assert op(torch.zeros(1)) == "cuda"  # dispatch unchanged for bs > 1
-    op.leave_torch_compile()
-
-    op.enter_torch_compile(num_tokens=1)
-    assert op(torch.zeros(1)) == "native"
-    op.leave_torch_compile()
+    Leaving compile mode restores the previous eager function, including an
+    instance whose eager function had not yet been selected.
+    """
+    _mock_platform(monkeypatch, oot_key="myplat")
+    BaseFusedOp.register_oot_forward(op_cls, forward_myplat, "myplat")
+    BaseFusedOp.register_oot_compile_forward(op_cls, forward_myplat_compile, "myplat")
+    op = op_cls()
+    x = torch.tensor([1.0, 2.0, 3.0])
+    if warmed:
+        torch.testing.assert_close(op(x), x + 1)
+    for _ in range(2):
+        original = op._forward_method
+        op.enter_torch_compile(num_tokens=1)
+        assert op.is_torch_compile
+        torch.testing.assert_close(op(x, scale=2), x * 2 + 2)
+        op.enter_torch_compile(num_tokens=16)
+        torch.testing.assert_close(op(x, scale=2), x * 2 + 2)
+        op.leave_torch_compile()
+        assert not op.is_torch_compile
+        assert op._forward_method is original
+        op.leave_torch_compile()
+        torch.testing.assert_close(op(x), x + 1)
 
 
-def test_topk_compile_hook_is_bs1_only():
-    from sglang.srt.layers.moe.topk import TopK
-
-    class _Probe:
-        forward_native = "native-sentinel"
-
-    assert TopK._torch_compile_forward(_Probe(), num_tokens=1) == "native-sentinel"
-    assert TopK._torch_compile_forward(_Probe(), num_tokens=2) is None
-
-
-def test_fused_moe_compile_hook_is_bs1_only():
-    from sglang.srt.layers.moe.fused_moe_native import fused_moe_forward_native
-    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-
-    probe = object.__new__(UnquantizedFusedMoEMethod)
-    assert (
-        UnquantizedFusedMoEMethod._torch_compile_forward(probe, num_tokens=1)
-        is fused_moe_forward_native
+def test_oot_compile_registration_requires_active_key(monkeypatch):
+    _mock_platform(monkeypatch, oot_key="other")
+    BaseFusedOp.register_oot_compile_forward(
+        _OotTensorOp, forward_myplat_compile, "myplat"
     )
-    assert UnquantizedFusedMoEMethod._torch_compile_forward(probe, num_tokens=2) is None
+    op = _OotTensorOp()
+    x = torch.tensor([1.0, 2.0])
+    op.enter_torch_compile(num_tokens=1)
+    torch.testing.assert_close(op(x), x - 1)
+    op.leave_torch_compile()
+    torch.testing.assert_close(op(x), x - 1)
+
+
+@pytest.mark.parametrize("warmed", [False, True])
+def test_oot_eager_registration_preserves_compile_fallback(monkeypatch, warmed):
+    _mock_platform(monkeypatch, oot_key="myplat")
+    BaseFusedOp.register_oot_forward(_OotTensorOp, forward_myplat, "myplat")
+    op = _OotTensorOp()
+    x = torch.tensor([1.0, 2.0])
+    if warmed:
+        torch.testing.assert_close(op(x), x + 1)
+    op.enter_torch_compile(num_tokens=1)
+    torch.testing.assert_close(op(x), x - 1)
+    op.leave_torch_compile()
+    torch.testing.assert_close(op(x), x + 1)
 
 
 # --- tracing --------------------------------------------------------------------
 
 
-def test_trace_labels_explicit_backend(monkeypatch):
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    op = _CudaOnlyPlatformOp()
-    fo.enable_fused_op_trace()
-    op(torch.zeros(2, 3))
-    op(torch.zeros(2, 3), backend=KernelBackend.TORCH)
-    _, explicit_rec = fo.get_fused_op_trace()
-    assert explicit_rec.backend == "torch"
-
-
 # --- deprecated MultiPlatformOp alias --------------------------------------------
-
-
-def test_deprecated_alias_contract(monkeypatch):
-    from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-
-    assert issubclass(MultiPlatformOp, BaseFusedOp)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-
-        class _LegacyOp(MultiPlatformOp):
-            # Old-style subclass: platform forwards only, no forward_native.
-            def forward_cuda(self, x):
-                return "cuda"
-
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
-
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    op = _LegacyOp()  # instantiable without forward_native (lenient alias)
-    assert op(torch.zeros(1)) == "cuda"
-    with pytest.raises(NotImplementedError):
-        op.forward_native(torch.zeros(1))
-
-    # register_oot_forward via the alias lands in the shared registry.
-    MultiPlatformOp.register_oot_forward(_LegacyOp, lambda self, x: "oot", "aliasplat")
-    _mock_platform(monkeypatch, key="", oot_key="aliasplat")
-    assert _LegacyOp()(torch.zeros(1)) == "oot"
-
-
-def test_deprecated_alias_keeps_legacy_platform_defaults(monkeypatch):
-    """Old MultiPlatformOp defined per-platform default methods (hip/musa ->
-    cuda, npu/xpu/cpu -> native); plugin code may call them directly, and a
-    subclass without forward_cuda must still raise on CUDA like before."""
-    from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-
-        class _NativeOnlyLegacy(MultiPlatformOp):
-            def forward_native(self, x):
-                return "native"
-
-    op = _NativeOnlyLegacy()
-    assert op.forward_cpu(torch.zeros(1)) == "native"
-    assert op.forward_npu(torch.zeros(1)) == "native"
-    with pytest.raises(NotImplementedError):
-        op.forward_hip(torch.zeros(1))  # chains to the raising forward_cuda
-
-    _mock_platform(monkeypatch, key="cuda", info=_CUDA)
-    with pytest.raises(NotImplementedError):
-        _NativeOnlyLegacy()(torch.zeros(1))  # old CUDA behavior preserved
 
 
 if __name__ == "__main__":

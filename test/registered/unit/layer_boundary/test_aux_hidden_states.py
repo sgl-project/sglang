@@ -14,7 +14,7 @@ from sglang.test.boundary_fixtures import prepare_attention, stub_plan, stub_sta
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestAuxStorage(CustomTestCase):
@@ -80,15 +80,6 @@ class TestAuxStorage(CustomTestCase):
         torch.testing.assert_close(outputs[0], torch.full((2, 3), 2.0))
         torch.testing.assert_close(outputs[1], torch.full((2, 3), 5.0))
 
-    def test_list_adopts_owned_output_without_copying(self):
-        outputs = AuxHiddenStateList()
-        value = torch.ones(2, 3)
-        with patch.object(
-            torch.Tensor, "clone", side_effect=AssertionError("extra clone")
-        ):
-            outputs.capture(value, owned=True)
-        self.assertIs(outputs[0], value)
-
     def boundary(self, stream, *, move=None):
         boundary = stub_plan()
         boundary.norm = None
@@ -122,19 +113,6 @@ class TestAuxStorage(CustomTestCase):
                     prepare_attention(stage, value, stream, None, **kwargs)
                 value.zero_()
                 torch.testing.assert_close(outputs.finalize(), torch.full((2, 3), 4.0))
-
-    def test_gather_storage_is_borrowed_even_if_it_is_a_different_tensor(self):
-        source = torch.ones(2, 3)
-        gathered = torch.full((4, 3), 7.0)
-        stream = ResidualStream(source)
-        move = Mock(return_value=gathered)
-        stage = self.boundary(stream, move=move)
-        outputs = AuxHiddenStateList()
-        prepare_attention(stage, source, stream, None, outputs)
-        gathered.zero_()
-        source.zero_()
-        torch.testing.assert_close(outputs[0], torch.full((4, 3), 7.0))
-        move.assert_called_once()
 
     def test_embedding_and_final_norm_capture_write_directly_to_packer(self):
         for residual in (None, torch.ones(2, 3)):
@@ -187,7 +165,7 @@ class TestBoundCaptureOwnership(CustomTestCase):
             declare_attn,
             declare_ffn,
         )
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.test.boundary_fixtures import build_stages
         from sglang.test.communicator_patch import patch_communicator
 

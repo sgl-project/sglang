@@ -1,14 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import base64
 import io
 import json
+import threading
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
+import pytest
+import torch
+from fastapi import FastAPI, HTTPException
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.entrypoints import http_server
+from sglang.multimodal_gen.runtime.entrypoints.http_server import forward_to_scheduler
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     ImageGenerationsRequest,
@@ -18,10 +29,213 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     _parse_size_or_raise,
     _save_upload_to_path,
     _validate_positive_int,
+    _validate_request_profiling,
     build_sampling_params,
+    process_generation_batch,
     request_field_value,
     request_model_kwargs,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+from sglang.multimodal_gen.runtime.utils.perf_logger import (
+    MemorySnapshot,
+    RequestMetrics,
+)
+from sglang.srt.utils.json_response import orjson_response
+
+
+def test_ephemeral_media_uses_configured_volume_and_cleans_on_cancel(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    with pytest.raises(asyncio.CancelledError):
+        with openai_utils.temp_dir_if_disabled(None) as scratch:
+            path = Path(scratch)
+            assert path.parent == tmp_path
+            (path / "fixture").write_bytes(b"synthetic")
+            raise asyncio.CancelledError
+    assert not path.exists()
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "missing-volume"))
+    with pytest.raises(FileNotFoundError), openai_utils.temp_dir_if_disabled(None):
+        pytest.fail("must not fall back to the system temporary directory")
+    persistent = tmp_path / "outputs"
+    with openai_utils.temp_dir_if_disabled(str(persistent)) as target:
+        (Path(target) / "fixture").write_bytes(b"kept")
+    assert (persistent / "fixture").read_bytes() == b"kept"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"output": [torch.zeros(3, 8, 8)]},
+        {"output_file_paths": ["partial.png"], "output_image_bytes": [b"partial"]},
+        {"raw_frame_batches": [b"partial"]},
+    ],
+    ids=["empty", "tensor", "encoded", "raw-frames"],
+)
+def test_generation_rejects_errors_before_publishing_partial_output(
+    monkeypatch, tmp_path, payload
+):
+    monkeypatch.setattr(
+        openai_utils,
+        "get_global_server_args",
+        lambda: SimpleNamespace(batching_max_size=1),
+    )
+    batch = Req(
+        sampling_params=SamplingParams(
+            prompt="test", output_path=str(tmp_path), output_file_name="retry.png"
+        )
+    )
+    recovered = OutputBatch(output_file_paths=["recovered.png"])
+    client = SimpleNamespace(
+        forward=AsyncMock(
+            side_effect=[OutputBatch(error="output save failed", **payload), recovered]
+        )
+    )
+
+    async def run():
+        with pytest.raises(RuntimeError, match="output save failed"):
+            await process_generation_batch(client, batch)
+        assert list(tmp_path.iterdir()) == []
+        paths, result = await process_generation_batch(client, batch)
+        assert paths == ["recovered.png"] and result is recovered
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [None, "output save failed"])
+@pytest.mark.parametrize("file_state", ["valid", "missing", "empty"])
+def test_vertex_response_does_not_publish_failed_output(
+    monkeypatch, tmp_path, error, file_state
+):
+    path = tmp_path / "out.mp4"
+    if file_state != "missing":
+        path.write_bytes(b"encoded video" if file_state == "valid" else b"")
+    metrics = RequestMetrics("test")
+    metrics.denoising_stages.add("denoising")
+    metrics.record_step(0.1)
+    metrics.record_memory_snapshot("peak", MemorySnapshot(1, 2, 3, 4))
+    monkeypatch.setattr(
+        async_scheduler_client,
+        "forward",
+        AsyncMock(
+            return_value=OutputBatch(
+                output_file_paths=[str(path)],
+                error=error,
+                metrics=metrics,
+                metrics_list=[metrics, None],
+            )
+        ),
+    )
+    sampling = SamplingParams(prompt="test")
+    response = asyncio.run(
+        forward_to_scheduler(Req(sampling_params=sampling), sampling)
+    )
+    response = json.loads(orjson_response(response).body)
+    if error:
+        assert response == {"error": error}
+    elif file_state != "valid":
+        assert set(response) == {"error"}
+        assert str(path) in response["error"]
+    else:
+        assert base64.b64decode(response["output"]) == path.read_bytes()
+        assert response["metrics"] == metrics.to_dict()
+        assert response["metrics_list"] == [metrics.to_dict(), None]
+
+
+def test_vertex_slow_output_read_does_not_block_liveness(monkeypatch, tmp_path):
+    path = tmp_path / "out.mp4"
+    path.write_bytes(b"encoded video")
+    started, release = threading.Event(), threading.Event()
+
+    def slow_open(*args, **kwargs):
+        started.set()
+        assert release.wait(3), "HTTP loop could not release the output reader"
+        return open(*args, **kwargs)
+
+    monkeypatch.setattr(http_server, "open", slow_open, raising=False)
+    monkeypatch.setattr(
+        async_scheduler_client,
+        "forward",
+        AsyncMock(return_value=OutputBatch(output_file_paths=[str(path)])),
+    )
+    app = FastAPI()
+    app.include_router(http_server.health_router)
+
+    async def run():
+        sampling = SamplingParams(prompt="test")
+        task = asyncio.create_task(
+            forward_to_scheduler(Req(sampling_params=sampling), sampling)
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            assert not task.done(), "output read blocked the HTTP event loop"
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as client:
+                assert (await client.get("/liveness")).status_code == 200
+        finally:
+            release.set()
+            response = await task
+        assert base64.b64decode(response["output"]) == path.read_bytes()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "invalid", [{}, {"prompt": 123}], ids=["missing-prompt", "numeric-prompt"]
+)
+def test_vertex_validates_batch_before_dispatch(monkeypatch, tmp_path, invalid):
+    model_path = tmp_path / "Wan2.1-T2V-1.3B-Diffusers"
+    model_path.mkdir()
+    (model_path / "model_index.json").write_text('{"_class_name": "WanPipeline"}')
+    server_args = SimpleNamespace(
+        model_path=str(model_path),
+        pipeline_class_name="WanPipeline",
+        pipeline_config=WanT2V480PConfig(),
+        output_path=str(tmp_path),
+        num_gpus=1,
+        comfyui_mode=False,
+        attention_backend_config={},
+        enable_trace=False,
+        backend="auto",
+        model_id=None,
+    )
+    for module in (http_server, openai_utils):
+        monkeypatch.setattr(module, "get_global_server_args", lambda: server_args)
+    path = tmp_path / "out.mp4"
+    path.write_bytes(b"encoded video")
+    forward = AsyncMock(return_value=OutputBatch(output_file_paths=[str(path)]))
+    monkeypatch.setattr(async_scheduler_client, "forward", forward)
+    app = FastAPI()
+    app.include_router(http_server.vertex_router)
+
+    async def run():
+        valid = {"prompt": "test"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            for instances in ([invalid], [valid, invalid], [invalid, valid]):
+                response = await client.post(
+                    http_server.VERTEX_ROUTE, json={"instances": instances}
+                )
+                assert response.status_code == 400, response.text
+                assert "prompt" in response.json()["detail"]
+                forward.assert_not_awaited()
+            response = await client.post(
+                http_server.VERTEX_ROUTE, json={"instances": [valid]}
+            )
+            assert response.status_code == 200, response.text
+            assert (
+                base64.b64decode(response.json()["predictions"][0]["output"])
+                == path.read_bytes()
+            )
+            forward.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 def test_request_fields_preserve_falsy_values_and_extra_precedence():
@@ -144,3 +358,109 @@ def test_build_sampling_params_resolves_size_and_explicit_dimensions(monkeypatch
         build_sampling_params("request-id", **request_fields)
 
         assert (captured["width"], captured["height"]) == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"profile": True},
+        {"profile_all_stages": True},
+        {"num_profiled_timesteps": 3},
+        {"num_profiled_timesteps": 0},
+        {"profile": True, "num_profiled_timesteps": -1, "profile_all_stages": True},
+    ],
+)
+def test_validate_request_profiling_rejects_when_disabled(monkeypatch, kwargs):
+    monkeypatch.delenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", raising=False)
+
+    with pytest.raises(Exception) as exc_info:
+        _validate_request_profiling(kwargs)
+
+    assert exc_info.value.status_code == 400
+    assert "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING" in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"profile": False},
+        {"profile": False, "profile_all_stages": False, "num_profiled_timesteps": None},
+    ],
+)
+def test_validate_request_profiling_allows_no_profiling_request(monkeypatch, kwargs):
+    monkeypatch.delenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", raising=False)
+
+    _validate_request_profiling(kwargs)
+
+
+@pytest.mark.parametrize("num_steps", [-1, 0, 5, 1000])
+def test_validate_request_profiling_allows_when_enabled(monkeypatch, num_steps):
+    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", "1")
+
+    _validate_request_profiling({"profile": True, "num_profiled_timesteps": num_steps})
+
+
+@pytest.mark.parametrize("num_steps", [-2, 1001, "3", 3.5, True])
+def test_validate_request_profiling_bounds_num_profiled_timesteps(
+    monkeypatch, num_steps
+):
+    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", "1")
+
+    with pytest.raises(Exception) as exc_info:
+        _validate_request_profiling(
+            {"profile": True, "num_profiled_timesteps": num_steps}
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "num_profiled_timesteps" in exc_info.value.detail
+
+
+def test_build_sampling_params_rejects_profiling_when_disabled(monkeypatch):
+    monkeypatch.delenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", raising=False)
+    server_args = SimpleNamespace(model_path="zai-org/GLM-Image")
+    monkeypatch.setattr(openai_utils, "get_global_server_args", lambda: server_args)
+
+    with pytest.raises(Exception) as exc_info:
+        build_sampling_params("request-id", prompt="a cat", profile=True)
+
+    assert exc_info.value.status_code == 400
+
+
+def test_build_sampling_params_forwards_profiling_when_enabled(monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", "1")
+    server_args = SimpleNamespace(model_path="zai-org/GLM-Image")
+    monkeypatch.setattr(openai_utils, "get_global_server_args", lambda: server_args)
+    captured = {}
+
+    def fake_from_user_sampling_params_args(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        SamplingParams,
+        "from_user_sampling_params_args",
+        fake_from_user_sampling_params_args,
+    )
+
+    build_sampling_params(
+        "request-id", prompt="a cat", profile=True, num_profiled_timesteps=3
+    )
+
+    assert captured["profile"] is True
+    assert captured["num_profiled_timesteps"] == 3
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("profile", "false"),
+        ("profile_all_stages", 0),
+        ("num_profiled_timesteps", False),
+    ],
+)
+def test_profile_options_validate_types_independently(monkeypatch, field, value):
+    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", "1")
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_request_profiling({field: value})
+    assert exc_info.value.status_code == 400
