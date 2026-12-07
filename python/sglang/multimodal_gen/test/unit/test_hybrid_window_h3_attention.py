@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
 
-# ROCm admits the same backend and runs the window through AITER Triton varlen.
+# ROCm admits the same backend and runs the window through AITER fmha v3 varlen.
 # HIP reports torch.cuda.is_available().
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -494,19 +494,15 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
     assert dense_mock.call_args.kwargs["cu_seqlens"].tolist() == list(aligned_bounds)
 
 
-def test_rocm_resolver_requires_aiter_triton_varlen(monkeypatch) -> None:
-    """An AITER build without Triton flash_attn_varlen_func is rejected when the
+def test_rocm_resolver_requires_aiter_varlen(monkeypatch) -> None:
+    """An AITER build without flash_attn_varlen_func is rejected when the
     backend is selected, not at the first window forward."""
     import types
 
     from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
     from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 
-    monkeypatch.setitem(
-        sys.modules,
-        "aiter.ops.triton.attention.mha",
-        types.ModuleType("aiter.ops.triton.attention.mha"),
-    )
+    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
     with pytest.raises(ImportError, match="flash_attn_varlen_func"):
         RocmPlatform.get_attn_backend_cls_str(
             AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,

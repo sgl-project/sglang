@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import msgspec
 import torch
@@ -267,14 +267,18 @@ class HybridWindowAttentionH3MetadataBuilder(AttentionMetadataBuilder):
         )
 
 
-@functools.lru_cache(maxsize=1)
-def _aiter_triton_varlen_func():
-    # The window passes gathered K/V (cu_q != cu_k), which AITerImpl's
-    # self-attention varlen does not take. The ROCm resolver has already
-    # checked that this import succeeds.
-    from aiter.ops.triton.attention.mha import flash_attn_varlen_func
+def _rocm_window_kernel() -> Callable[..., Any]:
+    """AITER fmha v3 varlen for the window passes. They gather K/V
+    (cu_q != cu_k), which AITerImpl's self-attention varlen does not take."""
+    import aiter
 
-    return flash_attn_varlen_func
+    from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+        AITER_BF16_CVT_MODE,
+    )
+
+    return functools.partial(
+        aiter.flash_attn_varlen_func, how_v3_bf16_cvt=AITER_BF16_CVT_MODE
+    )
 
 
 def _fa_varlen(
@@ -288,9 +292,10 @@ def _fa_varlen(
     max_k: int,
     scale: float,
     out: torch.Tensor | None = None,
+    rocm_kernel: Callable[..., Any] | None = None,
 ) -> torch.Tensor:
-    if current_platform.is_rocm():
-        attn_out = _aiter_triton_varlen_func()(
+    if rocm_kernel is not None:
+        attn_out = rocm_kernel(
             q=q.contiguous(),
             k=k.contiguous(),
             v=v.contiguous(),
@@ -349,6 +354,9 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
             num_kv_heads=num_kv_heads,
             prefix=prefix,
             extra_impl_args=extra_impl_args,
+        )
+        self._rocm_window_kernel = (
+            _rocm_window_kernel() if current_platform.is_rocm() else None
         )
 
     @staticmethod
@@ -481,6 +489,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                 max_q=int(plan.dense_q.numel()),
                 max_k=used,
                 scale=self.softmax_scale,
+                rocm_kernel=self._rocm_window_kernel,
             )
         for window in plan.passes:
             # index_select on contiguous copies takes the vectorized gather kernel
@@ -498,6 +507,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                     max_k=window.max_k,
                     scale=self.softmax_scale,
                     out=out[start:stop],
+                    rocm_kernel=self._rocm_window_kernel,
                 )
             else:
                 out[window.query_rows] = _fa_varlen(
@@ -509,6 +519,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                     max_q=window.max_q,
                     max_k=window.max_k,
                     scale=self.softmax_scale,
+                    rocm_kernel=self._rocm_window_kernel,
                 )
             del keys, values
         return out

@@ -158,15 +158,13 @@ class RocmPlatform(Platform):
         elif selected_backend == AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
             # VDN-H3. The CUDA resolver also checks NVIDIA compute capability and
             # FlashAttention 3/4. Those do not exist on ROCm. The window softmax
-            # runs on AITER Triton varlen and the dense legs on AITerImpl.
+            # runs on AITER fmha v3 varlen and the dense legs on AITerImpl.
             try:
-                from aiter.ops.triton.attention.mha import (  # noqa: F401
-                    flash_attn_varlen_func,
-                )
+                from aiter import flash_attn_varlen_func  # noqa: F401
             except ImportError as exc:
                 raise ImportError(
                     "hybrid_window_attn_h3 on ROCm requires AITER with "
-                    "aiter.ops.triton.attention.mha.flash_attn_varlen_func."
+                    "aiter.flash_attn_varlen_func."
                 ) from exc
             if dtype not in (torch.float16, torch.bfloat16):
                 raise ValueError(
