@@ -4466,8 +4466,13 @@ class Scheduler(
         could not resume."""
         for req in adder.preempt_list:
             self._add_request_to_queue(req)
+        # 503: nothing resumes the request (no KV backup, no recompute).
+        if adder.preempt_aborted and self.metrics_reporter.enable_metrics:
+            self.metrics_reporter.metrics_collector.increment_retraction_aborts(
+                len(adder.preempt_aborted)
+            )
         for req in adder.preempt_aborted:
-            # Preemption recorded the reason and freed any member rows.
+            # Preemption recorded the reason.
             self.request_retirer.abort_retracted(req, reason=req.to_finish)
 
     def _add_request_to_queue(
@@ -5090,6 +5095,28 @@ class Scheduler(
 
         return res
 
+    def victims_for_a_row(
+        self,
+        running_bs: int,
+        num_admitted: int,
+        *gate_args,
+        num_held_rows: int = 0,
+        **gate,
+    ) -> int:
+        """How many running requests must leave before the row gate
+        (`get_num_allocatable_reqs`) lets one more request join the
+        ``num_admitted`` of this pass: each gives its row back. More than
+        ``running_bs`` when no number does."""
+        for leaving in range(running_bs + 1):
+            if num_admitted < self.get_num_allocatable_reqs(
+                running_bs - leaving,
+                *gate_args,
+                num_held_rows=num_held_rows + leaving,
+                **gate,
+            ):
+                return leaving
+        return running_bs + 1
+
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -5471,13 +5498,27 @@ class Scheduler(
             ):
                 running_batch.batch_is_full = True
 
-            needs_row = running_batch.batch_is_full
-            if needs_row:
+            min_victims = 0
+            if running_batch.batch_is_full:
                 if (
                     not self.enable_priority_preemption
                     or not adder.preempt_before_matching(req, self.request_retirer)
                 ):
                     break
+                # A fixed pool has preempted by now; a demand-priced one
+                # releases at least the rows the gate is short of.
+                min_victims = (
+                    self.victims_for_a_row(
+                        running_bs,
+                        len(adder.can_run_list),
+                        candidate_beam_width,
+                        running_batch=running_batch,
+                        num_held_rows=num_held_rows,
+                        admitted_reqs=adder.can_run_list,
+                    )
+                    if adder.preempts_by_demand
+                    else 1
+                )
 
             if (
                 self.enable_hicache_storage
@@ -5534,7 +5575,7 @@ class Scheduler(
             if self.enable_priority_preemption and not adder.preempt_after_matching(
                 req,
                 self.request_retirer,
-                needs_row=needs_row,
+                min_victims=min_victims,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             ):

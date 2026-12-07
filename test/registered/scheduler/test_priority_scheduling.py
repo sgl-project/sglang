@@ -13,11 +13,12 @@ from sglang.test.test_utils import (
     STDERR_FILENAME,
     STDOUT_FILENAME,
     CustomTestCase,
+    is_in_amd_ci,
     popen_launch_server,
     send_concurrent_generate_requests_with_custom_params,
 )
 
-register_cuda_ci(est_time=155, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=230, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=195, suite="extra-a-test-1-gpu-small-amd")
 
 
@@ -422,11 +423,14 @@ def _verify_genereate_responses(
         )
 
 
+@unittest.skipIf(is_in_amd_ci(), "Not validated on AMD.")
 class TestPrioritySchedulingUnifiedMemory(
     TestPrioritySchedulingMultipleRunningRequests
 ):
-    """The preemption cases on a unified memory pool, where admission prices
-    whether releasing the victims makes room."""
+    """A smoke test of preemption on a unified memory pool: the requests of
+    the inherited cases all complete. Their order, and which of them were
+    preempted, is not checked here; the unit tests of the admission check
+    cover that."""
 
     @classmethod
     def setUpClass(cls):

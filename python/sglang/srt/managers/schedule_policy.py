@@ -44,14 +44,13 @@ logger = logging.getLogger(__name__)
 import os
 import random
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
-    Any,
     Callable,
     Dict,
     Iterable,
@@ -73,7 +72,6 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
-    free_beam_member_rows,
     split_cached_prefix_by_tier,
     unresumable_abort_message,
 )
@@ -1106,6 +1104,36 @@ class _PrefillAdmission:
     chunk_limit: Optional[int] = None
 
 
+@dataclass(frozen=True, slots=True)
+class _PrefillPlan:
+    """A prefill `add_one_req` would run: the selected shape and what it is
+    charged."""
+
+    total_tokens: int
+    state_slots: int
+    admission: _PrefillAdmission
+
+
+@dataclass(frozen=True, slots=True)
+class _IgnoreEosPlan:
+    """An ignore-EOS prefill `add_one_req` would run, with the decode states
+    its check ran with (`PrefillAdder.req_states` once it is admitted)."""
+
+    chunk_limit: Optional[int]
+    extend_len: int
+    req_states: List[Tuple[float, int]]
+
+
+@dataclass(frozen=True, slots=True)
+class _Refused:
+    """Why admission refused a request. ``staged_pool`` names the pool that
+    was short, for a request whose staged prefetch counts its refusals
+    (`_defer_staged`); None when the refusal is not about memory."""
+
+    result: AddReqResult
+    staged_pool: Optional[str] = None
+
+
 def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
     """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
 
@@ -1240,9 +1268,14 @@ class PrefillAdder:
         self.req_states = None
         self.can_run_list = []
         self.preempt_list = []
-        # Preempted requests that cannot resume (a beam group, or no KV backup
-        # or rebuild); the scheduler aborts them instead of requeueing them.
+        # Preempted requests whose release found no way to resume them; the
+        # scheduler aborts them instead of requeueing them.
         self.preempt_aborted: List[Req] = []
+        # The running requests a release check credits (`_as_if_released`).
+        self._leaving: Sequence[Req] = ()
+        # The request preemption released memory for: admitted in this pass
+        # even when its host hit does not load back (`add_one_req`).
+        self._preempted_for: Optional[Req] = None
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
@@ -1262,8 +1295,7 @@ class PrefillAdder:
                 self._get_running_request_total_token_offset(r)
                 for r in running_batch.reqs
             ]
-            self.memory_budget.total_offset += sum(running_new_tokens)
-            self.memory_budget.reserve_running_windows(
+            self.memory_budget.reserve_running(
                 running_batch.reqs, max_new_tokens=running_new_tokens
             )
 
@@ -2096,55 +2128,50 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
         )
 
-    @capacity_decision
-    def add_one_req_ignore_eos(
-        self, req: Req, truncation_align_size: Optional[int] = None
-    ):
+    def _ignore_eos_states(self, req: Req) -> List[Tuple[float, int]]:
+        """The decode states the fixed-length check runs with ``req`` admitted,
+        fewest tokens left first: the pass's cached ones (`req_states`), or,
+        while preemption checks a release, those of the requests that stay."""
+        if self.req_states is not None and not self._leaving:
+            states = list(self.req_states)
+            state = self._ignore_eos_state(req)
+            if state is not None:
+                i = 0
+                for i in range(len(states)):
+                    if state[0] <= states[i][0]:
+                        break
+                states.insert(i, state)
+            return states
+        running = (
+            []
+            if self.running_batch is None
+            else [r for r in self.running_batch.reqs if r not in self._leaving]
+        )
+        states = map(self._ignore_eos_state, [req, *running, *self.can_run_list])
+        return sorted((s for s in states if s is not None), key=lambda s: s[0])
+
+    def _plan_ignore_eos(
+        self, req: Req, truncation_align_size: Optional[int]
+    ) -> _IgnoreEosPlan | _Refused:
         refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
             req, truncation_align_size=truncation_align_size
         )
         if refusal is not None:
-            return refusal
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-
-        def add_req_state(r, insert_sort=False):
-            state = self._ignore_eos_state(r)
-            if state is None:
-                return
-
-            if not insert_sort:
-                self.req_states.append(state)
-            else:
-                i = 0
-                for i in range(len(self.req_states)):
-                    if state[0] <= self.req_states[i][0]:
-                        break
-                self.req_states.insert(i, state)
-
-        if self.req_states is None:
-            self.req_states = []
-            add_req_state(req)
-            if self.running_batch is not None:
-                for r in self.running_batch.reqs:
-                    add_req_state(r)
-            for r in self.can_run_list:
-                add_req_state(r)
-            self.req_states.sort(key=lambda x: x[0])
-        else:
-            add_req_state(req, insert_sort=True)
-
+            return _Refused(refusal)
+        req_states = self._ignore_eos_states(req)
         if not self._ignore_eos_decodes_fit(
-            req, self.req_states, paged_input=paged_input, chunk_limit=chunk_limit
+            req, req_states, paged_input=paged_input, chunk_limit=chunk_limit
         ):
-            return AddReqResult.NO_TOKEN
-
-        if not self._prefill_delayer_allows():
-            return AddReqResult.OTHER
-
+            return _Refused(AddReqResult.NO_TOKEN)
         extend_len = self._select_ignore_eos_extend(req, chunk_limit)
         if isinstance(extend_len, AddReqResult):
-            return extend_len
+            return _Refused(extend_len)
+        return _IgnoreEosPlan(chunk_limit, extend_len, req_states)
 
+    def _run_ignore_eos(self, req: Req, plan: _IgnoreEosPlan):
+        self.req_states = plan.req_states
+        chunk_limit, extend_len = plan.chunk_limit, plan.extend_len
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         if self.dllm_config is not None:
             self._add_dllm_req(req)
         elif extend_len == cand_extend_input_len:
@@ -2261,46 +2288,26 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
-        if self._at_prefill_request_limit():
-            return AddReqResult.OTHER
-
-        if self.chunked_req_waits:
-            return AddReqResult.NO_TOKEN
-
-        if self._prices_ignore_eos_decodes(req):
-            return self.add_one_req_ignore_eos(req, truncation_align_size)
-
-        max_new = self._swa_new_tokens(req)
-        total_tokens, state_slots = self._prefill_charge(req)
-        if not self.memory_budget.state_slots_fit(state_slots):
-            if (
-                isinstance(self.tree_cache, UnifiedRadixCache)
-                and self.tree_cache.buffer_pipeline is not None
-            ):
-                self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
-            return AddReqResult.NO_TOKEN
-
-        # The temporary pin excludes this prefix from the evictable budget.
-        # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
-            admission = self._select_prefill_admission(
+        # Selection's pin on the prefix stays until the request is committed.
+        with ExitStack() as held_locks:
+            plan = self._plan_admission(
                 req,
-                total_tokens=total_tokens,
-                state_slots=state_slots,
-                host_hit_length=req.host_hit_length,
-                window_host_hit_lengths=req.window_host_hit_lengths,
-                truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
+                truncation_align_size=truncation_align_size,
+                held_locks=held_locks,
             )
-            if isinstance(admission, AddReqResult):
-                if admission is AddReqResult.NO_TOKEN:
-                    self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
-                return admission
+            if isinstance(plan, _Refused):
+                self._defer_staged(req, plan)
+                return plan.result
 
             # A rejected candidate must not report prefillable or queue H2D.
             if not self._prefill_delayer_allows():
                 return AddReqResult.OTHER
 
+            if isinstance(plan, _IgnoreEosPlan):
+                return self._run_ignore_eos(req, plan)
+            total_tokens, state_slots = plan.total_tokens, plan.state_slots
+            admission = plan.admission
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
             if self.kv_shard_scratch_spec is not None:
@@ -2315,7 +2322,14 @@ class PrefillAdder:
                     return AddReqResult.OTHER
 
             if req.needs_host_load_back():
-                load_max_new = min(max_new, admission.max_new_tokens)
+                load_max_new = min(self._swa_new_tokens(req), admission.max_new_tokens)
+                # Preemption released memory for this request after checking
+                # that it fits with its host hit recomputed, and that the hit
+                # is FULL tokens only (`_recomputes_without_load`): when the
+                # load cannot run, it recomputes, so the release is not wasted.
+                recomputes_on_failure = req is self._preempted_for
+                promised_host_hit = req.host_hit_length
+                loaded = None
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
                 with (
@@ -2323,28 +2337,51 @@ class PrefillAdder:
                     if isinstance(self.tree_cache, UnifiedRadixCache)
                     else nullcontext()
                 ):
-                    load_budget = self._load_back_budget(
-                        req,
-                        admission,
+                    full_load_tokens = req.host_hit_length
+                    if (
+                        self.memory_budget.load_back_needs_full_tokens
+                        and isinstance(self.tree_cache, UnifiedRadixCache)
+                        and self.tree_cache.buffer_pipeline is None
+                        and not (
+                            self.tree_cache.linker is not None
+                            and self.tree_cache.linker.has_hit(req.rid)
+                        )
+                    ):
+                        full_load_tokens = self.tree_cache.full_load_back_tokens(
+                            req.best_match_node
+                        )
+                    load_budget = dict(
                         state_slots=state_slots,
-                        load_max_new=load_max_new,
+                        request_rows=self._request_rows_for_req(req),
+                        full_tokens=(
+                            full_load_tokens
+                            + admission.extend_len
+                            + load_max_new
+                            + self.page_size
+                        ),
+                        extend_input_len=admission.extend_len,
+                        max_new_tokens=load_max_new,
+                        window_host_hit_lengths=req.window_host_hit_lengths,
+                        chunk_limit=admission.chunk_limit,
                     )
-                    if not self.memory_budget.prepare_load_back(**load_budget):
+                    if self.memory_budget.prepare_load_back(**load_budget):
+                        with self.memory_budget.load_back_scope(**load_budget):
+                            loaded = self.tree_cache.init_load_back(
+                                InitLoadBackParams(
+                                    best_match_node=req.best_match_node,
+                                    host_hit_length=req.host_hit_length,
+                                    req=req,
+                                )
+                            )
+                    elif not recomputes_on_failure:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
-                    promised_host_hit = req.host_hit_length
-                    with self.memory_budget.load_back_scope(**load_budget):
-                        loaded = self.tree_cache.init_load_back(
-                            InitLoadBackParams(
-                                best_match_node=req.best_match_node,
-                                host_hit_length=req.host_hit_length,
-                                req=req,
-                            )
-                        )
                 if loaded is None:
-                    return AddReqResult.OTHER
+                    if not recomputes_on_failure:
+                        return AddReqResult.OTHER
+                    loaded = (0, req.last_node)
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
                 if 0 < req.host_loaded_length < promised_host_hit:
@@ -2414,46 +2451,75 @@ class PrefillAdder:
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
 
+    @capacity_decision
+    def _plan_admission(
+        self,
+        req: Req,
+        *,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int],
+        recompute: bool = False,
+        held_locks: Optional[ExitStack] = None,
+    ) -> _PrefillPlan | _IgnoreEosPlan | _Refused:
+        """What `add_one_req` runs for ``req``, chosen without committing
+        anything. Preemption asks this same check while it credits the
+        requests it would release (`_as_if_released`). With ``recompute``,
+        the plan leaves the host hit out, as when no load-back runs; with
+        ``held_locks``, the prefix stays pinned there once it returns."""
+        if self._at_prefill_request_limit():
+            return _Refused(AddReqResult.OTHER)
+
+        if self.chunked_req_waits:
+            return _Refused(AddReqResult.NO_TOKEN)
+
+        if self._prices_ignore_eos_decodes(req):
+            return self._plan_ignore_eos(req, truncation_align_size)
+
+        total_tokens, state_slots = self._prefill_charge(req)
+        if not self.memory_budget.state_slots_fit(state_slots):
+            return _Refused(AddReqResult.NO_TOKEN, staged_pool="mamba")
+
+        # The temporary pin excludes this prefix from the evictable budget.
+        # Selection itself neither allocates slots nor materializes host hits.
+        pin = self._lock_node(req.last_node)
+        if held_locks is not None:
+            held_locks.enter_context(pin)
+            pin = nullcontext()
+        with pin:
+            admission = self._select_prefill_admission(
+                req,
+                total_tokens=total_tokens,
+                state_slots=state_slots,
+                host_hit_length=0 if recompute else req.host_hit_length,
+                window_host_hit_lengths=(
+                    {} if recompute else req.window_host_hit_lengths
+                ),
+                truncation_align_size=truncation_align_size,
+                has_chunked_req=has_chunked_req,
+            )
+        if isinstance(admission, AddReqResult):
+            no_token = admission is AddReqResult.NO_TOKEN
+            return _Refused(admission, "prefill_budget" if no_token else None)
+        return _PrefillPlan(total_tokens, state_slots, admission)
+
+    def _defer_staged(self, req: Req, refused: _Refused) -> None:
+        """Count ``refused`` against ``req``'s staged prefetch, if any."""
+        if refused.staged_pool is None:
+            return
+        if refused.staged_pool != "mamba":
+            self._defer_staged_for_capacity_if_idle(req, pool=refused.staged_pool)
+        elif (
+            isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.buffer_pipeline is not None
+        ):
+            self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+
     def _at_prefill_request_limit(self) -> bool:
         limit = self.prefill_max_requests
         return limit is not None and len(self.can_run_list) >= limit
 
     def _prices_ignore_eos_decodes(self, req: Req) -> bool:
         return req.sampling_params.ignore_eos and self.tree_cache.disable
-
-    def _load_back_budget(
-        self,
-        req: Req,
-        admission: _PrefillAdmission,
-        *,
-        state_slots: int,
-        load_max_new: int,
-    ) -> Dict[str, Any]:
-        """What loading back ``req``'s host hit reserves beside ``admission``."""
-        full_load_tokens = req.host_hit_length
-        if (
-            self.memory_budget.load_back_needs_full_tokens
-            and isinstance(self.tree_cache, UnifiedRadixCache)
-            and self.tree_cache.buffer_pipeline is None
-            and not (
-                self.tree_cache.linker is not None
-                and self.tree_cache.linker.has_hit(req.rid)
-            )
-        ):
-            full_load_tokens = self.tree_cache.full_load_back_tokens(
-                req.best_match_node
-            )
-        return dict(
-            state_slots=state_slots,
-            request_rows=self._request_rows_for_req(req),
-            full_tokens=(
-                full_load_tokens + admission.extend_len + load_max_new + self.page_size
-            ),
-            extend_input_len=admission.extend_len,
-            max_new_tokens=load_max_new,
-            window_host_hit_lengths=req.window_host_hit_lengths,
-            chunk_limit=admission.chunk_limit,
-        )
 
     def _prefill_charge(self, req: Req) -> tuple[int, int]:
         """The total tokens and state slots `add_one_req` prices ``req`` at."""
@@ -2647,11 +2713,13 @@ class PrefillAdder:
         *,
         has_chunked_req: bool = False,
         truncation_align_size: Optional[int] = None,
+        min_victims: int = 0,
     ) -> bool:
         """
         Preempt running requests to serve the new request if the priority threshold is met and releasing them makes room.
         Returns True if preemption was committed, and the new request can be scheduled.
-        A demand-priced budget needs ``req`` prepared: its prefix matched and staged.
+        A demand-priced budget needs ``req`` prepared: its prefix matched and staged,
+        and releases at least ``min_victims`` requests (`preempt_after_matching`).
         """
         if self.chunked_req_waits or self._at_prefill_request_limit():
             # The pass admits no one more, so a preempted request would gain
@@ -2667,17 +2735,19 @@ class PrefillAdder:
                 candidates,
                 has_chunked_req=has_chunked_req,
                 truncation_align_size=truncation_align_size,
+                min_victims=min_victims,
             )
         victims = self._victims_by_tokens(req, candidates)
         if not victims:
             return False
-        self._release_victims(set(victims), request_retirer)
+        self._release_victims(victims, request_retirer)
         return True
 
     @property
     def preempts_by_demand(self) -> bool:
-        """Whether preemption asks admission about a prepared request, so that
-        it needs a victim for a row only while the request itself lacks one."""
+        """Whether preemption waits until the request is matched and asks
+        admission about it (`preempt_after_matching`), as a demand-priced
+        budget needs; a fixed pool preempts before matching, by token counts."""
         return self.memory_budget.prices_by_demand
 
     def preempt_before_matching(
@@ -2699,73 +2769,75 @@ class PrefillAdder:
         req: Req,
         request_retirer: RequestRetirer,
         *,
-        needs_row: bool,
+        min_victims: int,
         has_chunked_req: bool,
         truncation_align_size: Optional[int],
     ) -> bool:
         """Under a demand-priced budget, preempt for the prepared ``req`` when
-        the batch is full or memory would refuse it, so this pass admits it.
-        False when the batch is full and no release admits it."""
+        the batch is full or admission would refuse it, so this pass admits it.
+        ``min_victims`` is how many running requests must leave before the
+        batch has a row for ``req`` (0: it has one). False when the batch is
+        full and no release admits ``req``."""
         if not self.memory_budget.prices_by_demand:
             return True
-        if not needs_row:
-            with self._pinned_match(req):
-                if self._selects_prefill(
-                    req,
-                    has_chunked_req=has_chunked_req,
-                    truncation_align_size=truncation_align_size,
-                ):
-                    return True
-        preempted = self.preempt_to_schedule(
-            req,
-            request_retirer,
+        needs_row = min_victims > 0
+        plan_args = dict(
             has_chunked_req=has_chunked_req,
             truncation_align_size=truncation_align_size,
         )
-        if not preempted and needs_row:
-            self._defer_staged_for_state_slots(req)
-        return preempted or not needs_row
+        if not needs_row and not isinstance(
+            self._plan_admission(req, **plan_args), _Refused
+        ):
+            return True
+        if self.preempt_to_schedule(
+            req, request_retirer, min_victims=min_victims, **plan_args
+        ):
+            return True
+        if needs_row:
+            # `add_one_req` does not run, so count its refusal here.
+            self._defer_staged_after_failed_preemption(req, **plan_args)
+        return not needs_row
 
-    def _defer_staged_for_state_slots(self, req: Req) -> None:
-        """Count a capacity refusal, as `add_one_req` does, against a staged
-        prefetch whose state slots no preemption frees."""
+    def _defer_staged_after_failed_preemption(self, req: Req, **plan_args) -> None:
+        """Count a state-slot refusal against ``req``'s staged prefetch, as
+        `add_one_req` does, when releasing every candidate would not free it."""
         if (
             not isinstance(self.tree_cache, UnifiedRadixCache)
             or self.tree_cache.buffer_pipeline is None
-            or self.chunked_req_waits
-            or self._at_prefill_request_limit()
         ):
             return
-        _, state_slots = self._prefill_charge(req)
         with (
             self._pinned_match(req),
-            self._crediting_release(self._preemption_candidates(req)),
+            self._as_if_released(self._preemption_candidates(req)),
         ):
-            fits = self.memory_budget.state_slots_fit(state_slots)
-        if not fits:
-            self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+            plan = self._plan_admission(req, **plan_args)
+        if isinstance(plan, _Refused) and plan.staged_pool == "mamba":
+            self._defer_staged(req, plan)
 
-    def _crediting_release(self, released: Sequence[Req]):
-        """Answer memory questions as if the ``released`` requests had left."""
+    @contextmanager
+    def _as_if_released(self, leaving: Sequence[Req]):
+        """Answer admission questions as if the running ``leaving`` requests
+        had been released: the budget gives back what releasing them frees
+        (`ChainPrefillBudget.released_by`), and the ignore-EOS check leaves
+        their decodes out."""
         budget = self.memory_budget
-        return budget.crediting_release(
-            tokens=sum(
-                self._get_running_request_total_token_offset(r) for r in released
-            ),
-            state_slots=sum(budget.request_held_state_slots(r) for r in released),
-            request_rows=sum(r.kv.req_pool_idx is not None for r in released),
-        )
+        with budget.crediting_release(budget.released_by(leaving)):
+            self._leaving = leaving
+            try:
+                yield
+            finally:
+                self._leaving = ()
 
     def _preemption_candidates(self, req: Req) -> List[Req]:
         """The running requests ``req`` outranks, the first to preempt first."""
         priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
 
         # NOTE: A request finishes in two phases:
-        #   1) update_finish_state + release_kv_cache  (in process_batch_result)
-        #   2) filter out of batch                (in get_next_batch_to_run / update_running_batch)
-        # Preemption runs between these two phases (inside get_new_batch_prefill),
-        # so running_batch may still contain requests whose KV cache is already freed.
-        # We must skip them here to avoid a double-free on release_req.
+        #   1. In process_batch_result_decode, it is marked finished_reason
+        #      but stays in the running batch for one more step.
+        #   2. In update_running_batch (next step), it is removed from the batch.
+        # A phase-1 request is still listed here, but its KV is already
+        # freed: releasing it again would free it twice, so skip it.
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
@@ -2774,6 +2846,8 @@ class PrefillAdder:
             and r.beam_group is None
             # The session keeps a preempted turn's row and KV, so it frees no row.
             and not (r.session is not None and r.session.streaming)
+            # Releasing one that cannot resume would abort it.
+            and r.resumable_by_reprefill
         )
 
         sorted_valid_running_reqs = sorted(
@@ -2832,16 +2906,21 @@ class PrefillAdder:
         *,
         has_chunked_req: bool,
         truncation_align_size: Optional[int],
+        min_victims: int = 0,
     ) -> bool:
-        """Release the fewest leading ``candidates`` after which admission
-        selects a prefill for ``req``; nothing when all of them do not do it,
-        or when the queue or the prefill delayer would turn the swap down."""
+        """Release the fewest leading ``candidates``, at least ``min_victims``,
+        after which admission takes ``req`` in this pass; nothing when all of
+        them do not do it, or when the queue or the prefill delayer would turn
+        the swap down."""
+        if req.needs_host_load_back() and not self._recomputes_without_load(req):
+            return False
         with self._pinned_match(req):
             victims = self._victims_by_demand(
                 req,
                 candidates,
                 has_chunked_req=has_chunked_req,
                 truncation_align_size=truncation_align_size,
+                min_victims=min_victims,
             )
             # The delayer last: asking it counts as this pass's prefill attempt.
             if not (
@@ -2850,24 +2929,31 @@ class PrefillAdder:
                 and self._prefill_delayer_allows(leaving=len(victims))
             ):
                 return False
-            self._release_victims(set(victims), request_retirer)
+            self._release_victims(victims, request_retirer)
+        self._preempted_for = req
         return True
+
+    def _recomputes_without_load(self, req: Req) -> bool:
+        """Whether ``req`` can run from the prefix it matched on the device
+        when its host hit does not load back, which a preemption for it relies
+        on (`add_one_req`). Not when state or window rows of that prefix are
+        on the host: without the load the prefix is not whole. Not when only
+        the load itself tells whether it runs: one that does not keeps its
+        staging for a later pass, leaving the request queued."""
+        if req.mamba_host_hit_length > 0 or any(req.window_host_hit_lengths.values()):
+            return False
+        return not (
+            isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.load_back_unpredictable(req)
+        )
 
     def _can_requeue_with(self, req: Req, victims: Sequence[Req]) -> bool:
         """Whether the waiting queue takes back every request this pass would
         then have preempted, once it admits ``req``."""
         if self.can_requeue is None:
             return True
-        resumable = [r for r in victims if r.resumable_by_reprefill]
-        # A load-back that fails after the release leaves ``req`` in its slot.
-        stays_queued = (
-            req.needs_host_load_back()
-            and isinstance(self.tree_cache, UnifiedRadixCache)
-            and self.tree_cache.load_back_unpredictable(req)
-        )
         return self.can_requeue(
-            [*self.preempt_list, *resumable],
-            self.can_run_list if stays_queued else [*self.can_run_list, req],
+            [*self.preempt_list, *victims], [*self.can_run_list, req]
         )
 
     def _victims_by_demand(
@@ -2877,124 +2963,63 @@ class PrefillAdder:
         *,
         has_chunked_req: bool,
         truncation_align_size: Optional[int],
+        min_victims: int = 0,
     ) -> List[Req]:
-        """The fewest leading ``candidates`` that, given back, let admission
-        select a prefill for ``req``; empty when all of them do not."""
+        """The fewest leading ``candidates``, at least ``min_victims``, that,
+        given back, let admission take ``req``; empty when all of them do not."""
 
         def admits_after_releasing(count: int) -> bool:
-            released = candidates[:count]
-            with self._crediting_release(released):
-                return self._selects_prefill(
+            with self._as_if_released(candidates[:count]):
+                return self._admits_with_or_without_load(
                     req,
-                    leaving=released,
                     has_chunked_req=has_chunked_req,
                     truncation_align_size=truncation_align_size,
                 )
 
-        counts = range(1, len(candidates) + 1)
+        counts = range(max(min_victims, 1), len(candidates) + 1)
         if self._prices_ignore_eos_decodes(req):
             # A decode that stays is credited with the KV it frees on finishing,
             # so releasing more can admit less.
             count = next(filter(admits_after_releasing, counts), None)
             return [] if count is None else candidates[:count]
         # Releasing more never admits less, so search for the first count that admits.
-        count = 1 + bisect.bisect_left(counts, True, key=admits_after_releasing)
-        return candidates[:count] if count <= len(candidates) else []
+        index = bisect.bisect_left(counts, True, key=admits_after_releasing)
+        return candidates[: counts[index]] if index < len(counts) else []
 
-    @capacity_decision
-    def _selects_prefill(
-        self,
-        req: Req,
-        *,
-        has_chunked_req: bool,
-        truncation_align_size: Optional[int],
-        leaving: Sequence[Req] = (),
-    ) -> bool:
-        """Whether `add_one_req`'s memory checks pass for ``req`` once the
-        ``leaving`` running requests are gone; commits nothing."""
-        if self._prices_ignore_eos_decodes(req):
-            refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
-                req, truncation_align_size=truncation_align_size
-            )
-            if refusal is not None or isinstance(
-                self._select_ignore_eos_extend(req, chunk_limit), AddReqResult
-            ):
-                return False
-            running = [r for r in self.running_batch.reqs if r not in leaving]
-            states = map(self._ignore_eos_state, [req, *running, *self.can_run_list])
-            return self._ignore_eos_decodes_fit(
-                req,
-                sorted((s for s in states if s is not None), key=lambda s: s[0]),
-                paged_input=paged_input,
-                chunk_limit=chunk_limit,
-            )
-        total_tokens, state_slots = self._prefill_charge(req)
-        if not self.memory_budget.state_slots_fit(state_slots):
+    def _admits_with_or_without_load(self, req: Req, **plan_args) -> bool:
+        """Whether admission takes ``req`` whether or not its host hit loads
+        back: its plan, and the recompute `add_one_req` falls back to."""
+        if isinstance(self._plan_admission(req, **plan_args), _Refused):
             return False
-        admission = self._select_prefill_admission(
-            req,
-            total_tokens=total_tokens,
-            state_slots=state_slots,
-            host_hit_length=req.host_hit_length,
-            window_host_hit_lengths=req.window_host_hit_lengths,
-            truncation_align_size=truncation_align_size,
-            has_chunked_req=has_chunked_req,
-        )
-        if isinstance(admission, AddReqResult):
-            return False
-        if not req.needs_host_load_back():
-            return True
-        if isinstance(
-            self.tree_cache, UnifiedRadixCache
-        ) and self.tree_cache.load_back_blocked(req):
-            return False
-        return self.memory_budget.load_back_fits(
-            **self._load_back_budget(
-                req,
-                admission,
-                state_slots=state_slots,
-                load_max_new=min(self._swa_new_tokens(req), admission.max_new_tokens),
-            )
+        return not req.needs_host_load_back() or not isinstance(
+            self._plan_admission(req, recompute=True, **plan_args), _Refused
         )
 
     def _release_victims(
-        self, victims: Set[Req], request_retirer: RequestRetirer
+        self, victims: Sequence[Req], request_retirer: RequestRetirer
     ) -> None:
         """Release ``victims`` from the running batch for immediate reuse. One
-        that cannot resume is aborted (`preempt_aborted`), as `retract_all` does."""
+        whose release finds no way to resume it is aborted (`preempt_aborted`),
+        as `retract_all` does."""
         batch = self.running_batch
+        self.memory_budget.release_running(victims)
+        victims = set(victims)
         keep_indices = []
         release_counter = 0
         for i, running_req in enumerate(batch.reqs):
             if running_req not in victims:
                 keep_indices.append(i)
                 continue
-            self.memory_budget.total_offset -= (
-                self._get_running_request_total_token_offset(running_req)
-            )
             release_counter += 1
             remaining = len(batch.reqs) - release_counter
-            if running_req.beam_group is not None:
-                running_req.request_finish(
-                    FINISH_ABORT(
-                        "Beam search group aborted: beam groups cannot be "
-                        "preempted, so they are aborted instead of being requeued.",
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                )
-                free_beam_member_rows(
-                    running_req,
-                    batch.req_to_token_pool,
-                    batch.token_to_kv_pool_allocator,
-                )
-                batch.release_req(i, remaining, request_retirer, offload_kv=False)
-                self.preempt_aborted.append(running_req)
-            elif batch.release_req(i, remaining, request_retirer):
+            if batch.release_req(i, remaining, request_retirer):
                 self.preempt_list.append(running_req)
             else:
                 running_req.request_finish(
                     FINISH_ABORT(
-                        unresumable_abort_message(),
+                        unresumable_abort_message(
+                            is_bidir=running_req.bidir_prefix_len >= 0
+                        ),
                         status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                     )
                 )

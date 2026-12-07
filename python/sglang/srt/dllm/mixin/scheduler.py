@@ -417,20 +417,27 @@ class SchedulerDllmMixin:
                 running_batch.batch_is_full = True
 
             # Try preemption if batch is full
-            needs_row = running_batch.batch_is_full
-            if needs_row:
+            min_victims = 0
+            if running_batch.batch_is_full:
                 if (
                     not self.enable_priority_preemption
                     or not adder.preempt_before_matching(req, self.request_retirer)
                 ):
                     break
+                min_victims = (
+                    self.victims_for_a_row(
+                        running_bs, len(adder.can_run_list), num_held_rows=num_held_rows
+                    )
+                    if adder.preempts_by_demand
+                    else 1
+                )
 
             # Prepare and add request
             req.init_next_round_input(self.tree_cache)
             if self.enable_priority_preemption and not adder.preempt_after_matching(
                 req,
                 self.request_retirer,
-                needs_row=needs_row,
+                min_victims=min_victims,
                 has_chunked_req=True,
                 truncation_align_size=self.truncation_align_size,
             ):
