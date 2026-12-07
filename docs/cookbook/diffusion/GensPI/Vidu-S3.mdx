@@ -13,14 +13,13 @@ import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
 
 ## 1. Quick start
 
-Prepare a Linux CUDA environment using the [diffusion installation guide](/docs/sglang-diffusion/installation), then install from the [Vidu S3 integration branch](https://github.com/mickqian/sglang/tree/codex/vidu-s3-day0). Sign in with an account that can read Vidu S3 and Google T5Gemma, or set `MODEL_PATH` to a complete local snapshot.
+On Linux with NVIDIA CUDA, install the diffusion dependencies from the root of the SGLang checkout that contains this page. For a PR preview, use the PR head. See the [installation guide](/docs/sglang-diffusion/installation) for environment setup.
 
 ```bash
-git clone --depth 1 --branch codex/vidu-s3-day0 https://github.com/mickqian/sglang.git
-cd sglang && uv pip install -e "python[diffusion]" --prerelease=allow
+uv pip install -e "python[diffusion]" --prerelease=allow
 ```
 
-Choose a GPU and model variant. Run **Serve**, prepare the sample inputs below in a second shell on the same host, then run **Request** there. The response contains the video job ID.
+Sign in to Hugging Face with access to [Vidu S3](https://huggingface.co/GensPI/Vidu-S3) and [T5Gemma](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it), or set `MODEL_PATH` to a complete local snapshot. Choose **Editing** to edit a video or **Avatar** to animate a portrait from speech. Select your GPU, run **Serve**, then prepare the sample inputs and run **Request** in a second shell on the same host.
 
 <Deployment config={config} />
 
@@ -188,8 +187,8 @@ Install the [ComfyUI custom nodes](/docs/sglang-diffusion/comfyui) from the same
 
 | Workflow | Inputs | Example output |
 | --- | --- | --- |
-| [Avatar workflow (.json)](https://raw.githubusercontent.com/mickqian/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_avatar.json) | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
-| [Editing workflow (.json)](https://raw.githubusercontent.com/mickqian/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_editing.json) | **Load Video** for the source and two **Load Image** nodes for the ordered references | 832×1248, 48 frames at 24 fps |
+| [Avatar workflow (.json)](https://raw.githubusercontent.com/sgl-project/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_avatar.json) | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
+| [Editing workflow (.json)](https://raw.githubusercontent.com/sgl-project/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_editing.json) | **Load Video** for the source and two **Load Image** nodes for the ordered references | 832×1248, 48 frames at 24 fps |
 
 Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. Connect the subject to `image` and the background to `reference_image_2`. Disconnect the second image for single-reference Editing, or both images to use the source video alone. A direct HTTP client can post both images, in order, as repeated `reference_image_files` multipart parts alongside `video_reference`.
 
@@ -206,4 +205,4 @@ Keep quality, GPU topology, attention backend and encoder placement fixed when r
 
 On a 32 GB RTX 5090 with memory pressure, `PYTORCH_ALLOC_CONF=expandable_segments:True` reduced peak device use for a six-second Avatar Mini job from 31,144 to 28,508 MiB. For a 30-second Avatar Mini job it increased latency from 136.0 to 162.8 s. Keep the default allocator when latency matters more.
 
-For checkpoint layout, tests that run without weights, and full benchmark conditions, see the [developer handoff](https://github.com/mickqian/sglang/pull/17#user-content-开发资源). Additional flags are in the [CLI reference](/docs/sglang-diffusion/api/cli).
+See the [CLI reference](/docs/sglang-diffusion/api/cli) for additional server and generation options.
