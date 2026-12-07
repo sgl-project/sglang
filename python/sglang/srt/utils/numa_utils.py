@@ -498,19 +498,9 @@ def gpu_numa_node_for_host_memory(
     return nodes[0] if len(nodes) == 1 else None
 
 
-def _bind_is_replaceable(libnuma, mode: int, bind_mask, node: int) -> bool:
-    """Whether preferring ``node`` instead of this MPOL_BIND changes nothing but
-    where in the allowed nodes the pages land.
-
-    True only when the bind holds every node the thread may allocate on (so it
-    constrains nothing), ``node`` is one of them, and there is more than one
-    (with a single allowed node the bind already places the pages there). A
-    relative bind's mask counts positions in cpuset.mems, not nodes, so it is
-    never compared and always kept.
-    """
-    if mode & _MPOL_F_RELATIVE_NODES:
-        return False
-    allowed = (ctypes.c_ulong * len(bind_mask))()
+def _allowed_nodes(libnuma, words: int) -> Optional[list[int]]:
+    """Nodes this thread may allocate on (its cpuset.mems), or None if unreadable."""
+    allowed = (ctypes.c_ulong * words)()
     if (
         libnuma.get_mempolicy(
             None,
@@ -521,16 +511,24 @@ def _bind_is_replaceable(libnuma, mode: int, bind_mask, node: int) -> bool:
         )
         != 0
     ):
+        return None
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    return [n for n in range(words * bits) if allowed[n // bits] >> (n % bits) & 1]
+
+
+def _bind_is_replaceable(mode: int, bind_mask, node: int, allowed: list[int]) -> bool:
+    """Whether preferring ``node`` instead of this MPOL_BIND changes nothing but
+    where in the allowed nodes the pages land.
+
+    True only when the bind holds every allowed node (so it constrains nothing),
+    ``node`` is one of them, and there is more than one (with a single allowed
+    node the bind already places the pages there). A relative bind's mask counts
+    positions in cpuset.mems, not nodes, so it is never compared and always kept.
+    """
+    if mode & _MPOL_F_RELATIVE_NODES or node not in allowed or len(allowed) < 2:
         return False
     bits = ctypes.sizeof(ctypes.c_ulong) * 8
-    allowed_nodes = [
-        n for n in range(len(allowed) * bits) if allowed[n // bits] >> (n % bits) & 1
-    ]
-    return (
-        all(a & ~b == 0 for a, b in zip(allowed, bind_mask))
-        and node in allowed_nodes
-        and len(allowed_nodes) > 1
-    )
+    return all(bind_mask[n // bits] >> (n % bits) & 1 for n in allowed)
 
 
 @contextmanager
@@ -547,14 +545,16 @@ def allocate_on_node(node: int):
     binding: a thread already under MPOL_BIND (``numactl --membind``) keeps it
     unchanged, unless the bind covers every node the thread may use, which
     constrains nothing and would place the buffer on the CPUs' node (see
-    _bind_is_replaceable for when such a bind is still kept). Yields the
-    mode in effect, "preferred" or "existing bind", or None when no policy
-    could be set (no libnuma, seccomp without SYS_NICE, node outside
-    cpuset.mems).
+    _bind_is_replaceable for when such a bind is still kept). A ``node``
+    outside cpuset.mems cannot be reached: the policy is left as it is and the
+    failure is reported like a refused policy. Yields the mode in effect,
+    "preferred" or "existing bind", or None when no policy could be set (no
+    libnuma, seccomp without SYS_NICE, node outside cpuset.mems).
     """
     libnuma = get_libnuma()
     applied = None
     changed = False
+    unreachable = False
     saved_mode = ctypes.c_int(_MPOL_DEFAULT)
     words = _MEMPOLICY_MAX_NODES // (ctypes.sizeof(ctypes.c_ulong) * 8)
     saved_mask = (ctypes.c_ulong * words)()
@@ -569,13 +569,19 @@ def allocate_on_node(node: int):
             )
             == 0
         )
+        allowed = _allowed_nodes(libnuma, words) if have_saved else None
+        unreachable = allowed is not None and node not in allowed
         if (
             have_saved
             and saved_mode.value & ~_MPOL_MODE_FLAGS == _MPOL_BIND
-            and not _bind_is_replaceable(libnuma, saved_mode.value, saved_mask, node)
+            and (
+                unreachable
+                or allowed is None
+                or not _bind_is_replaceable(saved_mode.value, saved_mask, node, allowed)
+            )
         ):
             applied = "existing bind"
-        elif have_saved:
+        elif have_saved and not unreachable:
             bits = ctypes.sizeof(ctypes.c_ulong) * 8
             mask = (ctypes.c_ulong * words)()
             mask[node // bits] = 1 << (node % bits)
@@ -590,19 +596,24 @@ def allocate_on_node(node: int):
             ):
                 applied = "preferred"
                 changed = True
-    if applied is None and (
+    reason = None
+    if libnuma is not None and unreachable:
+        reason = (
+            f"NUMA node {node} is outside this process's cpuset.mems {allowed}; "
+            "host memory follows the existing memory policy."
+        )
+    elif applied is None:
+        reason = (
+            f"Could not set a memory policy for NUMA node {node} (libnuma "
+            "missing, set_mempolicy blocked by seccomp, or the node is outside "
+            "cpuset.mems); host memory is placed by first touch."
+        )
+    if reason is not None and (
         envs.SGLANG_CRASH_ON_NUMA_BIND_FAILURE.get()
         or node not in _mempolicy_refused_nodes
     ):
         # Deduplicate fallback warnings, but do not suppress a fatal failure.
-        _handle_numa_bind_failure(
-            node,
-            reason=(
-                f"Could not set a memory policy for NUMA node {node} (libnuma "
-                "missing, set_mempolicy blocked by seccomp, or the node is outside "
-                "cpuset.mems); host memory is placed by first touch."
-            ),
-        )
+        _handle_numa_bind_failure(node, reason=reason)
         _mempolicy_refused_nodes.add(node)
     try:
         yield applied

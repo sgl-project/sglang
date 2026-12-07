@@ -595,6 +595,38 @@ class TestAllocateOnNode(unittest.TestCase):
                 self.assertEqual(mode, "existing bind")
                 self.assertEqual(lib.calls, [])
 
+    def test_node_outside_cpuset_is_reported(self):
+        # GPU on node 3, cpuset.mems=0,1: the pool cannot reach its node, with
+        # or without a bind; the policy is left alone and the failure reported.
+        for current_mode, nodes, expected in (
+            (2, (0, 1), "existing bind"),
+            (0, (), None),
+        ):
+            with self.subTest(current_mode=current_mode):
+                lib = _FakeLibnuma(
+                    current_mode=current_mode, current_nodes=nodes, allowed_nodes=(0, 1)
+                )
+                with (
+                    patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"}),
+                    patch(
+                        "sglang.srt.utils.numa_utils._mempolicy_refused_nodes", set()
+                    ),
+                    self.assertLogs(
+                        "sglang.srt.utils.numa_utils", level="WARNING"
+                    ) as logs,
+                ):
+                    mode, _ = self._run(lib)
+                self.assertEqual(mode, expected)
+                self.assertEqual(lib.calls, [])
+                self.assertIn(
+                    "outside this process's cpuset.mems [0, 1]", logs.output[0]
+                )
+                with (
+                    patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"}),
+                    self.assertRaises(RuntimeError),
+                ):
+                    self._run(lib)
+
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
     def test_kept_bind_needs_no_policy_write(self):
         # seccomp refusing set_mempolicy must not fail a worker whose bind
