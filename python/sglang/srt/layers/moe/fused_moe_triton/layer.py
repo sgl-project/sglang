@@ -54,6 +54,8 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
+    is_w4a4_mxfp4_megamoe_enabled,
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
@@ -78,7 +80,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_weight
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_global_dwdp_manager,
     get_parallel,
     get_server_args,
@@ -93,6 +94,7 @@ from sglang.srt.utils import (
     is_sail,
     round_up,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
@@ -100,7 +102,7 @@ _is_sail = is_sail()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -109,15 +111,14 @@ _deferred_finalize_info_logged = False
 
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
+    # The LoRA MoE runner applies routed scaling in its own finalize.
+    if runner_backend is not None and runner_backend.is_lora():
+        return False
     return (
         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
         or (
             isinstance(quant_method, ModelOptNvFp4FusedMoEMethod)
-            # Marlin, or the LoRA MoE runner on its Marlin NVFP4 vendor.
-            and (
-                runner_backend is None
-                or not (runner_backend.is_marlin() or runner_backend.is_lora_marlin())
-            )
+            and (runner_backend is None or not runner_backend.is_marlin())
         )
         or (
             runner_backend is not None
@@ -459,7 +460,7 @@ class FusedMoE(torch.nn.Module):
         self.serves_fused_mxfp4 = serves_fused_mxfp4
         self.layer_name = prefix
         self.layer_id = layer_id
-        self.is_draft = get_flags().moe.in_speculative_scope
+        self.is_draft = is_draft_moe_model()
         self.uses_expert_location = uses_expert_location and not self.is_draft
         self.top_k = top_k
         self.hidden_size = hidden_size
@@ -504,8 +505,8 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_weights_built = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
-        # Read at construction: draft_model_build_scope applies the draft's own value.
-        self._mega_moe_w4a4 = get_exec().moe.enable_w4a4_mxfp4_megamoe
+        # Read at construction: the model's MoE choices carry the draft's own value.
+        self._mega_moe_w4a4 = is_w4a4_mxfp4_megamoe_enabled()
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
         self._pending_fp8_shared_scales: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -1635,6 +1636,20 @@ class FusedMoE(torch.nn.Module):
 
         # Case model weights
         if "weight" in weight_name:
+            fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            if (
+                isinstance(method, Fp8MoEMethod)
+                and method.use_mxfp8
+                and expert_data.dtype in fp8_dtypes
+                and loaded_weight.dtype not in fp8_dtypes
+            ):
+                # Once the experts are quantized in place, a plain copy would
+                # cast silently and leave the scales describing the old weights.
+                raise ValueError(
+                    f"{weight_name} is {loaded_weight.dtype}, but the MXFP8 "
+                    f"experts hold {expert_data.dtype}; an update of a quantized "
+                    "layer has to deliver the experts already quantized."
+                )
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,

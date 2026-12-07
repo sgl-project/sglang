@@ -285,6 +285,8 @@ pub(crate) enum HealthStatus {
     Healthy,
     NotReady,
     Stalled,
+    /// A runtime thread died of a panic; no probe was sent.
+    ThreadPanicked,
     /// A graceful drain has begun; no probe was sent.
     Draining,
 }
